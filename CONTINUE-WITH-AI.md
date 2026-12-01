@@ -6,6 +6,8 @@ Updated: 2026-12-01
 
 - Private GitHub repo: project-owner/MIXVI
 - Repo visibility: private; first source snapshot is on `main` at commit `20d29f2`.
+- In the current working checkout, `origin` is MIXVI and `upstream` is the
+  public Halfwave repo; local `main` tracks private `origin/main`.
 - Base runtime: [VIctory macOS halfwave50](https://github.com/julianships/VIctory-macOS-halfwave50)
 - User game folder: `/Volumes/KINGSTON/GTAXbox.v1.0.2.1` (keep all game files
   outside this repo)

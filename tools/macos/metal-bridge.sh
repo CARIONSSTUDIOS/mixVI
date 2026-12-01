@@ -1148,6 +1148,7 @@ struct macdrv_functions {
 static struct macdrv_functions *macdrv;
 static CAMetalLayer *layer;
 static void *metal_view;
+static CGSize mfx_drawable_size;
 
 // The layer's size in pixels from its bounds, on the main thread; set as
 // its drawable size when it differs (the window was resized).
@@ -1157,7 +1158,8 @@ static CGSize fit_layer(void)
     macdrv->on_main_thread(^{
         CGSize points = layer.bounds.size;
         CGFloat scale = layer.contentsScale;
-        CGSize pixels = CGSizeMake(points.width * scale, points.height * scale);
+        CGSize pixels = mfx_drawable_size.width > 0 ? mfx_drawable_size
+                         : CGSizeMake(points.width * scale, points.height * scale);
         if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize))
             layer.drawableSize = pixels;
         size = layer.drawableSize;
@@ -1620,6 +1622,8 @@ static id<MTLTexture> cap_ensure_texture(u64 w, u64 h)
 //   - `VICTORY_METALFX=spatial`: upscales the 3D world plane in `present()` using
 //     `MTLFXSpatialScaler` before compositing the crisp native-res UI overlay on top.
 //   - `VICTORY_METALFX_COLOR=perceptual|linear|hdr`: spatial color processing mode.
+//   - `VICTORY_METALFX_OUTPUT=WxH`: use a fixed spatial output drawable size.
+//   - `VICTORY_METALFX_TRACE=1`: report the first successfully encoded and completed spatial frame.
 //   - `K_METALFX_UPSCALE`: stream opcode for explicit spatial or `MTLFXTemporalScaler`
 //     passes (color + depth + motion vectors + jitter + optional reactive mask).
 // ============================================================================
@@ -1630,6 +1634,8 @@ static int mfx_temporal_ok;
 static int mfx_fg_enabled;  // VICTORY_METALFX_FG=1 (opt-in)
 static int mfx_fg_ok;
 static int mfx_fg_mtl4_ok;
+static int mfx_trace;
+static _Atomic int mfx_traced_success;
 // Opt-in one-frame render-target & MetalFX candidate inspector (`VICTORY_METAL_INSPECT_FRAME=N`).
 static u64 inspect_frame;
 static u64 inspect_cur_frame = 1;
@@ -1751,6 +1757,20 @@ static void mfx_init(void)
                 mfx_color_mode == 1 ? "linear" : (mfx_color_mode == 2 ? "hdr" : "perceptual"),
                 mfx_spatial_ok, mfx_temporal_ok, mfx_fg_ok, mfx_fg_mtl4_ok);
     }
+    const char *output = getenv("VICTORY_METALFX_OUTPUT");
+    if (mfx_mode == 1 && output && output[0]) {
+        unsigned w, h;
+        char trailing;
+        if (sscanf(output, "%ux%u%c", &w, &h, &trailing) == 2 &&
+            w > 0 && h > 0 && w <= 4096 && h <= 4096) {
+            mfx_drawable_size = CGSizeMake(w, h);
+            fprintf(stderr, "victory_metal: fixed MetalFX drawable %ux%u\n", w, h);
+        } else {
+            fprintf(stderr, "victory_metal: VICTORY_METALFX_OUTPUT expects WxH, up to 4096 per side\n");
+        }
+    }
+    const char *trace = getenv("VICTORY_METALFX_TRACE");
+    mfx_trace = trace && strcmp(trace, "1") == 0;
     const char *ins = getenv("VICTORY_METAL_INSPECT_FRAME");
     if (ins && ins[0]) {
         long long n = atoll(ins);
@@ -2201,6 +2221,7 @@ static NTSTATUS present(void *p)
         // Opt-in MetalFX Spatial Upscaling (`VICTORY_METALFX=spatial`): upscale the 3D world plane
         // to the drawable resolution via MTLFXSpatialScaler before compositing crisp UI overlay on top.
         id<MTLTexture> present_src = a->texture ? OBJ(a->texture) : nil;
+        NSUInteger scaled_input_w = 0, scaled_input_h = 0;
         if (__builtin_expect(mfx_mode == 1 && pipeline != nil && present_src != nil, 0)) {
             NSUInteger iw = present_src.width, ih = present_src.height;
             NSUInteger ow = target.width, oh = target.height;
@@ -2244,6 +2265,10 @@ static NTSTATUS present(void *p)
                         sc.inputContentHeight = ih;
                         sc.fence = fence;
                         [sc encodeToCommandBuffer:commands];
+                        if (mfx_trace && !atomic_load(&mfx_traced_success)) {
+                            scaled_input_w = iw;
+                            scaled_input_h = ih;
+                        }
                         sc.colorTexture = nil;
                         sc.outputTexture = nil;
                         present_src = out_t;
@@ -2318,8 +2343,16 @@ static NTSTATUS present(void *p)
         }
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
+        NSUInteger scaled_output_w = target.width, scaled_output_h = target.height;
+        u64 presented_frame = a->frame;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             if (pcb) prof_on_complete(pcb, prof_sb, done);
+            if (scaled_input_w && done.status == MTLCommandBufferStatusCompleted &&
+                !atomic_exchange(&mfx_traced_success, 1)) {
+                fprintf(stderr, "victory_metal: MetalFX spatial completed frame %llu (%lux%lu -> %lux%lu)\n",
+                        presented_frame, (unsigned long)scaled_input_w, (unsigned long)scaled_input_h,
+                        (unsigned long)scaled_output_w, (unsigned long)scaled_output_h);
+            }
             if (cap_buf && done.status == MTLCommandBufferStatusCompleted && cap_write_queue && cap_dir) {
                 NSString *out_file = [cap_dir stringByAppendingPathComponent:
                     [NSString stringWithFormat:@"frame-%06llu.png", cap_frame]];

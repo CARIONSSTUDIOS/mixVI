@@ -19,11 +19,11 @@ MIXVI brings together these three projects:
 3. **Optimization donor:** [gta6-native-macos-metal-rust](https://github.com/Deya012/gta6-native-macos-metal-rust)
    is a source of Rust/Metal, memory-residency, and shader-cache ideas.
 
-Halfwave is the primary codebase. MIXVI will adapt donor work into that runtime
-where the architecture and license permit. The current checkout is based on
-Halfwave; no donor code has been merged yet. Donor claims and measurements are
-not MIXVI results. Any imported code must retain its author credit, license,
-and notices. The Halfwave GPL-3.0 license and notices remain in this repository.
+Halfwave is the primary codebase. The first donor experiment adapts the
+Rust/Metal project's media texture refresh to MIXVI's upload queue. It is
+available under `VICTORY_METAL_MEDIA_REFRESH=1`. Donor measurements belong
+to their respective projects. Imported code retains its author credit,
+license, and notices. See [LICENSE](LICENSE) for the Halfwave GPL-3.0 license.
 
 ## Goal
 
@@ -109,6 +109,19 @@ backend, and targets a 1080p presentation from 600p by default or 720p when
 selected. Check runtime output before treating any of these settings as
 effective. Record which preset was used in every test result.
 
+To check the native presentation scaler with a 1280×720 display plane and a
+fixed 1920×1080 drawable:
+
+```sh
+VICTORY_OUTPUT=1280x720 VICTORY_RENDER_SCALE=1.0 \
+VICTORY_METALFX_OUTPUT=1920x1080 VICTORY_METALFX_TRACE=1 \
+tools/macos/play-mixvi.sh
+```
+
+The trace prints the input and output dimensions after the first command
+buffer that actually runs the spatial scaler completes. It verifies the
+presentation scale at that frame. Use scene captures to verify the picture.
+
 ## Test results
 
 Update this section and [CONTINUE-WITH-AI.md](CONTINUE-WITH-AI.md) after each
@@ -121,6 +134,9 @@ stalls, and visual issues. Keep failed and incomplete runs in the history too.
 | 2026-12-01 | `56a4bef`, 16 GB Mac16,1, macOS 26.7.3, startup and menus | 600p configured; 1504×816 actual window drawable | About 30 presents/s in later menu samples; about 33 ms average | About 9.9 GB in macOS `top` at startup; later Metal OOM at 13.3 GiB allocated against 11.8 GiB recommended | Missing glyphs captured, intro reported invisible, and GPU work failed during the later transition |
 | 2026-12-01 | Native Metal with experimental media refresh | 600p configured | About 30 presents/s in menu samples | Metal ran out of memory near the loading transition | Matched the font atlas and nine video textures. Color blocks persisted. |
 | 2026-12-01 | D3DMetal comparison, Series S | 600p configured, 1080p presentation cap | About 30 FPS at several startup intervals | No GPU OOM recorded in this run | User saw the intro and loading screen. Rosetta 2 then aborted with `EmulateForward`. |
+| 2026-12-01 | `26cc954`, D3DMetal with Halfwave's wide-store workaround | 600p configured, 1080p presentation cap | About 30 FPS during startup and 0.5–1.3 FPS in the first scene draw intervals | Wine reached 13 GB in a `top` sample; host swap had 4.2 GB in use | Applied 117,413 patches, zero refused. The process passed the previous crash point and submitted scene draws. World visuals remained unverified. |
+| 2026-12-01 | Halfwave D3DMetal 720p reference with capture | Native 720p output, no MIXVI scaling override | About 0.2–0.7 FPS across sampled early scene intervals | Wine reached 14 GB in a `top` sample. D3DMetal reported insufficient GPU memory. | Opening artwork rendered. The first world capture and a capture ten frames later were black. |
+| 2026-12-01 | Native Metal with fixed drawable and wide-store workaround | MetalFX completed a 1280×720 → 1920×1080 startup frame | About 30 FPS during startup | GPU out of memory at 11.8 GiB allocated; Wine later reached 16 GB in a `top` sample | Menu text visible in captures. The GPU failed at the scene transition, so gameplay visuals and performance are unverified. |
 
 Native Metal initialized MetalFX in spatial mode. The inspected early frames
 submitted full-size display planes into a smaller window, so those frames did

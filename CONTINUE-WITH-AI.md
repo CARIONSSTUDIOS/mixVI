@@ -79,15 +79,39 @@ Mac has MinGW GCC.
 - The D3DMetal comparison under Rosetta 2 showed the intro and loading screen
   according to the user, then exited 133 with Rosetta's `EmulateForward`
   error. The launcher selects that backend with `MIXVI_GPU=d3dmetal`.
-- Next CLI step: apply Halfwave's documented `VICTORY_PATCH_WIDE` workaround
-  from [docs/macos.md](docs/macos.md#plain-256-bit-stores-into-protected-pages-stop-rosetta-too).
-  The generator `cargo xtask wide-stores` was started against the cached main
-  image. Its local output is `../mixvi-run-logs/wide-sites.ooZ9axEi` relative
-  to this checkout. Confirm the generator completed and the list is populated,
-  then use the Wine path for the list and retry the D3DMetal run.
-- Investigate the native Metal backend's global residency set and compare
-  the same text screen and movie interval with matched input. Do not put
-  captures, raw logs or generated patch lists in Git.
+- The retry with Halfwave's documented `VICTORY_PATCH_WIDE` workaround
+  applied 117,413 patches with zero refusals. The previous crash address was
+  within a patched range. The process advanced to scene draws. Early scene
+  samples were 0.5–1.3 FPS, with 13 GB reported for Wine in one `top` sample
+  and hundreds of pipelines still being prepared. The user asked to verify
+  the world image against the upstream launch settings.
+- The list was generated with `cargo xtask wide-stores` from the cached main
+  image, following [Halfwave's instructions](docs/macos.md#plain-256-bit-stores-into-protected-pages-stop-rosetta-too).
+  The local list is `../mixvi-run-logs/wide-sites.ooZ9axEi` relative to this
+  checkout. To repeat the test from the checkout:
+
+  ```sh
+  list="$(cd ../mixvi-run-logs && pwd)/wide-sites.ooZ9axEi"
+  MIXVI_GPU=d3dmetal VICTORY_PATCH_WIDE="Z:$list" tools/macos/play-mixvi.sh
+  ```
+- A second D3DMetal run used the upstream 1280×720 output settings and the
+  diagnostic frame capture. The opening artwork was visible in the capture,
+  but the first 3D scene frame and the capture ten frames later were black.
+  Early scene samples were about 0.2–0.7 FPS. Wine reached 14 GB and
+  D3DMetal reported insufficient GPU memory. The run was stopped.
+- Compare the Rust/Metal donor's published 16 GB profile on the same Mac
+  under Rosetta 2. It uses a different runtime and can establish a reference
+  for picture and memory without D3DMetal. Investigate Halfwave's native
+  Metal global residency set once that comparison is available.
+- `VICTORY_METALFX_OUTPUT=1920x1080` fixes the native spatial drawable at
+  1080p. `VICTORY_METALFX_TRACE=1` confirmed a completed 1280×720 to
+  1920×1080 MetalFX command buffer on the first frame with
+  `VICTORY_OUTPUT=1280x720 VICTORY_RENDER_SCALE=1.0`. The first completion
+  establishes scaling at startup. It does not establish picture correctness
+  in the world or the gameplay performance target. That run showed menu
+  text and then hit GPU out of memory with 11.8 GiB allocated at the scene
+  transition. It was stopped to free memory.
+- Keep captures, raw logs and generated patch lists outside Git.
 
 Record gameplay results in `README.md` when a repeatable scene is available.
 Include presented FPS, frame-time percentiles, memory pressure, GPU/process

@@ -15,6 +15,7 @@ D3DMETAL="$ROOT/target/wine-cx/lib/external/D3DMetal.framework"
 METAL_CONVERTER="$D3DMETAL/Versions/A/Resources/libmetalirconverter.dylib"
 METAL_DLL="$ROOT/target/metal/x86_64-windows/victory_metal.dll"
 METAL_UNIX="$ROOT/target/metal/x86_64-unix"
+METAL_BUILD="$ROOT/tools/macos/metal-bridge.sh"
 
 fail() { printf 'play-mixvi.sh: %s\n' "$1" >&2; exit 1; }
 
@@ -27,12 +28,13 @@ case "${MIXVI_GPU:-metal}" in
     metal)
         [ -f "$METAL_CONVERTER" ] || fail "libmetalirconverter.dylib is missing from D3DMetal"
 
-        if [ ! -f "$METAL_DLL" ] || [ ! -f "$METAL_UNIX/victory_metal.so" ]; then
+        if [ ! -f "$METAL_DLL" ] || [ ! -f "$METAL_UNIX/victory_metal.so" ] ||
+           [ "$METAL_BUILD" -nt "$METAL_DLL" ] || [ "$METAL_BUILD" -nt "$METAL_UNIX/victory_metal.so" ]; then
             WINDOWS_CC=$(command -v x86_64-w64-mingw32-clang || \
                 command -v x86_64-w64-mingw32-gcc || true)
             [ -n "$WINDOWS_CC" ] || \
                 fail "MinGW x86_64 compiler is missing; finish ./setup.sh first"
-            sh "$ROOT/tools/macos/metal-bridge.sh" \
+            sh "$METAL_BUILD" \
                 "$ROOT/target/metal" "$WINDOWS_CC"
         fi
 

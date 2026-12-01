@@ -51,7 +51,8 @@ path.
   successful startup, actual MetalFX scaling, frame rate, or memory use.
 - The x86_64 CrossOver Wine runtime and D3DMetal from Apple's GPTK are
   installed, and VIctory has built successfully.
-- The native Metal bridge is built by the launcher if its artifacts are absent.
+- The x86_64 native Metal bridge is built. The launcher can rebuild it with
+  either MinGW Clang or GCC if its artifacts are absent.
 
 ## Machine and game files
 

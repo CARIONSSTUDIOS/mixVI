@@ -34,7 +34,8 @@ before changing VIctory runtime code.
 - `tools/macos/play-mixvi.sh`: tracked, portable launcher. Uses
   `MIXVI_GAME_DIR` or defaults to the Kingston folder, prepares the Metal bridge
   when needed, defaults to 600p, supports `MIXVI_RENDER_PRESET=720p`, targets
-  1080p output, and starts under `/usr/bin/arch -x86_64`.
+  1080p output, and starts under `/usr/bin/arch -x86_64`. It can build the
+  bridge with the installed MinGW GCC if MinGW Clang is unavailable.
 - `README.md`: new MIXVI overview and lineage, identifies Halfwave as the base
   and 3r1 / Rust-Metal as donors, and has a results table to update after tests.
 - `MIXVI.md`: project goals, run instructions, evidence, and continuation rule.
@@ -52,8 +53,9 @@ CrossOver Wine is built at `target/wine-cx/bin/wine`. The user downloaded
 `Game_Porting_Toolkit_4.0_beta_3.dmg` from Apple Developer Downloads; `hdiutil
 verify` reported a valid checksum, and setup installed its D3DMetal framework
 into `target/wine-cx/lib/external/D3DMetal.framework`. VIctory then built
-successfully. The native Metal bridge artifacts are not present yet; the
-MIXVI launcher builds them when first launched.
+successfully. The x86_64 native Metal bridge has also built successfully at
+`target/metal`. The launcher can rebuild it with either MinGW Clang or GCC; this
+Mac has MinGW GCC.
 
 The launcher and game have not been run. There are no MIXVI gameplay tests yet.
 When a test is requested, confirm logs show Rosetta 2, MetalFX spatial enabled,

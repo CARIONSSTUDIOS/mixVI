@@ -25,10 +25,12 @@ fail() { printf 'play-mixvi.sh: %s\n' "$1" >&2; exit 1; }
 [ -f "$METAL_CONVERTER" ] || fail "libmetalirconverter.dylib is missing from D3DMetal"
 
 if [ ! -f "$METAL_DLL" ] || [ ! -f "$METAL_UNIX/victory_metal.so" ]; then
-    command -v x86_64-w64-mingw32-clang >/dev/null 2>&1 || \
-        fail "x86_64-w64-mingw32-clang is missing; finish ./setup.sh first"
+    WINDOWS_CC=$(command -v x86_64-w64-mingw32-clang || \
+        command -v x86_64-w64-mingw32-gcc || true)
+    [ -n "$WINDOWS_CC" ] || \
+        fail "MinGW x86_64 compiler is missing; finish ./setup.sh first"
     sh "$ROOT/tools/macos/metal-bridge.sh" \
-        "$ROOT/target/metal" "$(command -v x86_64-w64-mingw32-clang)"
+        "$ROOT/target/metal" "$WINDOWS_CC"
 fi
 
 # The game, Wine and shader conversion path are x86_64 under Rosetta 2.

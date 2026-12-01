@@ -45,16 +45,16 @@ before changing VIctory runtime code.
 
 ## Setup state at last update
 
-`./setup.sh` is running from this checkout. Homebrew has installed `rustup`,
+`./setup.sh` installed the x86_64 CrossOver Wine runtime successfully. Homebrew has installed `rustup`,
 `llvm`, `lld`, `mingw-w64`, `bison`, `flex`, `pkgconf` and their dependencies;
 the Rust Windows target downloaded successfully, and the x86_64 GMP, Nettle,
-GnuTLS, FreeType and SDL2 libraries have been built. CrossOver Wine is now
-compiling for x86_64. There was no GPTK `.dmg` in Downloads before setup began.
+GnuTLS, FreeType and SDL2 libraries have been built. Setup stopped after Wine
+installation because GPTK is not downloaded yet.
 The official [Apple Developer GPTK downloads page](https://developer.apple.com/download/all/?q=game%20porting%20toolkit)
 redirects to Apple Account sign-in. The user needs to finish that sign-in and
 download the GPTK `.dmg` to `~/Downloads`; do not request credentials in chat.
-Setup is still active, so do not start a second instance. When it reaches the
-GPTK step, continue it with the downloaded disk image.
+After the user downloads GPTK into `~/Downloads`, rerun `./setup.sh` from this
+checkout so setup can install D3DMetal and finish the runtime configuration.
 
 The launcher has not been run. Confirm logs show MetalFX spatial enabled, the
 chosen render scale (0.555556 for 600p or 0.666667 for 720p), and a source plane

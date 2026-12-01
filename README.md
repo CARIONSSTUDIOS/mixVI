@@ -49,8 +49,8 @@ path.
   scale, and 1080p output target.
 - **MIXVI gameplay test results: not run.** The launcher has not yet confirmed
   successful startup, actual MetalFX scaling, frame rate, or memory use.
-- Runtime toolchain setup is in progress; see [CONTINUE-WITH-AI.md](CONTINUE-WITH-AI.md)
-  for the latest machine and setup state.
+- The x86_64 CrossOver Wine runtime is installed. D3DMetal setup is waiting for
+  the Apple GPTK `.dmg`; see [CONTINUE-WITH-AI.md](CONTINUE-WITH-AI.md).
 
 ## Machine and game files
 

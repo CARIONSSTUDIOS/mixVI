@@ -18,7 +18,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use rayon::prelude::*;
 
@@ -281,6 +281,55 @@ static VIEWED: RwLock<Vec<Arc<MetalTexture>>> = RwLock::new(Vec::new());
 /// `sync_heaps` uploads them before the submission that first references them.
 static HAS_UNTRIED: AtomicBool = AtomicBool::new(false);
 static UNTRIED: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
+// CPU-written movie planes and font atlases may change after their first
+// upload, including after the frame's initial texture check.
+static MEDIA: Mutex<Vec<Weak<MetalTexture>>> = Mutex::new(Vec::new());
+
+pub(crate) fn media_refresh_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_MEDIA_REFRESH"))
+}
+
+#[derive(Clone, Copy)]
+enum MediaTexture {
+    Movie,
+    GlyphAtlas,
+}
+
+fn media_texture(t: &MetalTexture) -> Option<MediaTexture> {
+    if !media_refresh_enabled() || t.kind != kind::TWO || t.mips != 1 || t.layout.is_none() {
+        return None;
+    }
+    match (t.format, t.width, t.height) {
+        (mtl::R8_UNORM, 3840, 2160 | 2176) | (mtl::R8_UNORM, 1920, 1080 | 1088) => Some(MediaTexture::Movie),
+        (mtl::A8_UNORM | mtl::R8_UNORM, 2048, 2048) => Some(MediaTexture::GlyphAtlas),
+        _ => None,
+    }
+}
+
+/// Refresh only live CPU-written media textures before each submission.
+/// Keeping a small separate list avoids scanning every streamed SRV twice.
+pub(crate) fn refresh_media(frame: u64, stream: &mut Stream) -> Vec<Staging> {
+    if !media_refresh_enabled() {
+        return Vec::new();
+    }
+    let textures = {
+        let mut media = MEDIA.lock().unwrap_or_else(|e| e.into_inner());
+        let mut textures = Vec::new();
+        media.retain(|entry| {
+            let Some(t) = entry.upgrade() else { return false };
+            if t.gpu_written.load(Ordering::Relaxed) {
+                return false;
+            }
+            if t.live_slots.load(Ordering::Relaxed) != 0 {
+                textures.push(t);
+            }
+            true
+        });
+        textures
+    };
+    textures.into_iter().filter_map(|t| t.refresh_now(frame, stream)).collect()
+}
 
 /// Whether newly bound CPU-fed textures are waiting for their first upload.
 pub(crate) fn has_untried() -> bool {
@@ -315,6 +364,14 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) {
         t.live_slots.fetch_add(1, Ordering::Relaxed);
         if !t.listed.swap(true, Ordering::Relaxed) {
             VIEWED.write().unwrap_or_else(|e| e.into_inner()).push(t.clone());
+            if media_texture(t).is_some() && !t.gpu_written.load(Ordering::Relaxed) {
+                let entry = Arc::downgrade(t);
+                let mut media = MEDIA.lock().unwrap_or_else(|e| e.into_inner());
+                if !media.iter().any(|p| p.ptr_eq(&entry)) {
+                    media.push(entry);
+                    tracing::info!(width = t.width, height = t.height, format = t.format, "metal: watching a CPU-written media texture");
+                }
+            }
         }
         if !t.tried.load(Ordering::Relaxed) && !t.gpu_written.load(Ordering::Relaxed) {
             UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
@@ -479,6 +536,10 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 continue;
             }
             let t = &viewed[i];
+            if media_texture(t).is_some() {
+                i += 1;
+                continue;
+            }
             let tried = t.tried.load(Ordering::Relaxed) && !t.needs_mip_upload.load(Ordering::Acquire);
             match t.tracked_state.load(Ordering::Relaxed) {
                 0 => out.push(t.clone()),
@@ -1110,6 +1171,35 @@ fn sampled_sum(at: usize, len: usize) -> u64 {
     })
 }
 
+/// Whole reads catch isolated glyph writes. The movie decoder rewrites the
+/// entire plane, so a few probes distributed through it suffice.
+fn media_sum(media: MediaTexture, at: usize, len: usize) -> u64 {
+    match media {
+        MediaTexture::GlyphAtlas => TILED.with(|buf| {
+            let mut bytes = buf.borrow_mut();
+            if bytes.len() < len {
+                bytes.resize(len, 0);
+            }
+            let bytes = &mut bytes[..len];
+            if crate::host::read_into(at as *const u8, bytes) { hash_bytes(bytes) } else { 1 }
+        }),
+        MediaTexture::Movie => {
+            let mut sample = [0u8; 256];
+            let mut sum = 0u64;
+            let mut mapped = false;
+            for n in 0..8 {
+                let offset = len.saturating_sub(sample.len()) * (2 * n + 1) / 16;
+                let Some(address) = at.checked_add(offset) else { continue };
+                if crate::host::read_into(address as *const u8, &mut sample) {
+                    mapped = true;
+                    sum = sum.rotate_left(7) ^ hash_bytes(&sample);
+                }
+            }
+            if mapped { sum | 2 } else { 1 }
+        }
+    }
+}
+
 impl MetalTexture {
     /// A view of it in `format` (a Metal pixel format) as `kind`, over
     /// levels `[level, level + levels)` and slices `[slice, slice + slices)`,
@@ -1401,7 +1491,8 @@ impl MetalTexture {
         if slices.saturating_mul(mips) == 0 {
             return None;
         }
-        let is_tracked = self.ensure_tracked();
+        let media = media_texture(self);
+        let is_tracked = media.is_none() && self.ensure_tracked();
         let (copy, zero, sum) = if is_tracked {
             let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
             let Some(t) = g.as_ref() else { return None };
@@ -1414,7 +1505,7 @@ impl MetalTexture {
             }
             (copy, zero, 0)
         } else {
-            let sum = sampled_sum(memory, len);
+            let sum = media.map_or_else(|| sampled_sum(memory, len), |m| media_sum(m, memory, len));
             if tried && !mip_needed && self.sum.load(Ordering::Relaxed) == sum {
                 return None;
             }
@@ -1894,6 +1985,7 @@ impl MetalTexture {
             }
         });
         self.tried.store(true, Ordering::Relaxed);
+        let sum = if !failed_subs.is_empty() && media_texture(self).is_some() { 0 } else { sum };
         self.sum.store(sum, Ordering::Relaxed);
         self.uploading.store(false, Ordering::Release);
     }

@@ -537,7 +537,8 @@ pub(crate) fn take_upload_ns() -> u64 {
 /// queues' lock: the uploads the textures heaps view need, submitted first.
 /// On later submissions in the same frame, also uploads any newly bound
 /// untried CPU-fed textures so mid-frame `sync_heaps` does not leave them
-/// blank for a frame.
+/// blank for a frame. With media refresh enabled, check movie planes and
+/// glyph atlases before every submission.
 /// Serializes `upload_viewed()` so a concurrent `execute()` thread waits until
 /// the frame's `SubmitJob::Uploads` is enqueued before submitting its batch.
 static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
@@ -554,7 +555,7 @@ fn upload_viewed() {
             true
         }
     };
-    if !full && !super::texture::has_untried() {
+    if !full && !super::texture::has_untried() && !super::texture::media_refresh_enabled() {
         return;
     }
     if super::metal().is_none() {
@@ -562,11 +563,12 @@ fn upload_viewed() {
     }
     let started = std::time::Instant::now();
     let mut uploads = super::Stream::default();
-    let staging = if full {
+    let mut staging = if full {
         super::texture::refresh_viewed(frame, &mut uploads)
     } else {
         super::texture::refresh_untried(frame, &mut uploads)
     };
+    staging.extend(super::texture::refresh_media(frame, &mut uploads));
     UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     if uploads.is_empty() {
         return;

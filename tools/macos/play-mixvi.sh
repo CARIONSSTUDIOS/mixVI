@@ -1,6 +1,6 @@
 #!/bin/sh
 # Launch MIXVI's external game folder using the repository's macOS VIctory
-# build, 600p render targets, MetalFX spatial presentation scaling and Rosetta 2.
+# build, 600p or 720p render targets, MetalFX-to-1080p scaling and Rosetta 2.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -41,9 +41,15 @@ export VICTORY_NATIVE_CLEAR_LOOPS=${VICTORY_NATIVE_CLEAR_LOOPS:-1}
 export VICTORY_NATIVE_SSE4A=${VICTORY_NATIVE_SSE4A:-1}
 export VICTORY_METALFX=${VICTORY_METALFX:-spatial}
 
-# 1920×1080 output at 0.555556 gives 1066×600 targets (600p).
+# Default 600p. Select 720p with MIXVI_RENDER_PRESET=720p for A/B runs.
 export VICTORY_OUTPUT=${VICTORY_OUTPUT:-1920x1080}
-export VICTORY_RENDER_SCALE=${VICTORY_RENDER_SCALE:-0.555556}
+MIXVI_RENDER_PRESET=${MIXVI_RENDER_PRESET:-600p}
+case "$MIXVI_RENDER_PRESET" in
+    600p) DEFAULT_RENDER_SCALE=0.555556 ;;
+    720p) DEFAULT_RENDER_SCALE=0.666667 ;;
+    *) fail "MIXVI_RENDER_PRESET must be 600p or 720p" ;;
+esac
+export VICTORY_RENDER_SCALE=${VICTORY_RENDER_SCALE:-$DEFAULT_RENDER_SCALE}
 export VICTORY_UI_SIZE=${VICTORY_UI_SIZE:-auto}
 
 exec /usr/bin/arch -x86_64 \

@@ -20,9 +20,12 @@ before changing VIctory runtime code.
 ## User goals
 
 - Rosetta 2 must run the x86_64 game and shader path.
-- Render at 600p (1066×600) and upscale at presentation with MetalFX spatial.
-- Work toward 30 gameplay FPS and a roughly 10 GB Series S-class memory
-  footprint. These are targets; no local gameplay run has verified them.
+- Render at 600p by default or select 720p for an A/B run, then upscale with
+  MetalFX spatial to a 1080p presentation target. Keep Rosetta 2 for the game
+  and shader path.
+- Work toward 30 gameplay FPS and keep gameplay unified-memory use around the
+  Xbox Series S 10 GB class. These are targets; no local gameplay run has
+  verified them.
 - User asked that this repo and its `.md` state notes be updated whenever work
   is done, then pushed so another AI can continue.
 
@@ -30,8 +33,10 @@ before changing VIctory runtime code.
 
 - `tools/macos/play-mixvi.sh`: tracked, portable launcher. Uses
   `MIXVI_GAME_DIR` or defaults to the Kingston folder, prepares the Metal bridge
-  when needed, sets the target resolution/upscaler, and starts under
-  `/usr/bin/arch -x86_64`.
+  when needed, defaults to 600p, supports `MIXVI_RENDER_PRESET=720p`, targets
+  1080p output, and starts under `/usr/bin/arch -x86_64`.
+- `README.md`: new MIXVI overview and lineage, identifies Halfwave as the base
+  and 3r1 / Rust-Metal as donors, and has a results table to update after tests.
 - `MIXVI.md`: project goals, run instructions, evidence, and continuation rule.
 - `CONTINUE-WITH-AI.md`: this state snapshot.
 - In the game folder, `Play-VIctory-mac.sh` delegates to the tracked launcher;
@@ -42,18 +47,20 @@ before changing VIctory runtime code.
 
 `./setup.sh` is running from this checkout. Homebrew has installed `rustup`,
 `llvm`, `lld`, `mingw-w64`, `bison`, `flex`, `pkgconf` and their dependencies;
-Rust is currently downloading the Windows target standard library. Setup then
-builds x86_64 Wine. There was no GPTK `.dmg` in Downloads before setup began. If
-setup stops asking for GPTK, the user must download it from [Apple Developer
+the Rust Windows target downloaded successfully. The setup is now building
+x86_64 Wine dependencies (GMP was the latest observed step). There was no GPTK
+`.dmg` in Downloads before setup began. If setup stops asking for GPTK, the user
+must download it from [Apple Developer
 Downloads](https://developer.apple.com/download/all/?q=game%20porting%20toolkit),
 leave it in `~/Downloads`, and rerun setup. Do not start another setup while
 the existing one is active.
 
-The launcher has not been run. Confirm logs show MetalFX spatial enabled, a
-0.555556 render scale, and a source plane smaller than the drawable. Then
-capture a warm, repeatable gameplay baseline including presented FPS,
-frame-time percentiles, memory pressure, GPU/process memory, shader stalls and
-visual errors.
+The launcher has not been run. Confirm logs show MetalFX spatial enabled, the
+chosen render scale (0.555556 for 600p or 0.666667 for 720p), and a source plane
+smaller than the 1080p drawable. Run a matched warm gameplay A/B baseline and
+record the results in `README.md`: presented FPS, frame-time percentiles,
+memory pressure, GPU/process memory, shader stalls, and visual errors. Update
+the README and both continuation notes after every test.
 
 ## Optimization references
 

@@ -50,10 +50,11 @@ before changing VIctory runtime code.
 the Rust Windows target downloaded successfully, and the x86_64 GMP, Nettle,
 GnuTLS, FreeType and SDL2 libraries have been built. CrossOver Wine is now
 compiling for x86_64. There was no GPTK `.dmg` in Downloads before setup began.
-If setup stops asking for GPTK, the user must download it from [Apple Developer
-Downloads](https://developer.apple.com/download/all/?q=game%20porting%20toolkit),
-leave it in `~/Downloads`, and rerun setup. Do not start another setup while
-the existing one is active.
+The official [Apple Developer GPTK downloads page](https://developer.apple.com/download/all/?q=game%20porting%20toolkit)
+redirects to Apple Account sign-in. The user needs to finish that sign-in and
+download the GPTK `.dmg` to `~/Downloads`; do not request credentials in chat.
+Setup is still active, so do not start a second instance. When it reaches the
+GPTK step, continue it with the downloaded disk image.
 
 The launcher has not been run. Confirm logs show MetalFX spatial enabled, the
 chosen render scale (0.555556 for 600p or 0.666667 for 720p), and a source plane

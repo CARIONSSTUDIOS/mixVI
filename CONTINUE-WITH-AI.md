@@ -102,7 +102,11 @@ Mac has MinGW GCC.
 - Compare the Rust/Metal donor's published 16 GB profile on the same Mac
   under Rosetta 2. It uses a different runtime and can establish a reference
   for picture and memory without D3DMetal. Investigate Halfwave's native
-  Metal global residency set once that comparison is available.
+  Metal global residency set once that comparison is available. Its source
+  checkout at `../gta6-native-macos-metal-rust` built successfully as x86_64
+  from `d15ca7a`. The published profile started and logged menu drawing
+  with per-heap residency sets. It had reached frame 1024 at the last check.
+  The game picture and gameplay performance are pending verification.
 - `VICTORY_METALFX_OUTPUT=1920x1080` fixes the native spatial drawable at
   1080p. `VICTORY_METALFX_TRACE=1` confirmed a completed 1280×720 to
   1920×1080 MetalFX command buffer on the first frame with
@@ -111,6 +115,11 @@ Mac has MinGW GCC.
   in the world or the gameplay performance target. That run showed menu
   text and then hit GPU out of memory with 11.8 GiB allocated at the scene
   transition. It was stopped to free memory.
+- `VICTORY_METAL_SMALL_HEAPS=1` now enables smaller Metal heap pools and
+  drops empty pools. The bridge built with the change. The next MIXVI launch
+  should compare it against the same fixed-drawable 720p run. Use
+  `VICTORY_METAL_HEAP_STATS=1` on the baseline to get used and reserved
+  space for each pool when a GPU error occurs.
 - Keep captures, raw logs and generated patch lists outside Git.
 
 Record gameplay results in `README.md` when a repeatable scene is available.

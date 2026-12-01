@@ -122,6 +122,11 @@ The trace prints the input and output dimensions after the first command
 buffer that actually runs the spatial scaler completes. It verifies the
 presentation scale at that frame. Use scene captures to verify the picture.
 
+For memory diagnostics, `VICTORY_METAL_HEAP_STATS=1` logs how much space
+the native Metal heap pools use and reserve when a GPU error occurs.
+`VICTORY_METAL_SMALL_HEAPS=1` also enables smaller allocation pools and
+releases empty pools. This option is experimental and defaults to off.
+
 ## Test results
 
 Update this section and [CONTINUE-WITH-AI.md](CONTINUE-WITH-AI.md) after each

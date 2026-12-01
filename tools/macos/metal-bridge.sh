@@ -74,6 +74,8 @@ static id<MTLFence> conc_fences[2][CONC_FENCE_N];
 static id<MTLResidencySet> residency;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_dirty;
+static int small_heaps;
+static int heap_stats;
 // Metal IR (converted MTLLibrary + reflection) and MTLBinaryArchive disk cache.
 static NSString *ir_cache_dir;
 static NSString *archive_path;
@@ -1045,6 +1047,8 @@ static void os_health_init(void)
     app_nap_suppress(1);
 }
 
+static void report_heap_pool_memory(void);
+
 // GPU memory and residency summary, reported on GPU errors and refused wraps.
 static void say_memory(const char *when)
 {
@@ -1057,6 +1061,7 @@ static void say_memory(const char *when)
             " (wire_limit %.1f GiB); residency set %.1f GiB in %llu allocations; refused_wraps=%llu\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
             host_wire_limit_bytes / 1073741824.0, resident / 1073741824.0, count, refused);
+    if (heap_stats) report_heap_pool_memory();
 }
 
 static void make_resident(id<MTLAllocation> allocation)
@@ -1085,6 +1090,12 @@ static NTSTATUS init(void *p)
         }
         if (!device) {
             device = MTLCreateSystemDefaultDevice();
+            const char *heaps = getenv("VICTORY_METAL_SMALL_HEAPS");
+            const char *stats = getenv("VICTORY_METAL_HEAP_STATS");
+            small_heaps = heaps && strcmp(heaps, "1") == 0;
+            heap_stats = small_heaps || (stats && strcmp(stats, "1") == 0);
+            if (small_heaps)
+                fprintf(stderr, "victory_metal: small heaps enabled (sampled 16 MiB, targets 32 MiB, shared 64 MiB)\n");
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
             fence = [device newFence];
@@ -5998,9 +6009,8 @@ static NTSTATUS wait_serial(void *p)
     return 0;
 }
 
-// Private texture heap pools: separate long-lived render/depth targets (64 MiB
-// heaps) from streamed CPU-fed textures (32 MiB heaps) so transient loading
-// textures never pin render-target heaps and empty heaps reclaim cleanly.
+// Private texture heap pools: separate long-lived render/depth targets from
+// streamed CPU-fed textures so transient loading textures never pin target heaps.
 static NSMutableArray<id<MTLHeap>> *tex_heaps;
 static NSMutableArray<id<MTLHeap>> *rt_heaps;
 static NSMutableArray<id<MTLHeap>> *buf_heaps;
@@ -6009,6 +6019,33 @@ static os_unfair_lock buf_heap_lock = OS_UNFAIR_LOCK_INIT;
 static const NSUInteger TEX_HEAP_BYTES = 64ull << 20;
 static const NSUInteger RT_HEAP_BYTES = 64ull << 20;
 static const NSUInteger TEX_HEAP_MAX_ALLOC = 64ull << 20;
+
+struct heap_pool_usage { u64 count, size, used; };
+
+static struct heap_pool_usage heap_usage(NSArray<id<MTLHeap>> *pool)
+{
+    struct heap_pool_usage usage = { .count = pool.count };
+    for (id<MTLHeap> heap in pool) {
+        usage.size += heap.size;
+        usage.used += heap.usedSize;
+    }
+    return usage;
+}
+
+static void report_heap_pool_memory(void)
+{
+    os_unfair_lock_lock(&tex_heap_lock);
+    struct heap_pool_usage sampled = heap_usage(tex_heaps);
+    struct heap_pool_usage targets = heap_usage(rt_heaps);
+    os_unfair_lock_unlock(&tex_heap_lock);
+    os_unfair_lock_lock(&buf_heap_lock);
+    struct heap_pool_usage shared = heap_usage(buf_heaps);
+    os_unfair_lock_unlock(&buf_heap_lock);
+    fprintf(stderr, "victory_metal: heap pools, used/reserved MiB: sampled %llu/%llu (%llu), targets %llu/%llu (%llu), shared %llu/%llu (%llu)\n",
+            sampled.used >> 20, sampled.size >> 20, sampled.count,
+            targets.used >> 20, targets.size >> 20, targets.count,
+            shared.used >> 20, shared.size >> 20, shared.count);
+}
 
 static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep)
 {
@@ -6028,11 +6065,11 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
 static void prune_empty_tex_heaps(void)
 {
     os_unfair_lock_lock(&tex_heap_lock);
-    prune_heap_pool_locked(tex_heaps, 2);
-    prune_heap_pool_locked(rt_heaps, 1);
+    prune_heap_pool_locked(tex_heaps, small_heaps ? 0 : 2);
+    prune_heap_pool_locked(rt_heaps, small_heaps ? 0 : 1);
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
-    prune_heap_pool_locked(buf_heaps, 1);
+    prune_heap_pool_locked(buf_heaps, small_heaps ? 0 : 1);
     os_unfair_lock_unlock(&buf_heap_lock);
 }
 
@@ -6046,6 +6083,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
     NSMutableArray<id<MTLHeap>> *pool = is_rt ? rt_heaps : tex_heaps;
     NSUInteger heap_bytes = is_rt ? RT_HEAP_BYTES : TEX_HEAP_BYTES;
+    if (small_heaps) heap_bytes = (is_rt ? 32ull : 16ull) << 20;
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
     // First-fit from oldest heap so long-lived textures pack into early heaps
@@ -6058,7 +6096,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         }
     }
     if (!t) {
-        prune_heap_pool_locked(pool, is_rt ? 1 : 2);
+        prune_heap_pool_locked(pool, small_heaps ? 0 : (is_rt ? 1 : 2));
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
         hd.type = MTLHeapTypeAutomatic;
         hd.storageMode = MTLStorageModePrivate;
@@ -6248,11 +6286,12 @@ static NTSTATUS make_buffer(void *p)
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> b = nil;
         int pooled = 0;
-        // Suballocate 64 KiB-multiple sections up to 32 MiB from 256 MiB shared
+        // Suballocate 64 KiB-multiple sections up to 32 MiB from shared
         // heaps; verify 16 KiB page alignment required by mach_vm_remap.
+        NSUInteger heap_bytes = small_heaps ? 64ull << 20 : BUF_HEAP_BYTES;
         if (a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
             MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:a->len options:opts];
-            if (sa.size > 0 && sa.size <= BUF_HEAP_BYTES) {
+            if (sa.size > 0 && sa.size <= heap_bytes) {
                 os_unfair_lock_lock(&buf_heap_lock);
                 if (!buf_heaps) buf_heaps = [NSMutableArray new];
                 NSUInteger count = buf_heaps.count;
@@ -6268,13 +6307,13 @@ static NTSTATUS make_buffer(void *p)
                     }
                 }
                 if (!b) {
-                    prune_heap_pool_locked(buf_heaps, 1);
+                    prune_heap_pool_locked(buf_heaps, small_heaps ? 0 : 1);
                     MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
                     hd.type = MTLHeapTypeAutomatic;
                     hd.storageMode = MTLStorageModeShared;
                     hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
                     hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-                    hd.size = BUF_HEAP_BYTES;
+                    hd.size = heap_bytes;
                     id<MTLHeap> h = [device newHeapWithDescriptor:hd];
                     if (h) {
                         make_resident(h);

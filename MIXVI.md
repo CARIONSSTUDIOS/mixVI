@@ -7,6 +7,16 @@ The initial source snapshot is based on the linked Halfwave checkout at commit
 `d86782735f988a39289b1ab71d1f455adb882db8`; the private repo preserves the
 upstream license and notices.
 
+To continue from another AI or machine, authenticate that environment to the
+GitHub account and clone this private repo:
+
+```sh
+git clone MIXVI
+```
+
+Private GitHub access is not automatic for every AI product; that environment
+must be authorized to the account or use a local clone.
+
 ## Target
 
 - Run the Xbox Series game folder with the `series-s` profile.

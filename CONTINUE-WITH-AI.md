@@ -45,23 +45,23 @@ before changing VIctory runtime code.
 
 ## Setup state at last update
 
-`./setup.sh` installed the x86_64 CrossOver Wine runtime successfully. Homebrew has installed `rustup`,
-`llvm`, `lld`, `mingw-w64`, `bison`, `flex`, `pkgconf` and their dependencies;
-the Rust Windows target downloaded successfully, and the x86_64 GMP, Nettle,
-GnuTLS, FreeType and SDL2 libraries have been built. Setup stopped after Wine
-installation because GPTK is not downloaded yet.
-The official [Apple Developer GPTK downloads page](https://developer.apple.com/download/all/?q=game%20porting%20toolkit)
-redirects to Apple Account sign-in. The user needs to finish that sign-in and
-download the GPTK `.dmg` to `~/Downloads`; do not request credentials in chat.
-After the user downloads GPTK into `~/Downloads`, rerun `./setup.sh` from this
-checkout so setup can install D3DMetal and finish the runtime configuration.
+`./setup.sh` finished successfully. Homebrew installed `rustup`, `llvm`, `lld`,
+`mingw-w64`, `bison`, `flex`, `pkgconf` and their dependencies; the Rust Windows
+target and x86_64 GMP, Nettle, GnuTLS, FreeType and SDL2 libraries are ready.
+CrossOver Wine is built at `target/wine-cx/bin/wine`. The user downloaded
+`Game_Porting_Toolkit_4.0_beta_3.dmg` from Apple Developer Downloads; `hdiutil
+verify` reported a valid checksum, and setup installed its D3DMetal framework
+into `target/wine-cx/lib/external/D3DMetal.framework`. VIctory then built
+successfully. The native Metal bridge artifacts are not present yet; the
+MIXVI launcher builds them when first launched.
 
-The launcher has not been run. Confirm logs show MetalFX spatial enabled, the
-chosen render scale (0.555556 for 600p or 0.666667 for 720p), and a source plane
-smaller than the 1080p drawable. Run a matched warm gameplay A/B baseline and
-record the results in `README.md`: presented FPS, frame-time percentiles,
-memory pressure, GPU/process memory, shader stalls, and visual errors. Update
-the README and both continuation notes after every test.
+The launcher and game have not been run. There are no MIXVI gameplay tests yet.
+When a test is requested, confirm logs show Rosetta 2, MetalFX spatial enabled,
+the selected render scale (0.555556 for 600p or 0.666667 for 720p), and a source
+plane smaller than the 1080p drawable. Record matched gameplay results in
+`README.md`: presented FPS, frame-time percentiles, memory pressure,
+GPU/process memory, shader stalls, and visual errors. Update the README and
+both continuation notes after every test.
 
 ## Optimization references
 

@@ -49,8 +49,9 @@ path.
   scale, and 1080p output target.
 - **MIXVI gameplay test results: not run.** The launcher has not yet confirmed
   successful startup, actual MetalFX scaling, frame rate, or memory use.
-- The x86_64 CrossOver Wine runtime is installed. D3DMetal setup is waiting for
-  the Apple GPTK `.dmg`; see [CONTINUE-WITH-AI.md](CONTINUE-WITH-AI.md).
+- The x86_64 CrossOver Wine runtime and D3DMetal from Apple's GPTK are
+  installed, and VIctory has built successfully.
+- The native Metal bridge is built by the launcher if its artifacts are absent.
 
 ## Machine and game files
 
@@ -105,7 +106,7 @@ stalls, and visual issues. Keep failed and incomplete runs in the history too.
 
 | Date | Build / scene | Render → output | FPS / frame time | Memory / pressure | Result |
 |---|---|---|---|---|---|
-| 2026-12-01 | No MIXVI gameplay run | Not verified | Not measured | Not measured | Toolchain setup in progress |
+| 2026-12-01 | No MIXVI gameplay run | Not verified | Not measured | Not measured | Toolchain installed; runtime unverified |
 
 Do not claim the 30 FPS or roughly 10 GB unified-memory targets are met until
 repeatable, matched gameplay runs support them. Change one supported

@@ -5,6 +5,7 @@ Updated: 2026-12-01
 ## Project
 
 - Private GitHub repo: project-owner/MIXVI
+- Repo visibility: private; first source snapshot is on `main` at commit `20d29f2`.
 - Base runtime: [VIctory macOS halfwave50](https://github.com/julianships/VIctory-macOS-halfwave50)
 - User game folder: `/Volumes/KINGSTON/GTAXbox.v1.0.2.1` (keep all game files
   outside this repo)
@@ -37,10 +38,12 @@ before changing VIctory runtime code.
 
 ## Setup state at last update
 
-`./setup.sh` is running from this checkout. It is installing Homebrew
-dependencies and then builds x86_64 Wine. There was no GPTK `.dmg` in Downloads
-before setup began. If setup stops asking for GPTK, the user must download it
-from [Apple Developer Downloads](https://developer.apple.com/download/all/?q=game%20porting%20toolkit),
+`./setup.sh` is running from this checkout. Homebrew has installed `rustup`,
+`llvm`, `lld`, `mingw-w64`, `bison`, `flex`, `pkgconf` and their dependencies;
+Rust is currently downloading the Windows target standard library. Setup then
+builds x86_64 Wine. There was no GPTK `.dmg` in Downloads before setup began. If
+setup stops asking for GPTK, the user must download it from [Apple Developer
+Downloads](https://developer.apple.com/download/all/?q=game%20porting%20toolkit),
 leave it in `~/Downloads`, and rerun setup. Do not start another setup while
 the existing one is active.
 

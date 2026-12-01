@@ -47,10 +47,10 @@ before changing VIctory runtime code.
 
 `./setup.sh` is running from this checkout. Homebrew has installed `rustup`,
 `llvm`, `lld`, `mingw-w64`, `bison`, `flex`, `pkgconf` and their dependencies;
-the Rust Windows target downloaded successfully. The setup is now building
-x86_64 Wine dependencies (GMP was the latest observed step). There was no GPTK
-`.dmg` in Downloads before setup began. If setup stops asking for GPTK, the user
-must download it from [Apple Developer
+the Rust Windows target downloaded successfully, and the x86_64 GMP, Nettle,
+GnuTLS, FreeType and SDL2 libraries have been built. CrossOver Wine is now
+compiling for x86_64. There was no GPTK `.dmg` in Downloads before setup began.
+If setup stops asking for GPTK, the user must download it from [Apple Developer
 Downloads](https://developer.apple.com/download/all/?q=game%20porting%20toolkit),
 leave it in `~/Downloads`, and rerun setup. Do not start another setup while
 the existing one is active.

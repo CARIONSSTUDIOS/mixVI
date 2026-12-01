@@ -47,8 +47,9 @@ path.
 - Rosetta 2 availability has been confirmed on the development Mac.
 - A MIXVI launcher configures the Rosetta 2 path, Metal backend, 600p render
   scale, and 1080p output target.
-- **MIXVI gameplay test results: not run.** The launcher has not yet confirmed
-  successful startup, actual MetalFX scaling, frame rate, or memory use.
+- MIXVI starts under Rosetta 2 and reaches setup menus. The startup tests
+  reproduced missing letters and the user reported flashing colors and an
+  invisible intro. See the test results below.
 - The x86_64 CrossOver Wine runtime and D3DMetal from Apple's GPTK are
   installed, and VIctory has built successfully.
 - The x86_64 native Metal bridge is built. The launcher can rebuild it with
@@ -93,6 +94,16 @@ For a 720p internal render upscaled to 1080p:
 MIXVI_RENDER_PRESET=720p MIXVI_GAME_DIR="/Volumes/KINGSTON/GTAXbox.v1.0.2.1" tools/macos/play-mixvi.sh
 ```
 
+For the D3DMetal comparison path under Rosetta 2, which showed the intro and
+loading screen before the observed loading crash:
+
+```sh
+MIXVI_GPU=d3dmetal /Volumes/KINGSTON/GTAXbox.v1.0.2.1/Play-VIctory-mac.sh
+```
+
+This mode uses the game's existing upscaler as configured by Halfwave. The
+MIXVI MetalFX path is available in the default `metal` mode.
+
 The launcher forces x86_64 through `/usr/bin/arch -x86_64`, selects the Metal
 backend, and targets a 1080p presentation from 600p by default or 720p when
 selected. Check runtime output before treating any of these settings as
@@ -107,7 +118,14 @@ stalls, and visual issues. Keep failed and incomplete runs in the history too.
 
 | Date | Build / scene | Render → output | FPS / frame time | Memory / pressure | Result |
 |---|---|---|---|---|---|
-| 2026-12-01 | No MIXVI gameplay run | Not verified | Not measured | Not measured | Toolchain installed; runtime unverified |
+| 2026-12-01 | `56a4bef`, 16 GB Mac16,1, macOS 26.7.3, startup and menus | 600p configured; 1504×816 actual window drawable | About 30 presents/s in later menu samples; about 33 ms average | About 9.9 GB in macOS `top` at startup; later Metal OOM at 13.3 GiB allocated against 11.8 GiB recommended | Missing glyphs captured, intro reported invisible, and GPU work failed during the later transition |
+| 2026-12-01 | Native Metal with experimental media refresh | 600p configured | About 30 presents/s in menu samples | Metal ran out of memory near the loading transition | Matched the font atlas and nine video textures. Color blocks persisted. |
+| 2026-12-01 | D3DMetal comparison, Series S | 600p configured, 1080p presentation cap | About 30 FPS at several startup intervals | No GPU OOM recorded in this run | User saw the intro and loading screen. Rosetta 2 then aborted with `EmulateForward`. |
+
+Native Metal initialized MetalFX in spatial mode. The inspected early frames
+submitted full-size display planes into a smaller window, so those frames did
+not use MetalFX spatial upscaling. The 30 FPS gameplay and memory targets
+remain unverified.
 
 Do not claim the 30 FPS or roughly 10 GB unified-memory targets are met until
 repeatable, matched gameplay runs support them. Change one supported

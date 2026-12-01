@@ -57,13 +57,41 @@ successfully. The x86_64 native Metal bridge has also built successfully at
 `target/metal`. The launcher can rebuild it with either MinGW Clang or GCC; this
 Mac has MinGW GCC.
 
-The launcher and game have not been run. There are no MIXVI gameplay tests yet.
-When a test is requested, confirm logs show Rosetta 2, MetalFX spatial enabled,
-the selected render scale (0.555556 for 600p or 0.666667 for 720p), and a source
-plane smaller than the 1080p drawable. Record matched gameplay results in
-`README.md`: presented FPS, frame-time percentiles, memory pressure,
-GPU/process memory, shader stalls, and visual errors. Update the README and
-both continuation notes after every test.
+## Startup and rendering diagnostics
+
+- The 600p Kingston launcher reached the setup menus under Rosetta 2 with
+  MetalFX spatial initialized. At inspected startup frames the 1920×1080
+  and 3840×2160 display planes were presented into a 1504×816 drawable.
+  The spatial scaler did not run on those frames.
+- Setup screenshots show intact headings with missing letters in the smaller
+  prompts. Other captures show large blocks of color during the transition.
+  Boot/menu presentation samples near 30 FPS are separate from gameplay.
+- The native Metal path hit insufficient GPU memory during the transition.
+  The baseline logged 13.3 GiB of device allocations with an 11.8 GiB
+  recommended working set. A later run failed at lower allocations as well.
+  Wine reached 16 GB in `top` during a failing run. The Codex desktop app and
+  its renderer processes also use memory. Continue all diagnostics from the CLI.
+- The two-plane check and original resolution comparison did not produce a
+  verified intro fix. `VICTORY_METAL_MEDIA_REFRESH=1` adapts the Rust/Metal
+  donor's CPU-written texture refresh for Halfwave's upload queue. It matched
+  one font atlas and nine video planes on this Mac. The color blocks and
+  memory errors continued with the option enabled.
+- The D3DMetal comparison under Rosetta 2 showed the intro and loading screen
+  according to the user, then exited 133 with Rosetta's `EmulateForward`
+  error. The launcher selects that backend with `MIXVI_GPU=d3dmetal`.
+- Next CLI step: apply Halfwave's documented `VICTORY_PATCH_WIDE` workaround
+  from [docs/macos.md](docs/macos.md#plain-256-bit-stores-into-protected-pages-stop-rosetta-too).
+  The generator `cargo xtask wide-stores` was started against the cached main
+  image. Its local output is `../mixvi-run-logs/wide-sites.ooZ9axEi` relative
+  to this checkout. Confirm the generator completed and the list is populated,
+  then use the Wine path for the list and retry the D3DMetal run.
+- Investigate the native Metal backend's global residency set and compare
+  the same text screen and movie interval with matched input. Do not put
+  captures, raw logs or generated patch lists in Git.
+
+Record gameplay results in `README.md` when a repeatable scene is available.
+Include presented FPS, frame-time percentiles, memory pressure, GPU/process
+memory, shader stalls, and visual errors.
 
 ## Optimization references
 

@@ -22,26 +22,36 @@ fail() { printf 'play-mixvi.sh: %s\n' "$1" >&2; exit 1; }
 /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null || fail "Rosetta 2 is unavailable"
 [ -x "$WINE" ] || fail "VIctory/Wine is not built; run ./setup.sh in $ROOT"
 [ -d "$D3DMETAL" ] || fail "Apple Game Porting Toolkit is not installed in the VIctory Wine prefix; see MIXVI.md"
-[ -f "$METAL_CONVERTER" ] || fail "libmetalirconverter.dylib is missing from D3DMetal"
 
-if [ ! -f "$METAL_DLL" ] || [ ! -f "$METAL_UNIX/victory_metal.so" ]; then
-    WINDOWS_CC=$(command -v x86_64-w64-mingw32-clang || \
-        command -v x86_64-w64-mingw32-gcc || true)
-    [ -n "$WINDOWS_CC" ] || \
-        fail "MinGW x86_64 compiler is missing; finish ./setup.sh first"
-    sh "$ROOT/tools/macos/metal-bridge.sh" \
-        "$ROOT/target/metal" "$WINDOWS_CC"
-fi
+case "${MIXVI_GPU:-metal}" in
+    metal)
+        [ -f "$METAL_CONVERTER" ] || fail "libmetalirconverter.dylib is missing from D3DMetal"
 
-# The game, Wine and shader conversion path are x86_64 under Rosetta 2.
-# The native bridge calls Apple's Metal framework on the Apple Silicon GPU.
-export VICTORY_GPU=metal
-export VICTORY_METAL_DLL="Z:$(printf '%s' "$METAL_DLL" | sed 's|/|\\|g')"
-export WINEDLLPATH="$ROOT/target/metal${WINEDLLPATH:+:$WINEDLLPATH}"
-export VICTORY_MSC_LIB="$METAL_CONVERTER"
-export VICTORY_NATIVE_CLEAR_LOOPS=${VICTORY_NATIVE_CLEAR_LOOPS:-1}
-export VICTORY_NATIVE_SSE4A=${VICTORY_NATIVE_SSE4A:-1}
-export VICTORY_METALFX=${VICTORY_METALFX:-spatial}
+        if [ ! -f "$METAL_DLL" ] || [ ! -f "$METAL_UNIX/victory_metal.so" ]; then
+            WINDOWS_CC=$(command -v x86_64-w64-mingw32-clang || \
+                command -v x86_64-w64-mingw32-gcc || true)
+            [ -n "$WINDOWS_CC" ] || \
+                fail "MinGW x86_64 compiler is missing; finish ./setup.sh first"
+            sh "$ROOT/tools/macos/metal-bridge.sh" \
+                "$ROOT/target/metal" "$WINDOWS_CC"
+        fi
+
+        # The game, Wine and shader conversion path are x86_64 under Rosetta 2.
+        # The native bridge calls Apple's Metal framework on the Apple Silicon GPU.
+        export VICTORY_GPU=metal
+        export VICTORY_METAL_DLL="Z:$(printf '%s' "$METAL_DLL" | sed 's|/|\\|g')"
+        export WINEDLLPATH="$ROOT/target/metal${WINEDLLPATH:+:$WINEDLLPATH}"
+        export VICTORY_MSC_LIB="$METAL_CONVERTER"
+        export VICTORY_NATIVE_CLEAR_LOOPS=${VICTORY_NATIVE_CLEAR_LOOPS:-1}
+        export VICTORY_NATIVE_SSE4A=${VICTORY_NATIVE_SSE4A:-1}
+        export VICTORY_METALFX=${VICTORY_METALFX:-spatial}
+        ;;
+    d3dmetal)
+        export VICTORY_GPU=d3d12
+        export VICTORY_PRESENT_MAX=${VICTORY_PRESENT_MAX:-1920x1080}
+        ;;
+    *) fail "MIXVI_GPU must be metal or d3dmetal" ;;
+esac
 
 # Default 600p. Select 720p with MIXVI_RENDER_PRESET=720p for A/B runs.
 export VICTORY_OUTPUT=${VICTORY_OUTPUT:-1920x1080}

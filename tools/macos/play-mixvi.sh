@@ -5,6 +5,10 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 GAME_DIR=${MIXVI_GAME_DIR:-/Volumes/KINGSTON/GTAXbox.v1.0.2.1}
+BREW_PREFIX=/opt/homebrew
+[ -x "$BREW_PREFIX/bin/brew" ] || BREW_PREFIX=/usr/local
+PATH="$BREW_PREFIX/bin:$BREW_PREFIX/opt/rustup/bin:$PATH"
+export PATH
 GAME_EXE="$GAME_DIR/game_scarlett_master.exe"
 WINE="$ROOT/target/wine-cx/bin/wine"
 D3DMETAL="$ROOT/target/wine-cx/lib/external/D3DMetal.framework"

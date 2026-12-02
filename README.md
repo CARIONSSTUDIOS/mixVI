@@ -58,11 +58,13 @@ Paired Metal readbacks localized the diner flash to the title's color composite 
 
 `VICTORY_METAL_HISTOGRAM_SYNC=1` orders the native exposure histogram passes. The synchronized run counted all 3,864 pixels in each of 14 sampled histograms. A follow-up with this change, character texture preparation, and the writable sun mask reached frame 2101 with zero GPU errors. Its 30 desktop samples did not show a nearly full-frame flash. Uneven facial lighting and glare remain visible.
 
-The native sun-shadow pass requested shader writes to a BGR5A1 texture. The opt-in `VICTORY_METAL_WRITABLE_SUN_MASK=1` uses writable RGBA8 for that target. A Metal hardware test read back the expected color channels. The first game run reached frame 2009 with zero reported GPU errors. The opening still showed black faces and clipped highlights.
+The native sun-shadow pass writes to its BGR5A1 mask. GPU readbacks showed pixels changing immediately after each of three active cascade dispatches with both the packed mask and the optional RGBA8 backing. The runs sampled different frames, which limits the comparison to whether each backing receives writes. `VICTORY_METAL_WRITABLE_SUN_MASK=1` remains opt-in. The opening still showed dark faces and clipped highlights.
 
 An opt-in Radicle fix, `VICTORY_METAL_KEEP_LINEAR_PARENTS=1`, keeps the shared buffers behind live zero-copy textures resident. With the material and histogram fixes enabled and the sun-mask change disabled, the test reached frame 2122 on schedule with zero reported GPU errors. The equivalent run without the residency fix stalled after the frame 1918 summary. Peak sampled Metal allocation was 11,703 MiB with residency enabled. The opening still showed flashes and uneven lighting, and this one comparison leaves the cause of the intermittent stall open.
 
 With all 53 native ray-builder programs active, bright indoor flashes and uneven lighting were still visible. The prologue HDR capture shows the bright band in the scene buffer entering the title's color composite, before MetalFX. The exposure shader was already honoring the title camera's fixed exposure for those shots.
+
+A diner capture verified that three packed indirect-light inputs shared their GPU-written textures and contained lighting data. The same frame had a populated local-light tile list. This result applies to the sampled tiled lighting draw.
 
 `VICTORY_METAL_ALPHA_SOURCES=1` prepares the direct texture reads used by the sampled glass transmission and prepass shaders. All 32 declared textures in the comparison were present at full detail, versus two missing and 12 reduced in the baseline. The test reached frame 2032 and stopped on schedule. Strong glare and intermittent dark areas remain visible.
 

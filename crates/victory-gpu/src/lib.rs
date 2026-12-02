@@ -58,6 +58,9 @@ mod census_fast;
 mod census_maps;
 #[cfg(windows)]
 mod composite;
+// mac: `VICTORY_DOF_SKIP=1`, off by default.
+#[cfg(windows)]
+mod dof_skip;
 #[cfg(windows)]
 mod compute;
 pub mod console;

@@ -572,6 +572,7 @@ mod tests {
                 stage,
                 hash: "0123456789abcdef".into(),
                 full_hash: [0; 32],
+                depth_of_field: None,
                 size: 0,
                 container: Mutex::new(Vec::new()),
                 translated: OnceLock::new(),
@@ -598,6 +599,8 @@ mod tests {
             hash: "0123456789abcdef".into(),
             #[cfg(windows)]
             full_hash: [0; 32],
+            #[cfg(windows)]
+            depth_of_field: None,
             size: 0,
             container: Mutex::new(Vec::new()),
             translated: OnceLock::new(),

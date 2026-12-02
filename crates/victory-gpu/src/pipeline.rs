@@ -65,6 +65,9 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     #[cfg(windows)]
     full_hash: [u8; 32],
+    /// The title's depth-of-field compute program in this container, if any.
+    #[cfg(windows)]
+    depth_of_field: Option<&'static str>,
     /// The container's length, as logged once its bytes are gone.
     size: usize,
     /// Released after translation unless an experimental mesh/pixel pair may need it.
@@ -194,6 +197,8 @@ impl Shader {
             hash: digest.to_hex()[..16].to_owned(),
             #[cfg(windows)]
             full_hash: *digest.as_bytes(),
+            #[cfg(windows)]
+            depth_of_field: crate::dof_skip::program(bytes),
             size: bytes.len(),
             #[cfg(any(windows, test))]
             container: Mutex::new(bytes.to_vec()),
@@ -565,6 +570,7 @@ impl Shader {
             stage: self.stage,
             hash: self.hash.clone(),
             full_hash: self.full_hash,
+            depth_of_field: self.depth_of_field,
             size: self.size,
             container: Mutex::new(Vec::new()),
             spilled: OnceLock::new(),
@@ -965,6 +971,27 @@ fn skip_hashes() -> &'static [String] {
     })
 }
 
+/// Extends explicit hash skips with the title's named depth-of-field shaders
+/// when the one-frame visual workaround is requested.
+#[cfg(windows)]
+fn skip_hashes_for(shaders: &[Arc<Shader>]) -> Vec<String> {
+    let mut hashes = skip_hashes().to_vec();
+    if !crate::dof_skip::enabled() {
+        return hashes;
+    }
+    for shader in shaders.iter().filter(|shader| shader.depth_of_field.is_some()) {
+        crate::dof_skip::note_program(
+            shader.stage,
+            &shader.hash,
+            shader.depth_of_field.expect("filtered DOF shader"),
+        );
+        if !hashes.iter().any(|hash| hash == &shader.hash) {
+            hashes.push(shader.hash.clone());
+        }
+    }
+    hashes
+}
+
 /// The line logged once when `VICTORY_SKIP_PIPELINES` is set to `value` and
 /// `hashes` of its entries are shader hashes; none when it is unset or empty.
 #[cfg(any(windows, test))]
@@ -1085,7 +1112,7 @@ fn hand_out(
     let (host, threads) = match forms {
         Some(f) => (f.plain, Some(f.threads)),
         None => (
-            Arc::new(make::Pending::new(shaders.clone(), graphics, skip_hashes())),
+            Arc::new(make::Pending::new(shaders.clone(), graphics, &skip_hashes_for(&shaders))),
             None,
         ),
     };

@@ -1,4 +1,4 @@
-//! Resolve the textures the deferred character shaders name through the heap.
+//! Resolve the textures selected material shaders name through the heap.
 
 use super::{Recording, Root, This};
 use crate::descriptor::View;
@@ -8,45 +8,54 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Copy)]
 pub(super) struct MaterialLayout {
     pub(super) kind: &'static str,
-    first_index: u32,
-    pub(super) index_count: usize,
+    table_offset: u64,
+    pub(super) words: &'static [u8],
 }
 
-pub(super) fn character_material(hash: &str) -> Option<MaterialLayout> {
-    let (kind, first_index, index_count) = match hash {
-        "6695d7f5e3f6d351" => ("head", 0, 9),
-        "398971d1222d8f95" => ("skin", 0, 9),
-        "9106dcae9c22bb51" => ("eye", 0, 7),
-        "a402e650d0acbc92" => ("standard", 0, 7),
-        "dcd05f8eed112e8f" => ("cutout", 0, 7),
-        "818a9a0ec6a53abb" => ("multi-uv", 2, 1),
-        "1b76b94a7050f184" => ("sheen", 2, 1),
+const ALPHA_TABLE: u64 = 672;
+const DEFERRED_TABLE: u64 = 688;
+const NINE_WORDS: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8];
+const SEVEN_WORDS: &[u8] = &[0, 1, 2, 3, 4, 5, 6];
+
+pub(super) fn material_layout(hash: &str) -> Option<MaterialLayout> {
+    let (kind, table_offset, words): (_, _, &[u8]) = match hash {
+        "6695d7f5e3f6d351" => ("head", DEFERRED_TABLE, NINE_WORDS),
+        "398971d1222d8f95" => ("skin", DEFERRED_TABLE, NINE_WORDS),
+        "9106dcae9c22bb51" => ("eye", DEFERRED_TABLE, SEVEN_WORDS),
+        "a402e650d0acbc92" => ("standard", DEFERRED_TABLE, SEVEN_WORDS),
+        "dcd05f8eed112e8f" => ("cutout", DEFERRED_TABLE, SEVEN_WORDS),
+        "818a9a0ec6a53abb" => ("multi-uv", DEFERRED_TABLE, &[2]),
+        "1b76b94a7050f184" => ("sheen", DEFERRED_TABLE, &[2]),
+        "c720c39d47924869" => ("alpha-transmission", ALPHA_TABLE, &[0, 1, 4, 5, 6, 7, 8]),
+        "d16aa6328e7f5025" => ("alpha-prepass", ALPHA_TABLE, &[0, 1, 4, 5, 6, 8]),
         _ => return None,
     };
-    Some(MaterialLayout { kind, first_index, index_count })
+    Some(MaterialLayout { kind, table_offset, words })
 }
 
-pub(super) struct CharacterTextures {
+pub(super) struct MaterialTextures {
     pub(super) buffer: u64,
     pub(super) offset: u32,
     pub(super) indices: [u32; 9],
 }
 
 impl Recording {
-    pub(super) fn character_textures(&self, layout: MaterialLayout) -> Option<CharacterTextures> {
+    pub(super) fn material_textures(&self, layout: MaterialLayout) -> Option<MaterialTextures> {
         // The second dword of b500 is a byte offset into the material index
         // buffer in graphics root table 0. The selected words become heap
-        // indices in each of these deferred shaders.
+        // indices in the shader's corresponding texture heap.
         let offset = match self.roots[0].get(4) {
             Some(Root::Constants(values)) => values.get(1).copied().unwrap_or(0),
             _ => 0,
         };
         let &Root::Table(table) = self.roots[0].first()? else { return None };
-        let view = crate::descriptor::view(table.checked_add(688 * 4)?)?;
+        let view = crate::descriptor::view(table.checked_add(layout.table_offset * 4)?)?;
         let (buffer, len) = crate::descriptor::host::buffer_range(&view)?;
         let mut bytes = [0; 36];
-        let field = u64::from(offset) + u64::from(layout.first_index) * 4;
-        let read = &mut bytes[..layout.index_count * 4];
+        let first = usize::from(layout.words[0]);
+        let last = usize::from(*layout.words.last()?);
+        let field = u64::from(offset) + first as u64 * 4;
+        let read = &mut bytes[first * 4..(last + 1) * 4];
         if field + read.len() as u64 > len {
             return None;
         }
@@ -54,21 +63,29 @@ impl Recording {
         if !crate::host::read_into(address as *const u8, read) {
             return None;
         }
-        let indices = std::array::from_fn(|i| {
-            u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().expect("one texture index"))
-        });
-        Some(CharacterTextures { buffer, offset, indices })
+        let mut indices = [0; 9];
+        for (index, &word) in indices.iter_mut().zip(layout.words) {
+            let at = usize::from(word) * 4;
+            *index = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("one texture index"));
+        }
+        Some(MaterialTextures { buffer, offset, indices })
     }
 
-    pub(super) fn prepare_character_textures(&mut self, hash: &str) {
-        let Some(layout) = character_material(hash) else { return };
-        static ON: OnceLock<bool> = OnceLock::new();
-        if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_CHARACTER_SOURCES")) {
+    pub(super) fn prepare_material_textures(&mut self, hash: &str) {
+        let Some(layout) = material_layout(hash) else { return };
+        static CHARACTER: OnceLock<bool> = OnceLock::new();
+        static ALPHA: OnceLock<bool> = OnceLock::new();
+        let (setting, name) = if layout.table_offset == ALPHA_TABLE {
+            (&ALPHA, "VICTORY_METAL_ALPHA_SOURCES")
+        } else {
+            (&CHARACTER, "VICTORY_METAL_CHARACTER_SOURCES")
+        };
+        if !*setting.get_or_init(|| crate::switch::on(name)) {
             return;
         }
         let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
-        let Some(mut material) = self.character_textures(layout) else { return };
-        let indices = &mut material.indices[..layout.index_count];
+        let Some(mut material) = self.material_textures(layout) else { return };
+        let indices = &mut material.indices[..layout.words.len()];
         indices.sort_unstable();
 
         let mut slots = [(0, 0); 9];
@@ -108,11 +125,13 @@ impl Recording {
                 ready += 1;
             }
         }
-        static LOGGED: AtomicU64 = AtomicU64::new(0);
-        if LOGGED.fetch_add(1, Ordering::Relaxed) < 20 {
+        static LOGGED_CHARACTER: AtomicU64 = AtomicU64::new(0);
+        static LOGGED_ALPHA: AtomicU64 = AtomicU64::new(0);
+        let logged = if layout.table_offset == ALPHA_TABLE { &LOGGED_ALPHA } else { &LOGGED_CHARACTER };
+        if logged.fetch_add(1, Ordering::Relaxed) < 20 {
             tracing::info!(frame = crate::frame::current(), kind = layout.kind, ready, count,
-                material_buffer = material.buffer, material_offset = material.offset,
-                "metal character textures prepared for the draw");
+                material_buffer = material.buffer, material_offset = material.offset, setting = name,
+                "metal material textures prepared for the draw");
         }
     }
 }

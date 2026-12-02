@@ -1250,7 +1250,7 @@ impl Recording {
             }
         }
         if !compute && *visibility == Visibility::Pixel && t.heap {
-            self.prepare_character_textures(&shader.hash);
+            self.prepare_material_textures(&shader.hash);
         }
         if compute {
             self.histogram_sync(&shader.hash);

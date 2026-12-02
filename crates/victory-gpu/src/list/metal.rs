@@ -41,6 +41,8 @@ use victory_shader::native::RootType;
 
 #[path = "metal_material.rs"]
 mod material;
+#[path = "metal_probe.rs"]
+mod probe;
 
 /// Expanded vertex buffer for a rectangle-list draw with an input layout:
 /// filled at submission time via `crate::primitive::expand_rects` so updates
@@ -176,6 +178,7 @@ pub(crate) struct Segment {
     buffer_uploads: Vec<BufferUpload>,
     /// Unwrapped texture-to-buffer staging downloads copied back on completion.
     buffer_downloads: Vec<BufferDownload>,
+    target_dumps: Vec<probe::TargetDump>,
     /// `VICTORY_TEXTURE_BACK` GPU->CPU texture copy-backs tiled into title memory on completion.
     pub(crate) texbacks: Vec<Arc<crate::texback::MetalBack>>,
     /// Title memory ranges written directly on the GPU (`copy_memory`, `t2b`),
@@ -251,6 +254,7 @@ impl Segment {
     /// memory once the GPU has finished running this segment, and notifies
     /// `crate::watch` of any GPU writes into title memory.
     pub(crate) fn finish_downloads(&self) {
+        for dump in &self.target_dumps { dump.finish(); }
         for d in &self.buffer_downloads {
             if d.len > 0 {
                 let _writing = crate::watch::writing(d.dst_va as usize, d.len);
@@ -353,6 +357,10 @@ pub(crate) struct Recording {
     pending_clears: Vec<PendingClear>,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
+    pass_probe_shaders: Option<std::collections::BTreeMap<String, u32>>,
+    post_probe: Option<probe::PostDraw>,
+    sun_probe: Option<(u64, Arc<MetalTexture>)>,
+    hdr_compute_probe: Option<probe::PostDraw>,
     pass_raster: Option<(u64, u64, u64, [u32; 3], u64)>,
     pass_vp_dirty: bool,
     pass_sc_dirty: bool,
@@ -603,8 +611,11 @@ impl Recording {
     }
 
     fn end_pass(&mut self) {
-        if self.pass.take().is_some() {
+        if let Some(pass) = self.pass.take() {
             self.current.stream.end_pass();
+            self.probe_post_output();
+            self.probe_targets(pass);
+            self.pass_probe_shaders = None;
             self.reset_pass_state();
         }
     }
@@ -1254,6 +1265,7 @@ impl Recording {
         }
         if compute {
             self.histogram_sync(&shader.hash);
+            self.probe_compute_writers(shader, &translated.used);
         }
         true
     }
@@ -1545,10 +1557,16 @@ impl Recording {
             return None;
         }
         self.apply_pending_twin_uses();
+        self.probe_skin_lighting(p);
+        let post_probe = self.probe_post_inputs(p);
         if !self.pass() {
             self.stage_args = stages;
             return None;
         }
+        if post_probe.is_some() {
+            self.post_probe = post_probe;
+        }
+        self.probe_pipeline(p);
         // Prepare any expanded rectangle vertex buffers before writing into stream.
         let mut expanded_slots: Vec<(u32, Handle, u32)> = Vec::new();
         if let Some((rects, first, indexed)) = expand {
@@ -1874,8 +1892,12 @@ fn view_level_and_slice(words: &[u32; 7], depth: bool) -> (u32, u32) {
 static OUT_OF_RANGE_VIEWS: AtomicU64 = AtomicU64::new(0);
 
 fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTexture>, (u32, u32), u32, u64)> {
-    let t = crate::metal::texture::texture(r.resource)?;
     let (_, words) = r.key();
+    attachment_from(r.resource, words, depth)
+}
+
+fn attachment_from(resource: This, words: [u32; 7], depth: bool) -> Option<(Attachment, Arc<MetalTexture>, (u32, u32), u32, u64)> {
+    let t = crate::metal::texture::texture(resource)?;
     let (described, format) = (words[0] != 0, words[1]);
     // Probe level first so 3D depth-plane count uses that mip's depth.
     let (level_probe, _, _) = view_subresources(&words, depth, 1);
@@ -2341,6 +2363,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.apply_pending_twin_uses();
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
+        r.probe_after_dispatch();
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
         r.ambient(p);
@@ -2753,6 +2776,7 @@ impl Recording {
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
+            self.probe_after_dispatch();
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
             self.ambient(p);

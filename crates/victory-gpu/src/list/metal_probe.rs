@@ -1,0 +1,958 @@
+//! Native material and lighting diagnostics. Readbacks belong in the
+//! external folder named by VICTORY_METAL_PROBE_DIR.
+
+use super::{Recording, Root, This};
+use crate::metal::format::mtl;
+use crate::metal::{SharedBuffer, texture::MetalTexture};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use victory_shader::{
+    emit::root::Visibility,
+    native::{ResourceType, RootType, UsedResource},
+};
+
+const SKIN_ATLAS: (u8, u32) = (0, 968);
+const ATLAS_SHAPES: [[u32; 3]; 2] = [[6384, 75, 1], [7680, 90, 1]];
+const TILE_LIST_SHAPES: [[u32; 3]; 2] = [[134, 75, 13], [160, 90, 13]];
+
+fn shape(texture: &MetalTexture) -> [u32; 3] {
+    [texture.width, texture.height, texture.depth_or_layers]
+}
+
+fn trace_hdr(frame: u64) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_HDR"))
+        && settings().is_some_and(|(at, _)| at.frame() == Some(frame))
+}
+
+fn is_hdr_scene_target(texture: &MetalTexture) -> bool {
+    matches!(
+        texture.format,
+        mtl::RGBA16_FLOAT | mtl::RG11B10_FLOAT | mtl::RGB9E5_FLOAT
+    ) && matches!(
+        shape(texture),
+        [533, 300, 1] | [640, 360, 1] | [1066, 600, 1] | [1280, 720, 1]
+    )
+}
+
+fn skin_shader(
+    pipeline: &crate::pipeline::metal::MetalPipeline,
+) -> Option<&crate::pipeline::Shader> {
+    pipeline.stages.iter().find_map(|(shader, stage)| {
+        (*stage == Visibility::Pixel
+            && matches!(
+                shader.hash.as_str(),
+                "355dc0e2e6c6be4e" | "ceb1dd7abc4d2de3" | "677ea27c05f1a634" | "5a53c4e2b9144bea"
+            ))
+        .then_some(shader.as_ref())
+    })
+}
+
+fn reflected_srv(shader: &crate::pipeline::Shader, (slot, offset): (u8, u32)) -> bool {
+    shader.translated().is_some_and(|translated| {
+        translated.used.iter().any(|u| {
+            u.kind == ResourceType::Srv
+                && u.root == RootType::Table
+                && (u.slot, u.table_offset_dwords) == (slot, offset)
+        })
+    })
+}
+
+#[derive(Clone, Copy)]
+enum ProbeAt {
+    Absolute(u64),
+    AfterComposite(u64),
+}
+
+impl ProbeAt {
+    fn frame(self) -> Option<u64> {
+        match self {
+            Self::Absolute(frame) => Some(frame),
+            Self::AfterComposite(offset) => post_anchor()?.checked_add(offset),
+        }
+    }
+}
+
+fn settings() -> Option<&'static (ProbeAt, PathBuf)> {
+    static SETTINGS: OnceLock<Option<(ProbeAt, PathBuf)>> = OnceLock::new();
+    SETTINGS
+        .get_or_init(|| {
+            let folder = PathBuf::from(std::env::var_os("VICTORY_METAL_PROBE_DIR")?);
+            if !folder.is_absolute() {
+                return None;
+            }
+            let value = std::env::var("VICTORY_METAL_PROBE_FRAME").ok()?;
+            let at = if let Some(offset) = value.strip_prefix('+') {
+                ProbeAt::AfterComposite(offset.parse().ok()?)
+            } else {
+                let frame = value.parse().ok()?;
+                if frame == 0 {
+                    return None;
+                }
+                ProbeAt::Absolute(frame)
+            };
+            Some((at, folder))
+        })
+        .as_ref()
+}
+
+pub(super) struct TargetDump {
+    buffer: SharedBuffer,
+    len: usize,
+    path: PathBuf,
+    saved: AtomicBool,
+    _texture: Option<Arc<MetalTexture>>,
+}
+
+pub(super) struct PostDraw {
+    frame: u64,
+    stage: &'static str,
+    target: Arc<MetalTexture>,
+    level: u32,
+}
+
+fn post_folder() -> Option<&'static PathBuf> {
+    static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FOLDER
+        .get_or_init(|| {
+            let folder = PathBuf::from(std::env::var_os("VICTORY_METAL_POST_PROBE_DIR")?);
+            folder.is_absolute().then_some(folder)
+        })
+        .as_ref()
+}
+
+struct PostFrames {
+    first: Option<u64>,
+    captured: [u32; 6],
+}
+
+static POST_FRAMES: Mutex<PostFrames> = Mutex::new(PostFrames {
+    first: None,
+    captured: [0; 6],
+});
+
+fn post_anchor() -> Option<u64> {
+    POST_FRAMES.lock().unwrap_or_else(|e| e.into_inner()).first
+}
+
+fn post_sample(first: Option<u64>, frame: u64) -> Option<u32> {
+    let relative = frame.checked_sub(first?)?;
+    (relative <= 256 && relative % 16 == 0).then(|| 1 << (relative / 16))
+}
+
+fn post_capture(stage: &'static str, frame: u64) -> bool {
+    let mut frames = POST_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let state = match stage {
+        "exposure" => 0,
+        "composite" => 1,
+        "lighting" => 2,
+        "luminance-reduce" => 3,
+        "histogram-reduce" => 4,
+        "histogram-build" => 5,
+        _ => return false,
+    };
+    if stage == "composite" && frames.first.is_none() {
+        frames.first = Some(frame);
+        tracing::info!(
+            frame,
+            "metal post probe anchored on first full-size composite"
+        );
+    }
+    let Some(bit) = post_sample(frames.first, frame) else {
+        return false;
+    };
+    if frames.captured[state] & bit != 0 {
+        return false;
+    }
+    frames.captured[state] |= bit;
+    true
+}
+
+fn bake_capture() -> bool {
+    static BAKES: AtomicU64 = AtomicU64::new(0);
+    BAKES
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < 2).then_some(count + 1)
+        })
+        .is_ok()
+}
+
+impl TargetDump {
+    pub(super) fn finish(&self) {
+        if self.saved.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // The segment has completed, and owns the shared buffer until Drop.
+        let bytes = unsafe { std::slice::from_raw_parts(self.buffer.cpu as *const u8, self.len) };
+        match std::fs::write(&self.path, bytes) {
+            Ok(()) => {
+                tracing::info!(path = %self.path.display(), bytes = self.len, "metal target probe saved")
+            }
+            Err(error) => tracing::warn!(%error, "metal target probe write failed"),
+        }
+    }
+}
+
+impl Drop for TargetDump {
+    fn drop(&mut self) {
+        if let Some(m) = crate::metal::metal() {
+            m.release(self.buffer.handle);
+        }
+    }
+}
+
+impl Recording {
+    /// Identify the compute stages preparing these inputs by their bound UAVs.
+    pub(super) fn probe_compute_writers(
+        &mut self,
+        shader: &crate::pipeline::Shader,
+        used: &[UsedResource],
+    ) {
+        self.sun_probe = None;
+        self.hdr_compute_probe = None;
+        let (skin, post) = (settings(), post_folder());
+        if skin.is_none() && post.is_none() {
+            return;
+        }
+        let frame = crate::frame::current();
+        let skin = skin.is_some_and(|(asked, _)| asked.frame() == Some(frame));
+        let post = post.is_some() && post_sample(post_anchor(), frame).is_some();
+        let hdr = trace_hdr(frame);
+        if !skin && !post {
+            return;
+        }
+        let Some((start, end, step, heap)) = self.heap_spans[0] else {
+            return;
+        };
+        if post && shader.hash == "214cae4f6e1ef745" && post_capture("histogram-build", frame) {
+            self.probe_histogram_builder(frame);
+        }
+        for u in used
+            .iter()
+            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+        {
+            let Some(Root::Table(table)) = self.roots[1].get(usize::from(u.slot)) else {
+                continue;
+            };
+            let at = table + u64::from(u.table_offset_dwords) * 4;
+            if !(start..end).contains(&at) {
+                continue;
+            }
+            let Some(texture) = heap.tex_at(((at - start) / step) as u32) else {
+                continue;
+            };
+            let actual = shape(&texture);
+            if hdr && is_hdr_scene_target(&texture) {
+                tracing::info!(frame, hash = %shader.hash, ?actual, handle = texture.handle,
+                    slot = u.slot, offset = u.table_offset_dwords, format = texture.format,
+                    "metal HDR scene compute writer");
+                self.probe_hdr_compute(frame, shader, used, (u.slot, u.table_offset_dwords), &texture);
+            }
+            if skin
+                && texture.format == mtl::R32_UINT
+                && (ATLAS_SHAPES.contains(&actual) || TILE_LIST_SHAPES.contains(&actual))
+            {
+                tracing::info!(frame, hash = %shader.hash, ?actual, handle = texture.handle,
+                    slot = u.slot, offset = u.table_offset_dwords, "metal skin probe producer UAV");
+            }
+            if (skin || post)
+                && (texture.format == mtl::BGR5A1_UNORM || texture.expanded_packed_color())
+                && matches!(shader.hash.as_str(), "f133e35efed2a48a" | "ce79e9eba7ae0348")
+            {
+                static SUN_CAPTURED: AtomicBool = AtomicBool::new(false);
+                if !SUN_CAPTURED.swap(true, Ordering::AcqRel) {
+                    tracing::info!(frame, hash = %shader.hash, handle = texture.handle,
+                        format = texture.format, usage = texture.usage, "metal sun mask probe before cascade write");
+                    self.probe_post_image(frame, "sun-mask", "before-cascade", texture.clone(), 0);
+                    self.sun_probe = Some((frame, texture.clone()));
+                }
+            }
+            if texture.usage & 2 == 0
+                && matches!(texture.format, mtl::BGR5A1_UNORM | mtl::ABGR4_UNORM)
+            {
+                static PACKED: Mutex<BTreeSet<(u64, String)>> = Mutex::new(BTreeSet::new());
+                let mut seen = PACKED.lock().unwrap_or_else(|e| e.into_inner());
+                if seen.len() < 32 && seen.insert((texture.handle, shader.hash.clone())) {
+                    tracing::info!(frame, hash = %shader.hash, ?actual, handle = texture.handle,
+                        slot = u.slot, offset = u.table_offset_dwords, format = texture.format,
+                        "metal packed UAV probe: bound texture lacks shader-write usage");
+                }
+            }
+            if post && texture.format == mtl::RGBA32_FLOAT && matches!(actual, [1 | 5, 1, 1]) {
+                tracing::info!(frame, hash = %shader.hash, ?actual, handle = texture.handle,
+                    slot = u.slot, offset = u.table_offset_dwords, "metal post probe producer UAV");
+                if actual == [5, 1, 1] && shader.hash == "92298455bb30ed0e"
+                    && post_capture("luminance-reduce", frame)
+                {
+                    self.probe_luminance_inputs(frame);
+                }
+                if actual == [1, 1, 1] && shader.hash == "e622b718b6d9b057"
+                    && post_capture("histogram-reduce", frame)
+                {
+                    self.probe_histogram_inputs(frame);
+                }
+            }
+        }
+    }
+
+    fn probe_hdr_compute(
+        &mut self,
+        frame: u64,
+        shader: &crate::pipeline::Shader,
+        used: &[UsedResource],
+        binding: (u8, u32),
+        texture: &Arc<MetalTexture>,
+    ) {
+        let stage = match (shader.hash.as_str(), binding) {
+            ("577248728544d74b", (1, 48)) => "scattering",
+            ("731a39171b568298", (1, 96)) => "heat-haze",
+            ("df11dcd012cd7382", (1, 160)) => "taa-resolve",
+            ("348e1e8c414c7eca", (1, 72)) => "sky-main",
+            _ => return,
+        };
+        static CAPTURED: Mutex<BTreeSet<&str>> = Mutex::new(BTreeSet::new());
+        if post_folder().is_none() || !CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).insert(stage) {
+            return;
+        }
+        self.probe_post_image(frame, stage, "before", texture.clone(), 0);
+        if stage == "taa-resolve" {
+            for u in used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table) {
+                let Some((resource, desc)) = self.probe_srv_record(1, (u.slot, u.table_offset_dwords)) else {
+                    continue;
+                };
+                let (format, level) = desc.map_or((0, 0), |d| (d[0], d[4]));
+                let Some(input) = crate::metal::texture::texture_as(resource, format) else { continue };
+                if !is_hdr_scene_target(&input) || level >= input.mips {
+                    continue;
+                }
+                tracing::info!(frame, stage, slot = u.slot, offset = u.table_offset_dwords,
+                    handle = input.handle, format = input.format, "metal HDR scene compute input");
+                self.probe_post_image(frame, stage, &format!("input-{}-{}", u.slot, u.table_offset_dwords), input, level);
+            }
+        }
+        self.hdr_compute_probe = Some(PostDraw { frame, stage, target: texture.clone(), level: 0 });
+    }
+
+    fn probe_srv_record(
+        &self,
+        roots: usize,
+        (slot, offset): (u8, u32),
+    ) -> Option<(This, Option<[u32; 10]>)> {
+        let Root::Table(table) = self.roots[roots].get(usize::from(slot))? else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+        let placed = crate::descriptor::host::placed_texture(&view);
+        let &crate::descriptor::View::Shader(resource, desc) = placed.as_ref().unwrap_or(&view)
+        else {
+            return None;
+        };
+        Some((resource as This, desc))
+    }
+
+    fn probe_srv(&self, binding: (u8, u32)) -> Option<Arc<MetalTexture>> {
+        crate::metal::texture::texture(self.probe_srv_record(0, binding)?.0)
+    }
+
+    fn probe_post_constants(
+        &self,
+        frame: u64,
+        stage: &str,
+        roots: usize,
+        (slot, offset): (u8, u32),
+    ) {
+        let Some(folder) = post_folder() else { return };
+        let Some(Root::Table(table)) = self.roots[roots].get(usize::from(slot)) else {
+            return;
+        };
+        let Some(pin) = crate::descriptor::view(table + u64::from(offset) * 4) else {
+            return;
+        };
+        let crate::descriptor::View::Constant(address, size) = *pin else {
+            return;
+        };
+        let mut bytes = vec![0; size.min(2048) as usize];
+        if !bytes.is_empty() && crate::host::read_into(address as *const u8, &mut bytes) {
+            let _ = std::fs::write(
+                folder.join(format!("constants-{stage}-frame{frame}.bin")),
+                bytes,
+            );
+        }
+    }
+
+    fn probe_luminance_inputs(&mut self, frame: u64) {
+        self.probe_post_constants(frame, "luminance-reduce", 1, (1, 80));
+        // The final reducer reads per-tile extrema from this descriptor.
+        let Some((resource, desc)) = self.probe_srv_record(1, (1, 8)) else {
+            return;
+        };
+        let (format, level) = desc.map_or((0, 0), |d| (d[0], d[4]));
+        let Some(texture) = crate::metal::texture::texture_as(resource, format) else {
+            return;
+        };
+        if texture.width <= 128
+            && texture.height <= 128
+            && level < texture.mips
+            && texture.title_mips() == texture.mips
+        {
+            self.probe_post_image(frame, "luminance-reduce", "input-extrema", texture, level);
+        }
+    }
+
+    fn probe_histogram_inputs(&mut self, frame: u64) {
+        let Some(folder) = post_folder() else { return };
+        let Some(&Root::Table(table)) = self.roots[1].get(1) else { return };
+        self.probe_post_constants(frame, "histogram-reduce", 1, (1, 40));
+        // Each thread reads one of the 256 typed buckets in both input buffers.
+        for offset in [8, 24] {
+            let Some(view) = crate::descriptor::view(table + offset * 4) else { continue };
+            let Some((address, len)) = crate::descriptor::host::buffer_range(&view) else { continue };
+            tracing::info!(frame, offset, address, len, "metal histogram reducer buffer");
+            let len = len.min(1024);
+            if len == 0 { continue; }
+            let Some(place) = self.translate_cached(address, len) else { continue };
+            if (place.left as u64) < len { continue; }
+            let Some(buffer) = crate::metal::metal().and_then(|m| m.new_buffer(len as usize)) else { continue };
+            self.current.stream.barrier();
+            self.current.stream.copy((place.handle, place.offset), (buffer.handle, 0), len);
+            self.current.stream.barrier();
+            self.current.target_dumps.push(TargetDump {
+                buffer,
+                len: len as usize,
+                path: folder.join(format!("histogram-buckets{offset}-frame{frame}.bin")),
+                saved: AtomicBool::new(false),
+                _texture: None,
+            });
+        }
+    }
+
+    fn probe_histogram_builder(&mut self, frame: u64) {
+        let Some(&Root::Table(table)) = self.roots[1].get(1) else { return };
+        self.probe_post_constants(frame, "histogram-build", 1, (1, 48));
+        for offset in [32, 40] {
+            let Some(view) = crate::descriptor::view(table + offset * 4) else { continue };
+            let Some((address, len)) = crate::descriptor::host::buffer_range(&view) else { continue };
+            tracing::info!(frame, offset, address, len, "metal histogram builder buffer");
+        }
+        static CAPTURE_INPUTS: OnceLock<bool> = OnceLock::new();
+        if !*CAPTURE_INPUTS.get_or_init(|| crate::switch::on("VICTORY_METAL_HISTOGRAM_INPUTS")) {
+            return;
+        }
+        for (offset, name) in [(8, "scene"), (16, "depth"), (24, "weights")] {
+            let Some((resource, desc)) = self.probe_srv_record(1, (1, offset)) else { continue };
+            let (format, level) = desc.map_or((0, 0), |d| (d[0], d[4]));
+            let Some(texture) = crate::metal::texture::texture_as(resource, format) else { continue };
+            tracing::info!(frame, offset, name, shape = ?shape(&texture), format = texture.format,
+                level, handle = texture.handle, "metal histogram source image");
+            if level < texture.mips
+                && texture.title_mips() == texture.mips
+                && (texture.width >> level) <= 320
+                && (texture.height >> level) <= 256
+            {
+                self.probe_post_image(frame, "histogram-build", name, texture, level);
+            }
+        }
+    }
+
+    pub(super) fn probe_after_dispatch(&mut self) {
+        if let Some((frame, texture)) = self.sun_probe.take() {
+            self.probe_post_image(frame, "sun-mask", "after-cascade", texture, 0);
+        }
+        if let Some(mark) = self.hdr_compute_probe.take() {
+            self.probe_post_image(mark.frame, mark.stage, "after", mark.target, mark.level);
+        }
+    }
+
+    /// Capture the inputs and output of the selected lighting and post passes.
+    pub(super) fn probe_post_inputs(
+        &mut self,
+        pipeline: &crate::pipeline::metal::MetalPipeline,
+    ) -> Option<PostDraw> {
+        let folder = post_folder()?;
+        let (shader, _) = pipeline
+            .stages
+            .iter()
+            .find(|(_, stage)| *stage == Visibility::Pixel)?;
+        let frame = crate::frame::current();
+        let (stage, inputs): (_, &[(u32, &str)]) = match shader.hash.as_str() {
+            crate::exposure_rate::PROGRAM => {
+                ("exposure", &[(8, "input-luma"), (16, "input-history")])
+            }
+            "7c649c422f6208e4" | "21da915f3071c7a5" => {
+                ("composite", &[(304, "input-scene"), (32, "input-exposure")])
+            }
+            "6318f669e4f17d65" | "5970ee6dbc47ec61" => (
+                "composite",
+                &[
+                    (304, "input-scene"),
+                    (80, "input-layer"),
+                    (32, "input-exposure"),
+                ],
+            ),
+            "c0a7fe77b1862e10" => ("skin-bake", &[]),
+            "813a7ead7f09ebd7" if trace_hdr(frame) => ("scene-blit", &[]),
+            "f79e8a2e8c379374" if trace_hdr(frame) => ("hair-copy", &[]),
+            "c720c39d47924869" if trace_hdr(frame) => ("alpha-transmission", &[]),
+            "456f02b52910aabc" if trace_hdr(frame) => ("optical-composite", &[]),
+            "758649b5598455c8" if trace_hdr(frame) => ("sun-scattering", &[]),
+            "1af4a50c7fb40c97" if trace_hdr(frame) => ("translucent-material", &[]),
+            _ if skin_shader(pipeline).is_some()
+                && settings().is_some_and(|(at, _)| at.frame() == Some(frame)) =>
+            {
+                ("lighting", &[])
+            }
+            _ => return None,
+        };
+        let (target, texture, (w, h), count, _) =
+            super::attachment(self.colors.first()?.as_ref()?, false)?;
+        if count != 1
+            || texture.samples != 1
+            || target.slice != 0
+            || (matches!(stage, "composite" | "lighting") && (w < 512 || h < 256))
+            || (stage == "exposure" && (w > 16 || h > 16))
+        {
+            return None;
+        }
+        let hdr = matches!(stage, "scene-blit" | "hair-copy" | "alpha-transmission" | "optical-composite"
+            | "sun-scattering" | "translucent-material");
+        let capture = if stage == "skin-bake" {
+            bake_capture()
+        } else if hdr {
+            static CAPTURED: Mutex<BTreeSet<&str>> = Mutex::new(BTreeSet::new());
+            is_hdr_scene_target(&texture) && CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).insert(stage)
+        } else {
+            post_capture(stage, frame)
+        };
+        if !capture || std::fs::create_dir_all(folder).is_err() {
+            return None;
+        }
+        let mark = PostDraw {
+            frame,
+            stage,
+            target: texture.clone(),
+            level: u32::from(target.level),
+        };
+        let exposure_step =
+            (stage == "exposure").then(|| f32::from_bits(crate::exposure_rate::step_bits()));
+        tracing::info!(frame, stage, hash = %shader.hash, output = texture.handle, w, h, ?exposure_step, "metal post probe draw");
+        if !inputs.is_empty() {
+            self.end_pass();
+        }
+        if hdr {
+            self.end_pass();
+            self.probe_post_image(frame, stage, "before", mark.target.clone(), mark.level);
+            let offsets: &[(u8, u32)] = match stage {
+                "scene-blit" => &[(0, 0)],
+                "hair-copy" => &[(0, 16)],
+                "optical-composite" => &[(1, 16), (1, 24), (1, 40)],
+                _ => &[],
+            };
+            for &(slot, offset) in offsets {
+                let Some((resource, desc)) = self.probe_srv_record(0, (slot, offset)) else { continue };
+                let (format, level) = desc.map_or((0, 0), |words| (words[0], words[4]));
+                let Some(source) = crate::metal::texture::texture_as(resource, format) else { continue };
+                tracing::info!(frame, stage, slot, offset, handle = source.handle, level, format = source.format,
+                    "metal HDR scene draw source");
+                self.probe_post_image(frame, stage, &format!("input-{slot}-{offset}"), source, level);
+            }
+        }
+        if stage == "composite" {
+            self.probe_post_constants(frame, stage, 0, (1, 336));
+        } else if stage == "exposure" {
+            self.probe_post_constants(frame, stage, 0, (1, 40));
+        }
+        for &(offset, name) in inputs {
+            if !reflected_srv(shader, (1, offset)) {
+                continue;
+            }
+            let Some((resource, desc)) = self.probe_srv_record(0, (1, offset)) else {
+                continue;
+            };
+            let (format, level) = desc.map_or((0, 0), |d| (d[0], d[4]));
+            let Some(input) = crate::metal::texture::texture_as(resource, format) else {
+                continue;
+            };
+            if level >= input.mips
+                || input.title_mips() != input.mips
+                || input.handle == texture.handle
+            {
+                continue;
+            }
+            tracing::info!(
+                frame,
+                stage,
+                name,
+                offset,
+                handle = input.handle,
+                level,
+                "metal post probe input"
+            );
+            self.probe_post_image(frame, stage, name, input, level);
+        }
+        Some(mark)
+    }
+
+    pub(super) fn probe_post_output(&mut self) {
+        let Some(mark) = self.post_probe.take() else {
+            return;
+        };
+        self.probe_post_image(mark.frame, mark.stage, "output", mark.target, mark.level);
+    }
+
+    fn probe_post_image(
+        &mut self,
+        frame: u64,
+        stage: &str,
+        name: &str,
+        texture: Arc<MetalTexture>,
+        level: u32,
+    ) {
+        use crate::metal::texture::kind;
+        if texture.samples != 1 || !matches!(texture.kind, kind::ONE | kind::TWO) {
+            return;
+        }
+        let element = match texture.format {
+            mtl::R16_FLOAT | mtl::BGR5A1_UNORM => 2,
+            mtl::R32_FLOAT
+            | mtl::RG16_FLOAT
+            | mtl::RG11B10_FLOAT
+            | mtl::RGB9E5_FLOAT
+            | mtl::RGBA8_UNORM
+            | mtl::RGBA8_UNORM_SRGB
+            | mtl::BGRA8_UNORM
+            | mtl::BGRA8_UNORM_SRGB
+            | mtl::RGB10A2_UNORM => 4,
+            mtl::RG32_FLOAT | mtl::RGBA16_FLOAT | mtl::RGBA16_UNORM => 8,
+            mtl::RGBA32_FLOAT => 16,
+            _ => return,
+        };
+        let [w, h] = [texture.width, texture.height].map(|n| (n >> level).max(1));
+        let row = (u64::from(w) * element).next_multiple_of(256);
+        let len = row * u64::from(h);
+        static BYTES: AtomicU64 = AtomicU64::new(0);
+        if len > 8 << 20
+            || BYTES
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    (used.saturating_add(len) <= 160 << 20).then_some(used + len)
+                })
+                .is_err()
+        {
+            return;
+        }
+        let Some(buffer) = crate::metal::metal().and_then(|m| m.new_buffer(len as usize)) else {
+            return;
+        };
+        let Some(folder) = post_folder() else { return };
+        self.current.stream.barrier();
+        self.current.stream.download(
+            texture.handle,
+            level,
+            0,
+            [0; 3],
+            [w, h, 1],
+            buffer.handle,
+            0,
+            row,
+            len,
+        );
+        self.current.stream.barrier();
+        let path = folder.join(format!(
+            "post-{stage}-{name}-frame{frame}-w{w}-h{h}-f{}-row{row}.bin",
+            texture.format
+        ));
+        self.current.target_dumps.push(TargetDump {
+            buffer,
+            len: len as usize,
+            path,
+            saved: AtomicBool::new(false),
+            _texture: Some(texture),
+        });
+    }
+
+    /// Reads the shadow atlas and tile list before the draw that samples them. Capture only
+    /// the exact tiled subsurface-lighting variants and the Series S resources.
+    pub(super) fn probe_skin_lighting(&mut self, pipeline: &crate::pipeline::metal::MetalPipeline) {
+        let Some((first_frame, folder)) = settings() else {
+            return;
+        };
+        let Some(first_frame) = first_frame.frame() else {
+            return;
+        };
+        let frame = crate::frame::current();
+        if frame < first_frame || frame > first_frame.saturating_add(64) {
+            return;
+        }
+        let Some(shader) = skin_shader(pipeline) else {
+            return;
+        };
+        static CAPTURED: AtomicBool = AtomicBool::new(false);
+        if CAPTURED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let inputs = [
+            ("atlas", SKIN_ATLAS, ATLAS_SHAPES),
+            ("layers", (1, 80), TILE_LIST_SHAPES),
+        ];
+        for (name, binding @ (slot, offset), shapes) in inputs {
+            if !reflected_srv(shader, binding) {
+                tracing::info!(frame, hash = %shader.hash, name, slot, offset, "metal skin probe binding missing from reflection");
+                continue;
+            }
+            let Some(texture) = self.probe_srv(binding) else {
+                tracing::info!(frame, hash = %shader.hash, name, slot, offset, "metal skin probe has no native texture");
+                continue;
+            };
+            let actual = shape(&texture);
+            tracing::info!(frame, hash = %shader.hash, name, ?actual, kind = texture.kind,
+                format = texture.format, usage = texture.usage, handle = texture.handle,
+                "metal skin probe input");
+            use crate::metal::texture::kind;
+            let kind_ok = if actual[2] == 1 {
+                texture.kind == kind::TWO
+            } else {
+                matches!(texture.kind, kind::TWO_ARRAY | kind::THREE)
+            };
+            if !shapes.contains(&actual)
+                || texture.format != mtl::R32_UINT
+                || texture.samples != 1
+                || !kind_ok
+            {
+                continue;
+            }
+            if std::fs::create_dir_all(folder).is_err() {
+                return;
+            }
+            self.end_pass();
+            let [width, height, layers] = actual;
+            let row = (u64::from(width) * 4).next_multiple_of(256);
+            let image = row * u64::from(height);
+            let len = image * u64::from(layers);
+            let Some(buffer) = crate::metal::metal().and_then(|m| m.new_buffer(len as usize))
+            else {
+                continue;
+            };
+            self.current.stream.barrier();
+            for layer in 0..layers {
+                let (slice, z) = if texture.kind == kind::THREE {
+                    (0, layer)
+                } else {
+                    (layer, 0)
+                };
+                self.current.stream.download(
+                    texture.handle,
+                    0,
+                    slice,
+                    [0, 0, z],
+                    [width, height, 1],
+                    buffer.handle,
+                    u64::from(layer) * image,
+                    row,
+                    image,
+                );
+            }
+            self.current.stream.barrier();
+            let path = folder.join(format!(
+                "skin-{name}-frame{frame}-w{width}-h{height}-n{layers}-row{row}.bin"
+            ));
+            self.current.target_dumps.push(TargetDump {
+                buffer,
+                len: len as usize,
+                path,
+                saved: AtomicBool::new(false),
+                _texture: Some(texture),
+            });
+        }
+    }
+
+    pub(super) fn probe_pipeline(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        let Some((asked, _)) = settings() else { return };
+        let Some(asked) = asked.frame() else { return };
+        let frame = crate::frame::current();
+        if frame < asked || frame > asked.saturating_add(1) {
+            return;
+        }
+        if let Some((shader, _)) = p.stages.iter().find(|(_, stage)| *stage == Visibility::Pixel) {
+            if frame == asked {
+                self.probe_material_draw(frame, shader);
+                if trace_hdr(frame) {
+                    for target in self.colors.iter().flatten() {
+                        let Some((target, texture, (w, h), _, format)) = super::attachment(target, false) else {
+                            continue;
+                        };
+                        if is_hdr_scene_target(&texture) {
+                            tracing::info!(frame, hash = %shader.hash, handle = texture.handle,
+                                level = target.level, slice = target.slice, w, h, format,
+                                "metal HDR scene draw writer");
+                        }
+                    }
+                }
+            }
+            let counts = self.pass_probe_shaders.get_or_insert_with(Default::default);
+            if let Some(count) = counts.get_mut(shader.hash.as_str()) {
+                *count += 1;
+            } else if counts.len() < 512 {
+                counts.insert(shader.hash.clone(), 1);
+            }
+        }
+    }
+
+    fn probe_material_draw(&self, frame: u64, shader: &crate::pipeline::Shader) {
+        if let Some(layout) = super::material::material_layout(&shader.hash) {
+            self.probe_ped_sources(frame, layout);
+        }
+        let Some(target) = self.colors.first().and_then(Option::as_ref) else {
+            return;
+        };
+        let Some((_, texture, (width, height), _, format)) = super::attachment(target, false) else {
+            return;
+        };
+        if width < 512 || height < 256 || format != mtl::RGBA8_UNORM_SRGB {
+            return;
+        }
+        static SEEN: Mutex<BTreeSet<(u64, String)>> = Mutex::new(BTreeSet::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= 1024 || !seen.insert((texture.handle, shader.hash.clone())) {
+            return;
+        }
+        tracing::info!(frame, target = texture.handle, colors = self.colors.len(),
+            hash = %shader.hash, "metal material probe draw");
+    }
+
+    fn probe_ped_sources(&self, frame: u64, layout: super::material::MaterialLayout) {
+        let Some(material) = self.material_textures(layout) else { return };
+        let kind = layout.kind;
+        let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
+        static SEEN: Mutex<BTreeSet<(&str, u64, u32)>> = Mutex::new(BTreeSet::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= 64 || !seen.insert((kind, material.buffer, material.offset)) {
+            return;
+        }
+        let sources = material.indices[..layout.words.len()].iter().map(|&index| {
+            let handle = start.saturating_add(u64::from(index).saturating_mul(step));
+            let declared_memory = (handle < end).then(|| {
+                let (region_end, readable) = crate::host::source_region(handle as usize);
+                (readable && handle as usize + 12 <= region_end).then(|| crate::descriptor::view(handle)).flatten()
+            }).flatten()
+                .and_then(|view| {
+                    let placed = crate::descriptor::host::placed_texture(&view);
+                    let &crate::descriptor::View::Shader(resource, _) = placed.as_ref().unwrap_or(&view) else { return None };
+                    crate::resource::texture_memory(resource as This).map(|(memory, _)| memory as usize)
+                });
+            let native = (handle < end).then(|| heap.tex_at(index)).flatten().map(|texture| {
+                (texture.memory, texture.handle, texture.format, shape(&texture), texture.first_mip())
+            });
+            (index, declared_memory, native)
+        }).collect::<Vec<_>>();
+        tracing::info!(frame, kind, material_offset = material.offset, ?sources, "metal character material source bindings");
+    }
+
+    pub(super) fn probe_targets(&mut self, pass: super::PassKey) {
+        let Some((asked, folder)) = settings() else {
+            return;
+        };
+        let Some(asked) = asked.frame() else { return };
+        let frame = crate::frame::current();
+        if frame < asked
+            || frame > asked.saturating_add(1)
+            || pass.colors.iter().flatten().count() < 3
+        {
+            return;
+        }
+        let targets: Vec<_> = pass
+            .colors
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, r)| {
+                let (resource, words) = (*r)?;
+                let (a, t, (w, h), _, _) = super::attachment_from(resource as This, words, false)?;
+                let element = match t.format {
+                    10 | 12..=14 => 1,
+                    20..=25 | 30..=34 => 2,
+                    53..=55 | 60..=65 | 70..=74 | 80..=81 | 90..=93 => 4,
+                    103..=105 | 110..=115 => 8,
+                    123..=125 => 16,
+                    _ => return None,
+                };
+                (w >= 512 && h >= 256 && t.samples == 1).then_some((slot, a, t, w, h, element))
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        static PASSES: AtomicU64 = AtomicU64::new(0);
+        let pass = PASSES.fetch_add(1, Ordering::Relaxed);
+        if pass >= 4 {
+            return;
+        }
+        if std::fs::create_dir_all(folder).is_err() {
+            return;
+        }
+        let mut shaders = format!("frame={frame}\n");
+        if let Some(counts) = &self.pass_probe_shaders {
+            for (hash, count) in counts {
+                use std::fmt::Write;
+                let _ = writeln!(shaders, "{hash} {count}");
+            }
+        }
+        let _ = std::fs::write(
+            folder.join(format!("pass-{pass}-shaders.txt")),
+            shaders,
+        );
+        let identity = targets
+            .iter()
+            .map(|(slot, a, t, w, h, _)| {
+                format!(
+                    "rt={slot} handle={} format={} level={} slice={} width={w} height={h}\n",
+                    t.handle, t.format, a.level, a.slice
+                )
+            })
+            .collect::<String>();
+        let _ = std::fs::write(folder.join(format!("pass-{pass}-targets.txt")), identity);
+        static BYTES: AtomicU64 = AtomicU64::new(0);
+        for (slot, a, t, w, h, element) in targets {
+            let row = (u64::from(w) * element).next_multiple_of(256);
+            let len = row * u64::from(h);
+            if len > 8 << 20 {
+                continue;
+            }
+            if BYTES
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                    (used.saturating_add(len) <= 64 << 20).then_some(used + len)
+                })
+                .is_err()
+            {
+                continue;
+            }
+            let Some(buffer) = crate::metal::metal().and_then(|m| m.new_buffer(len as usize))
+            else {
+                continue;
+            };
+            self.current.stream.barrier();
+            self.current.stream.download(
+                t.handle,
+                u32::from(a.level),
+                u32::from(a.slice),
+                [0; 3],
+                [w, h, 1],
+                buffer.handle,
+                0,
+                row,
+                len,
+            );
+            self.current.stream.barrier();
+            let path = folder.join(format!(
+                "pass-{pass}-rt-{slot}-w{w}-h{h}-f{}-row{row}.bin",
+                t.format
+            ));
+            self.current.target_dumps.push(TargetDump {
+                buffer,
+                len: len as usize,
+                path,
+                saved: AtomicBool::new(false),
+                _texture: Some(t),
+            });
+        }
+    }
+}

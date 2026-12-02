@@ -2208,7 +2208,7 @@ static NTSTATUS make_depth(void *p)
 // operands. Kinds (crates/victory-gpu/src/metal/stream.rs keeps the same):
 enum {
     K_DISPATCH = 1,  // pipeline, resource heap, sampler heap, tlab address, tlab bytes, groups x y z, threads x y z
-    K_BARRIER = 2,   // (nothing): earlier writes are visible to later commands
+    K_BARRIER = 2,   // earlier writes are visible; optional 1 ends the compute encoder
     K_COPY = 3,      // source buffer, source offset, destination buffer, destination offset, bytes
     K_FILL = 4,      // buffer, offset, bytes, byte value
     K_PASS = 5,      // a render pass: 8 colours (texture, level | slice << 16, load | store << 8,
@@ -3425,6 +3425,11 @@ static NTSTATUS submit(void *p)
                 compute_dirty = 1;
                 break;
             case K_BARRIER:
+                if (len == 2 && o[0] == 1) {
+                    END_COMPUTE
+                    END_BLIT
+                    break;
+                }
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
                 // already synchronized via `waitForFence:`).

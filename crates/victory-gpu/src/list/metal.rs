@@ -1252,7 +1252,26 @@ impl Recording {
         if !compute && *visibility == Visibility::Pixel && t.heap {
             self.prepare_character_textures(&shader.hash);
         }
+        if compute {
+            self.histogram_sync(&shader.hash);
+        }
         true
+    }
+
+    fn histogram_sync(&mut self, hash: &str) {
+        if !matches!(hash, "214cae4f6e1ef745" | "e622b718b6d9b057") {
+            return;
+        }
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| {
+            let on = crate::switch::on("VICTORY_METAL_HISTOGRAM_SYNC");
+            if on {
+                tracing::info!("VICTORY_METAL_HISTOGRAM_SYNC=1: isolate the histogram builder and reducer on Metal");
+            }
+            on
+        }) {
+            self.current.stream.compute_boundary();
+        }
     }
 
     fn root_view_value(&self, dword: u32, place: Option<crate::metal::memory::Place>) -> Option<u32> {

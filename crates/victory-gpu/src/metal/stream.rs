@@ -16,7 +16,8 @@ pub(crate) enum Kind {
     /// pipeline, resource heap, sampler heap, arguments address, argument
     /// bytes, groups x y z, threads x y z.
     Dispatch = 1,
-    /// Earlier writes are visible to later commands.
+    /// Earlier writes are visible to later commands. An operand of 1 also
+    /// closes the compute encoder and hands off through its fence.
     Barrier = 2,
     /// source buffer, source offset, destination buffer, destination offset, bytes.
     Copy = 3,
@@ -246,6 +247,10 @@ impl Stream {
         if !self.last_barrier {
             self.push(Kind::Barrier, &[]);
         }
+    }
+
+    pub(crate) fn compute_boundary(&mut self) {
+        self.push(Kind::Barrier, &[1]);
     }
 
     pub(crate) fn copy(&mut self, from: (Handle, u64), to: (Handle, u64), bytes: u64) {

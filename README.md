@@ -2,10 +2,6 @@
 
 **The native Metal port, tuned to run on 18 GB Apple Silicon Macs.**
 
-<img width="1600" alt="ViMac on a MacBook Pro M3 Pro, 18 GB: Lucia at the sunlit prison window, native Metal, 22.8 fps, 43.8 ms, RAM 13.1 GB" src="docs/images/vimac-m3pro-sunset.png" />
-
-<sub>MacBook Pro M3 Pro, 18 GB · native Metal (`VICTORY_GPU=metal`) · Series S, 1280×720 (`VICTORY_RENDER_SCALE=0.5`) · 22.8 fps (`43.8 ms`) · 1 December 2026</sub>
-
 ```sh
 rad clone rad:z2eMdsThVmw85DvnRgcYn5fjEAfhR      # ViMac on Radicle
 ```

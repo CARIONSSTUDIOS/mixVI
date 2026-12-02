@@ -13,6 +13,7 @@ d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 if [ "${VICTORY_GPU:-}" = metal ]; then
   d VICTORY_METAL_FPS_OVERLAY 1
   d VICTORY_DOF_SKIP 1
+  d VICTORY_METAL_ORDER_COMPLETION 1
   script_dir="$(cd "$(dirname "$0")" && pwd)"
   repo_root="$(cd "$script_dir/../.." && pwd)"
   metal_root="$repo_root/target/metal"

@@ -92,6 +92,9 @@
 //! a cut shows it). `VICTORY_RAY_SKIP=activate,shadow` is upstream's default
 //! ([`DEFAULT`]); `0`, `off` and every named value mean what they mean
 //! upstream.
+//!
+//! On native Metal, `VICTORY_METAL_SCREEN_SHADOWS=1` exempts the title's
+//! screen-space-only variants from the shadow-ray skip.
 
 // Used by `crate::pipeline` and `crate::draw`, which are only built for
 // Windows.
@@ -272,6 +275,27 @@ fn kind_of(container: &[u8]) -> u8 {
         .fold(0, |kind, (k, _)| kind | k)
 }
 
+fn skip_kind(container: &[u8], keep_screen_shadows: bool) -> u8 {
+    let kind = kind_of(container);
+    let screen_space = b"CS_TraceShadowRays_ScreenSpaceOnly";
+    if keep_screen_shadows && kind & SHADOW != 0
+        && container.windows(screen_space.len()).any(|bytes| bytes == screen_space)
+    {
+        return kind & !SHADOW;
+    }
+    kind
+}
+
+fn keep_screen_shadows() -> bool {
+    #[cfg(windows)]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| crate::metal::on() && crate::switch::on("VICTORY_METAL_SCREEN_SHADOWS"))
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 /// The programs seen so far that a part that is on leaves out, by their
 /// hash as logged.
 static PROGRAMS: Mutex<Option<HashMap<String, u8>>> = Mutex::new(None);
@@ -287,7 +311,7 @@ pub(crate) fn note_program(stage: &str, hash: &str, container: &[u8]) {
     if on == 0 || stage != "compute" {
         return;
     }
-    let kind = kind_of(container) & on;
+    let kind = skip_kind(container, on & SHADOW != 0 && keep_screen_shadows()) & on;
     if kind == 0 {
         return;
     }
@@ -511,6 +535,23 @@ mod tests {
         }
         for name in [estimate::RADIANCE_PROGRAM, estimate::AIR_PROGRAM] {
             assert_eq!(kind_of(name), 0, "{}", String::from_utf8_lossy(name));
+        }
+    }
+
+    #[test]
+    fn optional_screen_shadows_only_exempt_the_non_bvh_variants() {
+        for name in [
+            b"CS_TraceShadowRays_ScreenSpaceOnlyFullRes_d4c65d34_Wrapped".as_slice(),
+            b"CS_TraceShadowRays_ScreenSpaceOnlyCheckerboard_14ad9ab8_Wrapped",
+        ] {
+            assert_eq!(skip_kind(name, false), SHADOW);
+            assert_eq!(skip_kind(name, true), 0);
+        }
+        for name in [
+            b"CS_TraceShadowRays_Fullres_f554d195_Wrapped".as_slice(),
+            b"CS_RaytraceShadows_Mixed_22f3acbc_Wrapped",
+        ] {
+            assert_eq!(skip_kind(name, true), SHADOW);
         }
     }
 

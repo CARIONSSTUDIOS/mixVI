@@ -149,6 +149,8 @@ pub(crate) struct MetalHeap {
     /// wraps arrive, and the wrap epoch when we last checked them.
     forgotten: Mutex<Vec<u32>>,
     forgotten_epoch: AtomicU64,
+    /// Demoted textures that the speculative scan should refill ahead of new guesses.
+    demoted: Mutex<Vec<u32>>,
     /// A view heap's page table, view addresses and shared read-only view marks.
     memory: Option<(Arc<Table>, Ours, Arc<Ours>)>,
     /// A view heap's view-stride table.
@@ -228,6 +230,7 @@ impl MetalHeap {
             deferred_cursor: AtomicU32::new(0),
             forgotten: Mutex::new(Vec::new()),
             forgotten_epoch: AtomicU64::new(0),
+            demoted: Mutex::new(Vec::new()),
             memory: None,
             strides: None,
             depth_slots: RwLock::new(HashMap::new()),
@@ -501,6 +504,9 @@ impl MetalHeap {
             return;
         }
         let mut budget = Self::deferred_per_frame();
+        if crate::metal::texture::requeue_demoted() {
+            self.refill_demoted(start, step, &mut budget);
+        }
         let cur = self.deferred_cursor.load(Ordering::Relaxed) % self.count;
         if let Some(stopped) = self.make_deferred_budget(cur, self.count, start, step, &mut budget) {
             self.deferred_cursor.store(stopped % self.count, Ordering::Relaxed);
@@ -513,6 +519,41 @@ impl MetalHeap {
             }
         }
         self.deferred_cursor.store(0, Ordering::Relaxed);
+    }
+
+    /// Refills evicted slots through the normal speculative path and charges
+    /// them to the same frame budget as the rest of the heap scan.
+    fn refill_demoted(&self, start: u64, step: u64, budget: &mut usize) {
+        if crate::metal::texture::waiting_after_refusal() || !crate::metal::texture::speculative_room() {
+            return;
+        }
+        let mut slots = std::mem::take(&mut *self.demoted.lock().unwrap_or_else(|e| e.into_inner()));
+        slots.retain(|&index| self.deferred_at(index));
+        slots.sort_unstable();
+        slots.dedup();
+        let mut next = 0;
+        while next < slots.len() && *budget > 0 {
+            let first = slots[next];
+            let run = slots[next..].windows(2).position(|p| p[1] != p[0] + 1)
+                .map_or(slots.len(), |end| next + end + 1);
+            let end = slots[run - 1] + 1;
+            if let Some(stopped) = self.make_deferred_budget(first, end, start, step, budget) {
+                next += (stopped - first) as usize;
+                break;
+            }
+            next = run;
+        }
+        if next > 0 {
+            static REPORTED: AtomicU64 = AtomicU64::new(0);
+            if REPORTED.fetch_add(1, Ordering::Relaxed) < 8 {
+                let restored = slots[..next].iter().filter(|&&index| self.tex_at(index).is_some()).count();
+                tracing::info!(attempted = next, restored, pending = slots.len() - next,
+                    "metal demoted texture slots revisited");
+            }
+        }
+        if next < slots.len() {
+            self.demoted.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&slots[next..]);
+        }
     }
 
     /// Whether frame `frame` has not had its whole scan yet (and takes it).
@@ -965,10 +1006,10 @@ impl MetalHeap {
     /// slot in `self.forgotten` so the next `sync_forgotten` (before the next
     /// submission or heap-direct draw) immediately redirects those slots to a
     /// replacement texture (e.g. a remade target).
-    /// Batch version of [`strip_texture_requeue`] with `requeue = false`:
+    /// Batch version of [`strip_texture_requeue`]:
     /// acquires each `slot_locks` stripe once across the entire batch of
     /// evicted textures instead of scanning all 64 stripes per texture.
-    pub(crate) fn strip_textures_batch(&self, batch: &[Arc<crate::metal::texture::MetalTexture>]) -> usize {
+    pub(crate) fn strip_textures_batch(&self, batch: &[Arc<crate::metal::texture::MetalTexture>], demote: bool) -> usize {
         if batch.is_empty() {
             return 0;
         }
@@ -983,6 +1024,7 @@ impl MetalHeap {
             by_ptr.insert(Arc::as_ptr(t) as usize, (t, fallback, 0));
         }
         let mut total_gone = 0usize;
+        let mut demoted = Vec::new();
         let mut old_arcs = Vec::new();
         let mut old_depths = Vec::new();
         for stripe in self.slot_locks.iter() {
@@ -1020,9 +1062,15 @@ impl MetalHeap {
                     // SAFETY: inside our entries.
                     unsafe { write_entry(self.entries.add(idx), fallback) };
                     self.keys[idx].store(FORGOTTEN_KEY, Ordering::Release);
+                    if demote && !self.sampler {
+                        demoted.push(index);
+                    }
                 }
                 total_gone += 1;
             }
+        }
+        if !demoted.is_empty() {
+            self.demoted.lock().unwrap_or_else(|e| e.into_inner()).extend(demoted);
         }
         {
             let mut ds = self.depth_slots.write().unwrap_or_else(|e| e.into_inner());
@@ -1200,7 +1248,7 @@ pub(crate) fn strip_texture(t: &Arc<crate::metal::texture::MetalTexture>) {
 
 /// Batch version of [`strip_texture`] so `cull()` strips dozens of evicted
 /// textures in a single pass over all heaps' `slot_locks`.
-pub(crate) fn strip_textures_batch(batch: &[Arc<crate::metal::texture::MetalTexture>]) {
+pub(crate) fn strip_textures_batch(batch: &[Arc<crate::metal::texture::MetalTexture>], demote: bool) {
     if batch.is_empty() {
         return;
     }
@@ -1216,7 +1264,7 @@ pub(crate) fn strip_textures_batch(batch: &[Arc<crate::metal::texture::MetalText
         live.as_ref().map(|m| m.values().filter_map(std::sync::Weak::upgrade).collect()).unwrap_or_default()
     };
     for h in &heaps {
-        h.strip_textures_batch(batch);
+        h.strip_textures_batch(batch, demote);
     }
 }
 
@@ -3514,6 +3562,37 @@ mod tests {
         crate::metal::texture::forget_at(d_mem as u64);
         let _ = crate::metal::texture::drain_remade();
         // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(start as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn demoted_texture_uses_next_speculative_slot_budget() {
+        let Some(heap) = MetalHeap::new(false, 16) else {
+            println!("SKIPPED demoted_texture_uses_next_speculative_slot_budget: no Metal bridge");
+            return;
+        };
+        let start = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(start, 0);
+        let step = 64;
+        let resource = crate::resource::test_texture_mips(64, 64, 28, 0, 4);
+        let (memory, _) = crate::resource::texture_memory(resource).expect("title texture memory");
+        let address = start + 5 * step;
+        super::super::record(address, super::super::View::Shader(resource as usize, None));
+        heap.sync_indices(&mut [(5, address)], true);
+        let old = heap.tex_at(5).expect("populated slot before culling");
+        assert_eq!(heap.strip_textures_batch(&[old], true), 1);
+        assert!(heap.deferred_at(5));
+        assert!(heap.tex_at(5).is_none());
+
+        let mut budget = 1;
+        heap.refill_demoted(start, step, &mut budget);
+        assert_eq!(budget, 0);
+        assert!(heap.tex_at(5).is_some());
+        assert!(!heap.deferred_at(5));
+
+        drop(heap);
+        crate::metal::texture::forget_at(memory as u64);
+        // SAFETY: the descriptor heap that could reference the records was dropped.
         unsafe { VirtualFree(start as *mut _, 0, MEM_RELEASE) };
     }
 }

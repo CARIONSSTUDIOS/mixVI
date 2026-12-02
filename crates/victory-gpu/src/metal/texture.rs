@@ -732,7 +732,7 @@ pub(crate) fn evict_linear_wraps(wrap_ids: &[u64]) {
         }
     }
     if !to_forget.is_empty() {
-        forget_copies_batch(&to_forget);
+        forget_copies_batch(&to_forget, false);
     }
 }
 #[cfg(test)]
@@ -1788,6 +1788,7 @@ pub(crate) fn cull(frame: u64) {
     let mut freed = 0u64;
     let mut freed_unused = 0u64;
     let mut freed_bytes = 0u64;
+    let mut demoted: Vec<Arc<MetalTexture>> = Vec::new();
     // Phase 1: unreferenced copies (`live_slots == 0`) cost zero re-detiles to
     // drop, so reclaim them first whenever under pressure or over the cap.
     let mut to_forget: Vec<Arc<MetalTexture>> = Vec::new();
@@ -1817,11 +1818,18 @@ pub(crate) fn cull(frame: u64) {
             total = total.saturating_sub(t.est_bytes);
             freed += 1;
             freed_bytes += t.est_bytes;
-            to_forget.push(t);
+            if only_speculative && requeue_demoted() {
+                demoted.push(t);
+            } else {
+                to_forget.push(t);
+            }
         }
     }
     if !to_forget.is_empty() {
-        forget_copies_batch(&to_forget);
+        forget_copies_batch(&to_forget, false);
+    }
+    if !demoted.is_empty() {
+        forget_copies_batch(&demoted, true);
     }
     if freed != 0 {
         clear_refused_keys();
@@ -1835,6 +1843,11 @@ pub(crate) fn cull(frame: u64) {
             "metal textures: copies freed for the cache's cap"
         );
     }
+}
+
+pub(crate) fn requeue_demoted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_REQUEUE_DEMOTED"))
 }
 
 /// Frames within which a low-detail copy must have been sampled for the sweep
@@ -1913,10 +1926,10 @@ fn upgrade_low(frame: u64) {
 /// the cap, so the next draw that samples a slot that named it makes a new
 /// copy: the slots are emptied and marked for re-resolution first.
 fn forget_copy(t: &Arc<MetalTexture>) {
-    forget_copies_batch(std::slice::from_ref(t));
+    forget_copies_batch(std::slice::from_ref(t), false);
 }
 
-fn forget_copies_batch(batch: &[Arc<MetalTexture>]) {
+fn forget_copies_batch(batch: &[Arc<MetalTexture>], demote: bool) {
     if batch.is_empty() {
         return;
     }
@@ -1926,7 +1939,7 @@ fn forget_copies_batch(batch: &[Arc<MetalTexture>]) {
         .cloned()
         .collect();
     if !live_strip.is_empty() {
-        crate::descriptor::metal::strip_textures_batch(&live_strip);
+        crate::descriptor::metal::strip_textures_batch(&live_strip, demote);
     }
     let ptrs: std::collections::HashSet<usize> = batch.iter().map(|t| Arc::as_ptr(t) as usize).collect();
     let mut gone: Vec<(TexKey, usize)> = Vec::new();

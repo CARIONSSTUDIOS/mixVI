@@ -1314,6 +1314,7 @@ pub(crate) fn remove_slot(t: &MetalTexture) {
     t.live_slots.fetch_sub(1, Ordering::Relaxed);
 }
 
+#[derive(Clone, Copy)]
 struct UploadCmd {
     buf: Handle,
     offset: u64,
@@ -1324,6 +1325,45 @@ struct UploadCmd {
     slice: u32,
     origin: [u32; 3],
     size: [u32; 3],
+}
+
+fn zero_mips() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_ZERO_UNINITIALIZED_MIPS"))
+}
+
+/// Schedule a zero upload without allocating per-mip staging for the common sizes.
+fn zero_upload(mut cmd: UploadCmd, block_h: u32, cmds: &mut Vec<UploadCmd>, batch: &mut StagingBatch) -> bool {
+    use super::pages::{MIP_ZERO_BYTES, mip_zeros};
+    let bytes = (cmd.image * u64::from(cmd.size[2])) as usize;
+    if bytes <= MIP_ZERO_BYTES && let Some(buf) = mip_zeros() {
+        cmd.buf = buf;
+    } else if cmd.size[2] == 1 && cmd.row != 0 && cmd.row <= MIP_ZERO_BYTES as u64
+        && let Some(buf) = mip_zeros()
+    {
+        let band_rows = (MIP_ZERO_BYTES as u64 / cmd.row) as u32;
+        let band_height = band_rows * block_h;
+        for y in (0..cmd.size[1]).step_by(band_height as usize) {
+            let height = (cmd.size[1] - y).min(band_height);
+            cmds.push(UploadCmd {
+                buf,
+                image: u64::from(height.div_ceil(block_h)) * cmd.row,
+                origin: [0, y, 0],
+                size: [cmd.size[0], height, 1],
+                ..cmd
+            });
+        }
+        return true;
+    } else if let Some((buf, offset, ptr, _)) = batch.alloc(bytes) {
+        // SAFETY: the staging allocation provides `bytes` writable bytes.
+        unsafe { ptr.write_bytes(0, bytes) };
+        cmd.buf = buf;
+        cmd.offset = offset;
+    } else {
+        return false;
+    }
+    cmds.push(cmd);
+    true
 }
 
 /// Dirty pages/checksum taken for one texture in Phase 1 before parallel detiling.
@@ -3822,6 +3862,7 @@ impl MetalTexture {
         }
         self.false_dirty_streak.store(0, Ordering::Relaxed);
         self.next_dirty_check.store(0, Ordering::Relaxed);
+        let block_h = if format::compressed(self.format) { 4u32 } else { 1u32 };
         // SSD-backed unscrambled texture cache fast path (`VICTORY_METAL_TEXCACHE`):
         // on first upload of full subresources, compute a cheap sample hash (<1 us)
         // and check the clean-page mmapped on-disk cache before copying tiled memory
@@ -3880,6 +3921,15 @@ impl MetalTexture {
                         let cmds_before = cmds.len();
                         for &(sub, slice, mip, row, image, depth, sub_bytes, se) in &resolved_subs {
                             if se.data_len == 0 {
+                                if zero_mips()
+                                    && !zero_upload(UploadCmd {
+                                        buf: 0, offset: 0, row, image, tex: self.handle, mip, slice,
+                                        origin: [0; 3], size: [level(self.width, mip), level(self.height, mip), depth],
+                                    }, block_h, cmds, batch)
+                                {
+                                    alloc_ok = false;
+                                    break;
+                                }
                                 st.hashes[sub] = 1;
                                 continue;
                             }
@@ -3967,7 +4017,6 @@ impl MetalTexture {
                 }
             }
             let element = layout.desc.element_bytes;
-            let block_h = if format::compressed(self.format) { 4u32 } else { 1u32 };
             let level = |n: u32, mip: u32| (n >> mip).max(1);
             let mut uploaded_any = false;
             let mut failed_subs: Vec<usize> = Vec::new();
@@ -4040,8 +4089,19 @@ impl MetalTexture {
                 if tried && st.hashes[sub] != 2 && st.hashes[sub] == hash {
                     continue;
                 }
-                if !tried && hash == 1 {
-                    // Fresh Metal private textures already contain zeros.
+                if hash == 1 && (!tried || zero_mips()) {
+                    // A pooled texture can retain the previous allocation's blocks.
+                    if zero_mips() {
+                        if !zero_upload(UploadCmd {
+                            buf: 0, offset: 0, row, image, tex: self.handle, mip, slice,
+                            origin: [0; 3], size: [mip_w, mip_h, depth],
+                        }, block_h, cmds, batch) {
+                            failed_subs.push(sub);
+                            self.needs_mip_upload.store(true, Ordering::Release);
+                            continue;
+                        }
+                        uploaded_any = true;
+                    }
                     st.hashes[sub] = 1;
                     if collect_for_cache {
                         write_subs.push(super::texcache::WriteSub {
@@ -4732,6 +4792,53 @@ mod tests {
             // SAFETY: ours, no longer used.
             unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
         }
+    }
+
+    #[test]
+    fn zero_mip_upload_replaces_existing_compressed_blocks_in_bands() {
+        let Some(metal) = super::super::metal() else {
+            println!("SKIPPED zero_mip_upload_replaces_existing_compressed_blocks_in_bands: no Metal bridge");
+            return;
+        };
+        const SIZE: u32 = 2048;
+        const ROW: u64 = SIZE as u64 / 4 * 8;
+        const BYTES: u64 = ROW * (SIZE as u64 / 4);
+        let resource = crate::resource::test_texture(u64::from(SIZE), SIZE, 71, 0);
+        let (address, desc) = crate::resource::texture_memory(resource).expect("BC texture description");
+        let texture = make(address as usize, &desc, 0, false).expect("native BC texture");
+        let prefill = metal.new_buffer(BYTES as usize).expect("buffer with a previous mip's data");
+        let readback = metal.new_buffer(BYTES as usize).expect("readback buffer");
+        // SAFETY: the two buffers are CPU-accessible and have BYTES writable bytes each.
+        unsafe {
+            (prefill.cpu as *mut u8).write_bytes(0x2b, BYTES as usize);
+            (readback.cpu as *mut u8).write_bytes(0xfe, BYTES as usize);
+        }
+        let mut stream = Stream::default();
+        let size = [SIZE, SIZE, 1];
+        stream.upload(prefill.handle, 0, ROW, BYTES, texture.handle, 0, 0, [0; 3], size);
+        stream.barrier();
+        let mut commands = Vec::new();
+        let mut batch = StagingBatch::default();
+        assert!(zero_upload(UploadCmd {
+            buf: 0, offset: 0, row: ROW, image: BYTES, tex: texture.handle, mip: 0, slice: 0,
+            origin: [0; 3], size,
+        }, 4, &mut commands, &mut batch));
+        assert_eq!(commands.len(), 2);
+        assert!(batch.finish().is_none(), "zero uploads must reuse the immutable buffer");
+        for cmd in commands {
+            stream.upload(cmd.buf, cmd.offset, cmd.row, cmd.image, cmd.tex, cmd.mip, cmd.slice, cmd.origin, cmd.size);
+        }
+        stream.barrier();
+        stream.download(texture.handle, 0, 0, [0; 3], size, readback.handle, 0, ROW, BYTES);
+        let errors = metal.errors();
+        let serial = metal.submit(&mut stream).expect("submit replacement and readback");
+        assert!(metal.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert_eq!(metal.errors(), errors);
+        // SAFETY: the GPU has finished writing the buffer of BYTES bytes.
+        let actual = unsafe { std::slice::from_raw_parts(readback.cpu as *const u8, BYTES as usize) };
+        assert!(actual.iter().all(|&byte| byte == 0), "both bands must be cleared");
+        metal.release(prefill.handle);
+        metal.release(readback.handle);
     }
 
     /// Targets at the same memory with differing console swizzle/flags share

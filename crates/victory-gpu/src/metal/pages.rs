@@ -776,6 +776,14 @@ pub(crate) fn zeros() -> Option<Handle> {
     ZEROS.get_or_init(|| Ours::new(1 << 16)).as_ref().map(|z| z.handle)
 }
 
+/// An immutable zero-filled upload buffer shared by all copied texture mips.
+pub(crate) const MIP_ZERO_BYTES: usize = 1 << 20;
+
+pub(crate) fn mip_zeros() -> Option<Handle> {
+    static ZEROS: OnceLock<Option<Ours>> = OnceLock::new();
+    ZEROS.get_or_init(|| Ours::new(MIP_ZERO_BYTES)).as_ref().map(Ours::handle)
+}
+
 /// What a root view with no memory of the title's behind it is bound to:
 /// 1 MiB of ours (as much as the root views' ranges take), zeros for
 /// reads; a root UAV's writes there are lost, as D3D12 drops writes

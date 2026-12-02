@@ -359,7 +359,7 @@ pub(crate) struct Recording {
     pass_rpipe: Option<(Handle, Handle)>,
     pass_probe_shaders: Option<std::collections::BTreeMap<String, u32>>,
     post_probe: Option<probe::PostDraw>,
-    sun_probe: Option<(u64, Arc<MetalTexture>)>,
+    sun_probe: Option<probe::SunProbe>,
     hdr_compute_probe: Option<probe::PostDraw>,
     pass_raster: Option<(u64, u64, u64, [u32; 3], u64)>,
     pass_vp_dirty: bool,
@@ -2776,6 +2776,7 @@ impl Recording {
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
+            self.probe_sun_indirect(records_va, at, stride, max, count_va.zip(counted));
             self.probe_after_dispatch();
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;

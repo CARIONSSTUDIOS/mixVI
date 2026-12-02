@@ -21,10 +21,13 @@ fn shape(texture: &MetalTexture) -> [u32; 3] {
     [texture.width, texture.height, texture.depth_or_layers]
 }
 
-fn trace_hdr(frame: u64) -> bool {
+fn hdr_probe_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_HDR"))
-        && settings().is_some_and(|(at, _)| at.frame() == Some(frame))
+}
+
+fn trace_hdr(frame: u64) -> bool {
+    hdr_probe_on() && settings().is_some_and(|(at, _)| at.frame() == Some(frame))
 }
 
 fn is_hdr_scene_target(texture: &MetalTexture) -> bool {
@@ -113,6 +116,13 @@ pub(super) struct PostDraw {
     level: u32,
 }
 
+pub(super) struct SunProbe {
+    frame: u64,
+    stage: &'static str,
+    target: Arc<MetalTexture>,
+    with_arguments: bool,
+}
+
 fn post_folder() -> Option<&'static PathBuf> {
     static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOLDER
@@ -160,8 +170,22 @@ fn post_capture(stage: &'static str, frame: u64) -> bool {
             "metal post probe anchored on first full-size composite"
         );
     }
-    let Some(bit) = post_sample(frames.first, frame) else {
-        return false;
+    let bit = if hdr_probe_on()
+        && let Some((at, _)) = settings()
+    {
+        let requested = match *at {
+            ProbeAt::Absolute(frame) => Some(frame),
+            ProbeAt::AfterComposite(offset) => frames.first.and_then(|first| first.checked_add(offset)),
+        };
+        if requested != Some(frame) {
+            return false;
+        }
+        1
+    } else {
+        let Some(bit) = post_sample(frames.first, frame) else {
+            return false;
+        };
+        bit
     };
     if frames.captured[state] & bit != 0 {
         return false;
@@ -257,17 +281,10 @@ impl Recording {
                 tracing::info!(frame, hash = %shader.hash, ?actual, handle = texture.handle,
                     slot = u.slot, offset = u.table_offset_dwords, "metal skin probe producer UAV");
             }
-            if (skin || post)
+            if (skin || post) && u.slot == 0 && u.table_offset_dwords == 496
                 && (texture.format == mtl::BGR5A1_UNORM || texture.expanded_packed_color())
-                && matches!(shader.hash.as_str(), "f133e35efed2a48a" | "ce79e9eba7ae0348")
             {
-                static SUN_CAPTURED: AtomicBool = AtomicBool::new(false);
-                if !SUN_CAPTURED.swap(true, Ordering::AcqRel) {
-                    tracing::info!(frame, hash = %shader.hash, handle = texture.handle,
-                        format = texture.format, usage = texture.usage, "metal sun mask probe before cascade write");
-                    self.probe_post_image(frame, "sun-mask", "before-cascade", texture.clone(), 0);
-                    self.sun_probe = Some((frame, texture.clone()));
-                }
+                self.probe_sun_mask(frame, shader.hash.as_str(), &texture);
             }
             if texture.usage & 2 == 0
                 && matches!(texture.format, mtl::BGR5A1_UNORM | mtl::ABGR4_UNORM)
@@ -295,6 +312,39 @@ impl Recording {
                 }
             }
         }
+    }
+
+    fn probe_sun_mask(&mut self, frame: u64, hash: &str, texture: &Arc<MetalTexture>) {
+        static TRACE: OnceLock<bool> = OnceLock::new();
+        let with_arguments = *TRACE.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_SUN"));
+        let stage = if with_arguments {
+            if !settings().is_some_and(|(at, _)| at.frame() == Some(frame)) {
+                return;
+            }
+            match hash {
+                "191ecaed66eea3b1" => "sun-cascade",
+                "be6ce5d849d51127" => "sun-cascade-checkerboard",
+                "ab5455fc6abb804f" => "sun-cascade-alpha",
+                "922e1d0ee1e19a85" => "sun-cascade-alpha-checkerboard",
+                "ce79e9eba7ae0348" => "sun-cascade-pppc",
+                "20b78ee12ecdb57d" => "sun-cascade-checkerboard-pppc",
+                "d7db57731ada919b" => "sun-cascade-alpha-pppc",
+                "f133e35efed2a48a" => "sun-cascade-alpha-checkerboard-pppc",
+                _ => return,
+            }
+        } else if matches!(hash, "f133e35efed2a48a" | "ce79e9eba7ae0348") {
+            "sun-mask"
+        } else {
+            return;
+        };
+        static CAPTURED: Mutex<BTreeSet<&str>> = Mutex::new(BTreeSet::new());
+        if post_folder().is_none() || !CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).insert(stage) {
+            return;
+        }
+        tracing::info!(frame, stage, hash, handle = texture.handle, format = texture.format,
+            usage = texture.usage, "metal sun mask probe before cascade write");
+        self.probe_post_image(frame, stage, "before-cascade", texture.clone(), 0);
+        self.sun_probe = Some(SunProbe { frame, stage, target: texture.clone(), with_arguments });
     }
 
     fn probe_hdr_compute(
@@ -456,9 +506,41 @@ impl Recording {
         }
     }
 
+    pub(super) fn probe_sun_indirect(
+        &mut self,
+        records_address: u64,
+        records: (u64, u64),
+        stride: u32,
+        max: u32,
+        count: Option<(u64, (u64, u64))>,
+    ) {
+        let Some(mark) = self.sun_probe.as_ref().filter(|p| p.with_arguments) else { return };
+        let Some(folder) = post_folder() else { return };
+        let n = max.min(4);
+        if n == 0 || !(12..=64).contains(&stride) {
+            return;
+        }
+        let record_bytes = u64::from(n - 1) * u64::from(stride) + 12;
+        let len = record_bytes + if count.is_some() { 4 } else { 0 };
+        let Some(buffer) = crate::metal::metal().and_then(|m| m.new_buffer(len as usize)) else {
+            return;
+        };
+        self.current.stream.copy(records, (buffer.handle, 0), record_bytes);
+        self.current.stream.fix_place(0, 1, records_address, record_bytes);
+        if let Some((address, source)) = count {
+            self.current.stream.copy(source, (buffer.handle, record_bytes), 4);
+            self.current.stream.fix_place(0, 1, address, 4);
+        }
+        let path = folder.join(format!("args-{}-frame{}-stride{stride}-max{max}.bin", mark.stage, mark.frame));
+        tracing::info!(frame = mark.frame, stage = mark.stage, max, stride, n,
+            has_count = count.is_some(), "metal sun cascade indirect arguments captured");
+        self.current.target_dumps.push(TargetDump { buffer, len: len as usize, path,
+            saved: AtomicBool::new(false), _texture: None });
+    }
+
     pub(super) fn probe_after_dispatch(&mut self) {
-        if let Some((frame, texture)) = self.sun_probe.take() {
-            self.probe_post_image(frame, "sun-mask", "after-cascade", texture, 0);
+        if let Some(mark) = self.sun_probe.take() {
+            self.probe_post_image(mark.frame, mark.stage, "after-cascade", mark.target, 0);
         }
         if let Some(mark) = self.hdr_compute_probe.take() {
             self.probe_post_image(mark.frame, mark.stage, "after", mark.target, mark.level);

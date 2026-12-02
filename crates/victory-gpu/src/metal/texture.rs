@@ -1699,6 +1699,24 @@ pub(crate) fn cached_as(resource: This, dxgi: u32) -> Option<Arc<MetalTexture>> 
     cached(memory as usize, &desc)
 }
 
+/// Handles already allocated at this address for an indirect-light image.
+/// The diagnostic reports existing storage without making a new texture.
+pub(crate) fn irradiance_backings(memory: usize, desc: &ResourceDesc) -> Vec<(Handle, u32, u32, bool)> {
+    let Some(shape) = tex_key(memory, desc, true) else { return Vec::new() };
+    let textures = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+    let by_memory = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(textures) = textures.as_ref() else { return Vec::new() };
+    let Some(keys) = by_memory.as_ref().and_then(|entries| entries.get(&memory)) else { return Vec::new() };
+    keys.iter().filter_map(|key| {
+        let normalized = TexKey { mips: shape.mips, swizzle: 0, ..*key };
+        if normalized != shape {
+            return None;
+        }
+        let texture = textures.get(key)?;
+        (texture.format == mtl::R32_UINT).then_some((texture.handle, texture.console_format, texture.mips, texture.target))
+    }).collect()
+}
+
 /// Frees the copies no draw has sampled for [`cull_frames`] of finished
 /// frames, the least recently sampled first, while the cache is over its cap
 /// (`VICTORY_METAL_TEXTURE_CACHE_MB`): the copy's memory comes back, and the

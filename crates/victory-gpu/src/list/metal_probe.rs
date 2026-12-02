@@ -708,6 +708,7 @@ impl Recording {
         let element = match texture.format {
             mtl::R16_FLOAT | mtl::BGR5A1_UNORM => 2,
             mtl::R32_FLOAT
+            | mtl::R32_UINT
             | mtl::RG16_FLOAT
             | mtl::RG11B10_FLOAT
             | mtl::RGB9E5_FLOAT
@@ -783,6 +784,7 @@ impl Recording {
         if CAPTURED.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.probe_irradiance(frame, shader);
         let inputs = [
             ("atlas", SKIN_ATLAS, ATLAS_SHAPES),
             ("layers", (1, 80), TILE_LIST_SHAPES),
@@ -855,6 +857,42 @@ impl Recording {
                 saved: AtomicBool::new(false),
                 _texture: Some(texture),
             });
+        }
+    }
+
+    /// Reads the actual native heap entry for packed indirect lighting and
+    /// reports other compatible extents built over the same title memory.
+    fn probe_irradiance(&mut self, frame: u64, shader: &crate::pipeline::Shader) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_IRRADIANCE")) {
+            return;
+        }
+        let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
+        let Some(reflected) = shader.translated() else { return };
+        for u in reflected.used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table) {
+            let binding = (u.slot, u.table_offset_dwords);
+            let Some((resource, view)) = self.probe_srv_record(0, binding) else { continue };
+            let Some((memory, desc)) = crate::resource::texture_memory(resource) else { continue };
+            let format = view.map(|words| words[0]).filter(|&id| id != 0).unwrap_or(desc.format);
+            if crate::resource::pc_format(format) != 67 {
+                continue;
+            }
+            let Some(Root::Table(table)) = self.roots[0].get(usize::from(u.slot)) else { continue };
+            let at = table + u64::from(u.table_offset_dwords) * 4;
+            if !(start..end).contains(&at) {
+                continue;
+            }
+            let held = heap.tex_at(((at - start) / step) as u32);
+            let backings = crate::metal::texture::irradiance_backings(memory as usize, &desc);
+            tracing::info!(frame, hash = %shader.hash, ?binding, memory = memory as usize, w = desc.width, h = desc.height,
+                title_mips = crate::resource::mip_count(&desc),
+                bound = ?held.as_ref().map(|t| (t.handle, t.mips, t.target)), ?backings,
+                "metal tiled lighting packed indirect light binding");
+            let level = view.map_or(0, |words| words[4]);
+            if let Some(t) = held.filter(|t| level < t.mips && t.format == mtl::R32_UINT) {
+                self.end_pass();
+                self.probe_post_image(frame, "irradiance", &format!("slot{}-dword{}", u.slot, u.table_offset_dwords), t, level);
+            }
         }
     }
 

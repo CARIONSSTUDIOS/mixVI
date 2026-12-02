@@ -2996,6 +2996,40 @@ fn footprint_span(f: &crate::resource::PlacedFootprint, at: [u32; 3], size: [u32
 }
 
 impl Recording {
+    fn complete_bake_destination(
+        dst: &super::CopyLocation,
+        at: [u32; 3],
+        source: [u32; 3],
+        source_box: Option<[u32; 6]>,
+        source_format: u32,
+    ) -> Option<(Arc<MetalTexture>, u32)> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_FULL_BAKE_COPIES"))
+            || dst.footprint.offset as u32 != 0
+        {
+            return None;
+        }
+        let (bytes, 1) = crate::resource::element(source_format)? else { return None };
+        let (_, desc) = crate::resource::texture_memory(dst.resource)?;
+        let room = [
+            (desc.width as u32).saturating_sub(at[0]).div_ceil(4),
+            desc.height.saturating_sub(at[1]).div_ceil(4),
+            1u32.saturating_sub(at[2]),
+        ];
+        let (_, size) = region(source_box, source, source, [0; 3], room);
+        if crate::resource::element(desc.format) != Some((bytes, 4))
+            || size.contains(&0) || desc.depth_or_array_size != 1
+        {
+            return None;
+        }
+        let current = crate::metal::texture::texture(dst.resource)?;
+        if current.kind != crate::metal::texture::kind::TWO {
+            return None;
+        }
+        let full = crate::metal::texture::promote_bake_copy(&current, &desc)?;
+        Some((full, desc.format))
+    }
+
     /// Brings copy source `t` up to date with what the title wrote into its
     /// memory, as before a draw reads it (bypassing the once-per-frame check
     /// so reused staging textures updated mid-frame are never copied stale).
@@ -3028,9 +3062,14 @@ impl Recording {
         let plain = |t: &MetalTexture| !format::has_depth(t.format) && !format::has_stencil(t.format);
         match (src.kind == FOOTPRINT, dst.kind == FOOTPRINT) {
             (false, false) => {
-                let (Some((from, level, slice, from_format)), Some((to, to_level, to_slice, to_format))) =
-                    (texture_at(src.resource, src.footprint.offset as u32), texture_at(dst.resource, dst.footprint.offset as u32))
-                else {
+                let Some((from, level, slice, from_format)) = texture_at(src.resource, src.footprint.offset as u32) else {
+                    return false;
+                };
+                let promoted = Self::complete_bake_destination(dst, at, level_size(&from, level), source_box, from_format);
+                let refresh_promoted = promoted.is_some();
+                let dest = promoted.map(|(t, dxgi)| (t, 0, 0, dxgi))
+                    .or_else(|| texture_at(dst.resource, dst.footprint.offset as u32));
+                let Some((to, to_level, to_slice, to_format)) = dest else {
                     return false;
                 };
                 if from.expanded_packed_color() != to.expanded_packed_color() && from.format != to.format {
@@ -3088,6 +3127,9 @@ impl Recording {
                     };
                     self.end_pass();
                     self.fresh(&from);
+                    if refresh_promoted {
+                        self.fresh(&to);
+                    }
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.download(from.handle, level, slice, origin, src_size, buf.handle, 0, row, image);

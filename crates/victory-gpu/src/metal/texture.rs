@@ -2005,6 +2005,53 @@ pub(crate) fn scaled_mip_copies() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_SCALED_MIP_COPIES"))
 }
 
+/// A GPU-compressed texture needs storage for mip 0 before the title writes
+/// its chain. A cached copy that already contains GPU work keeps its backing.
+pub(crate) fn promote_bake_copy(
+    current: &Arc<MetalTexture>,
+    desc: &ResourceDesc,
+) -> Option<Arc<MetalTexture>> {
+    if current.target || current.first_mip == 0 {
+        return None;
+    }
+    let key = tex_key(current.memory, desc, false)?;
+    let (new, old) = {
+        let mut textures = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        let textures = textures.as_mut()?;
+        let old = textures.get(&key)?;
+        if !Arc::ptr_eq(old, current) {
+            return (old.first_mip == 0).then(|| old.clone());
+        }
+        static REFUSED: AtomicU64 = AtomicU64::new(0);
+        if old.gpu_written.load(Ordering::Acquire) {
+            if REFUSED.fetch_add(1, Ordering::Relaxed) < 32 {
+                tracing::info!(memory = old.memory, first_mip = old.first_mip,
+                    "metal GPU compression: retained a reduced destination containing GPU writes");
+            }
+            return None;
+        }
+        let Some(made) = make_with_mip_policy(current.memory, desc, current.usage, false, true) else {
+            if REFUSED.fetch_add(1, Ordering::Relaxed) < 32 {
+                tracing::info!(memory = old.memory, first_mip = old.first_mip,
+                    "metal GPU compression: full destination allocation failed");
+            }
+            return None;
+        };
+        let new = Arc::new(made);
+        let old = textures.insert(key, new.clone()).unwrap();
+        unreserve(&old);
+        (new, old)
+    };
+    crate::descriptor::metal::strip_texture_requeue(&old, true);
+    retire_remade(old);
+    static PROMOTED: AtomicU64 = AtomicU64::new(0);
+    if PROMOTED.fetch_add(1, Ordering::Relaxed) < 32 {
+        tracing::info!(memory = new.memory, width = new.width, height = new.height, mips = new.mips,
+            "metal GPU compression: promoted a destination to its full mip chain");
+    }
+    Some(new)
+}
+
 fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     let is_target_desc = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0;
     let exact_key = tex_key(memory, desc, false)?;
@@ -2268,6 +2315,16 @@ fn usage_for(desc: &ResourceDesc) -> u64 {
 
 /// A texture for `desc` at `memory`, with `more` usage than it needs.
 fn make(memory: usize, desc: &ResourceDesc, more: u64, alias_pool: bool) -> Option<MetalTexture> {
+    make_with_mip_policy(memory, desc, more, alias_pool, false)
+}
+
+fn make_with_mip_policy(
+    memory: usize,
+    desc: &ResourceDesc,
+    more: u64,
+    alias_pool: bool,
+    require_full_mips: bool,
+) -> Option<MetalTexture> {
     let m = super::metal()?;
     let raw_format = storage_pixel(desc);
     if raw_format == mtl::INVALID {
@@ -2455,6 +2512,9 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, alias_pool: bool) -> Opti
     let (mut first_mip, mut est_bytes) = (0u32, full_bytes);
     if !target {
         if !try_reserve(full_bytes, false) {
+            if require_full_mips {
+                return None;
+            }
             let budget = low_detail_bytes();
             let mut tried_low = false;
             // A small texture whose whole chain already fits the low-detail
@@ -4211,6 +4271,40 @@ mod tests {
         forget_copy(&low);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn gpu_bake_promotes_a_reduced_bc3_destination_before_writes() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED gpu_bake_promotes_a_reduced_bc3_destination_before_writes: no Metal bridge");
+            return;
+        }
+        let resource = crate::resource::test_texture(512, 512, 78, 0);
+        let (_, mut desc) = crate::resource::texture_memory(resource).expect("test texture description");
+        desc.mip_levels = 0;
+        let layout = crate::resource::texture_layout(&desc).expect("BC3 layout");
+        let len = (layout.planes[0].layout.size as usize).next_multiple_of(1 << 16);
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!memory.is_null());
+
+        let before = total_copy_bytes();
+        TEST_CAP.store(before + (128 << 10), Ordering::Release);
+        let reduced = texture_of(memory as usize, &desc).expect("reduced BC3 copy");
+        assert!(reduced.first_mip() > 0);
+        assert!(promote_bake_copy(&reduced, &desc).is_none());
+        assert!(Arc::ptr_eq(&cached(memory as usize, &desc).unwrap(), &reduced));
+
+        TEST_CAP.store(before + (4 << 20), Ordering::Release);
+        let full = promote_bake_copy(&reduced, &desc).expect("complete BC3 chain");
+        assert_eq!(full.detail(), (0, crate::resource::mip_count(&desc)));
+        assert!(Arc::ptr_eq(&cached(memory as usize, &desc).unwrap(), &full));
+        assert_ne!(full.handle, reduced.handle);
+
+        TEST_CAP.store(0, Ordering::Release);
+        forget_copy(&full);
+        drop(full);
+        drop(reduced);
+        unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 
     /// Run jd-21: heap-direct fills took the cache to the spare-room line of a

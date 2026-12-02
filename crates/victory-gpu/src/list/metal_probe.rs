@@ -30,6 +30,16 @@ fn trace_hdr(frame: u64) -> bool {
     hdr_probe_on() && settings().is_some_and(|(at, _)| at.frame() == Some(frame))
 }
 
+fn sun_probe_on() -> bool {
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    *TRACE.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_SUN"))
+}
+
+fn trace_sun(frame: u64) -> bool {
+    sun_probe_on() && settings().and_then(|(at, _)| at.frame())
+        .is_some_and(|first| (first..=first.saturating_add(24)).contains(&frame))
+}
+
 fn is_hdr_scene_target(texture: &MetalTexture) -> bool {
     matches!(
         texture.format,
@@ -244,7 +254,8 @@ impl Recording {
         let skin = skin.is_some_and(|(asked, _)| asked.frame() == Some(frame));
         let post = post.is_some() && post_sample(post_anchor(), frame).is_some();
         let hdr = trace_hdr(frame);
-        if !skin && !post {
+        let sun = trace_sun(frame);
+        if !skin && !post && !sun {
             return;
         }
         let Some((start, end, step, heap)) = self.heap_spans[0] else {
@@ -281,7 +292,7 @@ impl Recording {
                 tracing::info!(frame, hash = %shader.hash, ?actual, handle = texture.handle,
                     slot = u.slot, offset = u.table_offset_dwords, "metal skin probe producer UAV");
             }
-            if (skin || post) && u.slot == 0 && u.table_offset_dwords == 496
+            if (skin || post || sun) && u.slot == 0 && u.table_offset_dwords == 496
                 && (texture.format == mtl::BGR5A1_UNORM || texture.expanded_packed_color())
             {
                 self.probe_sun_mask(frame, shader.hash.as_str(), &texture);
@@ -315,10 +326,9 @@ impl Recording {
     }
 
     fn probe_sun_mask(&mut self, frame: u64, hash: &str, texture: &Arc<MetalTexture>) {
-        static TRACE: OnceLock<bool> = OnceLock::new();
-        let with_arguments = *TRACE.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_SUN"));
+        let with_arguments = sun_probe_on();
         let stage = if with_arguments {
-            if !settings().is_some_and(|(at, _)| at.frame() == Some(frame)) {
+            if !trace_sun(frame) {
                 return;
             }
             match hash {

@@ -1,21 +1,22 @@
 # MIXVI continuation notes
 
-Updated: 2026-12-02
+Updated: 2026-12-03
 
 ## Current working base
 
 - Primary working source: public ViMac project on Radicle, `rad:z2eMdsThVmw85DvnRgcYn5fjEAfhR`.
 - Radicle Explorer: <https://radicle.network/nodes/iris.radicle.network/rad%3Az2eMdsThVmw85DvnRgcYn5fjEAfhR>
 - Fetch URL: `https://iris.radicle.network/rad:z2eMdsThVmw85DvnRgcYn5fjEAfhR.git`
-- Source branch: `vimac-res-fix`, fetched at `3d4e40ca2ff2722ab75df25c340e910f08c6f246`.
+- Source branch `vimac-res-fix`. Local work starts at `3d4e40c`; the latest inspected upstream revision is `60ad319`.
 - Active local branch: `codex/vimac-radicle`, based on the Radicle branch.
+- Private source checkpoint: `project-owner/MIXVI`, branch `codex/mixvi-native-metal`.
 - The repository's `radicle` Git remote is read/fetch access through the public Iris node. Do not push to the original project: its delegate owns that repository.
 - The previous private GitHub MIXVI repo (`project-owner/MIXVI`) is preserved on `origin/main`. Its history is unrelated to this ViMac history; do not merge or force-push between them.
 - Radicle CLI 1.10.3 is installed. A local Radicle profile/identity has not been created. Publishing a new Radicle fork will require the user to initialize their own identity with `rad auth` and choose/store its passphrase themselves.
 
 ## Current priority
 
-Make the prologue reliably playable with clear frames, complete textures/faces, correct lighting, and working DualSense controls. Preserve image quality at 600p internal with MetalFX to 1080p, use Rosetta 2 and native Metal/unified memory, and optimize the stutter without a hard RAM cap. Continue measuring memory; the preferred target is around 11 GB when possible. DualSense control has been confirmed working by the user. The current step is image clarity; after it, investigate the user's reported first-scene stutters and geometry/texture that appears late, especially the main character's head appearing green or black before resolving.
+Make every scene render correctly, including faces, hair, clothing, the environment, lights, and shadows. Use bounded test runs and start with the known prologue failures. Preserve the 600p internal rendering, MetalFX to 1080p, Rosetta 2, native Metal, and unified memory setup. Record frame time and memory without setting a hard RAM cap. The user confirmed DualSense controls work. Prioritize visual correctness before performance and memory tuning.
 
 ## Project lineage and reference repositories
 
@@ -44,7 +45,7 @@ Review licenses and provenance before carrying code over. Keep the README clear 
 - One fix per commit, with its source at the start of the message (for this base, `from Radicle <hash>:`; otherwise `mac:`).
 - Keep new behavior behind a `VICTORY_*` switch, off until measured. Keep Mac-specific code separate where possible.
 - Do not run tests unless requested. When the user asks for tests, use the repository's documented commands and update `README.md` with measured results.
-- Update this file and the README at each meaningful project session; commit and publish only to a user-owned Radicle fork after the user has configured their Radicle identity.
+- Update this file and the README after verified tests. Publish source-only checkpoints to the user's private GitHub `codex/mixvi-native-metal` branch. Check each update against the asset policy.
 
 ## Current session
 
@@ -197,3 +198,12 @@ Review licenses and provenance before carrying code over. Keep the README clear 
 - The matching `standard_dirt_alpha` transmission and prepass shaders use the second b500 word for a byte address in graphics root table 0 dword 672, where the direct character materials use dword 688. Instruction tracing identified texture words 0, 1, 4, 5, 6 and 8 for both shaders, with word 7 also sampled by transmission. `VICTORY_METAL_ALPHA_SOURCES=1` resolves those indices as required textures on the existing native material path. The two bounded comparisons keep the other switches equal and capture the title's transmission draw and optical composite. Logs are `/tmp/mixvi-glass-0-1.log` and `/tmp/mixvi-glass-1-1.log`.
 - Across five sampled records, the glass baseline declared 32 textures. Two had no native backing and 12 were missing top mips. With the switch on, all 32 resolved at full detail. Commit `7468b35` passed the asset policy. The opening still glared, and the next clip retained dark indoor faces. The pinned test reached frame 2032 with zero GPU errors and ended at the 36-second scene timer. During both runs, much of the light spike was already in the scene before the heat-haze pass. In the paired snapshots that pass and the optical composite made no visible change in measured luminance. Contact sheet `/tmp/mixvi-glass-source-contact.png`.
 - The baseline stopped after the frame 1680 summary. The native process sample confirms Rosetta translation and shows the title main thread waiting on a Wine address, with the Metal submit and completion workers waiting. It recorded 12.4 GiB physical footprint at sampling time and 12.9 GiB peak (macOS sample labels these `G`). The stack does not show which title action needs to wake. `VICTORY_METAL_STALL_DIAGNOSTICS=1` takes a queue-state snapshot eight seconds after frame progress stops, including pending submissions and fence/segment waits. Sample `/tmp/mixvi-glass-0-1-1-stall.sample`.
+- The no-probe run with the five visual switches active reached frame 2137 and completed its 60-second scene timer with no queue-stall report or Metal errors. It fell to 3.52 FPS in the last sample during an upload burst, with 11,600 MiB Metal allocation. Log `/tmp/mixvi-stall-queue-state-1.log`.
+- Diner frame 1765 already contained the bright regions at the tiled-lighting output. Paired sky, sun scattering, heat haze and optical composite readbacks showed no substantial change at those passes. Log `/tmp/mixvi-diner-stages-1.log`, captures `/tmp/mixvi-diner-stages-post-1`.
+- A native Metal hardware fixture on this M4 confirmed the constant depth bias operates in depth-buffer steps. On a Depth32Float target, bias 1024 moved a 0.25 depth by 0.00003052 and a 0.625 depth by 0.00006104. Both match the D3D floating-point depth bias formula. The existing Depth32Float conversion stays in place. Log `/tmp/mixvi-depth-bias.log`.
+- Ported the targeted demotion retry from Radicle `484e8de` behind `VICTORY_METAL_REQUEUE_DEMOTED=1` in `6ef4872`. Its Wine/Metal test passed: a stripped slot was refilled from the next speculative allocation budget. The 60-second prologue run reached frame 2322 with zero GPU errors and peak sampled allocation of 10,937 MiB, but logged no use of the retry path. It stays opt-in. Log `/tmp/mixvi-refill-demoted-1.log`.
+- The paired sun-shadow probe at frame 1722 matched eight cascade programs targeting the same writable RGBA8 mask. Three indirect records had nonzero groups: checkerboard `(116,1,1)` changed 2,136 pixels, checkerboard PPPC `(109,1,1)` changed 3,020 pixels, and PPPC `(51,1,1)` changed 1,039 pixels. The other five had zero groups and unchanged masks. This verifies the expanded mask receives real writes during the cutscene. The equivalent packed-format run is next. Log `/tmp/mixvi-sun-dispatch-1.log`, captured arguments and before/after masks `/tmp/mixvi-sun-dispatch-post-1`.
+
+## Private GitHub checkpoint
+
+Use `codex/mixvi-native-metal` in private MIXVI when continuing on another machine. The first checkpoint, `c0d5cf1`, imports the ViMac source without the upstream screenshot and carries the verified MIXVI changes through local commit `d479047`. The published branch has source-only history. Commit trailers with `Local-development-commit` map its commits to the original local branch. Keep the title files, shader caches, captures, and run logs outside either checkout.

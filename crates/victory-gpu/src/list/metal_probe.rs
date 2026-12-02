@@ -983,7 +983,7 @@ impl Recording {
 
     fn probe_material_draw(&self, frame: u64, shader: &crate::pipeline::Shader) {
         if let Some(layout) = super::material::material_layout(&shader.hash) {
-            self.probe_ped_sources(frame, layout);
+            self.probe_ped_sources(frame, shader, layout);
         }
         let Some(target) = self.colors.first().and_then(Option::as_ref) else {
             return;
@@ -991,7 +991,10 @@ impl Recording {
         let Some((_, texture, (width, height), _, format)) = super::attachment(target, false) else {
             return;
         };
-        if width < 512 || height < 256 || format != mtl::RGBA8_UNORM_SRGB {
+        let colors = self.colors.iter().flatten().count();
+        if width < 512 || height < 256 || colors < 3
+            || !matches!(format, mtl::RGBA8_UNORM | mtl::RGBA8_UNORM_SRGB)
+        {
             return;
         }
         static SEEN: Mutex<BTreeSet<(u64, String)>> = Mutex::new(BTreeSet::new());
@@ -999,17 +1002,18 @@ impl Recording {
         if seen.len() >= 1024 || !seen.insert((texture.handle, shader.hash.clone())) {
             return;
         }
-        tracing::info!(frame, target = texture.handle, colors = self.colors.len(),
-            hash = %shader.hash, "metal material probe draw");
+        tracing::info!(frame, target = texture.handle, colors, view_format = format,
+            backing_format = texture.format, hash = %shader.hash,
+            deferred_material_table = reflected_srv(shader, (0, 688)), "metal material probe draw");
     }
 
-    fn probe_ped_sources(&self, frame: u64, layout: super::material::MaterialLayout) {
+    fn probe_ped_sources(&self, frame: u64, shader: &crate::pipeline::Shader, layout: super::material::MaterialLayout) {
         let Some(material) = self.material_textures(layout) else { return };
         let kind = layout.kind;
         let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
         static SEEN: Mutex<BTreeSet<(&str, u64, u32)>> = Mutex::new(BTreeSet::new());
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.len() >= 64 || !seen.insert((kind, material.buffer, material.offset)) {
+        if seen.len() >= 192 || !seen.insert((kind, material.buffer, material.offset)) {
             return;
         }
         let sources = material.indices[..layout.words.len()].iter().map(|&index| {
@@ -1028,7 +1032,8 @@ impl Recording {
             });
             (index, declared_memory, native)
         }).collect::<Vec<_>>();
-        tracing::info!(frame, kind, material_offset = material.offset, ?sources, "metal character material source bindings");
+        tracing::info!(frame, kind, material_offset = material.offset, hash = %shader.hash,
+            ?sources, "metal character material source bindings");
     }
 
     pub(super) fn probe_targets(&mut self, pass: super::PassKey) {

@@ -2371,21 +2371,6 @@ fn make_with_mip_policy(
     if !format::shader_writable(format) {
         usage &= !2;
     }
-    // A sampled copy is held to the cache's cap: nothing can be made until a
-    // sweep frees room, so refuse here, before the layout and the rest of the
-    // work, and let the sweep come first (`REFUSED_FRAMES`). Run jd-21 walked
-    // every slot of a heap every frame, refusing 275,280 times and making no
-    // copy at all.
-    if !target && total_copy_bytes().saturating_add(4096) > copy_limit(true) {
-        // The slot keeps its stand-in; within the hold a draw asking again
-        // costs only this check and is not counted again.
-        WAS_REFUSED.with(|c| c.set(true));
-        if !waiting_after_refusal() {
-            note_refused(crate::resource::mip_count(desc), desc, 0, true);
-        }
-        return None;
-    }
-    let layout = if target { None } else { crate::resource::texture_layout(desc).map(|t| t.planes[0].layout.clone()) };
     let title_mips = crate::resource::mip_count(desc);
     let mips = if scaled_mip_copies() {
         title_mips.min(crate::resource::full_mip_count(desc))
@@ -2405,14 +2390,11 @@ fn make_with_mip_policy(
     // 1-mip non-target textures whose bytes lie in a single contiguous wrapped
     // title MTLBuffer with Metal linear alignment: zero `copy_heap`, zero
     // detiling, zero upload, instant unified-memory CPU->GPU visibility.
-    if !target
-        && desc_swizzle(desc) == 0
-        && kind == 2
-        && mips == 1
-        && layers == 1
-        && samples == 1
-        && (usage & 4) == 0
-        && let Some(l) = layout.as_ref()
+    let copy_layout = || crate::resource::texture_layout(desc).map(|t| t.planes[0].layout.clone());
+    let linear_candidate = !target && kind == kind::TWO && mips == 1 && layers == 1 && samples == 1 && usage & 4 == 0;
+    let layout = if linear_candidate { copy_layout() } else { None };
+    if let Some(l) = layout.as_ref()
+        && l.desc.swizzle.0 == 0
         && l.desc.block == 1
         && l.mips.len() == 1
     {
@@ -2498,6 +2480,15 @@ fn make_with_mip_policy(
             });
         }
     }
+    // The copy budget applies only after the attempt to make a zero-copy view.
+    if !target && total_copy_bytes().saturating_add(4096) > copy_limit(true) {
+        WAS_REFUSED.with(|c| c.set(true));
+        if !waiting_after_refusal() {
+            note_refused(title_mips, desc, 0, true);
+        }
+        return None;
+    }
+    let layout = if target { None } else { layout.or_else(copy_layout) };
     let dims_bytes = desc
         .width
         .saturating_mul(u64::from(desc.height.max(1)))
@@ -4272,6 +4263,33 @@ mod tests {
         forget_copy(&low);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_linear_view_stays_available_at_the_sampled_copy_cap() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED a_linear_view_stays_available_at_the_sampled_copy_cap: no Metal bridge");
+            return;
+        }
+        let res = crate::resource::test_texture(64, 64, 28, 1);
+        let (_, desc) = crate::resource::texture_memory(res).expect("texture desc");
+        const LEN: usize = 1 << 16;
+        // SAFETY: fresh pages retained until the Metal view and wrap are released.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        super::super::memory::wrap(at, LEN);
+        let before = copy_bytes();
+        let old_cap = TEST_CAP.swap(before.max(1), Ordering::AcqRel);
+        let view = texture_of(at, &desc);
+        TEST_CAP.store(old_cap, Ordering::Release);
+        let cost = view.as_ref().map(|t| t.est_bytes);
+        let after = copy_bytes();
+        drop(view);
+        super::super::memory::unwrap(at, LEN);
+        // SAFETY: the allocation is ours and has no pending GPU work.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(cost, Some(0));
+        assert_eq!(after, before);
     }
 
     #[test]

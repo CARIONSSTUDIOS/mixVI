@@ -267,6 +267,30 @@ impl Drop for TargetDump {
 }
 
 impl Recording {
+    /// Trace GPU-compressed textures by the title address and native object
+    /// so their producers can be matched to the later material bindings.
+    pub(super) fn probe_block_upload(
+        from: &MetalTexture,
+        to: &MetalTexture,
+        level: u32,
+        slice: u32,
+        size: [u32; 3],
+    ) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_BLOCK_WRITES")) {
+            return;
+        }
+        static SEEN: Mutex<BTreeSet<(usize, crate::metal::Handle, u32, u32)>> = Mutex::new(BTreeSet::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() >= 2048 || !seen.insert((to.memory, to.handle, level, slice)) {
+            return;
+        }
+        tracing::info!(frame = crate::frame::current(), source = from.handle, target = to.handle,
+            memory = to.memory, format = to.console_format, ?level, ?slice, ?size,
+            width = to.width, height = to.height, mips = to.mips, first_mip = to.first_mip(),
+            "metal GPU block-compressed texture write");
+    }
+
     /// Identify the compute stages preparing these inputs by their bound UAVs.
     pub(super) fn probe_compute_writers(
         &mut self,

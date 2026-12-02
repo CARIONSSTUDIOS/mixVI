@@ -3095,6 +3095,9 @@ impl Recording {
                     s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, dst_size);
                     s.barrier();
                     to.gpu_wrote();
+                    if fb == 1 && tb == 4 {
+                        Self::probe_block_upload(&from, &to, to_level, to_slice, dst_size);
+                    }
                     self.current.keep.extend([from, to]);
                     self.current.temp_buffers.push(TempBuffer(buf.handle));
                     return true;

@@ -13,11 +13,9 @@ Updated: 2026-12-02
 - The previous private GitHub MIXVI repo (`project-owner/MIXVI`) is preserved on `origin/main`. Its history is unrelated to this ViMac history; do not merge or force-push between them.
 - Radicle CLI 1.10.3 is installed. A local Radicle profile/identity has not been created. Publishing a new Radicle fork will require the user to initialize their own identity with `rad auth` and choose/store its passphrase themselves.
 
-## Project goal
+## Current priority
 
-Run the Xbox x64 game process under Wine and Rosetta 2 on the user's 16 GB Apple Silicon Mac, render internally at 600p or 720p, upscale to 1080p with MetalFX, reach sustained 30 fps, and keep unified-memory use comparable to Xbox Series S. These are targets, not achieved results.
-
-ViMac's current README reports 15–23 fps and about 10.4–10.8 GB steady GPU device memory on a different 18 GB M3 Pro. Do not present that as a result for the user's machine. Validate every target with local runs and update the main README with measured results after tests.
+Make the game produce a visible frame. The user has reset the earlier resolution, MetalFX-output, frame-rate, and memory targets; do not optimize or claim progress against those targets unless the user brings them back.
 
 ## Project lineage and reference repositories
 
@@ -35,7 +33,7 @@ Review licenses and provenance before carrying code over. Keep the README clear 
 - `./setup.sh` installs/builds the Mac toolchain and builds the Windows x64 executable. It checks for Rosetta 2.
 - Configure `game_dir` in `victory.toml` to the user's external game folder. Never copy game files into Git.
 - Run with the documented launcher: `tools/macos/play-main-mac.sh <game executable> --console series-s`.
-- An opt-in MetalFX spatial pass is in `tools/macos/metal-bridge.sh`: `VICTORY_METALFX=spatial`, optional `VICTORY_METALFX_OUTPUT=1920x1080`, and `VICTORY_METALFX_TRACE=1`. It is off by default. The first local run completed 1280×720 → 1920×1080, but the game window remained black after the Rockstar splash; a completed scaler command buffer is not proof of visible game content.
+- An opt-in MetalFX spatial pass is in `tools/macos/metal-bridge.sh`: `VICTORY_METALFX=spatial`, optional `VICTORY_METALFX_OUTPUT=1920x1080`, and `VICTORY_METALFX_TRACE=1`. It is off by default. The first local run completed 1280×720 → 1920×1080, but the game window remained black after the Rockstar splash.
 
 ## Working rules
 
@@ -59,4 +57,6 @@ Review licenses and provenance before carrying code over. Keep the README clear 
 - First corrected run used `VICTORY_RENDER_SCALE=0.833334` (1066×600 internal), 1280×720 title output, fixed 1920×1080 drawable, native Metal, and Rosetta 2. MetalFX logged `1280x720 -> 1920x1080`; startup reached 30 fps / 33.3 ms with about 6.3 GiB Metal device allocations, `gpu_errors=0`, and 7.1 GiB RAM in the HUD. The game window showed the Rockstar splash, then black with the HUD, and never showed the loading screen or world during this run. Do not report 30 fps as gameplay performance.
 - Captures and logs stayed outside Git: `/tmp/mixvi-vimac-radicle-first-run.png`, `/tmp/mixvi-vimac-radicle-game-window.png`, and `/tmp/mixvi-vimac-radicle-run-corrected.log`.
 - No game assets, game run logs, or captures were added to the repository.
-- Next: trace why the source presented to the final compositor is black after startup despite successful MetalFX completion; verify movies, loading textures, and actual world color before another run. The user is shutting down soon; do not start another run this session. Set up a user-owned Radicle identity before publishing a fork.
+- Ported MacBox GDK's MetalFX isolation pattern from commit `67beea2`: spatial scaling now runs in its own retained Metal command buffer, its completion/error is logged separately, and final presentation follows it on the same queue. The x86_64 Metal bridge compiled successfully; no game launch was performed to verify pixels.
+- Applied MacBox GDK's Rosetta/macOS 26 default from commit `f816a81`: `play-main-mac.sh` now leaves `VICTORY_FAULT_TRACKING` off by default on macOS 26.x, preserves an explicit override, and enables it by default on macOS 27+. The prior black-frame run log said fault tracking was on under macOS 26.7.3.
+- Next: inspect the rebuilt window on a future launch. The prior log already selected presentation plane 0 for Series S, so do not repeat that as the identified cause. If still black, capture actual plane dimensions/pixels and screen-pass pipeline logs. Set up a user-owned Radicle identity before publishing a fork.

@@ -5,7 +5,16 @@
 [ -n "$1" ] || { echo "usage: $0 <the game's executable>" >&2; exit 2; }
 exe="$1"; shift
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
-d VICTORY_PATCH_MASKED all;        d VICTORY_FAULT_TRACKING 1
+d VICTORY_PATCH_MASKED all
+# Match MacBox GDK's current Rosetta default: macOS 26.x cannot safely resume
+# cross-page 256-bit AVX stores after a write-guard fault. Preserve an explicit
+# VICTORY_FAULT_TRACKING override; enable by default only on macOS 27+.
+MACOS_MAJOR="$(sw_vers -productVersion 2>/dev/null | cut -d. -f1)"
+if [ "${MACOS_MAJOR:-0}" -ge 27 ] 2>/dev/null; then
+  d VICTORY_FAULT_TRACKING 1
+else
+  d VICTORY_FAULT_TRACKING 0
+fi
 d VICTORY_HALVES_LOCAL 1;          d VICTORY_HALVES_SHARED_LDS 1
 d VICTORY_HALVES_EXCHANGE 1;       d VICTORY_HALVES_WALK 1
 d VICTORY_GUARD_LOOKUP 1;          d VICTORY_AMBIENT estimate

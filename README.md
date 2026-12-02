@@ -46,6 +46,14 @@ Override any setting via environment variables (e.g. `VICTORY_RENDER_SCALE=0.6`,
 
 **Rollback points:** `m3-no-flat-flags` (`2c4e167`) preserves the earlier ViMac state, and `dbb7949` is the base commit directly before the `vimac-res-fix` optimizations.
 
+## MIXVI development direction
+
+MIXVI development now uses this public ViMac Radicle project as its working base: [`rad:z2eMdsThVmw85DvnRgcYn5fjEAfhR`](https://radicle.network/nodes/iris.radicle.network/rad%3Az2eMdsThVmw85DvnRgcYn5fjEAfhR), branch `vimac-res-fix`. The local branch starts from Radicle commit `3d4e40c`; the prior private GitHub MIXVI repository is kept separately and is not this branch's history.
+
+The target is a 16 GB Apple Silicon Mac running the Xbox x64 game process under Wine and Rosetta 2, with a 600p or 720p render path upscaled to 1080p by MetalFX, a sustained 30 fps, and unified-memory use comparable to the Xbox Series S. These are goals, not results. The 15–23 fps and 10.4–10.8 GB figures above come from ViMac's reported 18 GB M3 Pro runs and must not be treated as measurements on the target Mac.
+
+The original MIXVI source plan named [VIctory macOS Halfwave 50](https://github.com/julianships/VIctory-macOS-halfwave50) as its main source, with [3r1 Native Metal](https://github.com/fabriziodee/3r1-Native-Metal) and [GTA6 Native macOS Metal Rust](https://github.com/Deya012/gta6-native-macos-metal-rust) as code and optimization references. This ViMac checkout has its own fork lineage, documented below. Any code carried over from those three references must be reviewed for compatibility, license, and attribution before it is described as incorporated.
+
 ### Next up (roadmap for future sessions)
 
 - **Push toward stable 30 fps on 18 GB:**

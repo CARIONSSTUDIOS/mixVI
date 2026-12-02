@@ -314,6 +314,15 @@ impl<S> Held<S> {
             .collect()
     }
 
+    /// The outstanding fence and reference at each queue head waiting on one.
+    #[cfg(windows)]
+    pub(crate) fn fence_waits(&self) -> impl Iterator<Item = (usize, usize, u64)> + '_ {
+        self.queues.iter().filter_map(|(queue, items)| match items.front()?.0 {
+            Item::FenceWait(fence, reference) => Some((*queue, fence, reference)),
+            _ => None,
+        })
+    }
+
     /// Whether no queue holds anything.
     pub(crate) fn is_empty(&self) -> bool {
         self.queues.is_empty()

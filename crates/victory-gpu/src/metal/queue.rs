@@ -305,6 +305,52 @@ fn order_completion() -> bool {
     })
 }
 
+/// Report queue state even when the title stops presenting or one queue lock
+/// is held indefinitely. Only the diagnostic thread tries these locks.
+fn trace_stalls() {
+    use std::time::Instant;
+
+    if !crate::switch::on("VICTORY_METAL_STALL_DIAGNOSTICS") {
+        return;
+    }
+    tracing::info!("VICTORY_METAL_STALL_DIAGNOSTICS=1: log queue state when frame progress stops");
+    let _ = std::thread::Builder::new().name("victory metal stall trace".into()).spawn(|| {
+        let mut previous_frame = 0;
+        let mut last_progress = Instant::now();
+        let mut reported = false;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let frame = crate::frame::current();
+            if frame != previous_frame {
+                previous_frame = frame;
+                last_progress = Instant::now();
+                reported = false;
+            }
+            if frame == 0 || reported || last_progress.elapsed() < Duration::from_secs(8) {
+                continue;
+            }
+            reported = true;
+            let submit_jobs = SUBMIT.try_lock().ok().map(|jobs| jobs.len());
+            let presents = PENDING_PRESENTS.try_lock().ok().map(|presents| *presents);
+            let completion_last_owed_paying = COMPLETION.try_lock().ok().map(|state| {
+                (state.last, state.owed.front().map(|(serial, _)| *serial), state.owed.len(), state.paying)
+            });
+            let pending_writes_and_signals = PENDING.try_lock().ok().map(|pending| pending.len());
+            let blocked_queues = STATE.try_lock().ok().map(|state| {
+                let waits = state.held.blocked(&read);
+                let fences: Vec<_> = state.held.fence_waits().collect();
+                (waits, fences)
+            });
+            tracing::warn!(
+                frame, ?submit_jobs, ?presents, ?completion_last_owed_paying, ?pending_writes_and_signals,
+                ?blocked_queues, enqueued = ENQUEUED_SEQ.load(Ordering::Acquire),
+                committed = COMMITTED_SEQ.load(Ordering::Acquire), finished = FINISHED_SEQ.load(Ordering::Acquire),
+                "native Metal queue state after eight seconds without a frame"
+            );
+        }
+    });
+}
+
 /// A memory value the title's waits read.
 fn read(address: u64, bytes: u8) -> Option<u64> {
     let mut b = [0u8; 8];
@@ -706,6 +752,7 @@ pub(crate) fn run_ready() {
 fn workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
+        trace_stalls();
         let _ = std::thread::Builder::new().name("victory metal submit".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
             loop {

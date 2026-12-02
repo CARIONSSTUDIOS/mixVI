@@ -195,6 +195,30 @@ struct CompletionState {
     /// By serial, in order.
     owed: VecDeque<(u64, Owed)>,
     last: u64,
+    /// A caller has removed ready entries and is applying their writes.
+    paying: bool,
+}
+
+impl CompletionState {
+    fn take_ready(&mut self, done: u64, ordered: bool) -> Vec<Owed> {
+        if ordered && self.paying {
+            return Vec::new();
+        }
+        let mut ready = Vec::new();
+        while self.owed.front().is_some_and(|(serial, _)| *serial <= done) {
+            ready.push(self.owed.pop_front().unwrap().1);
+        }
+        self.paying = ordered && !ready.is_empty();
+        ready
+    }
+
+    fn take_immediate(&mut self, completed: u64, ordered: bool) -> bool {
+        if self.paying || !can_pay_immediately(&self.owed, completed, self.last) {
+            return false;
+        }
+        self.paying = ordered;
+        true
+    }
 }
 
 static STATE: Mutex<State> = Mutex::new(State { refreshed: u64::MAX, held: Held::new() });
@@ -202,7 +226,11 @@ static SUBMIT: Mutex<VecDeque<SubmitJob>> = Mutex::new(VecDeque::new());
 static SUBMIT_CV: Condvar = Condvar::new();
 static PENDING_PRESENTS: Mutex<u64> = Mutex::new(0);
 static PRESENT_CV: Condvar = Condvar::new();
-static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState { owed: VecDeque::new(), last: 0 });
+static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState {
+    owed: VecDeque::new(),
+    last: 0,
+    paying: false,
+});
 /// Wakes the completion thread when something is owed.
 static OWING: Condvar = Condvar::new();
 static STREAM_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -266,6 +294,19 @@ fn sync() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_SYNC"))
 }
 
+/// Orders CPU writes and signals through one completion owner, even if
+/// several threads observe that the GPU has finished the same serial.
+fn order_completion() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let ordered = crate::switch::on("VICTORY_METAL_ORDER_COMPLETION");
+        if ordered {
+            tracing::info!("VICTORY_METAL_ORDER_COMPLETION=1: ordered Metal completion writes and signals");
+        }
+        ordered
+    })
+}
+
 /// A memory value the title's waits read.
 fn read(address: u64, bytes: u8) -> Option<u64> {
     let mut b = [0u8; 8];
@@ -310,21 +351,23 @@ fn complete() -> bool {
     let Some(m) = super::metal() else { return false };
     advance_finished_tokens();
     let done = m.completed();
-    let finished: Vec<Owed> = {
-        let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        while c.owed.front().is_some_and(|(serial, _)| *serial <= done) {
-            out.push(c.owed.pop_front().unwrap().1);
-        }
-        out
-    };
+    let ordered = order_completion();
+    let finished = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).take_ready(done, ordered);
     if finished.is_empty() {
         return false;
     }
     for owed in finished {
         pay(owed);
     }
+    finish_payment(ordered);
     true
+}
+
+fn finish_payment(ordered: bool) {
+    if ordered {
+        COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).paying = false;
+        OWING.notify_one();
+    }
 }
 
 fn pay(owed: Owed) {
@@ -725,10 +768,11 @@ fn workers() {
                 match job {
                     SubmitJob::Batch { seq, words, keep_bytes, owed } => {
                         if words.is_empty() {
+                            let ordered = order_completion();
                             let (pay_now, last) = {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 let last = c.last;
-                                let p = if can_pay_immediately(&c.owed, m.completed(), last) {
+                                let p = if c.take_immediate(m.completed(), ordered) {
                                     Some(owed)
                                 } else {
                                     owe(&mut c.owed, last, owed);
@@ -740,6 +784,7 @@ fn workers() {
                             record_committed_token(seq, last);
                             if let Some(owed) = pay_now {
                                 pay(owed);
+                                finish_payment(ordered);
                                 let mut s = state();
                                 pump(&mut s);
                             }
@@ -799,9 +844,10 @@ fn workers() {
                         record_committed_token(seq, s);
                     }
                     SubmitJob::Signal { fence, value, pending_id } => {
+                        let ordered = order_completion();
                         let immediate = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
-                            if can_pay_immediately(&c.owed, m.completed(), c.last) {
+                            if c.take_immediate(m.completed(), ordered) {
                                 true
                             } else {
                                 let last = c.last;
@@ -821,6 +867,7 @@ fn workers() {
                         if immediate {
                             crate::fence::set(fence as This, value);
                             finish_pending(&[pending_id]);
+                            finish_payment(ordered);
                         }
                     }
                     SubmitJob::Present { frame, size, texture, overlay } => {
@@ -848,9 +895,9 @@ fn workers() {
             loop {
                 let next = {
                     let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
-                    while c.owed.is_empty() {
+                    while c.owed.is_empty() || c.paying {
                         c = OWING.wait_timeout(c, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
-                        if c.owed.is_empty() {
+                        if c.owed.is_empty() && !c.paying {
                             drop(c);
                             let mut s = state();
                             if !s.held.is_empty() {
@@ -937,5 +984,21 @@ mod tests {
 
         owed.pop_front();
         assert!(can_pay_immediately(&owed, 5, 5));
+    }
+
+    #[test]
+    fn ordered_completion_waits_for_a_caller_applying_earlier_entries() {
+        let mut c = CompletionState { owed: VecDeque::new(), last: 0, paying: false };
+        owe(&mut c.owed, 5, Owed { signals: vec![(1, 10)], ..Default::default() });
+        let first = c.take_ready(5, true);
+        assert_eq!(first[0].signals, [(1, 10)]);
+        assert!(c.owed.is_empty() && c.paying);
+        assert!(!c.take_immediate(5, true));
+
+        owe(&mut c.owed, 6, Owed { signals: vec![(1, 20)], ..Default::default() });
+        assert!(c.take_ready(6, true).is_empty());
+        c.paying = false;
+        let next = c.take_ready(6, true);
+        assert_eq!(next[0].signals, [(1, 20)]);
     }
 }

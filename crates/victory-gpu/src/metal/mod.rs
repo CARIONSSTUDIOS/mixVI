@@ -334,6 +334,11 @@ impl Metal {
         unsafe { self.bridge.call(Call::Release, &mut a) };
     }
 
+    /// Flushes binary archive entries produced by a standalone pipeline prebuild.
+    pub(crate) fn flush_archives(&self) {
+        self.bridge.flush_archives();
+    }
+
     /// Marks a heap-backed resource aliasable (`[r makeAliasable]`) so its
     /// heap bytes can be reused immediately by subsequent allocations on the
     /// same `MTLHeap`.

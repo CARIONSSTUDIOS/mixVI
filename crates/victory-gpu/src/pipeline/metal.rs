@@ -133,12 +133,30 @@ impl Drop for MetalPipeline {
     }
 }
 
+impl MetalPipeline {
+    /// Releases a pipeline that was built only to populate the binary archive.
+    /// It has never been submitted, so no frame retirement is needed.
+    pub(crate) fn release_unsubmitted(self) {
+        let handles = [self.handle, self.depth];
+        std::mem::forget(self);
+        if let Some(m) = crate::metal::metal() {
+            for handle in handles.into_iter().filter(|&h| h != 0) {
+                m.release(handle);
+            }
+        }
+    }
+}
+
 /// Pipelines made: compute, vertex, mesh, geometry.
 static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// (compute, vertex, mesh, geometry) pipelines made so far.
 pub(crate) fn made() -> [u64; 4] {
     MADE.each_ref().map(|r| r.load(Ordering::Relaxed))
+}
+
+pub(crate) fn resolved() -> u64 {
+    made().into_iter().sum()
 }
 
 fn refuse(_why: usize, text: &str, shaders: &[Arc<Shader>]) -> Option<MetalPipeline> {

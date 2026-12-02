@@ -60,7 +60,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 22
+#define ABI 23
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -394,6 +394,20 @@ static void enqueue_archive_add(void (^add_fn)(id<MTLBinaryArchive>))
         }
         atomic_fetch_sub(&archive_pending, 1);
     });
+}
+
+// 20: persist every pipeline archive addition queued before this call.
+static NTSTATUS flush_archives(void *p)
+{
+    (void)p;
+    if (!archive_save_queue) return 0;
+    dispatch_sync(archive_save_queue, ^{
+        @autoreleasepool {
+            ensure_write_archive_on_queue();
+            save_archive_on_queue();
+        }
+    });
+    return 0;
 }
 // Serials are taken and committed under this lock, so they rise in the
 // queue's order.
@@ -4766,6 +4780,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     resident_call,
     make_aliasable,
     make_linear_texture,
+    flush_archives,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

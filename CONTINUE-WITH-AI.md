@@ -15,7 +15,7 @@ Updated: 2026-12-02
 
 ## Current priority
 
-Make the game produce a visible frame. The user has reset the earlier resolution, MetalFX-output, frame-rate, and memory targets; do not optimize or claim progress against those targets unless the user brings them back.
+Fix missing/dark faces, textures/geometry, and lighting in the visible prologue scene. Tune RAM only after visual issues are addressed. Earlier resolution, MetalFX-output, and frame-rate targets remain deferred.
 
 ## Project lineage and reference repositories
 
@@ -61,4 +61,7 @@ Review licenses and provenance before carrying code over. Keep the README clear 
 - Applied MacBox GDK's Rosetta/macOS 26 default from commit `f816a81`: `play-main-mac.sh` now leaves `VICTORY_FAULT_TRACKING` off by default on macOS 26.x, preserves an explicit override, and enables it by default on macOS 27+. The prior black-frame run log said fault tracking was on under macOS 26.7.3.
 - Verification run with fault tracking off, the bridge loaded, and `VICTORY_MSC_LIB` set: the game's setup UI/text appeared and audio played, but it did not reach a visible game scene. After roughly a minute, the window showed a blank loading screen. MetalFX logged one completed 1280×720 → 1920×1080 frame. Logs show three dropped indirect geometry draws and shader-converter forward-progress warnings; these are leads, not a proven cause.
 - Verification capture: `/tmp/mixvi-confirm-30s.png` shows the setup warning/background; `/tmp/mixvi-confirm-first-scene.png` was taken after the window returned to a blank loading screen (desktop was foreground by capture time). Run log: `/tmp/mixvi-confirm-run-final.log`. The process was stopped after inspection; do not claim the first world scene is visible.
-- Next: inspect the rebuilt window on a future launch. The prior log already selected presentation plane 0 for Series S, so do not repeat that as the identified cause. If still black, capture actual plane dimensions/pixels and screen-pass pipeline logs. Set up a user-owned Radicle identity before publishing a fork.
+- Latest scene capture: `/tmp/mixvi-prologue-textures.png`; log `/tmp/mixvi-ongoing-run.log`. The prologue hallway is visible and subtitle text is readable, but facial detail, geometry/textures, and lighting remain faulty. HUD sample: 4.5 FPS, 220 ms/frame, 13.6 GB RAM. Game is stopped.
+- Added a native Metal route to `translate --cache --pipelines`: pipeline records now resolve through `MetalPipeline::new`, temporary states release immediately, and bridge ABI 23 adds an archive flush on completion. The external Metal archive remains compatible with unified-memory game resources. Built the x86_64 Windows CLI and Metal bridge successfully; no tests were run.
+- Started prebuilding the 27,145 pipeline records from external `shaders.rpf`; user stopped it at 1,407 processed / 1,299 Metal states resolved. Archive writes are incremental. Log: `/tmp/mixvi-metal-pipeline-prebuild.log`. No `victory.exe`, Wine translate, or game process remains running. Resume with `VICTORY_GPU=metal tools/macos/victory.sh translate --cache --pipelines /Volumes/KINGSTON/GTAXbox.v1.0.2.1/shaders.rpf /Volumes/KINGSTON/GTAXbox.v1.0.2.1/pack` and the bridge/cache environment from the prior launch.
+- Reference check: the main repo's pipeline prebuild creates a D3D12 library; MacBox GDK has runtime Metal archive caching; 3r1 reports shader prewarming. No full native Metal shader-pack prebuilder was found in the provided references, so this branch adds one.

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 22;
+pub(crate) const ABI: u64 = 23;
 
 /// Pool flag bits packed in [`TextureArgs::exclusive`].
 pub(crate) const TEX_FLAG_EXCLUSIVE: u64 = 1;
@@ -51,6 +51,7 @@ pub(crate) enum Call {
     Resident = 17,
     MakeAliasable = 18,
     LinearTexture = 19,
+    FlushArchives = 20,
 }
 
 /// The allocations behind `count` handles (a slice in this process's memory)
@@ -489,5 +490,11 @@ impl Bridge {
     pub(crate) fn nop(&self) {
         // SAFETY: the entry reads nothing.
         unsafe { (self.unix_call)(self.handle, Call::Nop as u32, std::ptr::null_mut()) };
+    }
+
+    /// Flushes pending native Metal binary-archive additions to disk.
+    pub(crate) fn flush_archives(&self) {
+        // SAFETY: entry 20 takes no arguments and synchronizes its serial save queue.
+        unsafe { (self.unix_call)(self.handle, Call::FlushArchives as u32, std::ptr::null_mut()) };
     }
 }

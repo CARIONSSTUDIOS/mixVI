@@ -1360,7 +1360,13 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 /// Saves the pipeline cache now if anything was added (at the end of a run).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
-    library::save(true);
+    if crate::metal::on() {
+        if let Some(m) = crate::metal::metal() {
+            m.flush_archives();
+        }
+    } else {
+        library::save(true);
+    }
 }
 
 /// The pre-build: a title pipeline made ahead of a run into the pipeline
@@ -1419,6 +1425,16 @@ impl Prebuild {
     /// Makes the host pipeline, or finds it in the library; why not if it
     /// gets none.
     pub fn make(&self) -> Result<(), String> {
+        if crate::metal::on() {
+            let Some(pipeline) = metal::MetalPipeline::new(&self.shaders, self.graphics.as_deref()) else {
+                return Err(match self.shaders.iter().find(|s| s.translated().is_none()) {
+                    Some(s) => format!("{} shader does not translate", s.stage),
+                    None => "the native Metal backend refused it".into(),
+                });
+            };
+            pipeline.release_unsubmitted();
+            return Ok(());
+        }
         let key = self.key();
         library::keep_early_list();
         // Without the run's log lines per shader and pipeline: tens of
@@ -1449,7 +1465,11 @@ impl Prebuild {
 #[cfg(windows)]
 pub fn pipeline_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (library::MADE.load(Relaxed), library::LOADED.load(Relaxed))
+    if crate::metal::on() {
+        (metal::resolved(), 0)
+    } else {
+        (library::MADE.load(Relaxed), library::LOADED.load(Relaxed))
+    }
 }
 
 /// Whether a pre-build has put the title pipeline `key` in the library

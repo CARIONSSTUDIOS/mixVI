@@ -68,6 +68,8 @@ With all 53 native ray-builder programs active, bright indoor flashes and uneven
 
 A diner capture verified that three packed indirect-light inputs shared their GPU-written textures and contained lighting data. The same frame had a populated local-light tile list. This result applies to the sampled tiled lighting draw.
 
+The prologue also generated compressed textures whose cached copies lacked their highest-resolution mip levels. With `VICTORY_METAL_SCALED_MIP_COPIES=1` and `VICTORY_METAL_FULL_BAKE_COPIES=1`, a reduced 1024×1024 BC3 destination was rebuilt before the first write. The Metal stream then submitted all 11 levels, and the bounded run reported zero GPU errors. Both switches remain opt-in while the effect on the rendered scene is checked.
+
 `VICTORY_METAL_ALPHA_SOURCES=1` prepares the direct texture reads used by the sampled glass transmission and prepass shaders. All 32 declared textures in the comparison were present at full detail, versus two missing and 12 reduced in the baseline. The test reached frame 2032 and stopped on schedule. Strong glare and intermittent dark areas remain visible.
 
 The native launcher defaults character and glass texture preparation and histogram synchronization on. The individual `VICTORY_METAL_CHARACTER_SOURCES`, `VICTORY_METAL_ALPHA_SOURCES`, and `VICTORY_METAL_HISTOGRAM_SYNC` overrides remain available for comparisons.

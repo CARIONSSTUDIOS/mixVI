@@ -10,33 +10,45 @@ pub(super) struct MaterialLayout {
     pub(super) kind: &'static str,
     table_offset: u64,
     pub(super) words: &'static [u8],
+    additional_character: bool,
 }
 
 const ALPHA_TABLE: u64 = 672;
 const DEFERRED_TABLE: u64 = 688;
+const MAX_MATERIAL_WORDS: usize = 12;
+const TWELVE_WORDS: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 const NINE_WORDS: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8];
 const SEVEN_WORDS: &[u8] = &[0, 1, 2, 3, 4, 5, 6];
 
 pub(super) fn material_layout(hash: &str) -> Option<MaterialLayout> {
-    let (kind, table_offset, words): (_, _, &[u8]) = match hash {
-        "6695d7f5e3f6d351" => ("head", DEFERRED_TABLE, NINE_WORDS),
-        "398971d1222d8f95" => ("skin", DEFERRED_TABLE, NINE_WORDS),
-        "9106dcae9c22bb51" => ("eye", DEFERRED_TABLE, SEVEN_WORDS),
-        "a402e650d0acbc92" => ("standard", DEFERRED_TABLE, SEVEN_WORDS),
-        "dcd05f8eed112e8f" => ("cutout", DEFERRED_TABLE, SEVEN_WORDS),
-        "818a9a0ec6a53abb" => ("multi-uv", DEFERRED_TABLE, &[2]),
-        "1b76b94a7050f184" => ("sheen", DEFERRED_TABLE, &[2]),
-        "c720c39d47924869" => ("alpha-transmission", ALPHA_TABLE, &[0, 1, 4, 5, 6, 7, 8]),
-        "d16aa6328e7f5025" => ("alpha-prepass", ALPHA_TABLE, &[0, 1, 4, 5, 6, 8]),
+    let (kind, table_offset, words, additional_character): (_, _, &[u8], _) = match hash {
+        "6695d7f5e3f6d351" => ("head", DEFERRED_TABLE, NINE_WORDS, false),
+        "398971d1222d8f95" => ("skin", DEFERRED_TABLE, NINE_WORDS, false),
+        "9106dcae9c22bb51" => ("eye", DEFERRED_TABLE, SEVEN_WORDS, false),
+        "a402e650d0acbc92" => ("standard", DEFERRED_TABLE, SEVEN_WORDS, false),
+        "dcd05f8eed112e8f" => ("cutout", DEFERRED_TABLE, SEVEN_WORDS, false),
+        "818a9a0ec6a53abb" => ("multi-uv", DEFERRED_TABLE, &[2], false),
+        "1b76b94a7050f184" => ("sheen", DEFERRED_TABLE, &[2], false),
+        "c720c39d47924869" => ("alpha-transmission", ALPHA_TABLE, &[0, 1, 4, 5, 6, 7, 8], false),
+        "d16aa6328e7f5025" => ("alpha-prepass", ALPHA_TABLE, &[0, 1, 4, 5, 6, 8], false),
+        // These variants use the same table and byte-offset root constant.
+        "fc1cab9b70dd327a" | "a223e485dd8247a3" | "46395a33fdf2a3fa" =>
+            ("standard-variant", DEFERRED_TABLE, SEVEN_WORDS, true),
+        "7fe75645c406cac6" => ("eye-decal", DEFERRED_TABLE, SEVEN_WORDS, true),
+        "b15ba4896d650511" | "a825f7c6be0de95c" => ("head-packed", DEFERRED_TABLE, NINE_WORDS, true),
+        "93667197d3d05e1c" | "9716fb5c196992bd" => ("skin-packed", DEFERRED_TABLE, TWELVE_WORDS, true),
+        "a0f0a3c97bd2074d" | "9452ffb5434e4e15" | "b36c288fccc767b0"
+        | "55cf1a9737f7672f" | "94d281151ca58b4f" | "62f761fb777fc811" =>
+            ("multi-uv-variant", DEFERRED_TABLE, &[2], true),
         _ => return None,
     };
-    Some(MaterialLayout { kind, table_offset, words })
+    Some(MaterialLayout { kind, table_offset, words, additional_character })
 }
 
 pub(super) struct MaterialTextures {
     pub(super) buffer: u64,
     pub(super) offset: u32,
-    pub(super) indices: [u32; 9],
+    pub(super) indices: [u32; MAX_MATERIAL_WORDS],
 }
 
 impl Recording {
@@ -51,7 +63,7 @@ impl Recording {
         let &Root::Table(table) = self.roots[0].first()? else { return None };
         let view = crate::descriptor::view(table.checked_add(layout.table_offset * 4)?)?;
         let (buffer, len) = crate::descriptor::host::buffer_range(&view)?;
-        let mut bytes = [0; 36];
+        let mut bytes = [0; MAX_MATERIAL_WORDS * 4];
         let first = usize::from(layout.words[0]);
         let last = usize::from(*layout.words.last()?);
         let field = u64::from(offset) + first as u64 * 4;
@@ -63,7 +75,7 @@ impl Recording {
         if !crate::host::read_into(address as *const u8, read) {
             return None;
         }
-        let mut indices = [0; 9];
+        let mut indices = [0; MAX_MATERIAL_WORDS];
         for (index, &word) in indices.iter_mut().zip(layout.words) {
             let at = usize::from(word) * 4;
             *index = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("one texture index"));
@@ -74,9 +86,12 @@ impl Recording {
     pub(super) fn prepare_material_textures(&mut self, hash: &str) {
         let Some(layout) = material_layout(hash) else { return };
         static CHARACTER: OnceLock<bool> = OnceLock::new();
+        static ADDITIONAL_CHARACTER: OnceLock<bool> = OnceLock::new();
         static ALPHA: OnceLock<bool> = OnceLock::new();
         let (setting, name) = if layout.table_offset == ALPHA_TABLE {
             (&ALPHA, "VICTORY_METAL_ALPHA_SOURCES")
+        } else if layout.additional_character {
+            (&ADDITIONAL_CHARACTER, "VICTORY_METAL_EXTENDED_CHARACTER_SOURCES")
         } else {
             (&CHARACTER, "VICTORY_METAL_CHARACTER_SOURCES")
         };
@@ -88,7 +103,7 @@ impl Recording {
         let indices = &mut material.indices[..layout.words.len()];
         indices.sort_unstable();
 
-        let mut slots = [(0, 0); 9];
+        let mut slots = [(0, 0); MAX_MATERIAL_WORDS];
         let mut count = 0;
         let mut region = (0, false);
         for &index in indices.iter() {
@@ -126,8 +141,15 @@ impl Recording {
             }
         }
         static LOGGED_CHARACTER: AtomicU64 = AtomicU64::new(0);
+        static LOGGED_ADDITIONAL: AtomicU64 = AtomicU64::new(0);
         static LOGGED_ALPHA: AtomicU64 = AtomicU64::new(0);
-        let logged = if layout.table_offset == ALPHA_TABLE { &LOGGED_ALPHA } else { &LOGGED_CHARACTER };
+        let logged = if layout.table_offset == ALPHA_TABLE {
+            &LOGGED_ALPHA
+        } else if layout.additional_character {
+            &LOGGED_ADDITIONAL
+        } else {
+            &LOGGED_CHARACTER
+        };
         if logged.fetch_add(1, Ordering::Relaxed) < 20 {
             tracing::info!(frame = crate::frame::current(), kind = layout.kind, ready, count,
                 material_buffer = material.buffer, material_offset = material.offset, setting = name,

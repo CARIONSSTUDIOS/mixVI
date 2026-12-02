@@ -451,6 +451,45 @@ fn pay(owed: Owed) {
     finish_pending(&owed.pending_ids);
 }
 
+impl Segment {
+    /// Preserve the previous owner's planes before a list reads or writes a
+    /// twin. A later UAV access can require its copy before the list starts.
+    pub(crate) fn prepare_depth_twins(&self) -> super::Stream {
+        use super::texture::TWIN;
+        let mut prelude = super::Stream::default();
+        for claim in [false, true] {
+            for u in &self.twin_uses {
+                if (u.first == TWIN || u.late == Some(TWIN)) != claim {
+                    continue;
+                }
+                if claim {
+                    u.depth.prepare_shared_twin(true, &mut prelude);
+                }
+                let Some(newer) = u.depth.twin_newer() else { continue };
+                // Another claim in this prelude must see only completed
+                // copies, never a write still to come in the segment.
+                let (copy, start) = crate::list::metal::twin_submitted(
+                    u.first, u.late, None, newer.load(Ordering::Relaxed),
+                );
+                if let Some(to_depth) = copy {
+                    u.depth.record_twin_sync(to_depth, &mut prelude);
+                    prelude.barrier();
+                }
+                newer.store(start, Ordering::Relaxed);
+            }
+        }
+        for u in &self.twin_uses {
+            if let (Some(last), Some(newer)) = (u.last, u.depth.twin_newer()) {
+                newer.store(last, Ordering::Relaxed);
+            }
+        }
+        for owner in self.twin_owners.values() {
+            owner.set_shared_twin_owner();
+        }
+        prelude
+    }
+}
+
 /// Runs what may run, queueing ready batches to the async Metal submit worker.
 fn pump(s: &mut State) {
     if super::metal().is_none() {
@@ -485,32 +524,7 @@ fn pump(s: &mut State) {
                         super::texture::note_used(t);
                     }
                 }
-                // Depth/stencil textures with shared compute-writable twins:
-                // flush `first == DEPTH` uses before `first == TWIN` uses claim
-                // the shared planes, then record end-of-segment ownership.
-                let mut prelude = super::Stream::default();
-                for pass in [super::texture::DEPTH, super::texture::TWIN] {
-                    for u in &segment.twin_uses {
-                        if u.first != pass {
-                            continue;
-                        }
-                        if pass == super::texture::TWIN {
-                            u.depth.prepare_shared_twin(true, &mut prelude);
-                        }
-                        let Some(newer) = u.depth.twin_newer() else { continue };
-                        let (to_depth, after) =
-                            crate::list::metal::twin_submitted(u.first, u.late, u.last, newer.load(Ordering::Relaxed));
-                        newer.store(after, Ordering::Relaxed);
-                        if let Some(to_depth) = to_depth {
-                            u.depth.record_twin_sync(to_depth, &mut prelude);
-                        }
-                    }
-                }
-                for u in &segment.twin_uses {
-                    if u.last == Some(super::texture::TWIN) {
-                        u.depth.set_shared_twin_owner();
-                    }
-                }
+                let mut prelude = segment.prepare_depth_twins();
                 if !prelude.is_empty() {
                     batch_words.extend_from_slice(prelude.sealed());
                 }

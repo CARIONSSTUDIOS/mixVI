@@ -167,6 +167,8 @@ pub(crate) struct Segment {
     pub(crate) after: Vec<(u64, Written, usize)>,
     /// Depth/stencil textures used in this segment, synced at submission in order.
     pub(crate) twin_uses: Vec<TwinUse>,
+    /// Final owner of each set of shared planes, in recording order.
+    pub(crate) twin_owners: std::collections::HashMap<usize, Arc<MetalTexture>>,
     /// What its commands name, kept alive until then.
     pub(crate) keep: Vec<Arc<MetalTexture>>,
     /// Staging memory of the uploads it records (copy sources brought up
@@ -347,8 +349,6 @@ pub(crate) struct Recording {
     vertex: [Option<VertexView>; 16],
     /// Depth/stencil textures used in the current segment (keyed by `Arc::as_ptr`).
     twin_uses: std::collections::HashMap<usize, TwinUse>,
-    /// Current intra-segment owner of each `SharedTwinPlanes` (keyed by shared ptr).
-    segment_twin_owner: std::collections::HashMap<usize, Arc<MetalTexture>>,
     /// Depth/stencil table descriptors discovered in `arguments()` for the current call.
     pending_twin_uses: Vec<(Arc<MetalTexture>, bool)>,
     /// `VICTORY_TEXTURE_BACK` textures written in the current segment, downloaded on segment close.
@@ -769,7 +769,6 @@ impl Recording {
             c.clear();
         }
         self.cache_epoch = 0;
-        self.segment_twin_owner.clear();
         let mut segment = std::mem::take(&mut self.current);
         segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
         segment.uploads = uploads;
@@ -795,7 +794,7 @@ impl Recording {
         if side == TWIN
             && let Some(shared_ptr) = t.depth_twin_shared_ptr()
         {
-            let prev = self.segment_twin_owner.get(&shared_ptr).cloned();
+            let prev = self.current.twin_owners.get(&shared_ptr).cloned();
             if let Some(prev) = prev {
                 if !Arc::ptr_eq(&prev, t) {
                     let prev_key = Arc::as_ptr(&prev) as usize;
@@ -821,11 +820,11 @@ impl Recording {
                         self.current.keep.push(t.clone());
                     }
                     self.current.stream.barrier();
-                    self.segment_twin_owner.insert(shared_ptr, t.clone());
+                    self.current.twin_owners.insert(shared_ptr, t.clone());
                     handed_off = true;
                 }
             } else {
-                self.segment_twin_owner.insert(shared_ptr, t.clone());
+                self.current.twin_owners.insert(shared_ptr, t.clone());
             }
         }
         let key = Arc::as_ptr(t) as usize;
@@ -3947,6 +3946,54 @@ mod tests {
             crate::metal::memory::unwrap(at(b).0 as usize, 0);
         }
         m.release(pipeline.handle);
+    }
+
+    #[test]
+    fn depth_read_then_uav_write_preserves_the_previous_owner() {
+        use crate::metal::texture::{DEPTH, TWIN, texture};
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED depth_read_then_uav_write: no Metal bridge");
+            return;
+        };
+        let resource = || crate::resource::test_texture_flags(16, 16, 55, 1, 2 | 4);
+        let a = texture(resource()).unwrap();
+        let b = texture(resource()).unwrap();
+        let shared = &a.depth_twin().unwrap().planes[0];
+        assert!(Arc::ptr_eq(shared, &b.depth_twin().unwrap().planes[0]));
+        let mut init = Stream::default();
+        for (depth, value) in [(&a, 0x1111), (&b, 0x3333)] {
+            init.clear_uav(2, shared.handle, 0, 16 | (16 << 32), 1, [value, 0, 0, 0]);
+            init.barrier();
+            assert!(depth.record_twin_sync(true, &mut init));
+            init.barrier();
+        }
+        init.clear_uav(2, shared.handle, 0, 16 | (16 << 32), 1, [0x4444, 0, 0, 0]);
+        init.barrier();
+        m.submit(&mut init).unwrap();
+        b.set_shared_twin_owner();
+        b.twin_newer().unwrap().store(TWIN, Ordering::Relaxed);
+
+        // A depth SRV read followed by a UAV write in the same list. Its
+        // first access is to depth, but its submission prelude needs the twin.
+        let mut list = Recording::default();
+        list.use_depth_twin(&a, DEPTH, false);
+        list.use_depth_twin(&a, TWIN, true);
+        list.close();
+        let mut stream = list.done[0].prepare_depth_twins();
+        stream.barrier();
+        let out = m.new_buffer(65536).unwrap();
+        stream.download(shared.handle, 0, 0, [0, 0, 0], [1, 1, 1], out.handle, 0, 256, 256);
+        stream.barrier();
+        assert!(b.record_twin_sync(false, &mut stream));
+        stream.barrier();
+        stream.download(shared.handle, 0, 0, [0, 0, 0], [1, 1, 1], out.handle, 256, 256, 256);
+        let serial = m.submit(&mut stream).unwrap();
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        // SAFETY: both GPU writes finished in our shared buffer.
+        let (current, previous) = unsafe { (*(out.cpu as *const u16), *((out.cpu + 256) as *const u16)) };
+        m.release(out.handle);
+        assert_eq!(current, 0x1111, "the current texture's depth initializes the UAV");
+        assert_eq!(previous, 0x4444, "the previous owner's GPU write survives the handoff");
     }
 
     /// Verifies blit-based depth-twin sync (twin -> depth/stencil -> twin) for

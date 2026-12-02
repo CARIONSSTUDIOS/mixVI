@@ -212,6 +212,9 @@ pub(crate) struct MetalTexture {
     /// polling to every 16 frames until real bytes change.
     false_dirty_streak: AtomicU8,
     next_dirty_check: AtomicU64,
+    /// Backing `MTLBuffer` handle for true zero-copy 2D linear textures (`0` for
+    /// private heap textures), kept resident for the lifetime of this texture.
+    linear_parent: Handle,
 }
 
 #[derive(Default)]
@@ -235,6 +238,21 @@ impl Drop for MetalTexture {
             for (_, v) in views.drain() {
                 if v.handle != 0 {
                     super::memory::bury(v.handle);
+                }
+            }
+        }
+        if self.linear_parent != 0 {
+            let mut parents = LINEAR_PARENTS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = parents.as_mut()
+                && let std::collections::hash_map::Entry::Occupied(mut e) = map.entry(self.linear_parent)
+            {
+                if *e.get() <= 1 {
+                    e.remove();
+                    if map.is_empty() {
+                        LINEAR_PARENTS_NONEMPTY.store(false, Ordering::Release);
+                    }
+                } else {
+                    *e.get_mut() -= 1;
                 }
             }
         }
@@ -619,6 +637,33 @@ static LOW_UPGRADED: AtomicU64 = AtomicU64::new(0);
 static ZERO_COPY_LINEAR: AtomicU64 = AtomicU64::new(0);
 static LINEAR_NONEMPTY: AtomicBool = AtomicBool::new(false);
 static LINEAR_BY_WRAP: Mutex<Option<HashMap<u64, Vec<usize>>>> = Mutex::new(None);
+/// Refcount of live zero-copy 2D linear textures per parent `MTLBuffer` handle
+/// so `memory::sweep` never evicts or unnames a buffer backing a live linear texture.
+static LINEAR_PARENTS_NONEMPTY: AtomicBool = AtomicBool::new(false);
+static LINEAR_PARENTS: Mutex<Option<HashMap<Handle, usize>>> = Mutex::new(None);
+
+fn keep_linear_parents() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = crate::switch::on("VICTORY_METAL_KEEP_LINEAR_PARENTS");
+        if enabled {
+            tracing::info!("VICTORY_METAL_KEEP_LINEAR_PARENTS=1: keep the buffers backing live linear textures resident");
+        }
+        enabled
+    })
+}
+
+/// Adds every `MTLBuffer` handle currently backing a live zero-copy 2D linear
+/// texture to `out` so residency sweeps keep those parent buffers resident.
+pub(crate) fn extend_linear_parent_handles(out: &mut std::collections::HashSet<Handle>) {
+    if !LINEAR_PARENTS_NONEMPTY.load(Ordering::Acquire) {
+        return;
+    }
+    let parents = LINEAR_PARENTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = parents.as_ref() {
+        out.extend(map.keys().copied());
+    }
+}
 /// Upload work breakdown since last frame summary: `[new, dirty_tracked, poll_untracked]`.
 static UP_NEW: AtomicU64 = AtomicU64::new(0);
 static UP_DIRTY: AtomicU64 = AtomicU64::new(0);
@@ -1025,6 +1070,9 @@ pub(crate) fn note_used(t: &MetalTexture) {
     let f = crate::frame::current();
     if t.last_used.load(Ordering::Relaxed) != f {
         t.last_used.store(f, Ordering::SeqCst);
+    }
+    if t.linear_parent != 0 {
+        crate::metal_residency::touch(t.linear_parent);
     }
     if !t.out.load(Ordering::SeqCst) {
         return;
@@ -2284,6 +2332,16 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, alias_pool: bool) -> Opti
                 by.get_or_insert_with(HashMap::new).entry(place.wrap_id).or_default().push(memory);
                 LINEAR_NONEMPTY.store(true, Ordering::Release);
             }
+            let linear_parent = if keep_linear_parents() {
+                let mut parents = LINEAR_PARENTS.lock().unwrap_or_else(|e| e.into_inner());
+                *parents.get_or_insert_with(HashMap::new).entry(place.handle).or_insert(0) += 1;
+                LINEAR_PARENTS_NONEMPTY.store(true, Ordering::Release);
+                drop(parents);
+                crate::metal_residency::touch(place.handle);
+                place.handle
+            } else {
+                0
+            };
             ZERO_COPY_LINEAR.fetch_add(1, Ordering::Relaxed);
             return Some(MetalTexture {
                 handle: made.handle,
@@ -2329,6 +2387,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, alias_pool: bool) -> Opti
                 skip_texcache: AtomicBool::new(false),
                 false_dirty_streak: AtomicU8::new(0),
                 next_dirty_check: AtomicU64::new(0),
+                linear_parent,
             });
         }
     }
@@ -2511,6 +2570,7 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, alias_pool: bool) -> Opti
         skip_texcache: AtomicBool::new(false),
         false_dirty_streak: AtomicU8::new(0),
         next_dirty_check: AtomicU64::new(0),
+        linear_parent: 0,
     })
 }
 
@@ -3071,6 +3131,7 @@ impl MetalTexture {
                         skip_texcache: AtomicBool::new(false),
                         false_dirty_streak: AtomicU8::new(0),
                         next_dirty_check: AtomicU64::new(0),
+                        linear_parent: 0,
                     }));
                 }
                 let shared = {

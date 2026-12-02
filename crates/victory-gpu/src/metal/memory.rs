@@ -1992,10 +1992,11 @@ fn sweep(frame: u64, m: &super::Metal) {
         // the sweep below nothing to take out.
         super::pages::age(frame, settings.idle);
     }
-    let pinned: std::collections::HashSet<super::Handle> = {
+    let mut pinned: std::collections::HashSet<super::Handle> = {
         let state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
         state.as_ref().map(|s| s.counts.keys().copied().collect()).unwrap_or_default()
     };
+    super::texture::extend_linear_parent_handles(&mut pinned);
     if let Some(settings) = settings {
         // A wrap nothing has reached for `idle` frames has its pages unnamed
         // and leaves the set, and is named and put back before the next

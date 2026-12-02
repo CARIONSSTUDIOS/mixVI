@@ -13,7 +13,7 @@
 //! serial submitted.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -125,6 +125,21 @@ enum SubmitJob {
     },
     Sync(Arc<(Mutex<bool>, Condvar)>),
 }
+
+impl SubmitJob {
+    fn phase(&self) -> u8 {
+        match self {
+            Self::Batch { .. } => 2,
+            Self::Uploads { .. } => 3,
+            Self::Signal { .. } => 4,
+            Self::Present { .. } => 5,
+            Self::Sync(_) => 6,
+        }
+    }
+}
+
+const SUBMIT_PHASES: [&str; 7] = ["dequeue", "waiting", "batch", "uploads", "signal", "present", "flush"];
+static SUBMIT_PHASE: AtomicU8 = AtomicU8::new(0);
 
 /// Lock-free submission token tracking so deferred unmaps (`memory::unwrap_deferred`)
 /// capture an exact FIFO ordering token without stalling on `flush_submits()`.
@@ -330,7 +345,9 @@ fn trace_stalls() {
                 continue;
             }
             reported = true;
-            let submit_jobs = SUBMIT.try_lock().ok().map(|jobs| jobs.len());
+            let submit_jobs = SUBMIT.try_lock().ok().map(|jobs| {
+                (jobs.len(), jobs.front().map(|job| SUBMIT_PHASES[usize::from(job.phase())]))
+            });
             let presents = PENDING_PRESENTS.try_lock().ok().map(|presents| *presents);
             let completion_last_owed_paying = COMPLETION.try_lock().ok().map(|state| {
                 (state.last, state.owed.front().map(|(serial, _)| *serial), state.owed.len(), state.paying)
@@ -342,9 +359,11 @@ fn trace_stalls() {
                 (waits, fences)
             });
             tracing::warn!(
-                frame, ?submit_jobs, ?presents, ?completion_last_owed_paying, ?pending_writes_and_signals,
+                frame, submit_phase = SUBMIT_PHASES[usize::from(SUBMIT_PHASE.load(Ordering::Relaxed))],
+                ?submit_jobs, ?presents, ?completion_last_owed_paying, ?pending_writes_and_signals,
                 ?blocked_queues, enqueued = ENQUEUED_SEQ.load(Ordering::Acquire),
                 committed = COMMITTED_SEQ.load(Ordering::Acquire), finished = FINISHED_SEQ.load(Ordering::Acquire),
+                completed_serial = super::metal().map(|metal| metal.completed()),
                 "native Metal queue state after eight seconds without a frame"
             );
         }
@@ -755,11 +774,26 @@ fn workers() {
         trace_stalls();
         let _ = std::thread::Builder::new().name("victory metal submit".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
+            let recheck = crate::switch::on("VICTORY_METAL_SUBMIT_RECHECK");
+            let mut recovered = 0u32;
             loop {
                 let job = {
+                    SUBMIT_PHASE.store(0, Ordering::Relaxed);
                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
                     while q.is_empty() {
-                        q = SUBMIT_CV.wait(q).unwrap_or_else(|e| e.into_inner());
+                        SUBMIT_PHASE.store(1, Ordering::Relaxed);
+                        if recheck {
+                            let (next, timeout) = SUBMIT_CV.wait_timeout(q, Duration::from_millis(50))
+                                .unwrap_or_else(|e| e.into_inner());
+                            q = next;
+                            if timeout.timed_out() && !q.is_empty() && recovered < 16 {
+                                recovered += 1;
+                                tracing::warn!(queued = q.len(), recovered,
+                                    "metal submit: timed recheck found queued work after the wait expired");
+                            }
+                        } else {
+                            q = SUBMIT_CV.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
                     }
                     let first = q.pop_front().unwrap();
                     // Coalesce an Uploads job with an immediately-following non-empty Batch,
@@ -810,6 +844,7 @@ fn workers() {
                     }
                     job
                 };
+                SUBMIT_PHASE.store(job.phase(), Ordering::Relaxed);
                 match job {
                     SubmitJob::Batch { seq, words, keep_bytes, owed } => {
                         if words.is_empty() {

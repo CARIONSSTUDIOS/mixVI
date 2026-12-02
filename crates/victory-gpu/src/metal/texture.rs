@@ -713,8 +713,9 @@ pub(crate) fn evict_linear_wraps(wrap_ids: &[u64]) {
     mems.dedup();
     let mut to_forget: Vec<Arc<MetalTexture>> = Vec::new();
     {
-        let by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        // Insertion and target removal hold TEXTURES before updating BY_MEMORY.
         let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+        let by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(bm), Some(tm)) = (by.as_ref(), map.as_ref()) {
             for mem in mems {
                 if let Some(keys) = bm.get(&mem) {

@@ -48,6 +48,8 @@ MIXVI development now uses this public ViMac Radicle project as its working base
 
 The target is a 16 GB Apple Silicon Mac running the Xbox x64 game process under Wine and Rosetta 2, with a 600p or 720p render path upscaled to 1080p by MetalFX, a sustained 30 fps, and unified-memory use comparable to the Xbox Series S. These are goals, not results. The 15–23 fps and 10.4–10.8 GB figures above come from ViMac's reported 18 GB M3 Pro runs and must not be treated as measurements on the target Mac.
 
+An opt-in MetalFX spatial pass is present in this branch. It is enabled with `VICTORY_METALFX=spatial`; `VICTORY_METALFX_OUTPUT=1920x1080` requests a fixed 1080p drawable, and `VICTORY_METALFX_TRACE=1` logs a completed upscale. The x86_64 Metal bridge compiles with MetalFX weak-linked, but the feature has not yet been verified in a game run on the target Mac.
+
 The original MIXVI source plan named [VIctory macOS Halfwave 50](https://github.com/julianships/VIctory-macOS-halfwave50) as its main source, with [3r1 Native Metal](https://github.com/fabriziodee/3r1-Native-Metal) and [GTA6 Native macOS Metal Rust](https://github.com/Deya012/gta6-native-macos-metal-rust) as code and optimization references. This ViMac checkout has its own fork lineage, documented below. Any code carried over from those three references must be reviewed for compatibility, license, and attribution before it is described as incorporated.
 
 ### Next up (roadmap for future sessions)

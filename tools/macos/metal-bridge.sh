@@ -26,7 +26,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/victory_metal.so -o "$so_tmp" \
-    -x objective-c - -framework Metal -framework QuartzCore -framework Foundation <<'OBJC'
+    -x objective-c - -framework Metal -weak_framework MetalFX -framework QuartzCore -framework Foundation <<'OBJC'
 // The unix side of VIctory's Metal backend. Wine calls these entries from
 // victory.exe through ntdll's __wine_unix_call with one argument pointer, on
 // the calling thread's unix stack (1 MiB). Every argument struct holds only
@@ -38,6 +38,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 // space, so the PE side's memory (command streams, argument bytes, uploads)
 // is read here in place.
 #import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <CommonCrypto/CommonDigest.h>
@@ -699,6 +700,101 @@ static void make_resident(id<MTLAllocation> allocation)
     os_unfair_lock_unlock(&residency_lock);
 }
 
+// Opt-in MetalFX spatial upscaling. Keep one scaler and its two scratch
+// textures for the active dimensions; the game's UI is still composited
+// after the scaler, at the drawable resolution.
+static int mfx_spatial_ok;
+static int mfx_spatial_enabled;
+static int mfx_trace;
+static int mfx_initialized;
+static _Atomic int mfx_traced_success;
+static CGSize mfx_drawable_size;
+static id<MTLFXSpatialScaler> mfx_spatial;
+static u64 mfx_in_w, mfx_in_h, mfx_out_w, mfx_out_h, mfx_in_fmt, mfx_out_fmt;
+static id<MTLTexture> mfx_input, mfx_output;
+static u64 mfx_input_w, mfx_input_h, mfx_input_fmt, mfx_input_usage;
+static u64 mfx_output_w, mfx_output_h, mfx_output_fmt, mfx_output_usage;
+static void mfx_init(void);
+
+static void mfx_init(void)
+{
+    if ([MTLFXSpatialScalerDescriptor class])
+        mfx_spatial_ok = [MTLFXSpatialScalerDescriptor supportsDevice:device] ? 1 : 0;
+    const char *mode = getenv("VICTORY_METALFX");
+    mfx_spatial_enabled = mfx_spatial_ok && mode &&
+        (strcasecmp(mode, "spatial") == 0 || strcmp(mode, "1") == 0);
+    const char *trace = getenv("VICTORY_METALFX_TRACE");
+    mfx_trace = trace && strcmp(trace, "1") == 0;
+    const char *output = getenv("VICTORY_METALFX_OUTPUT");
+    if (mfx_spatial_enabled && output && output[0]) {
+        unsigned w, h;
+        char trailing;
+        if (sscanf(output, "%ux%u%c", &w, &h, &trailing) == 2 &&
+            w > 0 && h > 0 && w <= 4096 && h <= 4096) {
+            mfx_drawable_size = CGSizeMake(w, h);
+        } else {
+            fprintf(stderr, "victory_metal: VICTORY_METALFX_OUTPUT expects WxH (max 4096)\n");
+        }
+    }
+    if (mode && mode[0]) {
+        fprintf(stderr, "victory_metal: MetalFX spatial %s (supported=%d, output=%lux%lu)\n",
+                mfx_spatial_enabled ? "enabled" : "unavailable or disabled",
+                mfx_spatial_ok, (unsigned long)mfx_drawable_size.width,
+                (unsigned long)mfx_drawable_size.height);
+    }
+}
+
+static id<MTLTexture> mfx_private_texture(__strong id<MTLTexture> *slot,
+        u64 *sw, u64 *sh, u64 *sfmt, u64 *susage,
+        u64 w, u64 h, MTLPixelFormat fmt, MTLTextureUsage usage)
+{
+    if (*slot && *sw == w && *sh == h && *sfmt == (u64)fmt && (*susage & usage) == usage)
+        return *slot;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                  width:(NSUInteger)w
+                                                                                 height:(NSUInteger)h
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = usage;
+    td.hazardTrackingMode = MTLHazardTrackingModeTracked;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:td];
+    if (!texture) return nil;
+    make_resident(texture);
+    *slot = texture;
+    *sw = w; *sh = h; *sfmt = (u64)fmt; *susage = (u64)usage;
+    return texture;
+}
+
+static id<MTLFXSpatialScaler> mfx_get_spatial_scaler(MTLPixelFormat in_fmt,
+        MTLPixelFormat out_fmt, NSUInteger in_w, NSUInteger in_h,
+        NSUInteger out_w, NSUInteger out_h)
+{
+    if (!mfx_spatial_enabled || !in_w || !in_h || !out_w || !out_h) return nil;
+    if (mfx_spatial && mfx_in_w == in_w && mfx_in_h == in_h &&
+        mfx_out_w == out_w && mfx_out_h == out_h &&
+        mfx_in_fmt == (u64)in_fmt && mfx_out_fmt == (u64)out_fmt)
+        return mfx_spatial;
+    MTLFXSpatialScalerDescriptor *desc = [MTLFXSpatialScalerDescriptor new];
+    desc.colorTextureFormat = in_fmt;
+    desc.outputTextureFormat = out_fmt;
+    desc.inputWidth = in_w;
+    desc.inputHeight = in_h;
+    desc.outputWidth = out_w;
+    desc.outputHeight = out_h;
+    desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+    id<MTLFXSpatialScaler> scaler = [desc newSpatialScalerWithDevice:device];
+    if (!scaler) {
+        fprintf(stderr, "victory_metal: MTLFXSpatialScaler creation failed (%lux%lu -> %lux%lu)\n",
+                (unsigned long)in_w, (unsigned long)in_h,
+                (unsigned long)out_w, (unsigned long)out_h);
+        return nil;
+    }
+    mfx_spatial = scaler;
+    mfx_in_w = in_w; mfx_in_h = in_h; mfx_out_w = out_w; mfx_out_h = out_h;
+    mfx_in_fmt = (u64)in_fmt; mfx_out_fmt = (u64)out_fmt;
+    return scaler;
+}
+
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
 struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, physical_memory; char name[64]; char err[128]; };
@@ -729,6 +825,7 @@ static NTSTATUS init(void *p)
             }
             init_cache();
         }
+        if (!mfx_initialized) { mfx_init(); mfx_initialized = 1; }
         int all_shards_ok = 1;
         for (int s = 0; s < RES_SHARDS; s++) if (!res_shards[s]) all_shards_ok = 0;
         if (!device || !queue || !event || !fence || !all_shards_ok) {
@@ -784,7 +881,8 @@ static CGSize fit_layer(void)
     macdrv->on_main_thread(^{
         CGSize points = layer.bounds.size;
         CGFloat scale = layer.contentsScale;
-        CGSize pixels = CGSizeMake(points.width * scale, points.height * scale);
+        CGSize pixels = mfx_drawable_size.width > 0 ? mfx_drawable_size
+                         : CGSizeMake(points.width * scale, points.height * scale);
         if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize))
             layer.drawableSize = pixels;
         size = layer.drawableSize;
@@ -1167,13 +1265,66 @@ static NTSTATUS present(void *p)
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
+        id<MTLTexture> present_src = a->texture ? OBJ(a->texture) : nil;
+        NSUInteger mfx_frame_in_w = 0, mfx_frame_in_h = 0;
+        if (mfx_spatial_enabled && pipeline && present_src &&
+            target.width >= present_src.width && target.height >= present_src.height &&
+            (target.width != present_src.width || target.height != present_src.height)) {
+            NSUInteger iw = present_src.width, ih = present_src.height;
+            id<MTLFXSpatialScaler> scaler = mfx_get_spatial_scaler(
+                present_src.pixelFormat, MTLPixelFormatBGRA8Unorm,
+                iw, ih, target.width, target.height);
+            if (scaler) {
+                MTLTextureUsage out_usage = MTLTextureUsageShaderRead |
+                    MTLTextureUsageRenderTarget | scaler.outputTextureUsage;
+                id<MTLTexture> out = mfx_private_texture(
+                    &mfx_output, &mfx_output_w, &mfx_output_h,
+                    &mfx_output_fmt, &mfx_output_usage,
+                    target.width, target.height, MTLPixelFormatBGRA8Unorm, out_usage);
+                id<MTLTexture> input = present_src;
+                MTLTextureUsage in_usage = MTLTextureUsageShaderRead | scaler.colorTextureUsage;
+                if (out && (input.usage & scaler.colorTextureUsage) != scaler.colorTextureUsage) {
+                    input = mfx_private_texture(&mfx_input, &mfx_input_w, &mfx_input_h,
+                        &mfx_input_fmt, &mfx_input_usage,
+                        iw, ih, present_src.pixelFormat, in_usage);
+                    if (input) {
+                        id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+                        [blit waitForFence:fence];
+                        [blit copyFromTexture:present_src sourceSlice:0 sourceLevel:0
+                                sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(iw, ih, 1)
+                                   toTexture:input destinationSlice:0 destinationLevel:0
+                           destinationOrigin:MTLOriginMake(0, 0, 0)];
+                        [blit updateFence:fence];
+                        [blit endEncoding];
+                    }
+                }
+                if (out && input) {
+                    os_unfair_lock_lock(&residency_lock);
+                    if (residency_added) residency_commit_locked();
+                    os_unfair_lock_unlock(&residency_lock);
+                    scaler.colorTexture = input;
+                    scaler.outputTexture = out;
+                    scaler.inputContentWidth = iw;
+                    scaler.inputContentHeight = ih;
+                    scaler.fence = fence;
+                    [scaler encodeToCommandBuffer:commands];
+                    scaler.colorTexture = nil;
+                    scaler.outputTexture = nil;
+                    present_src = out;
+                    if (mfx_trace && !atomic_load(&mfx_traced_success)) {
+                        mfx_frame_in_w = iw;
+                        mfx_frame_in_h = ih;
+                    }
+                }
+            }
+        }
         id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
         // After every encoder submitted before it, and before the next frame
         // overwrites the presented texture (all untracked).
         [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
         if (pipeline) {
             [encoder setRenderPipelineState:pipeline];
-            [encoder setFragmentTexture:OBJ(a->texture) atIndex:0];
+            [encoder setFragmentTexture:present_src atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             if (a->overlay && overlay_pipeline) {
                 [encoder setRenderPipelineState:overlay_pipeline];
@@ -1191,7 +1342,15 @@ static NTSTATUS present(void *p)
         }
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
+        u64 presented_frame = a->frame;
+        NSUInteger presented_w = target.width, presented_h = target.height;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (mfx_frame_in_w && done.status == MTLCommandBufferStatusCompleted &&
+                !atomic_exchange(&mfx_traced_success, 1))
+                fprintf(stderr, "victory_metal: MetalFX spatial completed frame %llu (%lux%lu -> %lux%lu)\n",
+                        (unsigned long long)presented_frame, (unsigned long)mfx_frame_in_w,
+                        (unsigned long)mfx_frame_in_h, (unsigned long)presented_w,
+                        (unsigned long)presented_h);
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)

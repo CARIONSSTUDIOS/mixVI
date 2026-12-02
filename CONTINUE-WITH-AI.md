@@ -35,7 +35,7 @@ Review licenses and provenance before carrying code over. Keep the README clear 
 - `./setup.sh` installs/builds the Mac toolchain and builds the Windows x64 executable. It checks for Rosetta 2.
 - Configure `game_dir` in `victory.toml` to the user's external game folder. Never copy game files into Git.
 - Run with the documented launcher: `tools/macos/play-main-mac.sh <game executable> --console series-s`.
-- Current target output/resolution and MetalFX integration have not yet been validated on the user's machine from this Radicle base. Do not infer success from compilation or a completed MetalFX command buffer alone; inspect captured output and confirm visible game frames.
+- An opt-in MetalFX spatial pass has been ported into `tools/macos/metal-bridge.sh`: `VICTORY_METALFX=spatial`, optional `VICTORY_METALFX_OUTPUT=1920x1080`, and `VICTORY_METALFX_TRACE=1`. It is off by default. The x86_64 bridge compiles and weak-links MetalFX, but the feature and visible output have not been validated in a game run from this base. Do not infer success from compilation or a completed MetalFX command buffer alone; inspect output and confirm visible game frames.
 
 ## Working rules
 
@@ -51,5 +51,8 @@ Review licenses and provenance before carrying code over. Keep the README clear 
 - Resolved the project through the public Iris HTTP API and verified its public `vimac-res-fix` branch.
 - Added the `radicle` read remote and fetched both `vimac-res-fix` and `m3-no-flat-flags`.
 - Created local branch `codex/vimac-radicle` from the Radicle default branch.
+- Ported the opt-in spatial MetalFX pass from the earlier MIXVI bridge work; built `victory_metal.so` as x86_64 and confirmed MetalFX is weak-linked. This is compile evidence only, not a working-game result.
+- Removed the upstream 2.16 MB gameplay screenshot from this derivative because the repository asset policy forbids screenshots; updated the README embed and confirmed `cargo xtask policy` passes.
+- Started `./setup.sh` to rebuild the Wine x64 toolchain after clearing the old build outputs. It has built the x64 dependency libraries and is compiling CrossOver Wine; progress log is `/tmp/mixvi-vimac-radicle-setup.log`.
 - No game assets, game run logs, or captures were added to the repository.
-- Next: finish documenting MIXVI's goals and baseline, build using `./setup.sh`, then run only with the user's external game folder to measure this Mac. Set up a user-owned Radicle identity before publishing a fork.
+- Next: let `./setup.sh` finish, then wire and run the complete x64 shader/game pipeline using the user's external game folder. Validate visible frames, the 600p/720p-to-1080p MetalFX path, performance, and memory. Set up a user-owned Radicle identity before publishing a fork.

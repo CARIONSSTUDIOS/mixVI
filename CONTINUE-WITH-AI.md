@@ -35,7 +35,7 @@ Review licenses and provenance before carrying code over. Keep the README clear 
 - `./setup.sh` installs/builds the Mac toolchain and builds the Windows x64 executable. It checks for Rosetta 2.
 - Configure `game_dir` in `victory.toml` to the user's external game folder. Never copy game files into Git.
 - Run with the documented launcher: `tools/macos/play-main-mac.sh <game executable> --console series-s`.
-- An opt-in MetalFX spatial pass has been ported into `tools/macos/metal-bridge.sh`: `VICTORY_METALFX=spatial`, optional `VICTORY_METALFX_OUTPUT=1920x1080`, and `VICTORY_METALFX_TRACE=1`. It is off by default. The x86_64 bridge compiles and weak-links MetalFX, but the feature and visible output have not been validated in a game run from this base. Do not infer success from compilation or a completed MetalFX command buffer alone; inspect output and confirm visible game frames.
+- An opt-in MetalFX spatial pass is in `tools/macos/metal-bridge.sh`: `VICTORY_METALFX=spatial`, optional `VICTORY_METALFX_OUTPUT=1920x1080`, and `VICTORY_METALFX_TRACE=1`. It is off by default. The first local run completed 1280×720 → 1920×1080, but the game window remained black after the Rockstar splash; a completed scaler command buffer is not proof of visible game content.
 
 ## Working rules
 
@@ -53,6 +53,10 @@ Review licenses and provenance before carrying code over. Keep the README clear 
 - Created local branch `codex/vimac-radicle` from the Radicle default branch.
 - Ported the opt-in spatial MetalFX pass from the earlier MIXVI bridge work; built `victory_metal.so` as x86_64 and confirmed MetalFX is weak-linked. This is compile evidence only, not a working-game result.
 - Removed the upstream 2.16 MB gameplay screenshot from this derivative because the repository asset policy forbids screenshots; updated the README embed and confirmed `cargo xtask policy` passes.
-- Started `./setup.sh` to rebuild the Wine x64 toolchain after clearing the old build outputs. It has built the x64 dependency libraries and is compiling CrossOver Wine; progress log is `/tmp/mixvi-vimac-radicle-setup.log`.
+- Completed `./setup.sh`: rebuilt x64 dependencies and CrossOver Wine, copied GPTK D3DMetal, built the Windows x64 `victory.exe`, and confirmed its `--version` check under Wine/Rosetta 2. The x86_64 Metal bridge was built separately with MetalFX weak-linked.
+- Warmed the external game shader pack into `~/Library/Caches/MIXVI/Radicle/shaders`: 25,422 translated, 467 refused, 0 previously cached; 1,264 MB cache. No D3D12 pipeline library was built because that prebuild is not the native Metal pipeline cache.
+- Generated the 1.0.2.1 wide-store list outside the repo: 117,413 sites. The first corrected run patched all 117,413 with 0 refused and avoided the earlier Rosetta exception.
+- First corrected run used `VICTORY_RENDER_SCALE=0.833334` (1066×600 internal), 1280×720 title output, fixed 1920×1080 drawable, native Metal, and Rosetta 2. MetalFX logged `1280x720 -> 1920x1080`; startup reached 30 fps / 33.3 ms with about 6.3 GiB Metal device allocations, `gpu_errors=0`, and 7.1 GiB RAM in the HUD. The game window showed the Rockstar splash, then black with the HUD, and never showed the loading screen or world during this run. Do not report 30 fps as gameplay performance.
+- Captures and logs stayed outside Git: `/tmp/mixvi-vimac-radicle-first-run.png`, `/tmp/mixvi-vimac-radicle-game-window.png`, and `/tmp/mixvi-vimac-radicle-run-corrected.log`.
 - No game assets, game run logs, or captures were added to the repository.
-- Next: let `./setup.sh` finish, then wire and run the complete x64 shader/game pipeline using the user's external game folder. Validate visible frames, the 600p/720p-to-1080p MetalFX path, performance, and memory. Set up a user-owned Radicle identity before publishing a fork.
+- Next: trace why the source presented to the final compositor is black after startup despite successful MetalFX completion; verify movies, loading textures, and actual world color before another run. The user is shutting down soon; do not start another run this session. Set up a user-owned Radicle identity before publishing a fork.

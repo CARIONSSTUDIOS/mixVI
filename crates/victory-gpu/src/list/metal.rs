@@ -39,6 +39,9 @@ use crate::queue::Written;
 use victory_shader::emit::root::{ParamKind, Visibility};
 use victory_shader::native::RootType;
 
+#[path = "metal_material.rs"]
+mod material;
+
 /// Expanded vertex buffer for a rectangle-list draw with an input layout:
 /// filled at submission time via `crate::primitive::expand_rects` so updates
 /// written by the title between recording and submission are seen.
@@ -1245,6 +1248,9 @@ impl Recording {
                     }
                 }
             }
+        }
+        if !compute && *visibility == Visibility::Pixel && t.heap {
+            self.prepare_character_textures(&shader.hash);
         }
         true
     }

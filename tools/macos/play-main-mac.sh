@@ -5,6 +5,52 @@
 [ -n "$1" ] || { echo "usage: $0 <the game's executable>" >&2; exit 2; }
 exe="$1"; shift
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
+
+# Native Metal is an explicit backend choice. Load this checkout's Wine stub
+# and x86_64 unix library, Apple's converter, and the external MIXVI cache;
+# otherwise the game falls back to a missing bridge and misses the prebuilt
+# MTLBinaryArchive even though the files are present.
+if [ "${VICTORY_GPU:-}" = metal ]; then
+  d VICTORY_METAL_FPS_OVERLAY 1
+  script_dir="$(cd "$(dirname "$0")" && pwd)"
+  repo_root="$(cd "$script_dir/../.." && pwd)"
+  metal_root="$repo_root/target/metal"
+  metal_dll="$metal_root/x86_64-windows/victory_metal.dll"
+  metal_so="$metal_root/x86_64-unix/victory_metal.so"
+  if [ -z "${VICTORY_METAL_DLL:-}" ]; then
+    if [ ! -f "$metal_dll" ] || [ ! -f "$metal_so" ]; then
+      echo "play-main-mac.sh: native Metal bridge is missing; build it with: sh tools/macos/metal-bridge.sh target/metal tools/macos/gnullvm-cc.sh" >&2
+      exit 1
+    fi
+    windows_root="$(printf '%s' "$repo_root" | sed 's,/,\\,g')"
+    export VICTORY_METAL_DLL="Z:${windows_root}\\target\\metal\\x86_64-windows\\victory_metal.dll"
+  fi
+  export WINEDLLPATH="$metal_root${WINEDLLPATH:+:$WINEDLLPATH}"
+  if [ -z "${VICTORY_MSC_LIB:-}" ]; then
+    for wine_root in "$repo_root/target/wine-cx" "$HOME/Library/Caches/victory-macos/target/wine-cx"; do
+      converter="$wine_root/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+      if [ -f "$converter" ]; then
+        export VICTORY_MSC_LIB="$converter"
+        break
+      fi
+    done
+  fi
+  if [ -z "${VICTORY_MSC_LIB:-}" ] || [ ! -f "$VICTORY_MSC_LIB" ]; then
+    echo "play-main-mac.sh: native Metal needs Apple's libmetalirconverter.dylib; set VICTORY_MSC_LIB to its path" >&2
+    exit 1
+  fi
+  d VICTORY_METAL_CACHE "$HOME/Library/Caches/MIXVI/Radicle"
+  # Preserve full resolution for textures the frame actually samples; limit
+  # speculative full-chain copies so they leave room for sampled textures and
+  # smaller-mip fallbacks in unified memory. This matches texture.rs on small Macs.
+  if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -lt 34359738368 ]; then
+    d VICTORY_METAL_TEXTURE_FULL_PCT 25
+  fi
+  # The native Metal path follows the requested 600p -> 1080p MetalFX target.
+  d VICTORY_METALFX spatial
+  d VICTORY_METALFX_OUTPUT 1920x1080
+  d VICTORY_METALFX_TRACE 1
+fi
 d VICTORY_PATCH_MASKED all
 # Match MacBox GDK's current Rosetta default: macOS 26.x cannot safely resume
 # cross-page 256-bit AVX stores after a write-guard fault. Preserve an explicit
@@ -34,7 +80,11 @@ if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -lt 34359738368 ]; then
   d VICTORY_RAY_SKIP resolve,activate,shadow
   d VICTORY_OUTPUT 1280x720
   d VICTORY_UI_SIZE 1280x720
-  d VICTORY_RENDER_SCALE 0.5
+  if [ "${VICTORY_GPU:-}" = metal ]; then
+    d VICTORY_RENDER_SCALE 0.833334
+  else
+    d VICTORY_RENDER_SCALE 0.5
+  fi
 fi
 d VICTORY_ALPHA_LIGHT 0;          d VICTORY_RAY_SKIP activate,shadow
 d VICTORY_HALVES_WHOLE_WAVE_LDS 03e3e26783a5799b,fd8393c7f4e0e3da,7168dd781ca7efb9,d2b169b82f67ec5b,edb8e66237fc38e6,049459e0c78e0d50,11276d0c8bbe180a

@@ -1265,8 +1265,8 @@ static NTSTATUS present(void *p)
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
+        int commands_have_blit = 0;
         id<MTLTexture> present_src = a->texture ? OBJ(a->texture) : nil;
-        NSUInteger mfx_frame_in_w = 0, mfx_frame_in_h = 0;
         if (mfx_spatial_enabled && pipeline && present_src &&
             target.width >= present_src.width && target.height >= present_src.height &&
             (target.width != present_src.width || target.height != present_src.height)) {
@@ -1296,6 +1296,7 @@ static NTSTATUS present(void *p)
                            destinationOrigin:MTLOriginMake(0, 0, 0)];
                         [blit updateFence:fence];
                         [blit endEncoding];
+                        commands_have_blit = 1;
                     }
                 }
                 if (out && input) {
@@ -1307,14 +1308,37 @@ static NTSTATUS present(void *p)
                     scaler.inputContentWidth = iw;
                     scaler.inputContentHeight = ih;
                     scaler.fence = fence;
-                    [scaler encodeToCommandBuffer:commands];
+                    // Keep MetalFX on its own retained command buffer. D3DMetal
+                    // submits the title through the same queue; separating the
+                    // scaler from our multi-pass present buffer avoids mixing
+                    // MetalFX's internal work with unretained title resources.
+                    if (commands_have_blit) {
+                        [commands commit];
+                        commands_have_blit = 0;
+                    }
+                    id<MTLCommandBuffer> mfx_commands = [queue commandBuffer];
+                    [scaler encodeToCommandBuffer:mfx_commands];
                     scaler.colorTexture = nil;
                     scaler.outputTexture = nil;
+                    NSUInteger mfx_frame = a->frame;
+                    NSUInteger mfx_out_w = target.width, mfx_out_h = target.height;
+                    [mfx_commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                        if (done.status == MTLCommandBufferStatusCompleted && mfx_trace &&
+                            !atomic_exchange(&mfx_traced_success, 1)) {
+                            fprintf(stderr, "victory_metal: MetalFX spatial completed frame %llu (%lux%lu -> %lux%lu)\n",
+                                    (unsigned long long)mfx_frame, (unsigned long)iw,
+                                    (unsigned long)ih, (unsigned long)mfx_out_w,
+                                    (unsigned long)mfx_out_h);
+                        } else if (done.status == MTLCommandBufferStatusError) {
+                            static _Atomic u64 mfx_errors_said;
+                            if (atomic_fetch_add(&mfx_errors_said, 1) < 4)
+                                fprintf(stderr, "victory_metal: MetalFX spatial command buffer failed: code %ld, %s\n",
+                                        (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+                        }
+                    }];
+                    [mfx_commands commit];
+                    commands = [queue commandBuffer];
                     present_src = out;
-                    if (mfx_trace && !atomic_load(&mfx_traced_success)) {
-                        mfx_frame_in_w = iw;
-                        mfx_frame_in_h = ih;
-                    }
                 }
             }
         }
@@ -1342,15 +1366,7 @@ static NTSTATUS present(void *p)
         }
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
-        u64 presented_frame = a->frame;
-        NSUInteger presented_w = target.width, presented_h = target.height;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            if (mfx_frame_in_w && done.status == MTLCommandBufferStatusCompleted &&
-                !atomic_exchange(&mfx_traced_success, 1))
-                fprintf(stderr, "victory_metal: MetalFX spatial completed frame %llu (%lux%lu -> %lux%lu)\n",
-                        (unsigned long long)presented_frame, (unsigned long)mfx_frame_in_w,
-                        (unsigned long)mfx_frame_in_h, (unsigned long)presented_w,
-                        (unsigned long)presented_h);
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)

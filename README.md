@@ -52,7 +52,7 @@ Strict SSD cache verification and the opt-in skin-bake source refresh both left 
 
 The deferred head and skin shaders use material indices to sample the texture heap directly. `VICTORY_METAL_CHARACTER_SOURCES=1` prepares those textures as required draw inputs. The first comparison resolved all 45 sampled bindings at full mip detail. In the prior capture, seven were missing and 14 had reduced detail. The opening character's facial color improved. The diner still had severe glare and dark areas.
 
-Later prologue captures showed incorrect character and environment materials before lighting. The defect persisted with the SSD texture cache bypassed. That run reached frame 5319 with zero GPU errors and a peak Metal device allocation of 11,399 MiB. A direct Metal readback showed scrambled compressed blocks in sampled head textures. The next test compares those blocks to the live console backing at the same draw.
+Later prologue captures showed incorrect character and environment materials before lighting. With the SSD texture cache bypassed, 19 of 24 compressed mips sampled by head shaders differed from their live console bytes. Seventeen had changed since their last recorded upload. The other two held nonzero GPU blocks despite an all-zero console mip and no GPU writes. A standalone BC1 fixture round-tripped through the same Metal upload byte for byte.
 
 The native Metal launcher orders completion writes and fence signals with `VICTORY_METAL_ORDER_COMPLETION=1`. Three bounded Rosetta 2 runs passed the recurring “Nine Months Ago” freeze, including the regular launcher with the title watchdog active. All three Metal queue tests passed under Wine. One later diagnostic run stalled before its diner capture, and subsequent runs passed the cut.
 

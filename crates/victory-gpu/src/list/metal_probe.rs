@@ -73,18 +73,44 @@ fn reflected_srv(shader: &crate::pipeline::Shader, (slot, offset): (u8, u32)) ->
     })
 }
 
-#[derive(Clone, Copy)]
 enum ProbeAt {
     Absolute(u64),
     AfterComposite(u64),
+    Requested(PathBuf),
 }
 
 impl ProbeAt {
-    fn frame(self) -> Option<u64> {
+    fn frame(&self) -> Option<u64> {
         match self {
-            Self::Absolute(frame) => Some(frame),
-            Self::AfterComposite(offset) => post_anchor()?.checked_add(offset),
+            Self::Absolute(frame) => Some(*frame),
+            Self::AfterComposite(offset) => post_anchor()?.checked_add(*offset),
+            Self::Requested(marker) => requested_frame(marker),
         }
+    }
+}
+
+/// Arm a single capture after the marker appears, checking once per frame.
+fn requested_frame(marker: &std::path::Path) -> Option<u64> {
+    static CHECKED: AtomicU64 = AtomicU64::new(0);
+    static CAPTURE: AtomicU64 = AtomicU64::new(0);
+    let at = CAPTURE.load(Ordering::Acquire);
+    if at != 0 {
+        return Some(at);
+    }
+    let frame = crate::frame::current();
+    if CHECKED.load(Ordering::Relaxed) >= frame
+        || CHECKED.fetch_max(frame, Ordering::Relaxed) >= frame
+        || !marker.is_file()
+    {
+        return None;
+    }
+    let next = crate::frame::current().saturating_add(1);
+    match CAPTURE.compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {
+            tracing::info!(frame = next, "metal target probe armed by capture-next-frame marker");
+            Some(next)
+        }
+        Err(at) => Some(at),
     }
 }
 
@@ -97,7 +123,9 @@ fn settings() -> Option<&'static (ProbeAt, PathBuf)> {
                 return None;
             }
             let value = std::env::var("VICTORY_METAL_PROBE_FRAME").ok()?;
-            let at = if let Some(offset) = value.strip_prefix('+') {
+            let at = if value == "request" {
+                ProbeAt::Requested(folder.join("capture-next-frame"))
+            } else if let Some(offset) = value.strip_prefix('+') {
                 ProbeAt::AfterComposite(offset.parse().ok()?)
             } else {
                 let frame = value.parse().ok()?;
@@ -183,9 +211,10 @@ fn post_capture(stage: &'static str, frame: u64) -> bool {
     let bit = if hdr_probe_on()
         && let Some((at, _)) = settings()
     {
-        let requested = match *at {
-            ProbeAt::Absolute(frame) => Some(frame),
-            ProbeAt::AfterComposite(offset) => frames.first.and_then(|first| first.checked_add(offset)),
+        let requested = match at {
+            ProbeAt::Absolute(frame) => Some(*frame),
+            ProbeAt::AfterComposite(offset) => frames.first.and_then(|first| first.checked_add(*offset)),
+            ProbeAt::Requested(marker) => requested_frame(marker),
         };
         if requested != Some(frame) {
             return false;
@@ -252,8 +281,8 @@ impl Recording {
         }
         let frame = crate::frame::current();
         let skin = skin.is_some_and(|(asked, _)| asked.frame() == Some(frame));
-        let post = post.is_some() && post_sample(post_anchor(), frame).is_some();
         let hdr = trace_hdr(frame);
+        let post = post.is_some() && (hdr || post_sample(post_anchor(), frame).is_some());
         let sun = trace_sun(frame);
         if !skin && !post && !sun {
             return;

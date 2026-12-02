@@ -3067,12 +3067,10 @@ fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeS
     }
 }
 
-/// A checksum of `len` bytes at `at`: a word every 256 bytes of a kernel
-/// copy of them (the title may unmap the memory meanwhile; the copy fails
-/// instead of faulting; reading word by word through the kernel cost tens
-/// of ms per texture); 1 for memory not all there. Only for memory the
-/// write watch does not track.
-fn sampled_sum(at: usize, len: usize) -> u64 {
+/// Check selected words of title memory without faulting on unmapped pages.
+/// When polling sparse textures, incorporate holes and keep checking later
+/// addresses. Use 1 if no sampled address was readable.
+fn sampled_sum(at: usize, len: usize, sparse: bool) -> u64 {
     if len < 8 {
         let mut buf = [0u8; 8];
         if len == 0 || !crate::host::read_into(at as *const u8, &mut buf[..len]) {
@@ -3085,17 +3083,20 @@ fn sampled_sum(at: usize, len: usize) -> u64 {
     let step = (len / 256).clamp(256, 65536);
     let mut sum = 0x9e37_79b9_7f4a_7c15u64;
     let mut word_bytes = [0u8; 8];
+    let mut any_read = false;
     let limit = len - 8;
     let mut offset = 0usize;
     while offset <= limit {
-        if !crate::host::read_into((at + offset) as *const u8, &mut word_bytes) {
+        let readable = crate::host::read_into((at + offset) as *const u8, &mut word_bytes);
+        if !readable && !sparse {
             return 1;
         }
-        let word = u64::from_le_bytes(word_bytes);
+        any_read |= readable;
+        let word = if readable { u64::from_le_bytes(word_bytes) } else { 0xd1b5_4a32_d192_ed03 };
         sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
         offset += step;
     }
-    sum | 1
+    if any_read { sum | 1 } else { 1 }
 }
 
 impl MetalTexture {
@@ -3564,7 +3565,9 @@ impl MetalTexture {
             }
             (copy, zero, 0)
         } else {
-            let sum = sampled_sum(track_start, track_end.saturating_sub(track_start));
+            static SPARSE: OnceLock<bool> = OnceLock::new();
+            let sparse = *SPARSE.get_or_init(|| crate::switch::on("VICTORY_METAL_SPARSE_TEXTURE_SUM"));
+            let sum = sampled_sum(track_start, track_end.saturating_sub(track_start), sparse);
             if tried && !mip_needed && self.sum.load(Ordering::Relaxed) == sum {
                 return None;
             }
@@ -4181,12 +4184,84 @@ mod tests {
     #[test]
     fn the_sampled_checksum_sees_a_changed_sample_and_is_never_zero() {
         let mut bytes = vec![0u8; 8192];
-        let a = sampled_sum(bytes.as_ptr() as usize, bytes.len());
+        let a = sampled_sum(bytes.as_ptr() as usize, bytes.len(), false);
         bytes[256] = 1;
-        let b = sampled_sum(bytes.as_ptr() as usize, bytes.len());
+        let b = sampled_sum(bytes.as_ptr() as usize, bytes.len(), false);
         assert_ne!(a, b);
         assert_ne!(a, 0);
         assert_ne!(b, 0);
+    }
+
+    #[test]
+    fn sparse_texture_poll_sees_changes_after_an_unmapped_page() {
+        const PAGE: usize = 1 << 16;
+        // SAFETY: reserve four pages and commit only the second one.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        // SAFETY: the middle page is inside the reservation.
+        let middle = unsafe { VirtualAlloc(base.byte_add(PAGE), PAGE, MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!middle.is_null());
+        let empty = sampled_sum(base as usize, 4 * PAGE, true);
+        // SAFETY: the first byte of the committed page is writable.
+        unsafe { middle.cast::<u8>().write(1) };
+        let changed = sampled_sum(base as usize, 4 * PAGE, true);
+        let legacy = sampled_sum(base as usize, 4 * PAGE, false);
+        // SAFETY: release the test's entire reservation.
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+        assert_ne!(empty, 1);
+        assert_ne!(changed, empty);
+        assert_eq!(legacy, 1);
+    }
+
+    #[test]
+    fn sparse_bc_texture_upload_preserves_the_mapped_blocks() {
+        let Some(metal) = super::super::metal() else {
+            println!("SKIPPED sparse_bc_texture_upload_preserves_the_mapped_blocks: no Metal bridge");
+            return;
+        };
+        const SIZE: u32 = 1024;
+        const ROW: usize = SIZE as usize / 4 * 8;
+        const BYTES: usize = ROW * (SIZE as usize / 4);
+        let resource = crate::resource::test_texture(u64::from(SIZE), SIZE, 71, 0);
+        let (_, desc) = crate::resource::texture_memory(resource).expect("BC texture description");
+        let layout = crate::resource::texture_layout(&desc).expect("BC layout");
+        let len = (layout.size as usize).next_multiple_of(1 << 16);
+        let split = (len / 2).next_multiple_of(1 << 16);
+        assert!(split < len);
+        // SAFETY: reserve the entire layout and commit only the upper half.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        let mapped = unsafe { VirtualAlloc(base.byte_add(split), len - split, MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!mapped.is_null());
+        // SAFETY: the committed half is ours and writable.
+        unsafe { mapped.cast::<u8>().write_bytes(0x2b, len - split) };
+        let texture = make(base as usize, &desc, 0, false).expect("native BC texture");
+        let sum = sampled_sum(base as usize, len, true);
+        assert_ne!(sum, 1);
+        let expected = texture.probe_console_mip(0, ROW).expect("read back the partially mapped console mip");
+        assert!(expected.contains(&0) && expected.contains(&0x2b));
+        let mut commands = Vec::new();
+        let mut batch = StagingBatch::default();
+        texture.detile_dirty_inner(None, false, false, &[], &[], sum, &mut commands, &mut batch);
+        let staging = batch.finish().expect("upload staged despite the unmapped first half");
+        let mut stream = Stream::default();
+        for copy in commands {
+            stream.upload(copy.buf, copy.offset, copy.row, copy.image, copy.tex, copy.mip, copy.slice, copy.origin, copy.size);
+        }
+        let readback = metal.new_buffer(BYTES).expect("readback buffer");
+        stream.barrier();
+        stream.download(texture.handle, 0, 0, [0; 3], [SIZE, SIZE, 1], readback.handle, 0, ROW as u64, BYTES as u64);
+        let errors = metal.errors();
+        let serial = metal.submit(&mut stream).expect("submit sparse BC upload and readback");
+        assert!(metal.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert_eq!(metal.errors(), errors);
+        // SAFETY: the readback buffer contains BYTES bytes and the GPU has finished.
+        let actual = unsafe { std::slice::from_raw_parts(readback.cpu as *const u8, BYTES) };
+        assert!(actual == expected, "Metal must preserve the mapped blocks and zero the missing ones");
+        metal.release(readback.handle);
+        drop((staging, texture));
+        // SAFETY: the reservation is ours and no longer used.
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
     }
 
     /// A copy made again after one was freed detiles the same texels from the

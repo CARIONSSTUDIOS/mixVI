@@ -220,7 +220,7 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
     let blend = host_blend(&g.blend, &g.targets);
     let independent = blend.IndependentBlendEnable.as_bool();
     for i in 0..(g.targets.NumRenderTargets as usize).min(8) {
-        let format = format::pixel(g.targets.RTFormats[i].0 as u32);
+        let format = format::writable_color(format::pixel(g.targets.RTFormats[i].0 as u32));
         if format == mtl::INVALID && g.targets.RTFormats[i].0 != 0 {
             return Err("a target format Metal has not");
         }

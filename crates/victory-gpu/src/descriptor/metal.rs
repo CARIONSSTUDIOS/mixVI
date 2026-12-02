@@ -2051,7 +2051,7 @@ fn texture_entry(
         }
         slices = (slices / 6).max(1) * 6;
     }
-    let requested = if dxgi == 0 { format::mtl::INVALID } else { format::pixel(crate::resource::pc_format(dxgi)) };
+    let requested = if dxgi == 0 { format::mtl::INVALID } else { t.packed_color_view(format::pixel(crate::resource::pc_format(dxgi))) };
     let srv_plane = if unordered {
         0
     } else {

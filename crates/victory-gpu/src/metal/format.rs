@@ -269,6 +269,19 @@ pub(crate) fn shader_writable(f: u64) -> bool {
         && !has_stencil(f)
 }
 
+/// Apple's packed BGR5A1 can be sampled and attached, but cannot be written
+/// through a shader texture. The sun mask needs normalized shader writes.
+pub(crate) fn writable_color(format: u64) -> u64 {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if format == mtl::BGR5A1_UNORM
+        && *ENABLED.get_or_init(|| crate::switch::on("VICTORY_METAL_WRITABLE_SUN_MASK"))
+    {
+        mtl::RGBA8_UNORM
+    } else {
+        format
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

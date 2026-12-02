@@ -1874,7 +1874,7 @@ fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTextur
         return None;
     }
     let view_format = if described && format != 0 && !format::has_depth(t.format) {
-        format::pixel(crate::resource::pc_format(format))
+        t.packed_color_view(format::pixel(crate::resource::pc_format(format)))
     } else {
         t.format
     };
@@ -2958,6 +2958,9 @@ impl Recording {
                 else {
                     return false;
                 };
+                if from.expanded_packed_color() != to.expanded_packed_color() && from.format != to.format {
+                    return Self::unsupported_packed_color_copy();
+                }
                 let from_elem = crate::resource::element(from_format);
                 let to_elem = crate::resource::element(to_format);
                 // Block-size-matched uncompressed <-> BC copy (e.g. RGBA32_UINT -> BC3):
@@ -3066,6 +3069,9 @@ impl Recording {
             }
             (true, false) => {
                 let Some((to, level, slice, _)) = texture_at(dst.resource, dst.footprint.offset as u32) else { return false };
+                if to.expanded_packed_color() {
+                    return Self::unsupported_packed_color_copy();
+                }
                 let f = &src.footprint;
                 let Some((base, _)) = crate::resource::buffer_bytes(src.resource) else { return false };
                 let extent = [f.width, f.height, f.depth];
@@ -3108,6 +3114,9 @@ impl Recording {
             }
             (false, true) => {
                 let Some((from, level, slice, _)) = texture_at(src.resource, src.footprint.offset as u32) else { return false };
+                if from.expanded_packed_color() {
+                    return Self::unsupported_packed_color_copy();
+                }
                 let f = &dst.footprint;
                 let Some((base, _)) = crate::resource::buffer_bytes(dst.resource) else { return false };
                 let whole = level_size(&from, level);
@@ -3152,6 +3161,12 @@ impl Recording {
             }
             (true, true) => false,
         }
+    }
+
+    fn unsupported_packed_color_copy() -> bool {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::warn!("metal: copy between widened BGR5A1 and a different storage format is unsupported"));
+        false
     }
 
     /// `CopyResource` of two textures: every level and slice the two share.
@@ -3680,6 +3695,38 @@ mod tests {
         for &buffer in &rows {
             crate::metal::memory::unwrap(buffer_bytes(buffer).unwrap().0 as usize, 0);
         }
+    }
+
+    #[test]
+    fn packed_sun_mask_accepts_normalized_writes() {
+        if !crate::switch::on("VICTORY_METAL_WRITABLE_SUN_MASK") {
+            println!("SKIPPED packed_sun_mask_accepts_normalized_writes: needs VICTORY_METAL_WRITABLE_SUN_MASK=1");
+            return;
+        }
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED packed_sun_mask_accepts_normalized_writes: no Metal bridge");
+            return;
+        };
+        let resource = crate::resource::test_texture_flags(16, 16, 86, 1, 4);
+        let texture = crate::metal::texture::texture(resource).expect("sun mask");
+        assert_eq!(texture.format, format::mtl::RGBA8_UNORM);
+        assert_ne!(texture.usage & 2, 0);
+        let view_format = texture.packed_color_view(format::mtl::BGR5A1_UNORM);
+        assert_eq!(view_format, texture.format);
+        let view = texture.view((view_format, texture.kind, 0, 1, 0, 1, 0)).expect("explicit sun-mask view");
+        let output = m.new_buffer(65536).expect("readback");
+        let mut stream = Stream::default();
+        stream.clear_uav(1, view.handle, 0, 16 | (16 << 32), 1, [1.0f32, 0.5, 0.0, 1.0].map(f32::to_bits));
+        stream.barrier();
+        stream.download(texture.handle, 0, 0, [0; 3], [16, 16, 1], output.handle, 0, 256, 4096);
+        let serial = m.submit(&mut stream).expect("submit sun mask");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), 0);
+        // SAFETY: the GPU finished and the readback buffer contains the first texel.
+        let [r, g, b, a] = unsafe { (output.cpu as *const [u8; 4]).read() };
+        assert_eq!([r, b, a], [255, 0, 255]);
+        assert!((127..=128).contains(&g));
+        m.release(output.handle);
     }
 
     #[cfg(victory_dxc_metal)]

@@ -1557,6 +1557,15 @@ fn pixel(desc: &ResourceDesc) -> u64 {
     format::pixel(host)
 }
 
+fn storage_pixel(desc: &ResourceDesc) -> u64 {
+    let raw = pixel(desc);
+    if desc.flags & (RENDER_TARGET | UNORDERED) != 0 {
+        format::writable_color(raw)
+    } else {
+        raw
+    }
+}
+
 /// The Metal texture for title texture `resource`, made on first use.
 pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
     let (memory, desc) = crate::resource::texture_memory(resource)?;
@@ -2165,7 +2174,7 @@ pub(crate) fn remade() -> (u64, u64) {
 /// render target for render targets and depth, shader write for unordered
 /// access.
 fn usage_for(desc: &ResourceDesc) -> u64 {
-    let raw = pixel(desc);
+    let raw = storage_pixel(desc);
     let writable = format::shader_writable(raw) || (raw == mtl::RGB9E5_FLOAT && desc.sample_count.max(1) == 1);
     1 | 0x10
         | if desc.flags & (RENDER_TARGET | DEPTH_FLAG) != 0 { 4 } else { 0 }
@@ -2175,7 +2184,7 @@ fn usage_for(desc: &ResourceDesc) -> u64 {
 /// A texture for `desc` at `memory`, with `more` usage than it needs.
 fn make(memory: usize, desc: &ResourceDesc, more: u64, alias_pool: bool) -> Option<MetalTexture> {
     let m = super::metal()?;
-    let raw_format = pixel(desc);
+    let raw_format = storage_pixel(desc);
     if raw_format == mtl::INVALID {
         return None;
     }
@@ -2506,6 +2515,18 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, alias_pool: bool) -> Opti
 }
 
 impl MetalTexture {
+    pub(crate) fn expanded_packed_color(&self) -> bool {
+        self.console_format == 86 && self.format == mtl::RGBA8_UNORM
+    }
+
+    pub(crate) fn packed_color_view(&self, requested: u64) -> u64 {
+        if self.expanded_packed_color() && requested == mtl::BGR5A1_UNORM {
+            self.format
+        } else {
+            requested
+        }
+    }
+
     /// The title mip level that is this copy's level 0 (`0` for a whole chain).
     #[inline]
     pub(crate) fn first_mip(&self) -> u32 {

@@ -758,8 +758,8 @@ impl Recording {
         if texture.samples != 1 || !matches!(texture.kind, kind::ONE | kind::TWO) {
             return;
         }
-        let element = match texture.format {
-            mtl::R16_FLOAT | mtl::BGR5A1_UNORM => 2,
+        let (element, block) = match texture.format {
+            mtl::R16_FLOAT | mtl::BGR5A1_UNORM => (2, 1),
             mtl::R32_FLOAT
             | mtl::R32_UINT
             | mtl::RG16_FLOAT
@@ -769,14 +769,18 @@ impl Recording {
             | mtl::RGBA8_UNORM_SRGB
             | mtl::BGRA8_UNORM
             | mtl::BGRA8_UNORM_SRGB
-            | mtl::RGB10A2_UNORM => 4,
-            mtl::RG32_FLOAT | mtl::RGBA16_FLOAT | mtl::RGBA16_UNORM => 8,
-            mtl::RGBA32_FLOAT => 16,
+            | mtl::RGB10A2_UNORM => (4, 1),
+            mtl::RG32_FLOAT | mtl::RGBA16_FLOAT | mtl::RGBA16_UNORM => (8, 1),
+            mtl::RGBA32_FLOAT => (16, 1),
+            format if crate::metal::format::compressed(format) => {
+                let Some(element) = crate::resource::element(texture.console_format) else { return };
+                element
+            }
             _ => return,
         };
         let [w, h] = [texture.width, texture.height].map(|n| (n >> level).max(1));
-        let row = (u64::from(w) * element).next_multiple_of(256);
-        let len = row * u64::from(h);
+        let row = (u64::from(w).div_ceil(block) * element).next_multiple_of(256);
+        let len = row * u64::from(h).div_ceil(block);
         static BYTES: AtomicU64 = AtomicU64::new(0);
         if len > 8 << 20
             || BYTES
@@ -815,6 +819,59 @@ impl Recording {
             saved: AtomicBool::new(false),
             _texture: Some(texture),
         });
+    }
+
+    /// Read the native base texture before the sampled deferred head draw.
+    pub(super) fn probe_head_inputs(&mut self, pipeline: &crate::pipeline::metal::MetalPipeline) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_HEAD_TEXTURES")) {
+            return;
+        }
+        let frame = crate::frame::current();
+        if settings().and_then(|(at, _)| at.frame()) != Some(frame) {
+            return;
+        }
+        let Some((shader, layout)) = pipeline.stages.iter().find_map(|(shader, stage)| {
+            if *stage != Visibility::Pixel {
+                return None;
+            }
+            let layout = super::material::material_layout(&shader.hash)?;
+            matches!(layout.kind, "head" | "head-packed").then_some((shader, layout))
+        }) else { return };
+        let Some(material) = self.material_textures(layout) else { return };
+        let Some((_, _, _, heap)) = self.heap_spans[0] else { return };
+        let index = material.indices[0];
+        let Some(texture) = heap.tex_at(index) else { return };
+        static SEEN: Mutex<BTreeSet<crate::metal::Handle>> = Mutex::new(BTreeSet::new());
+        {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() >= 12 || !seen.insert(texture.handle) {
+                return;
+            }
+        }
+        tracing::info!(frame, shader = %shader.hash, index, material_offset = material.offset,
+            handle = texture.handle, memory = texture.memory, first_mip = texture.first_mip(),
+            "metal head material base texture readback");
+        self.end_pass();
+        for level in 0..texture.mips.min(2) {
+            let name = format!("{index}-mip{level}");
+            self.probe_post_image(frame, "head-material", &name, texture.clone(), level);
+            if !crate::metal::format::compressed(texture.format) {
+                continue;
+            }
+            let Some((element, block)) = crate::resource::element(texture.console_format) else { continue };
+            let [w, h] = [texture.width, texture.height].map(|n| (n >> level).max(1));
+            let row = (u64::from(w).div_ceil(block) * element).next_multiple_of(256);
+            if let (Some(folder), Some(bytes)) = (post_folder(), texture.probe_console_mip(level, row as usize)) {
+                let path = folder.join(format!(
+                    "post-head-material-{name}-console-frame{frame}-w{w}-h{h}-f{}-row{row}.bin",
+                    texture.format,
+                ));
+                if let Err(error) = std::fs::write(path, bytes) {
+                    tracing::warn!(%error, "metal head material console capture failed");
+                }
+            }
+        }
     }
 
     /// Reads the shadow atlas and tile list before the draw that samples them. Capture only

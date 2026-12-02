@@ -2694,6 +2694,38 @@ impl MetalTexture {
         self.first_mip
     }
 
+    /// Read the current console backing and detile a mip into the Metal
+    /// probe's row pitch. Keep this independent of the upload's dirty state.
+    pub(crate) fn probe_console_mip(&self, level: u32, row: usize) -> Option<Vec<u8>> {
+        let layout = self.layout.as_ref()?;
+        let mip = self.first_mip.checked_add(level)?;
+        let info = layout.mips.get(mip as usize)?;
+        let &(start, end) = self.spans.get(level as usize)?;
+        let len = layout.size as usize;
+        if len > 8 << 20 || end > len || start >= end || info.depth != 1 {
+            return None;
+        }
+        let mut tiled = vec![0; len];
+        crate::host::copy_mapped(
+            tiled[start..end].as_mut_ptr(),
+            self.memory.checked_add(start)? as *const u8,
+            end - start,
+            false,
+        );
+        let image = row.checked_mul(info.height as usize)?;
+        let mut linear = vec![0; image];
+        layout.detile(&tiled, mip, 0, &mut linear, row, image).ok()?;
+        let state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        let tracked_hash = state.hashes.get(level as usize).copied();
+        let actual_hash = hash_bytes(&tiled[start..end]);
+        tracing::info!(memory = self.memory, mip, swizzle = layout.desc.swizzle.0,
+            tiled_offset = start, tiled_bytes = end - start, ?tracked_hash, actual_hash,
+            gpu_written = self.gpu_written.load(Ordering::Relaxed),
+            written_frame = self.written.load(Ordering::Relaxed),
+            "metal texture console bytes sampled for comparison");
+        Some(linear)
+    }
+
     /// Total mip levels of the title texture this copy represents
     /// (`first_mip + mips`), in title mip coordinates.
     #[inline]
@@ -4569,8 +4601,13 @@ mod tests {
             println!("SKIPPED {name}: no Metal bridge (VICTORY_METAL_DLL, WINEDLLPATH)");
             return;
         };
-        // BC7_UNORM (98), BC1_UNORM (71), BC3_UNORM (77) including non-power-of-two and 1x1/2x2 mips.
-        for &(dxgi, width, height, mips) in &[(98u32, 32u64, 32u32, 6u16), (71, 20, 12, 5), (77, 16, 16, 5)] {
+        // Include sub-block tails and a base mip large enough for parallel detiling.
+        for &(dxgi, width, height, mips) in &[
+            (98u32, 32u64, 32u32, 6u16),
+            (71, 20, 12, 5),
+            (77, 16, 16, 5),
+            (71, 1024, 1024, 11),
+        ] {
             let res = crate::resource::test_texture(width, height, dxgi, 0);
             let (_, mut desc) = crate::resource::texture_memory(res).expect("test texture desc");
             desc.mip_levels = mips;
@@ -4595,10 +4632,26 @@ mod tests {
             assert!(staging.is_some(), "dxgi={dxgi} {width}x{height} mips={mips} should produce staging");
             assert_eq!(TEST_DETILE_FAILS.load(Ordering::Relaxed), before_fail, "dxgi={dxgi} had detile failures");
             assert!(TEST_UPLOADS.load(Ordering::Relaxed) > before_ok, "dxgi={dxgi} should record upload");
+            let (element, block) = crate::resource::element(dxgi).expect("compressed element");
+            let row_bytes = width.div_ceil(block) * element;
+            let rows = u64::from(height).div_ceil(block);
+            let row = row_bytes.next_multiple_of(256);
+            let size = row * rows;
+            let readback = m.new_buffer(size as usize).expect("BC readback buffer");
+            stream.barrier();
+            stream.download(tex.handle, 0, 0, [0; 3], [width as u32, height, 1], readback.handle, 0, row, size);
             let errors_before = m.errors();
             let serial = m.submit(&mut stream).expect("submit BC upload");
             assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "BC upload timed out");
             assert_eq!(m.errors(), errors_before, "Metal rejected BC upload for dxgi={dxgi}");
+            let expected = tex.probe_console_mip(0, row as usize).expect("sequential detile of the base mip");
+            // SAFETY: `readback` spans `size` bytes and the submission has finished.
+            let actual = unsafe { std::slice::from_raw_parts(readback.cpu as *const u8, size as usize) };
+            for (y, (actual, expected)) in actual.chunks_exact(row as usize).zip(expected.chunks_exact(row as usize)).enumerate() {
+                assert!(actual[..row_bytes as usize] == expected[..row_bytes as usize],
+                    "BC round trip changed row {y}, dxgi={dxgi}, {width}x{height}");
+            }
+            m.release(readback.handle);
             drop(staging);
             drop(tex);
             // SAFETY: ours, no longer used.

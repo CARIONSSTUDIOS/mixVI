@@ -1556,6 +1556,7 @@ impl Recording {
             return None;
         }
         self.apply_pending_twin_uses();
+        self.probe_head_inputs(p);
         self.probe_skin_lighting(p);
         let post_probe = self.probe_post_inputs(p);
         if !self.pass() {

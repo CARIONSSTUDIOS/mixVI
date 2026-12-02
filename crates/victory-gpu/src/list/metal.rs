@@ -2936,9 +2936,34 @@ extern "system" fn execute_indirect(this: This, signature: This, max: u32, recor
 fn texture_at(resource: This, index: u32) -> Option<(Arc<MetalTexture>, u32, u32, u32)> {
     let (_, desc) = crate::resource::texture_memory(resource)?;
     let t = crate::metal::texture::texture(resource)?;
+    if crate::metal::texture::scaled_mip_copies() {
+        let layers = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
+        let mapped = copy_subresource(index, crate::resource::mip_count(&desc), t.first_mip(), t.mips, layers);
+        if let Some((level, slice)) = mapped {
+            return Some((t, level, slice, desc.format));
+        }
+        static MISSES: AtomicU64 = AtomicU64::new(0);
+        if MISSES.fetch_add(1, Ordering::Relaxed) < 32 {
+            tracing::warn!(index, memory = t.memory, width = t.width, height = t.height,
+                format = t.console_format, title_mips = crate::resource::mip_count(&desc),
+                first_mip = t.first_mip(), held_mips = t.mips, layers,
+                "metal copy: requested subresource is not in the cached mip chain");
+        }
+        return None;
+    }
     let (mips, layers) = (t.mips.max(1), if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) });
     let (level, slice, plane) = (index % mips, index / mips % layers, index / mips / layers);
     (plane == 0).then_some((t, level, slice, desc.format))
+}
+
+/// Decode the console's subresource index before mapping into cached mips.
+/// Dropping top mips must not change the array-slice stride of that index.
+fn copy_subresource(index: u32, title_mips: u32, first: u32, held: u32, layers: u32) -> Option<(u32, u32)> {
+    let mips = title_mips.max(1);
+    let layers = layers.max(1);
+    let (level, slice, plane) = (index % mips, index / mips % layers, index / mips / layers);
+    let local = level.checked_sub(first)?;
+    (plane == 0 && local < held).then_some((local, slice))
 }
 
 /// A level's size in texels (and depth, for a 3D texture).
@@ -3089,7 +3114,8 @@ impl Recording {
                     if !plain(&from) || !plain(&to) {
                         return false;
                     }
-                    match same.then(|| from.view((to.format, from.kind, 0, from.mips, 0, slices, 0))).flatten() {
+                    let first = if crate::metal::texture::scaled_mip_copies() { from.first_mip() } else { 0 };
+                    match same.then(|| from.view((to.format, from.kind, first, from.mips, 0, slices, 0))).flatten() {
                         Some(v) => v.handle,
                         None => {
                             static LOG_C1: AtomicU64 = AtomicU64::new(0);
@@ -3224,7 +3250,21 @@ impl Recording {
         let (Some(from), Some(to)) = (crate::metal::texture::texture(src), crate::metal::texture::texture(dst)) else {
             return false;
         };
-        let (mips, layers) = (from.mips.min(to.mips), if from.kind == 7 { 1 } else { from.depth_or_layers.min(to.depth_or_layers) });
+        let layers = if from.kind == 7 { 1 } else { from.depth_or_layers.min(to.depth_or_layers) };
+        let (src_stride, dst_stride, mips) = if crate::metal::texture::scaled_mip_copies() {
+            let Some((_, src_desc)) = crate::resource::texture_memory(src) else { return false };
+            let Some((_, dst_desc)) = crate::resource::texture_memory(dst) else { return false };
+            (
+                crate::resource::mip_count(&src_desc),
+                crate::resource::mip_count(&dst_desc),
+                from.first_mip().max(to.first_mip())..from.title_mips().min(to.title_mips()),
+            )
+        } else {
+            (from.mips, to.mips, 0..from.mips.min(to.mips))
+        };
+        if mips.is_empty() {
+            return false;
+        }
         let location = |resource, index| super::CopyLocation {
             resource,
             kind: 0,
@@ -3237,8 +3277,8 @@ impl Recording {
         self.current.stream.barrier();
         let mut all = true;
         for slice in 0..layers {
-            for level in 0..mips {
-                let (s, d) = (slice * from.mips + level, slice * to.mips + level);
+            for level in mips.clone() {
+                let (s, d) = (slice * src_stride + level, slice * dst_stride + level);
                 all &= self.copy_region_inner(&location(dst, d), [0; 3], &location(src, s), None, false);
             }
         }
@@ -3676,6 +3716,16 @@ mod tests {
     use super::*;
     use super::super::CopyLocation;
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
+
+    #[test]
+    fn copy_indices_keep_title_array_stride_when_top_mips_are_dropped() {
+        // Two array slices, five logical mips; the cache holds levels 2..5.
+        assert_eq!(copy_subresource(7, 5, 2, 3, 2), Some((0, 1)));
+        assert_eq!(copy_subresource(9, 5, 2, 3, 2), Some((2, 1)));
+        assert_eq!(copy_subresource(5, 5, 2, 3, 2), None, "missing top mip");
+        assert_eq!(copy_subresource(12, 5, 2, 3, 2), None, "stencil plane");
+        assert_eq!(copy_subresource(7, 5, 0, 5, 2), Some((2, 1)));
+    }
 
     /// Texture copies as the recorder records them, run on the GPU (under
     /// Wine with the bridge; else SKIPPED): a box of title texture A into B

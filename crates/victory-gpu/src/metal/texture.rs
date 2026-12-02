@@ -1999,6 +1999,12 @@ fn note_target_deduped(t: &MetalTexture, swizzle: u32) {
     }
 }
 
+/// Keep copy indices in title mip coordinates when native mip counts differ.
+pub(crate) fn scaled_mip_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_SCALED_MIP_COPIES"))
+}
+
 fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     let is_target_desc = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0;
     let exact_key = tex_key(memory, desc, false)?;
@@ -2322,7 +2328,19 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, alias_pool: bool) -> Opti
         return None;
     }
     let layout = if target { None } else { crate::resource::texture_layout(desc).map(|t| t.planes[0].layout.clone()) };
-    let mips = crate::resource::mip_count(desc);
+    let title_mips = crate::resource::mip_count(desc);
+    let mips = if scaled_mip_copies() {
+        title_mips.min(crate::resource::full_mip_count(desc))
+    } else {
+        title_mips
+    };
+    if mips < title_mips {
+        static CLAMPED: AtomicU64 = AtomicU64::new(0);
+        if CLAMPED.fetch_add(1, Ordering::Relaxed) < 24 {
+            tracing::info!(memory, width = desc.width, height = desc.height, title_mips, mips,
+                "metal texture allocation capped at its last distinct mip");
+        }
+    }
     let depth = if desc.dimension == TEXTURE_3D { u32::from(desc.depth_or_array_size) } else { 1 };
     let slices = if desc.dimension == TEXTURE_3D { 1 } else { layers };
     // True zero-copy fast path for 2D uncompressed linear (`Swizzle::Linear`)

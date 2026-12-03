@@ -1034,7 +1034,10 @@ impl Recording {
         let frame = crate::frame::current();
         let clothing = trace_clothing_geometry(frame)
             .then(|| clothing_geometry_names(&shader.hash))
-            .flatten();
+            .flatten()
+            .filter(|_| packed_clothing_probe_index_bytes().is_none_or(|bytes| {
+                self.packed_clothing_views().is_some_and(|views| views.index_bytes == bytes)
+            }));
         let (mut stage, inputs): (_, &[(u32, &str)]) = match shader.hash.as_str() {
             crate::exposure_rate::PROGRAM => {
                 ("exposure", &[(8, "input-luma"), (16, "input-history")])
@@ -1220,6 +1223,36 @@ impl Recording {
             let captured = self.probe_buffer_snapshot(address, bytes, path);
             tracing::info!(frame, stage, mesh = hash, name, address, bytes, captured, "metal captured packed clothing input");
         }
+        if hash == "093c64546c55554e" {
+            self.probe_packed_clothing_groups(frame, stage, folder);
+        }
+    }
+
+    fn probe_packed_clothing_groups(&mut self, frame: u64, stage: &str, folder: &std::path::Path) {
+        let Some(Root::Constants(values)) = self.roots[0].get(4) else { return };
+        let Some(&word) = values.first() else { return };
+        let selected = word & (1 << 28) != 0;
+        let heap_index = u64::from(word & 0x3ff);
+        let first_group = u64::from((word >> 6) & 0x001f_fff0);
+        tracing::info!(frame, stage, word = format_args!("{word:#010x}"), selected, heap_index,
+            first_group, "metal probed packed clothing group selection");
+        if !selected {
+            return;
+        }
+        let Some((start, end, step, _)) = self.heap_spans[0] else { return };
+        let Some(descriptor) = start.checked_add(heap_index * step).filter(|at| *at < end) else { return };
+        let Some(view) = crate::descriptor::view(descriptor) else { return };
+        let Some((base, view_bytes, stride)) = crate::descriptor::host::view_layout(&view) else { return };
+        if !(1..=64).contains(&stride) {
+            return;
+        }
+        let offset = first_group * stride;
+        let bytes = view_bytes.saturating_sub(offset).min(128 * stride);
+        let Some(address) = base.checked_add(offset) else { return };
+        let path = folder.join(format!("packed-{stage}-groups-frame{frame}-stride{stride}-n{bytes}.bin"));
+        let captured = self.probe_buffer_snapshot(address, bytes, path);
+        tracing::info!(frame, stage, address, bytes, stride, captured,
+            "metal captured packed clothing group indices");
     }
 
     fn probe_character_mesh_bindings(
@@ -1910,6 +1943,11 @@ fn clothing_geometry_names(hash: &str) -> Option<&'static [&'static str]> {
         "cutout" => &["clothing-cutout-geometry", "clothing-cutout-2-geometry"],
         _ => return None,
     })
+}
+
+fn packed_clothing_probe_index_bytes() -> Option<u64> {
+    static BYTES: OnceLock<Option<u64>> = OnceLock::new();
+    *BYTES.get_or_init(|| std::env::var("VICTORY_METAL_TRACE_PACKED_CLOTHING_INDEX_BYTES").ok()?.parse().ok())
 }
 
 fn clothing_geometry_on() -> bool {

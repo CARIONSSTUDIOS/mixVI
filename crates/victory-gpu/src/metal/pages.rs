@@ -82,7 +82,7 @@ const WINDOW_MAX: u64 = 4 << 20;
 const TABLE_DWORDS: usize = LEVEL1 + (CAPACITY + 1) * BLOCK * 2;
 /// The written-pages bitmap: a bit per entry of every block.
 const BITMAP_BYTES: usize = ((CAPACITY + 1) * BLOCK / 8).next_multiple_of(1 << 16);
-const PAGE_SHIFT: u32 = 16;
+pub(crate) const PAGE_SHIFT: u32 = 16;
 const TOP: u64 = 1 << 40;
 
 /// Memory of ours the GPU reads: committed, zeroed, wrapped.

@@ -2,6 +2,7 @@
 
 use super::{Recording, Root, This};
 use crate::descriptor::View;
+use crate::metal::pages::{self, PAGE_SHIFT};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -16,6 +17,8 @@ pub(super) struct MaterialLayout {
 const ALPHA_TABLE: u64 = 672;
 const DEFERRED_TABLE: u64 = 688;
 const MAX_MATERIAL_WORDS: usize = 12;
+const PACKED_VERTEX_HEADER_BYTES: usize = 64;
+const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
 const TWELVE_WORDS: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 const NINE_WORDS: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8];
 const SEVEN_WORDS: &[u8] = &[0, 1, 2, 3, 4, 5, 6];
@@ -55,6 +58,7 @@ pub(super) struct PackedClothingViews {
     pub(super) vertex: u64,
     pub(super) indices: u64,
     pub(super) index_bytes: u64,
+    multi_uv: bool,
 }
 
 impl Recording {
@@ -62,49 +66,77 @@ impl Recording {
         &self,
         pipeline: &crate::pipeline::metal::MetalPipeline,
     ) -> Option<PackedClothingViews> {
-        if !pipeline.mesh || !pipeline.stages.iter().any(|(shader, stage)| {
-            *stage == victory_shader::emit::root::Visibility::Mesh
-                && matches!(shader.hash.as_str(), "093c64546c55554e" | "41b1fbed3ee9b8ff")
-        }) {
-            return None;
-        }
+        let (mesh, _) = pipeline.stages.iter().find(|(_, stage)|
+            *stage == victory_shader::emit::root::Visibility::Mesh)?;
+        let multi_uv = match mesh.hash.as_str() {
+            "093c64546c55554e" => true,
+            "41b1fbed3ee9b8ff" => false,
+            _ => return None,
+        };
         let Root::View(vertex) = *self.roots[0].get(3)? else { return None };
         let Root::Table(table) = *self.roots[0].get(1)? else { return None };
         let view = crate::descriptor::view(table.checked_add(24 * 4)?)?;
         let (indices, index_bytes) = crate::descriptor::host::buffer_range(&view)?;
-        Some(PackedClothingViews { vertex, indices, index_bytes })
+        Some(PackedClothingViews { vertex, indices, index_bytes, multi_uv })
     }
 
-    /// In a requested geometry capture, map the span from graphics root 3
-    /// to its nearby index view for these packed vertex programs.
+    /// The packed mesh shader derives its UV and color addresses from a
+    /// header at root 3. Naming the root and index views may skip the pages
+    /// where those streams start. A capture can also map the whole extent.
     pub(super) fn name_packed_clothing_pages(&self, pipeline: &crate::pipeline::metal::MetalPipeline) {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        if !pipeline.mesh
-            || !*ENABLED.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PACKED_CLOTHING_PAGES"))
-            || !super::probe::trace_clothing_geometry(crate::frame::current())
-        {
+        if !pipeline.mesh {
             return;
         }
-        let Some(PackedClothingViews { vertex, indices, index_bytes }) = self.packed_clothing_views(pipeline) else { return };
+        static TRACE: OnceLock<bool> = OnceLock::new();
+        static UV_PAGES: OnceLock<bool> = OnceLock::new();
+        let trace = *TRACE.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PACKED_CLOTHING_PAGES"));
+        let uv_pages = *UV_PAGES.get_or_init(|| crate::switch::on("VICTORY_METAL_PACKED_CLOTHING_UV_PAGES"));
+        let capture = (trace || uv_pages) && super::probe::trace_clothing_geometry(crate::frame::current());
+        let whole_extent = trace && capture;
+        if !whole_extent && !uv_pages {
+            return;
+        }
+        let Some(PackedClothingViews { vertex, indices, index_bytes, multi_uv }) = self.packed_clothing_views(pipeline) else { return };
+        let uv_pages = uv_pages && multi_uv && (indices >> PAGE_SHIFT).saturating_sub(vertex >> PAGE_SHIFT) > 1;
+        if !whole_extent && !uv_pages {
+            return;
+        }
 
         let (end, readable) = crate::host::source_region(vertex as usize);
         let available = end.saturating_sub(vertex as usize) as u64;
-        let mut position = [0; 4];
-        if !readable || available < 4 || !crate::host::read_into(vertex as *const u8, &mut position) {
+        let mut header = [0; PACKED_VERTEX_HEADER_BYTES];
+        let header_len = if uv_pages { header.len() } else { 4 };
+        if !readable || available < header_len as u64
+            || !crate::host::read_into(vertex as *const u8, &mut header[..header_len])
+        {
             return;
         }
-        let position = u32::from_le_bytes(position);
+        let position = packed_clothing_word(&header, 0);
         let extent = packed_clothing_extent(vertex, indices, index_bytes, position).filter(|&len| len <= available);
+        let attributes = if uv_pages && extent.is_some() {
+            packed_clothing_uv_pages(vertex, indices, &header)
+        } else {
+            0
+        };
         static REPORTED: AtomicU64 = AtomicU64::new(0);
-        let report = REPORTED.fetch_add(1, Ordering::Relaxed) < 32;
-        let before = report.then(|| crate::metal::pages::probe_named_pages(vertex, 16));
-        if let Some(len) = extent {
-            crate::metal::pages::name_complete_holding(vertex, len);
+        let report = capture && REPORTED.fetch_add(1, Ordering::Relaxed) < 32;
+        let before = report.then(|| pages::probe_named_pages(vertex, 16));
+        if let Some(len) = extent.filter(|_| whole_extent) {
+            pages::name_complete_holding(vertex, len);
+        } else {
+            let base = vertex & !(PAGE_SIZE - 1);
+            let mut remaining = attributes;
+            while remaining != 0 {
+                let page = remaining.trailing_zeros();
+                remaining &= remaining - 1;
+                pages::name_holding(base + (u64::from(page) << PAGE_SHIFT), 1);
+            }
         }
         if let Some(before) = before {
-            let after = crate::metal::pages::probe_named_pages(vertex, 16);
+            let after = pages::probe_named_pages(vertex, 16);
             tracing::info!(frame = crate::frame::current(), vertex, indices, index_bytes, ?extent,
                 position = format_args!("{position:#010x}"),
+                attributes = format_args!("{attributes:#06x}"), whole_extent,
                 before = format_args!("{before:#06x}"), after = format_args!("{after:#06x}"),
                 "metal checked the requested packed clothing extent");
         }
@@ -244,13 +276,36 @@ fn packed_clothing_extent(vertex: u64, indices: u64, index_bytes: u64, position:
     let stride = (position >> 3) & 60;
     let first = u64::from((position >> 7) & 0x01ff_fffc);
     (vertex != 0 && index_bytes != 0 && stride >= 8 && first + 8 <= offset
-        && total <= 4 << 20 && (vertex & 0xffff) + total > 1 << 16)
+        && total <= 4 << 20 && (vertex & (PAGE_SIZE - 1)) + total > PAGE_SIZE)
         .then_some(total)
+}
+
+fn packed_clothing_word(header: &[u8; PACKED_VERTEX_HEADER_BYTES], field: usize) -> u32 {
+    u32::from_le_bytes(header[field * 4..][..4].try_into().unwrap())
+}
+
+fn packed_clothing_uv_pages(vertex: u64, indices: u64, header: &[u8; PACKED_VERTEX_HEADER_BYTES]) -> u64 {
+    let first_page = vertex >> PAGE_SHIFT;
+    let index_page = indices >> PAGE_SHIFT;
+    // The multi-UV mesh shader reads UVs from words 3, 4, 14, 15 and color
+    // from word 12. The normal vertex and index bindings name the end pages.
+    let mut pages = 0;
+    for field in [3, 4, 12, 14, 15] {
+        let word = packed_clothing_word(header, field);
+        let stride = (word >> 3) & 60;
+        let offset = u64::from((word >> 7) & 0x01ff_fffc);
+        let Some(address) = vertex.checked_add(offset) else { continue };
+        let page = address >> PAGE_SHIFT;
+        if stride >= 4 && offset >= header.len() as u64 && first_page < page && page < index_page {
+            pages |= 1 << (page - first_page);
+        }
+    }
+    pages
 }
 
 #[cfg(test)]
 mod tests {
-    use super::packed_clothing_extent;
+    use super::{PACKED_VERTEX_HEADER_BYTES, packed_clothing_extent, packed_clothing_uv_pages};
 
     #[test]
     fn identifies_a_packed_clothing_range_from_its_positions_and_indices() {
@@ -262,5 +317,19 @@ mod tests {
         assert_eq!(packed_clothing_extent(vertex, vertex + 0x22_000, 0x3400, 0), None);
         assert_eq!(packed_clothing_extent(vertex, vertex - 128, 0x3_0000, position), None);
         assert_eq!(packed_clothing_extent(vertex, vertex + 0x40_0000, 0x3400, position), None);
+    }
+
+    #[test]
+    fn names_only_the_interior_pages_named_by_packed_uv_and_color_streams() {
+        let vertex = 0x800_1000;
+        let indices = vertex + 0x2_1000;
+        let mut header = [0; PACKED_VERTEX_HEADER_BYTES];
+        for (field, offset, stride) in [(3, 0xf040u32, 4), (4, 0xf600, 4), (5, 0x1f040, 4),
+            (12, 0xefe0, 4), (14, 0x20000, 8), (15, 0x1f000, 0)] {
+            let packed = (offset << 7) | (stride << 3);
+            header[field * 4..][..4].copy_from_slice(&packed.to_le_bytes());
+        }
+        assert_eq!(packed_clothing_uv_pages(vertex, indices, &header), 0b10);
+        assert_eq!(packed_clothing_uv_pages(vertex, vertex + 0xf000, &header), 0);
     }
 }

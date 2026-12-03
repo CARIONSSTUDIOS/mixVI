@@ -661,7 +661,7 @@ impl Recording {
             .iter()
             .find(|(_, stage)| *stage == Visibility::Pixel)?;
         let frame = crate::frame::current();
-        let (stage, inputs): (_, &[(u32, &str)]) = match shader.hash.as_str() {
+        let (mut stage, inputs): (_, &[(u32, &str)]) = match shader.hash.as_str() {
             crate::exposure_rate::PROGRAM => {
                 ("exposure", &[(8, "input-luma"), (16, "input-history")])
             }
@@ -705,6 +705,16 @@ impl Recording {
         let hdr = matches!(stage, "scene-blit" | "hair-copy" | "alpha-transmission" | "optical-composite"
             | "sun-scattering" | "translucent-material");
         let head = head_geometry(stage);
+        if head {
+            static HEAD_DRAWS: AtomicU64 = AtomicU64::new(0);
+            const ORDINARY: &[&str] = &["head-geometry", "head-2-geometry", "head-3-geometry", "head-4-geometry"];
+            const PACKED: &[&str] = &["head-packed-geometry", "head-packed-2-geometry", "head-packed-3-geometry", "head-packed-4-geometry"];
+            let names = if stage == "head-packed-geometry" { PACKED } else { ORDINARY };
+            let slot = HEAD_DRAWS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < names.len() as u64).then_some(n + 1)
+            }).ok()?;
+            stage = names[slot as usize];
+        }
         let capture = if stage == "skin-bake" {
             bake_capture()
         } else if hdr || head {
@@ -1373,7 +1383,7 @@ impl Recording {
 }
 
 fn head_geometry(stage: &str) -> bool {
-    matches!(stage, "head-geometry" | "head-packed-geometry")
+    stage.starts_with("head") && stage.ends_with("-geometry")
 }
 
 fn trace_head_geometry(frame: u64) -> bool {

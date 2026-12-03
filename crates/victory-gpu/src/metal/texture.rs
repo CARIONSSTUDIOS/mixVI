@@ -1827,9 +1827,11 @@ pub(crate) fn irradiance_backings(memory: usize, desc: &ResourceDesc) -> Vec<(Ha
 /// is on its way out; the grave then keeps the object alive for the frames a
 /// submission in flight may still name it.
 pub(crate) fn cull(frame: u64) {
-    drain_remade();
-    evict_idle_targets(frame);
-    trim_staging_pool();
+    use super::memory::trace_reap;
+
+    trace_reap(frame, "remade textures", drain_remade);
+    trace_reap(frame, "idle targets", || evict_idle_targets(frame));
+    trace_reap(frame, "staging textures", trim_staging_pool);
     if !cull_on() {
         return;
     }
@@ -1837,7 +1839,7 @@ pub(crate) fn cull(frame: u64) {
     let total_high = if cap == 0 { cache_limits().0 } else { cap };
     // A low-detail copy a draw is sampling is made whole again while the cap
     // has room for it (`VICTORY_METAL_TEXTURE_LOW_KB`).
-    upgrade_low(frame);
+    trace_reap(frame, "low-mip upgrades", || upgrade_low(frame));
     // A copy was refused: reclaim dead unreferenced copies (`live_slots == 0`)
     // first so loading-screen leftovers do not hold the cache above `full_mib`,
     // then evict live speculative or idle copies down to the relevant margin.
@@ -1943,10 +1945,10 @@ pub(crate) fn cull(frame: u64) {
         }
     }
     if !to_forget.is_empty() {
-        forget_copies_batch(&to_forget, false);
+        trace_reap(frame, "discarded texture copies", || forget_copies_batch(&to_forget, false));
     }
     if !demoted.is_empty() {
-        forget_copies_batch(&demoted, true);
+        trace_reap(frame, "demoted texture copies", || forget_copies_batch(&demoted, true));
     }
     if freed != 0 {
         clear_refused_keys();

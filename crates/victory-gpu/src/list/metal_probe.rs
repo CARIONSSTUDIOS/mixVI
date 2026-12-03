@@ -43,6 +43,20 @@ fn trace_sun(frame: u64) -> bool {
         .is_some_and(|first| (first..=first.saturating_add(24)).contains(&frame))
 }
 
+fn sun_writers_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_METAL_TRACE_SUN_WRITERS"))
+}
+
+fn trace_sun_writers(frame: u64) -> bool {
+    sun_writers_on() && settings().and_then(|(at, _)| at.frame()) == Some(frame)
+}
+
+fn is_sun_mask(texture: &MetalTexture) -> bool {
+    (texture.format == mtl::BGR5A1_UNORM || texture.expanded_packed_color())
+        && matches!(shape(texture), [1066, 600, 1] | [1280, 720, 1])
+}
+
 fn directional_probe_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_DIRECTIONAL"))
@@ -177,7 +191,7 @@ fn requested_frame(marker: &std::path::Path, twice: bool) -> Option<(u64, u32)> 
         return Some((at, 1));
     }
     if twice && at != 0
-        && (crate::pipeline::metal::shadow_comparison_on() || crate::pipeline::metal::shadow_filter_comparison_on())
+        && (crate::pipeline::metal::shadow_comparison_on() || crate::pipeline::metal::shadow_filter_comparison_on() || sun_writers_on())
     {
         let next = at.saturating_add(1);
         if SECOND.compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {
@@ -490,6 +504,9 @@ impl Recording {
                 continue;
             };
             let actual = shape(&texture);
+            if skin && is_sun_mask(&texture) && trace_sun_writers(frame) {
+                self.probe_sun_binding(frame, "compute", &shader.hash, u.slot, u.table_offset_dwords, &texture);
+            }
             if skin && packed_shadow_detail_on() && actual == [2048, 1264, 1]
                 && matches!(texture.format, mtl::R8_UINT | mtl::R8_UNORM)
             {
@@ -645,6 +662,37 @@ impl Recording {
             tracing::info!(frame, stage, slot, address, bytes, name, offset, len, captured,
                 "metal captured pre-skinned mesh work list");
         }
+    }
+
+    /// Snapshot the first use at each binding in the requested frame, before the GPU command.
+    fn probe_sun_binding(&mut self, frame: u64, role: &'static str, hash: &str, slot: u8, word: u32,
+        texture: &Arc<MetalTexture>) {
+        type Binding = (&'static str, String, u8, u32, u64);
+        static SEEN: Mutex<(u64, BTreeSet<Binding>)> = Mutex::new((0, BTreeSet::new()));
+        let order = {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.0 != frame {
+                *seen = (frame, BTreeSet::new());
+            }
+            if seen.1.len() >= 40 || !seen.1.insert((role, hash.to_owned(), slot, word, texture.handle)) {
+                return;
+            }
+            seen.1.len()
+        };
+        self.end_pass();
+        let name = format!("{order:02}-{role}-{hash}-slot{slot}-word{word}");
+        tracing::info!(frame, order, role, hash, slot, word, handle = texture.handle, memory = texture.memory,
+            "metal sun mask binding");
+        if role == "lighting" && hash == "677ea27c05f1a634" {
+            if let Some((address, bytes)) = self.probe_graphics_buffer_range(1, 32)
+                && let Some(folder) = post_folder()
+            {
+                self.probe_buffer_snapshot(address, bytes.min(2048), folder.join(format!("sun-lighting-camera-frame{frame}.bin")));
+            } else {
+                self.probe_post_constants(frame, "sun-lighting-camera", 0, (1, 32));
+            }
+        }
+        self.probe_post_image(frame, "sun-writer", &name, texture.clone(), 0);
     }
 
     fn probe_sun_mask(&mut self, frame: u64, hash: &str, texture: &Arc<MetalTexture>) {
@@ -1502,6 +1550,30 @@ impl Recording {
             .iter()
             .find(|(_, stage)| *stage == Visibility::Pixel)?;
         let frame = crate::frame::current();
+        if trace_sun_writers(frame) {
+            for slot in 0..self.colors.len() {
+                if let Some((_, texture, _, _, _)) = self.colors[slot].as_ref().and_then(|t| super::attachment(t, false))
+                    && is_sun_mask(&texture)
+                {
+                    self.probe_sun_binding(frame, "draw", &shader.hash, slot as u8, 0, &texture);
+                }
+            }
+            if skin_shader(pipeline).is_some()
+                && let Some(reflected) = shader.translated()
+                && let Some((start, end, step, heap)) = self.heap_spans[0]
+            {
+                for u in reflected.used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table) {
+                    let Some(Root::Table(table)) = self.roots[0].get(usize::from(u.slot)) else { continue };
+                    let at = table + u64::from(u.table_offset_dwords) * 4;
+                    if (start..end).contains(&at)
+                        && let Some(texture) = heap.tex_at(((at - start) / step) as u32)
+                        && is_sun_mask(&texture)
+                    {
+                        self.probe_sun_binding(frame, "lighting", &shader.hash, u.slot, u.table_offset_dwords, &texture);
+                    }
+                }
+            }
+        }
         let clothing = trace_clothing_geometry(frame)
             .then(|| clothing_geometry_names(&shader.hash))
             .flatten()

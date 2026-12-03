@@ -617,7 +617,7 @@ impl Recording {
         self.current.stream.copy((place.handle, place.offset), (buffer.handle, 0), len);
         self.current.stream.fix_place(0, 1, address, len);
         self.current.stream.barrier();
-        tracing::info!(frame, stage, slot, offset, address, bytes, "metal final gather input buffer");
+        tracing::info!(frame, stage, slot, offset, address, bytes, "metal light probe buffer");
         self.current.target_dumps.push(TargetDump { buffer, len: len as usize,
             path: folder.join(format!("buffer-{stage}-slot{slot}-dword{offset}-frame{frame}.bin")),
             saved: AtomicBool::new(false), _texture: None });
@@ -801,10 +801,11 @@ impl Recording {
         pipeline: &crate::pipeline::metal::MetalPipeline,
         groups: Option<[u32; 3]>,
     ) {
-        if let Some(groups) = groups
-            && let Some((frame, stage)) = screen_probe_stage(pipeline)
-        {
-            tracing::info!(frame, stage, ?groups, "metal screen probe dispatch groups");
+        if let Some((frame, stage)) = screen_probe_stage(pipeline) {
+            if let Some(groups) = groups {
+                tracing::info!(frame, stage, ?groups, "metal screen probe dispatch groups");
+            }
+            self.probe_screen_ray_io(frame, stage, "after");
         }
         if let Some(mark) = self.sun_probe.take() {
             self.probe_post_image(mark.frame, mark.stage, "after-cascade", mark.target, 0);
@@ -816,6 +817,52 @@ impl Recording {
                 tracing::info!(frame = mark.frame, stage = mark.stage, ?groups, "metal light dispatch groups");
             }
             self.probe_post_image(mark.frame, mark.stage, "after", mark.target, mark.level);
+        }
+    }
+
+    pub(super) fn probe_before_dispatch(&mut self, pipeline: &crate::pipeline::metal::MetalPipeline) {
+        if let Some((frame, stage)) = screen_probe_stage(pipeline) {
+            self.probe_screen_ray_io(frame, stage, "before");
+        }
+    }
+
+    fn probe_screen_ray_io(&mut self, frame: u64, stage: &str, phase: &str) {
+        let buffers: &[(u8, u32)] = match (stage, phase) {
+            ("trace-binned-mixed-bvh-with-far", _) => &[(0, 944), (1, 64), (1, 72), (1, 80), (1, 88), (1, 96)],
+            ("inject-probe-radiance", "before") => &[(1, 0), (1, 8), (1, 16), (1, 24), (1, 32), (1, 40), (1, 48), (1, 56)],
+            _ => &[],
+        };
+        let images: &[u32] = match stage {
+            "inject-probe-radiance" => &[104, 112, 120],
+            "filter-probe-radiance" => &[104, 112],
+            "prefilter-probe-radiance" => &[24, 32],
+            _ => &[],
+        };
+        if buffers.is_empty() && images.is_empty() {
+            return;
+        }
+        let label = format!("{stage}-{phase}");
+        for &binding in buffers {
+            self.probe_light_buffer(frame, &label, binding);
+        }
+        let Some(Root::Table(table)) = self.roots[1].get(1) else { return };
+        let table = *table;
+        let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
+        for &offset in images {
+            let at = table + u64::from(offset) * 4;
+            if !(start..end).contains(&at) {
+                continue;
+            }
+            let Some(texture) = heap.tex_at(((at - start) / step) as u32) else { continue };
+            let level = match crate::descriptor::view(at).as_deref() {
+                Some(crate::descriptor::View::Unordered(_, _, Some(d))) => d[2],
+                _ => 0,
+            };
+            if level < texture.mips {
+                tracing::info!(frame, stage, phase, offset, level, handle = texture.handle,
+                    memory = texture.memory, "metal screen probe output image");
+                self.probe_post_image(frame, stage, &format!("{phase}-dword{offset}"), texture, level);
+            }
         }
     }
 

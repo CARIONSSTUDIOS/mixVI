@@ -221,6 +221,8 @@ pub(crate) struct Mac {
     /// through that page's copy (`lower::pages`,
     /// `emit::Options::cross_page_reads`; VIctory-macOS #595).
     pub cross_page_reads: bool,
+    /// Native Metal page permissions and read feedback.
+    pub metal_read_feedback: bool,
     /// The dword at this byte of a table's constant buffer, loaded at a
     /// constant offset, is the host's frame time ([`Lower::frame_seconds`],
     /// `emit::Options::frame_seconds_at`).

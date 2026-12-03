@@ -502,6 +502,14 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    let key = if options.metal_read_feedback {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"metal read-only page feedback");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the frame time read in place of a constant dword (the
     // auto-exposure's step, `VICTORY_EXPOSURE_REALTIME`); off, nothing.
     let key = if let Some(byte) = options.frame_seconds_at {
@@ -671,6 +679,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         halves_whole_wave_no_lds: false,
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
+        metal_read_feedback: crate::metal::pages::read_feedback_on(),
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
         frame_seconds_at: None,
         // Only for the BVH builder's pipelines, which ask for it

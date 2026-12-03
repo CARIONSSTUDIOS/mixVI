@@ -51,6 +51,9 @@ use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, P
 use super::Handle;
 use crate::descriptor::metal::Entry;
 
+mod read_feedback;
+pub(crate) use read_feedback::on as read_feedback_on;
+
 /// Wraps a table can name.
 pub(crate) const IDS: u32 = 1 << 18;
 /// Entries a view heap's twin keeps after the title's slots: a pair per
@@ -171,8 +174,11 @@ impl Table {
 
     /// Entry `entry` (block × BLOCK + page) names wrap `id` at title
     /// address `va`, or nothing.
-    fn name(&self, entry: usize, owner: Option<(u32, u64)>) {
-        let (index, low) = owner.map_or((self.null(), 0), |(id, va)| (self.first + 2 * id, va as u32));
+    fn name(&self, entry: usize, owner: Option<(u32, u64, bool)>) {
+        let (index, low) = owner.map_or((self.null(), 0), |(id, va, read_only)| {
+            let flag = if read_only { victory_shader::emit::METAL_READ_ONLY_PAGE } else { 0 };
+            ((self.first + 2 * id) | flag, va as u32)
+        });
         self.set(LEVEL1 + 2 * entry, index);
         self.set(LEVEL1 + 2 * entry + 1, low);
     }
@@ -219,7 +225,8 @@ struct Window {
 }
 
 const EXPIRED_WINDOW: u64 = 1 << 31;
-const OWNER_ID: u64 = EXPIRED_WINDOW - 1;
+const READ_WINDOW: u64 = 1 << 30;
+const OWNER_ID: u64 = READ_WINDOW - 1;
 
 /// Which wrap holds each page, the same for every table.
 struct Owners {
@@ -228,6 +235,8 @@ struct Owners {
     blocks: Vec<Block>,
     /// Windows made for root addresses outside buffers, by start.
     windows: std::collections::BTreeMap<u64, Window>,
+    /// Read-only pages and the last frame shaders requested them, by entry.
+    read_windows: std::collections::BTreeMap<usize, u64>,
     /// Title buffers named, by (start, length).
     named: std::collections::BTreeSet<(u64, u64)>,
     /// Wraps by id, and the ids free (FIFO so a freshly unmapped id is not
@@ -296,6 +305,7 @@ static OWNERS: Mutex<Owners> = Mutex::new(Owners {
     level1: Vec::new(),
     blocks: Vec::new(),
     windows: std::collections::BTreeMap::new(),
+    read_windows: std::collections::BTreeMap::new(),
     named: std::collections::BTreeSet::new(),
     ids: Vec::new(),
     free: std::collections::VecDeque::new(),
@@ -368,12 +378,17 @@ impl Owners {
 
     /// What the tables name at `entry`: its owner, where the page is covered.
     fn named(&self, entry: usize) -> Option<(u32, u64)> {
+        self.gpu_name(entry).and_then(|(id, va, read_only)| (!read_only).then_some((id, va)))
+    }
+
+    fn gpu_name(&self, entry: usize) -> Option<(u32, u64, bool)> {
         let word = self.owner(entry);
-        if word == 0 || !self.covered(entry) {
+        let read_only = !self.covered(entry);
+        if word == 0 || (read_only && word & READ_WINDOW == 0) {
             return None;
         }
         let id = (word & OWNER_ID) as u32 - 1;
-        self.ids[id as usize].map(|n| (id, n.va))
+        self.ids[id as usize].map(|n| (id, n.va, read_only))
     }
 
     fn can_recover(&self, entry: usize) -> bool {
@@ -394,10 +409,17 @@ impl Owners {
     }
 
     fn own(&mut self, entry: usize, owner: Option<(u32, u32)>) {
+        if self.owner(entry) & READ_WINDOW != 0 {
+            self.read_windows.remove(&entry);
+        }
         let word = owner.map_or(0, |(id, bytes)| u64::from(id + 1) | u64::from(bytes) << 32);
         self.blocks[entry / BLOCK - 1].owner[entry % BLOCK] = word;
-        let named = self.named(entry);
-        if let Some((id, _)) = named
+        self.update_name(entry);
+    }
+
+    fn update_name(&mut self, entry: usize) {
+        let named = self.gpu_name(entry);
+        if let Some((id, _, _)) = named
             && let Some(Some(n)) = self.ids.get_mut(id as usize)
         {
             n.exposed = true;
@@ -425,15 +447,7 @@ impl Owners {
                 } else {
                     bits[p >> 6].fetch_and(!mask, Ordering::Release);
                 }
-                let named = self.named(entry);
-                if let Some((id, _)) = named
-                    && let Some(Some(n)) = self.ids.get_mut(id as usize)
-                {
-                    n.exposed = true;
-                }
-                for t in self.live() {
-                    t.name(entry, named);
-                }
+                self.update_name(entry);
             }
         }
     }
@@ -687,7 +701,7 @@ pub(crate) fn table(entries: *mut Entry, first: u32) -> Option<Arc<Table>> {
     for b in 0..o.blocks.len() {
         for page in 0..BLOCK {
             let entry = (b + 1) * BLOCK + page;
-            if let Some(named) = o.named(entry) {
+            if let Some(named) = o.gpu_name(entry) {
                 if let Some(Some(n)) = o.ids.get_mut(named.0 as usize) {
                     n.exposed = true;
                 }
@@ -712,7 +726,9 @@ static BITMAP_BUF: OnceLock<Option<Ours>> = OnceLock::new();
 /// memory space): drained via [`drain_bitmap`] so tracked textures and heaps
 /// over GPU-written title memory see the changes.
 pub(crate) fn bitmap() -> Option<u64> {
-    BITMAP_BUF.get_or_init(|| Ours::new(BITMAP_BYTES)).as_ref().map(|b| b.gpu)
+    BITMAP_BUF.get_or_init(|| {
+        Ours::new(if read_feedback_on() { read_feedback::BITMAP_BYTES } else { BITMAP_BYTES })
+    }).as_ref().map(|b| b.gpu)
 }
 
 /// Highest completed Metal submission serial already drained from [`BITMAP_BUF`].
@@ -726,6 +742,9 @@ fn recover_page_misses() -> bool {
 /// Drains GPU page marks. Optional miss handling restores requested pages
 /// that a title resource or explicit GPU address previously made accessible.
 pub(crate) fn drain_bitmap() -> u64 {
+    if read_feedback_on() && let Some(Some(b)) = BITMAP_BUF.get() {
+        read_feedback::drain(b);
+    }
     drain_bitmap_inner(recover_page_misses())
 }
 

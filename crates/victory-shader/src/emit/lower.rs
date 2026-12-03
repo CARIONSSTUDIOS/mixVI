@@ -623,6 +623,8 @@ struct MemoryEntry {
     l1: V,
     /// No host copy holds the page.
     miss: V,
+    /// Whether this page is specially mapped for reads by native Metal.
+    read_only: Option<V>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5650,7 +5652,10 @@ impl<'a> Lower<'a> {
         let missed = self.memory_mark_index(e.entry, e.block, e.l1);
         let first = self.s.m.select(c, e.miss, missed, e.entry);
         let bitmap = self.s.memory_dirty_handle();
-        if write {
+        if let Some(read_only) = e.read_only.filter(|_| !write) {
+            let feedback = self.s.m.bin(c, Bin::Or, e.miss, read_only);
+            self.mark_metal_read_page(bitmap, lo, hi, feedback, active);
+        } else if write {
             self.mark_memory_bit_if_clear(bitmap, first, marks);
         } else {
             let at = self.begin_guarded(marks);
@@ -5739,6 +5744,44 @@ impl<'a> Lower<'a> {
         (word, self.s.m.bin(c, Bin::Shl, one, bit))
     }
 
+    /// Reports misses and reads of short-lived Metal mappings by absolute
+    /// page number, including pages in regions with no level-2 block yet.
+    fn mark_metal_read_page(&mut self, bitmap: V, lo: V, hi: V, feedback: V, active: Option<V>) {
+        let c = self.cur;
+        let limit = self.s.m.i32(256);
+        let inside = self.s.m.cmp(c, pred::IULT, hi, limit);
+        let mut guard = self.s.m.bin(c, Bin::And, feedback, inside);
+        if let Some(active) = active {
+            guard = self.s.m.bin(c, Bin::And, guard, active);
+        }
+        let outer = self.begin_guarded(Some(guard));
+        let c = self.cur;
+        let shift = self.s.m.i32(16);
+        let high = self.s.m.bin(c, Bin::Shl, hi, shift);
+        let low = self.s.m.bin(c, Bin::LShr, lo, shift);
+        let page = self.s.m.bin(c, Bin::Or, high, low);
+        let start = self.s.m.i32(super::METAL_READ_FEEDBACK_START);
+        let bit = self.s.m.bin(c, Bin::Add, start, page);
+        self.mark_memory_bit_if_clear(bitmap, bit, None);
+        self.end_guarded(outer, &[]);
+    }
+
+    /// Strip a native Metal page permission before indexing the heap.
+    fn page_view(&mut self, encoded: V, null: V, write: bool) -> (V, Option<V>) {
+        if !self.x.mac.metal_read_feedback {
+            return (encoded, None);
+        }
+        let c = self.cur;
+        let flag = self.s.m.i32(super::METAL_READ_ONLY_PAGE);
+        let index_mask = self.s.m.i32(!super::METAL_READ_ONLY_PAGE);
+        let zero = self.s.m.i32(0);
+        let permission = self.s.m.bin(c, Bin::And, encoded, flag);
+        let read_only = self.s.m.cmp(c, pred::NE, permission, zero);
+        let index = self.s.m.bin(c, Bin::And, encoded, index_mask);
+        let view = if write { self.s.m.select(c, read_only, null, index) } else { index };
+        (view, Some(read_only))
+    }
+
     /// The level-2 page-table index, block, and level-1 index of title
     /// address `(hi:lo)` (`block == 0` when the 256 MiB region has no block).
     fn memory_page(&mut self, lo: V, hi: V) -> (V, V, V) {
@@ -5783,6 +5826,7 @@ impl<'a> Lower<'a> {
             self.as_int(x)
         });
         let null = self.memory_null();
+        let (view, read_only) = self.page_view(view, null, write);
         let miss = self.s.m.cmp(c, pred::EQ, view, null);
         // Views come in pairs: the raw SRV, then the raw UAV of one copy.
         // Globally coherent reads also use the UAV with `IsGloballyCoherent`
@@ -5804,6 +5848,7 @@ impl<'a> Lower<'a> {
             block,
             l1,
             miss,
+            read_only,
         }
     }
 

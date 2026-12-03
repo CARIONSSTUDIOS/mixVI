@@ -368,6 +368,11 @@ pub use shader::{
     VIEW_WRITES, VIEW_WRITES_BYTES,
 };
 
+/// Flag in a native Metal page-table view index that permits loads only.
+pub const METAL_READ_ONLY_PAGE: u32 = 1 << 31;
+/// First bit of the absolute-address read bitmap following the write marks.
+pub const METAL_READ_FEEDBACK_START: u32 = 1 << 22;
+
 /// Mac (prep115, [`Options::host_read_marks`]): most programs a read mark's
 /// heap index gives ([`HostShader::host_reads`]: one for each value a
 /// select or phi on the way may give); past it the mark stays in the
@@ -927,6 +932,9 @@ pub struct Options {
     /// where the next page is another copy's: 0. The shader cache keys on
     /// it. Mac.
     pub cross_page_reads: bool,
+    /// Native Metal reports and refreshes read-only title pages through a
+    /// separate bitmap in the title-memory write-mark buffer.
+    pub metal_read_feedback: bool,
     /// The dword at this byte of a constant buffer in a descriptor table,
     /// read by a scalar buffer load at a constant offset, is the host's
     /// frame time instead: user data [`USER_FRAME_SECONDS`]
@@ -1572,6 +1580,7 @@ fn emit_form_with(
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
             cross_page_reads: options.cross_page_reads,
+            metal_read_feedback: options.metal_read_feedback,
             frame_seconds_at: options.frame_seconds_at,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,

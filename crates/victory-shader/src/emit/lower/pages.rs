@@ -108,13 +108,19 @@ impl Lower<'_> {
             let x = self.s.m.extract(c, r, j);
             self.as_int(x)
         });
+        let (view, read_only) = self.page_view(view, null, false);
         // A page no copy holds reads 0 and is marked missed.
         let miss = self.s.m.cmp(c, pred::EQ, view, null);
         let missed = self.memory_mark_index(entry, block, l1);
         let bitmap = self.s.memory_dirty_handle();
-        let marking = self.begin_guarded(Some(miss));
-        self.mark_memory_bit(bitmap, missed);
-        self.end_guarded(marking, &[]);
+        if let Some(read_only) = read_only {
+            let feedback = self.s.m.bin(c, Bin::Or, miss, read_only);
+            self.mark_metal_read_page(bitmap, end_lo, end_hi, feedback, None);
+        } else {
+            let marking = self.begin_guarded(Some(miss));
+            self.mark_memory_bit(bitmap, missed);
+            self.end_guarded(marking, &[]);
+        }
         let zero = k(self, 0);
         let [view, start] = self.end_guarded(guard, &[(view, null), (start, zero)])[..] else {
             unreachable!("two values in, two out")

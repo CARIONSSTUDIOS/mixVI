@@ -168,7 +168,7 @@ A same-shot test in the diner kept the shadow filter experimental. The bright fo
 
 The writable sunlight-mask trial also retained four-row bands in the mask. A diner capture showed one character with facial features and another whose face was already featureless in the base-color pass. Both defects still need work.
 
-In two adjacent diner frames the tiled lighting shader used the correct 1066×600 coordinates for its sunlight mask. The mask stayed identical across both frames. Only 5 of 36 sharp lighting steps on four-row boundaries coincided with a change in the packed mask at that pixel. The mask alone does not explain the sampled lighting defects.
+In two adjacent diner frames the tiled lighting shader used the correct 1066×600 coordinates for its sunlight mask. The mask stayed identical across both frames. Only 5 of 36 sharp lighting steps on four-row boundaries coincided with a change in the packed mask at that pixel. The mask alone does not explain the sampled lighting defects. A later shot captured both diner characters and the user reported that most of the scene loaded quickly. In this shot, the sunlight mask changed at 122 of 125 sharp four-row lighting steps while the surface normals stayed nearly continuous at most steps. The defect varies with the shot. See the [diner capture notes](CONTINUE-WITH-AI.md#diner-lighting-surfaces-and-loading).
 
 In one diner replay with 16 storage workers, both faces were visible during the title card and fewer reads waited in the queue. Across the sampled scene interval, median FPS fell from 11.7 to 6.8 and peak Metal allocation increased by 839 MiB. The default worker count stays in place while the character-loading issue remains open.
 

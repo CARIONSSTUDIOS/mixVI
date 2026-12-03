@@ -1707,6 +1707,11 @@ impl Recording {
                 self.probe_post_image(frame, stage, &format!("input-{slot}-{offset}"), source, level);
             }
         }
+        if stage == "lighting" && shader.hash == "677ea27c05f1a634"
+            && crate::switch::on("VICTORY_METAL_TRACE_LIGHTING_SURFACES")
+        {
+            self.probe_lighting_surfaces(frame);
+        }
         if stage == "composite" {
             self.probe_post_constants(frame, stage, 0, (1, 336));
         } else if stage == "exposure" {
@@ -1741,6 +1746,44 @@ impl Recording {
             self.probe_post_image(frame, stage, name, input, level);
         }
         Some(mark)
+    }
+
+    fn probe_lighting_surfaces(&mut self, frame: u64) {
+        let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
+        let Some(&Root::Table(table)) = self.roots[0].first() else { return };
+        self.end_pass();
+        // Screen-space loads in the tiled lighting program, followed by its sun-mask sample.
+        for word in [1168_u32, 1000, 432, 488, 992, 1264, 752, 584, 1312, 664, 32, 808] {
+            let address = table + u64::from(word) * 4;
+            if !(start..end).contains(&address) {
+                continue;
+            }
+            let Some(input) = heap.tex_at(((address - start) / step) as u32) else { continue };
+            let desc = self.probe_srv_record(0, (0, word)).and_then(|(_, desc)| desc);
+            let level = desc.map_or(0, |desc| desc[4]);
+            tracing::info!(frame, word, level, extent = ?shape(&input), format = input.format,
+                handle = input.handle, "metal tiled lighting surface");
+            if level >= input.mips {
+                continue;
+            }
+            let name = format!("word{word}");
+            if input.format == mtl::DEPTH32_FLOAT_STENCIL8 {
+                let stencil = desc.is_some_and(|d| {
+                    crate::metal::format::pixel(crate::resource::pc_format(d[0])) == mtl::X32_STENCIL8
+                        || (d[0] == 0 && d[1] == 4 && d[6] == 1)
+                });
+                let format = if stencil { mtl::X32_STENCIL8 } else { input.format };
+                if let Some(folder) = post_folder()
+                    && let Some(view) = input.view((format, input.kind, level, 1, 0, 1, 0))
+                {
+                    let size = ((input.width >> level).max(1), (input.height >> level).max(1));
+                    let path = format!("post-lighting-surfaces-{name}-frame{frame}");
+                    self.probe_depth_view(input, view.handle, size, folder, &path, stencil);
+                }
+            } else {
+                self.probe_post_image(frame, "lighting-surfaces", &name, input, level);
+            }
+        }
     }
 
     fn probe_packed_clothing_buffers(
@@ -1951,6 +1994,9 @@ impl Recording {
         let (element, block) = match texture.format {
             mtl::R8_UINT | mtl::R8_UNORM if stage.starts_with("packed-shadow-detail") => (1, 1),
             mtl::R16_UNORM if stage == "packed-shadow-detail-checkerboard-visibility" => (2, 1),
+            mtl::R8_UINT | mtl::R8_UNORM if stage == "lighting-surfaces" => (1, 1),
+            mtl::RG8_UNORM | mtl::R16_UNORM if stage == "lighting-surfaces" => (2, 1),
+            mtl::RGBA8_SNORM | mtl::RGBA8_UINT | mtl::RG16_UNORM | mtl::RGB10A2_UINT if stage == "lighting-surfaces" => (4, 1),
             mtl::R16_FLOAT | mtl::BGR5A1_UNORM => (2, 1),
             mtl::R32_FLOAT
             | mtl::R32_UINT

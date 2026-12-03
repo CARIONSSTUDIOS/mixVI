@@ -218,13 +218,31 @@ struct Entry {
     metadata: u64,
 }
 
+fn lane_fixture_program(words: &[u32], wave64: bool, threads: [u32; 3]) -> victory_shader::NativeProgram {
+    use victory_shader::native::{ComputeIo, StageIo};
+    use victory_shader::{HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs: 32,
+        layout: vec![RootParam {
+            root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0,
+            lower_bound: 0, stride: 0, dwords: 4, user_data: 0, slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: (1 << 1) | (1 << 11), threads }),
+        code: words.iter().copied().flat_map(u32::to_le_bytes).collect(),
+    }
+}
+
 /// Wave32 byte-addressed neighbor reads and a cross-row read after EXEC
 /// widens, compiled by the recompiler and run by the Metal bridge.
 #[test]
 fn wave32_shadow_neighbor_reads_on_metal() {
     use victory_shader::emit::{self, Options, root::{Visibility, with_root_signature}};
-    use victory_shader::native::{ComputeIo, StageIo};
-    use victory_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+    use victory_shader::Container;
 
     let Some(m) = bridge("wave32_shadow_neighbor_reads_on_metal") else { return };
     let words: [u32; 41] = [
@@ -242,20 +260,7 @@ fn wave32_shadow_neighbor_reads_on_metal() {
         0xbefe030e, 0x7e080305, 0xbefe0314, // v4 keeps the result for lanes 0..15 only
         0x34200083, 0xe0741000, 0x800a0310, 0xbf810000, // store both results for every lane
     ];
-    let native = NativeProgram {
-        stage: HwStage::Cs,
-        wave64: false,
-        vgprs: 32,
-        layout: vec![RootParam {
-            root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0,
-        }],
-        used: vec![UsedResource {
-            kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0,
-            lower_bound: 0, stride: 0, dwords: 4, user_data: 0, slot: 0,
-        }],
-        io: StageIo::Cs(ComputeIo { rsrc2: (1 << 1) | (1 << 11), threads: [4, 8, 1] }),
-        code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
-    };
+    let native = lane_fixture_program(&words, false, [4, 8, 1]);
     let p = victory_shader::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
     let st = victory_shader::structure::structure(&p).unwrap();
     let res = victory_shader::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
@@ -299,6 +304,59 @@ fn wave32_shadow_neighbor_reads_on_metal() {
         }
         m.release(pipeline.handle);
     }
+    for h in [wh.handle, wd.handle] {
+        m.release(h);
+    }
+}
+
+/// Two console waves each elect one lane to calculate a tile origin. Restoring EXEC
+/// must broadcast that origin through both host SIMD groups, including image rows 4–7.
+#[test]
+fn wave64_tile_origin_reaches_both_halves() {
+    use victory_shader::emit::{self, Options, root::{Visibility, with_root_signature}};
+    use victory_shader::Container;
+
+    let Some(m) = bridge("wave64_tile_origin_reaches_both_halves") else { return };
+    let words: [u32; 25] = [
+        0xbe840300, 0xbe850380, 0xf4080a02, 0xfa000000, // output descriptor
+        0xd7460010, 0x04010701, 0xd7650005, 0x020100c1, // flat thread index and low lane count
+        0xd7660007, 0x02020ac1, 0xbe87147e, 0xbe96047e, // high lane count, first active lane, saved EXEC
+        0x7e080280, 0x7d240e07, 0xbf880003, 0x4a0820b1, // elected lane computes its index + 0x31
+        0x7e0e0504, 0x7e080207, 0xbefe0416, 0x7e100504, // restore EXEC and broadcast the elected lane
+        0x7e040208, 0x34202082, 0xe0701000, 0x800a0210,
+        0xbf810000,
+    ];
+    let native = lane_fixture_program(&words, true, [8, 16, 1]);
+    let p = victory_shader::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = victory_shader::structure::structure(&p).unwrap();
+    let res = victory_shader::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = victory_shader::io::raise(&p, &native).unwrap();
+    let heap = Memory::new(1 << 16);
+    let data = Memory::new(1 << 16);
+    let wh = m.wrap(heap.at, heap.len).unwrap();
+    let wd = m.wrap(data.at, data.len).unwrap();
+    // SAFETY: both wraps live until the command writing these 512 bytes finishes.
+    unsafe { heap.at.cast::<Entry>().write(Entry { gpu: wd.gpu, view: 0, metadata: 512 }) };
+    let options = Options {
+        host_wave32: true, halves_local: true, halves_exchange: true, halves_walk: true,
+        halves_whole_wave: true, halves_whole_wave_no_lds: true, ..Options::default()
+    };
+    let shader = emit::emit_with(&Container { parts: Vec::new() }, &native, &p, &st, &io, &res, options)
+        .expect("translate the wave64 broadcast");
+    let layout = crate::pipeline::layout::layout(&[(&shader, Visibility::All)], true, true);
+    let container = with_root_signature(&shader.dxil, &layout.root.serialize()).unwrap();
+    let pipeline = m.compute_pipeline(&container).expect("convert the wave64 broadcast");
+    assert_eq!(pipeline.threads, [8, 16, 1]);
+    data.words()[..128].fill(0xdeadbeef);
+    let mut stream = Stream::default();
+    stream.dispatch(pipeline.handle, pipeline.threads, (wh.handle, 0), &[0; 16], [1, 1, 1]);
+    let serial = m.submit(&mut stream).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), 0);
+    for (lane, &value) in data.words()[..128].iter().enumerate() {
+        assert_eq!(value, 0x31 + (lane as u32 & !63), "flat thread {lane}");
+    }
+    m.release(pipeline.handle);
     for h in [wh.handle, wd.handle] {
         m.release(h);
     }

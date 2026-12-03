@@ -3629,6 +3629,53 @@ mod tests {
     }
 
     #[test]
+    fn draw_sync_resolves_a_rebound_deferred_texture_slot() {
+        if !crate::metal::texture::cull_on() {
+            println!("SKIPPED draw_sync_resolves_a_rebound_deferred_texture_slot: culling is off");
+            return;
+        }
+        let Some(heap) = MetalHeap::new(false, 16) else {
+            println!("SKIPPED draw_sync_resolves_a_rebound_deferred_texture_slot: no Metal bridge");
+            return;
+        };
+        // SAFETY: a fresh page for the title heap records.
+        let address = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(address, 0);
+        let first = crate::resource::test_texture_mips(64, 64, 28, 0, 4);
+        let later = crate::resource::test_texture_mips(32, 32, 28, 0, 4);
+        let (first_memory, _) = crate::resource::texture_memory(first).unwrap();
+        let (later_memory, _) = crate::resource::texture_memory(later).unwrap();
+        assert_ne!(first_memory, later_memory);
+
+        super::super::record(address, super::super::View::Shader(first as usize, None));
+        heap.sync_indices(&mut [(0, address)], true);
+        assert_eq!(heap.tex_at(0).unwrap().memory, first_memory as usize);
+
+        super::super::record(address, super::super::View::Shader(later as usize, None));
+        heap.mirror(0, address);
+        assert!(heap.deferred_at(0));
+        assert!(heap.needs_mirror(0, address));
+        assert!(heap.tex_at(0).is_none());
+        let placeholder = heap.probe_entry(0).unwrap().1.view;
+        super::super::record(address + 64, super::super::View::Shader(later as usize, None));
+        heap.mirror(1, address + 64);
+        assert!(heap.deferred_at(1));
+
+        heap.sync_indices(&mut [(0, address)], true);
+        assert_eq!(heap.tex_at(0).unwrap().memory, later_memory as usize);
+        assert_ne!(heap.probe_entry(0).unwrap().1.view, placeholder);
+        assert!(!heap.deferred_at(0));
+        assert!(!heap.needs_mirror(0, address));
+        assert!(heap.tex_at(1).is_none());
+
+        drop(heap);
+        crate::metal::texture::forget_at(first_memory as u64);
+        crate::metal::texture::forget_at(later_memory as u64);
+        // SAFETY: the heap is dropped and the records are no longer used.
+        unsafe { VirtualFree(address as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
     fn demoted_texture_uses_next_speculative_slot_budget() {
         let Some(heap) = MetalHeap::new(false, 16) else {
             println!("SKIPPED demoted_texture_uses_next_speculative_slot_budget: no Metal bridge");

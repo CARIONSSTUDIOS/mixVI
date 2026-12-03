@@ -30,7 +30,7 @@ A bounded timing replay reached the prison title with the cell wall and bunk vis
 
 ## Run the measured MIXVI profile
 
-Use this checkout's launcher for both steps after setting up Wine and the native Metal bridge. The profile runs x86-64 under Rosetta 2, renders the Series S scene at 1066×600 and presents it at 1920×1080 with MetalFX. It enables the tested lighting, material streaming and controller settings. The launcher accepts individual environment overrides.
+Use this checkout's launcher for both steps after setting up Wine and the native Metal bridge. Wine hosts the x86-64 game and runtime under Rosetta 2. MIXVI submits graphics directly to Metal with `VICTORY_GPU=metal` and uses Apple's Metal IR Converter for shaders. The profile renders the Series S scene at 1066×600 and presents it at 1920×1080 with MetalFX. It enables the tested lighting, material streaming and controller settings. The launcher accepts individual environment overrides.
 
 ```sh
 export VICTORY_MIXVI_PROFILE=1
@@ -203,7 +203,7 @@ A 151-second Rosetta 2 test read one archive from the internal SSD. At the prolo
 
 A further test combined that SSD copy with a 1.94 GB cache of observed archive ranges. The diner phone and printed tabletop were both visible, and the prison wall and bunk were visible at the prologue title. The prison replay still had a 1.41-second present gap and a 5.27 FPS median. The archive cache is opt-in. [Archive cache measurements and setup](CONTINUE-WITH-AI.md#ssd-cache-for-observed-archive-reads)
 
-Native Metal captures show that the white diner tabletop has already lost its print in the base-color input to lighting. In a separate frame the print was visible while one decal texture had a title descriptor and no native Metal texture. The explicit texture-preparation trial captured a later camera angle. The tabletop defect remains open and preparation stays opt-in. [Tabletop capture and material bindings](CONTINUE-WITH-AI.md#diner-tabletop-material)
+Native Metal captures show that the white diner tabletop has already lost its print in the base-color input to lighting. An optional draw-time retry recovered deferred decal texture bindings in the Wine and Metal regression test and reported 52 of 52 requested slots ready in the first twenty live retry logs. The enabled replay captured a different camera angle, so the tabletop fix remains unverified and the retry stays opt-in. [Tabletop capture and material bindings](CONTINUE-WITH-AI.md#diner-tabletop-material)
 
 A follow-up replay traced several prison lighting bands to the checkerboard shader's screen-space visibility pass. The optional `VICTORY_METAL_SCREEN_SHADOW_LINEAR=1` trial produced fewer sharp steps in the sampled prison view. The captures used different camera angles and bands remained in the diner. Both runs reached the prison at 600p with 1080p MetalFX under Rosetta 2 and reported zero GPU errors.
 

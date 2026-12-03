@@ -275,6 +275,8 @@ impl Recording {
         static ALPHA: OnceLock<bool> = OnceLock::new();
         static EMISSIVE: OnceLock<bool> = OnceLock::new();
         static WORLD: OnceLock<bool> = OnceLock::new();
+        static DECAL_DEFERRED: OnceLock<bool> = OnceLock::new();
+        const DECAL_DEFERRED_SWITCH: &str = "VICTORY_METAL_DECAL_DEFERRED_SOURCES";
         let (setting, name) = if layout.kind == "emissive-layer" {
             (&EMISSIVE, "VICTORY_METAL_EMISSIVE_LAYER_SOURCES")
         } else if layout.is_world() {
@@ -286,7 +288,10 @@ impl Recording {
         } else {
             (&CHARACTER, "VICTORY_METAL_CHARACTER_SOURCES")
         };
-        if !*setting.get_or_init(|| crate::switch::on(name)) {
+        let prepare_all = *setting.get_or_init(|| crate::switch::on(name));
+        let decal_retry = !prepare_all && layout.kind == "world-decal"
+            && *DECAL_DEFERRED.get_or_init(|| crate::switch::on(DECAL_DEFERRED_SWITCH));
+        if !prepare_all && !decal_retry {
             return;
         }
         let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
@@ -346,6 +351,11 @@ impl Recording {
             if !region.1 || handle as usize + 12 > region.0 {
                 continue;
             }
+            // A heap-wide fill can leave a rebound decal slot deferred. Only
+            // revisit records that the draw actually references and need mirroring.
+            if decal_retry && !heap.needs_mirror(index, handle) {
+                continue;
+            }
             let Some(view) = crate::descriptor::view(handle) else { continue };
             let is_texture = match &*view {
                 View::Placed(false, resource, _) => resource[0] != 1,
@@ -356,6 +366,9 @@ impl Recording {
                 slots[count] = (index, handle);
                 count += 1;
             }
+        }
+        if decal_retry && count == 0 {
+            return;
         }
         let slots = &mut slots[..count];
         heap.sync_indices(slots, true);
@@ -386,6 +399,7 @@ impl Recording {
             &LOGGED_CHARACTER
         };
         if logged.fetch_add(1, Ordering::Relaxed) < 20 {
+            let name = if decal_retry { DECAL_DEFERRED_SWITCH } else { name };
             tracing::info!(frame = crate::frame::current(), kind = layout.kind, ready, count,
                 material_buffer = material.as_ref().map_or(0, |m| m.buffer),
                 material_offset = material.as_ref().map_or(0, |m| m.offset), setting = name,

@@ -2733,7 +2733,21 @@ impl Recording {
             (index, declared_memory, native)
         }).collect::<Vec<_>>();
         if let Some(sequence) = sequence {
-            tracing::info!(frame, sequence, kind, material_offset = material.offset, hash = %hash, ?sources,
+            let pending: Vec<_> = sources.iter().filter_map(|(index, declared, native)| {
+                if declared.is_none() || native.is_some() {
+                    return None;
+                }
+                let handle = start.checked_add(u64::from(*index).checked_mul(step)?)?;
+                // The source query observed a readable record. Check again before
+                // passing its address to the raw descriptor-key comparison.
+                if handle >= end {
+                    return None;
+                }
+                let (region_end, readable) = crate::host::source_region(handle as usize);
+                (readable && handle as usize + 12 <= region_end)
+                    .then(|| (*index, heap.deferred_at(*index), heap.needs_mirror(*index, handle)))
+            }).collect();
+            tracing::info!(frame, sequence, kind, material_offset = material.offset, hash = %hash, ?sources, ?pending,
                 "metal color patch material source bindings");
         } else {
             tracing::info!(frame, kind, material_offset = material.offset, hash = %hash, ?sources,

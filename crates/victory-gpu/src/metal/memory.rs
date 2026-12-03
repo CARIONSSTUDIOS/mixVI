@@ -530,6 +530,18 @@ pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
     translate_checked(va, len).map(|(p, _)| p)
 }
 
+/// Refresh a page already known to Metal. GPU feedback is speculative and
+/// must leave lazy CPU allocations to the normal resource-binding path.
+pub(crate) fn touch_shader_page(va: u64) -> Option<u32> {
+    let place = {
+        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        find(&map, va as usize)?
+    };
+    let place = if place.id.is_some() { place } else { readd_place(va, place)? };
+    super::budget::touch(place.handle);
+    place.id
+}
+
 /// Like [`translate`], also reporting whether the returned `Place` is a single
 /// contiguous wrap (safe to range-cache for smaller sub-ranges while
 /// `move_epoch` is unchanged) rather than a multi-wrap span.
@@ -2403,6 +2415,28 @@ pub(crate) fn counting_tests() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shader_feedback_leaves_cpu_only_commits_lazy() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED shader feedback: no Metal bridge");
+            return;
+        }
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let len = 1 << 20;
+        // SAFETY: our own allocation, released after the Metal wrap is removed.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        LAZY_COMMITS.write().unwrap_or_else(|e| e.into_inner()).insert(at, len);
+        LAZY_NONEMPTY.store(true, Ordering::Release);
+        assert!(touch_shader_page(at as u64).is_none());
+        assert!(has_lazy_overlap(at, 1));
+        assert!(translate(at as u64, 1).is_some());
+        assert!(touch_shader_page(at as u64).is_some());
+        unwrap(at, len);
+        // SAFETY: the bridge no longer retains this test allocation.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
 
     fn map(wraps: &[(usize, usize, u64)]) -> BTreeMap<usize, Wrap> {
         wraps

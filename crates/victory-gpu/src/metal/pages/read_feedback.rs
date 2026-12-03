@@ -68,7 +68,7 @@ fn restore(address: u64, frame: u64) -> Option<bool> {
     if address < WINDOW {
         return None;
     }
-    let id = super::super::memory::translate(address, 1)?.id?;
+    let id = super::super::memory::touch_shader_page(address)?;
     let mut o = owners();
     let entry = o.entry(address >> PAGE_SHIFT, false)?;
     if o.owner(entry) & OWNER_ID != u64::from(id + 1) {

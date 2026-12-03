@@ -15,7 +15,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::hold::{Held, Item, World};
 use crate::list::metal::Segment;
@@ -122,6 +122,7 @@ enum SubmitJob {
         size: Option<(u32, u32)>,
         texture: Option<Arc<super::texture::MetalTexture>>,
         overlay: Option<Arc<super::texture::MetalTexture>>,
+        timing: Option<super::PresentTiming>,
     },
     Sync(Arc<(Mutex<bool>, Condvar)>),
 }
@@ -277,17 +278,24 @@ pub(crate) fn present(
     size: Option<(u32, u32)>,
     texture: Option<Arc<super::texture::MetalTexture>>,
     overlay: Option<Arc<super::texture::MetalTexture>>,
+    requested: Option<Instant>,
 ) {
+    let timing = requested.map(super::PresentTiming::new);
     let Some(m) = super::metal() else {
         return;
     };
     let needs_refit = !m.has_layer() || (frame.is_multiple_of(super::REFIT) && m.window_changed());
     if needs_refit {
         flush_submits();
+        let timing = timing.map(|mut t| {
+            t.queue();
+            t.start();
+            t
+        });
         note_present_on_submit(frame);
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
-        m.present(frame, size, tex_h, ov_h, true);
+        m.present(frame, size, tex_h, ov_h, true, timing);
         return;
     }
     {
@@ -297,7 +305,7 @@ pub(crate) fn present(
         }
         *pending += 1;
     }
-    enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
+    enqueue_submit(SubmitJob::Present { frame, size, texture, overlay, timing });
 }
 
 /// Diagnostic (`VICTORY_METAL_SYNC=1`, off by default): each submission
@@ -383,6 +391,7 @@ fn enqueue_submit(mut job: SubmitJob) {
         SubmitJob::Batch { seq, .. } | SubmitJob::Uploads { seq, .. } => {
             *seq = ENQUEUED_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         }
+        SubmitJob::Present { timing: Some(timing), .. } => timing.queue(),
         _ => {}
     }
     q.push_back(job);
@@ -961,11 +970,14 @@ fn workers() {
                             finish_payment(ordered);
                         }
                     }
-                    SubmitJob::Present { frame, size, texture, overlay } => {
+                    SubmitJob::Present { frame, size, texture, overlay, mut timing } => {
+                        if let Some(timing) = &mut timing {
+                            timing.start();
+                        }
                         note_present_on_submit(frame);
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
-                        m.present(frame, size, tex_h, ov_h, false);
+                        m.present(frame, size, tex_h, ov_h, false, timing);
                         drop(texture);
                         drop(overlay);
                         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());

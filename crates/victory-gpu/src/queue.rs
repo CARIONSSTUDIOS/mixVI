@@ -816,6 +816,12 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(windows)]
     let _inside = crate::flights::threads::Inside::enter();
+    #[cfg(windows)]
+    let present_request = if crate::metal::on() {
+        crate::metal::present_trace_threshold().map(|_| std::time::Instant::now())
+    } else {
+        None
+    };
     // What may run before the frame is shown does.
     // shortcut: PresentX does not wait behind work the queue still holds (it
     // shows the frame as far as it ran); the frame line names such work.
@@ -908,7 +914,7 @@ extern "system" fn present(
             .flatten()
             .filter(|&o| Some(o) != plane(shown))
             .and_then(crate::metal::texture::texture);
-        crate::metal::queue::present(frame, size, texture, overlay);
+        crate::metal::queue::present(frame, size, texture, overlay, present_request);
     }
     #[cfg(all(windows, feature = "diagnostics"))]
     if present_target(frame) {

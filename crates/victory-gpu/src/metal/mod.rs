@@ -560,6 +560,37 @@ impl Metal {
     }
 }
 
+pub(crate) fn present_trace_threshold() -> Option<Duration> {
+    static TRACE_MS: OnceLock<Option<Duration>> = OnceLock::new();
+    *TRACE_MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_METAL_TRACE_PRESENT_MS").ok()?.parse::<u64>().ok()?;
+        (ms != 0).then(|| Duration::from_millis(ms))
+    })
+}
+
+/// CPU timestamps for one present request, only collected when tracing is on.
+pub(super) struct PresentTiming {
+    requested: Instant,
+    ready: Instant,
+    queued: Instant,
+    started: Instant,
+}
+
+impl PresentTiming {
+    fn new(requested: Instant) -> Self {
+        let ready = Instant::now();
+        Self { requested, ready, queued: ready, started: ready }
+    }
+
+    fn queue(&mut self) {
+        self.queued = Instant::now();
+    }
+
+    fn start(&mut self) {
+        self.started = Instant::now();
+    }
+}
+
 /// The window's layer and what presenting cost.
 #[derive(Default)]
 struct Presenting {
@@ -575,21 +606,40 @@ struct Presenting {
     size: (u64, u64),
     /// Intervals between successful Metal present submissions.
     last_present: Option<Instant>,
+    last_request: Option<Instant>,
     present_gaps: Vec<Duration>,
     queue_phase_ns: [u64; 6],
     gpu_phase_ns: u64,
 }
 
 impl Presenting {
-    fn trace_gap(&mut self, frame: u64, gap: Duration, threshold: Duration, present_ns: u64, refit: bool) {
+    fn trace_gap(
+        &mut self, gap: Duration, threshold: Duration, now: Instant, args: &PresentArgs,
+        timing: Option<PresentTiming>,
+    ) {
         let queue_ns = queue::phase_ns(false);
         let gpu_ns = GPU_NS.load(Ordering::Relaxed);
+        if let Some(timing) = timing {
+            let previous = self.last_request.replace(timing.requested);
+            if gap >= threshold {
+                let dt = |end: Instant, start: Instant| end.saturating_duration_since(start).as_secs_f64() * 1e3;
+                tracing::info!(frame = args.frame,
+                    request_gap_ms = format_args!("{:.2}", previous.map_or(0.0, |start| dt(timing.requested, start))),
+                    caller_ms = format_args!("{:.2}", dt(timing.ready, timing.requested)),
+                    enqueue_ms = format_args!("{:.2}", dt(timing.queued, timing.ready)),
+                    submit_queue_ms = format_args!("{:.2}", dt(timing.started, timing.queued)),
+                    worker_ms = format_args!("{:.2}", dt(now, timing.started)),
+                    request_to_present_ms = format_args!("{:.2}", dt(now, timing.requested)),
+                    drawable_wait_ms = format_args!("{:.2}", args.waited_ns as f64 / 1e6),
+                    refit = args.refit != 0, "metal slow present delivery");
+            }
+        }
         if gap >= threshold {
             let ms = |ns: u64| ns as f64 / 1e6;
             let [upload, complete, sync, pump, encode, reap] =
                 std::array::from_fn(|i| queue_ns[i].saturating_sub(self.queue_phase_ns[i]));
             // CPU timer deltas can overlap, and the GPU timer advances on completion.
-            tracing::info!(frame, gap_ms = format_args!("{:.2}", gap.as_secs_f64() * 1e3),
+            tracing::info!(frame = args.frame, gap_ms = format_args!("{:.2}", gap.as_secs_f64() * 1e3),
                 upload_ms = format_args!("{:.2}", ms(upload)),
                 complete_ms = format_args!("{:.2}", ms(complete)),
                 sync_ms = format_args!("{:.2}", ms(sync)),
@@ -597,7 +647,7 @@ impl Presenting {
                 encode_ms = format_args!("{:.2}", ms(encode)),
                 reap_ms = format_args!("{:.2}", ms(reap)),
                 completed_gpu_ms = format_args!("{:.2}", ms(gpu_ns.saturating_sub(self.gpu_phase_ns))),
-                present_ms = format_args!("{:.2}", ms(present_ns)), refit, "metal slow present interval");
+                present_ms = format_args!("{:.2}", ms(args.cpu_ns)), refit = args.refit != 0, "metal slow present interval");
         }
         self.queue_phase_ns = queue_ns;
         self.gpu_phase_ns = gpu_ns;
@@ -674,7 +724,10 @@ impl Metal {
 
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in VIctory's window.
-    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool) {
+    pub(super) fn present(
+        &self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool,
+        timing: Option<PresentTiming>,
+    ) {
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;
@@ -690,12 +743,8 @@ impl Metal {
         if args.ok != 0 {
             p.size = (args.width, args.height);
             static STATS: OnceLock<bool> = OnceLock::new();
-            static TRACE_MS: OnceLock<Option<Duration>> = OnceLock::new();
             let stats = *STATS.get_or_init(|| crate::switch::on("VICTORY_METAL_STATS"));
-            let threshold = *TRACE_MS.get_or_init(|| {
-                let ms = std::env::var("VICTORY_METAL_TRACE_PRESENT_MS").ok()?.parse::<u64>().ok()?;
-                (ms != 0).then(|| Duration::from_millis(ms))
-            });
+            let threshold = present_trace_threshold();
             if stats || threshold.is_some() {
                 if let Some(last) = p.last_present.replace(now) {
                     let gap = now - last;
@@ -703,9 +752,10 @@ impl Metal {
                         p.present_gaps.push(gap);
                     }
                     if let Some(threshold) = threshold {
-                        p.trace_gap(frame, gap, threshold, args.cpu_ns, refit);
+                        p.trace_gap(gap, threshold, now, &args, timing);
                     }
                 } else if threshold.is_some() {
+                    p.last_request = timing.map(|t| t.requested);
                     p.queue_phase_ns = queue::phase_ns(false);
                     p.gpu_phase_ns = GPU_NS.load(Ordering::Relaxed);
                 }

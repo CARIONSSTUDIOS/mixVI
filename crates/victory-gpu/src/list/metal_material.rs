@@ -16,7 +16,12 @@ pub(super) struct MaterialLayout {
 
 const ALPHA_TABLE: u64 = 672;
 const DEFERRED_TABLE: u64 = 688;
+const FIGURE_CONSTANTS_DWORD: u64 = 56;
+const FIGURE_TEXTURES_DWORD: u64 = 160;
+const FIGURE_TEXTURE_MASK: u32 = (1 << 27) - 1;
+const FIGURE_TEXTURE_BASE: &[u32] = &[0, 4, 8, 12];
 const MAX_MATERIAL_WORDS: usize = 12;
+const MAX_MATERIAL_TEXTURES: usize = 14;
 const PACKED_VERTEX_HEADER_BYTES: usize = 64;
 const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
 const TWELVE_WORDS: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
@@ -51,7 +56,17 @@ pub(super) fn material_layout(hash: &str) -> Option<MaterialLayout> {
 pub(super) struct MaterialTextures {
     pub(super) buffer: u64,
     pub(super) offset: u32,
-    pub(super) indices: [u32; MAX_MATERIAL_WORDS],
+    pub(super) indices: [u32; MAX_MATERIAL_TEXTURES],
+}
+
+/// The extra texture-index locations verified for each figure pixel shader.
+fn figure_texture_offsets(hash: &str) -> Option<&'static [u32]> {
+    match hash {
+        "818a9a0ec6a53abb" | "94d281151ca58b4f" => Some(&[2196]),
+        "b36c288fccc767b0" => Some(&[3824]),
+        "1b76b94a7050f184" => Some(&[1944, 1960, 1976, 1992, 2008, 2024, 2040, 2056, 2196]),
+        _ => None,
+    }
 }
 
 pub(super) struct PackedClothingViews {
@@ -204,12 +219,43 @@ impl Recording {
         if !crate::host::read_into(address as *const u8, read) {
             return None;
         }
-        let mut indices = [0; MAX_MATERIAL_WORDS];
+        let mut indices = [0; MAX_MATERIAL_TEXTURES];
         for (index, &word) in indices.iter_mut().zip(layout.words) {
             let at = usize::from(word) * 4;
             *index = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("one texture index"));
         }
         Some(MaterialTextures { buffer, offset, indices })
+    }
+
+    /// The figure CBV's dword 7 locates its texture block in a second SRV.
+    /// The pixel shader uses those heap indices as well as the b500 material.
+    fn figure_texture_indices(&self, offsets: &[u32], indices: &mut [u32]) -> Option<usize> {
+        let view = |slot, dword: u64| {
+            let &Root::Table(table) = self.roots[0].get(slot)? else { return None };
+            let handle = table.checked_add(dword * 4)?;
+            let (end, readable) = crate::host::source_region(handle as usize);
+            if !readable || handle.checked_add(12)? > end as u64 {
+                return None;
+            }
+            crate::descriptor::view(handle)
+        };
+        let figure = view(1, FIGURE_CONSTANTS_DWORD)?;
+        let View::Constant(address, size) = *figure else { return None };
+        let mut base = [0; 4];
+        if !read_material_bytes(address, u64::from(size), 7 * 4, &mut base) {
+            return None;
+        }
+        let base = u32::from_le_bytes(base);
+        let textures = view(0, FIGURE_TEXTURES_DWORD)?;
+        if !matches!(*textures, View::Shader(..) | View::Placed(false, ..)) {
+            return None;
+        }
+        let (address, size) = crate::descriptor::host::buffer_range(&textures)?;
+        let mut added = 0;
+        for section in [FIGURE_TEXTURE_BASE, offsets] {
+            added += read_figure_texture_indices(address, size, base, section, &mut indices[added..]);
+        }
+        Some(added)
     }
 
     pub(super) fn prepare_material_textures(&mut self, hash: &str) {
@@ -228,7 +274,26 @@ impl Recording {
             return;
         }
         let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
-        let Some(mut material) = self.material_textures(layout) else { return };
+        let material = self.material_textures(layout);
+        let mut indices = material.as_ref().map_or([0; MAX_MATERIAL_TEXTURES], |m| m.indices);
+        let direct_count = material.as_ref().map_or(0, |_| layout.words.len());
+        static FIGURE: OnceLock<bool> = OnceLock::new();
+        let mut texture_count = direct_count;
+        if let Some(offsets) = figure_texture_offsets(hash)
+            && *FIGURE.get_or_init(|| crate::switch::on("VICTORY_METAL_FIGURE_TEXTURES"))
+            && let Some(added) = self.figure_texture_indices(offsets, &mut indices[direct_count..])
+        {
+            texture_count += added;
+            static LOGGED_FIGURE: AtomicU64 = AtomicU64::new(0);
+            if added != 0 && LOGGED_FIGURE.fetch_add(1, Ordering::Relaxed) < 24 {
+                tracing::info!(frame = crate::frame::current(), shader = hash,
+                    indices = ?&indices[direct_count..texture_count],
+                    "metal found per-figure texture indices");
+            }
+        }
+        if texture_count == 0 {
+            return;
+        }
         static POLL_HEAD: OnceLock<bool> = OnceLock::new();
         static POLL_HEAD_DETAIL: OnceLock<bool> = OnceLock::new();
         static POLL_CLOTHING: OnceLock<bool> = OnceLock::new();
@@ -240,16 +305,16 @@ impl Recording {
         };
         let poll_body = matches!(layout.kind, "skin" | "skin-packed" | "standard" | "standard-variant" | "cutout")
             && *POLL_BODY.get_or_init(|| crate::switch::on("VICTORY_METAL_ACTIVE_BODY_TEXTURES"));
-        let primary_index = material.indices[0];
+        let primary_index = material.as_ref().map(|m| m.indices[0]);
         // These secondary head bindings can retain older texture blocks
         // after the primary mip chain already matches the title.
         let head_detail = (matches!(layout.kind, "head" | "head-packed")
             && *POLL_HEAD_DETAIL.get_or_init(|| crate::switch::on("VICTORY_METAL_ACTIVE_HEAD_DETAIL")))
-            .then(|| [3, 4, 6, 7, 8].map(|word| material.indices[word]));
-        let indices = &mut material.indices[..layout.words.len()];
+            .then(|| [3, 4, 6, 7, 8].map(|word| indices[word]));
+        let indices = &mut indices[..texture_count];
         indices.sort_unstable();
 
-        let mut slots = [(0, 0); MAX_MATERIAL_WORDS];
+        let mut slots = [(0, 0); MAX_MATERIAL_TEXTURES];
         let mut count = 0;
         let mut region = (0, false);
         for &index in indices.iter() {
@@ -282,7 +347,7 @@ impl Recording {
         for &(index, _) in slots.iter() {
             if let Some(texture) = heap.tex_at(index) {
                 crate::metal::texture::note_sampled(&texture);
-                if poll_body || (poll_primary && index == primary_index)
+                if poll_body || (poll_primary && Some(index) == primary_index)
                     || head_detail.is_some_and(|indices| indices.contains(&index))
                 {
                     crate::metal::texture::poll_material(&texture);
@@ -303,10 +368,38 @@ impl Recording {
         };
         if logged.fetch_add(1, Ordering::Relaxed) < 20 {
             tracing::info!(frame = crate::frame::current(), kind = layout.kind, ready, count,
-                material_buffer = material.buffer, material_offset = material.offset, setting = name,
+                material_buffer = material.as_ref().map_or(0, |m| m.buffer),
+                material_offset = material.as_ref().map_or(0, |m| m.offset), setting = name,
                 "metal material textures prepared for the draw");
         }
     }
+}
+
+fn read_material_bytes(address: u64, size: u64, offset: u64, bytes: &mut [u8]) -> bool {
+    address != 0 && offset.checked_add(bytes.len() as u64).is_some_and(|end| end <= size)
+        && address.checked_add(offset).is_some_and(|start| crate::host::read_into(start as *const u8, bytes))
+}
+
+fn read_figure_texture_indices(address: u64, size: u64, base: u32, offsets: &[u32], out: &mut [u32]) -> usize {
+    let first = offsets[0];
+    let Some(start) = base.checked_add(first).map(u64::from) else { return 0 };
+    let end = u64::from(base) + u64::from(offsets[offsets.len() - 1]) + 4;
+    let bytes = end.min(size).min(u64::from(u32::MAX) + 1).saturating_sub(start);
+    let mut words = [0; 256];
+    let Some(words) = words.get_mut(..bytes as usize).filter(|words| !words.is_empty()) else { return 0 };
+    if !read_material_bytes(address, size, start, words) {
+        return 0;
+    }
+    let indices = offsets.iter().map(|offset| (*offset - first) as usize).map_while(|offset| {
+        let word = words.get(offset..offset + 4)?;
+        Some(u32::from_le_bytes(word.try_into().expect("one texture index")) & FIGURE_TEXTURE_MASK)
+    });
+    let mut added = 0;
+    for (slot, index) in out.iter_mut().zip(indices) {
+        *slot = index;
+        added += 1;
+    }
+    added
 }
 
 fn packed_clothing_extent(vertex: u64, indices: u64, index_bytes: u64, position: u32) -> Option<u64> {
@@ -344,7 +437,60 @@ fn packed_clothing_uv_pages(vertex: u64, indices: u64, header: &[u8; PACKED_VERT
 
 #[cfg(test)]
 mod tests {
-    use super::{PACKED_VERTEX_HEADER_BYTES, packed_clothing_extent, packed_clothing_uv_pages};
+    use super::{
+        FIGURE_CONSTANTS_DWORD, FIGURE_TEXTURES_DWORD, FIGURE_TEXTURE_BASE, MAX_MATERIAL_TEXTURES,
+        PACKED_VERTEX_HEADER_BYTES, Recording, Root, figure_texture_offsets, material_layout,
+        packed_clothing_extent, packed_clothing_uv_pages,
+    };
+
+    #[test]
+    fn reads_masked_figure_indices_from_the_bound_cbv_and_srv() {
+        let hash = "1b76b94a7050f184";
+        let offsets = figure_texture_offsets(hash).unwrap();
+        let ordinary = material_layout(hash).unwrap().words.len();
+        let mut recording = Recording::default();
+        let mut table0 = [0u32; 164];
+        let mut table1 = [0u32; 60];
+        recording.roots[0] = vec![Root::Table(table0.as_mut_ptr() as u64), Root::Table(table1.as_mut_ptr() as u64)];
+
+        let mut figure = [0u32; 8];
+        figure[7] = 64;
+        let figure_address = figure.as_ptr() as u64;
+        let cbv_handle = table1[FIGURE_CONSTANTS_DWORD as usize..].as_mut_ptr() as u64;
+        let mut cbv = [figure_address as u32, (figure_address >> 32) as u32, 32, 0];
+        crate::descriptor::create_cbv(std::ptr::null(), &cbv, cbv_handle);
+
+        let mut materials = [0u32; 600];
+        for (i, offset) in FIGURE_TEXTURE_BASE.iter().chain(offsets).enumerate() {
+            materials[((figure[7] + *offset) / 4) as usize] = 0xf800_0000 | (i as u32 + 31);
+        }
+        let address = materials.as_ptr() as u64;
+        let srv_handle = table0[FIGURE_TEXTURES_DWORD as usize..].as_mut_ptr() as u64;
+        let mut resource = [0u32; 14];
+        resource[0] = 1;
+        resource[4] = (materials.len() * 4) as u32;
+        let mut srv = [0u32; 16];
+        srv[..10].copy_from_slice(&[39, 1, 0x1688, 0, 0, 0, materials.len() as u32, 0, 1, 0]);
+        srv[10] = address as u32;
+        srv[11] = (address >> 32) as u32;
+        crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &srv, srv_handle);
+
+        let mut indices = [0; MAX_MATERIAL_TEXTURES];
+        indices[0] = 101;
+        let count = recording.figure_texture_indices(offsets, &mut indices[ordinary..]);
+        assert_eq!(count, Some(13));
+        assert_eq!(indices, [101, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43]);
+
+        // Trim the SRV just before its last texture index. Earlier slots stay usable.
+        srv[6] = (figure[7] + offsets.last().unwrap()) / 4;
+        crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &srv, srv_handle);
+        assert_eq!(recording.figure_texture_indices(offsets, &mut indices[ordinary..]), Some(12));
+
+        // Dword 7 lies outside this CBV; it must never address the SRV.
+        cbv[2] = 28;
+        crate::descriptor::create_cbv(std::ptr::null(), &cbv, cbv_handle);
+        assert_eq!(recording.figure_texture_indices(offsets, &mut indices[ordinary..]), None);
+    }
 
     #[test]
     fn identifies_a_packed_clothing_range_from_its_positions_and_indices() {

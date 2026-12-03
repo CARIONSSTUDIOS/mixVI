@@ -54,6 +54,18 @@ use crate::descriptor::metal::Entry;
 mod read_feedback;
 pub(crate) use read_feedback::{bvh_only as bvh_read_feedback_only, on as read_feedback_on};
 
+/// Shader-visible mappings at `address` and the following pages, without
+/// refreshing an expired entry as a normal resource bind would.
+pub(crate) fn probe_named_pages(address: u64, count: u32) -> u64 {
+    let mut owners = owners();
+    let first = address >> PAGE_SHIFT;
+    (0..count.min(64)).fold(0, |mask, index| {
+        let page = first + u64::from(index);
+        let visible = owners.entry(page, false).is_some_and(|entry| owners.gpu_name(entry).is_some());
+        mask | (u64::from(visible) << index)
+    })
+}
+
 /// Wraps a table can name.
 pub(crate) const IDS: u32 = 1 << 18;
 /// Entries a view heap's twin keeps after the title's slots: a pair per

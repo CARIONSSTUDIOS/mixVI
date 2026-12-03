@@ -849,8 +849,8 @@ impl Recording {
     fn probe_screen_ray_io(&mut self, frame: u64, stage: &str, phase: &str) {
         let buffers: &[(u8, u32)] = match (stage, phase) {
             ("trace-binned-mixed-bvh-with-far", "before") => &[
-                (0, 56), (0, 944), (1, 0), (1, 8), (1, 16), (1, 40), (1, 48), (1, 56),
-                (1, 64), (1, 72), (1, 80), (1, 88), (1, 96),
+                (0, 56), (0, 152), (0, 224), (0, 944), (1, 0), (1, 8), (1, 16), (1, 32),
+                (1, 40), (1, 48), (1, 56), (1, 64), (1, 72), (1, 80), (1, 88), (1, 96),
             ],
             ("trace-binned-mixed-bvh-with-far", _) => &[(0, 944), (1, 64), (1, 72), (1, 80), (1, 88), (1, 96)],
             ("inject-probe-radiance", "before") => &[(1, 0), (1, 8), (1, 16), (1, 24), (1, 32), (1, 40), (1, 48), (1, 56)],
@@ -916,11 +916,18 @@ impl Recording {
             let address = u64::from(hi) << 32 | u64::from(lo & !0xff);
             if address != 0 {
                 let path = folder.join(format!("bvh-root-slot1-dword{offset}-frame{frame}.bin"));
-                // Include nodes in the header's page without reading into a
-                // different mapping. The root pointer is stored in the header.
-                let bytes = 0x1_0000 - (address & 0xffff);
-                let captured = self.probe_buffer_snapshot(address, bytes, path);
-                tracing::info!(frame, offset, address, bytes, captured, "metal screen probe BVH root page");
+                // Some trees place the root far beyond the header. Record
+                // the page-table state before requesting the wider readback.
+                let named = crate::metal::pages::probe_named_pages(address, 16);
+                let first = 0x1_0000 - (address & 0xffff);
+                let wider = first + 15 * 0x1_0000;
+                let (bytes, captured) = if self.probe_buffer_snapshot(address, wider, path.clone()) {
+                    (wider, true)
+                } else {
+                    (first, self.probe_buffer_snapshot(address, first, path))
+                };
+                tracing::info!(frame, offset, address, bytes, captured, named = format_args!("{named:#06x}"),
+                    "metal screen probe BVH root page");
             }
         }
     }

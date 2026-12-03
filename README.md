@@ -8,6 +8,17 @@ rad clone rad:z2eMdsThVmw85DvnRgcYn5fjEAfhR      # ViMac on Radicle
 
 ViMac is a fork of [0xjohnnydev/VIctory-macOS-halfwave50](https://github.com/0xjohnnydev/VIctory-macOS-halfwave50), itself a fork of [Halfwave](https://github.com/halfwave50/VIctory-macOS-halfwave50). That fork's native Metal backend reaches 26–30 fps on a 64 GB Mac, but on an 18 GB Mac it ran out of GPU memory within minutes and could kernel-panic macOS. ViMac makes it fit and run at playable frame rates on 18 GB unified memory.
 
+## Run the measured MIXVI profile
+
+Use this checkout's launcher for both steps after setting up Wine and the native Metal bridge. The profile runs x86-64 under Rosetta 2, renders the Series S scene at 1066×600 and presents it at 1920×1080 with MetalFX. It enables the tested lighting, material streaming and controller settings. The launcher accepts individual environment overrides.
+
+```sh
+export VICTORY_MIXVI_PROFILE=1
+game_dir=/Volumes/KINGSTON/GTAXbox.v1.0.2.1
+tools/macos/play-main-mac.sh --prebuild "$game_dir/shaders.rpf" --jobs 6
+tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console series-s
+```
+
 ## Upstream ViMac benchmarks (1 December 2026)
 
 | | Before ViMac | Earlier ViMac (`m3-no-flat-flags`) | ViMac now (`vimac-res-fix`) |

@@ -12,6 +12,40 @@ fi
 input="$1"; shift
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 
+# Reproduce the native Series S rendering and residency settings used in the
+# bounded MIXVI replays. Prebuild and play take the same defaults here.
+if [ "${VICTORY_MIXVI_PROFILE:-0}" = 1 ]; then
+  d VICTORY_GPU metal
+  d VICTORY_DIAGNOSTICS 1
+  d VICTORY_OUTPUT 1280x720
+  d VICTORY_UI_SIZE 1280x720
+  d VICTORY_RENDER_SCALE 0.833334
+  d VICTORY_METAL_SHADOW_LOCKSTEP 0
+  d VICTORY_BVH_BUILDER 1
+  d VICTORY_BVH_MISS 0
+  d VICTORY_AMBIENT 0
+  d VICTORY_ALPHA_LIGHT 1
+  d VICTORY_RAY_SKIP 0
+  d VICTORY_CROSS_PAGE_READS 1
+  d VICTORY_METAL_FIGURE_TEXTURES 0
+  d VICTORY_METAL_BAKE_SOURCES 0
+  d VICTORY_METAL_KEEP_LINEAR_PARENTS 1
+  d VICTORY_METAL_SCALED_MIP_COPIES 1
+  d VICTORY_METAL_FULL_BAKE_COPIES 1
+  d VICTORY_METAL_TEXCACHE 0
+  d VICTORY_METAL_SPARSE_TEXTURE_SUM 1
+  d VICTORY_METAL_ZERO_UNINITIALIZED_MIPS 1
+  d VICTORY_METAL_REPORTED_TEXTURE_WRITES 1
+  d VICTORY_METAL_WRAP_IDLE_FRAMES 64
+  d VICTORY_METAL_MERGE_TEXTURE_UPLOAD_READS 1
+  d VICTORY_METAL_TRIM_IDLE_SPANS 1
+  d VICTORY_METAL_RECOVER_PAGE_MISSES 1
+  d VICTORY_HOST_PADS 1
+  d VICTORY_ONE_PAD 1
+  d VICTORY_METAL_STATS 1
+  d VICTORY_METAL_PIPELINE_MISS_LOG 1
+fi
+
 # Native Metal is an explicit backend choice. Load this checkout's Wine stub
 # and x86_64 unix library, Apple's converter, and the external MIXVI cache;
 # otherwise the game falls back to a missing bridge and misses the prebuilt

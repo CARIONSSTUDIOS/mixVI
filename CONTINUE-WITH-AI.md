@@ -519,16 +519,7 @@ The shader scan took 311.1 seconds, with 1,300 hits, 24,394 new translations and
 Use one shell for the prebuild and the replay. The two commands below use the same checkout, Wine prefix, converter and shader translation flags. The following environment reproduces the rendering and resource settings of the bounded diner test. The replay harness additionally requests readbacks and stops on its timer.
 
 ```sh
-export VICTORY_GPU=metal VICTORY_DIAGNOSTICS=1
-export VICTORY_METAL_WAVE32_MASK_JOINS=1 VICTORY_METAL_SHADOW_LOCKSTEP=0
-export VICTORY_BVH_BUILDER=1 VICTORY_BVH_MISS=0 VICTORY_AMBIENT=0 VICTORY_ALPHA_LIGHT=1 VICTORY_RAY_SKIP=0
-export VICTORY_CROSS_PAGE_READS=1 VICTORY_METAL_FIGURE_TEXTURES=0 VICTORY_METAL_BAKE_SOURCES=0
-export VICTORY_METAL_KEEP_LINEAR_PARENTS=1 VICTORY_METAL_SCALED_MIP_COPIES=1 VICTORY_METAL_FULL_BAKE_COPIES=1
-export VICTORY_METAL_TEXCACHE=0 VICTORY_METAL_SPARSE_TEXTURE_SUM=1 VICTORY_METAL_ZERO_UNINITIALIZED_MIPS=1
-export VICTORY_METAL_REPORTED_TEXTURE_WRITES=1 VICTORY_METAL_WRAP_IDLE_FRAMES=64
-export VICTORY_METAL_MERGE_TEXTURE_UPLOAD_READS=1 VICTORY_METAL_TRIM_IDLE_SPANS=1 VICTORY_METAL_RECOVER_PAGE_MISSES=1
-export VICTORY_HOST_PADS=1 VICTORY_PAD_REARM=1 VICTORY_ONE_PAD=1
-export VICTORY_METAL_STATS=1 VICTORY_METAL_PIPELINE_MISS_LOG=1
+export VICTORY_MIXVI_PROFILE=1
 game_dir=/Volumes/KINGSTON/GTAXbox.v1.0.2.1
 tools/macos/play-main-mac.sh --prebuild "$game_dir/shaders.rpf" --jobs 6
 tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console series-s

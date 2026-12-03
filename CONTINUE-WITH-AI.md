@@ -508,6 +508,28 @@ Set both experimental switches to `0` for the comparison profile and change one 
 - The synthetic regression failed with an untracked mask at byte 28 on the prior compiler and passed after the change. Its second case verifies the reachable edge still raises the error. Apple’s shader converter and the M4 created a native compute pipeline from the actual program under Rosetta 2. The host workspace passed 1,183 tests with 30 ignored. Both Metal wave hardware tests passed under Wine.
 - The complete pack scan translated 25,694 of 25,889 distinct containers in 381.8 seconds. All 27,145 queued pipelines subsequently resolved. The pack still has 28,164 records, including 1,019 outside the queue: 852 lack named rasterizer state, 139 lack named depth-stencil state, three lack named blend state, 23 reference missing shaders and two use unsupported stage combinations. See `target/mixvi-diagnostics/shadow-study/directional-mask-join-warm-1.log` for the actual build. Source changes and counts can be shared. Keep the extracted shader, native libraries, logs and window captures outside Git.
 
+### Prebuild and replay with the same shader cache
+
+Use one shell for the prebuild and the replay. The two commands below use the same checkout, Wine prefix, converter and shader translation flags. The following environment reproduces the rendering and resource settings of the bounded diner test. The replay harness additionally requests readbacks and stops on its timer.
+
+```sh
+export VICTORY_GPU=metal VICTORY_DIAGNOSTICS=1
+export VICTORY_METAL_WAVE32_MASK_JOINS=1 VICTORY_METAL_SHADOW_LOCKSTEP=0
+export VICTORY_BVH_BUILDER=1 VICTORY_BVH_MISS=0 VICTORY_AMBIENT=0 VICTORY_ALPHA_LIGHT=1 VICTORY_RAY_SKIP=0
+export VICTORY_CROSS_PAGE_READS=1 VICTORY_METAL_FIGURE_TEXTURES=0 VICTORY_METAL_BAKE_SOURCES=0
+export VICTORY_METAL_KEEP_LINEAR_PARENTS=1 VICTORY_METAL_SCALED_MIP_COPIES=1 VICTORY_METAL_FULL_BAKE_COPIES=1
+export VICTORY_METAL_TEXCACHE=0 VICTORY_METAL_SPARSE_TEXTURE_SUM=1 VICTORY_METAL_ZERO_UNINITIALIZED_MIPS=1
+export VICTORY_METAL_REPORTED_TEXTURE_WRITES=1 VICTORY_METAL_WRAP_IDLE_FRAMES=64
+export VICTORY_METAL_MERGE_TEXTURE_UPLOAD_READS=1 VICTORY_METAL_TRIM_IDLE_SPANS=1 VICTORY_METAL_RECOVER_PAGE_MISSES=1
+export VICTORY_HOST_PADS=1 VICTORY_PAD_REARM=1 VICTORY_ONE_PAD=1
+export VICTORY_METAL_STATS=1 VICTORY_METAL_PIPELINE_MISS_LOG=1
+game_dir=/Volumes/KINGSTON/GTAXbox.v1.0.2.1
+tools/macos/play-main-mac.sh --prebuild "$game_dir/shaders.rpf" --jobs 6
+tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console series-s
+```
+
+Compare the `shader cache dir` logged on startup with the `cache` line from prebuild, then check the live cache hits and misses. The shader source fingerprint includes Rust tests in the shader crate. Editing a test between prebuild and playback produced different directories, fresh shader compilation and black or nearly black captures with subtitles during the opening. Complete shader changes before warming a build.
+
 ### Diner lighting surfaces and loading
 
 - The user observed that most of the scene loaded quickly in the bounded `diner-lighting-surfaces-a` run. Keep that launch as a reference for the opening. It used the regular ten DirectStorage workers, ordered completion and the submit recheck under Rosetta 2. MetalFX presented at 1920×1080. Frame 1797 contained two recognizable figures, fabric and background detail, with dark faces and striped light. The timer stopped at 181.6 seconds, and the log recorded zero GPU errors. This run measured no controlled loading-time improvement.

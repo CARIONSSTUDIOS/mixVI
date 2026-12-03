@@ -1073,6 +1073,7 @@ impl Recording {
                 viewports = ?self.viewports, scissors = ?self.scissors,
                 "metal character geometry state"
             );
+            self.probe_character_mesh_bindings(frame, stage, pipeline);
         }
         if !inputs.is_empty() {
             self.end_pass();
@@ -1133,6 +1134,47 @@ impl Recording {
             self.probe_post_image(frame, stage, name, input, level);
         }
         Some(mark)
+    }
+
+    fn probe_character_mesh_bindings(
+        &self,
+        frame: u64,
+        stage: &str,
+        pipeline: &crate::pipeline::metal::MetalPipeline,
+    ) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_CHARACTER_MESH_BINDINGS")) {
+            return;
+        }
+        let Some((shader, _)) = pipeline.stages.iter().find(|(_, visibility)| *visibility == Visibility::Mesh) else {
+            return;
+        };
+        let Some(translated) = shader.translated() else { return };
+        let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
+        for binding in translated.used.iter().filter(|binding| binding.kind == ResourceType::Srv) {
+            let slot = binding.slot;
+            let offset = binding.table_offset_dwords;
+            match (&binding.root, self.roots[0].get(usize::from(slot))) {
+                (RootType::Table, Some(Root::Table(table))) => {
+                    let address = table.saturating_add(u64::from(offset) * 4);
+                    let view = crate::descriptor::view(address);
+                    let bytes = view.as_deref().and_then(crate::descriptor::host::buffer_range);
+                    let entry = if step != 0 && (start..end).contains(&address) {
+                        heap.probe_entry(((address - start) / step) as u32)
+                    } else {
+                        None
+                    };
+                    tracing::info!(frame, stage, mesh = %shader.hash, slot, offset, stride = binding.stride,
+                        title = ?view.as_deref(), ?bytes, native = ?entry,
+                        "metal character mesh table binding");
+                }
+                (RootType::Descriptor, Some(Root::View(address))) => {
+                    tracing::info!(frame, stage, mesh = %shader.hash, slot, address, stride = binding.stride,
+                        "metal character mesh root view");
+                }
+                _ => {}
+            }
+        }
     }
 
     pub(super) fn probe_post_output(&mut self) {

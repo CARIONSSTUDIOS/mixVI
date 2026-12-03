@@ -516,7 +516,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     let key = if options.wave32_mask_joins {
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"wave32 scalar mask joins");
+        h.update(b"wave32 scalar mask joins v2");
         *h.finalize().as_bytes()
     } else {
         key

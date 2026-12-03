@@ -11813,6 +11813,9 @@ impl<'a> Lower<'a> {
                 // own bit of the number, as `Atom::Opaque`.
                 let number = self.console_lanes && !self.x.native.wave64 && self.uniform_join(b);
                 let x = match (self.x.st.masks.get(&arg), self.vals.get(&arg)) {
+                    // A tracked mask can depend on further joins. Avoid lowering
+                    // that chain on an edge which no lane can ever take.
+                    _ if wave32_masks && self.never_taken(q, b) => self.s.m.bool(false),
                     (Some(&m), _) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
                     (None, Some(&Val::I32(word))) if number => self.lane_bit(qb, word, None),
                     (None, _) if !self.uniform_join(b) && self.no_mask_lane_on_edge(b, &phi.args, n) => {
@@ -11820,7 +11823,7 @@ impl<'a> Lower<'a> {
                     }
                     // The register can hold unrelated scalar data on an
                     // edge where no lane reads its incoming mask.
-                    (None, _) if wave32_masks && (self.never_taken(q, b) || self.dead_on_edge(b, n, phi.reg)) => {
+                    (None, _) if wave32_masks && self.dead_on_edge(b, n, phi.reg) => {
                         self.s.m.bool(false)
                     }
                     // A mask nothing else read as one (`Structured::joined`).

@@ -1060,6 +1060,29 @@ fn a_wave32_mask_join_discards_an_unused_scalar_input() {
 }
 
 #[test]
+fn a_wave32_mask_only_reaching_an_impossible_edge_needs_no_translation() {
+    let mut words = vec![
+        0xd765_0000, 0x0201_00c1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+        0xb006_0055,             // s6 starts as scalar data
+        0x7d88_0088, 0xbe84_3c6a, // save EXEC and restrict it to lanes below 8
+        0xbf88_0001, 0xbe86_0304, // on the taken body s6 holds a mask
+        0xbefe_0304, 0x7e04_0206, // restore EXEC and read s6 as an ordinary scalar
+        0xbe85_3dc1,             // s_or_saveexec_b32 s5, -1: every lane is active
+        0xbf88_0002,             // s_cbranch_execz join: impossible
+        0x7d88_0084, 0xbe86_036a, // supply the actual mask for lanes below 4
+        0xbefe_0306,             // join: s_mov_b32 exec_lo, s6
+        0xd834_0000, 0, S_ENDPGM, // ds_write_b32 v0, v0
+    ];
+    let mac = super::Mac { wave32_mask_joins: true, ..Default::default() };
+    lower_mac(&words, vec![], vec![], false, mac).expect("the impossible edge cannot supply the mask");
+
+    // The same edge can carry a live mixed mask when EXEC is narrowed.
+    words.splice(9..10, [0x7d88_0090, 0xbe85_3c6a]);
+    assert!(matches!(lower_mac(&words, vec![], vec![], false, mac),
+        Err(crate::ShaderError::Unsupported { what: "a lane-mask join of an untracked mask", .. })));
+}
+
+#[test]
 fn a_scalar_result_needs_no_exec() {
     // s6 is 0 where every lane skips and the saved EXEC where some run:
     // no lane mask at the per-lane join. EXEC taken from it guards only

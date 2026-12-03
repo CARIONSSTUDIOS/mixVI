@@ -764,7 +764,56 @@ impl Recording {
             return;
         }
         self.probe_post_image(frame, stage, "before", texture.clone(), 0);
+        static INPUTS: OnceLock<bool> = OnceLock::new();
+        if hash == "5cf00dc39042edaf"
+            && *INPUTS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_SHADOW_SOURCES"))
+        {
+            self.probe_checkerboard_sources(frame);
+        }
         self.hdr_compute_probe = Some(PostDraw { frame, stage, target: texture.clone(), level: 0 });
+    }
+
+    fn probe_checkerboard_sources(&mut self, frame: u64) {
+        const STAGE: &str = "packed-shadow-detail-checkerboard-sources";
+        let Some(folder) = post_folder() else { return };
+        let Some(Root::Table(table)) = self.roots[1].first() else { return };
+        let table = *table;
+        let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
+        // The root value points to the table start. The ISA addresses these slots
+        // from that base, independently of the used-resource range metadata.
+        for offset in [880, 992, 1168] {
+            let Some(at) = table.checked_add(u64::from(offset) * 4).filter(|at| (start..end).contains(at)) else {
+                continue;
+            };
+            let Some((_, desc)) = self.probe_srv_record(1, (0, offset)) else { continue };
+            let index = ((at - start) / step) as u32;
+            let Some(input) = heap.tex_at(index).or_else(|| heap.depth_at(index).map(|(texture, _)| texture)) else {
+                tracing::info!(frame, offset, index, "metal checkerboard source has no native texture");
+                continue;
+            };
+            let level = desc.map_or(0, |words| words[4]);
+            if level >= input.mips {
+                continue;
+            }
+            tracing::info!(frame, offset, index, level, ?desc, extent = ?shape(&input),
+                format = input.format, handle = input.handle, memory = input.memory, "metal checkerboard source");
+            if crate::metal::format::has_depth(input.format) {
+                let (w, h) = ((input.width >> level).max(1), (input.height >> level).max(1));
+                if input.kind == crate::metal::texture::kind::TWO
+                    && input.depth_or_layers == 1
+                    && input.samples == 1
+                    && let Some(view) = input.view((input.format, input.kind, level, 1, 0, 1, 0))
+                {
+                    self.use_depth_twin(&input, crate::metal::texture::DEPTH, false);
+                    self.probe_depth_view(input, view.handle, (w, h), folder, &format!("post-{STAGE}-input-0-{offset}-frame{frame}"), false);
+                }
+            } else {
+                self.probe_post_image(frame, STAGE, &format!("input-0-{offset}"), input, level);
+            }
+        }
+        self.probe_light_buffer(frame, STAGE, (0, 192));
+        self.probe_post_constants(frame, STAGE, 1, (0, 192));
+        self.probe_light_buffer(frame, STAGE, (1, 8));
     }
 
     fn probe_light_buffer(&mut self, frame: u64, stage: &str, (slot, offset): (u8, u32)) {

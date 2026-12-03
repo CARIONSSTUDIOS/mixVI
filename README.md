@@ -144,7 +144,9 @@ The checkerboard shadow generator writes four-row brightness bands into the deta
 
 The late cell replays captured two complete shadow readbacks per setting from the same window area. The baseline recorded 386 and 403 half-tile brightness jumps, and the experimental shader recorded 383 and 390. Small camera differences remained, and this comparison leaves the visual effect unresolved. Both timed runs recorded zero Metal errors.
 
-An adjacent-frame diagnostic now switches only the checkerboard generator on the second requested frame. The turned cell view still showed the same bands around the back wall and cabinet, with 1,156 half-tile brightness jumps in the baseline and 1,181 with the experimental shader. The experiment remains off by default.
+An adjacent-frame diagnostic now switches only the checkerboard generator on the second requested frame. The turned cell view still showed the same bands around the back wall and cabinet. Decoding the low and high nibbles separately gave 1,094 and 1,104 half-tile jumps in the baseline and 1,132 and 1,153 with the experimental shader. The experiment remains off by default.
+
+The generator's input readbacks found a visible four-row lighting step where both depth inputs varied by less than 0.1%. The sharp change first appeared in the generated shadow mask and survived to tiled lighting. See the [test handoff](CONTINUE-WITH-AI.md#packed-shadow-detail-atlas) for the sampled pixels and the native Metal replay settings.
 
 A test bridge batched single-record indirect commands. Its output matched the existing clamp on three Rosetta hardware checks. In two 110-second gameplay samples the median present gap at the 95th percentile fell from 555 to 397 ms, with higher peak Metal allocation. The scene timings differed, and the same diner dialogue showed stronger facial corruption on the test bridge. This change stayed out of the game build.
 

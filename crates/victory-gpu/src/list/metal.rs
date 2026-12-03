@@ -2300,6 +2300,7 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
             r.current.stream.draw_mesh([x, y, z], p.threads);
+            r.probe_packed_depth_draw(p, probe::DepthMeshDispatch::Direct([x, y, z]));
             r.probe_character_draw(Some([x, y, z]));
         }
     });
@@ -2953,7 +2954,13 @@ impl Recording {
                 self.current.stream.fix_place(10, 11, va, len);
             }
         }
-        self.probe_character_indirect(records_va, at, stride, max, count_va.zip(counted), kind == 3);
+        let count = count_va.zip(counted);
+        if kind == 3 {
+            self.probe_packed_depth_draw(p, probe::DepthMeshDispatch::Indirect {
+                address: records_va, records: at, stride, max, count,
+            });
+        }
+        self.probe_character_indirect(records_va, at, stride, max, count, kind == 3);
         true
     }
 }

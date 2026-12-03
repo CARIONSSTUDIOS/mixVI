@@ -239,6 +239,18 @@ pub(super) struct SunProbe {
     with_arguments: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum DepthMeshDispatch {
+    Direct([u32; 3]),
+    Indirect {
+        address: u64,
+        records: (u64, u64),
+        stride: u32,
+        max: u32,
+        count: Option<(u64, (u64, u64))>,
+    },
+}
+
 fn post_folder() -> Option<&'static PathBuf> {
     static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOLDER
@@ -962,6 +974,65 @@ impl Recording {
         }
     }
 
+    pub(super) fn probe_packed_depth_draw(
+        &mut self,
+        pipeline: &crate::pipeline::metal::MetalPipeline,
+        dispatch: DepthMeshDispatch,
+    ) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        let frame = crate::frame::current();
+        if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PACKED_CLOTHING_DEPTH"))
+            || !trace_clothing_geometry(frame)
+        {
+            return;
+        }
+        let Some((mesh, _)) = pipeline.stages.iter().find(|(_, stage)| *stage == Visibility::Mesh) else { return };
+        let hash = mesh.hash.as_str();
+        if pipeline.stages.iter().any(|(_, stage)| *stage == Visibility::Pixel)
+            && self.colors.iter().any(Option::is_some)
+        {
+            return;
+        }
+        let Some(depth) = self.depth.as_ref() else { return };
+        let Some((_, texture, (width, height), slices, _)) = super::attachment(depth, true) else { return };
+        let Some(shader) = mesh.translated() else { return };
+        let Some((index_dword, (indices, index_bytes))) = shader.used.iter()
+            .filter(|binding| binding.kind == ResourceType::Srv && binding.root == RootType::Table
+                && binding.slot == 1 && matches!(binding.table_offset_dwords, 16 | 24))
+            .find_map(|binding| {
+                let dword = u64::from(binding.table_offset_dwords);
+                self.probe_graphics_buffer_range(1, dword).map(|range| (dword, range))
+            }) else { return };
+        let (_, _, skin_word) = self.probe_mesh_skin_flags().unwrap_or((0, 0, 0));
+        let group_word = match self.roots[0].get(4) {
+            Some(Root::Constants(values)) => values.first().copied(),
+            _ => None,
+        };
+        let (direct, records_address, max, stride, has_count) = match dispatch {
+            DepthMeshDispatch::Direct(groups) => (Some(groups), 0, 0, 0, false),
+            DepthMeshDispatch::Indirect { address, max, stride, count, .. } =>
+                (None, address, max, stride, count.is_some()),
+        };
+        tracing::info!(frame, mesh = hash, depth = texture.handle, width, height, slices,
+            index_dword, indices, index_bytes, skin_word = format_args!("{skin_word:#010x}"), ?group_word,
+            ?direct, records_address, max, stride, has_count, "metal packed character depth draw");
+        if packed_clothing_probe_index_bytes().is_some_and(|bytes| index_bytes != bytes) {
+            return;
+        }
+        if let DepthMeshDispatch::Indirect { address, records, stride, max, count } = dispatch {
+            self.end_pass();
+            let stage = format!("depth-{hash}-{address:x}");
+            self.probe_indirect_arguments(frame, &stage, address, records, stride, max, count);
+            if let Some(folder) = post_folder() {
+                self.probe_packed_clothing_groups(frame, &stage, folder);
+                if (1..=256 * 1024).contains(&index_bytes) {
+                    let path = folder.join(format!("packed-{stage}-indices-frame{frame}-n{index_bytes}.bin"));
+                    self.probe_buffer_snapshot(indices, index_bytes, path);
+                }
+            }
+        }
+    }
+
     fn probe_clamped_mesh(&mut self, frame: u64, stage: &str, max: u32) {
         let Some(folder) = post_folder() else { return };
         let records = max.min(4);
@@ -1308,25 +1379,30 @@ impl Recording {
             "metal captured packed clothing group indices");
     }
 
-    fn probe_packed_clothing_skin(&mut self, frame: u64, stage: &str, folder: &std::path::Path, vertices: u64) {
-        let range = |slot: usize, dword: u64| {
-            let Root::Table(table) = *self.roots[0].get(slot)? else { return None };
-            let view = crate::descriptor::view(table.checked_add(dword * 4)?)?;
-            crate::descriptor::host::buffer_range(&view)
-        };
-        let Some((draw, draw_bytes)) = range(1, 0).filter(|&(_, len)| len >= 0x58) else { return };
-        let Some(flags_address) = draw.checked_add(0x54) else { return };
+    fn probe_graphics_buffer_range(&self, slot: usize, dword: u64) -> Option<(u64, u64)> {
+        let Root::Table(table) = *self.roots[0].get(slot)? else { return None };
+        let view = crate::descriptor::view(table.checked_add(dword * 4)?)?;
+        crate::descriptor::host::buffer_range(&view)
+    }
+
+    fn probe_mesh_skin_flags(&self) -> Option<(u64, u64, u32)> {
+        let (draw, draw_bytes) = self.probe_graphics_buffer_range(1, 0).filter(|&(_, len)| len >= 0x58)?;
+        let flags_address = draw.checked_add(0x54)?;
         let mut flags = [0; 4];
         if !crate::host::read_into(flags_address as *const u8, &mut flags) {
-            return;
+            return None;
         }
-        let word = u32::from_le_bytes(flags);
+        Some((draw, draw_bytes, u32::from_le_bytes(flags)))
+    }
+
+    fn probe_packed_clothing_skin(&mut self, frame: u64, stage: &str, folder: &std::path::Path, vertices: u64) {
+        let Some((draw, draw_bytes, word)) = self.probe_mesh_skin_flags() else { return };
         // This mesh chooses one of two pre-skin data pools. The low 24 bits
         // name a 16-byte block and the high bits select the position format.
         let dword = if word & 0x0300_0000 == 0 { 264 } else { 672 };
         let offset = u64::from(word & 0x00ff_ffff) << 4;
         let stride = if word & (1 << 29) != 0 { 12 } else if word & (1 << 28) != 0 { 4 } else { 8 };
-        let source = range(0, dword);
+        let source = self.probe_graphics_buffer_range(0, dword);
         let draw_bytes = draw_bytes.min(128);
         let path = folder.join(format!("packed-{stage}-skin-draw-frame{frame}-n{draw_bytes}.bin"));
         let header_captured = self.probe_buffer_snapshot(draw, draw_bytes, path);

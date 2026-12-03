@@ -869,6 +869,7 @@ impl Recording {
             let Some(texture) = heap.tex_at(((at - start) / step) as u32) else { continue };
             let level = match crate::descriptor::view(at).as_deref() {
                 Some(crate::descriptor::View::Unordered(_, _, Some(d))) => d[2],
+                Some(crate::descriptor::View::Placed(true, _, d)) => d[2],
                 _ => 0,
             };
             if level < texture.mips {

@@ -703,7 +703,7 @@ impl Recording {
         self.end_pass();
         let name = format!("{order:02}-{role}-{hash}-slot{slot}-word{word}");
         tracing::info!(frame, order, role, hash, slot, word, handle = texture.handle, memory = texture.memory,
-            "metal sun mask binding");
+            format = texture.format, usage = texture.usage, "metal sun mask binding");
         if role == "lighting" && hash == "677ea27c05f1a634" {
             if let Some((address, bytes)) = self.probe_graphics_buffer_range(1, 32)
                 && let Some(folder) = post_folder()

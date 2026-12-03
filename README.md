@@ -168,6 +168,8 @@ A same-shot test in the diner kept the shadow filter experimental. The bright fo
 
 The writable sunlight-mask trial also retained four-row bands in the mask. A diner capture showed one character with facial features and another whose face was already featureless in the base-color pass. Both defects still need work.
 
+In one diner replay with 16 storage workers, both faces were visible during the title card and fewer reads waited in the queue. Across the sampled scene interval, median FPS fell from 11.7 to 6.8 and peak Metal allocation increased by 839 MiB. The default worker count stays in place while the character-loading issue remains open.
+
 The 600p source image is below the launcher's 1280×720 Series S title output; MetalFX then scales that output to 1920×1080. That is a lower internal render size than 720p, and the current scene also has missing or incorrect visuals and skipped ray passes. Rockstar's public documentation does not state GTA VI's Series S internal render resolution, so this does not establish a pixel-for-pixel comparison with the console.
 
 An earlier memory sample reported 12.6 GB in the game HUD and 11,147 MiB (about 10.9 GiB) in Metal's device allocation counter. The `staging_heap` field measures the shared Metal buffer heaps backing XMem physical sections. They used 4,761 MiB of 4,864 MiB allocated. The same sample reported 1,507 MiB of copied textures, 1,259 MiB of render targets, and 2,510 MiB of standalone buffers. These allocator counters overlap. `VICTORY_GPU=metal` uses unified memory and presents through Metal directly. Wine and Rosetta run the Windows executable and its console API calls.

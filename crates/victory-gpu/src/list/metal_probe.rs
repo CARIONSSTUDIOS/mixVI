@@ -866,6 +866,7 @@ impl Recording {
             "metal deferred material texture readback");
         self.end_pass();
         let stage = format!("{kind}-material");
+        self.probe_material_binding(frame, &stage, &material, layout.words, heap);
         for level in 0..texture.mips.min(2) {
             let name = format!("{index}-mip{level}");
             self.probe_post_image(frame, &stage, &name, texture.clone(), level);
@@ -885,6 +886,48 @@ impl Recording {
                 }
             }
         }
+    }
+
+    fn probe_material_binding(
+        &mut self,
+        frame: u64,
+        stage: &str,
+        material: &super::material::MaterialTextures,
+        words: &[u8],
+        heap: &crate::descriptor::metal::MetalHeap,
+    ) {
+        use crate::descriptor::metal::Entry;
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_MATERIAL_BINDINGS")) {
+            return;
+        }
+        let index = material.indices[0];
+        let Some((offset, entry)) = heap.probe_entry(index) else { return };
+        let Some(&last_word) = words.last() else { return };
+        let Some(address) = material.buffer.checked_add(u64::from(material.offset)) else { return };
+        let record_len = (u64::from(last_word) + 1) * 4;
+        let Some(place) = self.translate_cached(address, record_len) else { return };
+        if (place.left as u64) < record_len {
+            return;
+        }
+        let Some(folder) = post_folder() else { return };
+        let entry_len = size_of::<Entry>() as u64;
+        let len = record_len + entry_len;
+        let Some(buffer) = crate::metal::metal().and_then(|m| m.new_buffer(len as usize)) else { return };
+        self.current.stream.barrier();
+        self.current.stream.copy((place.handle, place.offset), (buffer.handle, 0), record_len);
+        self.current.stream.fix_place(0, 1, address, record_len);
+        self.current.stream.copy((heap.handle(), offset), (buffer.handle, record_len), entry_len);
+        self.current.stream.barrier();
+        tracing::info!(frame, stage, index, address, ?words, indices = ?&material.indices[..words.len()],
+            record_len, ?entry, "metal material bindings recorded for comparison");
+        self.current.target_dumps.push(TargetDump {
+            buffer,
+            len: len as usize,
+            path: folder.join(format!("bindings-{stage}-{index}-frame{frame}.bin")),
+            saved: AtomicBool::new(false),
+            _texture: None,
+        });
     }
 
     /// Reads the shadow atlas and tile list before the draw that samples them. Capture only

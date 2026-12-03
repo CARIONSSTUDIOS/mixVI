@@ -305,6 +305,24 @@ impl MetalHeap {
         self.handle
     }
 
+    /// Returns the converter entry and its byte offset for a paired GPU probe.
+    pub(crate) fn probe_entry(&self, index: u32) -> Option<(u64, Entry)> {
+        let index = index as usize;
+        if index >= self.count as usize {
+            return None;
+        }
+        let stripe = (index >> 8) & (SLOT_LOCKS - 1);
+        let _slot = self.slot_locks[stripe].lock().unwrap_or_else(|err| err.into_inner());
+        // SAFETY: the index is in range and entries are accessed as three atomic words.
+        let words = unsafe { &*self.entries.add(index).cast::<[AtomicU64; 3]>() };
+        let entry = Entry {
+            gpu: words[0].load(Ordering::Acquire),
+            view: words[1].load(Ordering::Acquire),
+            metadata: words[2].load(Ordering::Acquire),
+        };
+        Some(((index * size_of::<Entry>()) as u64, entry))
+    }
+
     /// If slot `index` views a depth/stencil texture, returns `(texture, unordered)`.
     pub(crate) fn depth_at(&self, index: u32) -> Option<(Arc<crate::metal::texture::MetalTexture>, bool)> {
         let idx = index as usize;

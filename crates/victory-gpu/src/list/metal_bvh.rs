@@ -37,7 +37,7 @@ impl Recording {
         }
         let Some(Root::Table(table)) = self.roots[1].get(1) else { return };
         for offset in SCREEN_PROBE_ROOTS {
-            let Some(view) = crate::descriptor::view(table + offset * 4) else { continue };
+            let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { continue };
             let Some(address) = crate::descriptor::metal::bvh_view_address(&view) else { continue };
             let address = address & !0xff;
             if address == 0 {

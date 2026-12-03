@@ -449,7 +449,6 @@ fn title_memory_is_read_and_written_at_computed_addresses() {
 #[test]
 fn metal_read_only_pages_allow_loads_and_drop_stores_and_atomics() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let shader = program(lower::Mac { metal_read_feedback: true, ..Default::default() });
     let mut memory = vec![0u32; 256];
     memory[0] = 0x1111_1111;
     let pointer = TITLE + 0x100;
@@ -465,32 +464,40 @@ fn metal_read_only_pages_allow_loads_and_drop_stores_and_atomics() {
     addresses[4..6].copy_from_slice(&[TITLE as u32, (TITLE >> 32) as u32]);
     let start = super::METAL_READ_FEEDBACK_START;
     let host = Host::new(false).or_else(|_| Host::new(true)).expect("SM 6.6 device");
-    let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
-    let mut ud = vec![0; shader.user_data_dwords() as usize];
-    let root_uav = TITLE + 0x200;
-    for u in &shader.user_data {
-        ud[u.index as usize] = match u.root {
-            RootType::Constants => [TITLE as u32, (TITLE >> 32) as u32, 0xCAFE_F00D, (-2.0f32).to_bits()][u.dword as usize],
-            RootType::Descriptor => (root_uav >> (32 * u.dword)) as u32,
-            _ => 0,
-        };
-    }
-    let out = host.dispatch(&root, &pso, &Dispatch {
-        roots: vec![
-            (0, Root::Constants(ud)),
-            (1, Root::View { srv: true, data: page_table(1 | super::METAL_READ_ONLY_PAGE, 3) }),
-            (2, Root::Uav((start + (1 << 24)) / 32)),
-            (3, Root::View { srv: true, data: addresses }),
-        ],
-        views: &[View::RawUav(9), View::Memory(&memory), View::Pair, View::NullPair, View::Pair],
-        samplers: &[],
-        groups: [1, 1, 1],
-    }).expect("dispatch");
-    assert_eq!(&out[0][..5], &[0x1111_1111, 0x2222_2222, 0x2222_2222, 0, 0]);
-    assert_eq!(out[1], memory, "stores and atomics must reach the null pair");
-    for address in [TITLE, next, far] {
-        let bit = start as usize + (address >> 16) as usize;
-        assert_ne!(out[2][bit / 32] & (1 << (bit % 32)), 0, "{address:#x}");
+    for bvh_only in [false, true] {
+        let shader = program(lower::Mac {
+            metal_read_feedback: true,
+            metal_bvh_read_feedback_only: bvh_only,
+            ..Default::default()
+        });
+        let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+        let mut ud = vec![0; shader.user_data_dwords() as usize];
+        let root_uav = TITLE + 0x200;
+        for u in &shader.user_data {
+            ud[u.index as usize] = match u.root {
+                RootType::Constants => [TITLE as u32, (TITLE >> 32) as u32, 0xCAFE_F00D, (-2.0f32).to_bits()][u.dword as usize],
+                RootType::Descriptor => (root_uav >> (32 * u.dword)) as u32,
+                _ => 0,
+            };
+        }
+        let out = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![
+                (0, Root::Constants(ud)),
+                (1, Root::View { srv: true, data: page_table(1 | super::METAL_READ_ONLY_PAGE, 3) }),
+                (2, Root::Uav((start + (1 << 24)) / 32)),
+                (3, Root::View { srv: true, data: addresses.clone() }),
+            ],
+            views: &[View::RawUav(9), View::Memory(&memory), View::Pair, View::NullPair, View::Pair],
+            samplers: &[],
+            groups: [1, 1, 1],
+        }).expect("dispatch");
+        assert_eq!(&out[0][..5], &[0x1111_1111, 0x2222_2222, 0x2222_2222, 0, 0]);
+        assert_eq!(out[1], memory, "stores and atomics must reach the null pair");
+        for address in [TITLE, next, far] {
+            let bit = start as usize + (address >> 16) as usize;
+            let marked = out[2][bit / 32] & (1 << (bit % 32)) != 0;
+            assert_eq!(marked, !bvh_only, "a non-BVH read at {address:#x}");
+        }
     }
 }
 

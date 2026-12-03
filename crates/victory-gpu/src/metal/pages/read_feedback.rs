@@ -12,11 +12,36 @@ const READ_BYTES: usize = (TOP >> PAGE_SHIFT) as usize / 8;
 pub(super) const BITMAP_BYTES: usize = (READ_OFFSET + READ_BYTES).next_multiple_of(1 << 16);
 const _: () = assert!(super::BITMAP_BYTES <= READ_OFFSET);
 
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        super::super::on() && crate::switch::on("VICTORY_METAL_RECOVER_READ_PAGES")
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Off,
+    All,
+    Bvh,
+}
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if !super::super::on() {
+            return Mode::Off;
+        }
+        match std::env::var_os("VICTORY_METAL_RECOVER_READ_PAGES").as_deref() {
+            Some(value) if value == "bvh" => {
+                tracing::info!("Metal read page feedback is limited to BVH node loads");
+                Mode::Bvh
+            }
+            value if crate::switch::value_is_on(value) => Mode::All,
+            _ => Mode::Off,
+        }
     })
+}
+
+pub(crate) fn on() -> bool {
+    mode() != Mode::Off
+}
+
+pub(crate) fn bvh_only() -> bool {
+    mode() == Mode::Bvh
 }
 
 /// Drain once per title frame. A GPU mark racing a slot's swap is either

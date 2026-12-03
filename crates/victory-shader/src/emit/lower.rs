@@ -5652,7 +5652,8 @@ impl<'a> Lower<'a> {
         let missed = self.memory_mark_index(e.entry, e.block, e.l1);
         let first = self.s.m.select(c, e.miss, missed, e.entry);
         let bitmap = self.s.memory_dirty_handle();
-        if let Some(read_only) = e.read_only.filter(|_| !write) {
+        let feedback_read = !write && (!self.x.mac.metal_bvh_read_feedback_only || self.pages.one_page);
+        if let Some(read_only) = e.read_only.filter(|_| feedback_read) {
             let feedback = self.s.m.bin(c, Bin::Or, e.miss, read_only);
             self.mark_metal_read_page(bitmap, lo, hi, feedback, active);
         } else if write {

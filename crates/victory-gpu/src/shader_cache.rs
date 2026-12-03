@@ -506,6 +506,9 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"metal read-only page feedback");
+        if options.metal_bvh_read_feedback_only {
+            h.update(b"bvh nodes only");
+        }
         *h.finalize().as_bytes()
     } else {
         key
@@ -689,6 +692,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
         metal_read_feedback: crate::metal::pages::read_feedback_on(),
+        metal_bvh_read_feedback_only: crate::metal::pages::bvh_read_feedback_only(),
         wave32_mask_joins: crate::metal::on() && *WAVE32_MASK_JOINS.get_or_init(|| {
             crate::switch::on("VICTORY_METAL_WAVE32_MASK_JOINS")
         }),

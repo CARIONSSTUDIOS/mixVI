@@ -24,7 +24,7 @@ pub(super) struct Pages {
     /// ([`Lower::page_tail`]).
     tails: Map<V, Tail>,
     /// The read being looked up lies in one page, as its caller knows
-    /// (a BVH node).
+    /// (a BVH node, also used to select BVH-only Metal read feedback).
     pub(super) one_page: bool,
 }
 
@@ -113,7 +113,7 @@ impl Lower<'_> {
         let miss = self.s.m.cmp(c, pred::EQ, view, null);
         let missed = self.memory_mark_index(entry, block, l1);
         let bitmap = self.s.memory_dirty_handle();
-        if let Some(read_only) = read_only {
+        if let Some(read_only) = read_only.filter(|_| !self.x.mac.metal_bvh_read_feedback_only) {
             let feedback = self.s.m.bin(c, Bin::Or, miss, read_only);
             self.mark_metal_read_page(bitmap, end_lo, end_hi, feedback, None);
         } else {

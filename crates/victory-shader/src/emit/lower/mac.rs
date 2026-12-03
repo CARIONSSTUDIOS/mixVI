@@ -223,6 +223,8 @@ pub(crate) struct Mac {
     pub cross_page_reads: bool,
     /// Native Metal page permissions and read feedback.
     pub metal_read_feedback: bool,
+    /// Report only BVH node reads when Metal read feedback is enabled.
+    pub metal_bvh_read_feedback_only: bool,
     /// Discard unused scalar inputs at a wave32 mask join.
     pub wave32_mask_joins: bool,
     /// The dword at this byte of a table's constant buffer, loaded at a

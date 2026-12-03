@@ -1627,15 +1627,17 @@ impl Recording {
                 }
             }
         }
-        static COLOR_PATCH: OnceLock<Option<[u32; 2]>> = OnceLock::new();
-        let origin = COLOR_PATCH.get_or_init(|| {
+        static COLOR_PATCH: OnceLock<Option<([u32; 2], usize)>> = OnceLock::new();
+        let patch = COLOR_PATCH.get_or_init(|| {
             let value = std::env::var("VICTORY_METAL_TRACE_COLOR_PATCH").ok()?;
-            let (x, y) = value.split_once(',')?;
-            Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
+            let mut parts = value.split(',').map(str::trim);
+            let origin = [parts.next()?.parse().ok()?, parts.next()?.parse().ok()?];
+            let attachment = parts.next().map_or(Some(0), |part| part.parse().ok())?;
+            parts.next().is_none().then_some((origin, attachment))
         });
-        if let Some(origin) = *origin
+        if let Some((origin, attachment)) = *patch
             && settings().and_then(|(at, _)| at.frame()) == Some(frame)
-            && let Some(mark) = self.begin_color_patch(frame, origin, &shader.hash, folder)
+            && let Some(mark) = self.begin_color_patch(frame, origin, attachment, &shader.hash, folder)
         {
             return Some(mark);
         }
@@ -2057,9 +2059,9 @@ impl Recording {
 
     /// Keep both 32x32 samples in one readback until this segment completes.
     fn begin_color_patch(
-        &mut self, frame: u64, origin: [u32; 2], pixel: &str, folder: &std::path::Path,
+        &mut self, frame: u64, origin: [u32; 2], slot: usize, pixel: &str, folder: &std::path::Path,
     ) -> Option<PostDraw> {
-        let (attachment, target, (w, h), 1, _) = super::attachment(self.colors.first()?.as_ref()?, false)? else {
+        let (attachment, target, (w, h), 1, _) = super::attachment(self.colors.get(slot)?.as_ref()?, false)? else {
             return None;
         };
         if attachment.level != 0 || attachment.slice != 0 || target.samples != 1
@@ -2258,6 +2260,44 @@ impl Recording {
         }) else { return };
         let Some(material) = self.material_textures(layout) else { return };
         let Some((_, _, _, heap)) = self.heap_spans[0] else { return };
+        static EMISSIVE_SOURCE: OnceLock<bool> = OnceLock::new();
+        if layout.kind == "emissive-layer"
+            && *EMISSIVE_SOURCE.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_EMISSIVE_SOURCE"))
+        {
+            // Word 6 can name the rendered display. The first material word is
+            // usually a baked surface and cannot show whether the display was rendered.
+            let Some(word) = layout.words.iter().position(|&word| word == 6) else { return };
+            let index = material.indices[word];
+            let Some(texture) = heap.tex_at(index) else { return };
+            if !matches!(texture.format, mtl::RGBA8_UNORM_SRGB | mtl::RGBA8_UNORM) {
+                return;
+            }
+            static SOURCES: Mutex<(u64, BTreeSet<crate::metal::Handle>)> = Mutex::new((0, BTreeSet::new()));
+            let mut sources = SOURCES.lock().unwrap_or_else(|error| error.into_inner());
+            if sources.0 != frame {
+                *sources = (frame, BTreeSet::new());
+            }
+            if sources.1.len() == 4 || !sources.1.insert(texture.handle) {
+                return;
+            }
+            drop(sources);
+            self.end_pass();
+            let view = heap.probe_entry(index).and_then(|(_, entry)| texture.probe_view_key(entry.view));
+            tracing::info!(frame, index, material_offset = material.offset, handle = texture.handle,
+                memory = texture.memory, resource_id = texture.resource_id, ?view,
+                extent = ?shape(&texture), "metal deferred emissive source readback");
+            let stage = "emissive-layer-source";
+            self.probe_material_binding(frame, stage, &material, layout, heap, index);
+            self.probe_post_constants(frame, &format!("{stage}-uv-{index}"), 0, (2, 0));
+            if let Some((address, len)) = self.probe_graphics_buffer_range(0, 328)
+                && len >= 8
+                && let Some(folder) = post_folder()
+            {
+                self.probe_buffer_snapshot(address, 8, folder.join(format!("buffer-{stage}-scale-{index}-frame{frame}.bin")));
+            }
+            self.probe_post_image(frame, "emissive-layer-source", &index.to_string(), texture, 0);
+            return;
+        }
         static SEEN: Mutex<BTreeSet<(&'static str, crate::metal::Handle)>> = Mutex::new(BTreeSet::new());
         let kind = if matches!(layout.kind, "head" | "head-packed") { "head" } else { layout.kind };
         let (texture_count, limit): (usize, usize) = match kind {
@@ -2284,7 +2324,7 @@ impl Recording {
         static BINDINGS: Mutex<BTreeSet<(&str, u32)>> = Mutex::new(BTreeSet::new());
         let first_binding = BINDINGS.lock().unwrap_or_else(|e| e.into_inner()).insert((kind, material.indices[0]));
         if first_binding {
-            self.probe_material_binding(frame, &stage, &material, layout.words, heap);
+            self.probe_material_binding(frame, &stage, &material, layout, heap, material.indices[0]);
         }
         for (index, texture) in textures {
             tracing::info!(frame, shader = %shader.hash, kind, index, material_offset = material.offset,
@@ -2317,15 +2357,16 @@ impl Recording {
         frame: u64,
         stage: &str,
         material: &super::material::MaterialTextures,
-        words: &[u8],
+        layout: super::material::MaterialLayout,
         heap: &crate::descriptor::metal::MetalHeap,
+        index: u32,
     ) {
         use crate::descriptor::metal::Entry;
         static ON: OnceLock<bool> = OnceLock::new();
         if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_MATERIAL_BINDINGS")) {
             return;
         }
-        let index = material.indices[0];
+        let words = layout.words;
         let Some((offset, entry)) = heap.probe_entry(index) else { return };
         let Some(&last_word) = words.last() else { return };
         let Some(address) = material.buffer.checked_add(u64::from(material.offset)) else { return };

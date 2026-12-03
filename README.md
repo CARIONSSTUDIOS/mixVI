@@ -134,6 +134,8 @@ The next replay captured two visibly torn uniforms. The yard draw used the same 
 
 At the gate, a paired comparison drew all 19 groups in both passes. The forced frame had 214 more garment color pixels, with a small change at the sleeve edge and deep shadows still visible. The compute culling trace confirmed both variants bind the same group-list and indirect-argument buffers the draws read. The bad sampled list still needs to be reconciled with the actual depth surface.
 
+The packed shadow-denoiser test compiled the selected shader with whole-wave memory ordering. In the captured cell frame it left the 6384×75 shadow atlas unchanged. Several props and a poster also changed from black to textured while the camera stayed in place. The launcher keeps its existing shader settings.
+
 A test bridge batched single-record indirect commands. Its output matched the existing clamp on three Rosetta hardware checks. In two 110-second gameplay samples the median present gap at the 95th percentile fell from 555 to 397 ms, with higher peak Metal allocation. The scene timings differed, and the same diner dialogue showed stronger facial corruption on the test bridge. This change stayed out of the game build.
 
 The prologue also generated compressed textures whose cached copies lacked their highest-resolution mip levels. With `VICTORY_METAL_SCALED_MIP_COPIES=1` and `VICTORY_METAL_FULL_BAKE_COPIES=1`, a reduced 1024×1024 BC3 destination was rebuilt before the first write. The Metal stream then submitted all 11 levels, and the bounded run reported zero GPU errors. Both switches remain opt-in while the effect on the rendered scene is checked.

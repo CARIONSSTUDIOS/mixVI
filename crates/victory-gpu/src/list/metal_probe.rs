@@ -108,6 +108,10 @@ fn directional_shadow(hash: &str) -> bool {
     )
 }
 
+fn packed_clothing_culler(hash: &str) -> bool {
+    matches!(hash, "9f017d9011377efa" | "0452fc2d2e2fc4c3")
+}
+
 fn is_hdr_scene_target(texture: &MetalTexture) -> bool {
     matches!(
         texture.format,
@@ -505,7 +509,7 @@ impl Recording {
     }
 
     fn probe_packed_clothing_cull_writes(&self, frame: u64, shader: &crate::pipeline::Shader) {
-        if !matches!(shader.hash.as_str(), "9f017d9011377efa" | "0452fc2d2e2fc4c3") {
+        if !packed_clothing_culler(&shader.hash) {
             return;
         }
         static ON: OnceLock<bool> = OnceLock::new();
@@ -526,6 +530,66 @@ impl Recording {
         tracing::info!(frame, hash = %shader.hash, bounds = ?range(0), culling = ?range(8),
             group_list = ?range(24), arguments = ?range(32), ?constants,
             "metal pre-skinned mesh culling bindings");
+    }
+
+    fn packed_clothing_cull_capture(
+        &self, pipeline: &crate::pipeline::metal::MetalPipeline,
+    ) -> Option<(u64, String, (u64, u64))> {
+        let (shader, _) = pipeline.stages.first()?;
+        static ON: OnceLock<bool> = OnceLock::new();
+        let frame = crate::frame::current();
+        if !packed_clothing_culler(&shader.hash)
+            || !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PACKED_CLOTHING_CULL_RECORDS"))
+            || !trace_clothing_geometry(frame)
+        {
+            return None;
+        }
+        let Root::Table(table) = self.roots[1].first()? else { return None };
+        let range = |dword: u64| {
+            let view = crate::descriptor::view(table.checked_add(dword * 4)?)?;
+            crate::descriptor::host::buffer_range(&view)
+        };
+        let culling = range(8)?;
+        let (group_list, _) = range(24)?;
+        let stage = format!("cull-{}-{:x}-{group_list:x}", shader.hash, culling.0);
+        Some((frame, stage, culling))
+    }
+
+    fn probe_packed_clothing_cull_records(
+        &mut self, pipeline: &crate::pipeline::metal::MetalPipeline, phase: &str, groups: Option<[u32; 3]>,
+    ) {
+        let Some((frame, stage, (culling, culling_bytes))) = self.packed_clothing_cull_capture(pipeline) else { return };
+        let Some(folder) = post_folder() else { return };
+        let stage = format!("{stage}-{phase}");
+        let offsets: &[u32] = if phase == "before" { &[8, 24, 32] } else { &[24, 32] };
+        for &dword in offsets {
+            self.probe_light_buffer(frame, &stage, (0, dword));
+        }
+        tracing::info!(frame, stage, ?groups, "metal captured packed clothing culling buffers");
+        if phase != "before" || culling_bytes < 12 {
+            return;
+        }
+        let Some(Root::Constants(words)) = self.roots[1].get(1) else { return };
+        let Some(&slot) = words.get(1) else { return };
+        let Some((start, end, step, _)) = self.heap_spans[0] else { return };
+        let Some(at) = start.checked_add(u64::from(slot) * step).filter(|at| *at < end) else { return };
+        let Some(view) = crate::descriptor::view(at) else { return };
+        let Some((address, bytes)) = crate::descriptor::host::buffer_range(&view) else { return };
+        let mut header = [0; 12];
+        if !crate::host::read_into(culling as *const u8, &mut header) {
+            return;
+        }
+        // The culling constants hold byte offsets for the parameter records
+        // and the work items inside the bindless buffer.
+        let record_offset = u64::from(u32::from_le_bytes(header[..4].try_into().unwrap()));
+        let work_offset = u64::from(u32::from_le_bytes(header[8..12].try_into().unwrap()));
+        for (name, offset) in [("records", record_offset), ("work", work_offset)] {
+            let len = bytes.saturating_sub(offset).min(64 << 10);
+            let path = folder.join(format!("buffer-{stage}-{name}-{offset:x}-frame{frame}.bin"));
+            let captured = address.checked_add(offset).is_some_and(|source| self.probe_buffer_snapshot(source, len, path));
+            tracing::info!(frame, stage, slot, address, bytes, name, offset, len, captured,
+                "metal captured pre-skinned mesh work list");
+        }
     }
 
     fn probe_sun_mask(&mut self, frame: u64, hash: &str, texture: &Arc<MetalTexture>) {
@@ -821,6 +885,9 @@ impl Recording {
         max: u32,
         count: Option<(u64, (u64, u64))>,
     ) {
+        if let Some((frame, stage, _)) = self.packed_clothing_cull_capture(pipeline) {
+            self.probe_indirect_arguments(frame, &stage, records_address, records, stride, max, count);
+        }
         let capture = self.sun_probe.as_ref().filter(|p| p.with_arguments)
             .map(|p| (p.frame, p.stage))
             .or_else(|| self.hdr_compute_probe.as_ref()
@@ -869,6 +936,7 @@ impl Recording {
         pipeline: &crate::pipeline::metal::MetalPipeline,
         groups: Option<[u32; 3]>,
     ) {
+        self.probe_packed_clothing_cull_records(pipeline, "after", groups);
         if let Some((frame, stage)) = screen_probe_stage(pipeline) {
             if let Some(groups) = groups {
                 tracing::info!(frame, stage, ?groups, "metal screen probe dispatch groups");
@@ -889,6 +957,7 @@ impl Recording {
     }
 
     pub(super) fn probe_before_dispatch(&mut self, pipeline: &crate::pipeline::metal::MetalPipeline) {
+        self.probe_packed_clothing_cull_records(pipeline, "before", None);
         if let Some((frame, stage)) = screen_probe_stage(pipeline) {
             self.probe_screen_ray_io(frame, stage, "before");
         }

@@ -1137,6 +1137,7 @@ impl Recording {
             if geometry {
                 self.probe_depth_snapshot(self.depth.map(|view| view.key()), folder,
                     &format!("post-{stage}-depth-before-frame{frame}"));
+                self.probe_packed_clothing_buffers(pipeline, frame, stage, folder);
             }
             let offsets: &[(u8, u32)] = match stage {
                 "scene-blit" => &[(0, 0)],
@@ -1187,6 +1188,30 @@ impl Recording {
             self.probe_post_image(frame, stage, name, input, level);
         }
         Some(mark)
+    }
+
+    fn probe_packed_clothing_buffers(
+        &mut self,
+        pipeline: &crate::pipeline::metal::MetalPipeline,
+        frame: u64,
+        stage: &str,
+        folder: &std::path::Path,
+    ) {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !stage.starts_with("clothing-")
+            || !*ENABLED.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PACKED_CLOTHING_BUFFERS"))
+        {
+            return;
+        }
+        let Some(views) = self.packed_clothing_views(pipeline) else { return };
+        for (name, address, bytes) in [("positions", views.vertex, 128), ("indices", views.indices, views.index_bytes)] {
+            if !(1..=256 * 1024).contains(&bytes) {
+                continue;
+            }
+            let path = folder.join(format!("packed-{stage}-{name}-frame{frame}-n{bytes}.bin"));
+            let captured = self.probe_buffer_snapshot(address, bytes, path);
+            tracing::info!(frame, stage, name, address, bytes, captured, "metal captured packed clothing input");
+        }
     }
 
     fn probe_character_mesh_bindings(

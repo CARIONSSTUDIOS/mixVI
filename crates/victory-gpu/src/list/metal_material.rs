@@ -51,7 +51,30 @@ pub(super) struct MaterialTextures {
     pub(super) indices: [u32; MAX_MATERIAL_WORDS],
 }
 
+pub(super) struct PackedClothingViews {
+    pub(super) vertex: u64,
+    pub(super) indices: u64,
+    pub(super) index_bytes: u64,
+}
+
 impl Recording {
+    pub(super) fn packed_clothing_views(
+        &self,
+        pipeline: &crate::pipeline::metal::MetalPipeline,
+    ) -> Option<PackedClothingViews> {
+        if !pipeline.mesh || !pipeline.stages.iter().any(|(shader, stage)| {
+            *stage == victory_shader::emit::root::Visibility::Mesh
+                && matches!(shader.hash.as_str(), "093c64546c55554e" | "41b1fbed3ee9b8ff")
+        }) {
+            return None;
+        }
+        let Root::View(vertex) = *self.roots[0].get(3)? else { return None };
+        let Root::Table(table) = *self.roots[0].get(1)? else { return None };
+        let view = crate::descriptor::view(table.checked_add(24 * 4)?)?;
+        let (indices, index_bytes) = crate::descriptor::host::buffer_range(&view)?;
+        Some(PackedClothingViews { vertex, indices, index_bytes })
+    }
+
     /// In a requested geometry capture, map the span from graphics root 3
     /// to its nearby index view for these packed vertex programs.
     pub(super) fn name_packed_clothing_pages(&self, pipeline: &crate::pipeline::metal::MetalPipeline) {
@@ -59,17 +82,10 @@ impl Recording {
         if !pipeline.mesh
             || !*ENABLED.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PACKED_CLOTHING_PAGES"))
             || !super::probe::trace_clothing_geometry(crate::frame::current())
-            || !pipeline.stages.iter().any(|(shader, stage)| {
-                *stage == victory_shader::emit::root::Visibility::Mesh
-                    && matches!(shader.hash.as_str(), "093c64546c55554e" | "41b1fbed3ee9b8ff")
-            })
         {
             return;
         }
-        let Some(&Root::View(vertex)) = self.roots[0].get(3) else { return };
-        let Some(Root::Table(table)) = self.roots[0].get(1) else { return };
-        let Some(index_view) = table.checked_add(24 * 4).and_then(crate::descriptor::view) else { return };
-        let Some((indices, index_bytes)) = crate::descriptor::host::buffer_range(&index_view) else { return };
+        let Some(PackedClothingViews { vertex, indices, index_bytes }) = self.packed_clothing_views(pipeline) else { return };
 
         let (end, readable) = crate::host::source_region(vertex as usize);
         let available = end.saturating_sub(vertex as usize) as u64;

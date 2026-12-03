@@ -234,7 +234,14 @@ fn post_folder() -> Option<&'static PathBuf> {
     FOLDER
         .get_or_init(|| {
             let folder = PathBuf::from(std::env::var_os("VICTORY_METAL_POST_PROBE_DIR")?);
-            folder.is_absolute().then_some(folder)
+            if !folder.is_absolute() {
+                return None;
+            }
+            if let Err(error) = std::fs::create_dir_all(&folder) {
+                tracing::warn!(?folder, %error, "metal could not create the post probe directory");
+                return None;
+            }
+            Some(folder)
         })
         .as_ref()
 }
@@ -1018,7 +1025,7 @@ impl Recording {
         } else {
             post_capture(stage, frame)
         };
-        if !capture || std::fs::create_dir_all(folder).is_err() {
+        if !capture {
             return None;
         }
         let mark = PostDraw {

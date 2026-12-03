@@ -499,7 +499,13 @@ pub(crate) fn buffer_released(start: u64, len: u64) {
 /// in it keep being named ([`age`]).
 pub(crate) fn name_holding(address: u64, len: u64) {
     static COMPLETE: OnceLock<bool> = OnceLock::new();
-    let complete = len > 1 && *COMPLETE.get_or_init(|| crate::switch::on("VICTORY_METAL_NAME_BUFFER_RANGES"));
+    let complete = len > 1 && *COMPLETE.get_or_init(|| {
+        let enabled = crate::switch::on("VICTORY_METAL_NAME_BUFFER_RANGES");
+        if enabled {
+            tracing::info!("Metal names every page in a declared buffer range");
+        }
+        enabled
+    });
     name_holding_range(address, len, complete);
 }
 
@@ -569,6 +575,13 @@ fn name_holding_range(address: u64, len: u64, complete: bool) {
         // A shader may compute an address in these pages now: the memory
         // holding them goes back into the GPU residency set first.
         super::memory::reachable(start + from, want - from);
+        if from != 0 {
+            static EXTENSIONS: AtomicU64 = AtomicU64::new(0);
+            if EXTENSIONS.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::info!(frame, start, previous_bytes = from, bytes = want,
+                    "metal extended a shared buffer page window");
+            }
+        }
     }
 }
 

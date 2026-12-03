@@ -70,7 +70,7 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
   d VICTORY_METAL_HISTOGRAM_SYNC 1
   script_dir="$(cd "$(dirname "$0")" && pwd)"
   repo_root="$(cd "$script_dir/../.." && pwd)"
-  metal_root="$repo_root/target/metal"
+  metal_root="${VICTORY_METAL_BRIDGE_DIR:-$repo_root/target/metal}"
   metal_dll="$metal_root/x86_64-windows/victory_metal.dll"
   metal_so="$metal_root/x86_64-unix/victory_metal.so"
   if [ -z "${VICTORY_METAL_DLL:-}" ]; then
@@ -78,8 +78,8 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
       echo "play-main-mac.sh: native Metal bridge is missing; build it with: sh tools/macos/metal-bridge.sh target/metal tools/macos/gnullvm-cc.sh" >&2
       exit 1
     fi
-    windows_root="$(printf '%s' "$repo_root" | sed 's,/,\\,g')"
-    export VICTORY_METAL_DLL="Z:${windows_root}\\target\\metal\\x86_64-windows\\victory_metal.dll"
+    windows_dll="$(printf '%s' "$metal_dll" | sed 's,/,\\,g')"
+    export VICTORY_METAL_DLL="Z:${windows_dll}"
   fi
   export WINEDLLPATH="$metal_root${WINEDLLPATH:+:$WINEDLLPATH}"
   if [ -z "${VICTORY_MSC_LIB:-}" ]; then

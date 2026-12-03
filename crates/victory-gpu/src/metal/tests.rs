@@ -1666,3 +1666,53 @@ fn unpack_r11g11b10(w: u32) -> [f32; 3] {
     };
     [part(11, 0, 6), part(11, 11, 6), part(10, 22, 5)]
 }
+
+#[test]
+fn mixed_depth_plane_round_trip_preserves_stencil_and_clipped_region() {
+    use format::mtl::{DEPTH32_FLOAT, DEPTH32_FLOAT_STENCIL8, R8_UINT, X32_STENCIL8};
+    let Some(m) = bridge("mixed_depth_plane_round_trip") else { return };
+    let (w, h) = (64u32, 32u32);
+    let texture = |format, usage| m.texture(TextureArgs {
+        kind: texture::kind::TWO, format, width: w.into(), height: h.into(),
+        usage, storage: 2, ..Default::default()
+    }).expect("test texture");
+    let ds = texture(DEPTH32_FLOAT_STENCIL8, 1 | 4 | 16);
+    let depth = texture(DEPTH32_FLOAT, 1 | 4);
+    let stencil_copy = texture(R8_UINT, 1 | 2);
+    let stencil = m.texture_view(ViewArgs {
+        texture: ds.handle, format: X32_STENCIL8, kind: texture::kind::TWO,
+        levels: 1, slices: 1, ..Default::default()
+    }).expect("stencil plane view");
+    let memory = Memory::new(1 << 16);
+    let out = m.wrap(memory.at, memory.len).unwrap();
+    let attachment = |texture| stream::Attachment { texture, load: 1, store: 0, ..Default::default() };
+    let combined = (ds.handle, 0, 0);
+    let plain = (depth.handle, 0, 0);
+    let whole = [w, h, 1];
+    let errors = m.errors();
+    let mut s = Stream::default();
+    s.pass(&[], Some((attachment(ds.handle), 0.75)), Some((attachment(ds.handle), 0x5a)), (w, h), 1, 1);
+    s.end_pass();
+    s.copy_texture_region(combined, [0; 3], whole, plain, [0; 3], true);
+    s.pass(&[], Some((attachment(ds.handle), 0.25)), Some((attachment(ds.handle), 0x37)), (w, h), 1, 1);
+    s.end_pass();
+    s.copy_texture_region(plain, [5, 2, 0], [17, 9, 1], combined, [7, 11, 0], true);
+    s.copy_texture_region(combined, [0; 3], whole, plain, [0; 3], true);
+    s.download(depth.handle, 0, 0, [0; 3], whole, out.handle, 0, 256, 256 * u64::from(h));
+    s.sync_depth(5, stencil.handle, stencil_copy.handle, w, h);
+    s.barrier();
+    s.download(stencil_copy.handle, 0, 0, [0; 3], whole, out.handle, 16384, 256, 256 * u64::from(h));
+    let serial = m.submit(&mut s).expect("submitted depth copies");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), errors);
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let expected: f32 = if (7..24).contains(&x) && (11..20).contains(&y) { 0.75 } else { 0.25 };
+            assert_eq!(memory.words()[y * w as usize + x], expected.to_bits(), "depth at ({x},{y})");
+            assert_eq!(memory.bytes()[16384 + y * 256 + x], 0x37, "stencil at ({x},{y})");
+        }
+    }
+    for object in [ds.handle, depth.handle, stencil.handle, stencil_copy.handle, out.handle] {
+        m.release(object);
+    }
+}

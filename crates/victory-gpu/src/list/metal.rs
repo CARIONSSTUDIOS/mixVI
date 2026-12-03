@@ -3146,11 +3146,11 @@ impl Recording {
                 let Some((to, to_level, to_slice, to_format)) = dest else {
                     return false;
                 };
+                use format::mtl::{DEPTH32_FLOAT, DEPTH32_FLOAT_STENCIL8};
+                let cross_depth = matches!((from.format, to.format),
+                    (DEPTH32_FLOAT, DEPTH32_FLOAT_STENCIL8) | (DEPTH32_FLOAT_STENCIL8, DEPTH32_FLOAT));
                 #[cfg(feature = "diagnostics")]
                 if tracing::enabled!(target: "victory_gpu::depth_copies", tracing::Level::DEBUG) {
-                    use format::mtl::{DEPTH32_FLOAT, DEPTH32_FLOAT_STENCIL8};
-                    let cross_depth = matches!((from.format, to.format),
-                        (DEPTH32_FLOAT, DEPTH32_FLOAT_STENCIL8) | (DEPTH32_FLOAT_STENCIL8, DEPTH32_FLOAT));
                     static CROSS_DEPTH: AtomicU64 = AtomicU64::new(0);
                     static OTHER: AtomicU64 = AtomicU64::new(0);
                     let count = if cross_depth { &CROSS_DEPTH } else { &OTHER }.fetch_add(1, Ordering::Relaxed) + 1;
@@ -3239,7 +3239,10 @@ impl Recording {
                 }
                 // Formats that differ but hold texels of one size: through a
                 // view of the source in the destination's format.
-                let source = if from.format == to.format {
+                static DEPTH_COPIES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let depth_plane = cross_depth && from.samples == 1 && to.samples == 1
+                    && *DEPTH_COPIES.get_or_init(|| crate::switch::on("VICTORY_METAL_DEPTH_PLANE_COPIES"));
+                let source = if from.format == to.format || depth_plane {
                     from.handle
                 } else {
                     let same = from_elem.is_some() && from_elem == to_elem;
@@ -3267,7 +3270,16 @@ impl Recording {
                 if bracket {
                     s.barrier();
                 }
-                s.copy_texture((source, level, slice), origin, size, (to.handle, to_level, to_slice), at);
+                s.copy_texture_region((source, level, slice), origin, size, (to.handle, to_level, to_slice), at, depth_plane);
+                #[cfg(feature = "diagnostics")]
+                if depth_plane && tracing::enabled!(target: "victory_gpu::depth_copies", tracing::Level::DEBUG) {
+                    static RECORDED: AtomicU64 = AtomicU64::new(0);
+                    let count = RECORDED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count.is_power_of_two() {
+                        tracing::debug!(target: "victory_gpu::depth_copies", count, ?size,
+                            frame = crate::frame::current(), "recorded Metal depth-plane copy");
+                    }
+                }
                 if bracket {
                     s.barrier();
                 }

@@ -2248,6 +2248,7 @@ enum {
     K_AMBIENT = 24, // pass (0 keep..6 hold), uav tex, srv tex, sky tex, gx, gy, gz, const_ptr, const_len
     K_CLEAR_UAV = 25, // mode (0 buf, 1..9 tex), handle, p2, p3, p4, v0|v1, v2|v3
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
+    K_COPY_DEPTH_PLANE = 28, // same operands as K_COPY_TEXTURE
     K_PROBE_CLAMPED_MESH = 27, // output buffer, records to capture
 };
 
@@ -3203,6 +3204,12 @@ static NTSTATUS submit(void *p)
                 rect_expands++;
                 u64 out_b = w[i + 5] * 6ull * (w[i + 4] & 0xffffffffu);
                 rect_scratch_bytes += (out_b + 15) & ~15ull;
+            } else if (k == K_COPY_DEPTH_PLANE && l == 16) {
+                // A command buffer owns this scratch until its completion serial.
+                u64 row = (w[i + 7] * 4 + 255) & ~255ull;
+                u64 bytes = row * w[i + 8] * w[i + 9];
+                if (bytes > sync_depth_max_bytes) sync_depth_max_bytes = bytes;
+                sync_depth_run_bytes = 0;
             } else if (k == K_SYNC_DEPTH && l == 6) {
                 u64 smode = w[i + 1];
                 if (smode == 0 || smode == 2 || smode == 4) {
@@ -3829,6 +3836,31 @@ static NTSTATUS submit(void *p)
                           sourceSize:MTLSizeMake(o[10], o[11], o[12]) toTexture:OBJ(o[4]) destinationSlice:o[6]
                     destinationLevel:o[5] destinationOrigin:MTLOriginMake(o[7], o[8], o[9])];
                 break;
+            case K_COPY_DEPTH_PLANE: {
+                if (len != 16 || !depth_scratch) { ok = 0; break; }
+                id<MTLTexture> src = OBJ(o[0]), dst = OBJ(o[9]);
+                NSUInteger row = (o[6] * 4 + 255) & ~255ull, image = row * o[7];
+                if (image * o[8] > depth_scratch.length) { ok = 0; break; }
+                MTLSize size = MTLSizeMake(o[6], o[7], o[8]);
+                MTLBlitOption read = src.pixelFormat == MTLPixelFormatDepth32Float_Stencil8
+                    ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
+                MTLBlitOption write = dst.pixelFormat == MTLPixelFormatDepth32Float_Stencil8
+                    ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
+                // Fence both uses of the untracked scratch, including consecutive copies.
+                END_BLIT
+                BLIT
+                [blit copyFromTexture:src sourceSlice:o[1] sourceLevel:o[2]
+                    sourceOrigin:MTLOriginMake(o[3], o[4], o[5]) sourceSize:size
+                    toBuffer:depth_scratch destinationOffset:0 destinationBytesPerRow:row
+                    destinationBytesPerImage:image options:read];
+                END_BLIT
+                BLIT
+                [blit copyFromBuffer:depth_scratch sourceOffset:0 sourceBytesPerRow:row
+                    sourceBytesPerImage:image sourceSize:size toTexture:dst destinationSlice:o[10]
+                    destinationLevel:o[11] destinationOrigin:MTLOriginMake(o[12], o[13], o[14]) options:write];
+                END_BLIT
+                break;
+            }
             case K_COPY_TEXTURE:
                 if (len != 16) { ok = 0; break; }
                 BLIT

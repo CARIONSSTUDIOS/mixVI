@@ -50,7 +50,7 @@ pub(crate) enum Kind {
     Download = 18,
     /// A draw through a geometry pipeline ([`Stream::draw_geometry`]).
     DrawGeometry = 19,
-    /// A texture region into another texture ([`Stream::copy_texture`]).
+    /// A texture region into another texture ([`Stream::copy_texture_region`]).
     CopyTexture = 20,
     /// ExecuteIndirect of one argument ([`Stream::indirect`]).
     Indirect = 21,
@@ -66,6 +66,8 @@ pub(crate) enum Kind {
     ExpandRectsIndirect = 26,
     /// Destination buffer and the number of clamped records to read.
     ProbeClampedMesh = 27,
+    /// Copy the float depth plane between combined and depth-only textures.
+    CopyDepthPlane = 28,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -329,12 +331,11 @@ impl Stream {
         self.push(Kind::VertexBuffers, &words[..1 + 4 * n]);
     }
 
-    /// Copies `size` texels of `from` (texture, level, slice) at `origin`
-    /// into `to` (texture, level, slice) at `at`; same pixel format.
-    pub(crate) fn copy_texture(&mut self, from: (Handle, u32, u32), origin: [u32; 3], size: [u32; 3], to: (Handle, u32, u32), at: [u32; 3]) {
+    /// Copy between equal formats, or only the float depth plane for a mixed depth pair.
+    pub(crate) fn copy_texture_region(&mut self, from: (Handle, u32, u32), origin: [u32; 3], size: [u32; 3], to: (Handle, u32, u32), at: [u32; 3], depth_plane: bool) {
         let w = |v: u32| u64::from(v);
         self.push(
-            Kind::CopyTexture,
+            if depth_plane { Kind::CopyDepthPlane } else { Kind::CopyTexture },
             &[
                 from.0,
                 w(from.2),

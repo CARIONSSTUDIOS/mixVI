@@ -521,6 +521,14 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    let key = if options.wave32_lockstep {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"wave32 lockstep branches");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the frame time read in place of a constant dword (the
     // auto-exposure's step, `VICTORY_EXPOSURE_REALTIME`); off, nothing.
     let key = if let Some(byte) = options.frame_seconds_at {
@@ -696,6 +704,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         wave32_mask_joins: crate::metal::on() && *WAVE32_MASK_JOINS.get_or_init(|| {
             crate::switch::on("VICTORY_METAL_WAVE32_MASK_JOINS")
         }),
+        wave32_lockstep: false,
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
         frame_seconds_at: None,
         // Only for the BVH builder's pipelines, which ask for it
@@ -727,7 +736,14 @@ pub(crate) fn host_shader_with(
     container: &[u8],
     options: victory_shader::emit::Options,
 ) -> (Result<HostShader, String>, bool) {
+    static SHADOW_LOCKSTEP: OnceLock<bool> = OnceLock::new();
     let mut options = options;
+    if crate::metal::on()
+        && *SHADOW_LOCKSTEP.get_or_init(|| crate::switch::on("VICTORY_METAL_SHADOW_LOCKSTEP"))
+        && &blake3::hash(container).to_hex()[..16] == "5cf00dc39042edaf"
+    {
+        options.wave32_lockstep = true;
+    }
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
     // The whole-wave switch's LDS part, if a list leaves this program out.

@@ -7717,6 +7717,29 @@ impl<'a> Lower<'a> {
                 int(self, a)
             }
             "v_readfirstlane_b32" => {
+                if self.lockstep.is_some() && !self.x.native.wave64 {
+                    let exec = inst.read(Reg::S(EXEC)).ok_or("a first-lane EXEC input")?;
+                    let &mask = self
+                        .x
+                        .st
+                        .masks
+                        .get(&exec)
+                        .ok_or("a first-lane EXEC mask")?;
+                    let active = self.boolean(mask, c)?;
+                    let i32t = self.s.t.i32;
+                    let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                    let ballot =
+                        self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[active]);
+                    let bits = self.s.m.extract(c, ballot, 0);
+                    let first = self.unary_bits(c, 32, bits);
+                    let zero = self.s.m.i32(0);
+                    let empty = self.s.m.cmp(c, pred::EQ, bits, zero);
+                    let lane = self.s.m.select(c, empty, zero, first);
+                    let a = s(self, 0)?;
+                    self.s.flags |= flags::WAVE_OPS;
+                    let r = self.read_lane(a, lane);
+                    return int(self, r);
+                }
                 // In halves the host wave's first lane is the console's only
                 // for a value the same in both halves, or where the group is
                 // one host wave; else refused, or with half-local reads the

@@ -940,6 +940,8 @@ pub struct Options {
     /// Use control-flow liveness to discard unused scalar inputs at wave32
     /// compute mask joins. Metal experiment.
     pub wave32_mask_joins: bool,
+    /// Keep a 32-thread wave32 compute group converged while emulating EXEC.
+    pub wave32_lockstep: bool,
     /// The dword at this byte of a constant buffer in a descriptor table,
     /// read by a scalar buffer load at a constant offset, is the host's
     /// frame time instead: user data [`USER_FRAME_SECONDS`]

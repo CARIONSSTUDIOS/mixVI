@@ -14,6 +14,8 @@ In the 3 December opening replay the user preferred, the waitress had facial fea
 
 MIXVI also has an opt-in fix for a depth copy the game requests at 1066×600. On the M4, GPU readbacks verified the copied depth and the preserved stencil. Two opening replays recorded the transfers with zero GPU errors. The phone screen and the time at which the prison wall appeared still varied, so the fix stays opt-in. [MacBox PR 42 comparison and test instructions](CONTINUE-WITH-AI.md#macbox-pr-42-on-the-m4)
 
+Four more M4 replays showed the prison wall and bunk at the prologue. In one replay Lucia wore the prison uniform in the diner. In another, the uniform appeared at the prison title and her torso disappeared afterward while the room stayed visible. Shortening the game’s timer step gave no consistent improvement. [Prison model and clothing comparisons](CONTINUE-WITH-AI.md#prison-models-and-the-opening-clock)
+
 ## Run the measured MIXVI profile
 
 Use this checkout's launcher for both steps after setting up Wine and the native Metal bridge. The profile runs x86-64 under Rosetta 2, renders the Series S scene at 1066×600 and presents it at 1920×1080 with MetalFX. It enables the tested lighting, material streaming and controller settings. The launcher accepts individual environment overrides.

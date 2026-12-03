@@ -68,6 +68,10 @@
 //! Only offsets and short byte patterns of the build are stored here
 //! (docs/asset-policy.md).
 
+#[cfg(windows)]
+#[path = "interior_dependencies.rs"]
+mod interior_dependencies;
+
 /// The switch for the log line.
 pub const WATCH_SWITCH: &str = "VICTORY_MAPDATA_WATCH";
 
@@ -229,6 +233,14 @@ impl Places {
 /// word (low 9 bits), the streaming record's state (`None` without a
 /// record), its dependents.
 type Need = (u16, Option<u8>, u16);
+
+/// The bucket selected by the engine's active table and global object number.
+fn record_bucket(engine: usize, object: u32, shift: u32) -> Option<usize> {
+    if shift >= 8 {
+        return None;
+    }
+    engine.checked_add((object as usize % BUCKETS) * 0xa0 + shift as usize * 0x10)
+}
 
 /// The state in a streaming record: bits 5 to 8 of the word at +0x1a.
 fn state_of(record: &[u8; RECORD]) -> u8 {
@@ -483,8 +495,7 @@ impl Reader {
 
     /// The streaming record of the object numbered `object`.
     fn record(&mut self, engine: usize, object: u32) -> Option<[u8; RECORD]> {
-        let shift = self.dword(engine + 0x14).filter(|&s| s < 8)? as usize;
-        let bucket = engine + (object as usize % BUCKETS) * 0xa0 + shift * 0x10;
+        let bucket = record_bucket(engine, object, self.dword(engine + 0x14)?)?;
         let (n, records) = (self.dword(bucket + 0x24)? as usize, self.pointer(bucket + 0x28)?);
         (0..n.min(1 << 14)).find_map(|k| {
             let at = records + k * RECORD;
@@ -591,11 +602,22 @@ pub fn watch(base: u64) -> Result<(), &'static str> {
         .name("victory pool watch".into())
         .spawn(move || {
             let mut reader = Reader::default();
+            let slot = std::env::var("VICTORY_INTERIOR_WATCH_SLOT")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok());
+            let mut previous = None;
             let mut second = 0u64;
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 second += 1;
                 reader.forget();
+                if let Some(slot) = slot {
+                    let snapshot = interior_dependencies::snapshot(base, slot);
+                    if snapshot != previous {
+                        tracing::info!(slot, ?snapshot, "interior dependency state changed");
+                        previous = snapshot;
+                    }
+                }
                 let buildings = reader.pool(base + BUILDINGS as usize);
                 let focus = reader
                     .pointer(base + FOCUS as usize)

@@ -60,6 +60,29 @@ pub(super) struct PackedClothingViews {
     pub(super) index_bytes: u64,
 }
 
+impl PackedClothingViews {
+    /// The positions of this packed layout run from word 0's stream
+    /// start to word 2's tangent-stream start. Capture the first page.
+    pub(super) fn positions_on_root_page(&self) -> Option<(u64, u64)> {
+        let mut header = [0; PACKED_VERTEX_HEADER_BYTES];
+        if !crate::host::read_into(self.vertex as *const u8, &mut header[..12]) {
+            return None;
+        }
+        let position = packed_clothing_word(&header, 0);
+        let tangent = packed_clothing_word(&header, 2);
+        let start = u64::from((position >> 7) & 0x01ff_fffc);
+        let end = u64::from((tangent >> 7) & 0x01ff_fffc);
+        let bytes = end.checked_sub(start)?;
+        if position & 0x1ff != 0x42 || tangent & 0x1ff != 0x21
+            || start < header.len() as u64 || bytes == 0 || bytes % 8 != 0
+            || (self.vertex & (PAGE_SIZE - 1)) + end > PAGE_SIZE
+        {
+            return None;
+        }
+        Some((self.vertex.checked_add(start)?, bytes))
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PackedClothingUvPages {
     Off,

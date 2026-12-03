@@ -1209,7 +1209,10 @@ impl Recording {
             return;
         }
         let Some(views) = self.packed_clothing_views() else { return };
-        for (name, address, bytes) in [("positions", views.vertex, 128), ("indices", views.indices, views.index_bytes)] {
+        let vertex_data = if hash == "093c64546c55554e" { views.positions_on_root_page() } else { None };
+        let captures = [Some(("positions", views.vertex, 128)), Some(("indices", views.indices, views.index_bytes)),
+            vertex_data.map(|(address, bytes)| ("vertex-data", address, bytes))];
+        for (name, address, bytes) in captures.into_iter().flatten() {
             if !(1..=256 * 1024).contains(&bytes) {
                 continue;
             }

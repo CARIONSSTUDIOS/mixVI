@@ -790,8 +790,11 @@ impl Recording {
             _ if directional_shadow(&shader.hash) && matches!(shape(texture), [1066, 600, 1] | [533, 300, 1]) => "directional-shadow",
             _ => return,
         };
-        static CAPTURED: Mutex<BTreeSet<&str>> = Mutex::new(BTreeSet::new());
-        if post_folder().is_none() || !CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).insert(stage) {
+        // The scene-color passes run at each requested HDR frame. Keep the larger
+        // shadow and irradiance captures under their original per-run limit.
+        let sample_frame = matches!(stage, "scattering" | "heat-haze" | "taa-resolve" | "sky-main").then_some(frame);
+        static CAPTURED: Mutex<BTreeSet<(&str, Option<u64>)>> = Mutex::new(BTreeSet::new());
+        if post_folder().is_none() || !CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).insert((stage, sample_frame)) {
             return;
         }
         self.probe_post_image(frame, stage, "before", texture.clone(), 0);

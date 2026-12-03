@@ -176,7 +176,9 @@ fn requested_frame(marker: &std::path::Path, twice: bool) -> Option<(u64, u32)> 
     if at != 0 && (!twice || frame <= at) {
         return Some((at, 1));
     }
-    if twice && at != 0 && crate::pipeline::metal::shadow_comparison_on() {
+    if twice && at != 0
+        && (crate::pipeline::metal::shadow_comparison_on() || crate::pipeline::metal::shadow_filter_comparison_on())
+    {
         let next = at.saturating_add(1);
         if SECOND.compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             tracing::info!(frame = next, "metal target probe armed adjacent checkerboard comparison");

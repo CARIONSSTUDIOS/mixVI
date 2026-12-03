@@ -2359,7 +2359,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             return;
         };
         let alternate = p.shadow_comparison().filter(|_| probe::compare_checkerboard_this_frame());
-        let sample_capture = p.shadow_sample_pipeline()
+        let sample_capture = p.shadow_sample_pipeline(probe::compare_checkerboard_this_frame)
             .and_then(|pipeline| probe::checkerboard_sample_capture().map(|dump| (pipeline, dump)));
         let p = sample_capture.as_ref().map(|(pipeline, _)| *pipeline).or(alternate).unwrap_or(p);
         r.flush_pending_clears();

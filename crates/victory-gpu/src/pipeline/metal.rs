@@ -75,6 +75,15 @@ const CHECKERBOARD_SHADOW: &str = "5cf00dc39042edaf";
 static SHADOW_COMPARISON: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 static SHADOW_SAMPLE_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 
+static SHADOW_LINEAR_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
+
+pub(crate) fn shadow_filter_comparison_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| shadow_sample_trace_on()
+        && crate::switch::on("VICTORY_METAL_COMPARE_SCREEN_SHADOW_FILTER")
+        && !crate::switch::on("VICTORY_METAL_SCREEN_SHADOW_LINEAR"))
+}
+
 fn shadow_sample_trace_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_METAL_TRACE_SHADOW_SAMPLES"))
@@ -109,7 +118,7 @@ fn prepare_shadow_variant(shader: &Shader, options: victory_shader::emit::Option
     if alternate.translated()?.host.dxil == original.host.dxil {
         return None;
     }
-    MetalPipeline::build(&[alternate], None)
+    MetalPipeline::build(&[alternate], None, false)
 }
 
 /// An input layout as the bridge takes it, its slots, and per-vertex
@@ -333,6 +342,13 @@ impl MetalPipeline {
                     shadow_sample_trace: true,
                     ..crate::shader_cache::runtime_options()
                 });
+                if let Some(point) = &pipeline && shadow_filter_comparison_on() {
+                    // Reuse the instrumented DXIL so both frames record the same shader sites.
+                    let linear = SHADOW_LINEAR_TRACE.get_or_init(|| {
+                        Self::build(std::slice::from_ref(&point.stages[0].0), None, true)
+                    });
+                    tracing::info!(ready = linear.is_some(), "metal checkerboard filter comparison prepared");
+                }
                 tracing::info!(ready = pipeline.is_some(), hash = CHECKERBOARD_SHADOW, "metal checkerboard sample trace pipeline");
                 pipeline
             });
@@ -354,7 +370,7 @@ impl MetalPipeline {
                 pipeline
             });
         }
-        Self::build(shaders, g)
+        Self::build(shaders, g, false)
     }
 
     pub(crate) fn shadow_comparison(&self) -> Option<&'static Self> {
@@ -365,15 +381,19 @@ impl MetalPipeline {
         }
     }
 
-    pub(crate) fn shadow_sample_pipeline(&self) -> Option<&'static Self> {
+    pub(crate) fn shadow_sample_pipeline(&self, comparison_frame: impl FnOnce() -> bool) -> Option<&'static Self> {
         if self.compute && self.stages[0].0.hash == CHECKERBOARD_SHADOW && shadow_sample_trace_on() {
-            SHADOW_SAMPLE_TRACE.get()?.as_ref()
+            if shadow_filter_comparison_on() && comparison_frame() {
+                SHADOW_LINEAR_TRACE.get()?.as_ref()
+            } else {
+                SHADOW_SAMPLE_TRACE.get()?.as_ref()
+            }
         } else {
             None
         }
     }
 
-    fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<MetalPipeline> {
+    fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, force_linear_shadow: bool) -> Option<MetalPipeline> {
         let m = crate::metal::metal()?;
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
@@ -427,7 +447,7 @@ impl MetalPipeline {
             stages.iter().map(|(s, v)| Some((&s.translated()?.host, *v))).collect::<Option<_>>()?;
         let mut layout = layout(&host, compute.is_some(), true);
         if compute.is_some_and(|shader| shader.hash == CHECKERBOARD_SHADOW)
-            && crate::switch::on("VICTORY_METAL_SCREEN_SHADOW_LINEAR")
+            && (force_linear_shadow || crate::switch::on("VICTORY_METAL_SCREEN_SHADOW_LINEAR"))
             && let Some(sampler) = layout.root.samplers.iter_mut().find(|sampler| {
                 // Only the screen-space visibility taps use this point-border
                 // sampler. The checkerboard's other point sampler clamps.

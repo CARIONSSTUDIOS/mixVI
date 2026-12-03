@@ -573,6 +573,30 @@ struct Presenting {
     cpu_ns: u64,
     since: Option<Instant>,
     size: (u64, u64),
+    /// Intervals between successful Metal present submissions.
+    last_present: Option<Instant>,
+    present_gaps: Vec<Duration>,
+}
+
+impl Presenting {
+    fn report_gaps(&mut self, frame: u64) {
+        let samples = self.present_gaps.len();
+        if samples == 0 {
+            return;
+        }
+        self.present_gaps.sort_unstable();
+        let percentile_ms = |percentile: usize| {
+            let rank = (samples * percentile).div_ceil(100);
+            self.present_gaps[rank - 1].as_secs_f64() * 1e3
+        };
+        let over_100_ms = samples - self.present_gaps.partition_point(|gap| *gap <= Duration::from_millis(100));
+        tracing::info!(frame, samples, over_100_ms,
+            p50_ms = format_args!("{:.1}", percentile_ms(50)),
+            p95_ms = format_args!("{:.1}", percentile_ms(95)),
+            max_ms = format_args!("{:.1}", percentile_ms(100)),
+            "metal present intervals");
+        self.present_gaps.clear();
+    }
 }
 
 /// How often the frame line is written.
@@ -641,6 +665,12 @@ impl Metal {
         p.cpu_ns += args.cpu_ns;
         if args.ok != 0 {
             p.size = (args.width, args.height);
+            static STATS: OnceLock<bool> = OnceLock::new();
+            if *STATS.get_or_init(|| crate::switch::on("VICTORY_METAL_STATS"))
+                && let Some(last) = p.last_present.replace(now)
+            {
+                p.present_gaps.push(now - last);
+            }
         }
         let elapsed = now - since;
         if elapsed >= REPORT {
@@ -779,6 +809,7 @@ impl Metal {
                 completed = self.completed(),
                 "metal frame summary"
             );
+            p.report_gaps(frame);
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
         }
     }

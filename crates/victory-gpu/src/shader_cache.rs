@@ -510,6 +510,14 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    let key = if options.wave32_mask_joins {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"wave32 scalar mask joins");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the frame time read in place of a constant dword (the
     // auto-exposure's step, `VICTORY_EXPOSURE_REALTIME`); off, nothing.
     let key = if let Some(byte) = options.frame_seconds_at {
@@ -638,6 +646,7 @@ pub(crate) fn exact_options(thread_counts: bool) -> victory_shader::emit::Option
 }
 
 pub(crate) fn runtime_options() -> victory_shader::emit::Options {
+    static WAVE32_MASK_JOINS: OnceLock<bool> = OnceLock::new();
     // Writes through views mark their pages: copy-backs compare only those
     // (`crate::shadow::copy_back_marks`).
     // Under Wine (D3DMetal), 64-bit image atomics run under locks: its own
@@ -680,6 +689,9 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
         metal_read_feedback: crate::metal::pages::read_feedback_on(),
+        wave32_mask_joins: crate::metal::on() && *WAVE32_MASK_JOINS.get_or_init(|| {
+            crate::switch::on("VICTORY_METAL_WAVE32_MASK_JOINS")
+        }),
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
         frame_seconds_at: None,
         // Only for the BVH builder's pipelines, which ask for it

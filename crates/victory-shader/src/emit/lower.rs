@@ -11641,6 +11641,10 @@ impl<'a> Lower<'a> {
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
         }
+        let wave32_masks = self.x.mac.wave32_mask_joins
+            && self.x.native.stage == HwStage::Cs
+            && self.console_lanes
+            && !self.x.native.wave64;
         while let Some((v, b, i)) = self.pending_masks.pop() {
             let phi = &p.blocks[b].phis[i];
             let offset = p.blocks[b].offset;
@@ -11658,6 +11662,11 @@ impl<'a> Lower<'a> {
                     (Some(&m), _) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
                     (None, Some(&Val::I32(word))) if number => self.lane_bit(qb, word, None),
                     (None, _) if !self.uniform_join(b) && self.no_mask_lane_on_edge(b, &phi.args, n) => {
+                        self.s.m.bool(false)
+                    }
+                    // The register can hold unrelated scalar data on an
+                    // edge where no lane reads its incoming mask.
+                    (None, _) if wave32_masks && (self.never_taken(q, b) || self.dead_on_edge(b, n, phi.reg)) => {
                         self.s.m.bool(false)
                     }
                     // A mask nothing else read as one (`Structured::joined`).

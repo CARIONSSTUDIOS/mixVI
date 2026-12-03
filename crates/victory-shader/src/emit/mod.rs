@@ -935,6 +935,9 @@ pub struct Options {
     /// Native Metal reports and refreshes read-only title pages through a
     /// separate bitmap in the title-memory write-mark buffer.
     pub metal_read_feedback: bool,
+    /// Use control-flow liveness to discard unused scalar inputs at wave32
+    /// compute mask joins. Metal experiment.
+    pub wave32_mask_joins: bool,
     /// The dword at this byte of a constant buffer in a descriptor table,
     /// read by a scalar buffer load at a constant offset, is the host's
     /// frame time instead: user data [`USER_FRAME_SECONDS`]
@@ -1581,6 +1584,7 @@ fn emit_form_with(
             code_table_loads: options.code_table_loads,
             cross_page_reads: options.cross_page_reads,
             metal_read_feedback: options.metal_read_feedback,
+            wave32_mask_joins: options.wave32_mask_joins,
             frame_seconds_at: options.frame_seconds_at,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,

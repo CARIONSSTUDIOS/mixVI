@@ -1027,6 +1027,39 @@ fn a_mask_joined_with_data_needs_a_uniform_join() {
 }
 
 #[test]
+fn a_wave32_mask_join_discards_an_unused_scalar_input() {
+    // The skip edge leaves s6 holding unrelated data. Its s7=0 then jumps
+    // past the store that uses s6 as EXEC.
+    let mut words = [
+        0xD765_0000,
+        0x0201_00C1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+        0xB006_0055, // s_movk_i32 s6, 0x55
+        0xBE87_0380, // s_mov_b32 s7, 0
+        0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0
+        0xBE84_3C6A, // s_and_saveexec_b32 s4, vcc_lo
+        0xBF88_0002, // s_cbranch_execz join
+        0xBE86_0304, // s_mov_b32 s6, s4
+        0xBE87_0381, // s_mov_b32 s7, 1
+        0xBEFE_0304, // join: s_mov_b32 exec_lo, s4
+        0xBF06_8007, // s_cmp_eq_u32 s7, 0
+        0xBF85_0003, // s_cbranch_scc1 end
+        0xBEFE_0306, // s_mov_b32 exec_lo, s6
+        0xD834_0000,
+        0x0000_0000, // ds_write_b32 v0, v0
+        S_ENDPGM,
+    ];
+    let baseline = lower_mac(&words, vec![], vec![], false, super::Mac::default());
+    assert!(matches!(baseline, Err(crate::ShaderError::Unsupported {
+        what: "a lane-mask join of an untracked mask", ..
+    })));
+    let mac = super::Mac { wave32_mask_joins: true, ..Default::default() };
+    lower_mac(&words, vec![], vec![], false, mac).expect("s6 is unused on the skip edge");
+
+    words[3] = 0xBE87_0381; // s_mov_b32 s7, 1: the skip edge now uses s6.
+    assert!(lower_mac(&words, vec![], vec![], false, mac).is_err());
+}
+
+#[test]
 fn a_scalar_result_needs_no_exec() {
     // s6 is 0 where every lane skips and the saved EXEC where some run:
     // no lane mask at the per-lane join. EXEC taken from it guards only

@@ -4,7 +4,7 @@
 use super::{Recording, Root, This};
 use crate::metal::format::mtl;
 use crate::metal::{SharedBuffer, texture::MetalTexture};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -276,7 +276,7 @@ fn post_capture(stage: &'static str, frame: u64) -> bool {
             "metal post probe anchored on first full-size composite"
         );
     }
-    let bit = if (hdr_probe_on() || light_resolve_probe_on())
+    let bit = if (hdr_probe_on() || light_resolve_probe_on() || clothing_geometry_on())
         && let Some((at, _)) = settings()
     {
         let requested = match at {
@@ -909,7 +909,7 @@ impl Recording {
         }
     }
 
-    pub(super) fn probe_head_indirect(
+    pub(super) fn probe_character_indirect(
         &mut self,
         records_address: u64,
         records: (u64, u64),
@@ -917,15 +917,17 @@ impl Recording {
         max: u32,
         count: Option<(u64, (u64, u64))>,
     ) {
-        let Some(mark) = self.post_probe.as_ref().filter(|p| head_geometry(p.stage)) else { return };
+        let Some(mark) = self.post_probe.as_ref().filter(|p| character_geometry(p.stage)) else { return };
         let (frame, stage) = (mark.frame, mark.stage);
         self.end_pass();
         self.probe_indirect_arguments(frame, stage, records_address, records, stride, max, count);
     }
 
-    pub(super) fn probe_head_dispatch(&mut self, groups: [u32; 3]) {
-        let Some(mark) = self.post_probe.as_ref().filter(|p| head_geometry(p.stage)) else { return };
-        tracing::info!(frame = mark.frame, stage = mark.stage, ?groups, "metal head mesh groups");
+    pub(super) fn probe_character_draw(&mut self, groups: Option<[u32; 3]>) {
+        let Some(mark) = self.post_probe.as_ref().filter(|p| character_geometry(p.stage)) else { return };
+        if let Some(groups) = groups {
+            tracing::info!(frame = mark.frame, stage = mark.stage, ?groups, "metal character mesh groups");
+        }
         self.end_pass();
     }
 
@@ -940,6 +942,9 @@ impl Recording {
             .iter()
             .find(|(_, stage)| *stage == Visibility::Pixel)?;
         let frame = crate::frame::current();
+        let clothing = trace_clothing_geometry(frame)
+            .then(|| clothing_geometry_names(&shader.hash))
+            .flatten();
         let (mut stage, inputs): (_, &[(u32, &str)]) = match shader.hash.as_str() {
             crate::exposure_rate::PROGRAM => {
                 ("exposure", &[(8, "input-luma"), (16, "input-history")])
@@ -964,6 +969,7 @@ impl Recording {
             "1af4a50c7fb40c97" if trace_hdr(frame) => ("translucent-material", &[]),
             "6695d7f5e3f6d351" if trace_head_geometry(frame) => ("head-geometry", &[]),
             "b15ba4896d650511" | "a825f7c6be0de95c" if trace_head_geometry(frame) => ("head-packed-geometry", &[]),
+            _ if let Some(names) = clothing => (names[0], &[]),
             _ if skin_shader(pipeline).is_some()
                 && settings().is_some_and(|(at, _)| at.frame() == Some(frame)) =>
             {
@@ -994,11 +1000,19 @@ impl Recording {
             }).ok()?;
             stage = names[slot as usize];
         }
+        if let Some(names) = clothing.filter(|names| stage == names[0]) {
+            static DRAW_COUNTS: Mutex<BTreeMap<&str, usize>> = Mutex::new(BTreeMap::new());
+            let mut counts = DRAW_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+            let count = counts.entry(names[0]).or_default();
+            stage = *names.get(*count)?;
+            *count += 1;
+        }
+        let geometry = character_geometry(stage);
         let capture = if stage == "skin-bake" {
             bake_capture()
-        } else if hdr || head {
+        } else if hdr || geometry {
             static CAPTURED: Mutex<BTreeSet<&str>> = Mutex::new(BTreeSet::new());
-            (head || is_hdr_scene_target(&texture))
+            (geometry || is_hdr_scene_target(&texture))
                 && CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).insert(stage)
         } else {
             post_capture(stage, frame)
@@ -1015,13 +1029,20 @@ impl Recording {
         let exposure_step =
             (stage == "exposure").then(|| f32::from_bits(crate::exposure_rate::step_bits()));
         tracing::info!(frame, stage, hash = %shader.hash, output = texture.handle, w, h, ?exposure_step, "metal post probe draw");
+        if geometry {
+            tracing::info!(
+                frame, stage, mesh = pipeline.mesh, depth_state = pipeline.depth,
+                viewports = ?self.viewports, scissors = ?self.scissors,
+                "metal character geometry state"
+            );
+        }
         if !inputs.is_empty() {
             self.end_pass();
         }
-        if hdr || head {
+        if hdr || geometry {
             self.end_pass();
             self.probe_post_image(frame, stage, "before", mark.target.clone(), mark.level);
-            if head {
+            if geometry {
                 self.probe_depth_snapshot(self.depth.map(|view| view.key()), folder,
                     &format!("post-{stage}-depth-before-frame{frame}"));
             }
@@ -1080,7 +1101,7 @@ impl Recording {
         let Some(mark) = self.post_probe.take() else {
             return;
         };
-        if head_geometry(mark.stage) && let Some(folder) = post_folder() {
+        if character_geometry(mark.stage) && let Some(folder) = post_folder() {
             self.probe_depth_snapshot(self.depth.map(|view| view.key()), folder,
                 &format!("post-{}-depth-after-frame{}", mark.stage, mark.frame));
         }
@@ -1529,7 +1550,7 @@ impl Recording {
     }
 
     pub(super) fn probe_targets(&mut self, pass: super::PassKey) {
-        if light_resolve_probe_on() {
+        if light_resolve_probe_on() || clothing_geometry_on() {
             return;
         }
         let Some((asked, folder)) = settings() else {
@@ -1695,6 +1716,32 @@ impl Recording {
 
 fn head_geometry(stage: &str) -> bool {
     stage.starts_with("head") && stage.ends_with("-geometry")
+}
+
+fn character_geometry(stage: &str) -> bool {
+    head_geometry(stage) || (stage.starts_with("clothing-") && stage.ends_with("-geometry"))
+}
+
+fn clothing_geometry_names(hash: &str) -> Option<&'static [&'static str]> {
+    let layout = super::material::material_layout(hash)?;
+    Some(match layout.kind {
+        "multi-uv" => &["clothing-multi-uv-geometry", "clothing-multi-uv-2-geometry"],
+        "multi-uv-variant" => &["clothing-multi-uv-variant-geometry", "clothing-multi-uv-variant-2-geometry"],
+        "standard" => &["clothing-standard-geometry", "clothing-standard-2-geometry"],
+        "standard-variant" => &["clothing-standard-variant-geometry", "clothing-standard-variant-2-geometry"],
+        "cutout" => &["clothing-cutout-geometry", "clothing-cutout-2-geometry"],
+        _ => return None,
+    })
+}
+
+fn clothing_geometry_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_CLOTHING_GEOMETRY"))
+}
+
+fn trace_clothing_geometry(frame: u64) -> bool {
+    clothing_geometry_on()
+        && settings().is_some_and(|(asked, _)| asked.frame() == Some(frame))
 }
 
 fn trace_head_geometry(frame: u64) -> bool {

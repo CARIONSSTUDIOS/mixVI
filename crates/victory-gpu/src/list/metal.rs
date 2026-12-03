@@ -2206,6 +2206,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             let rects = vertices / 3;
             if rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first, None))).is_some() {
                 r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
+                r.probe_character_draw(None);
             }
             return;
         }
@@ -2220,6 +2221,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
                 None => r.current.stream.draw(kind, first, vertices, instances, first_instance),
             }
+            r.probe_character_draw(None);
         }
     });
 }
@@ -2241,6 +2243,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                     && r.bind_draw_rects(Some((rects, 0, Some((idx_addr + skip, wide, base))))).is_some()
                 {
                     r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
+                    r.probe_character_draw(None);
                 }
             }
             return;
@@ -2272,6 +2275,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                     r.current.stream.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
                 }
             }
+            r.probe_character_draw(None);
         }
     });
 }
@@ -2281,7 +2285,7 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
             r.current.stream.draw_mesh([x, y, z], p.threads);
-            r.probe_head_dispatch([x, y, z]);
+            r.probe_character_draw(Some([x, y, z]));
         }
     });
 }
@@ -2876,6 +2880,7 @@ impl Recording {
                 if let Some((_, _, _, _, idx_va, idx_len)) = rect_index {
                     self.current.stream.fix_place(10, 11, idx_va, idx_len);
                 }
+                self.probe_character_indirect(records_va, at, stride, max, count_va.zip(counted));
                 return true;
             }
         }
@@ -2921,9 +2926,7 @@ impl Recording {
                 self.current.stream.fix_place(10, 11, va, len);
             }
         }
-        if kind == 3 {
-            self.probe_head_indirect(records_va, at, stride, max, count_va.zip(counted));
-        }
+        self.probe_character_indirect(records_va, at, stride, max, count_va.zip(counted));
         true
     }
 }

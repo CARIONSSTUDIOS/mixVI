@@ -532,8 +532,8 @@ pub(crate) fn name_holding(address: u64, len: u64) {
     name_holding_range(address, len, complete);
 }
 
-/// A decoded acceleration structure may span several ordinary page windows.
-pub(crate) fn name_bvh_holding(address: u64, len: u64) {
+/// A validated resource extent may span several ordinary page windows.
+pub(crate) fn name_complete_holding(address: u64, len: u64) {
     let Some(end) = address.checked_add(len).filter(|&end| end <= TOP) else { return };
     let mut start = address;
     while start < end {

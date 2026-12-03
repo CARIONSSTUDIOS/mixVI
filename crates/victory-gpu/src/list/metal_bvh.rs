@@ -50,7 +50,7 @@ impl Recording {
             let Some(bytes) = tree_size(&header) else { continue };
             let (region_end, readable) = crate::host::source_region(address as usize);
             if readable && address + bytes <= region_end as u64 {
-                crate::metal::pages::name_bvh_holding(address, bytes);
+                crate::metal::pages::name_complete_holding(address, bytes);
                 static NAMED: AtomicU64 = AtomicU64::new(0);
                 if NAMED.fetch_add(1, Ordering::Relaxed) < 8 {
                     tracing::info!(frame = crate::frame::current(), slot = 1, offset, address, bytes,

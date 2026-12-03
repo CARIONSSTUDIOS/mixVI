@@ -1561,6 +1561,7 @@ impl Recording {
             return None;
         }
         self.apply_pending_twin_uses();
+        self.name_packed_clothing_pages(p);
         self.probe_material_inputs(p);
         self.probe_skin_lighting(p);
         let post_probe = self.probe_post_inputs(p);

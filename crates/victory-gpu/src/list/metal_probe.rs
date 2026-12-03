@@ -1188,7 +1188,11 @@ impl Recording {
                         "metal character mesh table binding");
                 }
                 (RootType::Descriptor, Some(Root::View(address))) => {
+                    let (region_end, readable) = crate::host::source_region(*address as usize);
+                    let named = crate::metal::pages::probe_named_pages(*address, 16);
+                    let readable_bytes = if readable { region_end.saturating_sub(*address as usize) } else { 0 };
                     tracing::info!(frame, stage, mesh = %shader.hash, slot, address, stride = binding.stride,
+                        readable_bytes, named = format_args!("{named:#06x}"),
                         "metal character mesh root view");
                 }
                 _ => {}
@@ -1838,7 +1842,7 @@ fn clothing_geometry_on() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_CLOTHING_GEOMETRY"))
 }
 
-fn trace_clothing_geometry(frame: u64) -> bool {
+pub(super) fn trace_clothing_geometry(frame: u64) -> bool {
     clothing_geometry_on()
         && settings().is_some_and(|(asked, _)| asked.frame() == Some(frame))
 }

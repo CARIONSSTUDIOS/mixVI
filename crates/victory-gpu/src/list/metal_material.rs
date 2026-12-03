@@ -1,4 +1,4 @@
-//! Resolve the textures selected material shaders name through the heap.
+//! Resolve the resources selected character shaders name through the heap.
 
 use super::{Recording, Root, This};
 use crate::descriptor::View;
@@ -52,6 +52,48 @@ pub(super) struct MaterialTextures {
 }
 
 impl Recording {
+    /// In a requested geometry capture, map the span from graphics root 3
+    /// to its nearby index view for these packed vertex programs.
+    pub(super) fn name_packed_clothing_pages(&self, pipeline: &crate::pipeline::metal::MetalPipeline) {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !pipeline.mesh
+            || !*ENABLED.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PACKED_CLOTHING_PAGES"))
+            || !super::probe::trace_clothing_geometry(crate::frame::current())
+            || !pipeline.stages.iter().any(|(shader, stage)| {
+                *stage == victory_shader::emit::root::Visibility::Mesh
+                    && matches!(shader.hash.as_str(), "093c64546c55554e" | "41b1fbed3ee9b8ff")
+            })
+        {
+            return;
+        }
+        let Some(&Root::View(vertex)) = self.roots[0].get(3) else { return };
+        let Some(Root::Table(table)) = self.roots[0].get(1) else { return };
+        let Some(index_view) = table.checked_add(24 * 4).and_then(crate::descriptor::view) else { return };
+        let Some((indices, index_bytes)) = crate::descriptor::host::buffer_range(&index_view) else { return };
+
+        let (end, readable) = crate::host::source_region(vertex as usize);
+        let available = end.saturating_sub(vertex as usize) as u64;
+        let mut position = [0; 4];
+        if !readable || available < 4 || !crate::host::read_into(vertex as *const u8, &mut position) {
+            return;
+        }
+        let position = u32::from_le_bytes(position);
+        let extent = packed_clothing_extent(vertex, indices, index_bytes, position).filter(|&len| len <= available);
+        static REPORTED: AtomicU64 = AtomicU64::new(0);
+        let report = REPORTED.fetch_add(1, Ordering::Relaxed) < 32;
+        let before = report.then(|| crate::metal::pages::probe_named_pages(vertex, 16));
+        if let Some(len) = extent {
+            crate::metal::pages::name_complete_holding(vertex, len);
+        }
+        if let Some(before) = before {
+            let after = crate::metal::pages::probe_named_pages(vertex, 16);
+            tracing::info!(frame = crate::frame::current(), vertex, indices, index_bytes, ?extent,
+                position = format_args!("{position:#010x}"),
+                before = format_args!("{before:#06x}"), after = format_args!("{after:#06x}"),
+                "metal checked the requested packed clothing extent");
+        }
+    }
+
     pub(super) fn material_textures(&self, layout: MaterialLayout) -> Option<MaterialTextures> {
         // The second dword of b500 is a byte offset into the material index
         // buffer in graphics root table 0. The selected words become heap
@@ -177,5 +219,32 @@ impl Recording {
                 material_buffer = material.buffer, material_offset = material.offset, setting = name,
                 "metal material textures prepared for the draw");
         }
+    }
+}
+
+fn packed_clothing_extent(vertex: u64, indices: u64, index_bytes: u64, position: u32) -> Option<u64> {
+    let offset = indices.checked_sub(vertex)?;
+    let total = offset.checked_add(index_bytes)?;
+    let stride = (position >> 3) & 60;
+    let first = u64::from((position >> 7) & 0x01ff_fffc);
+    (vertex != 0 && index_bytes != 0 && stride >= 8 && first + 8 <= offset
+        && total <= 4 << 20 && (vertex & 0xffff) + total > 1 << 16)
+        .then_some(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::packed_clothing_extent;
+
+    #[test]
+    fn identifies_a_packed_clothing_range_from_its_positions_and_indices() {
+        let vertex = 0x2_0000;
+        let position = (512 << 7) | (20 << 3);
+        assert_eq!(packed_clothing_extent(vertex, vertex + 0x22_000, 0x3400, position), Some(0x25_400));
+        assert_eq!(packed_clothing_extent(vertex, vertex + 128, 0x3_0000, position), None);
+        assert_eq!(packed_clothing_extent(vertex, vertex + 0x22_000, 0, position), None);
+        assert_eq!(packed_clothing_extent(vertex, vertex + 0x22_000, 0x3400, 0), None);
+        assert_eq!(packed_clothing_extent(vertex, vertex - 128, 0x3_0000, position), None);
+        assert_eq!(packed_clothing_extent(vertex, vertex + 0x40_0000, 0x3400, position), None);
     }
 }

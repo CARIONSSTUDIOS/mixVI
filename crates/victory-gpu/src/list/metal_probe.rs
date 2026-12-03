@@ -848,41 +848,54 @@ impl Recording {
         }) else { return };
         let Some(material) = self.material_textures(layout) else { return };
         let Some((_, _, _, heap)) = self.heap_spans[0] else { return };
-        let index = material.indices[0];
-        let Some(texture) = heap.tex_at(index) else { return };
         static SEEN: Mutex<BTreeSet<(&'static str, crate::metal::Handle)>> = Mutex::new(BTreeSet::new());
         let kind = if matches!(layout.kind, "head" | "head-packed") { "head" } else { layout.kind };
-        {
+        let (texture_count, limit): (usize, usize) = match kind {
+            "eye" | "eye-decal" => (layout.words.len(), 10),
+            _ if materials.is_empty() => (1, 12),
+            _ => (1, 5),
+        };
+        let textures: Vec<_> = {
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-            let limit = if materials.is_empty() { 12 } else { 5 };
-            if seen.len() >= 24 || seen.iter().filter(|(name, _)| *name == kind).count() >= limit
-                || !seen.insert((kind, texture.handle))
-            {
-                return;
-            }
+            let available = limit.saturating_sub(seen.iter().filter(|(name, _)| *name == kind).count())
+                .min(24usize.saturating_sub(seen.len()));
+            material.indices[..texture_count].iter().copied()
+                .filter_map(|index| heap.tex_at(index).map(|texture| (index, texture)))
+                .filter(|(_, texture)| seen.insert((kind, texture.handle)))
+                .take(available)
+                .collect()
+        };
+        if textures.is_empty() {
+            return;
         }
-        tracing::info!(frame, shader = %shader.hash, kind, index, material_offset = material.offset,
-            handle = texture.handle, memory = texture.memory, first_mip = texture.first_mip(),
-            "metal deferred material texture readback");
         self.end_pass();
         let stage = format!("{kind}-material");
-        self.probe_material_binding(frame, &stage, &material, layout.words, heap);
-        for level in 0..texture.mips.min(2) {
-            let name = format!("{index}-mip{level}");
-            self.probe_post_image(frame, &stage, &name, texture.clone(), level);
-            if !crate::metal::format::compressed(texture.format) {
-                continue;
-            }
-            let Some((element, block)) = crate::resource::element(texture.console_format) else { continue };
-            let [w, h] = [texture.width, texture.height].map(|n| (n >> level).max(1));
-            let row = (u64::from(w).div_ceil(block) * element).next_multiple_of(256);
-            if let (Some(folder), Some(bytes)) = (post_folder(), texture.probe_console_mip(level, row as usize)) {
-                let path = folder.join(format!(
-                    "post-{stage}-{name}-console-frame{frame}-w{w}-h{h}-f{}-row{row}.bin",
-                    texture.format,
-                ));
-                if let Err(error) = std::fs::write(path, bytes) {
-                    tracing::warn!(%error, "metal head material console capture failed");
+        static BINDINGS: Mutex<BTreeSet<(&str, u32)>> = Mutex::new(BTreeSet::new());
+        let first_binding = BINDINGS.lock().unwrap_or_else(|e| e.into_inner()).insert((kind, material.indices[0]));
+        if first_binding {
+            self.probe_material_binding(frame, &stage, &material, layout.words, heap);
+        }
+        for (index, texture) in textures {
+            tracing::info!(frame, shader = %shader.hash, kind, index, material_offset = material.offset,
+                handle = texture.handle, memory = texture.memory, first_mip = texture.first_mip(),
+                "metal deferred material texture readback");
+            for level in 0..texture.mips.min(2) {
+                let name = format!("{index}-mip{level}");
+                self.probe_post_image(frame, &stage, &name, texture.clone(), level);
+                if !crate::metal::format::compressed(texture.format) {
+                    continue;
+                }
+                let Some((element, block)) = crate::resource::element(texture.console_format) else { continue };
+                let [w, h] = [texture.width, texture.height].map(|n| (n >> level).max(1));
+                let row = (u64::from(w).div_ceil(block) * element).next_multiple_of(256);
+                if let (Some(folder), Some(bytes)) = (post_folder(), texture.probe_console_mip(level, row as usize)) {
+                    let path = folder.join(format!(
+                        "post-{stage}-{name}-console-frame{frame}-w{w}-h{h}-f{}-row{row}.bin",
+                        texture.format,
+                    ));
+                    if let Err(error) = std::fs::write(path, bytes) {
+                        tracing::warn!(%error, "metal material console capture failed");
+                    }
                 }
             }
         }

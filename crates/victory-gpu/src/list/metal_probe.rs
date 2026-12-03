@@ -2322,11 +2322,20 @@ impl Recording {
             let stage = "emissive-layer-source";
             self.probe_material_binding(frame, stage, &material, layout, heap, index);
             self.probe_post_constants(frame, &format!("{stage}-uv-{index}"), 0, (2, 0));
-            if let Some((address, len)) = self.probe_graphics_buffer_range(0, 328)
-                && len >= 8
-                && let Some(folder) = post_folder()
-            {
-                self.probe_buffer_snapshot(address, 8, folder.join(format!("buffer-{stage}-scale-{index}-frame{frame}.bin")));
+            if let Some(folder) = post_folder() {
+                // The display sample uses a scene blend factor and the
+                // packed export uses a separate brightness scale.
+                for (word, offset, bytes, name) in [
+                    (328, 0, 8, "scale"),
+                    (440, 0x628, 4, "blend"),
+                ] {
+                    if let Some((address, len)) = self.probe_graphics_buffer_range(0, word)
+                        && offset + bytes <= len
+                        && let Some(start) = address.checked_add(offset)
+                    {
+                        self.probe_buffer_snapshot(start, bytes, folder.join(format!("buffer-{stage}-{name}-{index}-frame{frame}.bin")));
+                    }
+                }
             }
             self.probe_post_image(frame, "emissive-layer-source", &index.to_string(), texture, 0);
             return;

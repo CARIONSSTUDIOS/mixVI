@@ -418,6 +418,8 @@ For a comparison tied to the app texture, set `VICTORY_METAL_ARM_EMISSIVE_EXTENT
 
 The material trigger worked in `phone-emissive-mrt-0-20261204-003115-716201`: it requested frames 1816 and 1824 while the app texture was bound. The phone's red header appeared in both native composites with preparation off. The GPU record pointed at the expected texture, and the sampled scale was 1/256 in both readable frames, the same as in the earlier black-source pair. Median decoded emissive luminance was 0.04664 and 0.04328. A value of 1/256 therefore does not by itself explain the dark app. Earlier frame 1779 had a valid app source and correct descriptor, but its scale was unrecorded. A repeat of that failure with the automatic trigger can compare the complete bindings. The base profile and effect switches remain at their prior defaults.
 
+The next two automatic replays kept the experiment off. The hardware did not bind the 736×1280 texture within the first bounded run's capture window, so there is no app comparison from `phone-emissive-mrt-0-20261204-003623-864340`. The second, `phone-emissive-mrt-0-20261204-003854-364980`, captured a readable app in frames 1791 and 1799. The draw's scene blend input from graphics table 0, dword 440, at byte offset 0x628 was 1.0 in both. The export multiplier was approximately 0.003968 and 0.004076, respectively. These are control values for the next blank frame with the live texture. Both captures used the same mesh and pixel shader pair as the earlier blank app. The probe read the blend factor from GPU-visible memory.
+
 
 ### Prison models and the opening clock
 

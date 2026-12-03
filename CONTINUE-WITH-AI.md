@@ -39,6 +39,50 @@ Review licenses and provenance before carrying code over. Keep the README clear 
 - The native launcher enables the spatial MetalFX pass in `tools/macos/metal-bridge.sh` through `VICTORY_METALFX=spatial`, `VICTORY_METALFX_OUTPUT=1920x1080`, and `VICTORY_METALFX_TRACE=1`.
 - Native Metal launcher setup: set `VICTORY_GPU=metal` to auto-load the x86_64 bridge, Apple's converter, and `~/Library/Caches/MIXVI/Radicle`. On Macs below 32 GiB, the launcher now defaults to 600p internal rendering, 1280x720 title output, MetalFX spatial at 1920x1080, and a 25% speculative full-resolution texture share. Actual sampled textures remain eligible for full resolution; the share limits copies made before a draw samples them. Explicit environment overrides still win. The 8 GiB detiled-texture cache is on the internal SSD and can reduce repeated CPU detiling, but active GPU textures still occupy unified memory.
 
+### Repeat the bounded native-light test
+
+Use a warm native Metal pipeline archive and the user's external Xbox executable. This profile runs the title lighting, uses the verified material refreshes, and keeps the disk texture cache off for comparisons. The launcher handles Rosetta and the 600p-to-1080p output. The two experimental switches at the end select the texture-read and memory comparisons.
+
+```sh
+export GAME_EXE="/Volumes/KINGSTON/GTAXbox.v1.0.2.1/game_scarlett_master.exe"
+export VICTORY_GPU=metal VICTORY_AMBIENT=0 VICTORY_ALPHA_LIGHT=1 VICTORY_RAY_SKIP=0
+export VICTORY_BVH_BUILDER=1 VICTORY_BVH_MISS=0 VICTORY_METAL_WAVE32_MASK_JOINS=1
+export VICTORY_HOST_PADS=0 VICTORY_PAD_REARM=0 VICTORY_EXPOSURE_REALTIME=1
+export VICTORY_METAL_KEEP_LINEAR_PARENTS=1 VICTORY_METAL_RECOVER_PAGE_MISSES=1
+export VICTORY_METAL_SCALED_MIP_COPIES=1 VICTORY_METAL_FULL_BAKE_COPIES=1
+export VICTORY_METAL_TEXCACHE=0 VICTORY_METAL_BAKE_SOURCES=0 VICTORY_METAL_COPY_MIPS=0
+export VICTORY_METAL_REPORTED_TEXTURE_WRITES=1 VICTORY_METAL_SPARSE_TEXTURE_SUM=1
+export VICTORY_METAL_ZERO_UNINITIALIZED_MIPS=1 VICTORY_METAL_WRAP_IDLE_FRAMES=64
+export VICTORY_METAL_STALL_DIAGNOSTICS=1 VICTORY_METAL_STATS=1
+export VICTORY_METAL_MERGE_TEXTURE_UPLOAD_READS=1 VICTORY_METAL_TRIM_IDLE_SPANS=1
+
+python3 - "$GAME_EXE" <<'PYCODE' > /tmp/mixvi-native-test.log 2>&1
+import os
+import signal
+import subprocess
+import sys
+
+run = subprocess.Popen(
+    ["tools/macos/play-main-mac.sh", sys.argv[1], "--console", "series-s"],
+    start_new_session=True,
+)
+try:
+    sys.exit(run.wait(timeout=970))
+except subprocess.TimeoutExpired:
+    print("Bounded replay finished on its wall-clock timer.", flush=True)
+finally:
+    if run.poll() is None:
+        os.killpg(run.pid, signal.SIGTERM)
+        try:
+            run.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            os.killpg(run.pid, signal.SIGKILL)
+            run.wait(timeout=5)
+PYCODE
+```
+
+Set both experimental switches to `0` for the comparison profile and change one at a time. Record the full tested intervals and compare similar scenes. For requested lighting readbacks, enable `VICTORY_METAL_TRACE_LIGHT_RESOLVE=1`, set `VICTORY_METAL_TRACE_IRRADIANCE=1` and `VICTORY_METAL_TRACE_HDR=0`, and select an external `VICTORY_METAL_POST_PROBE_DIR` as well as `VICTORY_METAL_PROBE_DIR`. Use `VICTORY_METAL_PROBE_FRAME=request` and create `capture-next-frame` in the host probe directory when the character is in view. Keep readbacks outside Git.
+
 ## Working rules
 
 - Nothing from the game goes into Git: executables, shaders, textures, keys, dumps, or screenshots.

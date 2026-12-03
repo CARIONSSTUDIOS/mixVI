@@ -709,9 +709,9 @@ pub const ROOT_UAV_VIEW: u32 = 3;
 /// address's byte offset in the view [`ROOT_SRV_VIEW`] or [`ROOT_UAV_VIEW`]
 /// names.
 pub const ROOT_VIEW_OFFSET: u32 = 4;
-/// Host-only root UAV for a bounded checkerboard shadow sampling trace.
+/// Host-only root UAV for a bounded checkerboard shadow trace.
 pub const SHADOW_SAMPLE_UAV: u8 = 253;
-pub const SHADOW_SAMPLE_RECORDS: u32 = 65_536;
+pub const SHADOW_SAMPLE_RECORDS: u32 = 131_072;
 pub const SHADOW_SAMPLE_RECORD_BYTES: u32 = 32;
 pub const SHADOW_SAMPLE_HEADER_BYTES: u32 = 16;
 /// `RootType::Other` code of a user-data dword the host fills at a dispatch
@@ -947,7 +947,7 @@ pub struct Options {
     pub wave32_mask_joins: bool,
     /// Keep a 32-thread wave32 compute group converged while emulating EXEC.
     pub wave32_lockstep: bool,
-    /// Record bindless comparison samples from selected checkerboard groups.
+    /// Record bindless comparison samples and adaptive decisions from selected checkerboard groups.
     pub shadow_sample_trace: bool,
     /// The dword at this byte of a constant buffer in a descriptor table,
     /// read by a scalar buffer load at a constant offset, is the host's

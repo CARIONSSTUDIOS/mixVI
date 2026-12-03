@@ -4369,6 +4369,9 @@ impl<'a> Lower<'a> {
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
+        if self.x.mac.shadow_sample_trace {
+            self.trace_shadow_checkpoint(inst, b, i);
+        }
         match r {
             Ok(()) => Ok(()),
             Err(why) if effect => Err(unsupported(offset, why)),
@@ -7564,7 +7567,13 @@ impl<'a> Lower<'a> {
                 }
                 let (a, bb) = (s(self, 0)?, s(self, 1)?);
                 let r = self.s.m.select(c, cond, bb, a);
-                int(self, r)
+                int(self, r)?;
+                if self.x.mac.shadow_sample_trace && inst.machine.offset == 0x661c {
+                    let keep = self.s.m.cast(self.cur, Cast::ZExt, cond, self.s.t.i32);
+                    let zero = self.s.m.i32(0);
+                    self.trace_shadow_checkpoint_words(inst, [a, bb, keep, r, zero], guard);
+                }
+                Ok(())
             }
             "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32"
             | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => {
@@ -10371,15 +10380,60 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         if let Some((index, values)) = shadow_sample {
-            self.trace_shadow_sample(inst.machine.offset, index, values, guard);
+            let words = values.map(|f| self.as_int(f));
+            self.trace_shadow_words(inst.machine.offset, index, words, guard);
         }
         Ok(())
     }
 
-    /// Save the actual values consumed by the comparison, preserving the
-    /// title's sample and its return. One group per grid cell keeps the
-    /// capture small while retaining every lane of the selected groups.
-    fn trace_shadow_sample(&mut self, site: usize, index: V, values: [V; 5], guard: Option<V>) {
+    /// Log the two adaptive gates, the threshold operands and the value
+    /// after convergence. The select itself logs its exact operands and bit
+    /// while lowering the instruction, before register liveness changes.
+    fn trace_shadow_checkpoint(&mut self, inst: &Inst, b: usize, i: usize) {
+        let site = inst.machine.offset;
+        let name = inst.name();
+        if !matches!((site, name),
+            (0x5a38 | 0x64c8, "s_and_saveexec_b32")
+            | (0x64b8, "v_cmp_le_f32")
+            | (0x663c, "v_sub_f32")
+        ) {
+            return;
+        }
+        let zero = self.s.m.i32(0);
+        let from_register = |lower: &mut Self, reg| {
+            lower.i32_of(inst.read(reg).ok_or("missing shadow trace input")?)
+        };
+        let (payload, guard) = if name == "s_and_saveexec_b32" {
+            let input = if site == 0x5a38 { 16 } else { 21 };
+            let bit = |lower: &mut Self, code| {
+                let val = inst.read(Reg::S(code)).ok_or("missing shadow trace mask")?;
+                let &mask = lower.x.st.masks.get(&val).or_else(|| lower.x.st.other.get(&val))
+                    .ok_or("untracked shadow trace mask")?;
+                lower.boolean(mask, lower.cur)
+            };
+            let (Ok(take), Ok(active)) = (bit(self, input), bit(self, EXEC)) else { return };
+            let take = self.s.m.cast(self.cur, Cast::ZExt, take, self.s.t.i32);
+            ([take, zero, zero, zero, zero], Some(active))
+        } else {
+            let ((a, b_reg), result) = if site == 0x64b8 { ((41, 49), None) } else { ((39, 40), Some(46)) };
+            let (Ok(a), Ok(b_value), Ok(guard)) = (from_register(self, Reg::V(a)),
+                from_register(self, Reg::V(b_reg)), self.guard(b, i)) else { return };
+            let value = result.and_then(|reg| self.i32_of(inst.write(Reg::V(reg))?).ok()).unwrap_or(zero);
+            ([a, b_value, value, zero, zero], guard)
+        };
+        self.trace_shadow_checkpoint_words(inst, payload, guard);
+    }
+
+    fn trace_shadow_checkpoint_words(&mut self, inst: &Inst, words: [V; 5], guard: Option<V>) {
+        // The resource index is absent at these sites. The reserved value
+        // separates their raw dwords from a comparison's five floats.
+        let checkpoint = self.s.m.i32(u32::MAX);
+        self.trace_shadow_words(inst.machine.offset, checkpoint, words, guard);
+    }
+
+    /// One group per grid cell keeps the capture small while retaining all
+    /// lanes of each selected group. One counter orders events within a lane.
+    fn trace_shadow_words(&mut self, site: usize, index: V, words: [V; 5], guard: Option<V>) {
         use super::{SHADOW_SAMPLE_HEADER_BYTES, SHADOW_SAMPLE_RECORD_BYTES, SHADOW_SAMPLE_RECORDS, SHADOW_SAMPLE_UAV};
         let Val::I32(x) = self.compute_id("groupId.i32", 94, 0) else { return };
         let Val::I32(y) = self.compute_id("groupId.i32", 94, 1) else { return };
@@ -10407,12 +10461,12 @@ impl<'a> Lower<'a> {
         let xy = self.s.m.bin(c, Bin::Or, x, y);
         let pixel = self.s.m.bin(c, Bin::Or, xy, lane);
         let site = self.s.m.i32(site as u32);
-        let [u, v, slice, reference, value] = values.map(|f| self.as_int(f));
+        let [first, second, third, fourth, fifth] = words;
         let stride = self.s.m.i32(SHADOW_SAMPLE_RECORD_BYTES);
         let base = self.s.m.bin(c, Bin::Mul, record, stride);
         let mask = self.s.m.i8(0xF);
         let align = self.s.m.i32(4);
-        for (offset, words) in [[pixel, site, index, u], [v, slice, reference, value]].into_iter().enumerate() {
+        for (offset, words) in [[pixel, site, index, first], [second, third, fourth, fifth]].into_iter().enumerate() {
             let offset = self.s.m.i32(SHADOW_SAMPLE_HEADER_BYTES + 16 * offset as u32);
             let at = self.s.m.bin(c, Bin::Add, base, offset);
             let [a, b, d, e] = words;

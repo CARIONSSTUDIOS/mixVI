@@ -58,26 +58,15 @@ pub(super) struct PackedClothingViews {
     pub(super) vertex: u64,
     pub(super) indices: u64,
     pub(super) index_bytes: u64,
-    multi_uv: bool,
 }
 
 impl Recording {
-    pub(super) fn packed_clothing_views(
-        &self,
-        pipeline: &crate::pipeline::metal::MetalPipeline,
-    ) -> Option<PackedClothingViews> {
-        let (mesh, _) = pipeline.stages.iter().find(|(_, stage)|
-            *stage == victory_shader::emit::root::Visibility::Mesh)?;
-        let multi_uv = match mesh.hash.as_str() {
-            "093c64546c55554e" => true,
-            "41b1fbed3ee9b8ff" => false,
-            _ => return None,
-        };
+    pub(super) fn packed_clothing_views(&self) -> Option<PackedClothingViews> {
         let Root::View(vertex) = *self.roots[0].get(3)? else { return None };
         let Root::Table(table) = *self.roots[0].get(1)? else { return None };
         let view = crate::descriptor::view(table.checked_add(24 * 4)?)?;
         let (indices, index_bytes) = crate::descriptor::host::buffer_range(&view)?;
-        Some(PackedClothingViews { vertex, indices, index_bytes, multi_uv })
+        Some(PackedClothingViews { vertex, indices, index_bytes })
     }
 
     /// The packed mesh shader derives its UV and color addresses from a
@@ -96,7 +85,14 @@ impl Recording {
         if !whole_extent && !uv_pages {
             return;
         }
-        let Some(PackedClothingViews { vertex, indices, index_bytes, multi_uv }) = self.packed_clothing_views(pipeline) else { return };
+        let Some((mesh, _)) = pipeline.stages.iter().find(|(_, stage)|
+            *stage == victory_shader::emit::root::Visibility::Mesh) else { return };
+        let multi_uv = match mesh.hash.as_str() {
+            "093c64546c55554e" => true,
+            "41b1fbed3ee9b8ff" => false,
+            _ => return,
+        };
+        let Some(PackedClothingViews { vertex, indices, index_bytes }) = self.packed_clothing_views() else { return };
         let uv_pages = uv_pages && multi_uv && (indices >> PAGE_SHIFT).saturating_sub(vertex >> PAGE_SHIFT) > 1;
         if !whole_extent && !uv_pages {
             return;

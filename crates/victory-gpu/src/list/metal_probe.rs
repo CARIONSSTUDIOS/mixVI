@@ -1203,14 +1203,19 @@ impl Recording {
         {
             return;
         }
-        let Some(views) = self.packed_clothing_views(pipeline) else { return };
+        let Some((mesh, _)) = pipeline.stages.iter().find(|(_, stage)| *stage == Visibility::Mesh) else { return };
+        let hash = mesh.hash.as_str();
+        if !matches!(hash, "093c64546c55554e" | "41b1fbed3ee9b8ff" | "0d9099a35c000feb" | "ef5409053e14aa82") {
+            return;
+        }
+        let Some(views) = self.packed_clothing_views() else { return };
         for (name, address, bytes) in [("positions", views.vertex, 128), ("indices", views.indices, views.index_bytes)] {
             if !(1..=256 * 1024).contains(&bytes) {
                 continue;
             }
             let path = folder.join(format!("packed-{stage}-{name}-frame{frame}-n{bytes}.bin"));
             let captured = self.probe_buffer_snapshot(address, bytes, path);
-            tracing::info!(frame, stage, name, address, bytes, captured, "metal captured packed clothing input");
+            tracing::info!(frame, stage, mesh = hash, name, address, bytes, captured, "metal captured packed clothing input");
         }
     }
 

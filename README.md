@@ -74,6 +74,8 @@ At the prison gate, a paired capture found four washed-out pixels with zero base
 
 The read-only feedback experiment restored more geometry at the gate. One capture had valid depth across the frame, with Lucia’s face still missing. After prebuilding 27,132 native Metal pipeline states, a clean-checkout replay reached the gate at a 9.91 FPS scene median. Metal reported 12 out-of-memory command-buffer errors during the replay. The read-only feedback mode remains opt-in.
 
+A later replay left CPU-only commits lazy and reduced peak Metal allocation from 13,357 to 12,280 MiB. Metal still ran out of memory during the diner transition. The replay recovered, showed Lucia’s face in the cell and at the gate, and ended on its test timer. Gate captures confirmed the two foreground faces wrote color and depth. Sampled secondary head textures still differed from their backing data, and the guard stayed very dark in the final image.
+
 A diner capture verified that three packed indirect-light inputs shared their GPU-written textures and contained lighting data. The same frame had a populated local-light tile list. This result applies to the sampled tiled lighting draw.
 
 The prologue also generated compressed textures whose cached copies lacked their highest-resolution mip levels. With `VICTORY_METAL_SCALED_MIP_COPIES=1` and `VICTORY_METAL_FULL_BAKE_COPIES=1`, a reduced 1024×1024 BC3 destination was rebuilt before the first write. The Metal stream then submitted all 11 levels, and the bounded run reported zero GPU errors. Both switches remain opt-in while the effect on the rendered scene is checked.

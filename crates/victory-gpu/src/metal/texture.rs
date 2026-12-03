@@ -177,7 +177,7 @@ pub(crate) struct MetalTexture {
     /// The write watch on its memory, attached lazily while viewed (detached
     /// when `live_slots == 0` or `gpu_written` so dead textures leave `GUARDS`).
     tracked: Mutex<Option<crate::watch::Tracked>>,
-    /// `0` = unattached, `1` = attached to write watch, `2` = untracked memory.
+    /// `0` = unattached, `1` = guarded, `2` = untracked, `3` = explicit reports only.
     tracked_state: AtomicU8,
     /// Dense dirty bit in `crate::watch` (`u32::MAX` if none).
     tracked_bit: AtomicU32,
@@ -1380,6 +1380,7 @@ struct DirtyWork {
 /// frame, in turn.
 const CHECKS_PER_FRAME: usize = 16;
 static NEXT_CHECK: AtomicU64 = AtomicU64::new(0);
+const REPORTED_TRACKING: u8 = 3;
 
 /// Records into `stream` the uploads viewed textures need in frame `frame`:
 /// every currently-bound texture never tried, every one the write watch saw
@@ -1477,7 +1478,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                     if !t.listed.swap(true, Ordering::AcqRel) {
                         viewed.push(t);
                     }
-                } else if t.tracked_state.load(Ordering::Relaxed) == 1 {
+                } else if matches!(t.tracked_state.load(Ordering::Relaxed), 1 | REPORTED_TRACKING) {
                     detach.push(t);
                 }
                 continue;
@@ -1488,13 +1489,16 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             }
             let t = &viewed[i];
             let tried = t.tried.load(Ordering::Relaxed) && !t.needs_mip_upload.load(Ordering::Acquire);
-            match t.tracked_state.load(Ordering::Relaxed) {
+            let tracking = t.tracked_state.load(Ordering::Relaxed);
+            match tracking {
                 0 => out.push(t.clone()),
-                1 => {
+                1 | REPORTED_TRACKING => {
                     let bit = t.tracked_bit.load(Ordering::Relaxed);
                     let clean = bit != u32::MAX && crate::watch::clean_bit(Some(bit));
-                    if !tried || (!clean && frame >= t.next_dirty_check.load(Ordering::Relaxed)) {
+                    if !tried || (!clean && (tracking == REPORTED_TRACKING || frame >= t.next_dirty_check.load(Ordering::Relaxed))) {
                         out.push(t.clone());
+                    } else if clean && tracking == REPORTED_TRACKING {
+                        untracked_indices.push(i);
                     }
                 }
                 _ => {
@@ -2760,6 +2764,8 @@ impl MetalTexture {
         let actual_hash = hash_bytes(&tiled[start..end]);
         tracing::info!(memory = self.memory, mip, swizzle = layout.desc.swizzle.0,
             tiled_offset = start, tiled_bytes = end - start, ?tracked_hash, actual_hash,
+            tracking = self.tracked_state.load(Ordering::Relaxed),
+            checked_frame = self.checked.load(Ordering::Relaxed),
             gpu_written = self.gpu_written.load(Ordering::Relaxed),
             written_frame = self.written.load(Ordering::Relaxed),
             "metal texture console bytes sampled for comparison");
@@ -3464,7 +3470,7 @@ impl MetalTexture {
 
     fn ensure_tracked(&self) -> bool {
         match self.tracked_state.load(Ordering::Acquire) {
-            1 => return true,
+            1 | REPORTED_TRACKING => return true,
             2 => return false,
             _ => {}
         }
@@ -3473,20 +3479,32 @@ impl MetalTexture {
             return false;
         };
         let (start, end) = self.track_range(layout.size as usize);
-        let made = crate::watch::track(start, end.saturating_sub(start), true)
-            .filter(|t| t.untracked(start, end).is_empty());
+        static REPORTS: OnceLock<bool> = OnceLock::new();
+        let reported = *REPORTS.get_or_init(|| {
+            let active = crate::switch::on("VICTORY_METAL_REPORTED_TEXTURE_WRITES") && !crate::watch::fault_tracking();
+            if active {
+                tracing::info!("VICTORY_METAL_REPORTED_TEXTURE_WRITES=1: consume streamed texture reports without guarding pages");
+            }
+            active
+        });
+        let len = end.saturating_sub(start);
+        let made = if reported {
+            crate::watch::track_reported_texture(start, len)
+        } else {
+            crate::watch::track(start, len, true)
+        }.filter(|t| t.untracked(start, end).is_empty());
         let mut g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
         if self.tracked_state.load(Ordering::Relaxed) != 0 {
             let st = self.tracked_state.load(Ordering::Relaxed);
             drop(g);
             drop(made);
-            return st == 1;
+            return matches!(st, 1 | REPORTED_TRACKING);
         }
         match made {
             Some(t) => {
                 self.tracked_bit.store(t.bit().unwrap_or(u32::MAX), Ordering::Relaxed);
                 *g = Some(t);
-                self.tracked_state.store(1, Ordering::Release);
+                self.tracked_state.store(if reported { REPORTED_TRACKING } else { 1 }, Ordering::Release);
                 true
             }
             None => {
@@ -3502,7 +3520,7 @@ impl MetalTexture {
         let old = {
             let mut g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
             self.tracked_bit.store(u32::MAX, Ordering::Relaxed);
-            if self.tracked_state.load(Ordering::Relaxed) == 1 {
+            if matches!(self.tracked_state.load(Ordering::Relaxed), 1 | REPORTED_TRACKING) {
                 self.tracked_state.store(0, Ordering::Release);
             }
             g.take()
@@ -3591,19 +3609,25 @@ impl MetalTexture {
         if slices.saturating_mul(mips) == 0 {
             return None;
         }
-        let is_tracked = self.ensure_tracked();
         let (track_start, track_end) = self.track_range(len);
-        let (copy, zero, sum) = if is_tracked {
+        let mut watched_work = None;
+        if self.ensure_tracked() {
+            let reported = self.tracked_state.load(Ordering::Acquire) == REPORTED_TRACKING;
             let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
             let Some(t) = g.as_ref() else { return None };
-            if tried && !mip_needed && t.clean() {
+            if !tried || mip_needed || !t.clean() {
+                let (copy, zero) = t.take_split(track_start, track_end);
+                if copy.is_empty() && zero.is_empty() && !mip_needed && (tried || reported) {
+                    return None;
+                }
+                watched_work = Some((copy, zero, 0));
+            } else if !reported {
                 return None;
             }
-            let (copy, zero) = t.take_split(track_start, track_end);
-            if tried && !mip_needed && copy.is_empty() && zero.is_empty() {
-                return None;
-            }
-            (copy, zero, 0)
+        }
+        let is_tracked = watched_work.is_some();
+        let (copy, zero, sum) = if let Some(work) = watched_work {
+            work
         } else {
             static SPARSE: OnceLock<bool> = OnceLock::new();
             let sparse = *SPARSE.get_or_init(|| crate::switch::on("VICTORY_METAL_SPARSE_TEXTURE_SUM"));

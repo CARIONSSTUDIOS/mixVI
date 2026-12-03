@@ -206,7 +206,7 @@ struct Named {
 /// One block's pages past the null block: who holds each, and how many
 /// buffers and windows cover it.
 struct Block {
-    /// 0 none, else (wrap id + 1) | the bytes of the page it holds << 32.
+    /// 0 none, else (wrap id + 1), the expired-window bit, and bytes held << 32.
     owner: Box<[u64]>,
     covered: Box<[u32]>,
 }
@@ -217,6 +217,9 @@ struct Window {
     len: u64,
     last: u64,
 }
+
+const EXPIRED_WINDOW: u64 = 1 << 31;
+const OWNER_ID: u64 = EXPIRED_WINDOW - 1;
 
 /// Which wrap holds each page, the same for every table.
 struct Owners {
@@ -369,8 +372,25 @@ impl Owners {
         if word == 0 || !self.covered(entry) {
             return None;
         }
-        let id = (word & 0xffff_ffff) as u32 - 1;
+        let id = (word & OWNER_ID) as u32 - 1;
         self.ids[id as usize].map(|n| (id, n.va))
+    }
+
+    fn can_recover(&self, entry: usize) -> bool {
+        self.covered(entry) || self.owner(entry) & EXPIRED_WINDOW != 0
+    }
+
+    fn expire_window(&mut self, start: u64, len: u64, retain_authorization: bool) {
+        if retain_authorization {
+            for (page, _) in pages(start, len) {
+                let Some(entry) = self.entry(page, false) else { continue };
+                if self.named(entry).is_some() {
+                    self.blocks[entry / BLOCK - 1].owner[entry % BLOCK] |= EXPIRED_WINDOW;
+                }
+            }
+        }
+        self.windows.remove(&start);
+        self.cover(start, len, -1);
     }
 
     fn own(&mut self, entry: usize, owner: Option<(u32, u32)>) {
@@ -529,8 +549,7 @@ pub(crate) fn age(frame: u64, idle: u64) -> usize {
             }
             continue;
         }
-        o.windows.remove(&start);
-        o.cover(start, len, -1);
+        o.expire_window(start, len, recover_page_misses());
         UNNAMED.fetch_add(len, Ordering::Relaxed);
         dropped += 1;
     }
@@ -591,7 +610,7 @@ pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Optio
     };
     for (page, _) in pages(va, len) {
         let Some(entry) = o.entry(page, false) else { continue };
-        if o.owner(entry) & 0xffff_ffff == u64::from(id + 1) {
+        if o.owner(entry) & OWNER_ID == u64::from(id + 1) {
             let start = page << PAGE_SHIFT;
             let next = best(start, start + (1 << PAGE_SHIFT)).filter(|(other, _)| o.ids.get(*other as usize).is_some_and(Option::is_some));
             o.own(entry, next);
@@ -699,25 +718,43 @@ pub(crate) fn bitmap() -> Option<u64> {
 /// Highest completed Metal submission serial already drained from [`BITMAP_BUF`].
 static LAST_DRAINED_SERIAL: AtomicU64 = AtomicU64::new(0);
 
-/// Drains every 64 KiB page marked in [`BITMAP_BUF`] by GPU shaders writing
-/// through the title-memory page table and notifies `crate::watch` so tracked
-/// textures and descriptor heaps over those pages refresh.
+fn recover_page_misses() -> bool {
+    static RECOVER: OnceLock<bool> = OnceLock::new();
+    *RECOVER.get_or_init(|| crate::switch::on("VICTORY_METAL_RECOVER_PAGE_MISSES"))
+}
+
+/// Drains GPU page marks. Optional miss handling restores requested pages
+/// that a title resource or explicit GPU address previously made accessible.
 pub(crate) fn drain_bitmap() -> u64 {
+    drain_bitmap_inner(recover_page_misses())
+}
+
+fn drain_bitmap_inner(recover: bool) -> u64 {
     let Some(Some(b)) = BITMAP_BUF.get() else { return 0 };
     let done = super::metal().map_or(0, |m| m.completed());
     if done != 0 && done == LAST_DRAINED_SERIAL.load(Ordering::Acquire) {
         return 0;
     }
+    const WORDS_PER_BLOCK: usize = BLOCK / 64;
     let n_blocks = BLOCK_COUNT.load(Ordering::Acquire).min(CAPACITY);
     if n_blocks == 0 {
         return 0;
     }
-    const WORDS_PER_BLOCK: usize = BLOCK / 64;
     let total_words = (n_blocks + 1) * WORDS_PER_BLOCK;
     // SAFETY: `b.at` holds `BITMAP_BYTES` bytes of shared memory (`>= (CAPACITY+1)*BLOCK/8`),
     // 64 KiB aligned; `AtomicU64` shares the layout of `u64`.
     let words = unsafe { std::slice::from_raw_parts(b.at.cast::<AtomicU64>(), total_words) };
     let mut marked = 0u64;
+    let mut misses = Vec::new();
+    let mut writes = Vec::new();
+    let mut note_write = |from, to| {
+        if recover {
+            writes.push((from, to));
+        } else {
+            crate::watch::notify_written(from, to - from);
+        }
+    };
+    let current_owners = recover.then(owners);
     for blk in 1..=n_blocks {
         let region = u64::from(BLOCK_REGION[blk].load(Ordering::Acquire)) << 28;
         let base_word = blk * WORDS_PER_BLOCK;
@@ -726,7 +763,7 @@ pub(crate) fn drain_bitmap() -> u64 {
             let slot = &words[base_word + w];
             if slot.load(Ordering::Relaxed) == 0 {
                 if let Some((from, to)) = run.take() {
-                    crate::watch::notify_written(from, to - from);
+                    note_write(from, to);
                 }
                 continue;
             }
@@ -737,11 +774,17 @@ pub(crate) fn drain_bitmap() -> u64 {
                 let page = w * 64 + bit;
                 let from = (region | ((page as u64) << 16)) as usize;
                 let to = from + (1 << 16);
+                let entry = blk * BLOCK + page;
+                if current_owners.as_ref().is_some_and(|o| o.named(entry).is_none() && o.can_recover(entry)) {
+                    misses.push(from as u64);
+                }
+                // A page could have aged out after a successful GPU write.
+                // Preserve the watch notification even when it now needs repair.
                 marked += 1;
                 match run {
                     Some((r_from, r_to)) if r_to == from => run = Some((r_from, to)),
                     Some((r_from, r_to)) => {
-                        crate::watch::notify_written(r_from, r_to - r_from);
+                        note_write(r_from, r_to);
                         run = Some((from, to));
                     }
                     None => run = Some((from, to)),
@@ -749,13 +792,44 @@ pub(crate) fn drain_bitmap() -> u64 {
             }
         }
         if let Some((from, to)) = run.take() {
-            crate::watch::notify_written(from, to - from);
+            note_write(from, to);
+        }
+    }
+    drop(current_owners);
+    for (from, to) in writes {
+        crate::watch::notify_written(from, to - from);
+    }
+    let recovered = misses.iter().filter(|&&page| recover_missed_page(page)).count();
+    if recovered != 0 {
+        static RECOVERY_BATCH: AtomicU64 = AtomicU64::new(0);
+        let batch = RECOVERY_BATCH.fetch_add(1, Ordering::Relaxed);
+        if batch < 16 || batch % 64 == 0 {
+            tracing::info!(frame = crate::frame::current(), batch, missed = misses.len(), recovered,
+                "metal restored title pages requested by shaders");
         }
     }
     if done != 0 {
         LAST_DRAINED_SERIAL.store(done, Ordering::Release);
     }
     marked
+}
+
+fn recover_missed_page(address: u64) -> bool {
+    if address < WINDOW || super::memory::translate(address, 1).is_none() {
+        return false;
+    }
+    let frame = crate::frame::current();
+    let mut o = owners();
+    let Some(entry) = o.entry(address >> PAGE_SHIFT, false) else { return false };
+    if o.covered(entry) {
+        return o.named(entry).is_some();
+    }
+    if !o.can_recover(entry) {
+        return false;
+    }
+    o.windows.insert(address, Window { len: WINDOW, last: frame });
+    o.cover(address, WINDOW, 1);
+    o.named(entry).is_some()
 }
 
 /// The view writes every shader with view marks takes (`victory_shader::emit`,
@@ -913,6 +987,40 @@ mod tests {
         assert!(named(base + 0x1_0000), "a buffer's pages stay however old");
         buffer_released(base + 0x1_0000, 0x1_0000);
         // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_gpu_page_miss_recovers_a_live_title_page_without_naming_neighbors() {
+        let _held = pages_held();
+        let Some(_) = super::super::metal() else {
+            println!("SKIPPED page-miss recovery: no Metal bridge");
+            return;
+        };
+        let base = our_pages(2);
+        assert!((WINDOW..TOP - WINDOW).contains(&base));
+        super::super::memory::wrap(base as usize, 2 * WINDOW as usize);
+        name_holding(base, 1);
+        assert!(named_at(base));
+        owners().expire_window(base, WINDOW, true);
+        let entry = owners().entry(base >> PAGE_SHIFT, false).unwrap();
+        let neighbor = owners().entry((base + WINDOW) >> PAGE_SHIFT, false).unwrap();
+        assert!(owners().named(entry).is_none());
+        assert!(bitmap().is_some());
+        let b = BITMAP_BUF.get().and_then(Option::as_ref).unwrap();
+        for bit in [entry, neighbor] {
+            // SAFETY: this is the aligned bitmap word for an allocated entry.
+            let word = unsafe { &*b.at.cast::<AtomicU64>().add(bit / 64) };
+            word.fetch_or(1 << (bit % 64), Ordering::Release);
+        }
+        LAST_DRAINED_SERIAL.store(0, Ordering::Release);
+        assert_eq!(drain_bitmap_inner(true), 2);
+        assert!(named_at(base), "the missed page now has its native address");
+        assert!(!named_at(base + WINDOW), "the neighbor had no authorization");
+
+        owners().expire_window(base, WINDOW, false);
+        super::super::memory::unwrap(base as usize, 2 * WINDOW as usize);
+        // SAFETY: ours, the bridge no longer wraps the allocation.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 

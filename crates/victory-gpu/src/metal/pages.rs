@@ -301,6 +301,29 @@ fn is_page_covered(address: u64) -> bool {
     (bits[page >> 6].load(Ordering::Acquire) & (1u64 << (page & 63))) != 0
 }
 
+/// Refresh the age of a page-aligned range after checking its coverage.
+fn refresh_covered_range(start: u64, len: u64) -> bool {
+    let Some(covered) = COVERED.get() else { return false };
+    let first = (start >> PAGE_SHIFT) as usize;
+    let stop = ((start + len) >> PAGE_SHIFT) as usize;
+    let words = || (first / 64..=(stop - 1) / 64).map(|word| {
+        let begin = word * 64;
+        let low = first.saturating_sub(begin);
+        let high = (stop - begin).min(64);
+        let mask = (u64::MAX << low) & (u64::MAX >> (64 - high));
+        (word, mask)
+    });
+    if !words().all(|(word, mask)| covered[word].load(Ordering::Acquire) & mask == mask) {
+        return false;
+    }
+    if let Some(used) = USED.get() {
+        for (word, mask) in words() {
+            used[word].fetch_or(mask, Ordering::Relaxed);
+        }
+    }
+    true
+}
+
 /// Whether any 64 KiB page of `[va, va + len)` is named in a page table now:
 /// a shader may compute an address there, so memory holding those pages must
 /// stay in the GPU residency set (`crate::metal_residency`).
@@ -534,12 +557,8 @@ fn name_holding_range(address: u64, len: u64, complete: bool) {
     let start = address & !(WINDOW - 1);
     let end = address.saturating_add(len.max(1)).min(TOP).max(start + WINDOW);
     let want = (end.next_multiple_of(WINDOW) - start).min(WINDOW_MAX);
-    if first_covered {
-        let addresses = || (start..start + want).step_by(WINDOW as usize);
-        if addresses().all(is_page_covered) {
-            addresses().for_each(mark_used);
-            return;
-        }
+    if first_covered && refresh_covered_range(start, want) {
+        return;
     }
     if let Some((start, len)) = crate::shadow::buffer_holding(address, len) {
         name_buffer(start, len);
@@ -1041,7 +1060,9 @@ mod tests {
             println!("SKIPPED page-range extension: no Metal bridge");
             return;
         };
-        let base = our_pages(4);
+        let reservation = our_pages(68);
+        assert_ne!(reservation, 0);
+        let base = (reservation + WINDOW).next_multiple_of(64 * WINDOW) - WINDOW;
         assert!((WINDOW..TOP - 4 * WINDOW).contains(&base));
         super::super::memory::wrap(base as usize, (4 * WINDOW) as usize);
         name_holding_range(base, 1, false);
@@ -1050,10 +1071,18 @@ mod tests {
         name_holding_range(base, 2 * WINDOW + 8, true);
         assert_eq!(probe_named_pages(base, 4), 0b0111);
 
+        let word = ((base >> PAGE_SHIFT) / 64) as usize;
+        let used = used_bits();
+        used[word].fetch_and(!(1u64 << 63), Ordering::Relaxed);
+        used[word + 1].fetch_and(!0b111, Ordering::Relaxed);
+        name_holding_range(base, 2 * WINDOW + 8, true);
+        assert_ne!(used[word].load(Ordering::Relaxed) & (1u64 << 63), 0);
+        assert_eq!(used[word + 1].load(Ordering::Relaxed) & 0b111, 0b011);
+
         owners().expire_window(base, 3 * WINDOW, false);
         super::super::memory::unwrap(base as usize, (4 * WINDOW) as usize);
-        // SAFETY: these are our four pages, with their wraps now released.
-        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        // SAFETY: this allocation and the affected page mappings belong to this test.
+        unsafe { VirtualFree(reservation as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

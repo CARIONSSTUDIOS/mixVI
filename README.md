@@ -197,6 +197,8 @@ A 144-second prologue capture continued from the opening through the diner and i
 
 A 285.5-second replay showed the dark startup prompt, opening artwork, diner, and playable prison cell in the game window. It reached frame 3919 at 600p internal and 1080p MetalFX under Rosetta 2, with zero logged Metal errors. The cell still showed lighting bands. The [black-screen handoff](CONTINUE-WITH-AI.md#3-dec-black-screen-check) records the presentation diagnostics.
 
+A bounded opening replay traced an 815 ms prison-cut gap to a 793 ms interval between title present requests. With full-mip texture upgrades batched, none of the measured upgrade passes took 25 ms or more. The trial also showed a late prison wall and worse prison frame pacing. The batch stays on a private trial branch. [Replay measurements and handoff](CONTINUE-WITH-AI.md#full-mip-texture-upgrade-cost)
+
 A follow-up replay traced several prison lighting bands to the checkerboard shader's screen-space visibility pass. The optional `VICTORY_METAL_SCREEN_SHADOW_LINEAR=1` trial produced fewer sharp steps in the sampled prison view. The captures used different camera angles and bands remained in the diner. Both runs reached the prison at 600p with 1080p MetalFX under Rosetta 2 and reported zero GPU errors.
 
 A same-shot test in the diner kept the shadow filter experimental. The bright four-row stripes on the foreground hat and shoulders appeared in the tiled lighting output with a continuous character silhouette in depth and base color. Both the point and linear frames showed the stripes before MetalFX. At one striped hat pixel column, the three measured local lights all had full shadow visibility across the repeating bands. The prison result does not establish a diner fix.

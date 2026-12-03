@@ -2929,6 +2929,9 @@ impl Recording {
             self.current.stream.draw_mesh([groups, 1, 1], p.threads);
             tracing::info!(frame = crate::frame::current(), groups,
                 "metal drew all packed clothing groups for the requested comparison");
+            self.probe_packed_depth_draw(p, probe::DepthMeshDispatch::Indirect {
+                address: records_va, records: at, stride, max, count: None,
+            });
             self.probe_character_indirect(records_va, at, stride, max, None, false);
             return true;
         }

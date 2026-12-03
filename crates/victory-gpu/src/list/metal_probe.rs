@@ -16,6 +16,9 @@ use victory_shader::{
 const SKIN_ATLAS: (u8, u32) = (0, 968);
 const ATLAS_SHAPES: [[u32; 3]; 2] = [[6384, 75, 1], [7680, 90, 1]];
 const TILE_LIST_SHAPES: [[u32; 3]; 2] = [[134, 75, 13], [160, 90, 13]];
+const SCREEN_PROBE_RESOLVE: &str = "34fb51b8a0312e82";
+const FINAL_GATHER_0: &str = "2dc364df5d3278b8";
+const FINAL_GATHER_1: &str = "940c2635dc1312f4";
 
 fn shape(texture: &MetalTexture) -> [u32; 3] {
     [texture.width, texture.height, texture.depth_or_layers]
@@ -376,11 +379,8 @@ impl Recording {
                 tracing::info!(frame, hash = %shader.hash, handle = texture.handle,
                     memory = texture.memory, slot = u.slot, offset = u.table_offset_dwords,
                     "metal packed light candidate compute writer");
-                if light_resolve_probe_on()
-                    && shader.hash == "34fb51b8a0312e82"
-                    && (u.slot, u.table_offset_dwords) == crate::ambient::LIGHT
-                {
-                    self.probe_hdr_compute(frame, shader, used, crate::ambient::LIGHT, &texture);
+                if light_resolve_probe_on() {
+                    self.probe_hdr_compute(frame, shader, used, (u.slot, u.table_offset_dwords), &texture);
                 }
             }
             if directional && hdr {
@@ -487,7 +487,9 @@ impl Recording {
             ("5cf00dc39042edaf", (1, 112)) => "shadow-atlas-5cf0",
             ("559d9f0184e15fe3", (1, 96)) => "shadow-atlas-raytrace",
             ("0ea6fac38d096770", (1, 24)) => "shadow-atlas-0ea6",
-            ("34fb51b8a0312e82", crate::ambient::LIGHT) if light_resolve_probe_on() => "screen-probe-diffuse",
+            (SCREEN_PROBE_RESOLVE, crate::ambient::LIGHT) if light_resolve_probe_on() => "screen-probe-diffuse",
+            (FINAL_GATHER_0, (1, 112)) if light_resolve_probe_on() => "final-gather-0",
+            (FINAL_GATHER_1, (1, 112)) if light_resolve_probe_on() => "final-gather-1",
             _ if directional_shadow(&shader.hash) && matches!(shape(texture), [1066, 600, 1] | [533, 300, 1]) => "directional-shadow",
             _ => return,
         };
@@ -496,12 +498,21 @@ impl Recording {
             return;
         }
         self.probe_post_image(frame, stage, "before", texture.clone(), 0);
-        if matches!(stage, "taa-resolve" | "screen-probe-diffuse") {
+        if matches!(stage, "final-gather-0" | "final-gather-1") {
+            for binding in [(1, 0), (1, 8)] {
+                self.probe_light_buffer(frame, stage, binding);
+            }
+            self.probe_post_constants(frame, stage, 1, (1, 144));
+        }
+        if matches!(stage, "taa-resolve" | "screen-probe-diffuse" | "final-gather-0" | "final-gather-1") {
             for u in used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table) {
                 let binding = (u.slot, u.table_offset_dwords);
-                if stage == "screen-probe-diffuse"
-                    && !matches!(binding, (0, 448 | 464 | 520 | 688) | (1, 16 | 48 | 120))
-                {
+                let capture = match stage {
+                    "screen-probe-diffuse" => matches!(binding, (0, 448 | 464 | 520 | 688) | (1, 16 | 48 | 120)),
+                    "final-gather-0" | "final-gather-1" => matches!(binding, (0, 416 | 736 | 752) | (1, 40 | 64 | 80)),
+                    _ => true,
+                };
+                if !capture {
                     continue;
                 }
                 let Some((resource, desc)) = self.probe_srv_record(1, binding) else {
@@ -518,6 +529,27 @@ impl Recording {
             }
         }
         self.hdr_compute_probe = Some(PostDraw { frame, stage, target: texture.clone(), level: 0 });
+    }
+
+    fn probe_light_buffer(&mut self, frame: u64, stage: &str, (slot, offset): (u8, u32)) {
+        let Some(folder) = post_folder() else { return };
+        let Some(Root::Table(table)) = self.roots[1].get(usize::from(slot)) else { return };
+        let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { return };
+        let Some((address, bytes)) = crate::descriptor::host::buffer_range(&view) else { return };
+        let len = bytes.min(128 << 10);
+        if len == 0 {
+            return;
+        }
+        let Some(place) = self.translate_cached(address, len).filter(|p| p.left as u64 >= len) else { return };
+        let Some(buffer) = crate::metal::metal().and_then(|m| m.new_buffer(len as usize)) else { return };
+        self.current.stream.barrier();
+        self.current.stream.copy((place.handle, place.offset), (buffer.handle, 0), len);
+        self.current.stream.fix_place(0, 1, address, len);
+        self.current.stream.barrier();
+        tracing::info!(frame, stage, slot, offset, address, bytes, "metal final gather tile buffer");
+        self.current.target_dumps.push(TargetDump { buffer, len: len as usize,
+            path: folder.join(format!("buffer-{stage}-slot{slot}-dword{offset}-frame{frame}.bin")),
+            saved: AtomicBool::new(false), _texture: None });
     }
 
     fn probe_srv_record(
@@ -652,7 +684,7 @@ impl Recording {
         let capture = self.sun_probe.as_ref().filter(|p| p.with_arguments)
             .map(|p| (p.frame, p.stage))
             .or_else(|| self.hdr_compute_probe.as_ref()
-                .filter(|p| matches!(p.stage, "shadow-atlas-raytrace" | "directional-shadow" | "screen-probe-diffuse"))
+                .filter(|p| matches!(p.stage, "shadow-atlas-raytrace" | "directional-shadow" | "screen-probe-diffuse" | "final-gather-0" | "final-gather-1"))
                 .map(|p| (p.frame, p.stage)));
         let Some((frame, stage)) = capture else { return };
         self.probe_indirect_arguments(frame, stage, records_address, records, stride, max, count);
@@ -691,11 +723,16 @@ impl Recording {
             saved: AtomicBool::new(false), _texture: None });
     }
 
-    pub(super) fn probe_after_dispatch(&mut self) {
+    pub(super) fn probe_after_dispatch(&mut self, groups: Option<[u32; 3]>) {
         if let Some(mark) = self.sun_probe.take() {
             self.probe_post_image(mark.frame, mark.stage, "after-cascade", mark.target, 0);
         }
         if let Some(mark) = self.hdr_compute_probe.take() {
+            if let Some(groups) = groups
+                && matches!(mark.stage, "screen-probe-diffuse" | "final-gather-0" | "final-gather-1")
+            {
+                tracing::info!(frame = mark.frame, stage = mark.stage, ?groups, "metal light dispatch groups");
+            }
             self.probe_post_image(mark.frame, mark.stage, "after", mark.target, mark.level);
         }
     }

@@ -2364,7 +2364,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.apply_pending_twin_uses();
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
-        r.probe_after_dispatch();
+        r.probe_after_dispatch(Some(groups));
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
         r.ambient(p);
@@ -2778,7 +2778,7 @@ impl Recording {
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
             self.probe_sun_indirect(records_va, at, stride, max, count_va.zip(counted));
-            self.probe_after_dispatch();
+            self.probe_after_dispatch(None);
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
             self.ambient(p);

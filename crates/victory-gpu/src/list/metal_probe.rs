@@ -398,6 +398,7 @@ impl Recording {
         self.sun_probe = None;
         self.hdr_compute_probe = None;
         let frame = crate::frame::current();
+        self.probe_packed_clothing_cull_writes(frame, shader);
         let directional = directional_probe_on() && directional_shadow(&shader.hash);
         if directional {
             static SEEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -501,6 +502,30 @@ impl Recording {
                 }
             }
         }
+    }
+
+    fn probe_packed_clothing_cull_writes(&self, frame: u64, shader: &crate::pipeline::Shader) {
+        if !matches!(shader.hash.as_str(), "9f017d9011377efa" | "0452fc2d2e2fc4c3") {
+            return;
+        }
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PACKED_CLOTHING_CULLING"))
+            || !trace_clothing_geometry(frame)
+        {
+            return;
+        }
+        let Some(Root::Table(table)) = self.roots[1].first() else { return };
+        let range = |dword: u64| {
+            let view = crate::descriptor::view(table.checked_add(dword * 4)?)?;
+            crate::descriptor::host::buffer_range(&view)
+        };
+        let constants = match self.roots[1].get(1) {
+            Some(Root::Constants(words)) => Some(words),
+            _ => None,
+        };
+        tracing::info!(frame, hash = %shader.hash, bounds = ?range(0), culling = ?range(8),
+            group_list = ?range(24), arguments = ?range(32), ?constants,
+            "metal pre-skinned mesh culling bindings");
     }
 
     fn probe_sun_mask(&mut self, frame: u64, hash: &str, texture: &Arc<MetalTexture>) {

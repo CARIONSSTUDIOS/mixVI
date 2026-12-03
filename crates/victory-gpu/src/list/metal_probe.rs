@@ -585,6 +585,19 @@ impl Recording {
         count: Option<(u64, (u64, u64))>,
     ) {
         let Some(mark) = self.sun_probe.as_ref().filter(|p| p.with_arguments) else { return };
+        self.probe_indirect_arguments(mark.frame, mark.stage, records_address, records, stride, max, count);
+    }
+
+    fn probe_indirect_arguments(
+        &mut self,
+        frame: u64,
+        stage: &str,
+        records_address: u64,
+        records: (u64, u64),
+        stride: u32,
+        max: u32,
+        count: Option<(u64, (u64, u64))>,
+    ) {
         let Some(folder) = post_folder() else { return };
         let n = max.min(4);
         if n == 0 || !(12..=64).contains(&stride) {
@@ -601,9 +614,9 @@ impl Recording {
             self.current.stream.copy(source, (buffer.handle, record_bytes), 4);
             self.current.stream.fix_place(0, 1, address, 4);
         }
-        let path = folder.join(format!("args-{}-frame{}-stride{stride}-max{max}.bin", mark.stage, mark.frame));
-        tracing::info!(frame = mark.frame, stage = mark.stage, max, stride, n,
-            has_count = count.is_some(), "metal sun cascade indirect arguments captured");
+        let path = folder.join(format!("args-{stage}-frame{frame}-stride{stride}-max{max}.bin"));
+        tracing::info!(frame, stage, max, stride, n,
+            has_count = count.is_some(), "metal indirect arguments captured");
         self.current.target_dumps.push(TargetDump { buffer, len: len as usize, path,
             saved: AtomicBool::new(false), _texture: None });
     }
@@ -615,6 +628,26 @@ impl Recording {
         if let Some(mark) = self.hdr_compute_probe.take() {
             self.probe_post_image(mark.frame, mark.stage, "after", mark.target, mark.level);
         }
+    }
+
+    pub(super) fn probe_head_indirect(
+        &mut self,
+        records_address: u64,
+        records: (u64, u64),
+        stride: u32,
+        max: u32,
+        count: Option<(u64, (u64, u64))>,
+    ) {
+        let Some(mark) = self.post_probe.as_ref().filter(|p| head_geometry(p.stage)) else { return };
+        let (frame, stage) = (mark.frame, mark.stage);
+        self.end_pass();
+        self.probe_indirect_arguments(frame, stage, records_address, records, stride, max, count);
+    }
+
+    pub(super) fn probe_head_dispatch(&mut self, groups: [u32; 3]) {
+        let Some(mark) = self.post_probe.as_ref().filter(|p| head_geometry(p.stage)) else { return };
+        tracing::info!(frame = mark.frame, stage = mark.stage, ?groups, "metal head mesh groups");
+        self.end_pass();
     }
 
     /// Capture the inputs and output of the selected lighting and post passes.
@@ -650,6 +683,8 @@ impl Recording {
             "456f02b52910aabc" if trace_hdr(frame) => ("optical-composite", &[]),
             "758649b5598455c8" if trace_hdr(frame) => ("sun-scattering", &[]),
             "1af4a50c7fb40c97" if trace_hdr(frame) => ("translucent-material", &[]),
+            "6695d7f5e3f6d351" if trace_head_geometry(frame) => ("head-geometry", &[]),
+            "b15ba4896d650511" | "a825f7c6be0de95c" if trace_head_geometry(frame) => ("head-packed-geometry", &[]),
             _ if skin_shader(pipeline).is_some()
                 && settings().is_some_and(|(at, _)| at.frame() == Some(frame)) =>
             {
@@ -669,11 +704,13 @@ impl Recording {
         }
         let hdr = matches!(stage, "scene-blit" | "hair-copy" | "alpha-transmission" | "optical-composite"
             | "sun-scattering" | "translucent-material");
+        let head = head_geometry(stage);
         let capture = if stage == "skin-bake" {
             bake_capture()
-        } else if hdr {
+        } else if hdr || head {
             static CAPTURED: Mutex<BTreeSet<&str>> = Mutex::new(BTreeSet::new());
-            is_hdr_scene_target(&texture) && CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).insert(stage)
+            (head || is_hdr_scene_target(&texture))
+                && CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).insert(stage)
         } else {
             post_capture(stage, frame)
         };
@@ -692,9 +729,13 @@ impl Recording {
         if !inputs.is_empty() {
             self.end_pass();
         }
-        if hdr {
+        if hdr || head {
             self.end_pass();
             self.probe_post_image(frame, stage, "before", mark.target.clone(), mark.level);
+            if head {
+                self.probe_depth_snapshot(self.depth.map(|view| view.key()), folder,
+                    &format!("post-{stage}-depth-before-frame{frame}"));
+            }
             let offsets: &[(u8, u32)] = match stage {
                 "scene-blit" => &[(0, 0)],
                 "hair-copy" => &[(0, 16)],
@@ -750,6 +791,10 @@ impl Recording {
         let Some(mark) = self.post_probe.take() else {
             return;
         };
+        if head_geometry(mark.stage) && let Some(folder) = post_folder() {
+            self.probe_depth_snapshot(self.depth.map(|view| view.key()), folder,
+                &format!("post-{}-depth-after-frame{}", mark.stage, mark.frame));
+        }
         self.probe_post_image(mark.frame, mark.stage, "output", mark.target, mark.level);
     }
 
@@ -859,6 +904,7 @@ impl Recording {
         let kind = if matches!(layout.kind, "head" | "head-packed") { "head" } else { layout.kind };
         let (texture_count, limit): (usize, usize) = match kind {
             "eye" | "eye-decal" => (layout.words.len(), 10),
+            "head" if trace_head_geometry(frame) => (layout.words.len(), 14),
             _ if materials.is_empty() => (1, 12),
             _ => (1, 5),
         };
@@ -1288,11 +1334,14 @@ impl Recording {
     }
 
     fn probe_material_depth(&mut self, depth: Option<(usize, [u32; 7])>, pass: u64, folder: &std::path::Path) {
-        use crate::metal::{TextureArgs, texture::kind};
         static ON: OnceLock<bool> = OnceLock::new();
-        if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_MATERIAL_DEPTH")) {
-            return;
+        if *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_MATERIAL_DEPTH")) {
+            self.probe_depth_snapshot(depth, folder, &format!("pass-{pass}-rt-depth"));
         }
+    }
+
+    fn probe_depth_snapshot(&mut self, depth: Option<(usize, [u32; 7])>, folder: &std::path::Path, name: &str) {
+        use crate::metal::{TextureArgs, texture::kind};
         let Some((resource, words)) = depth else { return };
         let Some((view, texture, (w, h), slices, _)) = super::attachment_from(resource as This, words, true) else { return };
         if texture.kind != kind::TWO || texture.samples != 1 || slices != 1 || view.level != 0 || view.slice != 0 {
@@ -1317,8 +1366,18 @@ impl Recording {
         self.current.stream.barrier();
         self.current.target_dumps.push(TargetDump {
             buffer, len: len as usize,
-            path: folder.join(format!("pass-{pass}-rt-depth-w{w}-h{h}-f55-row{row}.bin")),
+            path: folder.join(format!("{name}-w{w}-h{h}-f55-row{row}.bin")),
             saved: AtomicBool::new(false), _texture: Some(texture),
         });
     }
+}
+
+fn head_geometry(stage: &str) -> bool {
+    matches!(stage, "head-geometry" | "head-packed-geometry")
+}
+
+fn trace_head_geometry(frame: u64) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_HEAD_GEOMETRY"))
+        && settings().is_some_and(|(asked, _)| asked.frame() == Some(frame))
 }

@@ -72,8 +72,10 @@
 #[path = "interior_dependencies.rs"]
 mod interior_dependencies;
 
-/// The switch for the log line.
+/// Enables pool and waiting-list summaries.
 pub const WATCH_SWITCH: &str = "VICTORY_MAPDATA_WATCH";
+/// Samples a single interior slot when its number is supplied.
+pub const INTERIOR_SLOT_SWITCH: &str = "VICTORY_INTERIOR_WATCH_SLOT";
 
 /// The interiors' per-frame step, `push r15; push r14; push r13; push r12`,
 /// here to tell the build.
@@ -590,10 +592,10 @@ impl Reader {
     }
 }
 
-/// Starts a thread that logs the pools and the interiors' waiting list of
-/// the image mapped at `base` every five seconds. Says why if it does not.
+/// Starts a thread that samples the selected interior each second and, when
+/// requested, logs pool summaries for the image mapped at `base`.
 #[cfg(windows)]
-pub fn watch(base: u64) -> Result<(), &'static str> {
+pub fn watch(base: u64, pools: bool, slot: Option<usize>) -> Result<(), &'static str> {
     if !known(base) {
         return Err("not the build it was written for (bytes differ)");
     }
@@ -602,15 +604,11 @@ pub fn watch(base: u64) -> Result<(), &'static str> {
         .name("victory pool watch".into())
         .spawn(move || {
             let mut reader = Reader::default();
-            let slot = std::env::var("VICTORY_INTERIOR_WATCH_SLOT")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok());
             let mut previous = None;
             let mut second = 0u64;
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 second += 1;
-                reader.forget();
                 if let Some(slot) = slot {
                     let snapshot = interior_dependencies::snapshot(base, slot);
                     if snapshot != previous {
@@ -618,6 +616,10 @@ pub fn watch(base: u64) -> Result<(), &'static str> {
                         previous = snapshot;
                     }
                 }
+                if !pools {
+                    continue;
+                }
+                reader.forget();
                 let buildings = reader.pool(base + BUILDINGS as usize);
                 let focus = reader
                     .pointer(base + FOCUS as usize)

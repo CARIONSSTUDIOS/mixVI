@@ -405,11 +405,16 @@ pub fn run(
     }
     // macOS port: the title's pools of buildings and objects in the log
     // (victory_loader::pool_watch); off unless asked for.
-    if victory_loader::pool_watch::watch_wanted(
+    let watch_pools = victory_loader::pool_watch::watch_wanted(
         std::env::var(victory_loader::pool_watch::WATCH_SWITCH).ok().as_deref(),
-    ) {
-        match victory_loader::pool_watch::watch(image.base() as u64) {
-            Ok(()) => println!("pool watch     on: buildings and objects are logged every 5 s"),
+    );
+    let interior_slot = std::env::var(victory_loader::pool_watch::INTERIOR_SLOT_SWITCH)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok());
+    if watch_pools || interior_slot.is_some() {
+        match victory_loader::pool_watch::watch(image.base() as u64, watch_pools, interior_slot) {
+            Ok(()) if watch_pools => println!("pool watch     on: buildings and objects are logged every 5 s"),
+            Ok(()) => println!("pool watch     on: only the selected interior is sampled"),
             Err(why) => println!("pool watch     not started: {why}"),
         }
     }

@@ -30,6 +30,8 @@ const SEVEN_WORDS: &[u8] = &[0, 1, 2, 3, 4, 5, 6];
 
 pub(super) fn material_layout(hash: &str) -> Option<MaterialLayout> {
     let (kind, table_offset, words, additional_character): (_, _, &[u8], _) = match hash {
+        // The deferred emissive layer reads these six indices relative to b500's byte offset.
+        "909d7b7af414d9e0" => ("emissive-layer", DEFERRED_TABLE, &[0, 1, 3, 4, 5, 6], false),
         "6695d7f5e3f6d351" => ("head", DEFERRED_TABLE, NINE_WORDS, false),
         "398971d1222d8f95" => ("skin", DEFERRED_TABLE, NINE_WORDS, false),
         "9106dcae9c22bb51" => ("eye", DEFERRED_TABLE, SEVEN_WORDS, false),
@@ -263,7 +265,10 @@ impl Recording {
         static CHARACTER: OnceLock<bool> = OnceLock::new();
         static ADDITIONAL_CHARACTER: OnceLock<bool> = OnceLock::new();
         static ALPHA: OnceLock<bool> = OnceLock::new();
-        let (setting, name) = if layout.table_offset == ALPHA_TABLE {
+        static EMISSIVE: OnceLock<bool> = OnceLock::new();
+        let (setting, name) = if layout.kind == "emissive-layer" {
+            (&EMISSIVE, "VICTORY_METAL_EMISSIVE_LAYER_SOURCES")
+        } else if layout.table_offset == ALPHA_TABLE {
             (&ALPHA, "VICTORY_METAL_ALPHA_SOURCES")
         } else if layout.additional_character {
             (&ADDITIONAL_CHARACTER, "VICTORY_METAL_EXTENDED_CHARACTER_SOURCES")

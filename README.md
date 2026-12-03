@@ -26,7 +26,7 @@ Four more M4 replays showed the prison wall and bunk at the prologue. In one rep
 
 An opt-in Metal cache fix protects compiled pipelines when the original 32 archive files fill. In a bounded M4 replay the game wrote a new archive, Metal reopened it after exit, and all 32 original files kept their SHA-256 hashes. The prison wall still appeared late. [Pipeline cache verification and test instructions](CONTINUE-WITH-AI.md#protecting-the-warmed-metal-pipeline-archive)
 
-A bounded timing replay reached the prison title with the cell wall and bunk visible. An earlier replay showed the yard through the missing wall at the same title. The cleaner timing run still had individual frame gaps up to 1.30 seconds and the phone went dark. An indexed texture cleanup experiment left the launcher defaults in place after a slower diner replay. [Scene timing and cleanup measurements](CONTINUE-WITH-AI.md#scene-transitions-and-individual-frame-timing)
+A bounded timing replay reached the prison title with the cell wall and bunk visible. An earlier replay showed the yard through the missing wall at the same title. The cleaner timing run still had individual frame gaps up to 1.30 seconds and the phone went dark. An indexed texture cleanup experiment left the launcher defaults in place after a slower diner replay. A separate native release trial also produced more long frame gaps and logged one recovered GPU hang. The main branch retains the original release path. [Scene timing and cleanup measurements](CONTINUE-WITH-AI.md#scene-transitions-and-individual-frame-timing)
 
 ## Run the measured MIXVI profile
 

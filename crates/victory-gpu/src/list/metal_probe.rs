@@ -273,6 +273,7 @@ pub(super) struct SunProbe {
     frame: u64,
     stage: &'static str,
     target: Arc<MetalTexture>,
+    filtered: Option<Arc<MetalTexture>>,
     with_arguments: bool,
 }
 
@@ -724,7 +725,42 @@ impl Recording {
         tracing::info!(frame, stage, hash, handle = texture.handle, format = texture.format,
             usage = texture.usage, "metal sun mask probe before cascade write");
         self.probe_post_image(frame, stage, "before-cascade", texture.clone(), 0);
-        self.sun_probe = Some(SunProbe { frame, stage, target: texture.clone(), with_arguments });
+        let filtered = if stage == "sun-cascade-checkerboard"
+            && crate::switch::on("VICTORY_METAL_TRACE_SUN_TILES")
+        {
+            self.probe_sun_tiles(frame, stage)
+        } else {
+            None
+        };
+        self.sun_probe = Some(SunProbe { frame, stage, target: texture.clone(), filtered, with_arguments });
+    }
+
+    fn probe_sun_tiles(&mut self, frame: u64, stage: &str) -> Option<Arc<MetalTexture>> {
+        let folder = post_folder()?;
+        // A five-bit selector picks an eight-byte offset record. The dispatch
+        // adds its group index to that offset to fetch a packed 16x16 tile.
+        for (slot, word, limit) in [(1, 48, 4), (1, 8, 32 * 8), (0, 480, 128 << 10)] {
+            let Some(&Root::Table(table)) = self.roots[1].get(slot) else { continue };
+            let Some(view) = crate::descriptor::view(table + word * 4) else { continue };
+            let range = match *view {
+                crate::descriptor::View::Constant(address, size) => Some((address, u64::from(size))),
+                _ => crate::descriptor::host::buffer_range(&view),
+            };
+            let Some((address, size)) = range else { continue };
+            let len = size.min(limit);
+            let path = folder.join(format!("buffer-{stage}-slot{slot}-dword{word}-frame{frame}.bin"));
+            let captured = self.probe_buffer_snapshot(address, len, path);
+            tracing::info!(frame, slot, word, size, len, captured, "metal cascade tile input");
+        }
+        let &Root::Table(table) = self.roots[1].first()? else { return None };
+        let (start, end, step, heap) = self.heap_spans[0]?;
+        let address = table.checked_add(504 * 4)?;
+        if !(start..end).contains(&address) { return None; }
+        let filtered = heap.tex_at(((address - start) / step) as u32)?;
+        tracing::info!(frame, extent = ?shape(&filtered), format = filtered.format,
+            "metal cascade filtered output");
+        self.probe_post_image(frame, stage, "filtered-before", filtered.clone(), 0);
+        Some(filtered)
     }
 
     fn probe_hdr_compute(
@@ -1233,6 +1269,9 @@ impl Recording {
         }
         if let Some(mark) = self.sun_probe.take() {
             self.probe_post_image(mark.frame, mark.stage, "after-cascade", mark.target, 0);
+            if let Some(filtered) = mark.filtered {
+                self.probe_post_image(mark.frame, mark.stage, "filtered-after", filtered, 0);
+            }
         }
         if let Some(mark) = self.hdr_compute_probe.take() {
             if let Some(groups) = groups
@@ -1994,6 +2033,8 @@ impl Recording {
         let (element, block) = match texture.format {
             mtl::R8_UINT | mtl::R8_UNORM if stage.starts_with("packed-shadow-detail") => (1, 1),
             mtl::R16_UNORM if stage == "packed-shadow-detail-checkerboard-visibility" => (2, 1),
+            mtl::R8_UNORM | mtl::R8_UINT if stage == "sun-cascade-checkerboard" => (1, 1),
+            mtl::R16_UNORM if stage == "sun-cascade-checkerboard" => (2, 1),
             mtl::R8_UINT | mtl::R8_UNORM if stage == "lighting-surfaces" => (1, 1),
             mtl::RG8_UNORM | mtl::R16_UNORM if stage == "lighting-surfaces" => (2, 1),
             mtl::RGBA8_SNORM | mtl::RGBA8_UINT | mtl::RG16_UNORM | mtl::RGB10A2_UINT if stage == "lighting-surfaces" => (4, 1),

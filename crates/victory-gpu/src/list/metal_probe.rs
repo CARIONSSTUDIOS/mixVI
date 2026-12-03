@@ -445,6 +445,16 @@ impl Recording {
                 continue;
             };
             let actual = shape(&texture);
+            if skin && packed_shadow_detail_on() && actual == [2048, 1264, 1]
+                && matches!(texture.format, mtl::R8_UINT | mtl::R8_UNORM)
+            {
+                tracing::info!(frame, hash = %shader.hash, handle = texture.handle, memory = texture.memory,
+                    slot = u.slot, offset = u.table_offset_dwords, "metal packed shadow detail writer");
+                if self.hdr_compute_probe.as_ref().is_none_or(|p| !p.stage.starts_with("packed-shadow-detail")) {
+                    self.probe_packed_shadow_writer(frame, &shader.hash, &texture);
+                }
+                continue;
+            }
             if irradiance && packed_light_target(&texture) {
                 tracing::info!(frame, hash = %shader.hash, handle = texture.handle,
                     memory = texture.memory, slot = u.slot, offset = u.table_offset_dwords,
@@ -632,6 +642,9 @@ impl Recording {
         binding: (u8, u32),
         texture: &Arc<MetalTexture>,
     ) {
+        if self.hdr_compute_probe.as_ref().is_some_and(|p| p.stage.starts_with("packed-shadow-detail")) {
+            return;
+        }
         let stage = match (shader.hash.as_str(), binding) {
             ("577248728544d74b", (1, 48)) => "scattering",
             ("731a39171b568298", (1, 96)) => "heat-haze",
@@ -718,6 +731,22 @@ impl Recording {
                 }
             }
         }
+        self.hdr_compute_probe = Some(PostDraw { frame, stage, target: texture.clone(), level: 0 });
+    }
+
+    fn probe_packed_shadow_writer(&mut self, frame: u64, hash: &str, texture: &Arc<MetalTexture>) {
+        let stage = match hash {
+            "0a5ecfee6b79e13b" => "packed-shadow-detail-generate-hair",
+            "5cf00dc39042edaf" => "packed-shadow-detail-generate-checkerboard",
+            "559d9f0184e15fe3" => "packed-shadow-detail-trace",
+            "0ea6fac38d096770" => "packed-shadow-detail-denoise",
+            _ => "packed-shadow-detail-other-writer",
+        };
+        static CAPTURED: Mutex<BTreeSet<&str>> = Mutex::new(BTreeSet::new());
+        if !CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).insert(stage) {
+            return;
+        }
+        self.probe_post_image(frame, stage, "before", texture.clone(), 0);
         self.hdr_compute_probe = Some(PostDraw { frame, stage, target: texture.clone(), level: 0 });
     }
 
@@ -891,7 +920,8 @@ impl Recording {
         let capture = self.sun_probe.as_ref().filter(|p| p.with_arguments)
             .map(|p| (p.frame, p.stage))
             .or_else(|| self.hdr_compute_probe.as_ref()
-                .filter(|p| matches!(p.stage, "shadow-atlas-raytrace" | "directional-shadow" | "screen-probe-diffuse" | "final-gather-0" | "final-gather-1"))
+                .filter(|p| p.stage.starts_with("packed-shadow-detail")
+                    || matches!(p.stage, "shadow-atlas-raytrace" | "directional-shadow" | "screen-probe-diffuse" | "final-gather-0" | "final-gather-1"))
                 .map(|p| (p.frame, p.stage)))
             .or_else(|| screen_probe_stage(pipeline));
         let Some((frame, stage)) = capture else { return };
@@ -948,7 +978,8 @@ impl Recording {
         }
         if let Some(mark) = self.hdr_compute_probe.take() {
             if let Some(groups) = groups
-                && matches!(mark.stage, "screen-probe-diffuse" | "final-gather-0" | "final-gather-1")
+                && (mark.stage.starts_with("packed-shadow-detail")
+                    || matches!(mark.stage, "screen-probe-diffuse" | "final-gather-0" | "final-gather-1"))
             {
                 tracing::info!(frame = mark.frame, stage = mark.stage, ?groups, "metal light dispatch groups");
             }
@@ -1627,6 +1658,7 @@ impl Recording {
             return;
         }
         let (element, block) = match texture.format {
+            mtl::R8_UINT | mtl::R8_UNORM if stage.starts_with("packed-shadow-detail") => (1, 1),
             mtl::R16_FLOAT | mtl::BGR5A1_UNORM => (2, 1),
             mtl::R32_FLOAT
             | mtl::R32_UINT
@@ -1833,6 +1865,9 @@ impl Recording {
             return;
         }
         self.probe_irradiance(frame, shader);
+        if packed_shadow_detail_on() {
+            self.probe_packed_shadow_detail(frame, shader);
+        }
         let inputs = [
             ("atlas", SKIN_ATLAS, ATLAS_SHAPES),
             ("layers", (1, 80), TILE_LIST_SHAPES),
@@ -1905,6 +1940,33 @@ impl Recording {
                 saved: AtomicBool::new(false),
                 _texture: Some(texture),
             });
+        }
+    }
+
+    fn probe_packed_shadow_detail(&mut self, frame: u64, shader: &crate::pipeline::Shader) {
+        const DETAIL_ATLAS: (u8, u32) = (0, 1160);
+        const ORIGINS: (u8, u32) = (1, 24);
+        const LAYOUT: (u8, u32) = (0, 1424);
+        let stage = "packed-shadow-detail";
+        if !reflected_srv(shader, DETAIL_ATLAS) || !reflected_srv(shader, ORIGINS) {
+            return;
+        }
+        let Some(folder) = post_folder() else { return };
+        self.end_pass();
+        self.probe_post_constants(frame, stage, 0, LAYOUT);
+        if let Some(texture) = self.probe_srv(DETAIL_ATLAS) {
+            tracing::info!(frame, hash = %shader.hash, extent = ?shape(&texture), format = texture.format,
+                handle = texture.handle, "metal packed shadow detail atlas input");
+            self.probe_post_image(frame, stage, "atlas", texture, 0);
+        }
+        let Some(Root::Table(table)) = self.roots[0].get(usize::from(ORIGINS.0)) else { return };
+        let Some(view) = table.checked_add(u64::from(ORIGINS.1) * 4).and_then(crate::descriptor::view) else { return };
+        let Some((address, size)) = crate::descriptor::host::buffer_range(&view) else { return };
+        // The nine-bit light record picks up to 511 pairs of signed pixel origins.
+        let len = size.min(511 * 8);
+        let path = folder.join(format!("buffer-{stage}-origins-frame{frame}.bin"));
+        if self.probe_buffer_snapshot(address, len, path) {
+            tracing::info!(frame, address, len, "metal packed shadow origins input");
         }
     }
 
@@ -2256,6 +2318,11 @@ fn packed_clothing_probe_index_bytes() -> Option<u64> {
 fn clothing_geometry_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_CLOTHING_GEOMETRY"))
+}
+
+fn packed_shadow_detail_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PACKED_SHADOW_DETAIL"))
 }
 
 pub(super) fn trace_clothing_geometry(frame: u64) -> bool {

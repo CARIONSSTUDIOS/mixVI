@@ -98,6 +98,8 @@ The replay with the restored prebuilt shader cache reached the prison dayroom wi
 
 The next capture covered the tree used by the indoor traversal branch as well. At diner frame 1947, 14,427 of 82,512 rays went to bins outside the fallback, and diffuse lighting contained data at 600,562 of 639,600 pixels. Both faces, hair, and clothing were visible. The replay reached the hallway without Metal errors. Lucia's uniform still had a visible cutout at the shoulder, and the game reported 6.67 FPS median during gameplay with substantial stutter.
 
+With complete buffer ranges enabled, the guard's shirt was visible from behind at the hallway entrance. Lucia's shoulder still had missing pieces in the cell and dayroom. The 513-second replay reported zero Metal errors and a 3.18 FPS gameplay median. Complete range mapping remains opt-in while its frame-time cost and coverage are checked.
+
 A test bridge batched single-record indirect commands. Its output matched the existing clamp on three Rosetta hardware checks. In two 110-second gameplay samples the median present gap at the 95th percentile fell from 555 to 397 ms, with higher peak Metal allocation. The scene timings differed, and the same diner dialogue showed stronger facial corruption on the test bridge. This change stayed out of the game build.
 
 The prologue also generated compressed textures whose cached copies lacked their highest-resolution mip levels. With `VICTORY_METAL_SCALED_MIP_COPIES=1` and `VICTORY_METAL_FULL_BAKE_COPIES=1`, a reduced 1024×1024 BC3 destination was rebuilt before the first write. The Metal stream then submitted all 11 levels, and the bounded run reported zero GPU errors. Both switches remain opt-in while the effect on the rendered scene is checked.

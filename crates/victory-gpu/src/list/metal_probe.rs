@@ -1864,6 +1864,15 @@ impl Recording {
         level: u32,
     ) {
         use crate::metal::texture::kind;
+        // Reserve the bounded readback budget for the stages requested by the caller.
+        static STAGES: OnceLock<Vec<String>> = OnceLock::new();
+        let stages = STAGES.get_or_init(|| {
+            std::env::var("VICTORY_METAL_PROBE_IMAGE_STAGES").unwrap_or_default()
+                .split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+        });
+        if !stages.is_empty() && !stages.iter().any(|s| s == stage) {
+            return;
+        }
         if texture.samples != 1 || !matches!(texture.kind, kind::ONE | kind::TWO) {
             return;
         }

@@ -17,6 +17,7 @@ enum Mode {
     Off,
     All,
     Bvh,
+    Traversal,
 }
 
 fn mode() -> Mode {
@@ -30,6 +31,10 @@ fn mode() -> Mode {
                 tracing::info!("Metal read page feedback is limited to BVH node loads");
                 Mode::Bvh
             }
+            Some(value) if value == "traversal" => {
+                tracing::info!("Metal read page feedback covers BVH nodes and screen-probe traversal loads");
+                Mode::Traversal
+            }
             value if crate::switch::value_is_on(value) => Mode::All,
             _ => Mode::Off,
         }
@@ -41,7 +46,21 @@ pub(crate) fn on() -> bool {
 }
 
 pub(crate) fn bvh_only() -> bool {
-    mode() == Mode::Bvh
+    matches!(mode(), Mode::Bvh | Mode::Traversal)
+}
+
+pub(crate) fn traversal() -> bool {
+    mode() == Mode::Traversal
+}
+
+/// These variants load instance and root metadata through ordinary GPU
+/// addresses alongside the hardware BVH node operation.
+pub(crate) fn screen_probe_traversal(hash: &str) -> bool {
+    matches!(
+        hash,
+        "0f9382de73901605" | "ca91c1392fd098a4" | "f76abe011ea678b3" | "d5f6125b52723fc9"
+        | "3adb6fc86da11a5b" | "306e8053bb5c7b83" | "9ac4b1d124bf5473" | "f22a76fcb967ee59"
+    )
 }
 
 /// Drain once per title frame. A GPU mark racing a slot's swap is either

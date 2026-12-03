@@ -52,7 +52,10 @@ use super::Handle;
 use crate::descriptor::metal::Entry;
 
 mod read_feedback;
-pub(crate) use read_feedback::{bvh_only as bvh_read_feedback_only, on as read_feedback_on};
+pub(crate) use read_feedback::{
+    bvh_only as bvh_read_feedback_only, on as read_feedback_on, screen_probe_traversal,
+    traversal as traversal_read_feedback,
+};
 
 /// Wraps a table can name.
 pub(crate) const IDS: u32 = 1 << 18;

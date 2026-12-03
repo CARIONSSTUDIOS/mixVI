@@ -134,6 +134,8 @@ The next replay captured two visibly torn uniforms. The yard draw used the same 
 
 At the gate, a paired comparison drew all 19 groups in both passes. The forced frame had 214 more garment color pixels, with a small change at the sleeve edge and deep shadows still visible. The compute culling trace confirmed both variants bind the same group-list and indirect-argument buffers the draws read. The bad sampled list still needs to be reconciled with the actual depth surface.
 
+In a subsequent torn frame the depth draw read IDs 39–53 from a mesh with valid IDs 0–18. The compute pass that uses previous-frame data left those entries unchanged. The color draw read a valid list from the same buffer at a different offset. A targeted comparison now captures the culling records at their actual offsets and tests the complete mesh on the second requested frame.
+
 The packed shadow-denoiser test compiled the selected shader with whole-wave memory ordering. In the captured cell frame it left the 6384×75 shadow atlas unchanged. Several props and a poster also changed from black to textured while the camera stayed in place. The launcher keeps its existing shader settings.
 
 A test bridge batched single-record indirect commands. Its output matched the existing clamp on three Rosetta hardware checks. In two 110-second gameplay samples the median present gap at the 95th percentile fell from 555 to 397 ms, with higher peak Metal allocation. The scene timings differed, and the same diner dialogue showed stronger facial corruption on the test bridge. This change stayed out of the game build.

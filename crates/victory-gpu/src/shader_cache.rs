@@ -735,17 +735,9 @@ pub(crate) fn host_shader_with(
         options.halves_whole_wave && !crate::mac_switches::whole_wave_lds_for(container);
     // The auto-exposure's step from the host's clock (mac, only that program).
     let rule = crate::exposure_rate::rule();
-    let trace_reads = options.metal_bvh_read_feedback_only && crate::metal::pages::traversal_read_feedback();
-    if trace_reads || rule != crate::exposure_rate::Rule::Off {
-        let hex = blake3::hash(container).to_hex();
-        let hash = &hex[..16];
-        if trace_reads && crate::metal::pages::screen_probe_traversal(hash) {
-            options.metal_bvh_read_feedback_only = false;
-            tracing::info!(hash, "metal screen-probe traversal enables ordinary read feedback");
-        }
-        if rule != crate::exposure_rate::Rule::Off {
-            options.frame_seconds_at = crate::exposure_rate::step_byte_for(rule, hash);
-        }
+    if rule != crate::exposure_rate::Rule::Off {
+        options.frame_seconds_at =
+            crate::exposure_rate::step_byte_for(rule, &blake3::hash(container).to_hex()[..16]);
     }
     let translate =
         |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());

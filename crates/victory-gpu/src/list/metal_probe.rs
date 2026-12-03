@@ -50,6 +50,11 @@ fn irradiance_probe_on() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_IRRADIANCE"))
 }
 
+fn light_resolve_probe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_LIGHT_RESOLVE"))
+}
+
 fn packed_light_target(texture: &MetalTexture) -> bool {
     texture.format == mtl::R32_UINT
         && matches!(shape(texture), [1066, 600, 1] | [1280, 720, 1])
@@ -370,6 +375,12 @@ impl Recording {
                 tracing::info!(frame, hash = %shader.hash, handle = texture.handle,
                     memory = texture.memory, slot = u.slot, offset = u.table_offset_dwords,
                     "metal packed light candidate compute writer");
+                if light_resolve_probe_on()
+                    && shader.hash == "34fb51b8a0312e82"
+                    && (u.slot, u.table_offset_dwords) == crate::ambient::LIGHT
+                {
+                    self.probe_hdr_compute(frame, shader, used, crate::ambient::LIGHT, &texture);
+                }
             }
             if directional && hdr {
                 tracing::info!(frame, hash = %shader.hash, ?actual, handle = texture.handle,
@@ -475,6 +486,7 @@ impl Recording {
             ("5cf00dc39042edaf", (1, 112)) => "shadow-atlas-5cf0",
             ("559d9f0184e15fe3", (1, 96)) => "shadow-atlas-raytrace",
             ("0ea6fac38d096770", (1, 24)) => "shadow-atlas-0ea6",
+            ("34fb51b8a0312e82", crate::ambient::LIGHT) if light_resolve_probe_on() => "screen-probe-diffuse",
             _ if directional_shadow(&shader.hash) && matches!(shape(texture), [1066, 600, 1] | [533, 300, 1]) => "directional-shadow",
             _ => return,
         };
@@ -483,14 +495,20 @@ impl Recording {
             return;
         }
         self.probe_post_image(frame, stage, "before", texture.clone(), 0);
-        if stage == "taa-resolve" {
+        if matches!(stage, "taa-resolve" | "screen-probe-diffuse") {
             for u in used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table) {
-                let Some((resource, desc)) = self.probe_srv_record(1, (u.slot, u.table_offset_dwords)) else {
+                let binding = (u.slot, u.table_offset_dwords);
+                if stage == "screen-probe-diffuse"
+                    && !matches!(binding, (0, 448 | 464 | 520 | 688) | (1, 16 | 48 | 120))
+                {
+                    continue;
+                }
+                let Some((resource, desc)) = self.probe_srv_record(1, binding) else {
                     continue;
                 };
                 let (format, level) = desc.map_or((0, 0), |d| (d[0], d[4]));
                 let Some(input) = crate::metal::texture::texture_as(resource, format) else { continue };
-                if !is_hdr_scene_target(&input) || level >= input.mips {
+                if level >= input.mips || (stage == "taa-resolve" && !is_hdr_scene_target(&input)) {
                     continue;
                 }
                 tracing::info!(frame, stage, slot = u.slot, offset = u.table_offset_dwords,
@@ -633,7 +651,7 @@ impl Recording {
         let capture = self.sun_probe.as_ref().filter(|p| p.with_arguments)
             .map(|p| (p.frame, p.stage))
             .or_else(|| self.hdr_compute_probe.as_ref()
-                .filter(|p| matches!(p.stage, "shadow-atlas-raytrace" | "directional-shadow"))
+                .filter(|p| matches!(p.stage, "shadow-atlas-raytrace" | "directional-shadow" | "screen-probe-diffuse"))
                 .map(|p| (p.frame, p.stage)));
         let Some((frame, stage)) = capture else { return };
         self.probe_indirect_arguments(frame, stage, records_address, records, stride, max, count);
@@ -1301,6 +1319,9 @@ impl Recording {
     }
 
     pub(super) fn probe_targets(&mut self, pass: super::PassKey) {
+        if light_resolve_probe_on() {
+            return;
+        }
         let Some((asked, folder)) = settings() else {
             return;
         };

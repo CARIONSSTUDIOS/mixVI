@@ -711,7 +711,7 @@ pub const ROOT_UAV_VIEW: u32 = 3;
 pub const ROOT_VIEW_OFFSET: u32 = 4;
 /// Host-only root UAV for a bounded checkerboard shadow trace.
 pub const SHADOW_SAMPLE_UAV: u8 = 253;
-pub const SHADOW_SAMPLE_RECORDS: u32 = 131_072;
+pub const SHADOW_SAMPLE_RECORDS: u32 = 262_144;
 pub const SHADOW_SAMPLE_RECORD_BYTES: u32 = 32;
 pub const SHADOW_SAMPLE_HEADER_BYTES: u32 = 16;
 /// `RootType::Other` code of a user-data dword the host fills at a dispatch

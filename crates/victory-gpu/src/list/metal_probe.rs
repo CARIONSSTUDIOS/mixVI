@@ -847,7 +847,45 @@ impl Recording {
         self.probe_post_constants(frame, "packed-shadow-detail-checkerboard-projection", 1, (1, 32));
         self.probe_post_constants(frame, "packed-shadow-detail-checkerboard-camera", 1, (0, 176));
         self.probe_light_buffer(frame, STAGE, (1, 8));
+        self.probe_checkerboard_visibility_inputs(frame, folder);
         self.probe_checkerboard_shadow_maps(frame, folder);
+    }
+
+    fn probe_checkerboard_visibility_inputs(&mut self, frame: u64, folder: &std::path::Path) {
+        use crate::metal::texture::kind;
+        const STAGE: &str = "packed-shadow-detail-checkerboard-visibility";
+        let Some(layout) = self.probe_constants_bytes(1, (0, 1424)) else { return };
+        let Some(indices) = layout.get(0x218..0x220) else { return };
+        let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
+        let indices: BTreeSet<_> = indices.chunks_exact(4)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap())).collect();
+        for index in indices {
+            let Some(address) = start.checked_add(u64::from(index) * step).filter(|at| *at < end) else { continue };
+            let title = crate::descriptor::view(address);
+            let Some((_, entry)) = heap.probe_entry(index) else { continue };
+            let Some(texture) = heap.tex_at(index).or_else(|| heap.depth_at(index).map(|(t, _)| t)) else {
+                tracing::info!(frame, index, ?title, ?entry, "metal checkerboard visibility view has no native texture");
+                continue;
+            };
+            let key = texture.probe_view_key(entry.view);
+            tracing::info!(frame, index, ?title, ?key, format = texture.format,
+                extent = ?shape(&texture), "metal checkerboard visibility view");
+            let Some((format, kind::TWO, title_level, _, 0, 1, _)) = key else { continue };
+            let level = title_level.saturating_sub(texture.first_mip());
+            if level >= texture.mips || texture.samples != 1 || texture.depth_or_layers != 1 {
+                continue;
+            }
+            let label = format!("index{index}");
+            if crate::metal::format::has_depth(format) {
+                let [w, h] = [texture.width, texture.height].map(|n| (n >> level).max(1));
+                if let Some(view) = texture.view((format, kind::TWO, title_level, 1, 0, 1, 0)) {
+                    self.probe_depth_view(texture, view.handle, (w, h), folder,
+                        &format!("post-{STAGE}-{label}-frame{frame}"), false);
+                }
+            } else {
+                self.probe_post_image(frame, STAGE, &label, texture, level);
+            }
+        }
     }
 
     fn probe_checkerboard_shadow_maps(&mut self, frame: u64, folder: &std::path::Path) {
@@ -988,22 +1026,17 @@ impl Recording {
         (slot, offset): (u8, u32),
     ) {
         let Some(folder) = post_folder() else { return };
-        let Some(Root::Table(table)) = self.roots[roots].get(usize::from(slot)) else {
-            return;
-        };
-        let Some(pin) = crate::descriptor::view(table + u64::from(offset) * 4) else {
-            return;
-        };
-        let crate::descriptor::View::Constant(address, size) = *pin else {
-            return;
-        };
-        let mut bytes = vec![0; size.min(2048) as usize];
-        if !bytes.is_empty() && crate::host::read_into(address as *const u8, &mut bytes) {
-            let _ = std::fs::write(
-                folder.join(format!("constants-{stage}-frame{frame}.bin")),
-                bytes,
-            );
+        if let Some(bytes) = self.probe_constants_bytes(roots, (slot, offset)) {
+            let _ = std::fs::write(folder.join(format!("constants-{stage}-frame{frame}.bin")), bytes);
         }
+    }
+
+    fn probe_constants_bytes(&self, roots: usize, (slot, offset): (u8, u32)) -> Option<Vec<u8>> {
+        let Root::Table(table) = self.roots[roots].get(usize::from(slot))? else { return None };
+        let pin = crate::descriptor::view(table + u64::from(offset) * 4)?;
+        let crate::descriptor::View::Constant(address, size) = *pin else { return None };
+        let mut bytes = vec![0; size.min(2048) as usize];
+        (!bytes.is_empty() && crate::host::read_into(address as *const u8, &mut bytes)).then_some(bytes)
     }
 
     fn probe_luminance_inputs(&mut self, frame: u64) {
@@ -1834,6 +1867,7 @@ impl Recording {
         }
         let (element, block) = match texture.format {
             mtl::R8_UINT | mtl::R8_UNORM if stage.starts_with("packed-shadow-detail") => (1, 1),
+            mtl::R16_UNORM if stage == "packed-shadow-detail-checkerboard-visibility" => (2, 1),
             mtl::R16_FLOAT | mtl::BGR5A1_UNORM => (2, 1),
             mtl::R32_FLOAT
             | mtl::R32_UINT

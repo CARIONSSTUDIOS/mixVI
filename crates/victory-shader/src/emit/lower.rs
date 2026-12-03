@@ -10279,14 +10279,24 @@ impl<'a> Lower<'a> {
                     };
                     args.extend(&os);
                     args.push(lod);
-                    self.s.op(
+                    let result = self.s.op(
                         c,
                         "sampleLevel.f32",
                         Attr::ReadOnly,
                         self.s.t.res_ret,
                         62,
                         &args,
-                    )
+                    );
+                    if self.x.mac.shadow_sample_trace
+                        && matches!(inst.machine.offset, 0x6c64 | 0x6cb0 | 0x6dfc | 0x6eec)
+                        && kind == 2
+                        && let Some(index) = self.s.m.heap_handle_index(h)
+                    {
+                        let zero = self.s.m.f32(0);
+                        let value = self.s.m.extract(c, result, dmask.trailing_zeros());
+                        shadow_sample = Some((index, [cs[0], cs[1], zero, lod, value]));
+                    }
+                    result
                 }
                 _ => {
                     if name == "image_gather4" {
@@ -10386,25 +10396,26 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Log the two adaptive gates, the threshold operands and the value
-    /// after convergence. The select itself logs its exact operands and bit
-    /// while lowering the instruction, before register liveness changes.
+    /// Log the adaptive gates and the register values from sampling through
+    /// the final direct term. The adaptive select records its own predicate.
     fn trace_shadow_checkpoint(&mut self, inst: &Inst, b: usize, i: usize) {
-        let site = inst.machine.offset;
-        let name = inst.name();
-        if !matches!((site, name),
-            (0x5a38 | 0x64c8, "s_and_saveexec_b32")
-            | (0x64b8, "v_cmp_le_f32")
-            | (0x663c, "v_sub_f32")
-        ) {
-            return;
-        }
-        let zero = self.s.m.i32(0);
-        let from_register = |lower: &mut Self, reg| {
-            lower.i32_of(inst.read(reg).ok_or("missing shadow trace input")?)
+        let (inputs, result, gate): (&[u8], Option<u8>, Option<u8>) = match (inst.machine.offset, inst.name()) {
+            (0x5a38, "s_and_saveexec_b32") => (&[], None, Some(16)),
+            (0x64c8, "s_and_saveexec_b32") => (&[], None, Some(21)),
+            (0x64b8, "v_cmp_le_f32") => (&[41, 49], None, None),
+            (0x663c, "v_sub_f32") => (&[39, 40], Some(46), None),
+            (0x6648, "v_fmac_f32") => (&[46, 43, 40], Some(40), None),
+            (0x664c, "v_fmac_f32") => (&[41, 43, 58], Some(58), None),
+            (0x71bc, "v_mul_legacy_f32") => (&[50, 40], Some(41), None),
+            (0x71c0, "v_mul_legacy_f32") => (&[47, 58], Some(39), None),
+            (0x71cc, "v_mul_legacy_f32") => (&[41, 32], Some(32), None),
+            (0x7720, "v_add_f32") => (&[31, 32], Some(34), None),
+            (0x774c, "v_cvt_u32_f32") => (&[32], Some(45), None),
+            _ => return,
         };
-        let (payload, guard) = if name == "s_and_saveexec_b32" {
-            let input = if site == 0x5a38 { 16 } else { 21 };
+        let zero = self.s.m.i32(0);
+        let mut payload = [zero; 5];
+        let guard = if let Some(input) = gate {
             let bit = |lower: &mut Self, code| {
                 let val = inst.read(Reg::S(code)).ok_or("missing shadow trace mask")?;
                 let &mask = lower.x.st.masks.get(&val).or_else(|| lower.x.st.other.get(&val))
@@ -10412,14 +10423,21 @@ impl<'a> Lower<'a> {
                 lower.boolean(mask, lower.cur)
             };
             let (Ok(take), Ok(active)) = (bit(self, input), bit(self, EXEC)) else { return };
-            let take = self.s.m.cast(self.cur, Cast::ZExt, take, self.s.t.i32);
-            ([take, zero, zero, zero, zero], Some(active))
+            payload[0] = self.s.m.cast(self.cur, Cast::ZExt, take, self.s.t.i32);
+            Some(active)
         } else {
-            let ((a, b_reg), result) = if site == 0x64b8 { ((41, 49), None) } else { ((39, 40), Some(46)) };
-            let (Ok(a), Ok(b_value), Ok(guard)) = (from_register(self, Reg::V(a)),
-                from_register(self, Reg::V(b_reg)), self.guard(b, i)) else { return };
-            let value = result.and_then(|reg| self.i32_of(inst.write(Reg::V(reg))?).ok()).unwrap_or(zero);
-            ([a, b_value, value, zero, zero], guard)
+            for (&reg, slot) in inputs.iter().zip(&mut payload) {
+                let Some(value) = inst.read(Reg::V(reg)) else { return };
+                let Ok(word) = self.i32_of(value) else { return };
+                *slot = word;
+            }
+            if let Some(reg) = result {
+                let Some(value) = inst.write(Reg::V(reg)) else { return };
+                let Ok(word) = self.i32_of(value) else { return };
+                payload[inputs.len()] = word;
+            }
+            let Ok(guard) = self.guard(b, i) else { return };
+            guard
         };
         self.trace_shadow_checkpoint_words(inst, payload, guard);
     }

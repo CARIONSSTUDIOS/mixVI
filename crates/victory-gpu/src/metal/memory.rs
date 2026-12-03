@@ -2028,6 +2028,13 @@ fn sweep(frame: u64, m: &super::Metal) {
                 "metal residency: wraps nothing named or used left the GPU's reach"
             );
         }
+        static TRIM_SPANS: OnceLock<bool> = OnceLock::new();
+        if *TRIM_SPANS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRIM_IDLE_SPANS")) {
+            let (retired, bytes) = trim_idle_spans(frame, idle);
+            if retired != 0 {
+                tracing::info!(retired, mib = bytes >> 20, "metal retired cold nonresident span buffers");
+            }
+        }
         log_memory_breakdown();
     }
     let mut candidates = super::budget::candidates(&|h| pinned.contains(&h));
@@ -2106,6 +2113,60 @@ fn sweep(frame: u64, m: &super::Metal) {
             "metal residency: allocations out of the GPU's reach"
         );
     }
+}
+
+/// Retires cached Metal buffers over existing title pages once the GPU can
+/// no longer address them. The title's underlying page mappings stay live.
+fn trim_idle_spans(frame: u64, idle: u64) -> (usize, u64) {
+    let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+    let _wraps = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    let nonresident = super::budget::nonresident_spans();
+    if nonresident.is_empty() {
+        return (0, 0);
+    }
+    let mut pinned: std::collections::HashSet<super::Handle> = {
+        let state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state.as_ref().map(|s| s.counts.keys().copied().collect()).unwrap_or_default()
+    };
+    super::texture::extend_linear_parent_handles(&mut pinned);
+    let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+    let mut candidates: Vec<_> = spans
+        .iter()
+        .filter_map(|(&key, w)| {
+            let last = w.last_frame.load(Ordering::Relaxed);
+            (w.owned
+                && w.id.is_none()
+                && nonresident.contains(&w.handle)
+                && !pinned.contains(&w.handle)
+                && frame.saturating_sub(last) >= idle)
+                .then_some((last, key))
+        })
+        .collect();
+    candidates.sort_unstable();
+    let mut retired = 0;
+    let mut bytes = 0;
+    for (_, key) in candidates {
+        if retired >= EVICTS_PER_SWEEP || bytes >= EVICT_BYTES_PER_SWEEP {
+            break;
+        }
+        let w = &spans[&key];
+        if super::pages::any_covered(key.0 as u64, key.1 as u64)
+            || crate::descriptor::metal::wrap_in_use(w.wrap_id)
+        {
+            continue;
+        }
+        let Some(w) = spans.remove(&key) else { continue };
+        for view in crate::descriptor::metal::wrap_gone(w.wrap_id) {
+            bury_view(view);
+        }
+        bury_wrap(&w);
+        retired += 1;
+        bytes += w.len as u64;
+    }
+    if retired != 0 {
+        MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+    (retired, bytes)
 }
 
 /// Releases the owned wraps, over backings nothing can reach, whose memory
@@ -2529,6 +2590,44 @@ mod tests {
         }
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn an_idle_nonresident_span_keeps_its_title_pages_when_recreated() {
+        let _held = counting_tests();
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED an_idle_nonresident_span_keeps_its_title_pages_when_recreated: no Metal bridge");
+            return;
+        };
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const PAGE: usize = 1 << 16;
+        const LEN: usize = 2 * PAGE;
+        // SAFETY: these pages belong to this test until the wraps go away.
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u32>();
+        assert!(!memory.is_null());
+        // SAFETY: the newly allocated range starts with an aligned writable word.
+        unsafe { memory.write(0x1234_5678) };
+        let base = memory as usize;
+        wrap(base, PAGE);
+        wrap(base + PAGE, PAGE);
+        let (prior, pins) = collecting(|| translate(base as u64, LEN as u64).expect("cross-wrap span"));
+        assert!(prior.id.is_none());
+        m.resident(prior.handle, false);
+        super::super::budget::taken(&[prior.handle]);
+        let frame = crate::frame::current().saturating_add(90);
+        trim_idle_spans(frame, 64);
+        assert!(SPANS.read().unwrap().contains_key(&(base, LEN)), "a recorded span stays cached");
+        drop(pins);
+
+        trim_idle_spans(frame, 64);
+        assert!(!SPANS.read().unwrap().contains_key(&(base, LEN)), "the cold span was retired");
+        let revived = translate(base as u64, LEN as u64).expect("new span over the same pages");
+        assert_ne!(revived.wrap_id, prior.wrap_id);
+        // SAFETY: trimming the Metal view preserves the title mapping above.
+        assert_eq!(unsafe { memory.read() }, 0x1234_5678);
+        unwrap(base, LEN);
+        // SAFETY: the title memory is no longer wrapped by this test.
+        unsafe { VirtualFree(memory.cast(), 0, MEM_RELEASE) };
     }
 
     #[test]

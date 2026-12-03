@@ -457,6 +457,16 @@ pub(crate) fn is_managed(handle: Handle) -> bool {
     map.as_ref().is_some_and(|m| m.contains_key(&handle))
 }
 
+/// Cached views over multiple title wraps that already left GPU residency.
+#[cfg(windows)]
+pub(crate) fn nonresident_spans() -> std::collections::HashSet<Handle> {
+    let map = BACKINGS.lock().unwrap_or_else(|e| e.into_inner());
+    map.iter()
+        .flat_map(|backings| backings.iter())
+        .filter_map(|(&handle, backing)| (!backing.resident && backing.span.0 != 0).then_some(handle))
+        .collect()
+}
+
 /// Marks `handles` as out of the residency set; their bytes taken out.
 pub(crate) fn taken(handles: &[Handle]) -> (u64, u64) {
     let mut count = 0;

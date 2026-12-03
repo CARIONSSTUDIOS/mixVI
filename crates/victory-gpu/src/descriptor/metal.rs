@@ -1362,14 +1362,9 @@ fn use_shard(wrap_id: u64) -> &'static Mutex<Option<UseMap>> {
     &USES[(wrap_id as usize) & (USE_SHARDS - 1)]
 }
 
-/// Whether a live view heap's slot names wrap `wrap_id` with an unordered
-/// (write) view: such a wrap's pages must keep being named, or the writes a
-/// shader computes there land in the null view and are lost
-/// (`crate::metal::memory::evict_idle`).
 /// Whether any live view heap's slot currently references `wrap_id` (SRV, CBV,
 /// or UAV). Used before freeing an idle owned span so no descriptor heap slot
 /// is ever left pointing at a released GPU address.
-#[allow(dead_code)]
 pub(crate) fn wrap_in_use(wrap_id: u64) -> bool {
     if wrap_id == 0 {
         return false;
@@ -1400,6 +1395,8 @@ pub(crate) fn wrap_in_use(wrap_id: u64) -> bool {
     false
 }
 
+/// Whether a live heap has an unordered view of a wrap. GPU writes still
+/// need the named pages even when the wrap has otherwise gone idle.
 pub(crate) fn wrap_uav_viewed(wrap_id: u64) -> bool {
     if wrap_id == 0 {
         return false;

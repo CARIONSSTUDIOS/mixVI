@@ -1029,6 +1029,13 @@ impl Recording {
                     let path = folder.join(format!("packed-{stage}-indices-frame{frame}-n{index_bytes}.bin"));
                     self.probe_buffer_snapshot(indices, index_bytes, path);
                 }
+                if hash == "e63c35e6d9301ca8" && self.probe_packed_clothing_transforms(frame, &stage, folder, 32, 40) {
+                    tracing::info!(frame, stage, depth_state = pipeline.depth,
+                        cull = pipeline.raster.cull, winding = pipeline.raster.winding,
+                        viewports = ?self.viewports, scissors = ?self.scissors, "metal packed clothing depth state");
+                    self.probe_depth_snapshot(self.depth.map(|view| view.key()), folder,
+                        &format!("post-{stage}-output-frame{frame}"));
+                }
             }
         }
     }
@@ -1351,10 +1358,31 @@ impl Recording {
         }
         if hash == "093c64546c55554e" {
             self.probe_packed_clothing_groups(frame, stage, folder);
+            self.probe_packed_clothing_transforms(frame, stage, folder, 40, 48);
             if let Some((_, bytes)) = vertex_data {
                 self.probe_packed_clothing_skin(frame, stage, folder, bytes / 8);
             }
         }
+    }
+
+    fn probe_packed_clothing_transforms(
+        &mut self, frame: u64, stage: &str, folder: &std::path::Path,
+        model_dword: u64, projection_dword: u32,
+    ) -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PACKED_CLOTHING_TRANSFORMS")) {
+            return false;
+        }
+        // The color variant adds material inputs before the model and projection bindings.
+        self.probe_post_constants(frame, stage, 0, (1, projection_dword));
+        let Some((address, bytes)) = self.probe_graphics_buffer_range(1, model_dword) else { return false };
+        let bytes = bytes.min(128);
+        let named = crate::metal::pages::probe_named_pages(address, 2);
+        let path = folder.join(format!("packed-{stage}-models-frame{frame}-n{bytes}.bin"));
+        let captured = self.probe_buffer_snapshot(address, bytes, path);
+        tracing::info!(frame, stage, address, bytes, model_dword, projection_dword, captured,
+            named = format_args!("{named:#04x}"), "metal captured packed clothing transforms");
+        captured
     }
 
     fn probe_packed_clothing_groups(&mut self, frame: u64, stage: &str, folder: &std::path::Path) {

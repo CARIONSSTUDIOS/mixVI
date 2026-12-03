@@ -40,6 +40,11 @@ fn trace_sun(frame: u64) -> bool {
         .is_some_and(|first| (first..=first.saturating_add(24)).contains(&frame))
 }
 
+fn directional_probe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_DIRECTIONAL"))
+}
+
 fn directional_shadow(hash: &str) -> bool {
     matches!(hash,
         "e9c39e7efe3c508d" | "43ce3255529b200a" | "c2d3fdeffa839418"
@@ -310,7 +315,7 @@ impl Recording {
         self.sun_probe = None;
         self.hdr_compute_probe = None;
         let frame = crate::frame::current();
-        let directional = sun_probe_on() && directional_shadow(&shader.hash);
+        let directional = directional_probe_on() && directional_shadow(&shader.hash);
         if directional {
             static SEEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
             if SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(shader.hash.clone()) {
@@ -349,7 +354,7 @@ impl Recording {
                 continue;
             };
             let actual = shape(&texture);
-            if directional && sun {
+            if directional && hdr {
                 tracing::info!(frame, hash = %shader.hash, ?actual, handle = texture.handle,
                     slot = u.slot, offset = u.table_offset_dwords, format = texture.format,
                     "metal directional shadow UAV");

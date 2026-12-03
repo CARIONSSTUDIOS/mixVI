@@ -78,7 +78,9 @@ A later replay left CPU-only commits lazy and reduced peak Metal allocation from
 
 The native Metal launcher now refreshes the primary and secondary head textures used by the standard and packed head shaders. In the later dayroom capture, all twenty sampled head mips matched their backing data and the run reported zero GPU errors. The guard still rendered too dark. The captured lighting draw read an all-zero indirect-light texture, which is being traced upstream.
 
-The latest native-light replay continued through the gate into the prison office and the flashback. It ran with zero GPU errors and a 9.33 FPS scene median. The gate readback matched the screen-probe diffuse output to the texture used by tiled lighting at every pixel. Only 15,088 of 639,600 pixels contained diffuse light, and the sampled faces received zero.
+A native-light replay continued through the gate into the prison office and the flashback with zero GPU errors and a 9.33 FPS scene median. The gate readback matched the screen-probe diffuse output to the texture used by tiled lighting at every pixel. Only 15,088 of 639,600 pixels contained diffuse light, and the sampled faces received zero.
+
+A longer replay reached the first flashback interaction. Both Final Gather dispatches together covered every tile in the hallway, but their diffuse output was zero at the sampled frame. Metal reported 18 out-of-memory errors during the earlier diner transition. The prison office also showed visibly stepped shadows across Lucia’s face and clothing.
 
 A diner capture verified that three packed indirect-light inputs shared their GPU-written textures and contained lighting data. The same frame had a populated local-light tile list. This result applies to the sampled tiled lighting draw.
 

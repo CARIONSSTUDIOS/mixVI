@@ -44,6 +44,8 @@ Override any setting via environment variables (e.g. `VICTORY_RENDER_SCALE=0.6`,
 
 ## MIXVI development direction
 
+The cache-matched Rosetta 2 opening replay showed diner characters, the “Nine Months Ago” title and the sunlit prison prologue. Some diner shots still go nearly dark. The warmed replay logged 3,205 shader-cache hits, zero misses and one pipeline wait-budget warning. See the [replay measurements](CONTINUE-WITH-AI.md#verified-warm-opening-replay).
+
 The latest M4 prebuild completed all **27,146 queued Metal pipelines** out of 28,164 pack records. It now builds the one-eighth-resolution temporal directional-shadow shader. Its wave32 program contains a branch no lane can take. The recompiler skips the mask calculation on that edge. An exact match for a rasterizer state with 0.2 slope-scaled depth bias added one graphics pipeline. Another 1,018 records need pipeline descriptions or compatible shader stages. The previous diner replay showed dark faces and bands in direct light. See the [verification notes](CONTINUE-WITH-AI.md#directional-shadow-pipeline-recovery). Use the launcher's `--prebuild` option to warm the shader pack with the playback settings. The [prebuild and replay commands](CONTINUE-WITH-AI.md#prebuild-and-replay-with-the-same-shader-cache) include the tested Series S render profile.
 
 MIXVI development now uses this public ViMac Radicle project as its working base: [`rad:z2eMdsThVmw85DvnRgcYn5fjEAfhR`](https://radicle.network/nodes/iris.radicle.network/rad%3Az2eMdsThVmw85DvnRgcYn5fjEAfhR), branch `vimac-res-fix`. The local branch starts from Radicle commit `3d4e40c`; the prior private GitHub MIXVI repository is kept separately and is not this branch's history.

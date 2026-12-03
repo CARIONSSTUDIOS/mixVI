@@ -608,19 +608,25 @@ impl Recording {
         let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { return };
         let Some((address, bytes)) = crate::descriptor::host::buffer_range(&view) else { return };
         let len = bytes.min(128 << 10);
-        if len == 0 {
-            return;
+        let path = folder.join(format!("buffer-{stage}-slot{slot}-dword{offset}-frame{frame}.bin"));
+        if self.probe_buffer_snapshot(address, len, path) {
+            tracing::info!(frame, stage, slot, offset, address, bytes, "metal light probe buffer");
         }
-        let Some(place) = self.translate_cached(address, len).filter(|p| p.left as u64 >= len) else { return };
-        let Some(buffer) = crate::metal::metal().and_then(|m| m.new_buffer(len as usize)) else { return };
+    }
+
+    fn probe_buffer_snapshot(&mut self, address: u64, len: u64, path: PathBuf) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(place) = self.translate_cached(address, len).filter(|p| p.left as u64 >= len) else { return false };
+        let Some(buffer) = crate::metal::metal().and_then(|m| m.new_buffer(len as usize)) else { return false };
         self.current.stream.barrier();
         self.current.stream.copy((place.handle, place.offset), (buffer.handle, 0), len);
         self.current.stream.fix_place(0, 1, address, len);
         self.current.stream.barrier();
-        tracing::info!(frame, stage, slot, offset, address, bytes, "metal light probe buffer");
-        self.current.target_dumps.push(TargetDump { buffer, len: len as usize,
-            path: folder.join(format!("buffer-{stage}-slot{slot}-dword{offset}-frame{frame}.bin")),
+        self.current.target_dumps.push(TargetDump { buffer, len: len as usize, path,
             saved: AtomicBool::new(false), _texture: None });
+        true
     }
 
     fn probe_srv_record(
@@ -873,13 +879,15 @@ impl Recording {
         }
     }
 
-    fn probe_bvh_root_addresses(&self, frame: u64) {
+    fn probe_bvh_root_addresses(&mut self, frame: u64) {
+        let Some(folder) = post_folder() else { return };
         let Some(Root::Table(table)) = self.roots[1].get(1) else { return };
+        let table = *table;
         let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
         // The near and far traversals read their packed root addresses as
         // scalar data, including when they never use the SRV as a typed view.
         for offset in [8u32, 48] {
-            let at = *table + u64::from(offset) * 4;
+            let at = table + u64::from(offset) * 4;
             if !(start..end).contains(&at) {
                 continue;
             }
@@ -888,6 +896,13 @@ impl Recording {
             let view = crate::descriptor::view(at);
             tracing::info!(frame, offset, index, ?mirrored, title_view = ?view.as_deref(),
                 "metal screen probe BVH root descriptor");
+            let Some([lo, hi, ..]) = mirrored else { continue };
+            let address = u64::from(hi) << 32 | u64::from(lo & !0xff);
+            if address != 0 {
+                let path = folder.join(format!("bvh-root-slot1-dword{offset}-frame{frame}.bin"));
+                let captured = self.probe_buffer_snapshot(address, 128, path);
+                tracing::info!(frame, offset, address, captured, "metal screen probe BVH header");
+            }
         }
     }
 

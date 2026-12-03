@@ -3146,6 +3146,20 @@ impl Recording {
                 let Some((to, to_level, to_slice, to_format)) = dest else {
                     return false;
                 };
+                #[cfg(feature = "diagnostics")]
+                if tracing::enabled!(target: "victory_gpu::depth_copies", tracing::Level::DEBUG) {
+                    use format::mtl::{DEPTH32_FLOAT, DEPTH32_FLOAT_STENCIL8};
+                    let cross_depth = matches!((from.format, to.format),
+                        (DEPTH32_FLOAT, DEPTH32_FLOAT_STENCIL8) | (DEPTH32_FLOAT_STENCIL8, DEPTH32_FLOAT));
+                    static CROSS_DEPTH: AtomicU64 = AtomicU64::new(0);
+                    static OTHER: AtomicU64 = AtomicU64::new(0);
+                    let count = if cross_depth { &CROSS_DEPTH } else { &OTHER }.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count.is_power_of_two() {
+                        tracing::debug!(target: "victory_gpu::depth_copies", count, cross_depth,
+                            frame = crate::frame::current(), from_format, to_format, from_mtl = from.format,
+                            to_mtl = to.format, "texture copy with resolved endpoints");
+                    }
+                }
                 if from.expanded_packed_color() != to.expanded_packed_color() && from.format != to.format {
                     return Self::unsupported_packed_color_copy();
                 }

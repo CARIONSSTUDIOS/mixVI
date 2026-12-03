@@ -781,7 +781,7 @@ impl Recording {
         let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
         // The root value points to the table start. The ISA addresses these slots
         // from that base, independently of the used-resource range metadata.
-        for offset in [880, 992, 1168] {
+        for offset in [752, 880, 992, 1000, 1168, 1264] {
             let Some(at) = table.checked_add(u64::from(offset) * 4).filter(|at| (start..end).contains(at)) else {
                 continue;
             };
@@ -813,6 +813,11 @@ impl Recording {
         }
         self.probe_light_buffer(frame, STAGE, (0, 192));
         self.probe_post_constants(frame, STAGE, 1, (0, 192));
+        // The compare-sample descriptor indices come from per-light records at
+        // table dword 0. The visible tile's light list is read from dword 216.
+        self.probe_light_buffer(frame, STAGE, (0, 0));
+        self.probe_light_buffer(frame, STAGE, (0, 216));
+        self.probe_post_constants(frame, "packed-shadow-detail-checkerboard-layout", 1, (0, 1424));
         self.probe_light_buffer(frame, STAGE, (1, 8));
     }
 

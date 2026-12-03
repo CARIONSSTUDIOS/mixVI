@@ -210,13 +210,98 @@ fn the_completion_word_moves_with_no_wait() {
 const BINDING: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-binding.dxil"));
 
 /// The converter runtime's heap entry: GPU address, texture view id, metadata.
-#[cfg(victory_dxc_metal)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Entry {
     gpu: u64,
     view: u64,
     metadata: u64,
+}
+
+/// Wave32 byte-addressed neighbor reads and a cross-row read after EXEC
+/// widens, compiled by the recompiler and run by the Metal bridge.
+#[test]
+fn wave32_shadow_neighbor_reads_on_metal() {
+    use victory_shader::emit::{self, Options, root::{Visibility, with_root_signature}};
+    use victory_shader::native::{ComputeIo, StageIo};
+    use victory_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let Some(m) = bridge("wave32_shadow_neighbor_reads_on_metal") else { return };
+    let words: [u32; 41] = [
+        0xbe840300, 0xbe850380, 0xf4080a02, 0xfa000000, // load the raw output descriptor
+        0xd7460000, 0x04010501, // v0 = (local_y << 2) + local_x
+        0x4a0400ff, 0x00003000, // v2 = 0x3000 + lane
+        0x4a0600ff, 0xbeef0000, 0x4a0800ff, 0xcafe0000, // v3/v4 = distinct sentinels
+        0x4a020088, 0x34020282, 0x4a0202ff, 0x00000103, // byte selector: (lane + 8) * 4 + 0x103
+        0x7d880090, 0xbe943c6a, 0xbf880003, // restrict EXEC to lanes 0..15
+        0xdacc0000, 0x03000201, 0xbf8cc07f, 0xbefe0314, // ds_bpermute_b32 v3, v1, v2; restore
+        0xbe8603ff, 0x76543210, 0xbe8703ff, 0xfedcba98, // preserve the index within each row
+        0x7d880090, 0xbe943c6a, 0xbf880006, // narrow EXEC again and take the branch
+        0xbe8e037e, 0xbefe03c1, // save and reopen EXEC inside the branch
+        0xd7780005, 0x001c0d02, // v_permlanex16_b32 v5, v2, s6, s7 (read the other row)
+        0xbefe030e, 0x7e080305, 0xbefe0314, // v4 keeps the result for lanes 0..15 only
+        0x34200083, 0xe0741000, 0x800a0310, 0xbf810000, // store both results for every lane
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 32,
+        layout: vec![RootParam {
+            root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0,
+            lower_bound: 0, stride: 0, dwords: 4, user_data: 0, slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: (1 << 1) | (1 << 11), threads: [4, 8, 1] }),
+        code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+    let p = victory_shader::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = victory_shader::structure::structure(&p).unwrap();
+    let res = victory_shader::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = victory_shader::io::raise(&p, &native).unwrap();
+    let heap = Memory::new(1 << 16);
+    let data = Memory::new(1 << 16);
+    let wh = m.wrap(heap.at, heap.len).unwrap();
+    let wd = m.wrap(data.at, data.len).unwrap();
+    // SAFETY: heap contains a writable entry at index zero, and both wraps outlive the submits.
+    unsafe { heap.at.cast::<Entry>().write(Entry { gpu: wd.gpu, view: 0, metadata: 256 }) };
+    let mut baseline_dxil = Vec::new();
+    for wave32_lockstep in [false, true] {
+        let shader = emit::emit_with(
+            &Container { parts: Vec::new() }, &native, &p, &st, &io, &res,
+            Options { host_wave32: true, wave32_mask_joins: true, wave32_lockstep, ..Options::default() },
+        ).expect("translate the lane fixture");
+        if wave32_lockstep {
+            assert_ne!(shader.dxil, baseline_dxil, "lockstep fell back to the baseline translation");
+        } else {
+            baseline_dxil.clone_from(&shader.dxil);
+        }
+        let layout = crate::pipeline::layout::layout(&[(&shader, Visibility::All)], true, true);
+        let container = with_root_signature(&shader.dxil, &layout.root.serialize()).unwrap();
+        let pipeline = m.compute_pipeline(&container).expect("convert the lane fixture");
+        assert_eq!(pipeline.threads, [4, 8, 1]);
+        data.words()[..64].fill(0xdeadbeef);
+        let mut s = Stream::default();
+        s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, 0), &[0; 16], [1, 1, 1]);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), 0);
+        for (lane, values) in data.words()[..64].chunks_exact(2).enumerate() {
+            let lane = lane as u32;
+            let nearest = match lane {
+                0..8 => 0x3008 + lane,
+                8..16 => 0,
+                _ => 0xbeef0000 + lane,
+            };
+            let opposite = if lane < 16 { 0x3010 + lane } else { 0xcafe0000 + lane };
+            assert_eq!(values, [nearest, opposite], "lockstep={wave32_lockstep} lane={lane}");
+        }
+        m.release(pipeline.handle);
+    }
+    for h in [wh.handle, wd.handle] {
+        m.release(h);
+    }
 }
 
 #[cfg(victory_dxc_metal)]

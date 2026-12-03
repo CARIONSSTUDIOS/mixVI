@@ -262,8 +262,14 @@ pub(super) struct TargetDump {
     _texture: Option<Arc<MetalTexture>>,
 }
 
+#[derive(Clone, Copy)]
+enum DrawSample {
+    CharacterRows(u32),
+    ColorPatch { origin: [u32; 2], buffer: u64, sequence: u32 },
+}
+
 pub(super) struct PostDraw {
-    character_rows: Option<u32>,
+    sample: Option<DrawSample>,
     frame: u64,
     stage: &'static str,
     target: Arc<MetalTexture>,
@@ -864,7 +870,7 @@ impl Recording {
                 }
             }
         }
-        self.hdr_compute_probe = Some(PostDraw { frame, stage, target: texture.clone(), level: 0, character_rows: None });
+        self.hdr_compute_probe = Some(PostDraw { frame, stage, target: texture.clone(), level: 0, sample: None });
     }
 
     fn probe_packed_shadow_writer(&mut self, frame: u64, hash: &str, texture: &Arc<MetalTexture>) {
@@ -886,7 +892,7 @@ impl Recording {
         {
             self.probe_checkerboard_sources(frame);
         }
-        self.hdr_compute_probe = Some(PostDraw { frame, stage, target: texture.clone(), level: 0, character_rows: None });
+        self.hdr_compute_probe = Some(PostDraw { frame, stage, target: texture.clone(), level: 0, sample: None });
     }
 
     fn probe_checkerboard_sources(&mut self, frame: u64) {
@@ -1589,7 +1595,7 @@ impl Recording {
     ) -> Option<PostDraw> {
         let folder = post_folder()?;
         // End the sampled draw before another draw can write to the same attachment.
-        if self.post_probe.as_ref().is_some_and(|mark| mark.character_rows.is_some()) {
+        if self.post_probe.as_ref().is_some_and(|mark| mark.sample.is_some()) {
             self.end_pass();
         }
         let (shader, _) = pipeline
@@ -1621,6 +1627,18 @@ impl Recording {
                 }
             }
         }
+        static COLOR_PATCH: OnceLock<Option<[u32; 2]>> = OnceLock::new();
+        let origin = COLOR_PATCH.get_or_init(|| {
+            let value = std::env::var("VICTORY_METAL_TRACE_COLOR_PATCH").ok()?;
+            let (x, y) = value.split_once(',')?;
+            Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
+        });
+        if let Some(origin) = *origin
+            && settings().and_then(|(at, _)| at.frame()) == Some(frame)
+            && let Some(mark) = self.begin_color_patch(frame, origin, &shader.hash, folder)
+        {
+            return Some(mark);
+        }
         static CHARACTER_ROWS: OnceLock<bool> = OnceLock::new();
         if *CHARACTER_ROWS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_CHARACTER_ROWS"))
             && trace_clothing_geometry(frame)
@@ -1639,7 +1657,7 @@ impl Recording {
                 draws.1
             };
             if sequence <= 256 {
-                let mark = PostDraw { frame, stage: "character-rows", target, level: 0, character_rows: Some(sequence) };
+                let mark = PostDraw { frame, stage: "character-rows", target, level: 0, sample: Some(DrawSample::CharacterRows(sequence)) };
                 let indices = self.packed_clothing_views().map(|views| (views.indices, views.index_bytes));
                 tracing::info!(frame, sequence, pixel = %shader.hash, kind = layout.kind, ?indices,
                     width, height, "metal sampled character color rows");
@@ -1738,7 +1756,7 @@ impl Recording {
             return None;
         }
         let mark = PostDraw {
-            character_rows: None,
+            sample: None,
             frame,
             stage,
             target: texture.clone(),
@@ -2037,6 +2055,48 @@ impl Recording {
         }
     }
 
+    /// Keep both 32x32 samples in one readback until this segment completes.
+    fn begin_color_patch(
+        &mut self, frame: u64, origin: [u32; 2], pixel: &str, folder: &std::path::Path,
+    ) -> Option<PostDraw> {
+        let (attachment, target, (w, h), 1, _) = super::attachment(self.colors.first()?.as_ref()?, false)? else {
+            return None;
+        };
+        if attachment.level != 0 || attachment.slice != 0 || target.samples != 1
+            || !matches!(target.format, mtl::RGBA8_UNORM | mtl::RGBA8_UNORM_SRGB)
+            || w < 512 || h < 256 || origin[0].checked_add(32)? > w || origin[1].checked_add(32)? > h
+        {
+            return None;
+        }
+        static DRAWS: Mutex<(u64, u32)> = Mutex::new((0, 0));
+        let sequence = {
+            let mut draws = DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+            if draws.0 != frame { *draws = (frame, 0); }
+            if draws.1 >= 2048 { return None; }
+            draws.1 += 1;
+            draws.1
+        };
+        let len = 2 * 32 * 256;
+        let buffer = crate::metal::metal()?.new_buffer(len)?;
+        let handle = buffer.handle;
+        self.end_pass();
+        self.copy_color_patch(&target, origin, handle, 0);
+        let path = folder.join(format!("color-patch-{frame}-{sequence}-{pixel}-t{}-w{w}-h{h}.bin", target.handle));
+        self.current.target_dumps.push(TargetDump {
+            buffer, len, path, saved: AtomicBool::new(false), _texture: Some(target.clone()),
+        });
+        Some(PostDraw {
+            frame, stage: "color-patch", target, level: 0,
+            sample: Some(DrawSample::ColorPatch { origin, buffer: handle, sequence }),
+        })
+    }
+
+    fn copy_color_patch(&mut self, target: &MetalTexture, [x, y]: [u32; 2], buffer: u64, offset: u64) {
+        self.current.stream.barrier();
+        self.current.stream.download(target.handle, 0, 0, [x, y, 0], [32, 32, 1], buffer, offset, 256, 32 * 256);
+        self.current.stream.barrier();
+    }
+
     /// Sample a character's color writes across the image without retaining a full target per draw.
     fn probe_character_rows(&mut self, mark: &PostDraw, sequence: u32, side: &str) {
         let Some(folder) = post_folder() else { return };
@@ -2061,9 +2121,17 @@ impl Recording {
         let Some(mark) = self.post_probe.take() else {
             return;
         };
-        if let Some(sequence) = mark.character_rows {
-            self.probe_character_rows(&mark, sequence, "after");
-            return;
+        match mark.sample {
+            Some(DrawSample::CharacterRows(sequence)) => {
+                self.probe_character_rows(&mark, sequence, "after");
+                return;
+            }
+            Some(DrawSample::ColorPatch { origin, buffer, sequence }) => {
+                self.copy_color_patch(&mark.target, origin, buffer, 32 * 256);
+                tracing::info!(frame = mark.frame, sequence, "metal completed color patch pair");
+                return;
+            }
+            None => {}
         }
         if character_geometry(mark.stage) && let Some(folder) = post_folder() {
             self.probe_depth_snapshot(self.depth.map(|view| view.key()), folder,

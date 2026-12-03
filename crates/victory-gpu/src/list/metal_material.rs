@@ -112,11 +112,11 @@ impl Recording {
         let poll_body = matches!(layout.kind, "skin" | "skin-packed" | "standard" | "standard-variant" | "cutout")
             && *POLL_BODY.get_or_init(|| crate::switch::on("VICTORY_METAL_ACTIVE_BODY_TEXTURES"));
         let primary_index = material.indices[0];
-        // Word 6 of both head layouts can retain older facial texture blocks
-        // even when the primary mip chain already matches the title.
+        // These secondary head bindings can retain older texture blocks
+        // after the primary mip chain already matches the title.
         let head_detail = (matches!(layout.kind, "head" | "head-packed")
             && *POLL_HEAD_DETAIL.get_or_init(|| crate::switch::on("VICTORY_METAL_ACTIVE_HEAD_DETAIL")))
-            .then_some(material.indices[6]);
+            .then(|| [3, 4, 6, 7].map(|word| material.indices[word]));
         let indices = &mut material.indices[..layout.words.len()];
         indices.sort_unstable();
 
@@ -153,7 +153,9 @@ impl Recording {
         for &(index, _) in slots.iter() {
             if let Some(texture) = heap.tex_at(index) {
                 crate::metal::texture::note_sampled(&texture);
-                if poll_body || (poll_primary && index == primary_index) || head_detail == Some(index) {
+                if poll_body || (poll_primary && index == primary_index)
+                    || head_detail.is_some_and(|indices| indices.contains(&index))
+                {
                     crate::metal::texture::poll_material(&texture);
                 }
                 self.current.keep.push(texture);

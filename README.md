@@ -326,7 +326,7 @@ You need:
 
    On a Mac with less than 32 GB of memory the backend keeps less pipeline state in memory by itself: three shader compiles at a time instead of two thirds of the processors, one binary archive shard open at first (the rest are opened as compiles miss), and 96 converted programs kept instead of 512. `VICTORY_METAL_PIPELINE_WORKERS=<n>` sets the compiles at once (`0` makes every pipeline on the game's own thread), `VICTORY_METAL_ARCHIVE_SHARDS=<n>` the shards opened at first (`0`, all), and `VICTORY_METAL_IR_CACHE_ENTRIES=<n>` the converted programs kept (`0`, no cap); each is read once, and each logs what it decided.
 
-   For controllers, rerun `./setup.sh` on older installs to add SDL2 support, then reconnect the pad and restart the game. No controller? The keyboard drives a stand-in pad; the keys and controller details are under "Controls" in [docs/macos.md](docs/macos.md#controls).
+   The regular launcher accepts Bluetooth controllers. For an interactive run based on a scripted test, set `VICTORY_HOST_PADS=1` and `VICTORY_PAD_REARM=1` before restarting. Scripted keyboard tests use `VICTORY_HOST_PADS=0`. On older installs, rerun `./setup.sh` to add SDL2 support, then reconnect the pad and restart the game. The keyboard mappings and controller setup are under [Controls](docs/macos.md#controls).
 
 ### Optional: the wire limit
 

@@ -101,8 +101,10 @@ impl Recording {
         let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
         let Some(mut material) = self.material_textures(layout) else { return };
         static POLL_HEAD: OnceLock<bool> = OnceLock::new();
+        static POLL_CLOTHING: OnceLock<bool> = OnceLock::new();
         let poll_primary = match layout.kind {
             "head" | "head-packed" => *POLL_HEAD.get_or_init(|| crate::switch::on("VICTORY_METAL_ACTIVE_HEAD_TEXTURES")),
+            "multi-uv" | "multi-uv-variant" => *POLL_CLOTHING.get_or_init(|| crate::switch::on("VICTORY_METAL_ACTIVE_CLOTHING_TEXTURES")),
             _ => false,
         };
         let primary_index = material.indices[0];

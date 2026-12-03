@@ -64,6 +64,8 @@ pub(crate) enum Kind {
     ClearUav = 25,
     /// GPU-side rectangle-list vertex expansion for an indirect non-indexed draw.
     ExpandRectsIndirect = 26,
+    /// Destination buffer and the number of clamped records to read.
+    ProbeClampedMesh = 27,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -305,6 +307,10 @@ impl Stream {
             rest[7],
         ];
         self.push(Kind::Indirect, &words);
+    }
+
+    pub(crate) fn probe_clamped_mesh(&mut self, destination: Handle, records: u32) {
+        self.push(Kind::ProbeClampedMesh, &[destination, u64::from(records)]);
     }
 
     /// Binds vertex buffers for a pipeline with an input layout: per title

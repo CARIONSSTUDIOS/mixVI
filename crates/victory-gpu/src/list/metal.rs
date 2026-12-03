@@ -2880,7 +2880,7 @@ impl Recording {
                 if let Some((_, _, _, _, idx_va, idx_len)) = rect_index {
                     self.current.stream.fix_place(10, 11, idx_va, idx_len);
                 }
-                self.probe_character_indirect(records_va, at, stride, max, count_va.zip(counted));
+                self.probe_character_indirect(records_va, at, stride, max, count_va.zip(counted), false);
                 return true;
             }
         }
@@ -2926,7 +2926,7 @@ impl Recording {
                 self.current.stream.fix_place(10, 11, va, len);
             }
         }
-        self.probe_character_indirect(records_va, at, stride, max, count_va.zip(counted));
+        self.probe_character_indirect(records_va, at, stride, max, count_va.zip(counted), kind == 3);
         true
     }
 }

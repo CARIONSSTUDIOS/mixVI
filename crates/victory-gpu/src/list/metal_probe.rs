@@ -924,11 +924,32 @@ impl Recording {
         stride: u32,
         max: u32,
         count: Option<(u64, (u64, u64))>,
+        mesh: bool,
     ) {
         let Some(mark) = self.post_probe.as_ref().filter(|p| character_geometry(p.stage)) else { return };
         let (frame, stage) = (mark.frame, mark.stage);
         self.end_pass();
         self.probe_indirect_arguments(frame, stage, records_address, records, stride, max, count);
+        static CLAMPED: OnceLock<bool> = OnceLock::new();
+        if mesh && *CLAMPED.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_CLAMPED_MESH")) {
+            self.probe_clamped_mesh(frame, stage, max);
+        }
+    }
+
+    fn probe_clamped_mesh(&mut self, frame: u64, stage: &str, max: u32) {
+        let Some(folder) = post_folder() else { return };
+        let records = max.min(4);
+        if records == 0 {
+            return;
+        }
+        // The bridge returns the shared budget word and five dwords per record.
+        let len = 4 + 20 * records as usize;
+        let Some(buffer) = crate::metal::metal().and_then(|m| m.new_buffer(len)) else { return };
+        self.current.stream.probe_clamped_mesh(buffer.handle, records);
+        let path = folder.join(format!("clamped-{stage}-frame{frame}-records{records}.bin"));
+        self.current.target_dumps.push(TargetDump {
+            buffer, len, path, saved: AtomicBool::new(false), _texture: None,
+        });
     }
 
     pub(super) fn probe_character_draw(&mut self, groups: Option<[u32; 3]>) {
@@ -1040,6 +1061,7 @@ impl Recording {
         if geometry {
             tracing::info!(
                 frame, stage, mesh = pipeline.mesh, depth_state = pipeline.depth,
+                cull = pipeline.raster.cull, winding = pipeline.raster.winding,
                 viewports = ?self.viewports, scissors = ?self.scissors,
                 "metal character geometry state"
             );

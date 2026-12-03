@@ -2248,6 +2248,7 @@ enum {
     K_AMBIENT = 24, // pass (0 keep..6 hold), uav tex, srv tex, sky tex, gx, gy, gz, const_ptr, const_len
     K_CLEAR_UAV = 25, // mode (0 buf, 1..9 tex), handle, p2, p3, p4, v0|v1, v2|v3
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
+    K_PROBE_CLAMPED_MESH = 27, // output buffer, records to capture
 };
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
@@ -3225,6 +3226,7 @@ static NTSTATUS submit(void *p)
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1, rect_slot = -1, depth_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
+        u64 last_mesh_offset = 0, last_mesh_records = 0;
         u64 done_serial = (indirect || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes || (scratch_live && (last_serial & 15) == 0))
             ? event.signaledValue : 0;
         if (done_serial) scratch_trim(last_serial, done_serial);
@@ -3266,6 +3268,7 @@ static NTSTATUS submit(void *p)
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
                 u64 k = indirect_seen++, records = o[4];
+                last_mesh_offset = 0;
                 if (!records) { rect_expanded_next = 0; break; }
                 u64 off = ~0ull;
                 if (o[0] == 2) {
@@ -3366,6 +3369,10 @@ static NTSTATUS submit(void *p)
                 if (!render) { ok = 0; break; }
                 off = clamped_at ? clamped_at[k] : 0;
                 if (!off || off == ~0ull) { rect_expanded_next = 0; break; }
+                if (o[0] == 3) {
+                    last_mesh_offset = off;
+                    last_mesh_records = records;
+                }
                 render_dirty = 1;
                 st_irc += records;
                 if (o[0] == 4 || o[0] == 5) {
@@ -3447,6 +3454,20 @@ static NTSTATUS submit(void *p)
                 }
                 END_BLIT
                 break;
+            case K_PROBE_CLAMPED_MESH: {
+                if (len != 3 || o[1] > 4) { ok = 0; break; }
+                id<MTLBuffer> output = OBJ(o[0]);
+                u64 bytes = 20 * o[1];
+                if (!output.contents || output.length < 4 + bytes) { ok = 0; break; }
+                // All-ones budget identifies a capture without clamped arguments.
+                *(uint32_t *)output.contents = UINT32_MAX;
+                if (scratch && last_mesh_offset && o[1] <= last_mesh_records) {
+                    BLIT
+                    [blit copyFromBuffer:scratch sourceOffset:0 toBuffer:output destinationOffset:0 size:4];
+                    [blit copyFromBuffer:scratch sourceOffset:last_mesh_offset toBuffer:output destinationOffset:4 size:bytes];
+                }
+                break;
+            }
             case K_COPY:
                 if (len != 6) { ok = 0; break; }
                 BLIT

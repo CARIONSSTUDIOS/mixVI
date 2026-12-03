@@ -414,6 +414,10 @@ An additional off replay, `phone-emissive-mrt-0-20261204-002126-601585`, reprodu
 
 The GPU scale readbacks in `phone-emissive-mrt-0-20261204-002403-957041` contained two floats, 256 and 0.00390625, in both frames 1845 and 1849. Those frames had a black 512×1024 texture at word 6 and a bright tabletop. A later fixed-time attempt missed the close-up. Its window series did show the black phone at +83 s followed by the readable app at +84–85 s. Use the matching camera view to arm the probe. The scale in a frame showing the live app is required to test whether the strongly reduced output tracks the brightness multiplier.
 
+For a comparison tied to the app texture, set `VICTORY_METAL_ARM_EMISSIVE_EXTENT=736,1280` with `VICTORY_METAL_PROBE_FRAME=request:2` and the preceding material probes. The marker arms the next frame the first time the emissive draw binds a source of that size. It requests a second sample when the material still uses a matching source at least eight frames later. Verify the captured composition before comparing. The size identifies the live app in the observed captures and can be changed for other sources.
+
+The material trigger worked in `phone-emissive-mrt-0-20261204-003115-716201`: it requested frames 1816 and 1824 while the app texture was bound. The phone's red header appeared in both native composites with preparation off. The GPU record pointed at the expected texture, and the sampled scale was 1/256 in both readable frames, the same as in the earlier black-source pair. Median decoded emissive luminance was 0.04664 and 0.04328. A value of 1/256 therefore does not by itself explain the dark app. Earlier frame 1779 had a valid app source and correct descriptor, but its scale was unrecorded. A repeat of that failure with the automatic trigger can compare the complete bindings. The base profile and effect switches remain at their prior defaults.
+
 
 ### Prison models and the opening clock
 

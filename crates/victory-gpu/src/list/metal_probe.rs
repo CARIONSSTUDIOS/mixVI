@@ -219,6 +219,19 @@ fn requested_frame(marker: &std::path::Path, twice: bool) -> Option<(u64, u32)> 
     }
 }
 
+fn arm_emissive_probe(marker: &std::path::Path, twice: bool, frame: u64) {
+    static REQUESTED: Mutex<(u64, bool)> = Mutex::new((0, false));
+    let mut state = REQUESTED.lock().unwrap_or_else(|error| error.into_inner());
+    let (first, done) = *state;
+    if done || (first != 0 && (!twice || frame < first.saturating_add(8))) || marker.is_file() {
+        return;
+    }
+    if std::fs::write(marker, []).is_ok() {
+        *state = if first == 0 { (frame, false) } else { (first, true) };
+        tracing::info!(frame, "metal target probe requested after emissive texture bind");
+    }
+}
+
 pub(super) fn compare_checkerboard_this_frame() -> bool {
     packed_shadow_detail_on()
         && settings().is_some_and(|(at, _)| match at {
@@ -2237,6 +2250,7 @@ impl Recording {
     pub(super) fn probe_material_inputs(&mut self, pipeline: &crate::pipeline::metal::MetalPipeline) {
         static HEADS: OnceLock<bool> = OnceLock::new();
         static MATERIALS: OnceLock<BTreeSet<String>> = OnceLock::new();
+        static EMISSIVE_EXTENT: OnceLock<Option<[u32; 2]>> = OnceLock::new();
         let heads = *HEADS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_HEAD_TEXTURES"));
         let materials = MATERIALS.get_or_init(|| {
             std::env::var("VICTORY_METAL_TRACE_MATERIAL_TEXTURES").unwrap_or_default()
@@ -2246,7 +2260,14 @@ impl Recording {
             return;
         }
         let frame = crate::frame::current();
-        if settings().and_then(|(at, _)| at.frame()) != Some(frame) {
+        let Some((at, _)) = settings() else { return };
+        let capture = at.frame();
+        let extent = EMISSIVE_EXTENT.get_or_init(|| {
+            let value = std::env::var("VICTORY_METAL_ARM_EMISSIVE_EXTENT").ok()?;
+            let (w, h) = value.split_once(',')?;
+            Some([w.trim().parse().ok()?, h.trim().parse().ok()?])
+        });
+        if capture != Some(frame) && extent.is_none() {
             return;
         }
         let Some((shader, layout)) = pipeline.stages.iter().find_map(|(shader, stage)| {
@@ -2260,6 +2281,18 @@ impl Recording {
         }) else { return };
         let Some(material) = self.material_textures(layout) else { return };
         let Some((_, _, _, heap)) = self.heap_spans[0] else { return };
+        if capture != Some(frame) {
+            if let Some([width, height]) = *extent
+                && layout.kind == "emissive-layer"
+                && let ProbeAt::Requested { marker, twice } = at
+                && let Some(word) = layout.words.iter().position(|&word| word == 6)
+                && let Some(texture) = heap.tex_at(material.indices[word])
+                && (texture.width, texture.height) == (width, height)
+            {
+                arm_emissive_probe(marker, *twice, frame);
+            }
+            return;
+        }
         static EMISSIVE_SOURCE: OnceLock<bool> = OnceLock::new();
         if layout.kind == "emissive-layer"
             && *EMISSIVE_SOURCE.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_EMISSIVE_SOURCE"))

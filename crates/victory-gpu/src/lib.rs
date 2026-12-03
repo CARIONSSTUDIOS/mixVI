@@ -297,7 +297,7 @@ pub fn title_memory_committed_kind(at: usize, len: usize, protect: u32, flags: u
 #[cfg(windows)]
 pub fn metal_memory_unmapping(at: usize, len: usize) {
     if metal::on() && at != 0 {
-        metal::memory::unwrap(at, len);
+        metal::memory::unmap_title_memory(at, len);
     }
 }
 

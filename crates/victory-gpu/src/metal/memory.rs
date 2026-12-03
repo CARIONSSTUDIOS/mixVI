@@ -1073,7 +1073,7 @@ fn ensure_lazy_wrapped(va: usize, len: usize) -> bool {
                 "metal: lazily wrapped commit chunk on GPU access"
             );
         }
-        wrap_lazy_chunk(c_at, c_len);
+        wrap_lazy_chunk(c_at, c_len, split_lazy_wraps());
     }
     true
 }
@@ -1082,7 +1082,7 @@ fn ensure_lazy_wrapped(va: usize, len: usize) -> bool {
 /// without taking `BUILDING.write()` (callers inside descriptor heap sync
 /// already hold `BUILDING.read()`, and lazy chunks never replace existing
 /// wraps). Lock order remains strictly `BUILDING` -> `WRAPS`.
-fn wrap_lazy_chunk(at: usize, len: usize) {
+fn wrap_lazy_chunk(at: usize, len: usize, split_on_refusal: bool) {
     let Some(m) = super::metal() else { return };
     if len == 0 {
         return;
@@ -1091,7 +1091,18 @@ fn wrap_lazy_chunk(at: usize, len: usize) {
     // Allocate the Metal wrap before taking `WRAPS.write()` so concurrent
     // readers are not stalled during `VirtualProtect` + `newBufferWithBytesNoCopy`.
     let Some(w) = wrap_writable(m, at, len) else {
-        if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
+        // A no-copy buffer cannot span a hole in the backing memory. Keep
+        // the usable portions down to the console's 64 KiB GPU page size.
+        const PAGE: usize = 64 << 10;
+        let half = if split_on_refusal { (len / 2) / PAGE * PAGE } else { 0 };
+        if half != 0 {
+            static SPLITS: AtomicU64 = AtomicU64::new(0);
+            if SPLITS.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::info!(at = format_args!("{at:#x}"), len, "metal: splitting a refused lazy wrap");
+            }
+            wrap_lazy_chunk(at, half, true);
+            wrap_lazy_chunk(at + half, len - half, true);
+        } else if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
             tracing::warn!(at = format_args!("{at:#x}"), len, "metal: lazy chunk could not be wrapped");
         }
         return;
@@ -2309,6 +2320,38 @@ fn finish_removed(removed: Removed) {
     }
 }
 
+fn split_lazy_wraps() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_METAL_SPLIT_LAZY_WRAPS"))
+}
+
+/// A zero-size release at the reservation base includes committed islands
+/// on the far side of a reserved hole.
+fn reservation_len(at: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut end = at;
+    loop {
+        // SAFETY: VirtualQuery only inspects the current process's mapping.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(end as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0
+            || info.AllocationBase as usize != at
+        {
+            break;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= end {
+            break;
+        }
+        end = next;
+    }
+    end - at
+}
+
+pub(crate) fn unmap_title_memory(at: usize, len: usize) {
+    let len = if len == 0 && split_lazy_wraps() { reservation_len(at) } else { len };
+    unwrap(at, len);
+}
+
 pub(crate) fn unwrap(at: usize, len: usize) {
     if super::metal().is_none() {
         return;
@@ -2669,6 +2712,40 @@ mod tests {
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(view as *mut _, 0, MEM_RELEASE) };
         drop(heap);
+    }
+
+    #[test]
+    fn lazy_wrap_keeps_gpu_pages_on_both_sides_of_a_hole() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED lazy_wrap_keeps_gpu_pages_on_both_sides_of_a_hole: no Metal bridge");
+            return;
+        };
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const PAGE: usize = 64 << 10;
+        // SAFETY: reserve four aligned GPU pages, committing only the two ends.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        for address in [at, at + 3 * PAGE] {
+            assert_eq!(unsafe { VirtualAlloc(address as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) } as usize, address);
+        }
+        wrap_lazy_chunk(at, 4 * PAGE, true);
+        assert!(translate((at + PAGE) as u64, 16).is_none());
+        let mut stream = super::super::Stream::default();
+        for (address, value) in [(at, 0x36), (at + 3 * PAGE, 0x94)] {
+            let p = translate(address as u64, 16).expect("committed GPU page beside the hole");
+            stream.fill(p.handle, p.offset, 16, value);
+        }
+        let serial = m.submit(&mut stream).expect("GPU writes to both pages");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        // SAFETY: GPU writes completed and both addresses are committed.
+        assert_eq!(unsafe { *(at as *const u8) }, 0x36);
+        assert_eq!(unsafe { *((at + 3 * PAGE) as *const u8) }, 0x94);
+        assert_eq!(reservation_len(at), 4 * PAGE);
+        unwrap(at, reservation_len(at));
+        assert!(translate(at as u64, 16).is_none());
+        assert!(translate((at + 3 * PAGE) as u64, 16).is_none());
+        // SAFETY: our reservation, no longer in use.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

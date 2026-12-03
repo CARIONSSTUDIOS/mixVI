@@ -975,6 +975,37 @@ impl Recording {
         self.end_pass();
     }
 
+    /// Compare the packed mesh cull list with the full layout for this frame.
+    pub(super) fn clothing_probe_direct_groups(&self) -> Option<(u32, u32)> {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PACKED_CLOTHING_ALL_GROUPS"))
+            || !trace_clothing_geometry(crate::frame::current())
+        {
+            return None;
+        }
+        let pipeline = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.mesh)?;
+        let (mesh, _) = pipeline.stages.iter().find(|(_, stage)| *stage == Visibility::Mesh)?;
+        if mesh.hash.as_str() != "093c64546c55554e" {
+            return None;
+        }
+        let views = self.packed_clothing_views()?;
+        if packed_clothing_probe_index_bytes().is_some_and(|bytes| bytes != views.index_bytes) {
+            return None;
+        }
+        let Root::Constants(values) = self.roots[0].get(4)? else { return None };
+        let &word = values.first()?;
+        if word & (1 << 28) == 0 || views.index_bytes < 12 {
+            return None;
+        }
+        let mut header = [0; 4];
+        if !crate::host::read_into(views.indices as *const u8, &mut header) {
+            return None;
+        }
+        let groups = u32::from_le_bytes(header) & 0x1_ffff;
+        ((1..=128).contains(&groups) && 12 + u64::from(groups) * 16 <= views.index_bytes)
+            .then_some((groups, word & !(1 << 28)))
+    }
+
     pub(super) fn clothing_probe_raster(
         &self,
         pipeline: &crate::pipeline::metal::MetalPipeline,

@@ -942,6 +942,7 @@ impl Recording {
         compute: bool,
         out: &mut Vec<u8>,
         arg_fixes: &mut ArgFixes,
+        mesh_group_word: Option<u32>,
     ) -> bool {
         use crate::metal::stream::ArgFix;
         out.clear();
@@ -1018,9 +1019,15 @@ impl Recording {
                             } else {
                                 None
                             };
-                            let value = match cached_place {
-                                Some(place) => self.root_view_value(u.dword, place),
-                                None => self.user_value(compute, u.slot, u.root, u.dword),
+                            let value = match (mesh_group_word, cached_place) {
+                                (Some(word), _) if *visibility == Visibility::Mesh
+                                    && u.root == RootType::Constants && u.slot == 4 && u.dword == 0 => {
+                                    tracing::info!(frame = crate::frame::current(), mesh = %shader.hash,
+                                        word = format_args!("{word:#010x}"), "metal bound the direct packed-group selector");
+                                    Some(word)
+                                }
+                                (_, Some(place)) => self.root_view_value(u.dword, place),
+                                _ => self.user_value(compute, u.slot, u.root, u.dword),
                             };
                             if let Some(v) = values.get_mut(u.index as usize) {
                                 let Some(val) = value else { return false };
@@ -1521,7 +1528,7 @@ impl Recording {
 
     /// Records the draw's state and arguments; false if it cannot draw.
     fn bind_draw(&mut self) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
-        self.bind_draw_rects(None)
+        self.bind_draw_rects(None, None)
     }
 
     /// Records the draw's state and arguments; when `expand` is `Some((rects, first, indexed))`,
@@ -1530,6 +1537,7 @@ impl Recording {
     fn bind_draw_rects(
         &mut self,
         expand: Option<(u32, u32, Option<(u64, bool, i32)>)>,
+        mesh_group_word: Option<u32>,
     ) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
         self.pending_twin_uses.clear();
@@ -1551,7 +1559,7 @@ impl Recording {
             };
             let entry = &mut stages[i];
             entry.0 = stage;
-            if !self.arguments_into(p, i, false, &mut entry.1, &mut entry.2) {
+            if !self.arguments_into(p, i, false, &mut entry.1, &mut entry.2, mesh_group_word) {
                 ok_stages = false;
                 break;
             }
@@ -2211,7 +2219,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
         {
             let rects = vertices / 3;
-            if rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first, None))).is_some() {
+            if rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first, None)), None).is_some() {
                 r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
                 r.probe_character_draw(None);
             }
@@ -2247,7 +2255,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                 let wide = idx_fmt == 42;
                 let skip = u64::from(first) * if wide { 4 } else { 2 };
                 if skip < u64::from(idx_size)
-                    && r.bind_draw_rects(Some((rects, 0, Some((idx_addr + skip, wide, base))))).is_some()
+                    && r.bind_draw_rects(Some((rects, 0, Some((idx_addr + skip, wide, base)))), None).is_some()
                 {
                     r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
                     r.probe_character_draw(None);
@@ -2344,7 +2352,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         let heaps = r.heap_handles();
         let mut args = std::mem::take(&mut r.arg_buf);
         let mut arg_fixes = std::mem::take(&mut r.arg_fixes);
-        let ok = r.arguments_into(p, 0, true, &mut args, &mut arg_fixes);
+        let ok = r.arguments_into(p, 0, true, &mut args, &mut arg_fixes, None);
         r.thread_counts = [0; 3];
         if !ok {
             r.arg_buf = args;
@@ -2779,7 +2787,7 @@ impl Recording {
             let heaps = self.heap_handles();
             let mut arguments = std::mem::take(&mut self.arg_buf);
             let mut arg_fixes = std::mem::take(&mut self.arg_fixes);
-            if !self.arguments_into(p, 0, true, &mut arguments, &mut arg_fixes) {
+            if !self.arguments_into(p, 0, true, &mut arguments, &mut arg_fixes, None) {
                 self.arg_buf = arguments;
                 self.arg_fixes = arg_fixes;
                 return true;
@@ -2910,7 +2918,19 @@ impl Recording {
             },
             _ => None,
         };
-        let Some(p) = self.bind_draw() else { return true };
+        let direct_groups = if kind == 3 && stride == 12 && max == 1 && counted.is_none() {
+            self.clothing_probe_direct_groups()
+        } else {
+            None
+        };
+        let Some(p) = self.bind_draw_rects(None, direct_groups.map(|(_, word)| word)) else { return true };
+        if let Some((groups, _)) = direct_groups {
+            self.current.stream.draw_mesh([groups, 1, 1], p.threads);
+            tracing::info!(frame = crate::frame::current(), groups,
+                "metal drew all packed clothing groups for the requested comparison");
+            self.probe_character_indirect(records_va, at, stride, max, None, false);
+            return true;
+        }
         let what = match (kind, geometry, primitive, index) {
             (0, Some(sizes), _, _) => Indirect::Geometry { sizes, indices: None },
             (1, Some(sizes), _, Some((_, _, gpu, wide, _, _))) => {

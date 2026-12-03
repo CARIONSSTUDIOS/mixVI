@@ -3786,6 +3786,14 @@ impl MetalTexture {
         let clear_unmapped = is_tracked && *CLEAR_UNMAPPED.get_or_init(|| {
             crate::switch::on("VICTORY_METAL_CLEAR_UNMAPPED_MIPS")
         });
+        // A checksum of 1 can mean all probes missed, even if some pages are
+        // readable. On this path, inspect actual subresource bytes before using
+        // the cache or declaring that the GPU already contains zero blocks.
+        static CLEAR_UNTRACKED: OnceLock<bool> = OnceLock::new();
+        let sparse_untracked = !is_tracked && sum == 1 && !crate::texture::committed(memory as *const u8, len);
+        let read_sparse = sparse_untracked && *CLEAR_UNTRACKED.get_or_init(|| {
+            crate::switch::on("VICTORY_METAL_CLEAR_UNTRACKED_MIPS")
+        });
         if is_tracked {
             for &(f, e) in copy {
                 for p in f / page..e.div_ceil(page) {
@@ -3944,7 +3952,7 @@ impl MetalTexture {
                 plan.push((sub, None));
             }
         } else {
-            if sum == 1 && !crate::texture::committed(memory as *const u8, len) {
+            if sparse_untracked && !read_sparse {
                 self.sum.store(1, Ordering::Relaxed);
                 self.tried.store(true, Ordering::Relaxed);
                 self.uploading.store(false, Ordering::Release);
@@ -3997,7 +4005,7 @@ impl MetalTexture {
         // or running CPU detiling.
         let mut cache_write: Option<(Arc<super::texcache::TexCache>, super::texcache::CacheKey, u64)> = None;
         let full_sub_plan = !tried && plan.iter().all(|(_, b)| b.is_none());
-        if full_sub_plan
+        if full_sub_plan && !read_sparse
             && let Some(tc) = super::texcache::get()
             && len >= tc.min_bytes()
         {
@@ -4169,6 +4177,7 @@ impl MetalTexture {
             } else {
                 Vec::new()
             };
+            let clear_zero = read_sparse || zero_mips();
             for (sub, band) in plan {
                 let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
                 let lmip = first + mip;
@@ -4228,9 +4237,9 @@ impl MetalTexture {
                 if tried && st.hashes[sub] != 2 && st.hashes[sub] == hash {
                     continue;
                 }
-                if hash == 1 && (!tried || zero_mips()) {
+                if hash == 1 && (!tried || clear_zero) {
                     // A pooled texture can retain the previous allocation's blocks.
-                    if zero_mips() {
+                    if clear_zero {
                         if !zero_upload(UploadCmd {
                             buf: 0, offset: 0, row, image, tex: self.handle, mip, slice,
                             origin: [0; 3], size: [mip_w, mip_h, depth],
@@ -4240,6 +4249,13 @@ impl MetalTexture {
                             continue;
                         }
                         uploaded_any = true;
+                        if read_sparse {
+                            static CLEARED: AtomicU64 = AtomicU64::new(0);
+                            let count = CLEARED.fetch_add(1, Ordering::Relaxed) + 1;
+                            if count.is_power_of_two() {
+                                tracing::debug!(target: "victory_gpu::sparse_mips", count, "metal: cleared untracked sparse texture mip");
+                            }
+                        }
                     }
                     st.hashes[sub] = 1;
                     if collect_for_cache {
@@ -4421,8 +4437,19 @@ mod tests {
 
     #[test]
     fn unmapped_first_view_clears_old_bc_blocks_and_accepts_streamed_data() {
-        let Some(metal) = super::super::metal() else { return };
         if !crate::switch::on("VICTORY_METAL_CLEAR_UNMAPPED_MIPS") { return }
+        check_sparse_first_view(true);
+    }
+
+    #[test]
+    fn untracked_first_view_clears_old_bc_blocks_and_accepts_streamed_data() {
+        if !crate::switch::on("VICTORY_METAL_CLEAR_UNTRACKED_MIPS") { return }
+        check_sparse_first_view(false);
+    }
+
+    fn check_sparse_first_view(tracked: bool) {
+        use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+        let metal = super::super::metal().expect("native Metal bridge");
         const SIZE: u32 = 128;
         const ROW: usize = SIZE as usize / 4 * 8;
         const BYTES: usize = ROW * (SIZE as usize / 4);
@@ -4442,15 +4469,22 @@ mod tests {
             let mut commands = Vec::new();
             if step == 1 {
                 // A newly assigned pooled texture may still contain the previous
-                // user's blocks. Its first tracking report says all pages are absent.
+                // user's blocks while no title pages are mapped for its new owner.
                 *texture.state.lock().unwrap() = RefreshState::default();
+                // SAFETY: the complete reservation belongs to this test.
+                assert_ne!(unsafe { VirtualFree(at, len, MEM_DECOMMIT) }, 0);
             } else {
+                if step == 2 {
+                    // SAFETY: restore the test's own decommitted pages.
+                    assert_eq!(unsafe { VirtualAlloc(at, len, MEM_COMMIT, PAGE_READWRITE) }, at);
+                }
                 // SAFETY: fill the entire committed test allocation.
                 unsafe { at.cast::<u8>().write_bytes(expected, len) };
             }
-            texture.detile_dirty_inner(None, true, step == 2,
+            let sum = if tracked { 0 } else { sampled_sum(at as usize, len, true) };
+            texture.detile_dirty_inner(None, tracked, step == 2,
                 if step == 1 { &[] } else { &span },
-                if step == 1 { &span } else { &[] }, 0, &mut commands, &mut batch);
+                if step == 1 { &span } else { &[] }, sum, &mut commands, &mut batch);
             let mut stream = Stream::default();
             for c in commands {
                 stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);

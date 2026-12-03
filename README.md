@@ -70,7 +70,7 @@ An opt-in Radicle fix, `VICTORY_METAL_KEEP_LINEAR_PARENTS=1`, keeps the shared b
 
 With all 53 native ray-builder programs active, bright indoor flashes and uneven lighting were still visible. The prologue HDR capture shows the bright band in the scene buffer entering the title's color composite, before MetalFX. The exposure shader was already honoring the title camera's fixed exposure for those shots.
 
-At the prison gate, a paired capture found four washed-out pixels with zero base color and depth before lighting. Sky and scattering filled those pixels later in the same frame. The opt-in `VICTORY_METAL_RECOVER_PAGE_MISSES=1` restores shared pages that the title had already made accessible to the GPU. A Wine/Metal test verified that a marked page was restored and a marked but unauthorized neighbor stayed unmapped.
+At the prison gate, a paired capture found four washed-out pixels with zero base color and depth before lighting. Sky and scattering filled those pixels later in the same frame. The opt-in `VICTORY_METAL_RECOVER_PAGE_MISSES=1` restores shared pages that the title had already made accessible to the GPU. A Wine/Metal test verified that a marked page was restored and a marked but unauthorized neighbor stayed unmapped. The title replay restored shared pages during play and showed the walls and ceiling from a different gate angle. The replay was slower, and the dayroom still had dark faces and clothing. The switch remains opt-in.
 
 A diner capture verified that three packed indirect-light inputs shared their GPU-written textures and contained lighting data. The same frame had a populated local-light tile list. This result applies to the sampled tiled lighting draw.
 

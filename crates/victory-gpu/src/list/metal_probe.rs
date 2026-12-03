@@ -509,7 +509,10 @@ impl Recording {
                 let binding = (u.slot, u.table_offset_dwords);
                 let capture = match stage {
                     "screen-probe-diffuse" => matches!(binding, (0, 448 | 464 | 520 | 688) | (1, 16 | 48 | 120)),
-                    "final-gather-0" => matches!(binding, (0, 416 | 448 | 688 | 736 | 752) | (1, 40 | 48 | 56 | 64 | 72 | 80)),
+                    "final-gather-0" => matches!(
+                        binding,
+                        (0, 416 | 448 | 464 | 632 | 688 | 736 | 752 | 800 | 856) | (1, 40 | 48 | 56 | 64 | 72 | 80)
+                    ),
                     "final-gather-1" => false,
                     _ => true,
                 };
@@ -528,16 +531,28 @@ impl Recording {
                     handle = input.handle, format = input.format, ?desc, "metal HDR scene compute input");
                 let name = format!("input-{}-{}", u.slot, u.table_offset_dwords);
                 if crate::metal::format::has_depth(input.format) && light_resolve_probe_on() {
-                    if input.kind != crate::metal::texture::kind::TWO || input.depth_or_layers != 1 || input.samples != 1 {
+                    if input.kind != crate::metal::texture::kind::TWO
+                        || input.depth_or_layers != 1
+                        || input.samples != 1
+                    {
                         continue;
                     }
-                    if let Some(view) = input.view((input.format, input.kind, level, 1, 0, 1, 0)) {
+                    let stencil = desc.is_some_and(|d| {
+                        let format = crate::metal::format::pixel(crate::resource::pc_format(d[0]));
+                        format == mtl::X32_STENCIL8 || (d[0] == 0 && d[1] == 4 && d[6] == 1)
+                    });
+                    let (format, plane) = if stencil {
+                        (mtl::X32_STENCIL8, "stencil")
+                    } else {
+                        (input.format, "depth")
+                    };
+                    if let Some(view) = input.view((format, input.kind, level, 1, 0, 1, 0)) {
                         let size = ((input.width >> level).max(1), (input.height >> level).max(1));
                         let Some(folder) = post_folder() else { continue };
-                        let name = format!("post-{stage}-{name}-depth-frame{frame}");
+                        let name = format!("post-{stage}-{name}-{plane}-frame{frame}");
                         // Match the dispatch's SRV read if an earlier UAV left the twin newer.
                         self.use_depth_twin(&input, crate::metal::texture::DEPTH, false);
-                        self.probe_depth_view(input, view.handle, size, folder, &name);
+                        self.probe_depth_view(input, view.handle, size, folder, &name, stencil);
                     }
                 } else {
                     self.probe_post_image(frame, stage, &name, input, level);
@@ -1498,33 +1513,40 @@ impl Recording {
         if texture.kind != crate::metal::texture::kind::TWO || texture.samples != 1 || slices != 1 || view.level != 0 || view.slice != 0 {
             return;
         }
-        self.probe_depth_view(texture, view.texture, (w, h), folder, name);
+        self.probe_depth_view(texture, view.texture, (w, h), folder, name, false);
     }
 
-    fn probe_depth_view(&mut self, texture: Arc<MetalTexture>, view: crate::metal::Handle, (w, h): (u32, u32),
-        folder: &std::path::Path, name: &str,
+    fn probe_depth_view(
+        &mut self,
+        texture: Arc<MetalTexture>,
+        view: crate::metal::Handle,
+        (w, h): (u32, u32),
+        folder: &std::path::Path,
+        name: &str,
+        stencil: bool,
     ) {
         use crate::metal::{TextureArgs, texture::kind};
-        let row = (u64::from(w) * 4).next_multiple_of(256);
+        let (format, bytes, mode) = if stencil { (mtl::R8_UINT, 1, 5) } else { (mtl::R32_UINT, 4, 3) };
+        let row = (u64::from(w) * bytes).next_multiple_of(256);
         let len = row * u64::from(h);
         if len > 8 << 20 {
             return;
         }
         let Some(metal) = crate::metal::metal() else { return };
         let Some(mirror) = metal.texture(TextureArgs {
-            kind: kind::TWO, format: mtl::R32_UINT, width: u64::from(w), height: u64::from(h),
+            kind: kind::TWO, format, width: u64::from(w), height: u64::from(h),
             usage: 1 | 2, storage: 2, ..Default::default()
         }) else { return };
         self.current.temp_buffers.push(super::TempBuffer(mirror.handle));
         let Some(buffer) = metal.new_buffer(len as usize) else { return };
         self.current.stream.barrier();
-        self.current.stream.sync_depth(3, view, mirror.handle, w, h);
+        self.current.stream.sync_depth(mode, view, mirror.handle, w, h);
         self.current.stream.barrier();
         self.current.stream.download(mirror.handle, 0, 0, [0; 3], [w, h, 1], buffer.handle, 0, row, len);
         self.current.stream.barrier();
         self.current.target_dumps.push(TargetDump {
             buffer, len: len as usize,
-            path: folder.join(format!("{name}-w{w}-h{h}-f55-row{row}.bin")),
+            path: folder.join(format!("{name}-w{w}-h{h}-f{format}-row{row}.bin")),
             saved: AtomicBool::new(false), _texture: Some(texture),
         });
     }

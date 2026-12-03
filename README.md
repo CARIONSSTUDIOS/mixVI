@@ -54,7 +54,7 @@ The deferred head and skin shaders use material indices to sample the texture he
 
 Later prologue captures showed incorrect character and environment materials before lighting. With the SSD texture cache bypassed, 19 of 24 compressed mips sampled by head shaders differed from their live console bytes. Seventeen had changed since their last recorded upload. The other two held nonzero GPU blocks despite an all-zero console mip and no GPU writes. A standalone BC1 fixture round-tripped through the same Metal upload byte for byte.
 
-An opt-in refresh before submission corrected Lucia's face in a cell capture. The clothing follow-up matched all 12 sampled multi-UV texture mips and showed the guard's uniform in the hallway. Holes in Lucia's shirt are still visible in the native base-color pass. The latest test reached frame 6034 with zero GPU errors, a 12.33 FPS scene median, and 11,558 MiB peak Metal device allocation.
+Opt-in texture refreshes before submission corrected Lucia's face and uniform in a cell capture. That frame matched all 26 sampled material mips to the title's texture data. The same run reached the occupied dayroom, where the uniforms and nearby walls were visible under uneven lighting. It reached frame 5554 with zero GPU errors, an 11.48 FPS scene median, and 11,383 MiB peak Metal device allocation.
 
 The native Metal launcher orders completion writes and fence signals with `VICTORY_METAL_ORDER_COMPLETION=1`. Three bounded Rosetta 2 runs passed the recurring “Nine Months Ago” freeze, including the regular launcher with the title watchdog active. All three Metal queue tests passed under Wine. One later diagnostic run stalled before its diner capture, and subsequent runs passed the cut.
 
@@ -69,6 +69,8 @@ The native sun-shadow pass writes to its BGR5A1 mask. GPU readbacks showed pixel
 An opt-in Radicle fix, `VICTORY_METAL_KEEP_LINEAR_PARENTS=1`, keeps the shared buffers behind live zero-copy textures resident. With the material and histogram fixes enabled and the sun-mask change disabled, the test reached frame 2122 on schedule with zero reported GPU errors. The equivalent run without the residency fix stalled after the frame 1918 summary. Peak sampled Metal allocation was 11,703 MiB with residency enabled. The opening still showed flashes and uneven lighting, and this one comparison leaves the cause of the intermittent stall open.
 
 With all 53 native ray-builder programs active, bright indoor flashes and uneven lighting were still visible. The prologue HDR capture shows the bright band in the scene buffer entering the title's color composite, before MetalFX. The exposure shader was already honoring the title camera's fixed exposure for those shots.
+
+At the prison gate, a paired capture found four washed-out pixels with zero base color and depth before lighting. Sky and scattering filled those pixels later in the same frame. The opt-in `VICTORY_METAL_RECOVER_PAGE_MISSES=1` restores shared pages that the title had already made accessible to the GPU. A Wine/Metal test verified that a marked page was restored and a marked but unauthorized neighbor stayed unmapped.
 
 A diner capture verified that three packed indirect-light inputs shared their GPU-written textures and contained lighting data. The same frame had a populated local-light tile list. This result applies to the sampled tiled lighting draw.
 

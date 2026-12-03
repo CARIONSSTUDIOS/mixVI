@@ -535,6 +535,8 @@ impl Recording {
                         let size = ((input.width >> level).max(1), (input.height >> level).max(1));
                         let Some(folder) = post_folder() else { continue };
                         let name = format!("post-{stage}-{name}-depth-frame{frame}");
+                        // Match the dispatch's SRV read if an earlier UAV left the twin newer.
+                        self.use_depth_twin(&input, crate::metal::texture::DEPTH, false);
                         self.probe_depth_view(input, view.handle, size, folder, &name);
                     }
                 } else {

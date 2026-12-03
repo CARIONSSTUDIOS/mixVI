@@ -527,6 +527,10 @@ tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console seri
 
 Compare the `shader cache dir` logged on startup with the `cache` line from prebuild, then check the live cache hits and misses. The shader source fingerprint includes Rust tests in the shader crate. Editing a test between prebuild and playback produced different directories, fresh shader compilation and black or nearly black captures with subtitles during the opening. Complete shader changes before warming a build.
 
+### Normal launcher verification
+
+`VICTORY_MIXVI_PROFILE=1` includes the range and BVH page settings used by the visual tests. They make complete buffer ranges and validated acceleration-structure root pages accessible to shaders through unified memory. The test harness previously supplied them independently of the launcher. With only the profile set, `diner-normal-profile-f` logged the near and far trees being mapped, 3,185 shader hits, zero misses, 1080p MetalFX and zero GPU errors. Its 125.7-second timer stopped at a last reported frame of 2036. Peak Metal allocation was 11,826 MiB. The median of 12 reports from frame 1600 was 6.40 FPS. The dark diner shot reproduced during plain playback at 91 seconds. The source checkout, shader fingerprint and game-window captures are recorded in the local test directory.
+
 ### Verified warm opening replay
 
 The bounded `directional-mask-join-warm-play` replay and its prebuild both used shader-cache fingerprint `3da30d025fb84c05`. macOS sampled the executable as x86-64 translated. Internal lighting was 1066×600, and MetalFX scaled the 1280×720 composite to 1920×1080. The last cache report showed 3,205 hits and zero misses. The game logged one pipeline wait-budget warning, compared with 1,608 in the cold replay. The regular timer stopped the warm run after 220.5 seconds at a last reported frame of 2691. Peak device allocations were 11,433 MiB and GPU errors stayed at zero.

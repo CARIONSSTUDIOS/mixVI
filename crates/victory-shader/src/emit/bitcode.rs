@@ -853,7 +853,7 @@ impl Module {
 
     /// The heap index of a heap handle (`annotateHandle` of
     /// `createHandleFromHeap`, not of the sampler heap).
-    fn heap_handle_index(&self, h: V) -> Option<V> {
+    pub(super) fn heap_handle_index(&self, h: V) -> Option<V> {
         let V::Inst(i) = h else { return None };
         let Op::Call(f, args) = &self.insts[i as usize].op else { return None };
         let name = self.funcs[*f as usize].name.as_str();

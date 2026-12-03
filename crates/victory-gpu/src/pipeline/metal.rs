@@ -73,6 +73,12 @@ pub(crate) struct MetalPipeline {
 
 const CHECKERBOARD_SHADOW: &str = "5cf00dc39042edaf";
 static SHADOW_COMPARISON: OnceLock<Option<MetalPipeline>> = OnceLock::new();
+static SHADOW_SAMPLE_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
+
+fn shadow_sample_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_METAL_TRACE_SHADOW_SAMPLES"))
+}
 
 pub(crate) fn shadow_comparison_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -80,10 +86,15 @@ pub(crate) fn shadow_comparison_on() -> bool {
         cfg!(feature = "diagnostics")
             && crate::switch::on("VICTORY_METAL_COMPARE_SHADOW_LOCKSTEP")
             && !crate::switch::on("VICTORY_METAL_SHADOW_LOCKSTEP")
+            && !shadow_sample_trace_on()
     })
 }
 
-fn prepare_shadow_comparison(shader: &Shader) -> Option<MetalPipeline> {
+pub(super) fn retain_shadow_container(hash: &str) -> bool {
+    hash == CHECKERBOARD_SHADOW && (shadow_sample_trace_on() || shadow_comparison_on())
+}
+
+fn prepare_shadow_variant(shader: &Shader, options: victory_shader::emit::Options) -> Option<MetalPipeline> {
     let bytes = {
         let container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
         if container.is_empty() {
@@ -94,10 +105,7 @@ fn prepare_shadow_comparison(shader: &Shader) -> Option<MetalPipeline> {
         }
     };
     let original = shader.translated()?;
-    let alternate = Shader::own(shader.stage, &bytes, victory_shader::emit::Options {
-        wave32_lockstep: true,
-        ..crate::shader_cache::runtime_options()
-    });
+    let alternate = Shader::own(shader.stage, &bytes, options);
     if alternate.translated()?.host.dxil == original.host.dxil {
         return None;
     }
@@ -318,10 +326,26 @@ impl MetalPipeline {
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<MetalPipeline> {
         if let [shader] = shaders
             && shader.hash == CHECKERBOARD_SHADOW
+            && shadow_sample_trace_on()
+        {
+            SHADOW_SAMPLE_TRACE.get_or_init(|| {
+                let pipeline = prepare_shadow_variant(shader, victory_shader::emit::Options {
+                    shadow_sample_trace: true,
+                    ..crate::shader_cache::runtime_options()
+                });
+                tracing::info!(ready = pipeline.is_some(), hash = CHECKERBOARD_SHADOW, "metal checkerboard sample trace pipeline");
+                pipeline
+            });
+        }
+        if let [shader] = shaders
+            && shader.hash == CHECKERBOARD_SHADOW
             && shadow_comparison_on()
         {
             SHADOW_COMPARISON.get_or_init(|| {
-                let pipeline = prepare_shadow_comparison(shader);
+                let pipeline = prepare_shadow_variant(shader, victory_shader::emit::Options {
+                    wave32_lockstep: true,
+                    ..crate::shader_cache::runtime_options()
+                });
                 if pipeline.is_some() {
                     tracing::info!(hash = CHECKERBOARD_SHADOW, "metal checkerboard comparison pipeline ready");
                 } else {
@@ -336,6 +360,14 @@ impl MetalPipeline {
     pub(crate) fn shadow_comparison(&self) -> Option<&'static Self> {
         if self.compute && self.stages[0].0.hash == CHECKERBOARD_SHADOW && shadow_comparison_on() {
             SHADOW_COMPARISON.get()?.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn shadow_sample_pipeline(&self) -> Option<&'static Self> {
+        if self.compute && self.stages[0].0.hash == CHECKERBOARD_SHADOW && shadow_sample_trace_on() {
+            SHADOW_SAMPLE_TRACE.get()?.as_ref()
         } else {
             None
         }

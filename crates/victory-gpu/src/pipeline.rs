@@ -258,12 +258,13 @@ impl Shader {
                     note_halves_order(&self.hash, &done);
                     // After the translation, not before: if it panics, the
                     // bytes are still there for the next try.
-                    let keep = link_mesh_outputs() && done.0.as_ref().is_ok_and(|t| {
-                        self.stage == "pixel"
-                            || (self.stage == "mesh"
-                                && victory_shader::emit::mesh_outputs(&t.host.dxil)
-                                    .is_some_and(|o| o.bytes().max(o.metal_bytes()) > link_mesh_over()))
-                    });
+                    let keep = metal::retain_shadow_container(&self.hash)
+                        || link_mesh_outputs() && done.0.as_ref().is_ok_and(|t| {
+                            self.stage == "pixel"
+                                || (self.stage == "mesh"
+                                    && victory_shader::emit::mesh_outputs(&t.host.dxil)
+                                        .is_some_and(|o| o.bytes().max(o.metal_bytes()) > link_mesh_over()))
+                        });
                     if !keep {
                         *container = Vec::new();
                     }

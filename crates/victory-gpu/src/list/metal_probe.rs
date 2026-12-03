@@ -362,6 +362,10 @@ fn bake_capture() -> bool {
 }
 
 impl TargetDump {
+    pub(super) fn gpu(&self) -> u64 {
+        self.buffer.gpu
+    }
+
     pub(super) fn finish(&self) {
         if self.saved.swap(true, Ordering::AcqRel) {
             return;
@@ -375,6 +379,28 @@ impl TargetDump {
             Err(error) => tracing::warn!(%error, "metal target probe write failed"),
         }
     }
+}
+
+pub(super) fn checkerboard_sample_capture() -> Option<TargetDump> {
+    use victory_shader::emit::{SHADOW_SAMPLE_HEADER_BYTES, SHADOW_SAMPLE_RECORD_BYTES, SHADOW_SAMPLE_RECORDS};
+    let frame = crate::frame::current();
+    if settings().and_then(|(at, _)| at.frame()) != Some(frame) {
+        return None;
+    }
+    let folder = post_folder()?;
+    static CAPTURED: AtomicU64 = AtomicU64::new(0);
+    if CAPTURED.fetch_max(frame, Ordering::AcqRel) >= frame {
+        return None;
+    }
+    let len = (SHADOW_SAMPLE_HEADER_BYTES + SHADOW_SAMPLE_RECORD_BYTES * SHADOW_SAMPLE_RECORDS) as usize;
+    let buffer = crate::metal::metal()?.new_buffer(len)?;
+    Some(TargetDump {
+        buffer,
+        len,
+        path: folder.join(format!("shadow-comparison-samples-frame{frame}.bin")),
+        saved: AtomicBool::new(false),
+        _texture: None,
+    })
 }
 
 impl Drop for TargetDump {
@@ -818,6 +844,8 @@ impl Recording {
         self.probe_light_buffer(frame, STAGE, (0, 0));
         self.probe_light_buffer(frame, STAGE, (0, 216));
         self.probe_post_constants(frame, "packed-shadow-detail-checkerboard-layout", 1, (0, 1424));
+        self.probe_post_constants(frame, "packed-shadow-detail-checkerboard-projection", 1, (1, 32));
+        self.probe_post_constants(frame, "packed-shadow-detail-checkerboard-camera", 1, (0, 176));
         self.probe_light_buffer(frame, STAGE, (1, 8));
         self.probe_checkerboard_shadow_maps(frame, folder);
     }

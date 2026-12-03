@@ -438,6 +438,11 @@ impl RecRootEntry {
     };
 }
 
+struct ArgumentOverrides {
+    mesh_group_word: Option<u32>,
+    shadow_samples: Option<u64>,
+}
+
 struct RecordingCaches {
     stamp: u64,
     wrap_mru: RecWrapEntry,
@@ -942,7 +947,7 @@ impl Recording {
         compute: bool,
         out: &mut Vec<u8>,
         arg_fixes: &mut ArgFixes,
-        mesh_group_word: Option<u32>,
+        overrides: ArgumentOverrides,
     ) -> bool {
         use crate::metal::stream::ArgFix;
         out.clear();
@@ -1019,7 +1024,7 @@ impl Recording {
                             } else {
                                 None
                             };
-                            let value = match (mesh_group_word, cached_place) {
+                            let value = match (overrides.mesh_group_word, cached_place) {
                                 (Some(word), _) if *visibility == Visibility::Mesh
                                     && u.root == RootType::Constants && u.slot == 4 && u.dword == 0 => {
                                     tracing::info!(frame = crate::frame::current(), mesh = %shader.hash,
@@ -1071,6 +1076,11 @@ impl Recording {
                         _ => None,
                     });
                     let gpu = match slot_addr {
+                        _ if matches!(param.kind, ParamKind::Uav)
+                            && title_slot == Some(victory_shader::emit::SHADOW_SAMPLE_UAV) => {
+                            let Some(gpu) = overrides.shadow_samples else { return false };
+                            gpu
+                        }
                         _ if strides => self.view_twin().and_then(|t| t.strides()).unwrap_or(0),
                         Some(Some(address)) if address != 0 => {
                             let fallback: u64 = if matches!(param.kind, ParamKind::Cbv) { 1 << 16 } else { 1 << 20 };
@@ -1559,7 +1569,9 @@ impl Recording {
             };
             let entry = &mut stages[i];
             entry.0 = stage;
-            if !self.arguments_into(p, i, false, &mut entry.1, &mut entry.2, mesh_group_word) {
+            if !self.arguments_into(p, i, false, &mut entry.1, &mut entry.2, ArgumentOverrides {
+                mesh_group_word, shadow_samples: None,
+            }) {
                 ok_stages = false;
                 break;
             }
@@ -2347,7 +2359,9 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             return;
         };
         let alternate = p.shadow_comparison().filter(|_| probe::compare_checkerboard_this_frame());
-        let p = alternate.unwrap_or(p);
+        let sample_capture = p.shadow_sample_pipeline()
+            .and_then(|pipeline| probe::checkerboard_sample_capture().map(|dump| (pipeline, dump)));
+        let p = sample_capture.as_ref().map(|(pipeline, _)| *pipeline).or(alternate).unwrap_or(p);
         r.flush_pending_clears();
         r.end_pass();
         r.thread_counts = threads;
@@ -2355,7 +2369,9 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         let heaps = r.heap_handles();
         let mut args = std::mem::take(&mut r.arg_buf);
         let mut arg_fixes = std::mem::take(&mut r.arg_fixes);
-        let ok = r.arguments_into(p, 0, true, &mut args, &mut arg_fixes, None);
+        let ok = r.arguments_into(p, 0, true, &mut args, &mut arg_fixes, ArgumentOverrides {
+            mesh_group_word: None, shadow_samples: sample_capture.as_ref().map(|(_, dump)| dump.gpu()),
+        });
         r.thread_counts = [0; 3];
         if !ok {
             r.arg_buf = args;
@@ -2388,6 +2404,11 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         if alternate.is_some() {
             tracing::info!(frame = crate::frame::current(), ?groups, "metal checkerboard lockstep comparison dispatched");
+        }
+        if let Some((_, dump)) = sample_capture {
+            tracing::info!(frame = crate::frame::current(), ?groups, "metal checkerboard sample trace dispatched");
+            r.current.stream.barrier();
+            r.current.target_dumps.push(dump);
         }
         r.current.stream.fix_bytes(&arg_fixes);
         r.probe_after_dispatch(p, Some(groups));
@@ -2793,7 +2814,9 @@ impl Recording {
             let heaps = self.heap_handles();
             let mut arguments = std::mem::take(&mut self.arg_buf);
             let mut arg_fixes = std::mem::take(&mut self.arg_fixes);
-            if !self.arguments_into(p, 0, true, &mut arguments, &mut arg_fixes, None) {
+            if !self.arguments_into(p, 0, true, &mut arguments, &mut arg_fixes, ArgumentOverrides {
+                mesh_group_word: None, shadow_samples: None,
+            }) {
                 self.arg_buf = arguments;
                 self.arg_fixes = arg_fixes;
                 return true;

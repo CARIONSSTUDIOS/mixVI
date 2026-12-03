@@ -9994,6 +9994,7 @@ impl<'a> Lower<'a> {
         let h = self.handle(site, src, false, props)?;
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
+        let mut shadow_sample = None;
         let r = if sample {
             let ss = self
                 .descriptors
@@ -10250,8 +10251,15 @@ impl<'a> Lower<'a> {
                     } else {
                         "sampleCmpLevelZero.f32"
                     };
-                    self.s
-                        .op(c, name, Attr::ReadOnly, self.s.t.res_ret, op, &args)
+                    let result = self.s.op(c, name, Attr::ReadOnly, self.s.t.res_ret, op, &args);
+                    if self.x.mac.shadow_sample_trace && op == 65 && matches!(kind, 2 | 7)
+                        && let Some(index) = self.s.m.heap_handle_index(h)
+                    {
+                        let slice = if kind == 7 { cs[2] } else { self.s.m.f32(0) };
+                        let value = self.s.m.extract(c, result, dmask.trailing_zeros());
+                        shadow_sample = Some((index, [cs[0], cs[1], slice, reference, value]));
+                    }
+                    result
                 }
                 62 => {
                     let lod = if name == "image_sample_l" {
@@ -10362,7 +10370,57 @@ impl<'a> Lower<'a> {
         for (k, x) in xs.into_iter().enumerate() {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
+        if let Some((index, values)) = shadow_sample {
+            self.trace_shadow_sample(inst.machine.offset, index, values, guard);
+        }
         Ok(())
+    }
+
+    /// Save the actual values consumed by the comparison, preserving the
+    /// title's sample and its return. One group per grid cell keeps the
+    /// capture small while retaining every lane of the selected groups.
+    fn trace_shadow_sample(&mut self, site: usize, index: V, values: [V; 5], guard: Option<V>) {
+        use super::{SHADOW_SAMPLE_HEADER_BYTES, SHADOW_SAMPLE_RECORD_BYTES, SHADOW_SAMPLE_RECORDS, SHADOW_SAMPLE_UAV};
+        let Val::I32(x) = self.compute_id("groupId.i32", 94, 0) else { return };
+        let Val::I32(y) = self.compute_id("groupId.i32", 94, 1) else { return };
+        let c = self.cur;
+        let [one, three, seven, ten, twenty] = [1, 3, 7, 10, 20].map(|n| self.s.m.i32(n));
+        let gx = self.s.m.bin(c, Bin::And, x, seven);
+        let gy = self.s.m.bin(c, Bin::And, y, seven);
+        let on_x = self.s.m.cmp(c, pred::EQ, gx, one);
+        let on_y = self.s.m.cmp(c, pred::EQ, gy, three);
+        let selected = self.s.m.bin(c, Bin::And, on_x, on_y);
+        let selected = guard.map_or(selected, |g| self.s.m.bin(c, Bin::And, selected, g));
+        let outer = self.begin_guarded(Some(selected));
+        let c = self.cur;
+        let h = self.s.root_uav_handle(SHADOW_SAMPLE_UAV, false);
+        let zero = self.s.m.i32(0);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let record = self.atomic_bin_op(c, &[h, zero, zero, iu, iu, one]);
+        let limit = self.s.m.i32(SHADOW_SAMPLE_RECORDS);
+        let fits = self.s.m.cmp(c, pred::IULT, record, limit);
+        let inner = self.begin_guarded(Some(fits));
+        let c = self.cur;
+        let lane = self.lane_index();
+        let y = self.s.m.bin(c, Bin::Shl, y, ten);
+        let lane = self.s.m.bin(c, Bin::Shl, lane, twenty);
+        let xy = self.s.m.bin(c, Bin::Or, x, y);
+        let pixel = self.s.m.bin(c, Bin::Or, xy, lane);
+        let site = self.s.m.i32(site as u32);
+        let [u, v, slice, reference, value] = values.map(|f| self.as_int(f));
+        let stride = self.s.m.i32(SHADOW_SAMPLE_RECORD_BYTES);
+        let base = self.s.m.bin(c, Bin::Mul, record, stride);
+        let mask = self.s.m.i8(0xF);
+        let align = self.s.m.i32(4);
+        for (offset, words) in [[pixel, site, index, u], [v, slice, reference, value]].into_iter().enumerate() {
+            let offset = self.s.m.i32(SHADOW_SAMPLE_HEADER_BYTES + 16 * offset as u32);
+            let at = self.s.m.bin(c, Bin::Add, base, offset);
+            let [a, b, d, e] = words;
+            self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, self.s.t.void, 140,
+                &[h, at, iu, a, b, d, e, mask, align]);
+        }
+        self.end_guarded(inner, &[]);
+        self.end_guarded(outer, &[]);
     }
 
     /// The direction a cube sample's face coordinates stand for: the

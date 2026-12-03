@@ -709,6 +709,11 @@ pub const ROOT_UAV_VIEW: u32 = 3;
 /// address's byte offset in the view [`ROOT_SRV_VIEW`] or [`ROOT_UAV_VIEW`]
 /// names.
 pub const ROOT_VIEW_OFFSET: u32 = 4;
+/// Host-only root UAV for a bounded checkerboard shadow sampling trace.
+pub const SHADOW_SAMPLE_UAV: u8 = 253;
+pub const SHADOW_SAMPLE_RECORDS: u32 = 65_536;
+pub const SHADOW_SAMPLE_RECORD_BYTES: u32 = 32;
+pub const SHADOW_SAMPLE_HEADER_BYTES: u32 = 16;
 /// `RootType::Other` code of a user-data dword the host fills at a dispatch
 /// whose counts are threads, not groups (the console's `DispatchX` with its
 /// thread-dimensions flag, 0x20): the dispatch's thread count in dimension
@@ -942,6 +947,8 @@ pub struct Options {
     pub wave32_mask_joins: bool,
     /// Keep a 32-thread wave32 compute group converged while emulating EXEC.
     pub wave32_lockstep: bool,
+    /// Record bindless comparison samples from selected checkerboard groups.
+    pub shadow_sample_trace: bool,
     /// The dword at this byte of a constant buffer in a descriptor table,
     /// read by a scalar buffer load at a constant offset, is the host's
     /// frame time instead: user data [`USER_FRAME_SECONDS`]
@@ -1590,6 +1597,7 @@ fn emit_form_with(
             metal_read_feedback: options.metal_read_feedback,
             metal_bvh_read_feedback_only: options.metal_bvh_read_feedback_only,
             wave32_mask_joins: options.wave32_mask_joins,
+            shadow_sample_trace: options.shadow_sample_trace,
             frame_seconds_at: options.frame_seconds_at,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,

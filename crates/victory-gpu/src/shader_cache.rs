@@ -529,6 +529,14 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    let key = if options.shadow_sample_trace {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"shadow comparison sample trace");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the frame time read in place of a constant dword (the
     // auto-exposure's step, `VICTORY_EXPOSURE_REALTIME`); off, nothing.
     let key = if let Some(byte) = options.frame_seconds_at {
@@ -705,6 +713,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
             crate::switch::on("VICTORY_METAL_WAVE32_MASK_JOINS")
         }),
         wave32_lockstep: false,
+        shadow_sample_trace: false,
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
         frame_seconds_at: None,
         // Only for the BVH builder's pipelines, which ask for it

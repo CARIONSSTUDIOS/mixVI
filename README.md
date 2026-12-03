@@ -160,7 +160,7 @@ The native launcher defaults character and glass texture preparation and histogr
 
 A 144-second prologue capture continued from the opening through the diner and into the prison cell. The cell capture shows textured hair, the orange uniform, wired glass, and the surrounding room. The run reached frame 2909 with zero reported GPU errors. Metal frame summaries during the scene ranged from 4.93 to 16.11 FPS, with an 8.79 FPS median and a peak device allocation of 11,797 MiB. This run observed the cell from the initial camera position.
 
-A warm 285.5-second replay after a black-screen report showed the diner and playable prison cell in the game window. It reached frame 4013 at 600p internal and 1080p MetalFX under Rosetta 2, with zero logged Metal errors. The cell still showed lighting bands. The [black-screen handoff](CONTINUE-WITH-AI.md#3-dec-black-screen-check) records the presentation diagnostics.
+The latest 285.5-second replay showed the dark startup prompt, opening artwork, diner, and playable prison cell in the game window. It reached frame 3919 at 600p internal and 1080p MetalFX under Rosetta 2, with zero logged Metal errors. The cell still showed lighting bands. The [black-screen handoff](CONTINUE-WITH-AI.md#3-dec-black-screen-check) records the presentation diagnostics.
 
 The 600p source image is below the launcher's 1280×720 Series S title output; MetalFX then scales that output to 1920×1080. That is a lower internal render size than 720p, and the current scene also has missing or incorrect visuals and skipped ray passes. Rockstar's public documentation does not state GTA VI's Series S internal render resolution, so this does not establish a pixel-for-pixel comparison with the console.
 

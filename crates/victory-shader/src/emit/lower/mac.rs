@@ -122,6 +122,7 @@ use super::*;
 /// default): the translation is what it was without them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Mac {
+    pub shadow_sample_trace: bool,
     /// Pixel programs that ask for the depth test before the shader get
     /// the early depth-stencil flag (`emit::Options::early_depth`; the
     /// module notes).

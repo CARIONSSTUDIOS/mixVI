@@ -614,7 +614,14 @@ impl Recording {
         let Some(Root::Table(table)) = self.roots[1].get(usize::from(slot)) else { return };
         let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { return };
         let Some((address, bytes)) = crate::descriptor::host::buffer_range(&view) else { return };
-        let len = bytes.min(128 << 10);
+        let cap = match (stage, slot, offset) {
+            // Ray indices can point anywhere in the direction table. Keep
+            // both complete in the requested frame so the records can be joined.
+            ("trace-binned-mixed-bvh-with-far-before", 0, 56) => 2 << 20,
+            ("trace-binned-mixed-bvh-with-far-before", 1, 0) => 4 << 20,
+            _ => 128 << 10,
+        };
+        let len = bytes.min(cap);
         let path = folder.join(format!("buffer-{stage}-slot{slot}-dword{offset}-frame{frame}.bin"));
         if self.probe_buffer_snapshot(address, len, path) {
             tracing::info!(frame, stage, slot, offset, address, bytes, "metal light probe buffer");

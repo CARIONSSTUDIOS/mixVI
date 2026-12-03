@@ -2346,6 +2346,8 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         else {
             return;
         };
+        let alternate = p.shadow_comparison().filter(|_| probe::compare_checkerboard_this_frame());
+        let p = alternate.unwrap_or(p);
         r.flush_pending_clears();
         r.end_pass();
         r.thread_counts = threads;
@@ -2384,6 +2386,9 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         r.apply_pending_twin_uses();
         r.probe_before_dispatch(p);
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
+        if alternate.is_some() {
+            tracing::info!(frame = crate::frame::current(), ?groups, "metal checkerboard lockstep comparison dispatched");
+        }
         r.current.stream.fix_bytes(&arg_fixes);
         r.probe_after_dispatch(p, Some(groups));
         r.arg_buf = args;

@@ -144,6 +144,8 @@ The checkerboard shadow generator writes four-row brightness bands into the deta
 
 The late cell replays captured two complete shadow readbacks per setting from the same window area. The baseline recorded 386 and 403 half-tile brightness jumps, and the experimental shader recorded 383 and 390. Small camera differences remained, and this comparison leaves the visual effect unresolved. Both timed runs recorded zero Metal errors.
 
+An adjacent-frame diagnostic now switches only the checkerboard generator on the second requested frame. The turned cell view still showed the same bands around the back wall and cabinet, with 1,156 half-tile brightness jumps in the baseline and 1,181 with the experimental shader. The experiment remains off by default.
+
 A test bridge batched single-record indirect commands. Its output matched the existing clamp on three Rosetta hardware checks. In two 110-second gameplay samples the median present gap at the 95th percentile fell from 555 to 397 ms, with higher peak Metal allocation. The scene timings differed, and the same diner dialogue showed stronger facial corruption on the test bridge. This change stayed out of the game build.
 
 The prologue also generated compressed textures whose cached copies lacked their highest-resolution mip levels. With `VICTORY_METAL_SCALED_MIP_COPIES=1` and `VICTORY_METAL_FULL_BAKE_COPIES=1`, a reduced 1024×1024 BC3 destination was rebuilt before the first write. The Metal stream then submitted all 11 levels, and the bounded run reported zero GPU errors. Both switches remain opt-in while the effect on the rendered scene is checked.

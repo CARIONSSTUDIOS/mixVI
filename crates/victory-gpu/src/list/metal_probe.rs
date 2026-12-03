@@ -176,6 +176,13 @@ fn requested_frame(marker: &std::path::Path, twice: bool) -> Option<(u64, u32)> 
     if at != 0 && (!twice || frame <= at) {
         return Some((at, 1));
     }
+    if twice && at != 0 && crate::pipeline::metal::shadow_comparison_on() {
+        let next = at.saturating_add(1);
+        if SECOND.compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            tracing::info!(frame = next, "metal target probe armed adjacent checkerboard comparison");
+        }
+        return Some((next, 2));
+    }
     if CHECKED.load(Ordering::Relaxed) >= frame
         || CHECKED.fetch_max(frame, Ordering::Relaxed) >= frame
         || !marker.is_file()
@@ -194,6 +201,16 @@ fn requested_frame(marker: &std::path::Path, twice: bool) -> Option<(u64, u32)> 
         }
         Err(at) => Some((at, bit)),
     }
+}
+
+pub(super) fn compare_checkerboard_this_frame() -> bool {
+    packed_shadow_detail_on()
+        && settings().is_some_and(|(at, _)| match at {
+            ProbeAt::Requested { marker, twice: true } => {
+                requested_frame(marker, true) == Some((crate::frame::current(), 2))
+            }
+            _ => false,
+        })
 }
 
 fn settings() -> Option<&'static (ProbeAt, PathBuf)> {

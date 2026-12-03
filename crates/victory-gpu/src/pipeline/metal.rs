@@ -18,7 +18,7 @@
 //! draw's buffers. Not yet: input layouts in rectangle lists; such
 //! pipelines are refused and counted ([`refused`]).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_shader::emit::root::{Visibility, with_root_signature};
@@ -69,6 +69,39 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+}
+
+const CHECKERBOARD_SHADOW: &str = "5cf00dc39042edaf";
+static SHADOW_COMPARISON: OnceLock<Option<MetalPipeline>> = OnceLock::new();
+
+pub(crate) fn shadow_comparison_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics")
+            && crate::switch::on("VICTORY_METAL_COMPARE_SHADOW_LOCKSTEP")
+            && !crate::switch::on("VICTORY_METAL_SHADOW_LOCKSTEP")
+    })
+}
+
+fn prepare_shadow_comparison(shader: &Shader) -> Option<MetalPipeline> {
+    let bytes = {
+        let container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
+        if container.is_empty() {
+            let path = super::spill_path(super::SPILL_DIR.get()?, shader.spilled.get()?);
+            crate::read_file(&path).ok()?
+        } else {
+            container.clone()
+        }
+    };
+    let original = shader.translated()?;
+    let alternate = Shader::own(shader.stage, &bytes, victory_shader::emit::Options {
+        wave32_lockstep: true,
+        ..crate::shader_cache::runtime_options()
+    });
+    if alternate.translated()?.host.dxil == original.host.dxil {
+        return None;
+    }
+    MetalPipeline::build(&[alternate], None)
 }
 
 /// An input layout as the bridge takes it, its slots, and per-vertex
@@ -283,6 +316,32 @@ impl MetalPipeline {
     /// pixel shaders with the graphics state `g`; `None` (said once per
     /// reason, counted in [`refused`]) when it cannot be made.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<MetalPipeline> {
+        if let [shader] = shaders
+            && shader.hash == CHECKERBOARD_SHADOW
+            && shadow_comparison_on()
+        {
+            SHADOW_COMPARISON.get_or_init(|| {
+                let pipeline = prepare_shadow_comparison(shader);
+                if pipeline.is_some() {
+                    tracing::info!(hash = CHECKERBOARD_SHADOW, "metal checkerboard comparison pipeline ready");
+                } else {
+                    tracing::warn!(hash = CHECKERBOARD_SHADOW, "metal checkerboard comparison pipeline unavailable");
+                }
+                pipeline
+            });
+        }
+        Self::build(shaders, g)
+    }
+
+    pub(crate) fn shadow_comparison(&self) -> Option<&'static Self> {
+        if self.compute && self.stages[0].0.hash == CHECKERBOARD_SHADOW && shadow_comparison_on() {
+            SHADOW_COMPARISON.get()?.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<MetalPipeline> {
         let m = crate::metal::metal()?;
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {

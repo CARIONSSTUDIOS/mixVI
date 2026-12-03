@@ -29,14 +29,30 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
+use windows::Win32::Graphics::Direct3D12::D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
 use super::{VIEW_TAG, View, view_at};
 use crate::metal::pages::{self, Ours, Table};
 use crate::metal::{Handle, SamplerArgs};
 use crate::object::This;
+
+/// Preserve the location that title ray shaders read from an acceleration
+/// structure SRV. The shader traverses the title's nodes through its page
+/// table, so this is a title address and has no converter texture or buffer view.
+fn shader_address_words(view: Option<&View>, records: bool, bvh_roots: bool) -> [u32; 4] {
+    if bvh_roots
+        && let Some(View::Shader(0, Some(desc))) = view
+        && desc[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+    {
+        // The SRV's aligned descriptor union begins at dword 4. Location is
+        // its first u64. Match the title-address encoding of other views.
+        return [desc[4], desc[5] & 0xffff, 0, 0];
+    }
+    super::host::address_words(view, records)
+}
 
 /// One entry, as the converter's runtime lays it out.
 #[repr(C)]
@@ -873,7 +889,9 @@ impl MetalHeap {
         let wrap_id = meta.wrap_id;
         let null_view = meta.null_view;
         let words = if self.memory.is_some() {
-            super::host::address_words(view.as_deref(), crate::shader_cache::descriptor_as_data())
+            static BVH_ROOTS: OnceLock<bool> = OnceLock::new();
+            let bvh_roots = *BVH_ROOTS.get_or_init(|| crate::switch::on("VICTORY_METAL_BVH_ROOT_VIEWS"));
+            shader_address_words(view.as_deref(), crate::shader_cache::descriptor_as_data(), bvh_roots)
         } else {
             [0; 4]
         };
@@ -2656,6 +2674,21 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acceleration_structure_srv_preserves_its_title_address() {
+        let mut desc = [0; 10];
+        desc[1] = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32;
+        desc[4] = 0x2345_6700;
+        desc[5] = 0x12;
+        assert_eq!(shader_address_words(Some(&View::Shader(0, Some(desc))), true, true),
+            [0x2345_6700, 0x12, 0, 0]);
+        assert_eq!(shader_address_words(Some(&View::Shader(0, Some(desc))), true, false), [0; 4]);
+        assert_eq!(shader_address_words(None, true, true), [0; 4]);
+        let constant = View::Constant(0x8_1234_0000, 256);
+        assert_eq!(shader_address_words(Some(&constant), true, true),
+            shader_address_words(Some(&constant), true, false));
+    }
 
     #[cfg(victory_dxc_metal)]
     const TYPED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-typed.dxil"));

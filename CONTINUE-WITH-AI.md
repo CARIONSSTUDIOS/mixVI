@@ -508,6 +508,12 @@ Set both experimental switches to `0` for the comparison profile and change one 
 - The synthetic regression failed with an untracked mask at byte 28 on the prior compiler and passed after the change. Its second case verifies the reachable edge still raises the error. Apple’s shader converter and the M4 created a native compute pipeline from the actual program under Rosetta 2. The host workspace passed 1,183 tests with 30 ignored. Both Metal wave hardware tests passed under Wine.
 - The complete pack scan translated 25,694 of 25,889 distinct containers in 381.8 seconds. All 27,145 queued pipelines subsequently resolved. The pack still has 28,164 records, including 1,019 outside the queue: 852 lack named rasterizer state, 139 lack named depth-stencil state, three lack named blend state, 23 reference missing shaders and two use unsupported stage combinations. See `target/mixvi-diagnostics/shadow-study/directional-mask-join-warm-1.log` for the actual build. Source changes and counts can be shared. Keep the extracted shader, native libraries, logs and window captures outside Git.
 
+### Rasterizer state recovery
+
+The pack uses one graphics pipeline whose rasterizer sets integer depth bias to 1 and slope-scaled depth bias to 0.2. The decoder now includes 0.2 in its rasterizer search and accepts the state only if all 16 descriptor bytes yield the stored CityHash64. The M4 scan identified 13 rasterizer states and resolved all 27,146 queued pipelines in 66.0 seconds. Of 28,164 records, 851 still lack rasterizer descriptions, 139 lack depth-stencil descriptions, three lack blend descriptions, 23 reference missing shaders and two have unsupported stage combinations. The workspace passed 1,183 tests with 30 ignored.
+
+The shader scan took 311.1 seconds, with 1,300 hits, 24,394 new translations and 195 refusals across 25,889 distinct containers. Every stage required by the queued pipelines was available. The prebuild log is at `target/mixvi-diagnostics/directional-launch-warm-verified/prebuild.log`.
+
 ### Prebuild and replay with the same shader cache
 
 Use one shell for the prebuild and the replay. The two commands below use the same checkout, Wine prefix, converter and shader translation flags. The following environment reproduces the rendering and resource settings of the bounded diner test. The replay harness additionally requests readbacks and stops on its timer.

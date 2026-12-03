@@ -122,6 +122,8 @@ The hallway sample also contained 1,644 finite pre-skin positions. For edges sha
 
 The earlier frame with a visible shoulder opening had the same opening in native depth before the garment color pass. A replay with two requested captures also found finite pre-skin positions for the same garment in both the cell and dayroom. That replay recorded 5.16 FPS median and zero GPU errors. The next test compares the depth-only and color draws against their shared pre-skin data.
 
+The first depth trace found a 48-byte index view with a different pre-skin record from the affected uniform. That replay recorded 4.95 FPS median and zero GPU errors. The follow-up includes additional depth-only mesh shaders and direct mesh dispatches.
+
 A test bridge batched single-record indirect commands. Its output matched the existing clamp on three Rosetta hardware checks. In two 110-second gameplay samples the median present gap at the 95th percentile fell from 555 to 397 ms, with higher peak Metal allocation. The scene timings differed, and the same diner dialogue showed stronger facial corruption on the test bridge. This change stayed out of the game build.
 
 The prologue also generated compressed textures whose cached copies lacked their highest-resolution mip levels. With `VICTORY_METAL_SCALED_MIP_COPIES=1` and `VICTORY_METAL_FULL_BAKE_COPIES=1`, a reduced 1024×1024 BC3 destination was rebuilt before the first write. The Metal stream then submitted all 11 levels, and the bounded run reported zero GPU errors. Both switches remain opt-in while the effect on the rendered scene is checked.

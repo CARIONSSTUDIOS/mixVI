@@ -1654,17 +1654,36 @@ fn drain_deferred_ids() {
     }
 }
 
+/// Record a slow maintenance phase on the present thread when requested.
+pub(super) fn trace_reap<T>(frame: u64, phase: &'static str, run: impl FnOnce() -> T) -> T {
+    use std::time::{Duration, Instant};
+    static THRESHOLD: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    let Some(threshold) = *THRESHOLD.get_or_init(|| {
+        let ms = std::env::var("VICTORY_METAL_TRACE_REAP_MS").ok()?.parse::<u64>().ok()?;
+        (ms != 0).then(|| Duration::from_millis(ms))
+    }) else {
+        return run();
+    };
+    let start = Instant::now();
+    let result = run();
+    let elapsed = start.elapsed();
+    if elapsed >= threshold {
+        tracing::info!(frame, phase, elapsed_ms = format_args!("{:.2}", elapsed.as_secs_f64() * 1e3),
+            "metal slow reaping phase");
+    }
+    result
+}
+
 /// Once a frame: releases what went [`GRAVE_FRAMES`] frames or more before
 /// a frame whose submitted work the GPU has run (it runs frames behind:
 /// waiting for all of it to be done, the grave never emptied).
 ///
-/// Nothing is let go on the strength of a frame the GPU may still be running:
-/// the sweeps count from the newest present whose work has all finished
-/// ([`finished`]), and wait when there is none.
+/// The sweeps count from the newest present whose work has all finished
+/// and wait when there is none.
 pub(crate) fn reap(frame: u64, last_serial: u64) {
     let Some(m) = super::metal() else { return };
     let done = m.completed();
-    drain_deferred_ids();
+    trace_reap(frame, "deferred ids", drain_deferred_ids);
     // The newest present whose work has all run.
     let mut finished = None;
     {
@@ -1677,10 +1696,10 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     let due = sweep_due(frame);
     let Some(finished) = finished else { return };
     if due && finished > 0 {
-        super::texture::evict_unused(finished);
-        super::texture::evict_copies(finished, m);
-        super::texture::cull(finished);
-        sweep(finished, m);
+        trace_reap(frame, "unused textures", || super::texture::evict_unused(finished));
+        trace_reap(frame, "texture residency", || super::texture::evict_copies(finished, m));
+        trace_reap(frame, "texture cull", || super::texture::cull(finished));
+        trace_reap(frame, "wrap residency", || sweep(finished, m));
     }
     let mut popped = Vec::new();
     {
@@ -1720,19 +1739,24 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
             }
         });
     }
-    let mut released_copy_bytes = 0u64;
-    for (handle, bytes) in objects {
-        m.release(handle);
-        super::budget::release(handle);
-        released_copy_bytes = released_copy_bytes.saturating_add(bytes);
-    }
+    let released_copy_bytes = trace_reap(frame, "grave objects", || {
+        let mut released = 0u64;
+        for (handle, bytes) in objects {
+            m.release(handle);
+            super::budget::release(handle);
+            released = released.saturating_add(bytes);
+        }
+        released
+    });
     if released_copy_bytes != 0 {
         super::texture::sub_grave_bytes(released_copy_bytes);
     }
-    for at in memories {
-        // SAFETY: memory of ours, no longer read.
-        unsafe { windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
-    }
+    trace_reap(frame, "grave memory", || {
+        for at in memories {
+            // SAFETY: memory of ours, no longer read.
+            unsafe { windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE) };
+        }
+    });
 }
 
 /// Frames between sweeps of the GPU residency set, and the longest wall-clock

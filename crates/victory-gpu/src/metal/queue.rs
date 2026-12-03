@@ -262,7 +262,7 @@ fn note_present_on_submit(frame: u64) {
         return;
     }
     let started = std::time::Instant::now();
-    super::texture::drain_remade();
+    super::memory::trace_reap(frame, "remade textures", super::texture::drain_remade);
     let last = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).last;
     super::memory::reap(frame, last);
     REAP_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -690,20 +690,16 @@ static PUMP_NS: AtomicU64 = AtomicU64::new(0);
 static ENCODE_NS: AtomicU64 = AtomicU64::new(0);
 static REAP_NS: AtomicU64 = AtomicU64::new(0);
 
-/// The CPU time spent bringing viewed textures up to date since the last call.
-pub(crate) fn take_upload_ns() -> u64 {
-    UPLOAD_NS.swap(0, Ordering::Relaxed)
-}
-
-/// `(complete_ns, sync_heaps_ns, pump_ns, encode_ns, reap_ns)` since the last call.
-pub(crate) fn take_phase_ns() -> (u64, u64, u64, u64, u64) {
-    (
-        COMPLETE_NS.swap(0, Ordering::Relaxed),
-        SYNC_HEAPS_NS.swap(0, Ordering::Relaxed),
-        PUMP_NS.swap(0, Ordering::Relaxed),
-        ENCODE_NS.swap(0, Ordering::Relaxed),
-        REAP_NS.swap(0, Ordering::Relaxed),
-    )
+/// Upload, completion, heap sync, queue pump, encode and reap CPU time
+/// accumulated since the last summary.
+pub(super) fn phase_ns(clear: bool) -> [u64; 6] {
+    [&UPLOAD_NS, &COMPLETE_NS, &SYNC_HEAPS_NS, &PUMP_NS, &ENCODE_NS, &REAP_NS].map(|counter| {
+        if clear {
+            counter.swap(0, Ordering::Relaxed)
+        } else {
+            counter.load(Ordering::Relaxed)
+        }
+    })
 }
 
 /// Once a frame, before the frame's first submission and outside the

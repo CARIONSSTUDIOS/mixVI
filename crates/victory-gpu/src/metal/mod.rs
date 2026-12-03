@@ -576,9 +576,33 @@ struct Presenting {
     /// Intervals between successful Metal present submissions.
     last_present: Option<Instant>,
     present_gaps: Vec<Duration>,
+    queue_phase_ns: [u64; 6],
+    gpu_phase_ns: u64,
 }
 
 impl Presenting {
+    fn trace_gap(&mut self, frame: u64, gap: Duration, threshold: Duration, present_ns: u64, refit: bool) {
+        let queue_ns = queue::phase_ns(false);
+        let gpu_ns = GPU_NS.load(Ordering::Relaxed);
+        if gap >= threshold {
+            let ms = |ns: u64| ns as f64 / 1e6;
+            let [upload, complete, sync, pump, encode, reap] =
+                std::array::from_fn(|i| queue_ns[i].saturating_sub(self.queue_phase_ns[i]));
+            // CPU timer deltas can overlap, and the GPU timer advances on completion.
+            tracing::info!(frame, gap_ms = format_args!("{:.2}", gap.as_secs_f64() * 1e3),
+                upload_ms = format_args!("{:.2}", ms(upload)),
+                complete_ms = format_args!("{:.2}", ms(complete)),
+                sync_ms = format_args!("{:.2}", ms(sync)),
+                pump_ms = format_args!("{:.2}", ms(pump)),
+                encode_ms = format_args!("{:.2}", ms(encode)),
+                reap_ms = format_args!("{:.2}", ms(reap)),
+                completed_gpu_ms = format_args!("{:.2}", ms(gpu_ns.saturating_sub(self.gpu_phase_ns))),
+                present_ms = format_args!("{:.2}", ms(present_ns)), refit, "metal slow present interval");
+        }
+        self.queue_phase_ns = queue_ns;
+        self.gpu_phase_ns = gpu_ns;
+    }
+
     fn report_gaps(&mut self, frame: u64) {
         let samples = self.present_gaps.len();
         if samples == 0 {
@@ -666,10 +690,25 @@ impl Metal {
         if args.ok != 0 {
             p.size = (args.width, args.height);
             static STATS: OnceLock<bool> = OnceLock::new();
-            if *STATS.get_or_init(|| crate::switch::on("VICTORY_METAL_STATS"))
-                && let Some(last) = p.last_present.replace(now)
-            {
-                p.present_gaps.push(now - last);
+            static TRACE_MS: OnceLock<Option<Duration>> = OnceLock::new();
+            let stats = *STATS.get_or_init(|| crate::switch::on("VICTORY_METAL_STATS"));
+            let threshold = *TRACE_MS.get_or_init(|| {
+                let ms = std::env::var("VICTORY_METAL_TRACE_PRESENT_MS").ok()?.parse::<u64>().ok()?;
+                (ms != 0).then(|| Duration::from_millis(ms))
+            });
+            if stats || threshold.is_some() {
+                if let Some(last) = p.last_present.replace(now) {
+                    let gap = now - last;
+                    if stats {
+                        p.present_gaps.push(gap);
+                    }
+                    if let Some(threshold) = threshold {
+                        p.trace_gap(frame, gap, threshold, args.cpu_ns, refit);
+                    }
+                } else if threshold.is_some() {
+                    p.queue_phase_ns = queue::phase_ns(false);
+                    p.gpu_phase_ns = GPU_NS.load(Ordering::Relaxed);
+                }
             }
         }
         let elapsed = now - since;
@@ -678,8 +717,10 @@ impl Metal {
             let seconds = elapsed.as_secs_f64();
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
-            let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
-            let (complete_ns, sync_ns, pump_ns, encode_ns, reap_ns) = queue::take_phase_ns();
+            let [upload_ns, complete_ns, sync_ns, pump_ns, encode_ns, reap_ns] = queue::phase_ns(true);
+            let upload_ms = upload_ns as f64 / 1e6 / frames;
+            p.queue_phase_ns = [0; 6];
+            p.gpu_phase_ns = 0;
             let complete_ms = complete_ns as f64 / 1e6 / frames;
             let sync_ms = sync_ns as f64 / 1e6 / frames;
             let pump_ms = pump_ns as f64 / 1e6 / frames;

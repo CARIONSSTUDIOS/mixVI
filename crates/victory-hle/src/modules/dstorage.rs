@@ -558,6 +558,7 @@ impl Lanes {
         let elapsed = since.elapsed();
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
+            let running: usize = self.lanes.values().map(|l| l.running.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
             tracing::debug!(
                 requests = *requests,
@@ -569,6 +570,7 @@ impl Lanes {
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 page_destinations = std::mem::take(&mut self.pages),
                 waiting,
+                running,
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
@@ -1140,7 +1142,22 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
             Err(error) => break Err(from_win32(&error)),
         }
     };
-    READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let elapsed = started.elapsed();
+    READING.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::time::Duration;
+        static THRESHOLD: OnceLock<Option<Duration>> = OnceLock::new();
+        let threshold = *THRESHOLD.get_or_init(|| {
+            let ms = std::env::var("VICTORY_DSTORAGE_TRACE_READ_MS").ok()?.parse::<u64>().ok()?;
+            (ms != 0).then(|| Duration::from_millis(ms))
+        });
+        if threshold.is_some_and(|threshold| elapsed >= threshold) {
+            tracing::info!(path = %source.path, offset = request.offset, bytes = out.len(), read = done, ok = result.is_ok(),
+                elapsed_ms = format_args!("{:.2}", elapsed.as_secs_f64() * 1e3),
+                "dstorage: slow file read");
+        }
+    }
     #[cfg(feature = "diagnostics")]
     if result.is_ok() && tracing::enabled!(target: "victory_hle::asset_reads", tracing::Level::TRACE) {
         static TRACE_FILE: OnceLock<Option<String>> = OnceLock::new();

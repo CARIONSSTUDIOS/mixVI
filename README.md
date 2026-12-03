@@ -92,6 +92,8 @@ The native Metal launcher enables the measured clothing and body texture refresh
 
 In one diner capture, Lucia's head draw wrote matching color and depth changes at 64,950 pixels. Of those pixels, 58,597 received no more than 0.001 in any RGB channel from tiled lighting. Some sampled clothing draws wrote color, while others had no visible contribution in that frame. The capture directs further work toward the lighting inputs and the garment draws that made no contribution.
 
+The replay with the restored prebuilt shader cache reached the prison dayroom with zero Metal errors and no cold shader translations. Across 65 gameplay intervals, the median was 7.34 FPS and the best interval was 16.09 FPS. The longest submission gap was 1.48 seconds and peak Metal allocation was 11,729 MiB. The dayroom still had very dark foreground characters and visible shadow artifacts.
+
 A test bridge batched single-record indirect commands. Its output matched the existing clamp on three Rosetta hardware checks. In two 110-second gameplay samples the median present gap at the 95th percentile fell from 555 to 397 ms, with higher peak Metal allocation. The scene timings differed, and the same diner dialogue showed stronger facial corruption on the test bridge. This change stayed out of the game build.
 
 The prologue also generated compressed textures whose cached copies lacked their highest-resolution mip levels. With `VICTORY_METAL_SCALED_MIP_COPIES=1` and `VICTORY_METAL_FULL_BAKE_COPIES=1`, a reduced 1024×1024 BC3 destination was rebuilt before the first write. The Metal stream then submitted all 11 levels, and the bounded run reported zero GPU errors. Both switches remain opt-in while the effect on the rendered scene is checked.

@@ -53,6 +53,8 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -138,11 +140,13 @@ static id<MTLBuffer> ambient_cells, ambient_points;
 
 static const u64 ARCHIVE_SHARD_MAX_BYTES = 32ull << 20;
 /// A constant expression, so the shard tables below are plain arrays.
-enum { ARCHIVE_MAX_SHARDS = 31 };
+enum { LEGACY_LAST_SHARD = 31, EXTENDED_LAST_SHARD = 99 };
+static int archive_last_shard = LEGACY_LAST_SHARD;
+static int extended_writer_lock = -1;
 /// Shards found on disk at init, whether each was opened, and how many to open
 /// at init (0: all of them, as before).
-static unsigned char archive_present[ARCHIVE_MAX_SHARDS + 1];
-static unsigned char archive_open[ARCHIVE_MAX_SHARDS + 1];
+static unsigned char archive_present[EXTENDED_LAST_SHARD + 1];
+static unsigned char archive_open[EXTENDED_LAST_SHARD + 1];
 static int archive_shards;
 static int archive_eager;
 static int archive_limited;
@@ -232,7 +236,7 @@ static int grow_archives(void)
     // One worker opens the next shard; the others' misses look again after it.
     static os_unfair_lock grow_lock = OS_UNFAIR_LOCK_INIT;
     os_unfair_lock_lock(&grow_lock);
-    for (int idx = 0; idx <= ARCHIVE_MAX_SHARDS; idx++) {
+    for (int idx = 0; idx <= archive_last_shard; idx++) {
         if (load_archive_shard(idx)) {
             atomic_fetch_add(&archive_grown, 1);
             os_unfair_lock_unlock(&grow_lock);
@@ -282,9 +286,11 @@ static void init_cache(void)
     dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
     archive_save_queue = dispatch_queue_create("victory.metal.archive_save", qa);
     read_archives = @[];
+    const char *extend = getenv("VICTORY_METAL_EXTEND_ARCHIVE");
+    if (extend && strcmp(extend, "1") == 0) archive_last_shard = EXTENDED_LAST_SHARD;
     int last_existing = -1;
     u64 last_size = 0;
-    for (int idx = 0; idx <= ARCHIVE_MAX_SHARDS; idx++) {
+    for (int idx = 0; idx <= archive_last_shard; idx++) {
         u64 sz = file_size_bytes(archive_shard_path(idx));
         if (!sz) continue;
         archive_present[idx] = 1;
@@ -293,21 +299,40 @@ static void init_cache(void)
         last_size = sz;
     }
     archive_limited = archive_eager > 0 && archive_eager < archive_shards;
-    for (int idx = 0, opened = 0; idx <= ARCHIVE_MAX_SHARDS && opened < (archive_limited ? archive_eager : archive_shards); idx++) {
+    for (int idx = 0, opened = 0; idx <= archive_last_shard && opened < (archive_limited ? archive_eager : archive_shards); idx++) {
         if (load_archive_shard(idx)) opened++;
     }
     if (archive_limited) {
         fprintf(stderr, "victory_metal: %d of %d binary archive shards opened at init, the rest on demand "
                         "(VICTORY_METAL_ARCHIVE_SHARDS)\n", archive_eager, archive_shards);
     }
+    // The optional writer owns only shards 32..99. Existing launchers can
+    // keep using the first 32, even while another process records additions.
+    if (archive_last_shard == EXTENDED_LAST_SHARD) {
+        NSString *lock_path = [archive_root stringByAppendingPathComponent:@"archive-extension.lock"];
+        extended_writer_lock = open(lock_path.fileSystemRepresentation, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (extended_writer_lock < 0 || flock(extended_writer_lock, LOCK_EX | LOCK_NB) != 0) {
+            if (extended_writer_lock >= 0) close(extended_writer_lock);
+            extended_writer_lock = -1;
+            return; // Read-only while another writer holds the extension.
+        }
+        // Rescan while holding the lock: a preceding writer may have just exited.
+        last_existing = LEGACY_LAST_SHARD;
+        last_size = ARCHIVE_SHARD_MAX_BYTES;
+        for (int i = LEGACY_LAST_SHARD + 1; i <= archive_last_shard; i++) {
+            u64 size = file_size_bytes(archive_shard_path(i));
+            if (size) { last_existing = i; last_size = size; }
+        }
+        if (last_existing == archive_last_shard && last_size >= ARCHIVE_SHARD_MAX_BYTES) return;
+    }
     if (last_existing < 0) {
         write_shard_idx = 0;
     } else if (last_size < ARCHIVE_SHARD_MAX_BYTES) {
         write_shard_idx = last_existing;
-    } else if (last_existing < ARCHIVE_MAX_SHARDS) {
+    } else if (last_existing < archive_last_shard) {
         write_shard_idx = last_existing + 1;
     } else {
-        write_shard_idx = ARCHIVE_MAX_SHARDS;
+        write_shard_idx = archive_last_shard;
     }
     write_archive_path = archive_shard_path(write_shard_idx);
 }
@@ -323,6 +348,11 @@ static void ensure_write_archive_on_queue(void)
     if (sz > 0 && sz < ARCHIVE_SHARD_MAX_BYTES) {
         bd.url = [NSURL fileURLWithPath:write_archive_path];
         write_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
+    }
+    if (!write_archive && sz && archive_last_shard == EXTENDED_LAST_SHARD) {
+        // Preserve an archive Metal could not reopen, even when partially full.
+        if (write_shard_idx == archive_last_shard) { write_archive_path = nil; return; }
+        write_archive_path = archive_shard_path(++write_shard_idx);
     }
     if (!write_archive) {
         bd.url = nil;
@@ -340,8 +370,17 @@ static void save_archive_on_queue(void)
     NSError *err = nil;
     BOOL ok = [write_archive serializeToURL:tmp_url error:&err];
     if (ok) {
-        rename(tmp.UTF8String, write_archive_path.UTF8String);
-        if (file_size_bytes(write_archive_path) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx < ARCHIVE_MAX_SHARDS) {
+        if (rename(tmp.UTF8String, write_archive_path.UTF8String) != 0) {
+            unlink(tmp.UTF8String);
+            return;
+        }
+        if (archive_last_shard == EXTENDED_LAST_SHARD && write_shard_idx == archive_last_shard
+            && file_size_bytes(write_archive_path) >= ARCHIVE_SHARD_MAX_BYTES) {
+            write_archive = nil;
+            write_archive_path = nil;
+            return;
+        }
+        if (file_size_bytes(write_archive_path) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx < archive_last_shard) {
             write_shard_idx++;
             write_archive_path = archive_shard_path(write_shard_idx);
             MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];

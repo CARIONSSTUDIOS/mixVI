@@ -16,6 +16,8 @@ MIXVI also has an opt-in fix for a depth copy the game requests at 1066×600. On
 
 Four more M4 replays showed the prison wall and bunk at the prologue. In one replay Lucia wore the prison uniform in the diner. In another, the uniform appeared at the prison title and her torso disappeared afterward while the room stayed visible. Shortening the game’s timer step gave no consistent improvement. [Prison model and clothing comparisons](CONTINUE-WITH-AI.md#prison-models-and-the-opening-clock)
 
+An opt-in Metal cache fix protects compiled pipelines when the original 32 archive files fill. In a bounded M4 replay the game wrote a new archive, Metal reopened it after exit, and all 32 original files kept their SHA-256 hashes. The prison wall still appeared late. [Pipeline cache verification and test instructions](CONTINUE-WITH-AI.md#protecting-the-warmed-metal-pipeline-archive)
+
 ## Run the measured MIXVI profile
 
 Use this checkout's launcher for both steps after setting up Wine and the native Metal bridge. The profile runs x86-64 under Rosetta 2, renders the Series S scene at 1066×600 and presents it at 1920×1080 with MetalFX. It enables the tested lighting, material streaming and controller settings. The launcher accepts individual environment overrides.

@@ -821,10 +821,16 @@ impl Recording {
         });
     }
 
-    /// Read the native base texture before the sampled deferred head draw.
-    pub(super) fn probe_head_inputs(&mut self, pipeline: &crate::pipeline::metal::MetalPipeline) {
-        static ON: OnceLock<bool> = OnceLock::new();
-        if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_HEAD_TEXTURES")) {
+    /// Read material inputs before the deferred draw that samples them.
+    pub(super) fn probe_material_inputs(&mut self, pipeline: &crate::pipeline::metal::MetalPipeline) {
+        static HEADS: OnceLock<bool> = OnceLock::new();
+        static MATERIALS: OnceLock<BTreeSet<String>> = OnceLock::new();
+        let heads = *HEADS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_HEAD_TEXTURES"));
+        let materials = MATERIALS.get_or_init(|| {
+            std::env::var("VICTORY_METAL_TRACE_MATERIAL_TEXTURES").unwrap_or_default()
+                .split(',').map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned).collect()
+        });
+        if !heads && materials.is_empty() {
             return;
         }
         let frame = crate::frame::current();
@@ -836,26 +842,33 @@ impl Recording {
                 return None;
             }
             let layout = super::material::material_layout(&shader.hash)?;
-            matches!(layout.kind, "head" | "head-packed").then_some((shader, layout))
+            (materials.contains(layout.kind) || materials.contains(&shader.hash)
+                || (heads && matches!(layout.kind, "head" | "head-packed")))
+                .then_some((shader, layout))
         }) else { return };
         let Some(material) = self.material_textures(layout) else { return };
         let Some((_, _, _, heap)) = self.heap_spans[0] else { return };
         let index = material.indices[0];
         let Some(texture) = heap.tex_at(index) else { return };
-        static SEEN: Mutex<BTreeSet<crate::metal::Handle>> = Mutex::new(BTreeSet::new());
+        static SEEN: Mutex<BTreeSet<(&'static str, crate::metal::Handle)>> = Mutex::new(BTreeSet::new());
+        let kind = if matches!(layout.kind, "head" | "head-packed") { "head" } else { layout.kind };
         {
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-            if seen.len() >= 12 || !seen.insert(texture.handle) {
+            let limit = if materials.is_empty() { 12 } else { 5 };
+            if seen.len() >= 24 || seen.iter().filter(|(name, _)| *name == kind).count() >= limit
+                || !seen.insert((kind, texture.handle))
+            {
                 return;
             }
         }
-        tracing::info!(frame, shader = %shader.hash, index, material_offset = material.offset,
+        tracing::info!(frame, shader = %shader.hash, kind, index, material_offset = material.offset,
             handle = texture.handle, memory = texture.memory, first_mip = texture.first_mip(),
-            "metal head material base texture readback");
+            "metal deferred material texture readback");
         self.end_pass();
+        let stage = format!("{kind}-material");
         for level in 0..texture.mips.min(2) {
             let name = format!("{index}-mip{level}");
-            self.probe_post_image(frame, "head-material", &name, texture.clone(), level);
+            self.probe_post_image(frame, &stage, &name, texture.clone(), level);
             if !crate::metal::format::compressed(texture.format) {
                 continue;
             }
@@ -864,7 +877,7 @@ impl Recording {
             let row = (u64::from(w).div_ceil(block) * element).next_multiple_of(256);
             if let (Some(folder), Some(bytes)) = (post_folder(), texture.probe_console_mip(level, row as usize)) {
                 let path = folder.join(format!(
-                    "post-head-material-{name}-console-frame{frame}-w{w}-h{h}-f{}-row{row}.bin",
+                    "post-{stage}-{name}-console-frame{frame}-w{w}-h{h}-f{}-row{row}.bin",
                     texture.format,
                 ));
                 if let Err(error) = std::fs::write(path, bytes) {

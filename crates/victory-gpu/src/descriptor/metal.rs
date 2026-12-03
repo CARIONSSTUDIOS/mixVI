@@ -43,15 +43,17 @@ use crate::object::This;
 /// structure SRV. The shader traverses the title's nodes through its page
 /// table, so this is a title address and has no converter texture or buffer view.
 fn shader_address_words(view: Option<&View>, records: bool, bvh_roots: bool) -> [u32; 4] {
-    if bvh_roots
-        && let Some(View::Shader(0, Some(desc))) = view
-        && desc[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
-    {
-        // The SRV's aligned descriptor union begins at dword 4. Location is
-        // its first u64. Match the title-address encoding of other views.
-        return [desc[4], desc[5] & 0xffff, 0, 0];
+    if bvh_roots && let Some(address) = view.and_then(bvh_view_address) {
+        return [address as u32, (address >> 32) as u32, 0, 0];
     }
     super::host::address_words(view, records)
+}
+
+pub(crate) fn bvh_view_address(view: &View) -> Option<u64> {
+    let View::Shader(0, Some(desc)) = view else { return None };
+    // The aligned SRV union starts at dword 4 with the 48-bit title location.
+    (desc[1] == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32)
+        .then(|| u64::from(desc[4]) | u64::from(desc[5] & 0xffff) << 32)
 }
 
 /// One entry, as the converter's runtime lays it out.

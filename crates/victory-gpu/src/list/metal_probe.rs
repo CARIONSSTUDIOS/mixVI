@@ -849,7 +849,7 @@ impl Recording {
     fn probe_screen_ray_io(&mut self, frame: u64, stage: &str, phase: &str) {
         let buffers: &[(u8, u32)] = match (stage, phase) {
             ("trace-binned-mixed-bvh-with-far", "before") => &[
-                (0, 56), (0, 152), (0, 224), (0, 944), (1, 0), (1, 8), (1, 16), (1, 32),
+                (0, 56), (0, 152), (0, 224), (0, 944), (1, 0), (1, 8), (1, 16), (1, 24), (1, 32),
                 (1, 40), (1, 48), (1, 56), (1, 64), (1, 72), (1, 80), (1, 88), (1, 96),
             ],
             ("trace-binned-mixed-bvh-with-far", _) => &[(0, 944), (1, 64), (1, 72), (1, 80), (1, 88), (1, 96)],
@@ -900,9 +900,9 @@ impl Recording {
         let Some(Root::Table(table)) = self.roots[1].get(1) else { return };
         let table = *table;
         let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
-        // The near and far traversals read their packed root addresses as
-        // scalar data, including when they never use the SRV as a typed view.
-        for offset in [8u32, 48] {
+        // The traversal branches read their packed root addresses as scalar
+        // data, including when they never use the SRV as a typed view.
+        for offset in super::bvh::SCREEN_PROBE_ROOTS {
             let at = table + u64::from(offset) * 4;
             if !(start..end).contains(&at) {
                 continue;

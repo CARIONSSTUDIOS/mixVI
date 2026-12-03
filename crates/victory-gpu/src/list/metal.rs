@@ -41,6 +41,8 @@ use victory_shader::native::RootType;
 
 #[path = "metal_material.rs"]
 mod material;
+#[path = "metal_bvh.rs"]
+mod bvh;
 #[path = "metal_probe.rs"]
 mod probe;
 
@@ -946,6 +948,9 @@ impl Recording {
         arg_fixes.clear();
         let (shader, visibility) = &p.stages[stage];
         let Some(translated) = shader.translated() else { return false };
+        if compute {
+            self.name_screen_probe_trees(p);
+        }
         let t = &translated.host;
         let binding = &p.layout.stages[stage];
         let roots_i = usize::from(compute);

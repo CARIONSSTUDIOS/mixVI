@@ -498,29 +498,44 @@ pub(crate) fn buffer_released(start: u64, len: u64) {
 /// page at the least, [`WINDOW_MAX`] at the most), kept only while addresses
 /// in it keep being named ([`age`]).
 pub(crate) fn name_holding(address: u64, len: u64) {
+    static COMPLETE: OnceLock<bool> = OnceLock::new();
+    let complete = len > 1 && *COMPLETE.get_or_init(|| crate::switch::on("VICTORY_METAL_NAME_BUFFER_RANGES"));
+    name_holding_range(address, len, complete);
+}
+
+fn name_holding_range(address: u64, len: u64, complete: bool) {
     if address < 0x10000 || address >= TOP {
         return;
     }
-    if is_page_covered(address) {
+    let first_covered = is_page_covered(address);
+    if first_covered && !complete {
         // Still named: the window it falls in is in use this age.
         mark_used(address);
-        return;
-    }
-    if let Some((start, len)) = crate::shadow::buffer_holding(address, len) {
-        name_buffer(start, len);
         return;
     }
     let start = address & !(WINDOW - 1);
     let end = address.saturating_add(len.max(1)).min(TOP).max(start + WINDOW);
     let want = (end.next_multiple_of(WINDOW) - start).min(WINDOW_MAX);
+    if first_covered {
+        let addresses = || (start..start + want).step_by(WINDOW as usize);
+        if addresses().all(is_page_covered) {
+            addresses().for_each(mark_used);
+            return;
+        }
+    }
+    if let Some((start, len)) = crate::shadow::buffer_holding(address, len) {
+        name_buffer(start, len);
+        return;
+    }
     let frame = crate::frame::current();
     let mut o = owners();
     let had = o.windows.get(&start).map(|w| w.len);
-    match had {
+    let added_from = match had {
         Some(len) if len >= want => {
             if let Some(w) = o.windows.get_mut(&start) {
                 w.last = frame;
             }
+            None
         }
         Some(len) => {
             // The same window, asked for more of it: name only the rest.
@@ -529,15 +544,19 @@ pub(crate) fn name_holding(address: u64, len: u64) {
                 w.len = want;
                 w.last = frame;
             }
+            complete.then_some(len)
         }
         None => {
             o.windows.insert(start, Window { len: want, last: frame });
             o.cover(start, want, 1);
-            drop(o);
-            // A shader may compute an address in these pages now: the memory
-            // holding them goes back into the GPU residency set first.
-            super::memory::reachable(start, want);
+            Some(0)
         }
+    };
+    drop(o);
+    if let Some(from) = added_from {
+        // A shader may compute an address in these pages now: the memory
+        // holding them goes back into the GPU residency set first.
+        super::memory::reachable(start + from, want - from);
     }
 }
 
@@ -988,6 +1007,28 @@ mod tests {
         assert!(!named(at + 0x50_0000), "and names nothing past it");
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_named_first_page_does_not_hide_the_rest_of_a_buffer_range() {
+        let _held = pages_held();
+        let Some(_) = super::super::metal() else {
+            println!("SKIPPED page-range extension: no Metal bridge");
+            return;
+        };
+        let base = our_pages(4);
+        assert!((WINDOW..TOP - 4 * WINDOW).contains(&base));
+        super::super::memory::wrap(base as usize, (4 * WINDOW) as usize);
+        name_holding_range(base, 1, false);
+        assert_eq!(probe_named_pages(base, 4), 0b0001);
+
+        name_holding_range(base, 2 * WINDOW + 8, true);
+        assert_eq!(probe_named_pages(base, 4), 0b0111);
+
+        owners().expire_window(base, 3 * WINDOW, false);
+        super::super::memory::unwrap(base as usize, (4 * WINDOW) as usize);
+        // SAFETY: these are our four pages, with their wraps now released.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

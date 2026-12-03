@@ -613,8 +613,13 @@ impl Recording {
         max: u32,
         count: Option<(u64, (u64, u64))>,
     ) {
-        let Some(mark) = self.sun_probe.as_ref().filter(|p| p.with_arguments) else { return };
-        self.probe_indirect_arguments(mark.frame, mark.stage, records_address, records, stride, max, count);
+        let capture = self.sun_probe.as_ref().filter(|p| p.with_arguments)
+            .map(|p| (p.frame, p.stage))
+            .or_else(|| self.hdr_compute_probe.as_ref()
+                .filter(|p| matches!(p.stage, "shadow-atlas-raytrace" | "directional-shadow"))
+                .map(|p| (p.frame, p.stage)));
+        let Some((frame, stage)) = capture else { return };
+        self.probe_indirect_arguments(frame, stage, records_address, records, stride, max, count);
     }
 
     fn probe_indirect_arguments(
@@ -1142,10 +1147,23 @@ impl Recording {
         let Some(reflected) = shader.translated() else { return };
         for u in reflected.used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table) {
             let binding = (u.slot, u.table_offset_dwords);
-            let Some((resource, view)) = self.probe_srv_record(0, binding) else { continue };
-            let Some((memory, desc)) = crate::resource::texture_memory(resource) else { continue };
+            let expected = matches!(binding, (0, 400) | (0, 456) | (0, 1008));
+            let Some((resource, view)) = self.probe_srv_record(0, binding) else {
+                if expected {
+                    tracing::info!(frame, hash = %shader.hash, ?binding,
+                        "metal tiled lighting found no title descriptor at an indirect light binding");
+                }
+                continue;
+            };
+            let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
+                if expected {
+                    tracing::info!(frame, hash = %shader.hash, ?binding,
+                        "metal tiled lighting indirect light descriptor has no texture");
+                }
+                continue;
+            };
             let format = view.map(|words| words[0]).filter(|&id| id != 0).unwrap_or(desc.format);
-            if crate::resource::pc_format(format) != 67 {
+            if crate::resource::pc_format(format) != 67 && !expected {
                 continue;
             }
             let Some(Root::Table(table)) = self.roots[0].get(usize::from(u.slot)) else { continue };
@@ -1156,7 +1174,7 @@ impl Recording {
             let held = heap.tex_at(((at - start) / step) as u32);
             let backings = crate::metal::texture::irradiance_backings(memory as usize, &desc);
             tracing::info!(frame, hash = %shader.hash, ?binding, memory = memory as usize, w = desc.width, h = desc.height,
-                title_mips = crate::resource::mip_count(&desc),
+                title_mips = crate::resource::mip_count(&desc), title_format = format,
                 bound = ?held.as_ref().map(|t| (t.handle, t.mips, t.target)), ?backings,
                 "metal tiled lighting packed indirect light binding");
             let level = view.map_or(0, |words| words[4]);

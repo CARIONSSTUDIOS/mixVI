@@ -116,7 +116,7 @@ impl Recording {
         // after the primary mip chain already matches the title.
         let head_detail = (matches!(layout.kind, "head" | "head-packed")
             && *POLL_HEAD_DETAIL.get_or_init(|| crate::switch::on("VICTORY_METAL_ACTIVE_HEAD_DETAIL")))
-            .then(|| [3, 4, 6, 7].map(|word| material.indices[word]));
+            .then(|| [3, 4, 6, 7, 8].map(|word| material.indices[word]));
         let indices = &mut material.indices[..layout.words.len()];
         indices.sort_unstable();
 

@@ -3782,6 +3782,10 @@ impl MetalTexture {
         let mut changed_pages: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut plan: Vec<(usize, Band)> = Vec::new();
         let mut first_upload_subs: Vec<usize> = Vec::new();
+        static CLEAR_UNMAPPED: OnceLock<bool> = OnceLock::new();
+        let clear_unmapped = is_tracked && *CLEAR_UNMAPPED.get_or_init(|| {
+            crate::switch::on("VICTORY_METAL_CLEAR_UNMAPPED_MIPS")
+        });
         if is_tracked {
             for &(f, e) in copy {
                 for p in f / page..e.div_ceil(page) {
@@ -3793,7 +3797,7 @@ impl MetalTexture {
                     st.unmapped.insert(p);
                 }
             }
-            if !tried && copy.is_empty() {
+            if !tried && copy.is_empty() && (!clear_unmapped || zero.is_empty()) {
                 st.hashes.fill(1);
                 st.page_hashes.fill(1);
                 self.tried.store(true, Ordering::Relaxed);
@@ -3876,6 +3880,28 @@ impl MetalTexture {
                 let unmapped_all = all_pages_unmapped(&st.unmapped, memory + a, memory + b);
                 if !tried || st.hashes[sub] == 0 {
                     if unmapped_all {
+                        // A newly allocated heap texture can still contain the previous
+                        // occupant's bytes. Initialize the GPU mip before recording it
+                        // as zero, including when only some mips have arrived.
+                        if clear_unmapped {
+                            let info = &layout.mips[lmip as usize];
+                            let row = u64::from(info.width) * u64::from(layout.desc.element_bytes);
+                            let block_h = if format::compressed(self.format) { 4 } else { 1 };
+                            let cmd = UploadCmd {
+                                buf: 0, offset: 0, row, image: row * u64::from(info.height),
+                                tex: self.handle, mip, slice, origin: [0; 3],
+                                size: [(self.width >> mip).max(1), (self.height >> mip).max(1), layout.subresource_depth(lmip)],
+                            };
+                            if !zero_upload(cmd, block_h, cmds, batch) {
+                                self.needs_mip_upload.store(true, Ordering::Release);
+                                continue;
+                            }
+                            static CLEARS: AtomicU64 = AtomicU64::new(0);
+                            let count = CLEARS.fetch_add(1, Ordering::Relaxed) + 1;
+                            if count.is_power_of_two() {
+                                tracing::info!(count, "metal: cleared initially unmapped texture mip");
+                            }
+                        }
                         st.hashes[sub] = 1;
                         let p0 = (memory + a) / page;
                         let p1 = (memory + b).div_ceil(page);
@@ -4391,6 +4417,59 @@ mod tests {
         assert_ne!(empty, 1);
         assert_ne!(changed, empty);
         assert_eq!(legacy, 1);
+    }
+
+    #[test]
+    fn unmapped_first_view_clears_old_bc_blocks_and_accepts_streamed_data() {
+        let Some(metal) = super::super::metal() else { return };
+        if !crate::switch::on("VICTORY_METAL_CLEAR_UNMAPPED_MIPS") { return }
+        const SIZE: u32 = 128;
+        const ROW: usize = SIZE as usize / 4 * 8;
+        const BYTES: usize = ROW * (SIZE as usize / 4);
+        let resource = crate::resource::test_texture(u64::from(SIZE), SIZE, 71, 0);
+        let (_, desc) = crate::resource::texture_memory(resource).unwrap();
+        let layout = crate::resource::texture_layout(&desc).unwrap();
+        let len = (layout.size as usize).next_multiple_of(1 << 16);
+        // SAFETY: the committed reservation is ours for the duration of the test.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        let texture = make(at as usize, &desc, 0, false).unwrap();
+        let readback = metal.new_buffer(BYTES).unwrap();
+        let span = [(at as usize, at as usize + len)];
+        let errors = metal.errors();
+        for (step, expected) in [0x37u8, 0, 0x6c].into_iter().enumerate() {
+            let mut batch = StagingBatch::default();
+            let mut commands = Vec::new();
+            if step == 1 {
+                // A newly assigned pooled texture may still contain the previous
+                // user's blocks. Its first tracking report says all pages are absent.
+                *texture.state.lock().unwrap() = RefreshState::default();
+            } else {
+                // SAFETY: fill the entire committed test allocation.
+                unsafe { at.cast::<u8>().write_bytes(expected, len) };
+            }
+            texture.detile_dirty_inner(None, true, step == 2,
+                if step == 1 { &[] } else { &span },
+                if step == 1 { &span } else { &[] }, 0, &mut commands, &mut batch);
+            let mut stream = Stream::default();
+            for c in commands {
+                stream.upload(c.buf, c.offset, c.row, c.image, c.tex, c.mip, c.slice, c.origin, c.size);
+            }
+            let staging = batch.finish();
+            stream.barrier();
+            stream.download(texture.handle, 0, 0, [0; 3], [SIZE, SIZE, 1], readback.handle, 0, ROW as u64, BYTES as u64);
+            let serial = metal.submit(&mut stream).unwrap();
+            assert!(metal.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            assert_eq!(metal.errors(), errors);
+            // SAFETY: the GPU has completed its bounded write into the shared buffer.
+            let pixels = unsafe { std::slice::from_raw_parts(readback.cpu as *const u8, BYTES) };
+            assert!(pixels.iter().all(|&v| v == expected), "incorrect BC bytes at step {step}: first {}", pixels[0]);
+            drop(staging);
+        }
+        metal.release(readback.handle);
+        drop(texture);
+        // SAFETY: the last GPU operation completed and the reservation is ours.
+        unsafe { VirtualFree(at, 0, MEM_RELEASE) };
     }
 
     #[test]

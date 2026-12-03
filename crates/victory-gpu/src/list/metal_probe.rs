@@ -144,7 +144,7 @@ fn reflected_srv(shader: &crate::pipeline::Shader, (slot, offset): (u8, u32)) ->
 enum ProbeAt {
     Absolute(u64),
     AfterComposite(u64),
-    Requested(PathBuf),
+    Requested { marker: PathBuf, twice: bool },
 }
 
 impl ProbeAt {
@@ -152,33 +152,43 @@ impl ProbeAt {
         match self {
             Self::Absolute(frame) => Some(*frame),
             Self::AfterComposite(offset) => post_anchor()?.checked_add(*offset),
-            Self::Requested(marker) => requested_frame(marker),
+            Self::Requested { marker, twice } => requested_frame(marker, *twice).map(|(frame, _)| frame),
         }
     }
 }
 
-/// Arm a single capture after the marker appears, checking once per frame.
-fn requested_frame(marker: &std::path::Path) -> Option<u64> {
+/// Check the marker once a frame. Two-capture mode consumes the marker when
+/// it arms a frame so a later marker can request a second capture.
+fn requested_frame(marker: &std::path::Path, twice: bool) -> Option<(u64, u32)> {
     static CHECKED: AtomicU64 = AtomicU64::new(0);
     static CAPTURE: AtomicU64 = AtomicU64::new(0);
-    let at = CAPTURE.load(Ordering::Acquire);
-    if at != 0 {
-        return Some(at);
+    static SECOND: AtomicU64 = AtomicU64::new(0);
+    let second = if twice { SECOND.load(Ordering::Acquire) } else { 0 };
+    if second != 0 {
+        return Some((second, 2));
     }
+    let at = CAPTURE.load(Ordering::Acquire);
     let frame = crate::frame::current();
+    if at != 0 && (!twice || frame <= at) {
+        return Some((at, 1));
+    }
     if CHECKED.load(Ordering::Relaxed) >= frame
         || CHECKED.fetch_max(frame, Ordering::Relaxed) >= frame
         || !marker.is_file()
     {
         return None;
     }
+    if twice && std::fs::remove_file(marker).is_err() {
+        return None;
+    }
     let next = crate::frame::current().saturating_add(1);
-    match CAPTURE.compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire) {
+    let (slot, bit) = if at == 0 { (&CAPTURE, 1) } else { (&SECOND, 2) };
+    match slot.compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => {
             tracing::info!(frame = next, "metal target probe armed by capture-next-frame marker");
-            Some(next)
+            Some((next, bit))
         }
-        Err(at) => Some(at),
+        Err(at) => Some((at, bit)),
     }
 }
 
@@ -191,8 +201,8 @@ fn settings() -> Option<&'static (ProbeAt, PathBuf)> {
                 return None;
             }
             let value = std::env::var("VICTORY_METAL_PROBE_FRAME").ok()?;
-            let at = if value == "request" {
-                ProbeAt::Requested(folder.join("capture-next-frame"))
+            let at = if matches!(value.as_str(), "request" | "request:2") {
+                ProbeAt::Requested { marker: folder.join("capture-next-frame"), twice: value == "request:2" }
             } else if let Some(offset) = value.strip_prefix('+') {
                 ProbeAt::AfterComposite(offset.parse().ok()?)
             } else {
@@ -287,14 +297,15 @@ fn post_capture(stage: &'static str, frame: u64) -> bool {
         && let Some((at, _)) = settings()
     {
         let requested = match at {
-            ProbeAt::Absolute(frame) => Some(*frame),
-            ProbeAt::AfterComposite(offset) => frames.first.and_then(|first| first.checked_add(*offset)),
-            ProbeAt::Requested(marker) => requested_frame(marker),
+            ProbeAt::Absolute(frame) => Some((*frame, 1)),
+            ProbeAt::AfterComposite(offset) => frames.first.and_then(|first| first.checked_add(*offset)).map(|frame| (frame, 1)),
+            ProbeAt::Requested { marker, twice } => requested_frame(marker, *twice),
         };
-        if requested != Some(frame) {
+        let Some((requested_frame, bit)) = requested else { return false };
+        if requested_frame != frame {
             return false;
         }
-        1
+        bit
     } else {
         let Some(bit) = post_sample(frames.first, frame) else {
             return false;
@@ -1115,19 +1126,24 @@ impl Recording {
             | "sun-scattering" | "translucent-material");
         let head = head_geometry(stage);
         if head {
-            static HEAD_DRAWS: AtomicU64 = AtomicU64::new(0);
+            static HEAD_DRAWS: Mutex<(u64, usize)> = Mutex::new((0, 0));
             const ORDINARY: &[&str] = &["head-geometry", "head-2-geometry", "head-3-geometry", "head-4-geometry"];
             const PACKED: &[&str] = &["head-packed-geometry", "head-packed-2-geometry", "head-packed-3-geometry", "head-packed-4-geometry"];
             let names = if stage == "head-packed-geometry" { PACKED } else { ORDINARY };
-            let slot = HEAD_DRAWS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < names.len() as u64).then_some(n + 1)
-            }).ok()?;
-            stage = names[slot as usize];
+            let mut draws = HEAD_DRAWS.lock().unwrap_or_else(|e| e.into_inner());
+            if draws.0 != frame {
+                *draws = (frame, 0);
+            }
+            stage = *names.get(draws.1)?;
+            draws.1 += 1;
         }
         if let Some(names) = clothing.filter(|names| stage == names[0]) {
-            static DRAW_COUNTS: Mutex<BTreeMap<&str, usize>> = Mutex::new(BTreeMap::new());
+            static DRAW_COUNTS: Mutex<(u64, BTreeMap<&str, usize>)> = Mutex::new((0, BTreeMap::new()));
             let mut counts = DRAW_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
-            let count = counts.entry(names[0]).or_default();
+            if counts.0 != frame {
+                *counts = (frame, BTreeMap::new());
+            }
+            let count = counts.1.entry(names[0]).or_default();
             stage = *names.get(*count)?;
             *count += 1;
         }
@@ -1135,9 +1151,12 @@ impl Recording {
         let capture = if stage == "skin-bake" {
             bake_capture()
         } else if hdr || geometry {
-            static CAPTURED: Mutex<BTreeSet<&str>> = Mutex::new(BTreeSet::new());
-            (geometry || is_hdr_scene_target(&texture))
-                && CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).insert(stage)
+            static CAPTURED: Mutex<(u64, BTreeSet<&str>)> = Mutex::new((0, BTreeSet::new()));
+            let mut captured = CAPTURED.lock().unwrap_or_else(|e| e.into_inner());
+            if captured.0 != frame {
+                *captured = (frame, BTreeSet::new());
+            }
+            (geometry || is_hdr_scene_target(&texture)) && captured.1.insert(stage)
         } else {
             post_capture(stage, frame)
         };

@@ -727,7 +727,7 @@ fn upload_viewed() {
             true
         }
     };
-    if !full && !super::texture::has_untried() {
+    if !full && !super::texture::has_untried() && !super::texture::has_material_polls() {
         return;
     }
     if super::metal().is_none() {
@@ -735,11 +735,12 @@ fn upload_viewed() {
     }
     let started = std::time::Instant::now();
     let mut uploads = super::Stream::default();
-    let staging = if full {
+    let mut staging = if full {
         super::texture::refresh_viewed(frame, &mut uploads)
     } else {
         super::texture::refresh_untried(frame, &mut uploads)
     };
+    staging.extend(super::texture::refresh_materials(&mut uploads));
     UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     if uploads.is_empty() {
         return;

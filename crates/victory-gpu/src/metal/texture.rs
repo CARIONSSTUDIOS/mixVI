@@ -154,6 +154,8 @@ pub(crate) struct MetalTexture {
     live_slots: AtomicUsize,
     /// Last frame this texture was looked up or bound (`evict_unused` LRU).
     last_used: AtomicU64,
+    /// Last frame in which a material draw requested a full source check.
+    material_polled: AtomicU64,
     /// Estimated GPU memory footprint in bytes (for cache budgeting).
     est_bytes: u64,
     /// The title mip level that is this copy's level 0. `0` for the whole
@@ -977,6 +979,58 @@ pub(crate) fn reset_for_test() {
 pub(crate) fn note_sampled(t: &MetalTexture) {
     t.needed.store(true, Ordering::Relaxed);
     note_used(t);
+}
+
+static MATERIAL_POLLS: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
+static HAS_MATERIAL_POLLS: AtomicBool = AtomicBool::new(false);
+
+/// Queue a refresh before submission for an actively sampled material texture.
+pub(crate) fn poll_material(t: &Arc<MetalTexture>) {
+    if t.layout.is_none() || t.gpu_written.load(Ordering::Acquire) {
+        return;
+    }
+    let frame = crate::frame::current();
+    if t.material_polled.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |last| {
+        (last == u64::MAX || frame.saturating_sub(last) >= 6).then_some(frame)
+    }).is_ok() {
+        MATERIAL_POLLS.lock().unwrap_or_else(|err| err.into_inner()).push(t.clone());
+        HAS_MATERIAL_POLLS.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) fn has_material_polls() -> bool {
+    HAS_MATERIAL_POLLS.load(Ordering::Acquire)
+}
+
+pub(crate) fn refresh_materials(stream: &mut Stream) -> Option<Staging> {
+    if !HAS_MATERIAL_POLLS.swap(false, Ordering::AcqRel) {
+        return None;
+    }
+    let queued = {
+        let mut polls = MATERIAL_POLLS.lock().unwrap_or_else(|err| err.into_inner());
+        std::mem::take(&mut *polls)
+    };
+    let mut commands = Vec::new();
+    let mut batch = StagingBatch::default();
+    for texture in queued {
+        if texture.gpu_written.load(Ordering::Acquire) || texture.uploading.swap(true, Ordering::AcqRel) {
+            continue;
+        }
+        let before = commands.len();
+        let sum = texture.sum.load(Ordering::Relaxed);
+        // A full detile compares the actual subresources, including sparse
+        // holes. Skip the SSD path and the single-sample all-unmapped result.
+        texture.detile_dirty_inner(None, false, true, &[], &[], if sum == 1 { 0 } else { sum }, &mut commands, &mut batch);
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        if before != commands.len() && LOGGED.fetch_add(1, Ordering::Relaxed) < 32 {
+            tracing::info!(frame = crate::frame::current(), memory = texture.memory,
+                uploaded = commands.len() - before, "metal active character material uploaded changed mips");
+        }
+    }
+    for cmd in commands {
+        stream.upload(cmd.buf, cmd.offset, cmd.row, cmd.image, cmd.tex, cmd.mip, cmd.slice, cmd.origin, cmd.size);
+    }
+    batch.finish()
 }
 
 /// Reserves `bytes` for a new sampled copy under the limit it may reach
@@ -2506,6 +2560,7 @@ fn make_with_mip_policy(
                 listed: AtomicBool::new(false),
                 live_slots: AtomicUsize::new(0),
                 last_used: AtomicU64::new(crate::frame::current()),
+                material_polled: AtomicU64::new(u64::MAX),
                 est_bytes: 0,
                 first_mip: 0,
                 full_bytes: 0,
@@ -2701,6 +2756,7 @@ fn make_with_mip_policy(
         listed: AtomicBool::new(false),
         live_slots: AtomicUsize::new(0),
         last_used: AtomicU64::new(crate::frame::current()),
+        material_polled: AtomicU64::new(u64::MAX),
         est_bytes: real_est_bytes,
         first_mip,
         full_bytes,
@@ -3297,6 +3353,7 @@ impl MetalTexture {
                         listed: AtomicBool::new(false),
                         live_slots: AtomicUsize::new(0),
                         last_used: AtomicU64::new(0),
+                        material_polled: AtomicU64::new(u64::MAX),
                         est_bytes: bytes,
                         first_mip: 0,
                         full_bytes: bytes,
@@ -4346,6 +4403,54 @@ mod tests {
         drop((staging, texture));
         // SAFETY: the reservation is ours and no longer used.
         unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn active_material_poll_updates_a_copy_after_the_regular_upload_check() {
+        let Some(metal) = super::super::metal() else {
+            println!("SKIPPED active_material_poll_updates_a_copy_after_the_regular_upload_check: no Metal bridge");
+            return;
+        };
+        const SIDE: u32 = 64;
+        const ROW: u64 = 256;
+        const BYTES: u64 = ROW * (SIDE as u64 / 4);
+        let resource = crate::resource::test_texture(u64::from(SIDE), SIDE, 71, 0);
+        let (_, desc) = crate::resource::texture_memory(resource).expect("BC texture description");
+        let layout = crate::resource::texture_layout(&desc).expect("BC layout");
+        // SAFETY: allocate committed and writable memory for the entire texture.
+        let address = unsafe { VirtualAlloc(std::ptr::null(), layout.size as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!address.is_null());
+        // SAFETY: the texture reservation is writable and holds the whole layout.
+        unsafe { address.cast::<u8>().write_bytes(0x27, layout.size as usize) };
+        let texture = Arc::new(make(address as usize, &desc, 0, false).expect("native BC texture"));
+        let mut stream = Stream::default();
+        let staging = texture.refresh(1, &mut stream).expect("initial upload");
+        let serial = metal.submit(&mut stream).expect("submit initial upload");
+        assert!(metal.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        drop(staging);
+
+        // The ordinary upload scan has already checked this copy for the frame.
+        // SAFETY: the initial upload has finished and the reservation is still writable.
+        unsafe { address.cast::<u8>().write_bytes(0x56, layout.size as usize) };
+        poll_material(&texture);
+        assert!(has_material_polls());
+        let mut stream = Stream::default();
+        let staging = refresh_materials(&mut stream).expect("active material re-upload");
+        assert!(!has_material_polls());
+        let readback = metal.new_buffer(BYTES as usize).expect("readback buffer");
+        stream.barrier();
+        stream.download(texture.handle, 0, 0, [0; 3], [SIDE, SIDE, 1], readback.handle, 0, ROW, BYTES);
+        let errors = metal.errors();
+        let serial = metal.submit(&mut stream).expect("submit active upload and readback");
+        assert!(metal.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert_eq!(metal.errors(), errors);
+        // SAFETY: the GPU has completed the download to the BYTES-byte buffer.
+        let actual = unsafe { std::slice::from_raw_parts(readback.cpu as *const u8, BYTES as usize) };
+        assert!(actual.chunks_exact(ROW as usize).all(|row| row[..(SIDE as usize * 2)].iter().all(|&b| b == 0x56)));
+        metal.release(readback.handle);
+        drop((staging, texture));
+        // SAFETY: the reservation is ours and the GPU completed both submissions.
+        unsafe { VirtualFree(address, 0, MEM_RELEASE) };
     }
 
     /// A copy made again after one was freed detiles the same texels from the

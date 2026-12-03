@@ -100,6 +100,12 @@ impl Recording {
         }
         let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
         let Some(mut material) = self.material_textures(layout) else { return };
+        static POLL_HEAD: OnceLock<bool> = OnceLock::new();
+        let poll_primary = match layout.kind {
+            "head" | "head-packed" => *POLL_HEAD.get_or_init(|| crate::switch::on("VICTORY_METAL_ACTIVE_HEAD_TEXTURES")),
+            _ => false,
+        };
+        let primary_index = material.indices[0];
         let indices = &mut material.indices[..layout.words.len()];
         indices.sort_unstable();
 
@@ -136,6 +142,9 @@ impl Recording {
         for &(index, _) in slots.iter() {
             if let Some(texture) = heap.tex_at(index) {
                 crate::metal::texture::note_sampled(&texture);
+                if poll_primary && index == primary_index {
+                    crate::metal::texture::poll_material(&texture);
+                }
                 self.current.keep.push(texture);
                 ready += 1;
             }

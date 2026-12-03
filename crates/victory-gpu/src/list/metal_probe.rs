@@ -1452,7 +1452,7 @@ impl Recording {
                     let path = folder.join(format!("packed-{stage}-indices-frame{frame}-n{index_bytes}.bin"));
                     self.probe_buffer_snapshot(indices, index_bytes, path);
                 }
-                if hash == "e63c35e6d9301ca8" && self.probe_packed_clothing_transforms(frame, &stage, folder, 32, 40) {
+                if matches!(hash, "e63c35e6d9301ca8" | "cf9ea039f3cdb04d") && self.probe_packed_clothing_transforms(frame, &stage, folder, 32, 40) {
                     tracing::info!(frame, stage, depth_state = pipeline.depth,
                         cull = pipeline.raster.cull, winding = pipeline.raster.winding,
                         viewports = ?self.viewports, scissors = ?self.scissors, "metal packed clothing depth state");
@@ -1509,11 +1509,11 @@ impl Recording {
         let pipeline = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.mesh)?;
         let (mesh, _) = pipeline.stages.iter().find(|(_, stage)| *stage == Visibility::Mesh)?;
         let (indices, index_bytes) = match mesh.hash.as_str() {
-            "093c64546c55554e" if color => {
+            "093c64546c55554e" | "ef5409053e14aa82" if color => {
                 let views = self.packed_clothing_views()?;
                 (views.indices, views.index_bytes)
             }
-            "e63c35e6d9301ca8" if depth => self.probe_graphics_buffer_range(1, 16)?,
+            "e63c35e6d9301ca8" | "cf9ea039f3cdb04d" if depth => self.probe_graphics_buffer_range(1, 16)?,
             _ => return None,
         };
         if packed_clothing_probe_index_bytes().is_some_and(|bytes| bytes != index_bytes) {
@@ -1877,7 +1877,10 @@ impl Recording {
             return;
         }
         let Some(views) = self.packed_clothing_views() else { return };
-        let vertex_data = if hash == "093c64546c55554e" { views.positions_on_root_page() } else { None };
+        // Both multi-UV variants use table 1 dwords 24/40/48 for the index,
+        // model and projection records and the same pre-skin pool selector.
+        let multi_uv = matches!(hash, "093c64546c55554e" | "ef5409053e14aa82");
+        let vertex_data = if multi_uv { views.positions_on_root_page() } else { None };
         let captures = [Some(("positions", views.vertex, 128)), Some(("indices", views.indices, views.index_bytes)),
             vertex_data.map(|(address, bytes)| ("vertex-data", address, bytes))];
         for (name, address, bytes) in captures.into_iter().flatten() {
@@ -1888,7 +1891,7 @@ impl Recording {
             let captured = self.probe_buffer_snapshot(address, bytes, path);
             tracing::info!(frame, stage, mesh = hash, name, address, bytes, captured, "metal captured packed clothing input");
         }
-        if hash == "093c64546c55554e" {
+        if multi_uv {
             self.probe_packed_clothing_groups(frame, stage, folder);
             self.probe_packed_clothing_transforms(frame, stage, folder, 40, 48);
             if let Some((_, bytes)) = vertex_data {

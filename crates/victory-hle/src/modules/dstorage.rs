@@ -1126,9 +1126,8 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let source = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let file = &source.file;
     let started = std::time::Instant::now();
     let mut done = 0;
     let result = loop {
@@ -1142,6 +1141,15 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         }
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    if result.is_ok() && tracing::enabled!(target: "victory_hle::asset_reads", tracing::Level::TRACE) {
+        static TRACE_FILE: OnceLock<Option<String>> = OnceLock::new();
+        let selected = TRACE_FILE.get_or_init(|| std::env::var("VICTORY_DSTORAGE_TRACE_FILE").ok());
+        if selected.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(&source.path)) {
+            tracing::trace!(target: "victory_hle::asset_reads", path = %source.path,
+                offset = request.offset, bytes = done, "completed archive read");
+        }
+    }
     result
 }
 

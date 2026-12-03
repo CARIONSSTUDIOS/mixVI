@@ -265,7 +265,38 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// within the per-frame budget just like [`ready`].
 pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeline> {
     let _ = ready(p);
-    p.metal.get()?.as_ref()
+    let result = p.metal.get().and_then(Option::as_ref);
+    if result.is_none() {
+        note_metal_missing(p);
+    }
+    result
+}
+
+/// Optional evidence for late geometry: distinguish compilation still in
+/// progress from intentional skips and permanent shader/pipeline failures.
+/// Once per pipeline and reason, so a pending pipeline may later log failed.
+fn note_metal_missing(p: &Pending) {
+    use std::collections::HashSet;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_METAL_PIPELINE_MISS_LOG").is_ok_and(|v| v == "1")) {
+        return;
+    }
+    let reason = if p.skipped_shader.is_some() {
+        "intentionally skipped"
+    } else if p.made.get().is_none() {
+        "still compiling after wait budget"
+    } else {
+        "shader translation or Metal pipeline creation failed"
+    };
+    static SEEN: Mutex<Option<HashSet<(String, &'static str)>>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.get_or_insert_with(HashSet::new).insert((p.key.clone(), reason)) {
+        tracing::info!(
+            frame = crate::frame::current(), key = %p.key, shaders = ?p.shaders,
+            reason, queued = waiting(), graphics = p.graphics.is_some(),
+            "metal pipeline unavailable at draw or dispatch"
+        );
+    }
 }
 
 /// Starts making `p` now, without waiting for it.

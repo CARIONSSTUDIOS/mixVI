@@ -323,6 +323,19 @@ impl MetalHeap {
         Some(((index * size_of::<Entry>()) as u64, entry))
     }
 
+    /// The title-address words a translated shader reads for this slot.
+    pub(crate) fn probe_view_address(&self, index: u32) -> Option<[u32; 4]> {
+        let index = index as usize;
+        if index >= self.count as usize {
+            return None;
+        }
+        let (_, addresses, _) = self.memory.as_ref()?;
+        let stripe = (index >> 8) & (SLOT_LOCKS - 1);
+        let _slot = self.slot_locks[stripe].lock().unwrap_or_else(|err| err.into_inner());
+        // SAFETY: the buffer holds 16 bytes per slot. The stripe blocks CPU writes to it.
+        Some(unsafe { addresses.at.cast::<[u32; 4]>().add(index).read() })
+    }
+
     /// If slot `index` views a depth/stencil texture, returns `(texture, unordered)`.
     pub(crate) fn depth_at(&self, index: u32) -> Option<(Arc<crate::metal::texture::MetalTexture>, bool)> {
         let idx = index as usize;

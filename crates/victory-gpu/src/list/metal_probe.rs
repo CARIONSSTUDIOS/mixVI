@@ -829,7 +829,7 @@ impl Recording {
     fn probe_screen_ray_io(&mut self, frame: u64, stage: &str, phase: &str) {
         let buffers: &[(u8, u32)] = match (stage, phase) {
             ("trace-binned-mixed-bvh-with-far", "before") => &[
-                (0, 944), (1, 40), (1, 48), (1, 64), (1, 72), (1, 80), (1, 88), (1, 96),
+                (0, 944), (1, 8), (1, 40), (1, 48), (1, 64), (1, 72), (1, 80), (1, 88), (1, 96),
             ],
             ("trace-binned-mixed-bvh-with-far", _) => &[(0, 944), (1, 64), (1, 72), (1, 80), (1, 88), (1, 96)],
             ("inject-probe-radiance", "before") => &[(1, 0), (1, 8), (1, 16), (1, 24), (1, 32), (1, 40), (1, 48), (1, 56)],
@@ -847,6 +847,7 @@ impl Recording {
         let label = format!("{stage}-{phase}");
         if stage == "trace-binned-mixed-bvh-with-far" && phase == "before" {
             self.probe_post_constants(frame, &label, 1, (1, 112));
+            self.probe_bvh_root_addresses(frame);
         }
         for &binding in buffers {
             self.probe_light_buffer(frame, &label, binding);
@@ -869,6 +870,24 @@ impl Recording {
                     memory = texture.memory, "metal screen probe output image");
                 self.probe_post_image(frame, stage, &format!("{phase}-dword{offset}"), texture, level);
             }
+        }
+    }
+
+    fn probe_bvh_root_addresses(&self, frame: u64) {
+        let Some(Root::Table(table)) = self.roots[1].get(1) else { return };
+        let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
+        // The near and far traversals read their packed root addresses as
+        // scalar data, including when they never use the SRV as a typed view.
+        for offset in [8u32, 48] {
+            let at = *table + u64::from(offset) * 4;
+            if !(start..end).contains(&at) {
+                continue;
+            }
+            let index = ((at - start) / step) as u32;
+            let mirrored = heap.probe_view_address(index);
+            let view = crate::descriptor::view(at);
+            tracing::info!(frame, offset, index, ?mirrored, title_view = ?view.as_deref(),
+                "metal screen probe BVH root descriptor");
         }
     }
 

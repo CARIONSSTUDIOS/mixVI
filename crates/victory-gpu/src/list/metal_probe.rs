@@ -58,6 +58,41 @@ fn light_resolve_probe_on() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_LIGHT_RESOLVE"))
 }
 
+fn screen_probe_stage(pipeline: &crate::pipeline::metal::MetalPipeline) -> Option<(u64, &'static str)> {
+    if !light_resolve_probe_on() {
+        return None;
+    }
+    let frame = crate::frame::current();
+    if settings().and_then(|(asked, _)| asked.frame()) != Some(frame) {
+        return None;
+    }
+    let (shader, _) = pipeline.stages.first()?;
+    let stage = match shader.hash.as_str() {
+        "39f0e9aeb156a61c" => "activate-rays",
+        "aff1236477734c5c" => "evaluate-ray-requests",
+        "cb6adcc6da2613ff" => "evaluate-binned-ray-requests",
+        "66d8f8f6a74feddb" => "generate-ray-bins",
+        "ffdb43445541c981" => "generate-shader-bins",
+        "0f9382de73901605" => "trace-shared-bvh",
+        "ca91c1392fd098a4" => "trace-shared-bvh-with-far",
+        "f76abe011ea678b3" => "trace-mixed-bvh",
+        "d5f6125b52723fc9" => "trace-mixed-bvh-with-far",
+        "3adb6fc86da11a5b" => "trace-binned-shared-bvh",
+        "306e8053bb5c7b83" => "trace-binned-shared-bvh-with-far",
+        "9ac4b1d124bf5473" => "trace-binned-mixed-bvh",
+        "f22a76fcb967ee59" => "trace-binned-mixed-bvh-with-far",
+        "05767b5d544b0c7a" => "trace-voxels",
+        "a953d5b93efe8424" => "trace-fallback",
+        "342bb35d9dcadea5" => "resolve-voxel-rays",
+        "75aa1158d1443760" => "resolve-probe-gbuffer",
+        "6bb493a39685ddcc" => "inject-probe-radiance",
+        "8cb27ccf2d50c606" => "filter-probe-radiance",
+        "17e736204a05a105" => "prefilter-probe-radiance",
+        _ => return None,
+    };
+    Some((frame, stage))
+}
+
 fn packed_light_target(texture: &MetalTexture) -> bool {
     texture.format == mtl::R32_UINT
         && matches!(shape(texture), [1066, 600, 1] | [1280, 720, 1])
@@ -504,6 +539,11 @@ impl Recording {
             }
             self.probe_post_constants(frame, stage, 1, (1, 144));
         }
+        if stage == "final-gather-0" {
+            for binding in [(0, 224), (0, 248), (0, 384), (1, 24)] {
+                self.probe_light_buffer(frame, stage, binding);
+            }
+        }
         if matches!(stage, "taa-resolve" | "screen-probe-diffuse" | "final-gather-0" | "final-gather-1") {
             for u in used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table) {
                 let binding = (u.slot, u.table_offset_dwords);
@@ -577,7 +617,7 @@ impl Recording {
         self.current.stream.copy((place.handle, place.offset), (buffer.handle, 0), len);
         self.current.stream.fix_place(0, 1, address, len);
         self.current.stream.barrier();
-        tracing::info!(frame, stage, slot, offset, address, bytes, "metal final gather tile buffer");
+        tracing::info!(frame, stage, slot, offset, address, bytes, "metal final gather input buffer");
         self.current.target_dumps.push(TargetDump { buffer, len: len as usize,
             path: folder.join(format!("buffer-{stage}-slot{slot}-dword{offset}-frame{frame}.bin")),
             saved: AtomicBool::new(false), _texture: None });
@@ -706,6 +746,7 @@ impl Recording {
 
     pub(super) fn probe_sun_indirect(
         &mut self,
+        pipeline: &crate::pipeline::metal::MetalPipeline,
         records_address: u64,
         records: (u64, u64),
         stride: u32,
@@ -716,7 +757,8 @@ impl Recording {
             .map(|p| (p.frame, p.stage))
             .or_else(|| self.hdr_compute_probe.as_ref()
                 .filter(|p| matches!(p.stage, "shadow-atlas-raytrace" | "directional-shadow" | "screen-probe-diffuse" | "final-gather-0" | "final-gather-1"))
-                .map(|p| (p.frame, p.stage)));
+                .map(|p| (p.frame, p.stage)))
+            .or_else(|| screen_probe_stage(pipeline));
         let Some((frame, stage)) = capture else { return };
         self.probe_indirect_arguments(frame, stage, records_address, records, stride, max, count);
     }
@@ -754,7 +796,16 @@ impl Recording {
             saved: AtomicBool::new(false), _texture: None });
     }
 
-    pub(super) fn probe_after_dispatch(&mut self, groups: Option<[u32; 3]>) {
+    pub(super) fn probe_after_dispatch(
+        &mut self,
+        pipeline: &crate::pipeline::metal::MetalPipeline,
+        groups: Option<[u32; 3]>,
+    ) {
+        if let Some(groups) = groups
+            && let Some((frame, stage)) = screen_probe_stage(pipeline)
+        {
+            tracing::info!(frame, stage, ?groups, "metal screen probe dispatch groups");
+        }
         if let Some(mark) = self.sun_probe.take() {
             self.probe_post_image(mark.frame, mark.stage, "after-cascade", mark.target, 0);
         }

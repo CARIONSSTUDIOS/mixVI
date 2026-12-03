@@ -344,6 +344,9 @@ impl Recording {
             {
                 tracing::info!(frame, hash = %shader.hash, ?actual, handle = texture.handle,
                     slot = u.slot, offset = u.table_offset_dwords, "metal skin probe producer UAV");
+                if hdr && ATLAS_SHAPES.contains(&actual) {
+                    self.probe_hdr_compute(frame, shader, used, (u.slot, u.table_offset_dwords), &texture);
+                }
             }
             if (skin || post || sun) && u.slot == 0 && u.table_offset_dwords == 496
                 && (texture.format == mtl::BGR5A1_UNORM || texture.expanded_packed_color())
@@ -423,6 +426,10 @@ impl Recording {
             ("731a39171b568298", (1, 96)) => "heat-haze",
             ("df11dcd012cd7382", (1, 160)) => "taa-resolve",
             ("348e1e8c414c7eca", (1, 72)) => "sky-main",
+            ("0a5ecfee6b79e13b", (1, 112)) => "shadow-atlas-0a5e",
+            ("5cf00dc39042edaf", (1, 112)) => "shadow-atlas-5cf0",
+            ("559d9f0184e15fe3", (1, 96)) => "shadow-atlas-raytrace",
+            ("0ea6fac38d096770", (1, 24)) => "shadow-atlas-0ea6",
             _ => return,
         };
         static CAPTURED: Mutex<BTreeSet<&str>> = Mutex::new(BTreeSet::new());

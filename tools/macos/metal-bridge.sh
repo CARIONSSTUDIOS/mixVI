@@ -3837,7 +3837,14 @@ static NTSTATUS submit(void *p)
                     destinationLevel:o[5] destinationOrigin:MTLOriginMake(o[7], o[8], o[9])];
                 break;
             case K_COPY_DEPTH_PLANE: {
-                if (len != 16 || !depth_scratch) { ok = 0; break; }
+                if (len != 16) { ok = 0; break; }
+                if (!depth_scratch) {
+                    // A failed optional copy must not cancel other work in this submission.
+                    static _Atomic u64 skipped;
+                    u64 n = atomic_fetch_add(&skipped, 1) + 1;
+                    if ((n & (n - 1)) == 0) fprintf(stderr, "victory_metal: depth-plane scratch unavailable (%llu)\n", n);
+                    break;
+                }
                 id<MTLTexture> src = OBJ(o[0]), dst = OBJ(o[9]);
                 NSUInteger row = (o[6] * 4 + 255) & ~255ull, image = row * o[7];
                 if (image * o[8] > depth_scratch.length) { ok = 0; break; }

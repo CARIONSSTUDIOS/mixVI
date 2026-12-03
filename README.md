@@ -78,6 +78,8 @@ A later replay left CPU-only commits lazy and reduced peak Metal allocation from
 
 The native Metal launcher now refreshes the primary and secondary head textures used by the standard and packed head shaders. In the later dayroom capture, all twenty sampled head mips matched their backing data and the run reported zero GPU errors. The guard still rendered too dark. The captured lighting draw read an all-zero indirect-light texture, which is being traced upstream.
 
+The latest native-light replay continued through the gate into the prison office and the flashback. It ran with zero GPU errors and a 9.33 FPS scene median. The gate readback matched the screen-probe diffuse output to the texture used by tiled lighting at every pixel. Only 15,088 of 639,600 pixels contained diffuse light, and the sampled faces received zero.
+
 A diner capture verified that three packed indirect-light inputs shared their GPU-written textures and contained lighting data. The same frame had a populated local-light tile list. This result applies to the sampled tiled lighting draw.
 
 The prologue also generated compressed textures whose cached copies lacked their highest-resolution mip levels. With `VICTORY_METAL_SCALED_MIP_COPIES=1` and `VICTORY_METAL_FULL_BAKE_COPIES=1`, a reduced 1024×1024 BC3 destination was rebuilt before the first write. The Metal stream then submitted all 11 levels, and the bounded run reported zero GPU errors. Both switches remain opt-in while the effect on the rendered scene is checked.

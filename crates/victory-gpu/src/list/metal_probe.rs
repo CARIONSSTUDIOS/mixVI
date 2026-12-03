@@ -238,7 +238,7 @@ fn post_capture(stage: &'static str, frame: u64) -> bool {
             "metal post probe anchored on first full-size composite"
         );
     }
-    let bit = if hdr_probe_on()
+    let bit = if (hdr_probe_on() || light_resolve_probe_on())
         && let Some((at, _)) = settings()
     {
         let requested = match at {
@@ -343,7 +343,8 @@ impl Recording {
         }
         let skin = skin.is_some_and(|(asked, _)| asked.frame() == Some(frame));
         let hdr = trace_hdr(frame);
-        let post = post.is_some() && (hdr || post_sample(post_anchor(), frame).is_some());
+        let post = post.is_some()
+            && (hdr || (!light_resolve_probe_on() && post_sample(post_anchor(), frame).is_some()));
         let sun = trace_sun(frame);
         let irradiance = irradiance_probe_on() && settings().and_then(|(at, _)| at.frame())
             .is_some_and(|first| (first..=first.saturating_add(2)).contains(&frame));
@@ -745,7 +746,7 @@ impl Recording {
                     (32, "input-exposure"),
                 ],
             ),
-            "c0a7fe77b1862e10" => ("skin-bake", &[]),
+            "c0a7fe77b1862e10" if !light_resolve_probe_on() => ("skin-bake", &[]),
             "813a7ead7f09ebd7" if trace_hdr(frame) => ("scene-blit", &[]),
             "f79e8a2e8c379374" if trace_hdr(frame) => ("hair-copy", &[]),
             "c720c39d47924869" if trace_hdr(frame) => ("alpha-transmission", &[]),

@@ -828,6 +828,9 @@ impl Recording {
 
     fn probe_screen_ray_io(&mut self, frame: u64, stage: &str, phase: &str) {
         let buffers: &[(u8, u32)] = match (stage, phase) {
+            ("trace-binned-mixed-bvh-with-far", "before") => &[
+                (0, 944), (1, 40), (1, 48), (1, 64), (1, 72), (1, 80), (1, 88), (1, 96),
+            ],
             ("trace-binned-mixed-bvh-with-far", _) => &[(0, 944), (1, 64), (1, 72), (1, 80), (1, 88), (1, 96)],
             ("inject-probe-radiance", "before") => &[(1, 0), (1, 8), (1, 16), (1, 24), (1, 32), (1, 40), (1, 48), (1, 56)],
             _ => &[],
@@ -842,6 +845,9 @@ impl Recording {
             return;
         }
         let label = format!("{stage}-{phase}");
+        if stage == "trace-binned-mixed-bvh-with-far" && phase == "before" {
+            self.probe_post_constants(frame, &label, 1, (1, 112));
+        }
         for &binding in buffers {
             self.probe_light_buffer(frame, &label, binding);
         }

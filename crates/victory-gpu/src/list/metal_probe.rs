@@ -975,16 +975,50 @@ impl Recording {
         self.end_pass();
     }
 
-    pub(super) fn clothing_probe_depth(&self, normal: crate::metal::Handle) -> crate::metal::Handle {
-        let Some(mark) = self.post_probe.as_ref().filter(|mark| mark.stage.starts_with("clothing-")) else {
-            return normal;
-        };
-        static BYPASS: OnceLock<bool> = OnceLock::new();
-        if !*BYPASS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_CLOTHING_WITHOUT_DEPTH")) {
-            return normal;
+    pub(super) fn clothing_probe_raster(
+        &self,
+        pipeline: &crate::pipeline::metal::MetalPipeline,
+    ) -> (crate::metal::Handle, u64) {
+        let normal = (pipeline.depth, pipeline.raster.cull);
+        static MODE: OnceLock<ClothingRasterProbe> = OnceLock::new();
+        let mode = MODE.get_or_init(|| {
+            match std::env::var("VICTORY_METAL_TRACE_CLOTHING_RASTER").as_deref() {
+                Ok("depth") => ClothingRasterProbe::Depth,
+                Ok("cull") => ClothingRasterProbe::Cull,
+                _ if crate::switch::on("VICTORY_METAL_TRACE_CLOTHING_WITHOUT_DEPTH") => ClothingRasterProbe::SelectedDepth,
+                _ => ClothingRasterProbe::Off,
+            }
+        });
+        match mode {
+            ClothingRasterProbe::Off => normal,
+            ClothingRasterProbe::SelectedDepth => {
+                let Some(mark) = self.post_probe.as_ref().filter(|mark| mark.stage.starts_with("clothing-")) else {
+                    return normal;
+                };
+                tracing::info!(frame = mark.frame, stage = mark.stage, depth = pipeline.depth, "metal clothing probe bypassed depth testing");
+                (0, pipeline.raster.cull)
+            }
+            ClothingRasterProbe::Depth | ClothingRasterProbe::Cull => {
+                let frame = crate::frame::current();
+                if !trace_clothing_geometry(frame) || !pipeline.mesh {
+                    return normal;
+                }
+                let Some((shader, _)) = pipeline.stages.iter().find(|(_, stage)| *stage == Visibility::Pixel) else {
+                    return normal;
+                };
+                if clothing_geometry_names(&shader.hash).is_none() {
+                    return normal;
+                }
+                static REPORTED: AtomicBool = AtomicBool::new(false);
+                if !REPORTED.swap(true, Ordering::Relaxed) {
+                    tracing::info!(frame, ?mode, "metal clothing raster probe changed matched mesh draws for this frame");
+                }
+                match mode {
+                    ClothingRasterProbe::Depth => (0, pipeline.raster.cull),
+                    _ => (pipeline.depth, 0),
+                }
+            }
         }
-        tracing::info!(frame = mark.frame, stage = mark.stage, normal, "metal clothing probe bypassed depth testing");
-        0
     }
 
     /// Capture the inputs and output of the selected lighting and post passes.
@@ -1823,6 +1857,14 @@ fn head_geometry(stage: &str) -> bool {
 
 fn character_geometry(stage: &str) -> bool {
     head_geometry(stage) || (stage.starts_with("clothing-") && stage.ends_with("-geometry"))
+}
+
+#[derive(Debug)]
+enum ClothingRasterProbe {
+    Off,
+    SelectedDepth,
+    Depth,
+    Cull,
 }
 
 fn clothing_geometry_names(hash: &str) -> Option<&'static [&'static str]> {

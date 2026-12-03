@@ -509,7 +509,8 @@ impl Recording {
                 let binding = (u.slot, u.table_offset_dwords);
                 let capture = match stage {
                     "screen-probe-diffuse" => matches!(binding, (0, 448 | 464 | 520 | 688) | (1, 16 | 48 | 120)),
-                    "final-gather-0" | "final-gather-1" => matches!(binding, (0, 416 | 736 | 752) | (1, 40 | 64 | 80)),
+                    "final-gather-0" => matches!(binding, (0, 416 | 448 | 688 | 736 | 752) | (1, 40 | 48 | 56 | 64 | 72 | 80)),
+                    "final-gather-1" => false,
                     _ => true,
                 };
                 if !capture {
@@ -524,8 +525,21 @@ impl Recording {
                     continue;
                 }
                 tracing::info!(frame, stage, slot = u.slot, offset = u.table_offset_dwords,
-                    handle = input.handle, format = input.format, "metal HDR scene compute input");
-                self.probe_post_image(frame, stage, &format!("input-{}-{}", u.slot, u.table_offset_dwords), input, level);
+                    handle = input.handle, format = input.format, ?desc, "metal HDR scene compute input");
+                let name = format!("input-{}-{}", u.slot, u.table_offset_dwords);
+                if crate::metal::format::has_depth(input.format) && light_resolve_probe_on() {
+                    if input.kind != crate::metal::texture::kind::TWO || input.depth_or_layers != 1 || input.samples != 1 {
+                        continue;
+                    }
+                    if let Some(view) = input.view((input.format, input.kind, level, 1, 0, 1, 0)) {
+                        let size = ((input.width >> level).max(1), (input.height >> level).max(1));
+                        let Some(folder) = post_folder() else { continue };
+                        let name = format!("post-{stage}-{name}-depth-frame{frame}");
+                        self.probe_depth_view(input, view.handle, size, folder, &name);
+                    }
+                } else {
+                    self.probe_post_image(frame, stage, &name, input, level);
+                }
             }
         }
         self.hdr_compute_probe = Some(PostDraw { frame, stage, target: texture.clone(), level: 0 });
@@ -1477,12 +1491,18 @@ impl Recording {
     }
 
     fn probe_depth_snapshot(&mut self, depth: Option<(usize, [u32; 7])>, folder: &std::path::Path, name: &str) {
-        use crate::metal::{TextureArgs, texture::kind};
         let Some((resource, words)) = depth else { return };
         let Some((view, texture, (w, h), slices, _)) = super::attachment_from(resource as This, words, true) else { return };
-        if texture.kind != kind::TWO || texture.samples != 1 || slices != 1 || view.level != 0 || view.slice != 0 {
+        if texture.kind != crate::metal::texture::kind::TWO || texture.samples != 1 || slices != 1 || view.level != 0 || view.slice != 0 {
             return;
         }
+        self.probe_depth_view(texture, view.texture, (w, h), folder, name);
+    }
+
+    fn probe_depth_view(&mut self, texture: Arc<MetalTexture>, view: crate::metal::Handle, (w, h): (u32, u32),
+        folder: &std::path::Path, name: &str,
+    ) {
+        use crate::metal::{TextureArgs, texture::kind};
         let row = (u64::from(w) * 4).next_multiple_of(256);
         let len = row * u64::from(h);
         if len > 8 << 20 {
@@ -1496,7 +1516,7 @@ impl Recording {
         self.current.temp_buffers.push(super::TempBuffer(mirror.handle));
         let Some(buffer) = metal.new_buffer(len as usize) else { return };
         self.current.stream.barrier();
-        self.current.stream.sync_depth(3, view.texture, mirror.handle, w, h);
+        self.current.stream.sync_depth(3, view, mirror.handle, w, h);
         self.current.stream.barrier();
         self.current.stream.download(mirror.handle, 0, 0, [0; 3], [w, h, 1], buffer.handle, 0, row, len);
         self.current.stream.barrier();

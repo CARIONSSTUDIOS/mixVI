@@ -2091,6 +2091,13 @@ impl Recording {
             draws.1 += 1;
             draws.1
         };
+        static TRACE_MATERIALS: OnceLock<bool> = OnceLock::new();
+        if *TRACE_MATERIALS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_COLOR_PATCH_MATERIALS"))
+            && let Some(layout) = super::material::material_layout(pixel)
+            && layout.is_world()
+        {
+            self.probe_material_sources(frame, pixel, layout, Some(sequence));
+        }
         let len = 2 * 32 * 256;
         let buffer = crate::metal::metal()?.new_buffer(len)?;
         let handle = buffer.handle;
@@ -2661,8 +2668,10 @@ impl Recording {
         shader: &crate::pipeline::Shader,
         pipeline: &crate::pipeline::metal::MetalPipeline,
     ) {
-        if let Some(layout) = super::material::material_layout(&shader.hash) {
-            self.probe_ped_sources(frame, shader, layout);
+        if let Some(layout) = super::material::material_layout(&shader.hash)
+            && !layout.is_world()
+        {
+            self.probe_material_sources(frame, &shader.hash, layout, None);
         }
         let Some(target) = self.colors.first().and_then(Option::as_ref) else {
             return;
@@ -2689,14 +2698,23 @@ impl Recording {
             deferred_material_table = reflected_srv(shader, (0, 688)), "metal material probe draw");
     }
 
-    fn probe_ped_sources(&self, frame: u64, shader: &crate::pipeline::Shader, layout: super::material::MaterialLayout) {
-        let Some(material) = self.material_textures(layout) else { return };
+    fn probe_material_sources(
+        &self, frame: u64, hash: &str, layout: super::material::MaterialLayout, sequence: Option<u32>,
+    ) {
+        let Some(material) = self.material_textures(layout) else {
+            if let Some(sequence) = sequence {
+                tracing::info!(frame, sequence, hash = %hash, "metal color patch material record unavailable");
+            }
+            return;
+        };
         let kind = layout.kind;
         let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
         static SEEN: Mutex<BTreeSet<(&str, u64, u32)>> = Mutex::new(BTreeSet::new());
-        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.len() >= 192 || !seen.insert((kind, material.buffer, material.offset)) {
-            return;
+        if sequence.is_none() {
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() >= 192 || !seen.insert((kind, material.buffer, material.offset)) {
+                return;
+            }
         }
         let sources = material.indices[..layout.words.len()].iter().map(|&index| {
             let handle = start.saturating_add(u64::from(index).saturating_mul(step));
@@ -2714,8 +2732,13 @@ impl Recording {
             });
             (index, declared_memory, native)
         }).collect::<Vec<_>>();
-        tracing::info!(frame, kind, material_offset = material.offset, hash = %shader.hash,
-            ?sources, "metal character material source bindings");
+        if let Some(sequence) = sequence {
+            tracing::info!(frame, sequence, kind, material_offset = material.offset, hash = %hash, ?sources,
+                "metal color patch material source bindings");
+        } else {
+            tracing::info!(frame, kind, material_offset = material.offset, hash = %hash, ?sources,
+                "metal character material source bindings");
+        }
     }
 
     pub(super) fn probe_targets(&mut self, pass: super::PassKey) {

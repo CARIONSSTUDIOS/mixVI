@@ -1071,7 +1071,7 @@ impl Recording {
         }
         if let Some((shader, _)) = p.stages.iter().find(|(_, stage)| *stage == Visibility::Pixel) {
             if frame == asked {
-                self.probe_material_draw(frame, shader);
+                self.probe_material_draw(frame, shader, p);
                 if trace_hdr(frame) {
                     for target in self.colors.iter().flatten() {
                         let Some((target, texture, (w, h), _, format)) = super::attachment(target, false) else {
@@ -1094,7 +1094,12 @@ impl Recording {
         }
     }
 
-    fn probe_material_draw(&self, frame: u64, shader: &crate::pipeline::Shader) {
+    fn probe_material_draw(
+        &self,
+        frame: u64,
+        shader: &crate::pipeline::Shader,
+        pipeline: &crate::pipeline::metal::MetalPipeline,
+    ) {
         if let Some(layout) = super::material::material_layout(&shader.hash) {
             self.probe_ped_sources(frame, shader, layout);
         }
@@ -1110,13 +1115,16 @@ impl Recording {
         {
             return;
         }
-        static SEEN: Mutex<BTreeSet<(u64, String)>> = Mutex::new(BTreeSet::new());
+        static SEEN: Mutex<BTreeSet<(u64, u64)>> = Mutex::new(BTreeSet::new());
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.len() >= 1024 || !seen.insert((texture.handle, shader.hash.clone())) {
+        if seen.len() >= 1024 || !seen.insert((texture.handle, pipeline.handle)) {
             return;
         }
+        let stages = pipeline.stages.iter().map(|(program, stage)| (stage, program.hash.as_str())).collect::<Vec<_>>();
         tracing::info!(frame, target = texture.handle, colors, view_format = format,
             backing_format = texture.format, hash = %shader.hash,
+            ?stages, mesh = pipeline.mesh, cull = pipeline.raster.cull, winding = pipeline.raster.winding,
+            depth_state = pipeline.depth,
             deferred_material_table = reflected_srv(shader, (0, 688)), "metal material probe draw");
     }
 
@@ -1182,6 +1190,7 @@ impl Recording {
         if targets.is_empty() {
             return;
         }
+        let depth = pass.depth;
         static PASSES: AtomicU64 = AtomicU64::new(0);
         let pass = PASSES.fetch_add(1, Ordering::Relaxed);
         if pass >= 4 {
@@ -1211,6 +1220,7 @@ impl Recording {
             })
             .collect::<String>();
         let _ = std::fs::write(folder.join(format!("pass-{pass}-targets.txt")), identity);
+        self.probe_material_depth(depth, pass, folder);
         static BYTES: AtomicU64 = AtomicU64::new(0);
         for (slot, a, t, w, h, element) in targets {
             let row = (u64::from(w) * element).next_multiple_of(256);
@@ -1255,5 +1265,40 @@ impl Recording {
                 _texture: Some(t),
             });
         }
+    }
+
+    fn probe_material_depth(&mut self, depth: Option<(usize, [u32; 7])>, pass: u64, folder: &std::path::Path) {
+        use crate::metal::{TextureArgs, texture::kind};
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_MATERIAL_DEPTH")) {
+            return;
+        }
+        let Some((resource, words)) = depth else { return };
+        let Some((view, texture, (w, h), slices, _)) = super::attachment_from(resource as This, words, true) else { return };
+        if texture.kind != kind::TWO || texture.samples != 1 || slices != 1 || view.level != 0 || view.slice != 0 {
+            return;
+        }
+        let row = (u64::from(w) * 4).next_multiple_of(256);
+        let len = row * u64::from(h);
+        if len > 8 << 20 {
+            return;
+        }
+        let Some(metal) = crate::metal::metal() else { return };
+        let Some(mirror) = metal.texture(TextureArgs {
+            kind: kind::TWO, format: mtl::R32_UINT, width: u64::from(w), height: u64::from(h),
+            usage: 1 | 2, storage: 2, ..Default::default()
+        }) else { return };
+        self.current.temp_buffers.push(super::TempBuffer(mirror.handle));
+        let Some(buffer) = metal.new_buffer(len as usize) else { return };
+        self.current.stream.barrier();
+        self.current.stream.sync_depth(3, view.texture, mirror.handle, w, h);
+        self.current.stream.barrier();
+        self.current.stream.download(mirror.handle, 0, 0, [0; 3], [w, h, 1], buffer.handle, 0, row, len);
+        self.current.stream.barrier();
+        self.current.target_dumps.push(TargetDump {
+            buffer, len: len as usize,
+            path: folder.join(format!("pass-{pass}-rt-depth-w{w}-h{h}-f55-row{row}.bin")),
+            saved: AtomicBool::new(false), _texture: Some(texture),
+        });
     }
 }

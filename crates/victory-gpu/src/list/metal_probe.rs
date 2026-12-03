@@ -45,6 +45,16 @@ fn directional_probe_on() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_DIRECTIONAL"))
 }
 
+fn irradiance_probe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_IRRADIANCE"))
+}
+
+fn packed_light_target(texture: &MetalTexture) -> bool {
+    texture.format == mtl::R32_UINT
+        && matches!(shape(texture), [1066, 600, 1] | [1280, 720, 1])
+}
+
 fn directional_shadow(hash: &str) -> bool {
     matches!(hash,
         "e9c39e7efe3c508d" | "43ce3255529b200a" | "c2d3fdeffa839418"
@@ -330,7 +340,9 @@ impl Recording {
         let hdr = trace_hdr(frame);
         let post = post.is_some() && (hdr || post_sample(post_anchor(), frame).is_some());
         let sun = trace_sun(frame);
-        if !skin && !post && !sun {
+        let irradiance = irradiance_probe_on() && settings().and_then(|(at, _)| at.frame())
+            .is_some_and(|first| (first..=first.saturating_add(2)).contains(&frame));
+        if !skin && !post && !sun && !irradiance {
             return;
         }
         let Some((start, end, step, heap)) = self.heap_spans[0] else {
@@ -354,6 +366,11 @@ impl Recording {
                 continue;
             };
             let actual = shape(&texture);
+            if irradiance && packed_light_target(&texture) {
+                tracing::info!(frame, hash = %shader.hash, handle = texture.handle,
+                    memory = texture.memory, slot = u.slot, offset = u.table_offset_dwords,
+                    "metal packed light candidate compute writer");
+            }
             if directional && hdr {
                 tracing::info!(frame, hash = %shader.hash, ?actual, handle = texture.handle,
                     slot = u.slot, offset = u.table_offset_dwords, format = texture.format,
@@ -1139,8 +1156,7 @@ impl Recording {
     /// Reads the actual native heap entry for packed indirect lighting and
     /// reports other compatible extents built over the same title memory.
     fn probe_irradiance(&mut self, frame: u64, shader: &crate::pipeline::Shader) {
-        static ON: OnceLock<bool> = OnceLock::new();
-        if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_IRRADIANCE")) {
+        if !irradiance_probe_on() {
             return;
         }
         let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
@@ -1204,6 +1220,10 @@ impl Recording {
                             tracing::info!(frame, hash = %shader.hash, handle = texture.handle,
                                 level = target.level, slice = target.slice, w, h, format,
                                 "metal HDR scene draw writer");
+                        } else if irradiance_probe_on() && packed_light_target(&texture) {
+                            tracing::info!(frame, hash = %shader.hash, handle = texture.handle,
+                                memory = texture.memory, level = target.level, slice = target.slice,
+                                "metal packed light candidate draw writer");
                         }
                     }
                 }

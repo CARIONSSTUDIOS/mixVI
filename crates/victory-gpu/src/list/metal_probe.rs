@@ -263,6 +263,7 @@ pub(super) struct TargetDump {
 }
 
 pub(super) struct PostDraw {
+    character_rows: Option<u32>,
     frame: u64,
     stage: &'static str,
     target: Arc<MetalTexture>,
@@ -860,7 +861,7 @@ impl Recording {
                 }
             }
         }
-        self.hdr_compute_probe = Some(PostDraw { frame, stage, target: texture.clone(), level: 0 });
+        self.hdr_compute_probe = Some(PostDraw { frame, stage, target: texture.clone(), level: 0, character_rows: None });
     }
 
     fn probe_packed_shadow_writer(&mut self, frame: u64, hash: &str, texture: &Arc<MetalTexture>) {
@@ -882,7 +883,7 @@ impl Recording {
         {
             self.probe_checkerboard_sources(frame);
         }
-        self.hdr_compute_probe = Some(PostDraw { frame, stage, target: texture.clone(), level: 0 });
+        self.hdr_compute_probe = Some(PostDraw { frame, stage, target: texture.clone(), level: 0, character_rows: None });
     }
 
     fn probe_checkerboard_sources(&mut self, frame: u64) {
@@ -1584,6 +1585,10 @@ impl Recording {
         pipeline: &crate::pipeline::metal::MetalPipeline,
     ) -> Option<PostDraw> {
         let folder = post_folder()?;
+        // End the sampled draw before another draw can write to the same attachment.
+        if self.post_probe.as_ref().is_some_and(|mark| mark.character_rows.is_some()) {
+            self.end_pass();
+        }
         let (shader, _) = pipeline
             .stages
             .iter()
@@ -1611,6 +1616,33 @@ impl Recording {
                         self.probe_sun_binding(frame, "lighting", &shader.hash, u.slot, u.table_offset_dwords, &texture);
                     }
                 }
+            }
+        }
+        static CHARACTER_ROWS: OnceLock<bool> = OnceLock::new();
+        if *CHARACTER_ROWS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_CHARACTER_ROWS"))
+            && trace_clothing_geometry(frame)
+            && let Some(layout) = super::material::material_layout(&shader.hash)
+            && let Some((attachment, target, (width, height), 1, _)) =
+                self.colors.first().and_then(Option::as_ref).and_then(|color| super::attachment(color, false))
+            && attachment.slice == 0 && attachment.level == 0 && target.samples == 1
+            && matches!(target.format, mtl::RGBA8_UNORM | mtl::RGBA8_UNORM_SRGB)
+            && (width, height) == (target.width, target.height) && width >= 512 && height >= 256
+        {
+            static DRAWS: Mutex<(u64, u32)> = Mutex::new((0, 0));
+            let sequence = {
+                let mut draws = DRAWS.lock().unwrap_or_else(|error| error.into_inner());
+                if draws.0 != frame { *draws = (frame, 0); }
+                draws.1 += 1;
+                draws.1
+            };
+            if sequence <= 256 {
+                let mark = PostDraw { frame, stage: "character-rows", target, level: 0, character_rows: Some(sequence) };
+                let indices = self.packed_clothing_views().map(|views| (views.indices, views.index_bytes));
+                tracing::info!(frame, sequence, pixel = %shader.hash, kind = layout.kind, ?indices,
+                    width, height, "metal sampled character color rows");
+                self.end_pass();
+                self.probe_character_rows(&mark, sequence, "before");
+                return Some(mark);
             }
         }
         let clothing = trace_clothing_geometry(frame)
@@ -1703,6 +1735,7 @@ impl Recording {
             return None;
         }
         let mark = PostDraw {
+            character_rows: None,
             frame,
             stage,
             target: texture.clone(),
@@ -1998,10 +2031,34 @@ impl Recording {
         }
     }
 
+    /// Sample a character's color writes across the image without retaining a full target per draw.
+    fn probe_character_rows(&mut self, mark: &PostDraw, sequence: u32, side: &str) {
+        let Some(folder) = post_folder() else { return };
+        let texture = &mark.target;
+        let row = (u64::from(texture.width) * 4).next_multiple_of(256);
+        let len = row * 8;
+        let Some(buffer) = crate::metal::metal().and_then(|m| m.new_buffer(len as usize)) else { return };
+        self.current.stream.barrier();
+        for band in 0..8 {
+            let y = ((2 * band + 1) * texture.height) / 16;
+            self.current.stream.download(texture.handle, 0, 0, [0, y, 0], [texture.width, 1, 1],
+                buffer.handle, u64::from(band) * row, row, row);
+        }
+        self.current.stream.barrier();
+        let path = folder.join(format!("character-rows-{}-{sequence}-{side}-w{}-h{}-row{row}.bin",
+            mark.frame, texture.width, texture.height));
+        self.current.target_dumps.push(TargetDump { buffer, len: len as usize, path,
+            saved: AtomicBool::new(false), _texture: Some(texture.clone()) });
+    }
+
     pub(super) fn probe_post_output(&mut self) {
         let Some(mark) = self.post_probe.take() else {
             return;
         };
+        if let Some(sequence) = mark.character_rows {
+            self.probe_character_rows(&mark, sequence, "after");
+            return;
+        }
         if character_geometry(mark.stage) && let Some(folder) = post_folder() {
             self.probe_depth_snapshot(self.depth.map(|view| view.key()), folder,
                 &format!("post-{}-depth-after-frame{}", mark.stage, mark.frame));

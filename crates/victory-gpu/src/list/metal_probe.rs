@@ -975,6 +975,18 @@ impl Recording {
         self.end_pass();
     }
 
+    pub(super) fn clothing_probe_depth(&self, normal: crate::metal::Handle) -> crate::metal::Handle {
+        let Some(mark) = self.post_probe.as_ref().filter(|mark| mark.stage.starts_with("clothing-")) else {
+            return normal;
+        };
+        static BYPASS: OnceLock<bool> = OnceLock::new();
+        if !*BYPASS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_CLOTHING_WITHOUT_DEPTH")) {
+            return normal;
+        }
+        tracing::info!(frame = mark.frame, stage = mark.stage, normal, "metal clothing probe bypassed depth testing");
+        0
+    }
+
     /// Capture the inputs and output of the selected lighting and post passes.
     pub(super) fn probe_post_inputs(
         &mut self,

@@ -1622,10 +1622,11 @@ impl Recording {
                 expanded_slots.push((slot, buf.handle, v.stride));
             }
         }
+        let depth = self.clothing_probe_depth(p.depth);
         let s = &mut self.current.stream;
-        if self.pass_rpipe != Some((p.handle, p.depth)) {
-            s.render_pipeline(p.handle, p.depth);
-            self.pass_rpipe = Some((p.handle, p.depth));
+        if self.pass_rpipe != Some((p.handle, depth)) {
+            s.render_pipeline(p.handle, depth);
+            self.pass_rpipe = Some((p.handle, depth));
         }
         let r = p.raster;
         let rkey = (r.cull, r.winding, r.fill, r.bias.map(f32::to_bits), r.clip);

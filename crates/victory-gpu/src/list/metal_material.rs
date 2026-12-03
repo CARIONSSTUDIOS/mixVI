@@ -102,11 +102,14 @@ impl Recording {
         let Some(mut material) = self.material_textures(layout) else { return };
         static POLL_HEAD: OnceLock<bool> = OnceLock::new();
         static POLL_CLOTHING: OnceLock<bool> = OnceLock::new();
+        static POLL_BODY: OnceLock<bool> = OnceLock::new();
         let poll_primary = match layout.kind {
             "head" | "head-packed" => *POLL_HEAD.get_or_init(|| crate::switch::on("VICTORY_METAL_ACTIVE_HEAD_TEXTURES")),
             "multi-uv" | "multi-uv-variant" => *POLL_CLOTHING.get_or_init(|| crate::switch::on("VICTORY_METAL_ACTIVE_CLOTHING_TEXTURES")),
             _ => false,
         };
+        let poll_body = matches!(layout.kind, "skin" | "skin-packed" | "standard" | "standard-variant" | "cutout")
+            && *POLL_BODY.get_or_init(|| crate::switch::on("VICTORY_METAL_ACTIVE_BODY_TEXTURES"));
         let primary_index = material.indices[0];
         let indices = &mut material.indices[..layout.words.len()];
         indices.sort_unstable();
@@ -144,7 +147,7 @@ impl Recording {
         for &(index, _) in slots.iter() {
             if let Some(texture) = heap.tex_at(index) {
                 crate::metal::texture::note_sampled(&texture);
-                if poll_primary && index == primary_index {
+                if poll_body || (poll_primary && index == primary_index) {
                     crate::metal::texture::poll_material(&texture);
                 }
                 self.current.keep.push(texture);

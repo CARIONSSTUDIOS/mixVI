@@ -1095,7 +1095,17 @@ impl Recording {
         static DEPTH: OnceLock<bool> = OnceLock::new();
         let color = *COLOR.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PACKED_CLOTHING_ALL_GROUPS"));
         let depth = *DEPTH.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PACKED_CLOTHING_ALL_DEPTH_GROUPS"));
-        if !(color || depth) || !trace_clothing_geometry(crate::frame::current()) {
+        let frame = crate::frame::current();
+        if !(color || depth) || !trace_clothing_geometry(frame) {
+            return None;
+        }
+        static SECOND_ONLY: OnceLock<bool> = OnceLock::new();
+        if *SECOND_ONLY.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PACKED_CLOTHING_GROUPS_SECOND_ONLY"))
+            && !settings().is_some_and(|(at, _)| match at {
+                ProbeAt::Requested { marker, twice: true } => requested_frame(marker, true) == Some((frame, 2)),
+                _ => false,
+            })
+        {
             return None;
         }
         let pipeline = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.mesh)?;

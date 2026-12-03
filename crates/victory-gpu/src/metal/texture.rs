@@ -3142,6 +3142,17 @@ fn all_pages_unmapped(unmapped: &BTreeSet<usize>, a0: usize, b0: usize) -> bool 
     (a0 / page..b0.div_ceil(page)).all(|p| unmapped.contains(&p))
 }
 
+fn merge_read_spans(spans: &mut Vec<(usize, usize)>) {
+    spans.sort_unstable();
+    spans.dedup_by(|next, current| {
+        if next.0 > current.1 {
+            return false;
+        }
+        current.1 = current.1.max(next.1);
+        true
+    });
+}
+
 fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeSet<usize>) {
     if a >= b {
         return;
@@ -4086,16 +4097,27 @@ impl MetalTexture {
         {
             let tiled = &mut tiled_vec[..len];
             // Read only the tiled bytes actually needed by the plan.
-            let mut read_spans: Vec<(usize, usize)> = Vec::new();
-            for &(sub, ref band) in &plan {
+            let spans = plan.iter().filter_map(|(sub, band)| {
                 let (a, b) = match band {
                     Some((_, tr)) => (tr.start.min(len), tr.end.min(len)),
-                    None => span(sub),
+                    None => span(*sub),
                 };
-                if a < b && !read_spans.contains(&(a, b)) {
-                    read_span(tiled, memory, a, b, &st.unmapped);
-                    read_spans.push((a, b));
+                (a < b).then_some((a, b))
+            });
+            static MERGE_READS: OnceLock<bool> = OnceLock::new();
+            let mut read_spans = Vec::new();
+            if *MERGE_READS.get_or_init(|| crate::switch::on("VICTORY_METAL_MERGE_TEXTURE_UPLOAD_READS")) {
+                read_spans.extend(spans);
+                merge_read_spans(&mut read_spans);
+            } else {
+                for span in spans {
+                    if !read_spans.contains(&span) {
+                        read_spans.push(span);
+                    }
                 }
+            }
+            for (a, b) in read_spans {
+                read_span(tiled, memory, a, b, &st.unmapped);
             }
             let element = layout.desc.element_bytes;
             let level = |n: u32, mip: u32| (n >> mip).max(1);
@@ -4321,6 +4343,13 @@ impl MetalTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_spans_merge_overlap_and_adjacency_without_reading_gaps() {
+        let mut spans = vec![(16, 24), (40, 48), (8, 12), (8, 14), (11, 16), (42, 46), (50, 56)];
+        merge_read_spans(&mut spans);
+        assert_eq!(spans, vec![(8, 24), (40, 48), (50, 56)]);
+    }
 
     #[test]
     fn the_sampled_checksum_sees_a_changed_sample_and_is_never_zero() {

@@ -60,6 +60,13 @@ pub(super) struct PackedClothingViews {
     pub(super) index_bytes: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackedClothingUvPages {
+    Off,
+    Requested,
+    EveryDraw,
+}
+
 impl Recording {
     pub(super) fn packed_clothing_views(&self) -> Option<PackedClothingViews> {
         let Root::View(vertex) = *self.roots[0].get(3)? else { return None };
@@ -77,11 +84,24 @@ impl Recording {
             return;
         }
         static TRACE: OnceLock<bool> = OnceLock::new();
-        static UV_PAGES: OnceLock<bool> = OnceLock::new();
+        static UV_PAGES: OnceLock<PackedClothingUvPages> = OnceLock::new();
         let trace = *TRACE.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PACKED_CLOTHING_PAGES"));
-        let uv_pages = *UV_PAGES.get_or_init(|| crate::switch::on("VICTORY_METAL_PACKED_CLOTHING_UV_PAGES"));
-        let capture = (trace || uv_pages) && super::probe::trace_clothing_geometry(crate::frame::current());
+        let uv_mode = *UV_PAGES.get_or_init(|| {
+            let value = std::env::var_os("VICTORY_METAL_PACKED_CLOTHING_UV_PAGES");
+            match value.as_deref() {
+                Some(value) if value == "request" => PackedClothingUvPages::Requested,
+                value if crate::switch::value_is_on(value) => PackedClothingUvPages::EveryDraw,
+                _ => PackedClothingUvPages::Off,
+            }
+        });
+        let capture = (trace || uv_mode != PackedClothingUvPages::Off)
+            && super::probe::trace_clothing_geometry(crate::frame::current());
         let whole_extent = trace && capture;
+        let uv_pages = match uv_mode {
+            PackedClothingUvPages::Off => false,
+            PackedClothingUvPages::Requested => capture,
+            PackedClothingUvPages::EveryDraw => true,
+        };
         if !whole_extent && !uv_pages {
             return;
         }

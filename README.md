@@ -54,6 +54,8 @@ The deferred head and skin shaders use material indices to sample the texture he
 
 Later prologue captures showed incorrect character and environment materials before lighting. With the SSD texture cache bypassed, 19 of 24 compressed mips sampled by head shaders differed from their live console bytes. Seventeen had changed since their last recorded upload. The other two held nonzero GPU blocks despite an all-zero console mip and no GPU writes. A standalone BC1 fixture round-tripped through the same Metal upload byte for byte.
 
+An opt-in refresh before submission corrected Lucia's face in a cell capture and produced two byte-for-byte matches for the sampled head texture. The test continued into the occupied dayroom with zero GPU errors and a 12.57 FPS scene median. Three sampled clothing mips still differed from the title. The follow-up checks those inputs with the same refresh enabled for their shaders.
+
 The native Metal launcher orders completion writes and fence signals with `VICTORY_METAL_ORDER_COMPLETION=1`. Three bounded Rosetta 2 runs passed the recurring “Nine Months Ago” freeze, including the regular launcher with the title watchdog active. All three Metal queue tests passed under Wine. One later diagnostic run stalled before its diner capture, and subsequent runs passed the cut.
 
 A separate freeze after the diner left the native submit worker asleep with work queued. The launcher enables `VICTORY_METAL_SUBMIT_RECHECK=1` so the worker can retry after 50 ms if a wake is missed. A 190-second scene test detected two timed rechecks with queued work, reached frame 3549 with zero GPU errors, and used scripted controls to move Lucia to the guard at the cell doorway. The guard's face remained unusually dark.

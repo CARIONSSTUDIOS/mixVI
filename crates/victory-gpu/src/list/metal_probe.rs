@@ -742,8 +742,8 @@ impl Recording {
             "0ea6fac38d096770" => "packed-shadow-detail-denoise",
             _ => "packed-shadow-detail-other-writer",
         };
-        static CAPTURED: Mutex<BTreeSet<&str>> = Mutex::new(BTreeSet::new());
-        if !CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).insert(stage) {
+        static CAPTURED: Mutex<BTreeSet<(u64, &str)>> = Mutex::new(BTreeSet::new());
+        if !CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).insert((frame, stage)) {
             return;
         }
         self.probe_post_image(frame, stage, "before", texture.clone(), 0);
@@ -1860,12 +1860,14 @@ impl Recording {
         let Some(shader) = skin_shader(pipeline) else {
             return;
         };
-        static CAPTURED: AtomicBool = AtomicBool::new(false);
-        if CAPTURED.swap(true, Ordering::AcqRel) {
+        let packed_shadow = packed_shadow_detail_on();
+        let capture_key = if packed_shadow { first_frame } else { 1 };
+        static CAPTURED: AtomicU64 = AtomicU64::new(0);
+        if CAPTURED.fetch_max(capture_key, Ordering::AcqRel) >= capture_key {
             return;
         }
         self.probe_irradiance(frame, shader);
-        if packed_shadow_detail_on() {
+        if packed_shadow {
             self.probe_packed_shadow_detail(frame, shader);
         }
         let inputs = [

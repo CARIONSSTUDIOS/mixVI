@@ -258,7 +258,9 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                 let Some(next) = map.get(&run_end) else { break };
                 run_end += next.len;
             }
-            span_for_root_view(&map, va_u, first, run_end, lo_limit).or_else(|| find(&map, va_u))
+            static PREFER_SECTION: OnceLock<bool> = OnceLock::new();
+            let prefer_section = *PREFER_SECTION.get_or_init(|| crate::switch::on("VICTORY_METAL_ROOT_SECTION_SPANS"));
+            span_for_root_view(&map, va_u, first, run_end, lo_limit, prefer_section).or_else(|| find(&map, va_u))
         }
     };
     // A root view over a wrap a sweep unnamed (`evict_idle`) names its pages
@@ -278,10 +280,32 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     found
 }
 
+/// Coalesce earlier pages for nearby root bindings. If all requested bytes
+/// already share one physical Metal buffer, keep that zero-copy representation
+/// when a preceding title page belongs to another buffer or physical offset.
+fn root_span_start(map: &BTreeMap<usize, Wrap>, first: usize, end: usize, lo_limit: usize, prefer_section: bool) -> usize {
+    let head = &map[&first];
+    let one_section = prefer_section && map.range(first..end).all(|(&at, w)| {
+        w.handle == head.handle && head.base_offset.checked_add(at - first) == Some(w.base_offset)
+    });
+    let mut start = first;
+    while start > lo_limit {
+        let Some((&at, prev)) = map.range(..start).next_back() else { break };
+        if at + prev.len != start || at < lo_limit {
+            break;
+        }
+        if one_section && (prev.handle != head.handle || prev.base_offset.checked_add(first - at) != Some(head.base_offset)) {
+            break;
+        }
+        start = at;
+    }
+    start
+}
+
 /// Finds or builds a span covering `[va, run_end)` with an allocated heap pair
 /// id, extending backward to contiguous wraps down to `lo_limit` so all root
 /// views in the same chunk share one span. Under `WRAPS`' read lock (`map`).
-fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_end: usize, lo_limit: usize) -> Option<Place> {
+fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_end: usize, lo_limit: usize, prefer_section: bool) -> Option<Place> {
     let place_of = |start: usize, w: &Wrap| {
         let offset = va - start;
         Place {
@@ -329,14 +353,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
     }
     // Extend backward to contiguous wraps down to `lo_limit` so nearby meshes
     // share one span.
-    let mut run_start = first;
-    while run_start > lo_limit {
-        let Some((&prev_start, prev)) = map.range(..run_start).next_back() else { break };
-        if prev_start + prev.len != run_start || prev_start < lo_limit {
-            break;
-        }
-        run_start = prev_start;
-    }
+    let run_start = root_span_start(map, first, run_end, lo_limit, prefer_section);
     let first_wrap = map.get(&run_start)?;
     if !first_wrap.touched.load(Ordering::Relaxed) {
         first_wrap.touched.store(true, Ordering::Release);
@@ -421,6 +438,12 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
             // and is never registered.
             if wrap.owned {
                 super::budget::register_span(wrap.handle, run_len as u64, run_start as u64);
+            }
+            if prefer_section && !wrap.owned && run_start > lo_limit
+                && map.range(lo_limit..run_start).next_back().is_some_and(|(&at, prev)| at + prev.len == run_start)
+            {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| tracing::info!(run_len, "metal root view reused a physical section at a preceding mapping boundary"));
             }
             spans.insert((run_start, run_len), wrap);
             return Some(p);
@@ -2566,6 +2589,24 @@ mod tests {
     }
 
     #[test]
+    fn root_span_preserves_a_contiguous_physical_section() {
+        const PAGE: usize = 64 << 10;
+        let mut wraps = map(&[(PAGE, PAGE, 0), (2 * PAGE, PAGE, 0), (3 * PAGE, PAGE, 0), (4 * PAGE, PAGE, 0)]);
+        for i in 2..=4 {
+            let w = wraps.get_mut(&(i * PAGE)).unwrap();
+            w.handle = 7;
+            w.base_offset = i * PAGE;
+        }
+        let start = |wraps: &BTreeMap<usize, Wrap>, enabled| root_span_start(wraps, 3 * PAGE, 5 * PAGE, PAGE, enabled);
+        assert_eq!(start(&wraps, true), 2 * PAGE);
+        assert_eq!(start(&wraps, false), PAGE);
+        wraps.get_mut(&(2 * PAGE)).unwrap().base_offset = 0;
+        assert_eq!(start(&wraps, true), 3 * PAGE, "a physical offset gap ends backward coalescing");
+        wraps.get_mut(&(4 * PAGE)).unwrap().handle = 8;
+        assert_eq!(start(&wraps, true), PAGE, "a request across sections keeps the contiguous title range");
+    }
+
+    #[test]
     fn an_address_finds_its_wrap_its_offset_and_what_is_left() {
         let m = map(&[(0x1_0000, 0x2_0000, 0x9000_0000), (0x5_0000, 0x1_0000, 0x7000_0000)]);
         assert_eq!(
@@ -2869,6 +2910,27 @@ mod tests {
             assert_eq!(((base + PAGE) as *const u32).read_volatile(), 0xa500_0001, "sibling page still aliased");
         }
 
+        // A root descriptor starts in page 2. Page 1 is an earlier slice of
+        // the same heap, whereas the detached page 0 now has its own buffer.
+        wrap(base, PAGE);
+        let root = {
+            let map = WRAPS.read().unwrap();
+            span_for_root_view(&map, base + 2 * PAGE, base + 2 * PAGE, base + 4 * PAGE, base, true).expect("root section span")
+        };
+        assert!(root.id.is_some());
+        assert_eq!(root.handle, sec_handle);
+        assert_eq!(root.gpu, sec_gpu + (2 * PAGE) as u64);
+        assert_eq!(root.offset, (2 * PAGE) as u64);
+        assert_eq!(root.wrap_offset, PAGE as u64);
+        assert_eq!(root.left, 2 * PAGE);
+        let mut s = super::super::Stream::default();
+        s.copy((root.handle, root.offset + PAGE as u64), (dst_place.handle, dst_place.offset), 4);
+        let serial = m.submit(&mut s).expect("copy a word from the final page of the root span");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        // SAFETY: the GPU completed the copy into our live destination.
+        assert_eq!(unsafe { (dst as *const u32).read_volatile() }, 0xa500_0003);
+
+        unwrap(base, PAGE);
         unwrap(base + PAGE, 3 * PAGE);
         unwrap(dst, 4 * PAGE);
         drop(heap);

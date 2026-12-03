@@ -437,8 +437,8 @@ impl Reader {
     }
 
     /// The entries in use of the pool whose pointer is at `at`: each one's
-    /// address goes to `each`. `None` if the pool is not there.
-    fn in_use(&mut self, at: usize, mut each: impl FnMut(&mut Self, usize)) -> Option<()> {
+    /// slot index and address go to `each`. `None` if the pool is not there.
+    fn in_use(&mut self, at: usize, mut each: impl FnMut(&mut Self, usize, usize)) -> Option<()> {
         let header = self.pointer(at)?;
         let h = self.bytes::<0x38>(header)?;
         let pointer = |at: usize| usize::from_le_bytes(h[at..at + 8].try_into().unwrap());
@@ -450,7 +450,7 @@ impl Reader {
         for i in 0..capacity as usize {
             // As the title tests it: in use while every bit of the mask is set.
             if self.dword(flags + 4 * i).is_some_and(|f| !f & mask == 0) {
-                each(self, storage + i * size as usize);
+                each(self, i, storage + i * size as usize);
             }
         }
         Some(())
@@ -459,7 +459,7 @@ impl Reader {
     /// The buildings (or objects) in use by place.
     fn places(&mut self, at: usize) -> Option<Places> {
         let mut places = Places::default();
-        self.in_use(at, |reader, entity| {
+        self.in_use(at, |reader, _, entity| {
             places.add(reader.bytes::<16>(entity + POSITION).as_ref().and_then(place_of), 0);
         })?;
         Some(places)
@@ -467,9 +467,15 @@ impl Reader {
 
     fn interiors(&mut self, at: usize) -> Option<Interiors> {
         let mut interiors = Interiors::default();
-        self.in_use(at, |reader, interior| {
+        self.in_use(at, |reader, slot, interior| {
             if let Some(bytes) = reader.bytes::<16>(interior + INTERIOR_WANTED) {
                 interiors.add(&bytes);
+                if tracing::enabled!(target: "victory_loader::interior_slots", tracing::Level::DEBUG)
+                    && bytes[..MODULES].iter().any(|level| (4..=0x10).contains(level))
+                {
+                    tracing::debug!(target: "victory_loader::interior_slots", slot, state = bytes[15],
+                        wanted = ?&bytes[..MODULES], "interior requested with entities");
+                }
             }
         })?;
         Some(interiors)

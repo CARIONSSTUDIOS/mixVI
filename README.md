@@ -162,7 +162,7 @@ A 144-second prologue capture continued from the opening through the diner and i
 
 A 285.5-second replay showed the dark startup prompt, opening artwork, diner, and playable prison cell in the game window. It reached frame 3919 at 600p internal and 1080p MetalFX under Rosetta 2, with zero logged Metal errors. The cell still showed lighting bands. The [black-screen handoff](CONTINUE-WITH-AI.md#3-dec-black-screen-check) records the presentation diagnostics.
 
-A follow-up replay again reached the playable prison cell at the same resolution, with zero logged GPU errors. The checkerboard trace found rows that still had full light after adaptive sampling and darkened before the packed shadow write. The rendering handoff records the measured branch decisions and the remaining stages to check.
+A follow-up replay traced several prison lighting bands to the checkerboard shader's screen-space visibility pass. The optional `VICTORY_METAL_SCREEN_SHADOW_LINEAR=1` trial produced fewer sharp steps in the sampled prison view. The captures used different camera angles and bands remained in the diner. Both runs reached the prison at 600p with 1080p MetalFX under Rosetta 2 and reported zero GPU errors.
 
 The 600p source image is below the launcher's 1280×720 Series S title output; MetalFX then scales that output to 1920×1080. That is a lower internal render size than 720p, and the current scene also has missing or incorrect visuals and skipped ray passes. Rockstar's public documentation does not state GTA VI's Series S internal render resolution, so this does not establish a pixel-for-pixel comparison with the console.
 

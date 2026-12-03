@@ -425,7 +425,20 @@ impl MetalPipeline {
         }
         let host: Vec<(&victory_shader::emit::HostShader, Visibility)> =
             stages.iter().map(|(s, v)| Some((&s.translated()?.host, *v))).collect::<Option<_>>()?;
-        let layout = layout(&host, compute.is_some(), true);
+        let mut layout = layout(&host, compute.is_some(), true);
+        if compute.is_some_and(|shader| shader.hash == CHECKERBOARD_SHADOW)
+            && crate::switch::on("VICTORY_METAL_SCREEN_SHADOW_LINEAR")
+            && let Some(sampler) = layout.root.samplers.iter_mut().find(|sampler| {
+                // Only the screen-space visibility taps use this point-border
+                // sampler. The checkerboard's other point sampler clamps.
+                sampler.filter == D3D12_FILTER_MIN_MAG_MIP_POINT.0 as u32
+                    && sampler.sampler.address == [D3D12_TEXTURE_ADDRESS_MODE_BORDER.0 as u32; 3]
+                    && sampler.sampler.comparison == D3D12_COMPARISON_FUNC_NEVER.0 as u32
+            })
+        {
+            sampler.filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT.0 as u32;
+            tracing::info!(register = sampler.register, "metal checkerboard visibility depth filter is linear");
+        }
         let stage_samplers = |v: Visibility| {
             let s = layout.root.for_stage(v).samplers;
             if s.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&s).unwrap_or(0) }

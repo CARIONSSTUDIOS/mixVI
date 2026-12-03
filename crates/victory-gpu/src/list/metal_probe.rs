@@ -900,8 +900,11 @@ impl Recording {
             let address = u64::from(hi) << 32 | u64::from(lo & !0xff);
             if address != 0 {
                 let path = folder.join(format!("bvh-root-slot1-dword{offset}-frame{frame}.bin"));
-                let captured = self.probe_buffer_snapshot(address, 128, path);
-                tracing::info!(frame, offset, address, captured, "metal screen probe BVH header");
+                // Include nodes in the header's page without reading into a
+                // different mapping. The root pointer is stored in the header.
+                let bytes = 0x1_0000 - (address & 0xffff);
+                let captured = self.probe_buffer_snapshot(address, bytes, path);
+                tracing::info!(frame, offset, address, bytes, captured, "metal screen probe BVH root page");
             }
         }
     }

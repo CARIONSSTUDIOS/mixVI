@@ -40,6 +40,16 @@ fn trace_sun(frame: u64) -> bool {
         .is_some_and(|first| (first..=first.saturating_add(24)).contains(&frame))
 }
 
+fn directional_shadow(hash: &str) -> bool {
+    matches!(hash,
+        "e9c39e7efe3c508d" | "43ce3255529b200a" | "c2d3fdeffa839418"
+        | "d50c03da6d935d87" | "881646f629ed5b13" | "b1e1f8b58b12a8bb"
+        | "a96bb7e19625fc8d" | "fb515ca95d694c18" | "1250dc0656b3c091"
+        | "ffd9788ba9fec033" | "7ec122fc9eedf367" | "534b3645dd344ab2"
+        | "813783478ebb80e6"
+    )
+}
+
 fn is_hdr_scene_target(texture: &MetalTexture) -> bool {
     matches!(
         texture.format,
@@ -299,11 +309,18 @@ impl Recording {
     ) {
         self.sun_probe = None;
         self.hdr_compute_probe = None;
+        let frame = crate::frame::current();
+        let directional = sun_probe_on() && directional_shadow(&shader.hash);
+        if directional {
+            static SEEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+            if SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(shader.hash.clone()) {
+                tracing::info!(frame, hash = %shader.hash, "metal directional shadow dispatch bound");
+            }
+        }
         let (skin, post) = (settings(), post_folder());
         if skin.is_none() && post.is_none() {
             return;
         }
-        let frame = crate::frame::current();
         let skin = skin.is_some_and(|(asked, _)| asked.frame() == Some(frame));
         let hdr = trace_hdr(frame);
         let post = post.is_some() && (hdr || post_sample(post_anchor(), frame).is_some());
@@ -332,6 +349,12 @@ impl Recording {
                 continue;
             };
             let actual = shape(&texture);
+            if directional && sun {
+                tracing::info!(frame, hash = %shader.hash, ?actual, handle = texture.handle,
+                    slot = u.slot, offset = u.table_offset_dwords, format = texture.format,
+                    "metal directional shadow UAV");
+                self.probe_hdr_compute(frame, shader, used, (u.slot, u.table_offset_dwords), &texture);
+            }
             if hdr && is_hdr_scene_target(&texture) {
                 tracing::info!(frame, hash = %shader.hash, ?actual, handle = texture.handle,
                     slot = u.slot, offset = u.table_offset_dwords, format = texture.format,
@@ -430,6 +453,7 @@ impl Recording {
             ("5cf00dc39042edaf", (1, 112)) => "shadow-atlas-5cf0",
             ("559d9f0184e15fe3", (1, 96)) => "shadow-atlas-raytrace",
             ("0ea6fac38d096770", (1, 24)) => "shadow-atlas-0ea6",
+            _ if directional_shadow(&shader.hash) && matches!(shape(texture), [1066, 600, 1] | [533, 300, 1]) => "directional-shadow",
             _ => return,
         };
         static CAPTURED: Mutex<BTreeSet<&str>> = Mutex::new(BTreeSet::new());

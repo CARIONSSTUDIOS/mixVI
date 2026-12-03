@@ -128,6 +128,8 @@ The broader trace identified the affected uniform's depth draw. Depth and color 
 
 The follow-up matched both group lists to the same uniform in two frames. One frame selected the same 14 groups in each pass. In the close-up, the color draw selected two sleeve groups that the depth draw omitted. The depth-only comparison tests whether drawing those groups in the depth pass restores the missing coverage.
 
+The depth-only probe drew all 19 groups in one cell frame and one hallway frame. The original group lists already matched in both poses. Bands of light across Lucia's sleeve and arm remained in the captured cell frame. The follow-up records the model and projection matrices and compares projected triangles with the native depth surface.
+
 A test bridge batched single-record indirect commands. Its output matched the existing clamp on three Rosetta hardware checks. In two 110-second gameplay samples the median present gap at the 95th percentile fell from 555 to 397 ms, with higher peak Metal allocation. The scene timings differed, and the same diner dialogue showed stronger facial corruption on the test bridge. This change stayed out of the game build.
 
 The prologue also generated compressed textures whose cached copies lacked their highest-resolution mip levels. With `VICTORY_METAL_SCALED_MIP_COPIES=1` and `VICTORY_METAL_FULL_BAKE_COPIES=1`, a reduced 1024×1024 BC3 destination was rebuilt before the first write. The Metal stream then submitted all 11 levels, and the bounded run reported zero GPU errors. Both switches remain opt-in while the effect on the rendered scene is checked.

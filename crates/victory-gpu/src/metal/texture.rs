@@ -3277,6 +3277,16 @@ impl MetalTexture {
         Some(v)
     }
 
+    /// The texture and subresource range named by a converter heap entry.
+    pub(crate) fn probe_view_key(&self, resource_id: u64) -> Option<ViewKey> {
+        if resource_id == self.resource_id {
+            let slices = if self.kind == kind::THREE { 1 } else { self.depth_or_layers };
+            return Some((self.format, self.kind, self.first_mip(), self.mips, 0, slices, 0));
+        }
+        self.views.read().unwrap_or_else(|e| e.into_inner()).iter()
+            .find_map(|(&key, view)| (view.resource_id == resource_id).then_some(key))
+    }
+
     /// Lazily binds this depth/stencil texture to a shared compute-writable twin
     /// (pooled by `(kind, plane formats, width, height, layers, mips)`) so
     /// compute UAV writes of 16-bit/32-bit depth and 8-bit stencil can be

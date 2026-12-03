@@ -148,7 +148,7 @@ An adjacent-frame diagnostic now switches only the checkerboard generator on the
 
 The generator's input readbacks found a visible four-row lighting step where both depth inputs varied by less than 0.1%. The sharp change first appeared in the generated shadow mask and survived to tiled lighting. See the [test handoff](CONTINUE-WITH-AI.md#packed-shadow-detail-atlas) for the sampled pixels and the native Metal replay settings.
 
-The four-row steps appear in the directly sampled shadow values as well as the reconstructed pixels. A synthetic test on the same 4×8 Metal threadgroup shape verified the lane exchanges under both tested translations. The next lighting comparison can follow the recorded light-list and shadow-map indices through their native bindings.
+The four-row steps appear in the directly sampled shadow values as well as the reconstructed pixels. A synthetic test on the same 4×8 Metal threadgroup shape verified the lane exchanges under both tested translations. The three lights mapped to the captured bands had native Depth16Unorm array views with populated slices. A Rosetta 2 fixture also verified layer selection and comparison direction through Apple's Metal shader converter.
 
 A test bridge batched single-record indirect commands. Its output matched the existing clamp on three Rosetta hardware checks. In two 110-second gameplay samples the median present gap at the 95th percentile fell from 555 to 397 ms, with higher peak Metal allocation. The scene timings differed, and the same diner dialogue showed stronger facial corruption on the test bridge. This change stayed out of the game build.
 

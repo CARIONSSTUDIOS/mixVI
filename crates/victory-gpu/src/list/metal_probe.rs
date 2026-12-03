@@ -819,6 +819,82 @@ impl Recording {
         self.probe_light_buffer(frame, STAGE, (0, 216));
         self.probe_post_constants(frame, "packed-shadow-detail-checkerboard-layout", 1, (0, 1424));
         self.probe_light_buffer(frame, STAGE, (1, 8));
+        self.probe_checkerboard_shadow_maps(frame, folder);
+    }
+
+    fn probe_checkerboard_shadow_maps(&mut self, frame: u64, folder: &std::path::Path) {
+        use crate::metal::texture::kind;
+        static SETTINGS: OnceLock<(bool, Vec<u32>)> = OnceLock::new();
+        let (records, named) = SETTINGS.get_or_init(|| {
+            let value = std::env::var("VICTORY_METAL_TRACE_SHADOW_MAPS").unwrap_or_default();
+            let from_records = value.split(',').any(|part| part.trim() == "records");
+            let indices = value.split(',').filter_map(|part| part.trim().parse().ok()).collect();
+            (from_records, indices)
+        });
+        let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
+        let mut indices = named.clone();
+        if *records
+            && let Some(Root::Table(table)) = self.roots[1].first()
+            && let Some(view) = crate::descriptor::view(*table)
+            && let Some((address, bytes)) = crate::descriptor::host::buffer_range(&view)
+        {
+            const STRIDE: usize = 136;
+            let mut data = vec![0; bytes.min(128 << 10) as usize];
+            if crate::host::read_into(address as *const u8, &mut data) {
+                for (record, words) in data.chunks_exact(STRIDE).enumerate() {
+                    let ty = words[0] & 3;
+                    let offset = match ty {
+                        2 => 4,
+                        3 => 100,
+                        _ => continue,
+                    };
+                    let index = u32::from_le_bytes(words[offset..offset + 4].try_into().unwrap());
+                    tracing::trace!(frame, record, ty, index, "metal checkerboard shadow record on the CPU");
+                    indices.push(index);
+                }
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let mut remaining = 16 << 20;
+        for index in indices {
+            if !seen.insert(index) {
+                continue;
+            }
+            let Some(address) = start.checked_add(u64::from(index) * step).filter(|at| *at < end) else { continue };
+            let title = crate::descriptor::view(address);
+            let Some((_, entry)) = heap.probe_entry(index) else { continue };
+            let texture = heap.tex_at(index).or_else(|| heap.depth_at(index).map(|(texture, _)| texture));
+            let Some(texture) = texture else {
+                tracing::info!(frame, index, ?title, ?entry, "metal checkerboard shadow map has no native texture");
+                continue;
+            };
+            let key = texture.probe_view_key(entry.view);
+            let submitted = texture.twin_newer().map(|state| state.load(Ordering::Relaxed));
+            let pending = self.twin_uses.get(&(Arc::as_ptr(&texture) as usize)).and_then(|use_| use_.last);
+            tracing::info!(frame, index, ?title, ?entry, ?key, extent = ?shape(&texture),
+                format = texture.format, handle = texture.handle, ?submitted, ?pending, "metal checkerboard shadow map");
+            let Some((format, _, level, _, first, slices, _)) = key else { continue };
+            if texture.samples != 1 || !crate::metal::format::has_depth(format) {
+                continue;
+            }
+            let mip = level.saturating_sub(texture.first_mip()).min(texture.mips.saturating_sub(1));
+            let [w, h] = [texture.width, texture.height].map(|size| (size >> mip).max(1));
+            let bytes = (u64::from(w) * 4).next_multiple_of(256) * u64::from(h);
+            if bytes > 8 << 20 {
+                continue;
+            }
+            for slice in first..first + slices {
+                if bytes > remaining {
+                    break;
+                }
+                if let Some(view) = texture.view((format, kind::TWO, level, 1, slice, 1, 0)) {
+                    // Read the sampled backing as it stands, with no twin sync.
+                    let name = format!("shadow-map-index{index}-slice{slice}-frame{frame}");
+                    self.probe_depth_view(texture.clone(), view.handle, (w, h), folder, &name, false);
+                    remaining -= bytes;
+                }
+            }
+        }
     }
 
     fn probe_light_buffer(&mut self, frame: u64, stage: &str, (slot, offset): (u8, u32)) {

@@ -2239,13 +2239,18 @@ impl Recording {
         let Some(shader) = skin_shader(pipeline) else {
             return;
         };
+        if irradiance_probe_on() {
+            static LAST_IRRADIANCE_REQUEST: AtomicU64 = AtomicU64::new(0);
+            if LAST_IRRADIANCE_REQUEST.fetch_max(first_frame, Ordering::AcqRel) < first_frame {
+                self.probe_irradiance(frame, shader);
+            }
+        }
         let packed_shadow = packed_shadow_detail_on();
         let capture_key = if packed_shadow { first_frame } else { 1 };
         static CAPTURED: AtomicU64 = AtomicU64::new(0);
         if CAPTURED.fetch_max(capture_key, Ordering::AcqRel) >= capture_key {
             return;
         }
-        self.probe_irradiance(frame, shader);
         if packed_shadow {
             self.probe_packed_shadow_detail(frame, shader);
         }
@@ -2354,9 +2359,6 @@ impl Recording {
     /// Reads the actual native heap entry for packed indirect lighting and
     /// reports other compatible extents built over the same title memory.
     fn probe_irradiance(&mut self, frame: u64, shader: &crate::pipeline::Shader) {
-        if !irradiance_probe_on() {
-            return;
-        }
         let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
         let Some(reflected) = shader.translated() else { return };
         for u in reflected.used.iter().filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table) {
@@ -2385,10 +2387,14 @@ impl Recording {
             if !(start..end).contains(&at) {
                 continue;
             }
-            let held = heap.tex_at(((at - start) / step) as u32);
+            let index = ((at - start) / step) as u32;
+            let held = heap.tex_at(index);
+            let sampled_view = heap.probe_entry(index).and_then(|(_, entry)| {
+                held.as_ref()?.probe_view_key(entry.view)
+            });
             let backings = crate::metal::texture::irradiance_backings(memory as usize, &desc);
             tracing::info!(frame, hash = %shader.hash, ?binding, memory = memory as usize, w = desc.width, h = desc.height,
-                title_mips = crate::resource::mip_count(&desc), title_format = format,
+                title_mips = crate::resource::mip_count(&desc), title_format = format, ?sampled_view,
                 bound = ?held.as_ref().map(|t| (t.handle, t.mips, t.target)), ?backings,
                 "metal tiled lighting packed indirect light binding");
             let level = view.map_or(0, |words| words[4]);

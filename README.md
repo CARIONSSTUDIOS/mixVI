@@ -76,6 +76,8 @@ The read-only feedback experiment restored more geometry at the gate. One captur
 
 A later replay left CPU-only commits lazy and reduced peak Metal allocation from 13,357 to 12,280 MiB. Metal still ran out of memory during the diner transition. The replay recovered, showed Lucia’s face in the cell and at the gate, and ended on its test timer. Gate captures confirmed the two foreground faces wrote color and depth. Sampled secondary head textures still differed from their backing data, and the guard stayed very dark in the final image.
 
+The native Metal launcher now refreshes the primary and secondary head textures used by the standard and packed head shaders. In the later dayroom capture, all twenty sampled head mips matched their backing data and the run reported zero GPU errors. The guard still rendered too dark. The captured lighting draw read an all-zero indirect-light texture, which is being traced upstream.
+
 A diner capture verified that three packed indirect-light inputs shared their GPU-written textures and contained lighting data. The same frame had a populated local-light tile list. This result applies to the sampled tiled lighting draw.
 
 The prologue also generated compressed textures whose cached copies lacked their highest-resolution mip levels. With `VICTORY_METAL_SCALED_MIP_COPIES=1` and `VICTORY_METAL_FULL_BAKE_COPIES=1`, a reduced 1024×1024 BC3 destination was rebuilt before the first write. The Metal stream then submitted all 11 levels, and the bounded run reported zero GPU errors. Both switches remain opt-in while the effect on the rendered scene is checked.

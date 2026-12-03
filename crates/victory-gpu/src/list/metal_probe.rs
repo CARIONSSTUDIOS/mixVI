@@ -1256,6 +1256,9 @@ impl Recording {
         }
         if hash == "093c64546c55554e" {
             self.probe_packed_clothing_groups(frame, stage, folder);
+            if let Some((_, bytes)) = vertex_data {
+                self.probe_packed_clothing_skin(frame, stage, folder, bytes / 8);
+            }
         }
     }
 
@@ -1284,6 +1287,43 @@ impl Recording {
         let captured = self.probe_buffer_snapshot(address, bytes, path);
         tracing::info!(frame, stage, address, bytes, stride, captured,
             "metal captured packed clothing group indices");
+    }
+
+    fn probe_packed_clothing_skin(&mut self, frame: u64, stage: &str, folder: &std::path::Path, vertices: u64) {
+        let range = |slot: usize, dword: u64| {
+            let Root::Table(table) = *self.roots[0].get(slot)? else { return None };
+            let view = crate::descriptor::view(table.checked_add(dword * 4)?)?;
+            crate::descriptor::host::buffer_range(&view)
+        };
+        let Some((draw, draw_bytes)) = range(1, 0).filter(|&(_, len)| len >= 0x58) else { return };
+        let Some(flags_address) = draw.checked_add(0x54) else { return };
+        let mut flags = [0; 4];
+        if !crate::host::read_into(flags_address as *const u8, &mut flags) {
+            return;
+        }
+        let word = u32::from_le_bytes(flags);
+        // This mesh chooses one of two pre-skin data pools. The low 24 bits
+        // name a 16-byte block and the high bits select the position format.
+        let dword = if word & 0x0300_0000 == 0 { 264 } else { 672 };
+        let offset = u64::from(word & 0x00ff_ffff) << 4;
+        let stride = if word & (1 << 29) != 0 { 12 } else if word & (1 << 28) != 0 { 4 } else { 8 };
+        let source = range(0, dword);
+        let draw_bytes = draw_bytes.min(128);
+        let path = folder.join(format!("packed-{stage}-skin-draw-frame{frame}-n{draw_bytes}.bin"));
+        let header_captured = self.probe_buffer_snapshot(draw, draw_bytes, path);
+        tracing::info!(frame, stage, word = format_args!("{word:#010x}"), dword, offset, stride,
+            ?source, header_captured, "metal probed the packed clothing skin source");
+        let Some((base, view_bytes)) = source else { return };
+        let bytes = 32 + stride * vertices;
+        if offset + bytes > view_bytes {
+            return;
+        }
+        let Some(address) = base.checked_add(offset) else { return };
+        let named = crate::metal::pages::probe_named_pages(address, 8);
+        let path = folder.join(format!("packed-{stage}-skin-source-frame{frame}-stride{stride}-n{bytes}.bin"));
+        let captured = self.probe_buffer_snapshot(address, bytes, path);
+        tracing::info!(frame, stage, address, bytes, stride, named = format_args!("{named:#04x}"), captured,
+            "metal captured packed clothing skin positions");
     }
 
     fn probe_character_mesh_bindings(

@@ -76,6 +76,9 @@ mod interior_dependencies;
 pub const WATCH_SWITCH: &str = "VICTORY_MAPDATA_WATCH";
 /// Samples a single interior slot when its number is supplied.
 pub const INTERIOR_SLOT_SWITCH: &str = "VICTORY_INTERIOR_WATCH_SLOT";
+/// Follows the selected slot's references through the engine's request stages.
+#[cfg(windows)]
+const INTERIOR_LIFECYCLE_SWITCH: &str = "VICTORY_INTERIOR_TRACE_LIFECYCLE";
 
 /// The interiors' per-frame step, `push r15; push r14; push r13; push r12`,
 /// here to tell the build.
@@ -600,22 +603,55 @@ pub fn watch(base: u64, pools: bool, slot: Option<usize>) -> Result<(), &'static
         return Err("not the build it was written for (bytes differ)");
     }
     let base = base as usize;
+    let trace = slot.is_some()
+        && watch_wanted(std::env::var(INTERIOR_LIFECYCLE_SWITCH).ok().as_deref());
     std::thread::Builder::new()
         .name("victory pool watch".into())
         .spawn(move || {
             let mut reader = Reader::default();
             let mut previous = None;
+            let mut previous_lifecycle = interior_dependencies::Lifecycle::default();
+            let mut previous_state = None;
             let mut second = 0u64;
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                second += 1;
+            let (interval, samples_per_second) = if trace { (100, 10) } else { (1000, 1) };
+            for tick in 1u64.. {
+                std::thread::sleep(std::time::Duration::from_millis(interval));
+                let coarse = tick.is_multiple_of(samples_per_second);
                 if let Some(slot) = slot {
-                    let snapshot = interior_dependencies::snapshot(base, slot);
-                    if snapshot != previous {
+                    let sample = interior_dependencies::snapshot(base, slot, trace);
+                    if trace {
+                        let state = sample.as_ref().map(|(snapshot, _)| snapshot.state);
+                        if state != previous_state {
+                            tracing::info!(slot, ?state, "interior lifecycle phase changed");
+                            previous_state = state;
+                        }
+                        if let Some((_, lifecycle)) = sample.as_ref() {
+                            for reference in &lifecycle.references {
+                                let changed = lifecycle.stage_scan_complete != previous_lifecycle.stage_scan_complete
+                                    || !previous_lifecycle.references.contains(reference);
+                                if changed {
+                                    tracing::info!(slot, ?state, ?reference, scan_complete = lifecycle.stage_scan_complete,
+                                        "interior reference lifecycle changed");
+                                }
+                            }
+                        }
+                    }
+                    let (snapshot, lifecycle) = match sample {
+                        Some((snapshot, lifecycle)) => (Some(snapshot), lifecycle),
+                        None => (None, Default::default()),
+                    };
+                    if trace {
+                        previous_lifecycle = lifecycle;
+                    }
+                    if coarse && snapshot != previous {
                         tracing::info!(slot, ?snapshot, "interior dependency state changed");
                         previous = snapshot;
                     }
                 }
+                if !coarse {
+                    continue;
+                }
+                second += 1;
                 if !pools {
                     continue;
                 }

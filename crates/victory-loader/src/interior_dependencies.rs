@@ -34,7 +34,7 @@ fn pointer(base: usize, offset: usize) -> Option<usize> {
 
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Snapshot {
-    state: u8,
+    pub(super) state: u8,
     delay_frames: u8,
     flags: u16,
     wanted_module: u8,
@@ -50,6 +50,48 @@ pub(super) struct Snapshot {
     pending_stores: Vec<(u32, u32)>,
     // Streaming record state and dependent count for each sampled pending object.
     pending_records: Vec<(u32, u8, u16)>,
+}
+
+const TRACE_REFERENCES: usize = 32;
+const TRACE_REQUESTS: usize = 512;
+const OBJECT_MASK: u32 = 0x0fff_ffff;
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Reference {
+    pub(super) index: usize,
+    pub(super) object: u32,
+    pub(super) acknowledged: bool,
+    pub(super) available: Option<bool>,
+    pub(super) record: Option<(u8, u16)>,
+    pub(super) request_stages: u32,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Lifecycle {
+    pub(super) references: Vec<Reference>,
+    pub(super) stage_scan_complete: bool,
+}
+
+impl Lifecycle {
+    fn find_requests(&mut self, engine: usize) {
+        let mut budget = TRACE_REQUESTS;
+        for stage in 0..super::STAGE_COUNT {
+            let Some(mut request) = pointer(engine, super::STAGES + 8 * stage) else { return };
+            while request != 0 {
+                if budget == 0 {
+                    return;
+                }
+                budget -= 1;
+                let Some(node) = bytes::<{ super::REQUEST_NEXT + 8 }>(request, 0) else { return };
+                let object = u32::from_le_bytes(node[..4].try_into().unwrap()) & OBJECT_MASK;
+                for reference in self.references.iter_mut().filter(|r| r.object == object) {
+                    reference.request_stages |= 1 << stage;
+                }
+                request = usize::from_le_bytes(node[super::REQUEST_NEXT..].try_into().unwrap());
+            }
+        }
+        self.stage_scan_complete = true;
+    }
 }
 
 fn stores(image: usize) -> Option<Vec<(u32, usize)>> {
@@ -81,7 +123,7 @@ fn record(engine: usize, object: u32) -> Option<(u8, u16)> {
     copy(pointer(bucket, 0x28)?, &mut rows)?;
     rows.chunks_exact(super::RECORD).find_map(|row| {
         let row = <&[u8; super::RECORD]>::try_from(row).ok()?;
-        let key = u32::from_le_bytes(row[..4].try_into().ok()?) & 0x0fff_ffff;
+        let key = u32::from_le_bytes(row[..4].try_into().ok()?) & OBJECT_MASK;
         (key == object).then(|| {
             (
                 super::state_of(row),
@@ -91,7 +133,7 @@ fn record(engine: usize, object: u32) -> Option<(u8, u16)> {
     })
 }
 
-pub(super) fn snapshot(image: usize, slot: usize) -> Option<Snapshot> {
+pub(super) fn snapshot(image: usize, slot: usize, trace: bool) -> Option<(Snapshot, Lifecycle)> {
     let pool = image + super::INTERIORS as usize;
     let engine = image + super::ENGINE as usize;
     let header = pointer(pool, 0)?;
@@ -114,44 +156,55 @@ pub(super) fn snapshot(image: usize, slot: usize) -> Option<Snapshot> {
         flags: u16::from_le_bytes(bytes(interior, 0xb0)?),
         ..Default::default()
     };
+    let mut lifecycle = Lifecycle::default();
     if !matches!(snap.state, 2 | 3) {
-        return Some(snap);
+        return Some((snap, lifecycle));
     }
     let instance = pointer(interior, 0xc8)?;
     if instance == 0 {
-        return Some(snap);
+        return Some((snap, lifecycle));
     }
     snap.instance_flags = Some(bytes::<1>(instance, 0x3fc)?[0]);
     let list = pointer(instance, 0x1b8)?;
     if list == 0 {
-        return Some(snap);
+        return Some((snap, lifecycle));
     }
     let count = u32::from_le_bytes(bytes(list, 4)?);
     snap.reference_count = Some(count);
     let mut words = vec![0; (count as usize).min(4096) * 4];
     if words.is_empty() {
-        return Some(snap);
+        return Some((snap, lifecycle));
     }
     copy(pointer(list, 8)?, &mut words)?;
     let engine = pointer(engine, 0);
     let available = engine.and_then(|p| pointer(p, 0x16850));
     snap.sampled = words.len() / 4;
-    for raw in words.chunks_exact(4) {
+    for (index, raw) in words.chunks_exact(4).enumerate() {
         let word = u32::from_le_bytes(raw.try_into().unwrap());
-        let object = word & 0x0fff_ffff;
-        if word & 0x1000_0000 == 0 || object == 0x0fff_ffff {
+        let object = word & OBJECT_MASK;
+        if word & 0x1000_0000 == 0 || object == OBJECT_MASK {
             continue;
         }
         snap.valid_references += 1;
-        if word & 0x4000_0000 != 0 {
-            snap.acknowledged += 1;
-        } else if snap.pending.len() < 8 {
+        let acknowledged = word & 0x4000_0000 != 0;
+        snap.acknowledged += usize::from(acknowledged);
+        let pending = !acknowledged && snap.pending.len() < 8;
+        let track = trace && lifecycle.references.len() < TRACE_REFERENCES;
+        if pending || track {
             let bit = available
                 .and_then(|p| bytes(p, (object as usize / 32) * 4))
                 .map(|v| u32::from_le_bytes(v) & (1 << (object % 32)) != 0);
-            snap.pending.push((object, bit));
-            if let Some((state, dependents)) = engine.and_then(|p| record(p, object)) {
-                snap.pending_records.push((object, state, dependents));
+            let record = engine.and_then(|p| record(p, object));
+            if pending {
+                snap.pending.push((object, bit));
+                if let Some((state, dependents)) = record {
+                    snap.pending_records.push((object, state, dependents));
+                }
+            }
+            if track {
+                lifecycle.references.push(Reference {
+                    index, object, acknowledged, available: bit, record, request_stages: 0,
+                });
             }
         }
     }
@@ -167,5 +220,8 @@ pub(super) fn snapshot(image: usize, slot: usize) -> Option<Snapshot> {
             }
         }
     }
-    Some(snap)
+    if !lifecycle.references.is_empty() && let Some(engine) = engine {
+        lifecycle.find_requests(engine);
+    }
+    Some((snap, lifecycle))
 }

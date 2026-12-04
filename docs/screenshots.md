@@ -46,3 +46,14 @@ Game captures are stored on KINGSTON at `/Volumes/KINGSTON/MIXVI-local-diagnosti
 | `diner-window-face-radicle-repeat-142248.jpg` | +88 s | The warmed shader replay shows Lucia's face and gray hoodie beside the window again. |
 
 The entrance captures show different poses and loading times. The replays used the M4's native Metal backend, Rosetta 2, 1066×600 scene rendering and 1920×1080 MetalFX output. The HUD records the instrumented replay at each capture. See the [lighting measurements](../CONTINUE-WITH-AI.md#indirect-light-across-alternating-output-textures) and [scene timing notes](../CONTINUE-WITH-AI.md#scene-transitions-and-individual-frame-timing).
+
+### Prison request timing replay
+
+The original frames are in `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-144243-277981-pppc-restored-resolve-watch-interior-lifecycle/0`.
+
+| Capture | Time | What is visible |
+| --- | ---: | --- |
+| `window-075.jpg` | +75 s | Lucia is wearing the prison uniform in the diner. |
+| `window-086.jpg` | +86 s | The wall beside Lucia is nearly black while her face and the phone reflect bright light. |
+| `window-090.jpg` | +90 s | The waitress lacks facial detail and the tabletop shows harsh highlights. |
+| `window-131.jpg` | +131 s | The prologue title appears while the view is open to the yard. |

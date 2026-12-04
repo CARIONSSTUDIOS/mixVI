@@ -50,7 +50,7 @@ In captured frames with missing shoulders, the upper-back draw received 299 zero
 
 The diner phone can bind a black texture. A separate failure leaves the live app populated and produces near-black emissive output before lighting. The readable close-up selected a high-gain entry of the same blue tint. That entry was absent from the full palette in the reduced-ray replay, which darkened the shot. The preferred `levels` screenshot uses the original ray settings. [Bright and dim palette measurements](CONTINUE-WITH-AI.md#bright-handset-palette-selection)
 
-The diner ceiling fixture is visible in the native Metal captures, while illumination around it still varies. A VIctory-xmem shadow synchronization trial ran with the warmed cache. It left the sampled ceiling dimmer and stays off in ordinary playback. [Ceiling comparison](CONTINUE-WITH-AI.md#diner-ceiling-lighting-and-victory-xmem)
+The diner ceiling fixture is visible in the native Metal captures, while illumination around it still varies. [Ceiling comparison](CONTINUE-WITH-AI.md#diner-ceiling-lighting-and-victory-xmem)
 
 On `main`, six and eight DirectStorage workers reduced the worst measured stall around the prison cut, with walls and bunks appearing later in both trials. The ten-worker profile remains the control for the next streaming fix. [Storage comparison](CONTINUE-WITH-AI.md#storage-concurrency-on-main)
 

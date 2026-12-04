@@ -2841,22 +2841,6 @@ impl Recording {
             let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.compute) else {
                 return true;
             };
-            let isolate_shadow_args = p.stages.first().is_some_and(|(shader, _)| {
-                if !matches!(shader.hash.as_str(),
-                    "0873f80dd84a3c5c" | "e8c962358d862e3f" | "afeea48bbb9913ad"
-                    | "a1b20bc47e3c9597" | "17829ac71aab4e8d")
-                {
-                    return false;
-                }
-                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                *ON.get_or_init(|| {
-                    let on = crate::switch::on("VICTORY_METAL_SHADOW_ARGS_ALONE");
-                    if on {
-                        tracing::info!(hash = %shader.hash, "metal: isolating indirect shadow arguments");
-                    }
-                    on
-                })
-            });
             let trace_capture = if max == 1 {
                 probe::gather_store_capture(p).or_else(|| p.pppc_trace_pipeline()
                     .and_then(|pipeline| probe::pppc_trace_capture().map(|dump| (pipeline, dump))))
@@ -2885,18 +2869,10 @@ impl Recording {
             if let Some((_, dump)) = &trace_capture {
                 self.probe_material_resolve_io(dump, true);
             }
-            // Clamp these records at their dispatch. The title can update them
-            // between dispatches that otherwise share a Metal clamp batch.
-            if isolate_shadow_args {
-                self.current.stream.barrier();
-            }
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
-            if isolate_shadow_args {
-                self.current.stream.barrier();
-            }
             self.probe_sun_indirect(p, records_va, at, stride, max, count_va.zip(counted));
             self.probe_after_dispatch(p, None);
             if let Some((_, dump)) = trace_capture {

@@ -213,6 +213,8 @@ A follow-up matched 331 frames from the native compute passes to tiled lighting.
 
 Two more replays verified that the Gather dispatches covered the scene. A depth capture showed 956 previously lit pixels go to zero during one Gather dispatch while their input depth stayed positive. The shader has a later per-tile rejection branch that can also clear diffuse light. [Tile coverage and depth captures](CONTINUE-WITH-AI.md#final-gather-tile-coverage)
 
+The follow-up found that the per-tile rejection branch was disabled throughout the measured diner dropouts. It matched two other inputs to the screen-space bent-cone and material-mask passes. Both textures still held data when Final Gather lost the lighting. [Rejection mask and lighting inputs](CONTINUE-WITH-AI.md#final-gather-rejection-mask-and-lighting-inputs)
+
 Native Metal captures show that the white diner tabletop has already lost its print in the base-color input to lighting. In a matched close-up, an optional draw-time retry left zero of 210 sampled decal bindings missing, compared with 17 of 200 in the control. The placemats were visible in both runs. The white-tabletop fix remains unverified and the retry stays opt-in. [Tabletop capture and material bindings](CONTINUE-WITH-AI.md#diner-tabletop-material)
 
 A follow-up replay traced several prison lighting bands to the checkerboard shader's screen-space visibility pass. The optional `VICTORY_METAL_SCREEN_SHADOW_LINEAR=1` trial produced fewer sharp steps in the sampled prison view. The captures used different camera angles and bands remained in the diner. Both runs reached the prison at 600p with 1080p MetalFX under Rosetta 2 and reported zero GPU errors.

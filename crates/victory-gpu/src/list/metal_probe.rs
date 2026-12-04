@@ -312,13 +312,17 @@ fn scene_patch_producers(frame: u64) -> Option<&'static ScenePatchSeries> {
     scene_patch_series().filter(|s| (s.first..=s.last).contains(&frame))
 }
 
-fn scene_gather_stage(pipeline: &crate::pipeline::metal::MetalPipeline) -> Option<(u64, &'static str)> {
+fn trace_scene_gather(frame: u64) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_GATHER")) {
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_GATHER"))
+        && scene_patch_producers(frame).is_some()
+}
+
+fn scene_gather_stage(pipeline: &crate::pipeline::metal::MetalPipeline) -> Option<(u64, &'static str)> {
+    let frame = crate::frame::current();
+    if !trace_scene_gather(frame) {
         return None;
     }
-    let frame = crate::frame::current();
-    scene_patch_producers(frame)?;
     let (shader, _) = pipeline.stages.first()?;
     match shader.hash.as_str() {
         FINAL_GATHER_0 => Some((frame, "gather-0-inputs")),
@@ -563,6 +567,7 @@ impl Recording {
         let irradiance = irradiance_probe_on() && settings().and_then(|(at, _)| at.frame())
             .is_some_and(|first| (first..=first.saturating_add(2)).contains(&frame));
         let scene_producers = scene_patch_producers(frame).is_some();
+        let gather = scene_producers && trace_scene_gather(frame);
         if !skin && !post && !sun && !irradiance && !scene_producers {
             return;
         }
@@ -591,6 +596,13 @@ impl Recording {
                     handle = texture.handle, memory = texture.memory, "metal scene patch packed-light writer");
             }
             let actual = shape(&texture);
+            if gather && (scene_gather_tile_target(&texture) || is_hdr_scene_target(&texture)
+                || (gather_scene_format(texture.format) && scene_patch_origin([texture.width, texture.height], [0; 2]).is_some()))
+            {
+                tracing::info!(frame, hash = %shader.hash, slot = u.slot, word = u.table_offset_dwords,
+                    handle = texture.handle, memory = texture.memory, format = texture.format,
+                    ?actual, "metal Final Gather input candidate writer");
+            }
             if skin && is_sun_mask(&texture) && trace_sun_writers(frame) {
                 self.probe_sun_binding(frame, "compute", &shader.hash, u.slot, u.table_offset_dwords, &texture);
             }
@@ -1448,6 +1460,7 @@ impl Recording {
             self.probe_light_buffer(frame, stage, (1, 8));
             self.probe_post_constants(frame, stage, 1, (1, 144));
             self.probe_gather_depth_patch(frame, stage);
+            self.probe_gather_scene_inputs(frame, stage);
             if stage == "gather-0-inputs" {
                 self.probe_gather_radiance(frame);
             }
@@ -1484,11 +1497,7 @@ impl Recording {
                 continue;
             }
             let [w, h, _] = shape(&texture);
-            let origin = match [w, h] {
-                [1066, 600] | [1280, 720] => series.origin,
-                [533, 300] | [640, 360] => [series.origin[0] / 2, series.origin[1] / 2],
-                _ => continue,
-            };
+            let Some(origin) = scene_patch_origin([w, h], series.origin) else { continue };
             let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
             tracing::info!(frame, word, stage, sequence, ?origin, w, h,
                 handle = texture.handle, memory = texture.memory, "metal scene patch indirect-light producer");
@@ -1517,6 +1526,39 @@ impl Recording {
                 self.probe_depth_view_region(texture, view.handle, (w, h), folder, &name, false, Some(series.origin));
             }
             _ => {}
+        }
+    }
+
+    fn probe_gather_scene_inputs(&mut self, frame: u64, stage: &str) {
+        let Some(series) = scene_patch_series() else { return };
+        if let Some(folder) = post_folder()
+            && let Some(Root::Table(table)) = self.roots[1].first()
+            && let Some(view) = crate::descriptor::view(table + 984 * 4)
+            && let crate::descriptor::View::Constant(address, size) = *view
+            && size >= 0x9e0
+            && let Some(start) = address.checked_add(0x9d8)
+        {
+            self.probe_buffer_snapshot(start, 8, folder.join(format!("gather-tile-flags-{stage}-frame{frame}.bin")));
+        }
+        for (slot, word) in [(0, 448), (0, 736), (0, 800), (1, 40)] {
+            let Some((resource, desc)) = self.probe_srv_record(1, (slot, word)) else { continue };
+            let (format, level) = desc.map_or((0, 0), |d| (d[0], d[4]));
+            let Some(texture) = crate::metal::texture::texture_as(resource, format) else { continue };
+            if level >= texture.mips {
+                continue;
+            }
+            let [w, h] = [texture.width, texture.height].map(|n| (n >> level).max(1));
+            tracing::info!(frame, stage, slot, word, level, w, h, format = texture.format,
+                handle = texture.handle, memory = texture.memory, first_mip = texture.first_mip(),
+                title_mips = texture.title_mips(), ?desc, "metal Final Gather sampled input");
+            let name = format!("{stage}-s{slot}-d{word}");
+            if w <= 256 && h <= 256 {
+                self.probe_post_image(frame, "gather-input", &name, texture, level);
+            } else if gather_scene_format(texture.format)
+                && let Some(origin) = scene_patch_origin([w, h], series.origin)
+            {
+                self.probe_scene_patch(frame, &name, texture, level, origin);
+            }
         }
     }
 
@@ -2566,6 +2608,8 @@ impl Recording {
         }
         let sun_checkerboard = matches!(stage, "sun-cascade-checkerboard" | "sun-cascade-checkerboard-pppc");
         let (element, block) = match texture.format {
+            mtl::R8_UINT | mtl::R8_UNORM if stage == "gather-input" => (1, 1),
+            mtl::R16_UNORM | mtl::R16_UINT if stage == "gather-input" => (2, 1),
             mtl::R8_UINT | mtl::R8_UNORM if stage.starts_with("packed-shadow-detail") => (1, 1),
             mtl::R16_UNORM if stage == "packed-shadow-detail-checkerboard-visibility" => (2, 1),
             mtl::R8_UNORM | mtl::R8_UINT if sun_checkerboard => (1, 1),
@@ -3343,6 +3387,24 @@ impl Recording {
             path: folder.join(format!("{name}-w{width}-h{height}-f{format}-row{row}.bin")),
             saved: AtomicBool::new(false), _texture: Some(texture),
         });
+    }
+}
+
+fn scene_gather_tile_target(texture: &MetalTexture) -> bool {
+    texture.kind == crate::metal::texture::kind::TWO && texture.samples == 1
+        && (16..=256).contains(&texture.width) && (16..=256).contains(&texture.height)
+}
+
+fn gather_scene_format(format: u64) -> bool {
+    matches!(format, mtl::RGBA16_FLOAT | mtl::RG11B10_FLOAT | mtl::RGB9E5_FLOAT
+        | mtl::R32_UINT | mtl::RGB10A2_UNORM | mtl::RGBA8_UNORM)
+}
+
+fn scene_patch_origin(size: [u32; 2], origin: [u32; 2]) -> Option<[u32; 2]> {
+    match size {
+        [1066, 600] | [1280, 720] => Some(origin),
+        [533, 300] | [640, 360] => Some(origin.map(|coordinate| coordinate / 2)),
+        _ => None,
     }
 }
 

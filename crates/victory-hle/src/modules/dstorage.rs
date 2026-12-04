@@ -32,6 +32,8 @@ use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing
 use crate::{HleModule, hle_export};
 
 mod read_cache;
+#[cfg(feature = "diagnostics")]
+mod request_trace;
 
 /// The factory interface Grand Theft Auto VI asks for.
 const FACTORY: Guid = Guid::new(
@@ -217,16 +219,6 @@ extern "system" fn create_queue(
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    let name = text(desc.name).unwrap_or_default();
-    tracing::info!(
-        source = desc.source_type,
-        capacity = desc.capacity,
-        priority = desc.priority,
-        name,
-        options = desc.options,
-        iid = iid_text(iid),
-        "dstorage: queue"
-    );
     let Some(scheduler) = scheduler() else {
         return E_OUTOFMEMORY;
     };
@@ -237,6 +229,16 @@ extern "system" fn create_queue(
     lane.auto_submit = auto_submits(options_on(), desc.options);
     lanes.lanes.insert(id, lane);
     drop(lanes);
+    tracing::info!(
+        queue = id,
+        source = desc.source_type,
+        capacity = desc.capacity,
+        priority = desc.priority,
+        name = text(desc.name).unwrap_or_default(),
+        options = desc.options,
+        iid = iid_text(iid),
+        "dstorage: queue"
+    );
     put(
         out,
         Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id }),
@@ -433,8 +435,10 @@ struct Lane {
     overtaken: bool,
     /// Submitted, by sequence number: reads not started, status entries
     /// not written, reads running, and failures not yet reported.
-    reads: BTreeMap<u64, Request>,
+    reads: BTreeMap<u64, QueuedRead>,
     statuses: BTreeMap<u64, Status>,
+    #[cfg(feature = "diagnostics")]
+    previous_status: Option<u64>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
@@ -454,6 +458,8 @@ struct Job {
     seq: u64,
     request: Request,
     staging: u64,
+    #[cfg(feature = "diagnostics")]
+    timing: Option<request_trace::Timing>,
 }
 
 // SAFETY: as for `Lane`.
@@ -530,7 +536,15 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         let started = std::time::Instant::now();
-        let result = execute(&job.request);
+        #[cfg(feature = "diagnostics")]
+        let mut file_timing = None;
+        let result = execute(
+            &job.request,
+            #[cfg(feature = "diagnostics")]
+            job.timing.is_some().then_some(&mut file_timing),
+        );
+        #[cfg(feature = "diagnostics")]
+        request_trace::read_finished(&job, started, std::time::Instant::now(), file_timing, result);
         lanes = scheduler.lock();
         lanes.finish(&job, result);
         lanes.count(&job, started);
@@ -597,7 +611,8 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let (&seq, &request) = lane.reads.first_key_value()?;
+        let (&seq, &queued) = lane.reads.first_key_value()?;
+        let request = queued.request;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
@@ -617,6 +632,8 @@ impl Lanes {
             seq,
             request,
             staging,
+            #[cfg(feature = "diagnostics")]
+            timing: queued.timing,
         })
     }
 
@@ -627,7 +644,7 @@ impl Lanes {
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
-            lane.flush();
+            lane.flush(job.lane);
         }
     }
 
@@ -689,7 +706,7 @@ impl Lanes {
         for (seq, command) in commands {
             let hold = !explicit
                 && match &command {
-                    Command::Read(r) => r.options & PAGE_DESTINATION != 0,
+                    Command::Read(r) => r.request.options & PAGE_DESTINATION != 0,
                     Command::Status(_) if ordered => lane
                         .held
                         .iter()
@@ -709,14 +726,14 @@ impl Lanes {
                     if lane.held.iter().any(|(_, c)| matches!(c, Command::Read(_))) {
                         lane.overtaken = true;
                     }
-                    lane.reads.insert(seq, request);
+                    lane.reads.insert(seq, request.submitted());
                 }
                 Command::Status(status) => {
-                    lane.statuses.insert(seq, status);
+                    lane.statuses.insert(seq, status.submitted());
                 }
             }
         }
-        lane.flush();
+        lane.flush(id);
     }
 }
 
@@ -731,6 +748,8 @@ impl Lane {
             overtaken: false,
             reads: BTreeMap::new(),
             statuses: BTreeMap::new(),
+            #[cfg(feature = "diagnostics")]
+            previous_status: None,
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
             closed: false,
@@ -748,7 +767,7 @@ impl Lane {
     }
 
     /// Writes the status entries whose earlier reads have all finished.
-    fn flush(&mut self) {
+    fn flush(&mut self, _queue: u64) {
         while let Some((&seq, _)) = self.statuses.first_key_value() {
             // mac: held reads numbered before the entry (only with
             // `Lanes::ordered`; else held reads have no number yet, and the
@@ -776,6 +795,11 @@ impl Lane {
             status
                 .entry()
                 .store(first.unwrap_or(S_OK), Ordering::Release);
+            #[cfg(feature = "diagnostics")]
+            if let Some(timing) = status.timing {
+                let previous = self.previous_status.replace(seq);
+                request_trace::status_published(_queue, seq, previous, timing);
+            }
         }
     }
 }
@@ -849,18 +873,51 @@ const PAGE_DESTINATION: u64 = 1 << 21;
 const MEMORY_SOURCE: u64 = 1 << 22;
 // Bits 5-20 select a further transform, bit 23 a source in physical pages;
 // Grand Theft Auto VI's packages need neither, so requests with them fail.
+const SUPPORTED_OPTIONS: u64 = ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE;
 
 const PAGE: usize = 64 * 1024;
 
 enum Command {
-    Read(Request),
+    Read(QueuedRead),
     Status(Status),
+}
+
+#[derive(Clone, Copy)]
+struct QueuedRead {
+    request: Request,
+    #[cfg(feature = "diagnostics")]
+    timing: Option<request_trace::Timing>,
+}
+
+impl QueuedRead {
+    fn new(request: Request) -> Self {
+        Self {
+            request,
+            #[cfg(feature = "diagnostics")]
+            timing: request_trace::Timing::read(&request),
+        }
+    }
+
+    fn submitted(self) -> Self {
+        #[cfg(feature = "diagnostics")]
+        {
+            let mut submitted = self;
+            if let Some(timing) = &mut submitted.timing {
+                timing.mark_submitted();
+            }
+            submitted
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        self
+    }
 }
 
 /// A status entry to write, holding a reference on its array.
 struct Status {
     array: Array,
     index: u32,
+    #[cfg(feature = "diagnostics")]
+    timing: Option<request_trace::Timing>,
 }
 
 impl Drop for Status {
@@ -870,6 +927,28 @@ impl Drop for Status {
 }
 
 impl Status {
+    fn new(array: Array, index: u32) -> Self {
+        Self {
+            array,
+            index,
+            #[cfg(feature = "diagnostics")]
+            timing: request_trace::Timing::status(),
+        }
+    }
+
+    fn submitted(self) -> Self {
+        #[cfg(feature = "diagnostics")]
+        {
+            let mut submitted = self;
+            if let Some(timing) = &mut submitted.timing {
+                timing.mark_submitted();
+            }
+            submitted
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        self
+    }
+
     fn entry(&self) -> &AtomicI32 {
         // SAFETY: we hold a reference; the index was checked when enqueued.
         &unsafe { &*self.array }.state.entries[self.index as usize]
@@ -881,7 +960,7 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
-    queue(this, Command::Read(request));
+    queue(this, Command::Read(QueuedRead::new(request)));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -895,7 +974,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     };
     entry.store(E_PENDING, Ordering::Release);
     add_ref_instance(array);
-    queue(this, Command::Status(Status { array, index }));
+    queue(this, Command::Status(Status::new(array, index)));
 }
 
 /// Adds a command to the queue; blocks while the queue is full, and
@@ -992,7 +1071,10 @@ extern "system" fn close(this: QueueRef) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+fn execute(
+    request: &Request,
+    #[cfg(feature = "diagnostics")] file_timing: Option<&mut Option<request_trace::FileTiming>>,
+) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1008,7 +1090,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         );
         hr
     };
-    if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {
+    if options & !SUPPORTED_OPTIONS != 0 {
         return Err(fail(E_NOTIMPL, "unsupported options"));
     }
     if request.source.is_null() || request.destination.is_null() {
@@ -1021,15 +1103,24 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
+        return into_destination(request, size, |out| {
+            read_into(
+                request, out,
+                #[cfg(feature = "diagnostics")]
+                file_timing,
+            ).map(|()| size)
+        }).map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 {
         Some(bcpack_tables()?)
     } else {
         None
     };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    let source = read_source(
+        request,
+        #[cfg(feature = "diagnostics")]
+        file_timing,
+    ).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
@@ -1109,7 +1200,10 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source(
+    request: &Request,
+    #[cfg(feature = "diagnostics")] file_timing: Option<&mut Option<request_trace::FileTiming>>,
+) -> Result<Cow<'static, [u8]>, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
@@ -1117,7 +1211,11 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         return Ok(Cow::Borrowed(bytes));
     }
     let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
+    read_into(
+        request, &mut bytes,
+        #[cfg(feature = "diagnostics")]
+        file_timing,
+    )?;
     Ok(Cow::Owned(bytes))
 }
 
@@ -1138,7 +1236,11 @@ fn read_file(file: &std::fs::File, offset: u64, out: &mut [u8], done: &mut usize
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
-fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+fn read_into(
+    request: &Request,
+    out: &mut [u8],
+    #[cfg(feature = "diagnostics")] file_timing: Option<&mut Option<request_trace::FileTiming>>,
+) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe {
@@ -1170,6 +1272,10 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     };
     let elapsed = started.elapsed();
     READING.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    if let Some(timing) = file_timing {
+        *timing = Some(request_trace::FileTiming { elapsed, cached });
+    }
     #[cfg(feature = "diagnostics")]
     {
         use std::time::Duration;
@@ -1600,7 +1706,7 @@ mod tests {
         let mut r = request(options, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
-        lane.unsubmitted.push(Command::Read(r));
+        lane.unsubmitted.push(Command::Read(QueuedRead::new(r)));
     }
 
     #[test]
@@ -1656,7 +1762,7 @@ mod tests {
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
-            Command::Status(Status { array, index })
+            Command::Status(Status::new(array, index))
         };
         read(&mut l, 0, 0, 16);
         read(&mut l, 0, 0, 16);
@@ -1886,7 +1992,7 @@ mod tests {
         read(&mut l, 0, PAGE_DESTINATION, 16);
         read(&mut l, 0, 0, 16);
         add_ref_instance(array);
-        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status { array, index: 0 }));
+        l.lanes.get_mut(&0).unwrap().unsubmitted.push(Command::Status(Status::new(array, 0)));
         l.submit_as(0, false);
         // Only the plain read starts; the status waits behind the held one.
         let plain = l.start().unwrap();
@@ -1919,7 +2025,7 @@ mod tests {
             add_ref_instance(array);
             // SAFETY: an array we created.
             unsafe { (*array).state.entries[index as usize].store(E_PENDING, Ordering::Release) };
-            Command::Status(Status { array, index })
+            Command::Status(Status::new(array, index))
         };
         let results = || (result(array.cast(), 0), result(array.cast(), 1));
         let mut started = Vec::new();

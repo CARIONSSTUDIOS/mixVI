@@ -297,7 +297,7 @@ pub(super) struct TargetDump {
 
 #[derive(Clone, Copy)]
 enum DrawSample {
-    CharacterRows(u32),
+    CharacterRows { sequence: u32, packed_inputs: bool },
     ColorPatch { origin: [u32; 2], buffer: u64, sequence: u32 },
     ScenePatch([u32; 2]),
 }
@@ -2594,8 +2594,17 @@ impl Recording {
         count: Option<(u64, (u64, u64))>,
         mesh: bool,
     ) {
-        let Some(mark) = self.post_probe.as_ref().filter(|p| character_geometry(p.stage)) else { return };
-        let (frame, stage) = (mark.frame, mark.stage);
+        let Some(mark) = self.post_probe.as_ref() else { return };
+        let row_stage = match mark.sample {
+            Some(DrawSample::CharacterRows { sequence, packed_inputs: true }) if mesh => {
+                Some(format!("clothing-row-{sequence}-geometry"))
+            }
+            _ => None,
+        };
+        if !character_geometry(mark.stage) && row_stage.is_none() {
+            return;
+        }
+        let (frame, stage) = (mark.frame, row_stage.as_deref().unwrap_or(mark.stage));
         self.end_pass();
         self.probe_indirect_arguments(frame, stage, records_address, records, stride, max, count);
         static CLAMPED: OnceLock<bool> = OnceLock::new();
@@ -2862,11 +2871,17 @@ impl Recording {
                 draws.1
             };
             if sequence <= 256 {
-                let mark = PostDraw { frame, stage: "character-rows", target, level: 0, sample: Some(DrawSample::CharacterRows(sequence)) };
                 let indices = self.packed_clothing_views().map(|views| (views.indices, views.index_bytes));
+                let packed_inputs = pipeline.mesh && indices.is_some_and(|(_, bytes)| character_row_input_size(bytes));
+                let mark = PostDraw { frame, stage: "character-rows", target, level: 0,
+                    sample: Some(DrawSample::CharacterRows { sequence, packed_inputs }) };
                 tracing::info!(frame, sequence, pixel = %shader.hash, kind = layout.kind, ?indices,
                     width, height, "metal sampled character color rows");
                 self.end_pass();
+                if packed_inputs {
+                    let stage = format!("clothing-row-{sequence}-geometry");
+                    self.probe_packed_clothing_buffers(pipeline, frame, &stage, folder);
+                }
                 self.probe_character_rows(&mark, sequence, "before");
                 return Some(mark);
             }
@@ -3476,7 +3491,7 @@ impl Recording {
             return;
         };
         match mark.sample {
-            Some(DrawSample::CharacterRows(sequence)) => {
+            Some(DrawSample::CharacterRows { sequence, .. }) => {
                 self.probe_character_rows(&mark, sequence, "after");
                 return;
             }
@@ -4359,6 +4374,14 @@ fn clothing_geometry_names(hash: &str) -> Option<&'static [&'static str]> {
 fn packed_clothing_probe_index_bytes() -> Option<u64> {
     static BYTES: OnceLock<Option<u64>> = OnceLock::new();
     *BYTES.get_or_init(|| std::env::var("VICTORY_METAL_TRACE_PACKED_CLOTHING_INDEX_BYTES").ok()?.parse().ok())
+}
+
+fn character_row_input_size(bytes: u64) -> bool {
+    static SIZES: OnceLock<Vec<u64>> = OnceLock::new();
+    SIZES.get_or_init(|| {
+        std::env::var("VICTORY_METAL_TRACE_CHARACTER_ROW_INPUTS_BYTES").unwrap_or_default()
+            .split(',').filter_map(|size| size.trim().parse().ok()).collect()
+    }).contains(&bytes)
 }
 
 fn clothing_geometry_on() -> bool {

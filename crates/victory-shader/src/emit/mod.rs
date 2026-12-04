@@ -772,6 +772,13 @@ pub enum PhoneEmissiveProbe {
     VertexTint,
     Facing,
     LateTerms,
+    LateInputs,
+}
+
+impl PhoneEmissiveProbe {
+    pub fn writes_base_color(self) -> bool {
+        matches!(self, Self::LateTerms | Self::LateInputs)
+    }
 }
 
 /// `RootType::Other` code of a user-data dword the host fills at a dispatch

@@ -3780,8 +3780,7 @@ impl Recording {
             }
             drop(sources);
             self.end_pass();
-            if crate::shader_cache::phone_emissive_probe_for(&shader.hash)
-                == victory_shader::emit::PhoneEmissiveProbe::LateTerms
+            if crate::shader_cache::phone_emissive_probe_for(&shader.hash).writes_base_color()
                 && let Some((_, _, _, _, format)) = self.colors.first().and_then(Option::as_ref)
                     .and_then(|target| super::attachment(target, false))
             {

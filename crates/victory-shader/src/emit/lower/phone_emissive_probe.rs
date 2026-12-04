@@ -37,7 +37,11 @@ impl Lower<'_> {
                         self.phone_emissive_capture.gain = inst.read(Reg::V(21)).and_then(|value| self.float_of(value).ok());
                     }
                 }
-                (PhoneEmissiveProbe::LateTerms, _, _) => self.probe_phone_late_terms(inst, name),
+                (mode, 0x1224, "v_fmac_f32") if mode.writes_base_color() => {
+                    self.phone_emissive_capture.gain = inst.write(Reg::V(32)).and_then(|v| self.float_of(v).ok());
+                }
+                (PhoneEmissiveProbe::LateTerms, _, "v_mul_legacy_f32") => self.probe_phone_late_terms(inst),
+                (PhoneEmissiveProbe::LateInputs, _, _) => self.probe_phone_late_inputs(inst, name),
                 (_, 0x8e4, "v_mul_legacy_f32") => {
                     self.phone_emissive_capture.gain = inst.read(Reg::V(21)).and_then(|value| self.float_of(value).ok());
                 }
@@ -73,15 +77,7 @@ impl Lower<'_> {
         }
     }
 
-    fn probe_phone_late_terms(&mut self, inst: &Inst, name: &str) {
-        // The emissive RGB reaches the luminance calculation before export scaling.
-        if inst.machine.offset == 0x1224 && name == "v_fmac_f32" {
-            self.phone_emissive_capture.gain = inst.write(Reg::V(32)).and_then(|v| self.float_of(v).ok());
-            return;
-        }
-        if name != "v_mul_legacy_f32" {
-            return;
-        }
+    fn probe_phone_late_terms(&mut self, inst: &Inst) {
         let (channel, register, first) = match inst.machine.offset {
             0xd58 => (0, 32, true),
             0xd5c => (1, 31, true),
@@ -97,6 +93,17 @@ impl Lower<'_> {
         } else if let Some(first) = self.phone_emissive_capture.late_first[channel] {
             self.phone_emissive_capture.rgb[channel] = Some(self.s.m.bin(self.cur, Bin::Mul, first, term));
         }
+    }
+
+    fn probe_phone_late_inputs(&mut self, inst: &Inst, name: &str) {
+        // Split the per-instance intensity and the two red-channel terms.
+        let (channel, value) = match (inst.machine.offset, name) {
+            (0xd4, "buffer_load_dword") => (0, inst.write(Reg::V(5))),
+            (0xd58, "v_mul_legacy_f32") => (1, inst.read(Reg::V(32))),
+            (0xe30, "v_mul_legacy_f32") => (2, inst.read(Reg::V(44))),
+            _ => return,
+        };
+        self.phone_emissive_capture.rgb[channel] = value.and_then(|v| self.float_of(v).ok());
     }
 
     fn encode_phone_term(&mut self, value: V) -> V {
@@ -132,7 +139,7 @@ impl Lower<'_> {
     }
 
     pub(super) fn phone_probe_export(&mut self, export: &Export) -> Result<Option<[V; 4]>, Why> {
-        let late = self.x.mac.phone_emissive_probe == PhoneEmissiveProbe::LateTerms;
+        let late = self.x.mac.phone_emissive_probe.writes_base_color();
         if !self.s.pixel || self.x.mac.phone_emissive_probe == PhoneEmissiveProbe::Off
             || export.target != Target::Color(if late { 0 } else { 5 })
         {

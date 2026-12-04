@@ -1591,6 +1591,12 @@ impl Recording {
         if offset + bytes > size {
             return;
         }
+        static BOUNDARY_ONLY: OnceLock<bool> = OnceLock::new();
+        if *BOUNDARY_ONLY.get_or_init(|| crate::switch::on("VICTORY_METAL_PROBE_PRESKIN_BOUNDARY")) {
+            self.current.stream.compute_boundary();
+            tracing::info!(frame, hash, base, offset, "metal pre-skin producer compute boundary");
+            return;
+        }
         let Some(address) = base.checked_add(offset) else { return };
         let capture = format!("preskin-producer-frame{frame}-pool{base}-offset{offset}");
         let captured = self.probe_buffer_snapshot(address, bytes, folder.join(format!("{capture}-output.bin")));

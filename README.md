@@ -46,6 +46,8 @@ The latest DirectStorage trace found that slow prison asset reads spent a median
 
 The M4 profile reaches the diner and prison scenes through native Metal under Rosetta 2. The diner cast and props have rendered in recorded replays. Facial detail, the phone, prison geometry, and frame pacing have varied across runs. The opening remains under verification. [Handoff and measurements](CONTINUE-WITH-AI.md) · [Screenshot index](docs/screenshots.md)
 
+In captured frames with missing shoulders, the upper-back draw received 299 zeroed positions. A diagnostic Metal compute boundary after the skinning dispatch kept all 299 positions valid in three sampled draws. This has only been tested on marked frames, and playback still uses the existing settings. [Prison garment captures](CONTINUE-WITH-AI.md#prison-hair-shoulders-and-late-interior)
+
 On `main`, six and eight DirectStorage workers reduced the worst measured stall around the prison cut, with walls and bunks appearing later in both trials. The ten-worker profile remains the control for the next streaming fix. [Storage comparison](CONTINUE-WITH-AI.md#storage-concurrency-on-main)
 
 ## Run the measured MIXVI profile

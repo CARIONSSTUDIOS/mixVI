@@ -90,3 +90,7 @@ Original frames are in `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-cur
 | `window-178.jpg` | +178 s | The uniform still has openings after the camera turns toward the bunk. |
 
 The producer readback replay used `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-152150-376573-pppc-control-storage-10/0`. `window-172.jpg` shows continuous shoulders beside the prison window. `window-178.jpg` shows both sleeves after the turn toward the bunk.
+
+The replay without producer readbacks used `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-152557-480302-pppc-control-storage-10/0`. `window-143.jpg` shows the back of the orange uniform. In `window-172.jpg` and `window-178.jpg` most of the uniform is missing behind the ponytail.
+
+The compute boundary replay used `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-153012-747167-pppc-control-storage-10/0`. `window-172.jpg` shows the full back of the uniform, and `window-178.jpg` shows both shoulders after the camera turns.

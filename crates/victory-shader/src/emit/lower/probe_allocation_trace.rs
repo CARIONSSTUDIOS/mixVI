@@ -81,6 +81,7 @@ impl Lower<'_> {
             ProbeMaterialTrace::Standard => (0x34b0, 0x34bc, 0x3524, 0x3544, V(23)),
             ProbeMaterialTrace::Dirt => (0x39c8, 0x39d4, 0x3a3c, 0x3a5c, V(23)),
             ProbeMaterialTrace::TwoLayer => (0x49a0, 0x49ac, 0x4a14, 0x4a34, V(8)),
+            ProbeMaterialTrace::StandardHits => return self.trace_probe_material_hits(inst, b, i),
         };
         let site = inst.machine.offset;
         if site != 0x00d0 && site != gate && site != id_min && site != count_add {
@@ -114,6 +115,28 @@ impl Lower<'_> {
             [probe, operand, zero, zero, zero]
         };
         self.trace_shadow_words(site, thread, words, guard);
+    }
+
+    fn trace_probe_material_hits(&mut self, inst: &Inst, b: usize, i: usize) {
+        use Reg::{S, V};
+        let site = inst.machine.offset;
+        // Trace each operand near its use to avoid extending its lifetime
+        // across the material shader's register-intensive shading work.
+        let (first, second) = match site {
+            0x0994 => ((site, V(3), false), Some((site, V(2), true))),
+            0x1ad0 => ((site, V(8), false), Some((site, V(8), true))),
+            0x2710 => ((site, V(8), false), Some((site, V(17), true))),
+            0x28d0 => ((site, V(9), false), None),
+            0x34b0 => ((site, V(12), false), Some((0x34bc, S(7), false))),
+            _ => return,
+        };
+        let field = |lower: &mut Self, (at, reg, written)| lower.probe_allocation_value(at, reg, written);
+        let Some(thread) = self.probe_allocation_value(0x0034, V(7), true) else { return };
+        let Some(first) = field(self, first) else { return };
+        let zero = self.s.m.i32(0);
+        let Some(second) = second.map_or(Some(zero), |register| field(self, register)) else { return };
+        let Ok(guard) = self.guard(b, i) else { return };
+        self.trace_shadow_words(site, thread, [first, second, zero, zero, zero], guard);
     }
 
     fn probe_allocation_value(&mut self, site: usize, reg: Reg, written: bool) -> Option<V> {

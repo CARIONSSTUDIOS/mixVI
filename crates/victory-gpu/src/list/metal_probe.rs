@@ -565,13 +565,18 @@ pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static
     let trace = pipeline.gather_store_pipeline()?;
     let (shader, _) = pipeline.stages.first()?;
     let frame = crate::frame::current();
-    if probe_material_trace(&shader.hash).is_some() {
+    if let Some((_, mode)) = probe_material_trace(&shader.hash) {
         if !trace_scene_gather(frame) || !gather_atlas_frame(frame) {
             return None;
         }
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let name = format!("probe-material-{}-seq{seq}", shader.hash);
+        let prefix = if mode == victory_shader::emit::ProbeMaterialTrace::StandardHits {
+            "probe-material-hits"
+        } else {
+            "probe-material"
+        };
+        let name = format!("{prefix}-{}-seq{seq}", shader.hash);
         let dump = compute_trace_dump(post_folder()?, &name, frame, victory_shader::emit::PROBE_MATERIAL_TRACE_RECORDS)?;
         return Some((trace, dump));
     }
@@ -1352,11 +1357,12 @@ impl Recording {
         let Some(Root::Table(table)) = self.roots[1].get(usize::from(slot)) else { return };
         let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { return };
         let Some((address, bytes, stride)) = crate::descriptor::host::view_layout(&view) else { return };
+        let material_table = (slot, offset) == (0, 16) && stage.starts_with("probe-material-hits-");
         if (gather_buffer_writers_on() || ray_dispatch_trace_on())
-            && matches!((stage, slot, offset),
+            && (material_table || matches!((stage, slot, offset),
                 ("gather-1-inputs", 0, 264 | 280) | ("gather-inject-rays", 1, 32 | 40)
                 | ("ray-miss-identity" | "ray-miss-grid", 0, 400)
-                | ("probe-grid-update-before", 0, 40))
+                | ("probe-grid-update-before", 0, 40)))
             && let Some(end) = address.checked_add(bytes)
         {
             GATHER_BUFFER_RANGES.lock().unwrap_or_else(|e| e.into_inner()).insert((address, end), (slot, offset));
@@ -1383,12 +1389,20 @@ impl Recording {
             ("probe-allocation-registered" | "probe-grid-update-before" | "probe-grid-update-after", _, _) => 768 << 10,
             ("probe-geometry-before" | "probe-geometry-after", 1, 48) => 768 << 10,
             (stage, 1, 96) if stage.starts_with("probe-material-") => 2 << 20,
+            (stage, 1, 48) | (stage, 0, 16) if stage.starts_with("probe-material-hits-") => 2 << 20,
             (stage, 1, _) if stage.starts_with("ray-dispatch-") => 2 << 20,
             (stage, 1, 16) if stage.starts_with("gather-prefilter-") => 256 << 10,
             _ => 128 << 10,
         };
         let len = bytes.min(cap);
         let path = folder.join(format!("buffer-{stage}-slot{slot}-dword{offset}-frame{frame}.bin"));
+        if material_table && gather_buffer_writers_on() {
+            let mut data = vec![0; len as usize];
+            if crate::host::read_into(address as *const u8, &mut data) {
+                let cpu = folder.join(format!("cpu-{stage}-slot{slot}-dword{offset}-frame{frame}.bin"));
+                let _ = std::fs::write(cpu, data);
+            }
+        }
         if self.probe_buffer_snapshot(address, len, path) {
             tracing::info!(frame, stage, slot, offset, address, bytes, stride, "metal light probe buffer");
         }
@@ -1428,7 +1442,7 @@ impl Recording {
         }
     }
 
-    fn probe_ray_grid_writes(&mut self, pipeline: &MetalPipeline) {
+    fn probe_watched_ray_buffer_writes(&mut self, pipeline: &MetalPipeline) {
         let frame = crate::frame::current();
         if !gather_buffer_writers_on() || !trace_scene_gather(frame) || !gather_atlas_frame(frame) {
             return;
@@ -1436,12 +1450,18 @@ impl Recording {
         let Some(folder) = post_folder() else { return };
         let Some((shader, _)) = pipeline.stages.first() else { return };
         let Some(translated) = shader.translated() else { return };
-        let grids = {
+        let watched = {
             let ranges = GATHER_BUFFER_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().filter_map(|(&range, &binding)| (binding == (0, 400)).then_some(range))
-                .collect::<Vec<_>>()
+            ranges.iter().filter_map(|(&range, &binding)| {
+                let kind = match binding {
+                    (0, 400) => "ray-miss-grid",
+                    (0, 16) => "probe-material-table",
+                    _ => return None,
+                };
+                Some((range, kind))
+            }).collect::<Vec<_>>()
         };
-        for (start, end) in grids {
+        for ((start, end), kind) in watched {
             let overlaps = translated.used.iter().filter(|used| used.kind == ResourceType::Uav)
                 .filter_map(|used| self.compute_buffer_binding(used))
                 .any(|(address, bytes)| address < end && start < address.saturating_add(bytes.unwrap_or(1)));
@@ -1451,9 +1471,13 @@ impl Recording {
             static SEQUENCE: AtomicU64 = AtomicU64::new(0);
             let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
             let len = (end - start).min(2 << 20);
-            let name = format!("ray-miss-grid-write-{}-seq{seq}-frame{frame}.bin", shader.hash);
+            let name = format!("{kind}-write-{}-seq{seq}-frame{frame}.bin", shader.hash);
             if self.probe_buffer_snapshot(start, len, folder.join(name)) {
-                tracing::info!(frame, %shader.hash, address = start, len, seq, "metal ray miss grid candidate writer");
+                if kind == "ray-miss-grid" {
+                    tracing::info!(frame, %shader.hash, address = start, len, seq, "metal ray miss grid candidate writer");
+                } else {
+                    tracing::info!(frame, %shader.hash, address = start, len, seq, "metal probe material table candidate writer");
+                }
             }
         }
     }
@@ -1503,6 +1527,15 @@ impl Recording {
             return;
         }
         let frame = crate::frame::current();
+        if name.starts_with("probe-material-hits-") {
+            if before {
+                let stage = format!("{name}-before");
+                for binding in [(1, 48), (0, 16)] {
+                    self.probe_light_buffer(frame, &stage, binding);
+                }
+            }
+            return;
+        }
         let (suffix, bindings): (&str, &[u32]) = if before {
             ("before", &[0, 56, 72, 88, 96, 136, 152])
         } else {
@@ -1540,16 +1573,25 @@ impl Recording {
         }
     }
 
-    pub(super) fn probe_previous_grid_copy(&self, dst: u64, src: u64, bytes: u64) {
+    pub(super) fn probe_watched_ray_buffer_copy(&self, dst: u64, src: u64, bytes: u64) {
         let frame = crate::frame::current();
-        if !probe_allocation_trace_on() || !gather_buffer_writers_on() || !trace_scene_gather(frame) {
+        if !gather_buffer_writers_on() || !trace_scene_gather(frame) {
             return;
         }
         let ranges = GATHER_BUFFER_RANGES.lock().unwrap_or_else(|e| e.into_inner());
         for (&(start, end), &binding) in ranges.iter() {
-            if binding == (0, 40) && dst < end && start < dst.saturating_add(bytes) {
-                tracing::info!(frame, dst, src, bytes, grid_address = start, grid_bytes = end - start,
-                    "metal previous probe grid copy");
+            if dst < end && start < dst.saturating_add(bytes) {
+                match binding {
+                    (0, 40) if probe_allocation_trace_on() => {
+                        tracing::info!(frame, dst, src, bytes, grid_address = start, grid_bytes = end - start,
+                            "metal previous probe grid copy");
+                    }
+                    (0, 16) => {
+                        tracing::info!(frame, dst, src, bytes, table_address = start, table_bytes = end - start,
+                            "metal probe material table copy");
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -1830,7 +1872,7 @@ impl Recording {
         groups: Option<[u32; 3]>,
     ) {
         self.probe_ray_dispatch_buffers(pipeline, false, groups);
-        self.probe_ray_grid_writes(pipeline);
+        self.probe_watched_ray_buffer_writes(pipeline);
         self.probe_allocation_buffers(pipeline, false);
         self.probe_geometry_buffers(pipeline, false);
         self.probe_gather_buffer_stage(pipeline, "after");

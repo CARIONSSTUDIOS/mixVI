@@ -740,6 +740,7 @@ pub enum ProbeMaterialTrace {
     Standard,
     Dirt,
     TwoLayer,
+    StandardHits,
 }
 
 /// The PPPC checkerboard diagnostics to record for a requested dispatch.

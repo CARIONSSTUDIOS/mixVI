@@ -184,17 +184,20 @@ pub(crate) fn probe_geometry_trace_on() -> bool {
 }
 
 pub(crate) fn probe_material_trace(hash: &str) -> Option<(usize, victory_shader::emit::ProbeMaterialTrace)> {
-    use victory_shader::emit::ProbeMaterialTrace::{Dirt, Standard, TwoLayer};
-    static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_METAL_SCENE_PATCH_PROBE_MATERIAL")
-    }) {
-        return None;
+    use victory_shader::emit::ProbeMaterialTrace::{Dirt, Standard, StandardHits, TwoLayer};
+    static MODES: OnceLock<(bool, bool)> = OnceLock::new();
+    let (atomics, hits) = *MODES.get_or_init(|| {
+        let diagnostics = cfg!(feature = "diagnostics");
+        (diagnostics && crate::switch::on("VICTORY_METAL_SCENE_PATCH_PROBE_MATERIAL"),
+         diagnostics && crate::switch::on("VICTORY_METAL_SCENE_PATCH_PROBE_MATERIAL_HITS"))
+    });
+    if hits && hash == "32738648a576fea0" {
+        return Some((7, StandardHits));
     }
     match hash {
-        "32738648a576fea0" => Some((7, Standard)),
-        "0ee452e79fc5b98c" => Some((8, Dirt)),
-        "4f9e4161d703f789" => Some((9, TwoLayer)),
+        "32738648a576fea0" if atomics => Some((7, Standard)),
+        "0ee452e79fc5b98c" if atomics => Some((8, Dirt)),
+        "4f9e4161d703f789" if atomics => Some((9, TwoLayer)),
         _ => None,
     }
 }

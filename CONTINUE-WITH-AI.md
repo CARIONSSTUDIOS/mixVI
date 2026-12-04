@@ -674,6 +674,18 @@ The repeat kept both freeze guards and the native Metal profile under Rosetta 2 
 
 The Windows x86-64 diagnostic release build, 1,183 workspace tests, focused Wine shader cache-key test and asset policy passed. The workspace reported 30 ignored tests.
 
+##### Material ID source records
+
+Set `VICTORY_METAL_SCENE_PATCH_PROBE_MATERIAL_HITS=1` with the Gather and producer-series switches and a sparse atlas stride. The standard resolver records the second packed hit word, the ID word read at byte 52 of the 68-byte material entry, the 13-bit mask result, the triangle check, and the final candidate. The variant uses its own cache key. Add `VICTORY_METAL_SCENE_PATCH_GATHER_BUFFER_WRITERS=1` for the CPU-side copy of the material table and overlapping compute-write and buffer-copy logging.
+
+The bounded 128-second replay `diner-scene-patches-archive-set-20261204-090940-938864` checked 13,009 rays from 30 dispatches across ten sampled frames. All 10,262 hit reads within the native snapshot matched. All observed triangle fields matched the low ten bits of the corresponding hit word. All 3,629 zero candidates had a present triangle and read an ID word of zero from a material record whose other fields held data. All 13,009 final candidates matched the masked source ID.
+
+The bounded 126-second repeat `diner-scene-patches-archive-set-20261204-091334-379296` matched all 28 CPU-readable copies of the 348,160-byte table to the corresponding Metal readbacks. All 6,263 traced ID loads matched both copies, including 2,614 zero candidates with populated records. The sampled interval had no overlapping compute UAV bindings or copies through the watched buffer-copy path. The two replays saw 8,632 ID changes between sampled frames at the same table index. Each changed index also had other record bytes change. Correlate the material record selected by the ray with the screen-space ID expected by fallback in the same lighting-drop frame. These samples establish that the CPU-visible table already supplies zero IDs.
+
+Both replays kept native Metal, 600p internal rendering, 1080p MetalFX and both freeze guards. The repeat's process sample confirmed Rosetta 2. They stopped on schedule with zero logged Metal GPU errors and failed DirectStorage reads. Peak Metal device allocation was 11,554 and 11,729 MiB. The repeat still showed a sharply lit shoulder edge, soft detail and uneven light in the diner at +90 seconds. The HUD read 3.8 FPS, 264.6 ms and 12.6 GB RAM during the instrumented capture. The local analyzer is `target/mixvi-diagnostics/shadow-study/analyze-probe-material-hits.py`.
+
+The x86-64 diagnostic release build, 1,183 workspace tests, focused Wine shader cache-key test and asset policy passed. The workspace reported 30 ignored tests.
+
 ### Scene transitions and individual frame timing
 
 The opening is ready only when the diner entrance, phone close-up, prison title, and later camera changes each show the scene's characters, props, room and lighting on their first visible frames. Record the visual transition and the frame gaps together. A scene that fills in several seconds later still has a loading defect.

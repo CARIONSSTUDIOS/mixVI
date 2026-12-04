@@ -555,7 +555,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
             First, Inject, InjectTiles, ProbeGeometry, ProbeGridUpdate, ProbeMaterial, ProbeRequests,
             RayMiss, RayMissTaps, Second,
         };
-        use victory_shader::emit::ProbeMaterialTrace::{Dirt, Standard, TwoLayer};
+        use victory_shader::emit::ProbeMaterialTrace::{Dirt, Standard, StandardHits, TwoLayer};
         let (variant, origin) = match trace {
             First(origin) => (0, origin),
             Second(origin) => (1, origin),
@@ -569,6 +569,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
             ProbeMaterial(Standard) => (9, [0; 2]),
             ProbeMaterial(Dirt) => (10, [0; 2]),
             ProbeMaterial(TwoLayer) => (11, [0; 2]),
+            ProbeMaterial(StandardHits) => (12, [0; 2]),
         };
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -1437,7 +1438,7 @@ mod tests {
             First, Inject, InjectTiles, ProbeGeometry, ProbeGridUpdate, ProbeMaterial, ProbeRequests,
             RayMiss, RayMissTaps, Second,
         };
-        use victory_shader::emit::ProbeMaterialTrace::{Dirt, Standard, TwoLayer};
+        use victory_shader::emit::ProbeMaterialTrace::{Dirt, Standard, StandardHits, TwoLayer};
 
         let off = victory_shader::emit::Options::default();
         let trace = |gather_store_trace| victory_shader::emit::Options {
@@ -1461,6 +1462,7 @@ mod tests {
         assert_ne!(materials[0], materials[1]);
         assert_ne!(materials[0], materials[2]);
         assert_ne!(materials[1], materials[2]);
+        assert_ne!(translation_build(trace(ProbeMaterial(StandardHits))), materials[0]);
     }
 
     /// Lane-dependent inputs kept out of the values one per console wave

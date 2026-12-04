@@ -5,6 +5,7 @@ How this fork is worked on, kept short. The Mac details are in [docs/macos.md](d
 ## Branch
 
 - `main` is the MIXVI working branch. Use it for edits, tests, and publication from the regular checkout.
+- Apply each merged collaborator fix to the local MIXVI app immediately. Rebuild the affected runtime or native Metal bridge, refresh any invalidated pipeline or shader cache, and verify through the normal launcher before reporting the update.
 - The macOS work started from VIctory for macOS `main` on 25 November 2026. Upstream branches remain references for compatible fixes.
 
 ## Rules the code follows

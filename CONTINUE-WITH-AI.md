@@ -1663,6 +1663,23 @@ At the late window shot, the HUD's App reading increased from 13.94 to 14.22 GB.
 
 At the longest present gaps, 1,597 ms and 1,528 ms elapsed between requests from the title. Metal maintenance accounted for 759 ms and 586 ms, respectively, over the corresponding intervals. The timing counters can overlap. Investigate the title's wait before the next request and the Metal work already queued during that wait. Bank memory stability and 20 FPS remain unverified.
 
+#### Residency changes without heap statistics
+
+The native residency call reports all heap pools and trims them even when the caller only adds or removes a Metal allocation and discards the report. This trial kept the same residency operations and immediate commit, and let the regular snapshot path collect statistics and prune heaps. The Wine/Metal tests verified that buffers and textures retained their bytes through removal and restoration. The two bounded 170-second CLI replays used the same shader cache, bridge, Series S scene settings and 1080p spatial MetalFX.
+
+| Measurement | Control | Trial |
+| --- | ---: | ---: |
+| Peak sampled Metal allocation | 11,596 MiB | 11,702 MiB |
+| Starting system swap | 1,680 MiB | 1,885 MiB |
+| Peak sampled system swap | 4,083 MiB | 4,134 MiB |
+| Diner window FPS | 2.90 | 2.82 |
+| Prison cut window FPS | 3.52 | 2.92 |
+| Prison cut median reported GPU time | 89.55 ms | 165.20 ms |
+| Longest present gap after +70 s | 1,709 ms | 2,181 ms |
+| Gaps of at least 999 ms after +70 s | 9 | 18 |
+
+Both runs had zero Metal command errors and lacked the cell wall at the +168 s window shot. Neither reached the bank. Both system swap and scene timing differed. The trial had more slow frames, and its longest wrap residency phase took 984 ms compared with 135 ms in the control. The change was removed and the standard bridge rebuilt. Further optimization should account for the time the GPU spends on the prison cut as well as time on the submit thread. [Local window captures](docs/screenshots.md#residency-changes-without-heap-statistics)
+
 ## Private GitHub checkpoint
 
 The native Metal launcher opens a locally signed `target/MIXVI.app` through Launch Services and the bridge enters a macOS fullscreen Space. A direct execution of the bundled Wine loader reached fullscreen with Game Mode off. The Launch Services replay registered `org.mixvi.game`, and the Metal HUD showed **Game Mode On**, **5.60 FPS** in the diner and **11.85 FPS** at the prison window. The late prison interval averaged 10.21 FPS from +160.0 to +185.4 s. Peak Metal allocation was 11,692 MiB through +190.4 s, with a 985 ms longest post-startup present gap and zero GPU command errors. The captured prison uniform, wall and bunk were present, with the window still overexposed. The 20 FPS target, full scene coverage and uneven exposure are still open. `VICTORY_GAME_MODE=0` selects the original windowed path. The prewarm receipt covers either mode.

@@ -1,4 +1,4 @@
-//! Indirect lighting diagnostics for the native Metal compute trace.
+//! Lighting and temporal diagnostics for the native Metal compute trace.
 
 use super::super::GatherStoreTrace;
 use super::{Bin, Fields, Inst, Lower, Operand, Reg, V, Val, pred};
@@ -25,7 +25,8 @@ impl Lower<'_> {
             | GatherStoreTrace::ProbeGridUpdate | GatherStoreTrace::ProbeGeometry
             | GatherStoreTrace::ProbeMaterial(_) | GatherStoreTrace::PrimaryTraversal(_)
             | GatherStoreTrace::PrimaryAuxiliary(_) | GatherStoreTrace::PrimaryWinding(_)
-            | GatherStoreTrace::ReflectionBudget(_) | GatherStoreTrace::TemporalHistory(_) => return,
+            | GatherStoreTrace::ReflectionBudget(_) | GatherStoreTrace::TemporalHistory(_)
+            | GatherStoreTrace::TaaHistory(_) => return,
         };
         let [r, g, b] = rgb.map(|v| self.as_int(v));
         let Some(selected) = self.gather_trace_pixels(origin, [x, y], 32) else { return };
@@ -159,6 +160,77 @@ impl Lower<'_> {
         if let [Some(a), Some(b), Some(c)] = details.map(|value| self.i32_of(value?).ok()) {
             let tag = self.s.m.i32(1);
             self.trace_shadow_words(site, tag, [x, y, a, b, c], active);
+        }
+    }
+
+    pub(super) fn trace_taa_history(&mut self, origin: [u32; 2], inst: &Inst, block: usize, index: usize) {
+        let site = inst.machine.offset;
+        let read = |reg| inst.read(Reg::V(reg));
+        let write = |reg| inst.write(Reg::V(reg));
+        let program = self.x.p;
+        let at = |site| program.blocks.iter().flat_map(|block| &block.insts).find(|inst| inst.machine.offset == site);
+        let write_at = |site, reg| at(site)?.write(Reg::V(reg));
+        let mut color = None;
+        let [a, b, c] = match site {
+            0x0914 => [write_at(0x0910, 70), write(71), None],
+            0x0bac => [write_at(0x0ba0, 1), write(16), None],
+            0x0d50 | 0x0d70 | 0x0d90 | 0x0db0 | 0x0dd0 => {
+                let [u, v] = match site {
+                    0x0d50 => [38, 37],
+                    0x0d70 => [36, 47],
+                    0x0d90 => [38, 47],
+                    0x0db0 => [46, 47],
+                    _ => [38, 48],
+                };
+                color = Some([30, 31, 32].map(write));
+                [read(u), read(v), write(33)]
+            }
+            0x0e10 => {
+                color = Some([write_at(0x0e04, 30), write_at(0x0e08, 31), write_at(0x0e0c, 32)]);
+                [write(33), read(43), read(34)]
+            }
+            0x1358 => [read(42), read(43), write(47)],
+            0x1628 => [write(11), read(7), read(0)],
+            0x16e0 => {
+                color = Some([write_at(0x16c8, 20), write_at(0x16b0, 23), write_at(0x16c0, 21)]);
+                [write(7), read(38), write_at(0x16d0, 7)]
+            }
+            0x16f4 => [write_at(0x16ec, 20), write_at(0x16f0, 23), write(21)],
+            0x1b74 => {
+                color = Some([7, 8, 9].map(read));
+                [read(10), None, None]
+            }
+            _ => return,
+        };
+        let coords = [write_at(0x00a0, 2), write_at(0x0044, 3)];
+        let [Some(x), Some(y)] = coords.map(|value| self.i32_of(value?).ok()) else { return };
+        let [ox, oy] = origin.map(|v| self.s.m.i32(v));
+        let width = self.s.m.i32(96);
+        let height = self.s.m.i32(128);
+        let dx = self.s.m.bin(self.cur, Bin::Sub, x, ox);
+        let dy = self.s.m.bin(self.cur, Bin::Sub, y, oy);
+        let in_x = self.s.m.cmp(self.cur, pred::IULT, dx, width);
+        let in_y = self.s.m.cmp(self.cur, pred::IULT, dy, height);
+        let inside = self.s.m.bin(self.cur, Bin::And, in_x, in_y);
+        let Ok(guard) = self.guard(block, index) else { return };
+        let active = Some(guard.map_or(inside, |guard| self.s.m.bin(self.cur, Bin::And, inside, guard)));
+        let zero = self.s.m.i32(0);
+        let [a, b, c] = [a, b, c].map(|value| value.map_or(Some(zero), |value| self.i32_of(value).ok()));
+        if let [Some(a), Some(b), Some(c)] = [a, b, c] {
+            self.trace_shadow_words(site, zero, [x, y, a, b, c], active);
+        }
+        if let Some(words) = color
+            && let [Some(r), Some(g), Some(b)] = words.map(|value| self.i32_of(value?).ok())
+        {
+            let tag = self.s.m.i32(1);
+            self.trace_shadow_words(site, tag, [x, y, r, g, b], active);
+        }
+        if site == 0x16e0 {
+            let bounded = [write_at(0x16cc, 41), write_at(0x16d4, 40), write_at(0x16c4, 39)];
+            if let [Some(a), Some(b), Some(c)] = bounded.map(|value| self.i32_of(value?).ok()) {
+                let tag = self.s.m.i32(2);
+                self.trace_shadow_words(site, tag, [x, y, a, b, c], active);
+            }
         }
     }
 

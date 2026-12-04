@@ -718,6 +718,7 @@ pub const SHADOW_SAMPLE_HEADER_BYTES: u32 = 16;
 pub const GATHER_STORE_TRACE_RECORDS: u32 = 32_768;
 pub const REFLECTION_BUDGET_TRACE_RECORDS: u32 = 4_096;
 pub const TEMPORAL_HISTORY_TRACE_RECORDS: u32 = 8_192;
+pub const TAA_HISTORY_TRACE_RECORDS: u32 = 327_680;
 pub const INJECTION_TILE_TRACE_RECORDS: u32 = 131_072;
 pub const PROBE_MATERIAL_TRACE_RECORDS: u32 = 65_536;
 pub const PRIMARY_TRAVERSAL_TRACE_RECORDS: u32 = 65_536;
@@ -741,6 +742,7 @@ pub enum GatherStoreTrace {
     SpatialFilter([u32; 2]),
     ReflectionBudget([u32; 2]),
     TemporalHistory([u32; 2]),
+    TaaHistory([u32; 2]),
 }
 
 /// Material resolver variants selected by the Metal pipeline's shader identity.

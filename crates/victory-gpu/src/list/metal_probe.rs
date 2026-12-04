@@ -7,7 +7,7 @@ use crate::metal::{SharedBuffer, texture::MetalTexture};
 use crate::pipeline::metal::{
     CHECK_PROBE_GEOMETRY, FINAL_GATHER_0, FINAL_GATHER_1, INDIRECT_FRAME_STATISTICS, INDIRECT_SPATIAL_FILTER_STD,
     INJECT_PROBE_RADIANCE, MetalPipeline, PRIMARY_PROBE_WITH_FAR, REFLECTION_RAY_BUDGET, REGISTER_PROBE_REQUESTS,
-    RESOLVE_PROBE_RAY_MISS, UPDATE_PROBE_GRID, injection_trace_on, probe_allocation_trace_on, probe_geometry_trace_on,
+    RESOLVE_PROBE_RAY_MISS, TAA_RESOLVE, UPDATE_PROBE_GRID, injection_trace_on, probe_allocation_trace_on, probe_geometry_trace_on,
     probe_material_trace, ray_miss_trace_on,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -414,6 +414,17 @@ fn scene_gather_stage(pipeline: &crate::pipeline::metal::MetalPipeline) -> Optio
 }
 
 pub(crate) fn gather_store_trace_origin(shader: &str) -> Option<[u32; 2]> {
+    if shader == TAA_RESOLVE {
+        static ORIGIN: OnceLock<Option<[u32; 2]>> = OnceLock::new();
+        return *ORIGIN.get_or_init(|| {
+            if !cfg!(feature = "diagnostics") || !hdr_probe_on() {
+                return None;
+            }
+            let value = std::env::var("VICTORY_METAL_TRACE_TAA_TAPS").ok()?;
+            let (x, y) = value.split_once(',')?;
+            Some([x.trim().parse().ok()?, y.trim().parse().ok()?])
+        });
+    }
     let series = scene_patch_series()?;
     if shader == INDIRECT_FRAME_STATISTICS {
         static HISTORY: OnceLock<bool> = OnceLock::new();
@@ -601,6 +612,13 @@ pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static
     let trace = pipeline.gather_store_pipeline()?;
     let (shader, _) = pipeline.stages.first()?;
     let frame = crate::frame::current();
+    if shader.hash == TAA_RESOLVE && trace_hdr(frame) {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let name = format!("taa-history-taps-seq{seq}");
+        let dump = compute_trace_dump(post_folder()?, &name, frame, victory_shader::emit::TAA_HISTORY_TRACE_RECORDS)?;
+        return Some((trace, dump));
+    }
     let sequenced = match shader.hash.as_str() {
         REFLECTION_RAY_BUDGET => Some(("reflection-budget-decisions", victory_shader::emit::REFLECTION_BUDGET_TRACE_RECORDS)),
         INDIRECT_FRAME_STATISTICS => Some(("indirect-temporal-history", victory_shader::emit::TEMPORAL_HISTORY_TRACE_RECORDS)),
@@ -1129,7 +1147,7 @@ impl Recording {
         let stage = match (shader.hash.as_str(), binding) {
             ("577248728544d74b", (1, 48)) => "scattering",
             ("731a39171b568298", (1, 96)) => "heat-haze",
-            ("df11dcd012cd7382", (1, 160)) => "taa-resolve",
+            (TAA_RESOLVE, (1, 160)) => "taa-resolve",
             ("348e1e8c414c7eca", (1, 72)) => "sky-main",
             ("0a5ecfee6b79e13b", (1, 112)) => "shadow-atlas-0a5e",
             ("5cf00dc39042edaf", (1, 112)) => "shadow-atlas-5cf0",
@@ -1581,6 +1599,12 @@ impl Recording {
 
     pub(super) fn probe_material_resolve_io(&mut self, dump: &TargetDump, before: bool) {
         let Some(name) = dump.path.file_stem().and_then(|name| name.to_str()) else { return };
+        if name.starts_with("taa-history-taps-") {
+            if before && let Some(folder) = post_folder() {
+                self.probe_gpu_compute_constants((1, 176), 0, 0xc0, folder.join(format!("parameters-{name}.bin")));
+            }
+            return;
+        }
         if name.starts_with("indirect-temporal-history-") {
             if before && let Some(folder) = post_folder() {
                 self.probe_gpu_scene_constant(0x274, folder.join(format!("blend-{name}.bin")));
@@ -1848,15 +1872,18 @@ impl Recording {
     }
 
     fn probe_gpu_scene_constant(&mut self, byte_offset: u32, path: PathBuf) {
-        const DWORD_BYTES: u32 = 4;
-        let Some(&Root::Table(table)) = self.roots[1].first() else { return };
-        let Some(view) = crate::descriptor::view(table + 1032 * 4) else { return };
+        self.probe_gpu_compute_constants((0, 1032), byte_offset, 4, path);
+    }
+
+    fn probe_gpu_compute_constants(&mut self, (slot, word): (usize, u32), byte_offset: u32, len: u32, path: PathBuf) {
+        let Some(&Root::Table(table)) = self.roots[1].get(slot) else { return };
+        let Some(view) = crate::descriptor::view(table + u64::from(word) * 4) else { return };
         let crate::descriptor::View::Constant(address, size) = *view else { return };
-        if byte_offset.checked_add(DWORD_BYTES).is_none_or(|end| end > size) {
+        if byte_offset.checked_add(len).is_none_or(|end| end > size) {
             return;
         }
         if let Some(address) = address.checked_add(u64::from(byte_offset)) {
-            self.probe_buffer_snapshot(address, u64::from(DWORD_BYTES), path);
+            self.probe_buffer_snapshot(address, u64::from(len), path);
         }
     }
 

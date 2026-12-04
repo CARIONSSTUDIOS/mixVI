@@ -553,7 +553,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     let key = if let Some(trace) = options.gather_store_trace {
         use victory_shader::emit::GatherStoreTrace::{
             First, Inject, InjectTiles, PrimaryAuxiliary, PrimaryTraversal, PrimaryWinding, ProbeGeometry, ProbeGridUpdate, ProbeMaterial, ProbeRequests,
-            RayMiss, RayMissTaps, ReflectionBudget, Second, SpatialFilter, TemporalHistory,
+            RayMiss, RayMissTaps, ReflectionBudget, Second, SpatialFilter, TaaHistory, TemporalHistory,
         };
         use victory_shader::emit::ProbeMaterialTrace::{Dirt, Standard, StandardHits, TwoLayer};
         let (variant, origin) = match trace {
@@ -576,6 +576,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
             SpatialFilter(origin) => (16, origin),
             ReflectionBudget(origin) => (17, origin),
             TemporalHistory(origin) => (18, origin),
+            TaaHistory(origin) => (19, origin),
         };
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -594,6 +595,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
             SpatialFilter(_) => h.update(b"Standard spatial filter gates, taps and output trace"),
             ReflectionBudget(_) => h.update(b"Reflection ray budget class, phase and output trace v2"),
             TemporalHistory(_) => h.update(b"Temporal resolve reprojection and history eligibility trace v2"),
+            TaaHistory(_) => h.update(b"Main temporal AA history samples and blend trace v2"),
             First(_) | Second(_) => h.update(b"Final Gather probe and candidate selection trace"),
         };
         h.update(&[variant]);
@@ -1449,7 +1451,7 @@ mod tests {
     fn gather_store_traces_have_a_key_per_variant_and_patch() {
         use victory_shader::emit::GatherStoreTrace::{
             First, Inject, InjectTiles, PrimaryAuxiliary, PrimaryTraversal, PrimaryWinding, ProbeGeometry, ProbeGridUpdate, ProbeMaterial, ProbeRequests,
-            RayMiss, RayMissTaps, ReflectionBudget, Second, SpatialFilter, TemporalHistory,
+            RayMiss, RayMissTaps, ReflectionBudget, Second, SpatialFilter, TaaHistory, TemporalHistory,
         };
         use victory_shader::emit::ProbeMaterialTrace::{Dirt, Standard, StandardHits, TwoLayer};
 
@@ -1494,6 +1496,10 @@ mod tests {
         assert_ne!(temporal, budget);
         assert_ne!(temporal, translation_build(off));
         assert_ne!(temporal, translation_build(trace(TemporalHistory([352, 327]))));
+        let taa = translation_build(trace(TaaHistory([352, 326])));
+        assert_ne!(taa, temporal);
+        assert_ne!(taa, translation_build(off));
+        assert_ne!(taa, translation_build(trace(TaaHistory([352, 327]))));
     }
 
     /// Lane-dependent inputs kept out of the values one per console wave

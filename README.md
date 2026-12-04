@@ -91,7 +91,7 @@ Override any setting via environment variables (e.g. `VICTORY_RENDER_SCALE=0.6`,
 
 ## MIXVI development direction
 
-Matched diner captures found abrupt lighting edges appearing in temporal anti-aliasing beside Lucia. The previous-frame history matched its producer at all 639,600 pixels in the tested pair. Thirty-five new edges survived into the composite despite near-identical motion and depth across the sampled pairs. The rendering issue remains open. See the [latest measurements](CONTINUE-WITH-AI.md#window-shot-and-temporal-anti-aliasing) and [screenshot index](docs/screenshots.md).
+Matched diner captures verified motion projection, history sampling and blend arithmetic beside Lucia's window. The sharpest tested edges followed geometry or material changes in the surrounding pixels, with luminance variation already present before anti-aliasing. Uneven lighting and scene loading remain open. See the [latest measurements](CONTINUE-WITH-AI.md#window-shot-and-temporal-anti-aliasing) and [screenshot index](docs/screenshots.md).
 
 Before the ray-address fix, the cache-matched Rosetta 2 opening replay showed diner characters, the “Nine Months Ago” title and the sunlit prison prologue. Some diner shots still went nearly dark in that replay. The warmed replay logged 3,205 shader-cache hits, zero misses and one pipeline wait-budget warning. See the [replay measurements](CONTINUE-WITH-AI.md#verified-warm-opening-replay). A second bounded run captured Lucia’s face and patterned hoodie, with bright eye reflections still visible. It recorded a 9.27 FPS median from frame 1600 and zero GPU errors. The [shadow dispatch measurements](CONTINUE-WITH-AI.md#diner-checkerboard-shadow-dispatch) cover the same close-up.
 

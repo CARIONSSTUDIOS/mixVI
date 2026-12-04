@@ -4434,6 +4434,9 @@ impl<'a> Lower<'a> {
             Some(super::GatherStoreTrace::TemporalHistory(origin)) => {
                 self.trace_temporal_history(origin, inst, b, i);
             }
+            Some(super::GatherStoreTrace::TaaHistory(origin)) => {
+                self.trace_taa_history(origin, inst, b, i);
+            }
             _ => {}
         }
         match r {
@@ -10578,7 +10581,7 @@ impl<'a> Lower<'a> {
             GATHER_STORE_TRACE_RECORDS, GatherStoreTrace, INJECTION_TILE_TRACE_RECORDS,
             PRIMARY_TRAVERSAL_TRACE_RECORDS, PROBE_MATERIAL_TRACE_RECORDS, REFLECTION_BUDGET_TRACE_RECORDS,
             SHADOW_SAMPLE_HEADER_BYTES, SHADOW_SAMPLE_RECORD_BYTES, SHADOW_SAMPLE_RECORDS, SHADOW_SAMPLE_UAV,
-            TEMPORAL_HISTORY_TRACE_RECORDS,
+            TAA_HISTORY_TRACE_RECORDS, TEMPORAL_HISTORY_TRACE_RECORDS,
         };
         let Val::I32(x) = self.compute_id("groupId.i32", 94, 0) else { return };
         let Val::I32(y) = self.compute_id("groupId.i32", 94, 1) else { return };
@@ -10613,6 +10616,7 @@ impl<'a> Lower<'a> {
             Some(GatherStoreTrace::RayMiss | GatherStoreTrace::RayMissTaps(_)) => SHADOW_SAMPLE_RECORDS,
             Some(GatherStoreTrace::ReflectionBudget(_)) => REFLECTION_BUDGET_TRACE_RECORDS,
             Some(GatherStoreTrace::TemporalHistory(_)) => TEMPORAL_HISTORY_TRACE_RECORDS,
+            Some(GatherStoreTrace::TaaHistory(_)) => TAA_HISTORY_TRACE_RECORDS,
             Some(_) => GATHER_STORE_TRACE_RECORDS,
             None => SHADOW_SAMPLE_RECORDS,
         };

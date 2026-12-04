@@ -6,7 +6,7 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 ## MIXVI on M4 (4 December 2026)
 
-MIXVI renders through native Metal under Rosetta 2, with 1066×600 scene targets and 1920×1080 MetalFX output. Bounded opening replays have reached the diner with both freeze guards enabled. New diagnostics capture the temporal anti-aliasing motion and depth guides beside Lucia's window. The captured history matched the previous output at every pixel. The entrance lighting and uneven contrast beside Lucia still need work. Character detail, the phone, prison geometry and frame pacing still vary. [Current progress and test results](CONTINUE-WITH-AI.md#window-shot-and-temporal-anti-aliasing) · [Screenshots](docs/screenshots.md)
+MIXVI renders through native Metal under Rosetta 2, with 1066×600 scene targets and 1920×1080 MetalFX output. Bounded opening replays have reached the diner with both freeze guards enabled. New diagnostics check the actual history taps and blend inputs beside Lucia's window. The sampled anti-aliasing path agreed with independent calculations, so the remaining lighting investigation follows the earlier geometry and material passes. Character detail, the phone, prison geometry and frame pacing still vary. [Current progress and test results](CONTINUE-WITH-AI.md#window-shot-and-temporal-anti-aliasing) · [Screenshots](docs/screenshots.md)
 
 ## Where it stands (30 November 2026)
 

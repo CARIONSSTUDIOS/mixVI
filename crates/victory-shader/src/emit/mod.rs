@@ -715,6 +715,14 @@ pub const SHADOW_SAMPLE_UAV: u8 = 253;
 pub const SHADOW_SAMPLE_RECORDS: u32 = 262_144;
 pub const SHADOW_SAMPLE_RECORD_BYTES: u32 = 32;
 pub const SHADOW_SAMPLE_HEADER_BYTES: u32 = 16;
+pub const GATHER_STORE_TRACE_RECORDS: u32 = 2_048;
+
+/// Diffuse stores from one Final Gather variant within a 32×32 scene patch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatherStoreTrace {
+    First([u32; 2]),
+    Second([u32; 2]),
+}
 
 /// The PPPC checkerboard diagnostics to record for a requested dispatch.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -962,6 +970,8 @@ pub struct Options {
     pub shadow_sample_trace: bool,
     /// Record the PPPC checkerboard depth test or the earlier mask decisions.
     pub pppc_trace: PppcTrace,
+    /// Record the execution and data of Final Gather's diffuse stores on Metal.
+    pub gather_store_trace: Option<GatherStoreTrace>,
     /// Keep empty PPPC waves present for the depth-range exchange on Metal.
     pub pppc_wave64: bool,
     /// The dword at this byte of a constant buffer in a descriptor table,
@@ -1619,6 +1629,7 @@ fn emit_form_with(
             wave32_mask_joins: options.wave32_mask_joins,
             shadow_sample_trace: options.shadow_sample_trace,
             pppc_trace: options.pppc_trace,
+            gather_store_trace: options.gather_store_trace,
             frame_seconds_at: options.frame_seconds_at,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,

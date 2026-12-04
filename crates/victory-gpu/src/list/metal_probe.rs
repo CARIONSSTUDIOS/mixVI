@@ -4,6 +4,7 @@
 use super::{Recording, Root, This};
 use crate::metal::format::mtl;
 use crate::metal::{SharedBuffer, texture::MetalTexture};
+use crate::pipeline::metal::{FINAL_GATHER_0, FINAL_GATHER_1, MetalPipeline};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,8 +18,6 @@ const SKIN_ATLAS: (u8, u32) = (0, 968);
 const ATLAS_SHAPES: [[u32; 3]; 2] = [[6384, 75, 1], [7680, 90, 1]];
 const TILE_LIST_SHAPES: [[u32; 3]; 2] = [[134, 75, 13], [160, 90, 13]];
 const SCREEN_PROBE_RESOLVE: &str = "34fb51b8a0312e82";
-const FINAL_GATHER_0: &str = "2dc364df5d3278b8";
-const FINAL_GATHER_1: &str = "940c2635dc1312f4";
 
 fn shape(texture: &MetalTexture) -> [u32; 3] {
     [texture.width, texture.height, texture.depth_or_layers]
@@ -331,6 +330,15 @@ fn scene_gather_stage(pipeline: &crate::pipeline::metal::MetalPipeline) -> Optio
     }
 }
 
+pub(crate) fn gather_store_trace_origin() -> Option<[u32; 2]> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_GATHER_STORES")) {
+        return None;
+    }
+    let series = scene_patch_series()?;
+    trace_scene_gather(series.first).then_some(series.origin)
+}
+
 pub(super) struct PostDraw {
     sample: Option<DrawSample>,
     frame: u64,
@@ -484,8 +492,21 @@ pub(super) fn pppc_trace_capture() -> Option<TargetDump> {
     shadow_trace_capture(&CAPTURED, name)
 }
 
+pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static MetalPipeline, TargetDump)> {
+    static CAPTURED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let trace = pipeline.gather_store_pipeline()?;
+    let (frame, stage) = scene_gather_stage(pipeline)?;
+    let variant = usize::from(stage == "gather-1-inputs");
+    let folder = post_folder()?;
+    if CAPTURED[variant].fetch_max(frame, Ordering::AcqRel) >= frame {
+        return None;
+    }
+    let dump = compute_trace_dump(folder, &format!("gather-stores-{variant}"), frame,
+        victory_shader::emit::GATHER_STORE_TRACE_RECORDS)?;
+    Some((trace, dump))
+}
+
 fn shadow_trace_capture(captured: &AtomicU64, name: &str) -> Option<TargetDump> {
-    use victory_shader::emit::{SHADOW_SAMPLE_HEADER_BYTES, SHADOW_SAMPLE_RECORD_BYTES, SHADOW_SAMPLE_RECORDS};
     let frame = crate::frame::current();
     if settings().and_then(|(at, _)| at.frame()) != Some(frame) {
         return None;
@@ -494,7 +515,12 @@ fn shadow_trace_capture(captured: &AtomicU64, name: &str) -> Option<TargetDump> 
     if captured.fetch_max(frame, Ordering::AcqRel) >= frame {
         return None;
     }
-    let len = (SHADOW_SAMPLE_HEADER_BYTES + SHADOW_SAMPLE_RECORD_BYTES * SHADOW_SAMPLE_RECORDS) as usize;
+    compute_trace_dump(folder, name, frame, victory_shader::emit::SHADOW_SAMPLE_RECORDS)
+}
+
+fn compute_trace_dump(folder: &std::path::Path, name: &str, frame: u64, records: u32) -> Option<TargetDump> {
+    use victory_shader::emit::{SHADOW_SAMPLE_HEADER_BYTES, SHADOW_SAMPLE_RECORD_BYTES};
+    let len = (SHADOW_SAMPLE_HEADER_BYTES + SHADOW_SAMPLE_RECORD_BYTES * records) as usize;
     let buffer = crate::metal::metal()?.new_buffer(len)?;
     Some(TargetDump {
         buffer,
@@ -1478,8 +1504,14 @@ impl Recording {
         let bindings: &[(u32, &str)] = match (shader.hash.as_str(), before) {
             (SCREEN_PROBE_RESOLVE, true) => &[(120, "resolve-input-120")],
             (SCREEN_PROBE_RESOLVE, false) => &[(160, "resolve-160"), (168, "resolve-168"), (176, "resolve-176")],
-            (FINAL_GATHER_0, true) if scene_gather_stage(pipeline).is_some() => &[(112, "gather-before-0")],
-            (FINAL_GATHER_1, true) if scene_gather_stage(pipeline).is_some() => &[(112, "gather-before-1")],
+            (FINAL_GATHER_0, true) if scene_gather_stage(pipeline).is_some() =>
+                &[(112, "gather-before-0"), (120, "gather-alt-before-0")],
+            (FINAL_GATHER_1, true) if scene_gather_stage(pipeline).is_some() =>
+                &[(112, "gather-before-1"), (120, "gather-alt-before-1")],
+            (FINAL_GATHER_0, false) if scene_gather_stage(pipeline).is_some() =>
+                &[(112, "gather-0"), (120, "gather-alt-0")],
+            (FINAL_GATHER_1, false) if scene_gather_stage(pipeline).is_some() =>
+                &[(112, "gather-1"), (120, "gather-alt-1")],
             (FINAL_GATHER_0, false) => &[(112, "gather-0")],
             (FINAL_GATHER_1, false) => &[(112, "gather-1")],
             _ => return,

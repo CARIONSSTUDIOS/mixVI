@@ -73,9 +73,12 @@ pub(crate) struct MetalPipeline {
 
 const CHECKERBOARD_SHADOW: &str = "5cf00dc39042edaf";
 pub(crate) const PPPC_CHECKERBOARD: &str = "20b78ee12ecdb57d";
+pub(crate) const FINAL_GATHER_0: &str = "2dc364df5d3278b8";
+pub(crate) const FINAL_GATHER_1: &str = "940c2635dc1312f4";
 static SHADOW_COMPARISON: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 static SHADOW_SAMPLE_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 static PPPC_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
+static GATHER_STORE_TRACE: [OnceLock<Option<MetalPipeline>>; 2] = [const { OnceLock::new() }; 2];
 
 static SHADOW_LINEAR_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 
@@ -120,6 +123,15 @@ pub(crate) fn shadow_comparison_on() -> bool {
 pub(super) fn retain_shadow_container(hash: &str) -> bool {
     (hash == CHECKERBOARD_SHADOW && (shadow_sample_trace_on() || shadow_comparison_on()))
         || (hash == PPPC_CHECKERBOARD && pppc_trace() != victory_shader::emit::PppcTrace::Off)
+        || (gather_store_variant(hash).is_some() && crate::list::metal::gather_store_trace_origin().is_some())
+}
+
+fn gather_store_variant(hash: &str) -> Option<usize> {
+    match hash {
+        FINAL_GATHER_0 => Some(0),
+        FINAL_GATHER_1 => Some(1),
+        _ => None,
+    }
 }
 
 fn prepare_shadow_variant(shader: &Shader, options: victory_shader::emit::Options) -> Option<MetalPipeline> {
@@ -353,6 +365,24 @@ impl MetalPipeline {
     /// reason, counted in [`refused`]) when it cannot be made.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<MetalPipeline> {
         if let [shader] = shaders
+            && let Some(variant) = gather_store_variant(&shader.hash)
+            && let Some(origin) = crate::list::metal::gather_store_trace_origin()
+        {
+            use victory_shader::emit::GatherStoreTrace::{First, Second};
+            GATHER_STORE_TRACE[variant].get_or_init(|| {
+                let pipeline = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    prepare_shadow_variant(shader, victory_shader::emit::Options {
+                        gather_store_trace: Some([First(origin), Second(origin)][variant]),
+                        ..crate::shader_cache::runtime_options()
+                    })
+                })).ok().flatten().filter(|p| p.layout.stages[0].root_uavs.iter()
+                    .any(|(slot, _)| *slot == victory_shader::emit::SHADOW_SAMPLE_UAV));
+                tracing::info!(ready = pipeline.is_some(), hash = %shader.hash, ?origin,
+                    "metal Final Gather store trace pipeline");
+                pipeline
+            });
+        }
+        if let [shader] = shaders
             && shader.hash == PPPC_CHECKERBOARD
             && pppc_trace() != victory_shader::emit::PppcTrace::Off
         {
@@ -432,6 +462,11 @@ impl MetalPipeline {
         } else {
             None
         }
+    }
+
+    pub(crate) fn gather_store_pipeline(&self) -> Option<&'static Self> {
+        let (shader, _) = self.stages.first()?;
+        GATHER_STORE_TRACE[gather_store_variant(&shader.hash)?].get()?.as_ref()
     }
 
     fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, force_linear_shadow: bool) -> Option<MetalPipeline> {

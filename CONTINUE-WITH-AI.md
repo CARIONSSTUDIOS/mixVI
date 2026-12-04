@@ -499,6 +499,22 @@ The `gather-input` stage in `VICTORY_METAL_PROBE_IMAGE_STAGES` captures small Ga
 
 The 104-second `diner-scene-patches-archive-set-20261204-054348-502216` replay collected 376 input groups. All 12 BC6H mips were present in the texture view throughout the replay. The RGB10A2 input matched the UAV of `CS_ScreenSpaceBentConesCheckerboard` (`117143a278e9a631`, slot 1 dword 56). The RGBA8 input matched `CS_GenerateMaterialMasks` (`f0c91b4d2578f5bf`, slot 1 dword 40). Frame 1655 lost diffuse light at all 1,024 prior lit pixels in the patch while both source patches still held data. On frame 1664, 137 cleared pixels also kept base color within five byte levels and Gather depth within 2% of the preceding frame. Both source patches changed at those pixels and remained populated. This identifies the upstream passes without establishing which values produce the loss. Compare the bent cone's active checkerboard phase and the material flags against the Gather store that actually ran. The replay preserved both freeze guards, the same Rosetta 2 and MetalFX setup, and reported zero Metal errors.
 
+##### Final Gather shader store trace
+
+Add `VICTORY_METAL_SCENE_PATCH_GATHER_STORES=1` to the existing Gather frame-series switches. The two traced compute variants keep separate cache keys by shader variant and patch origin. The store trace records the instruction site, pixel coordinates and the first three data words. It also records a dispatch marker and samples the first group independently of the requested patch. Each variant uses a bounded shared buffer with room for 2,048 records. The switch requires a diagnostics build.
+
+The first trace build opened a fresh shader-cache directory and hit a title startup page fault. A retry exposed a separate trace compiler panic when the probe asked the wave32 Gather shader for a relabelled wave64 thread ID. The trace now uses the lane index and falls back to the original pipeline if the diagnostic variant fails to build.
+
+With those corrections, the first warm replay produced 390 matched pairs of store-buffer and texture readbacks. The before and after texture patches showed 188,528 changed texels, including 10,154 positive-depth drops to zero. The store buffers contained no records.
+
+The dispatch-marker replay `diner-scene-patches-archive-set-20261204-055905-378591` recorded 32 entry lanes in all 488 traced dispatches. All 488 constant captures had `1` at byte `0x2c`. The first trace watched dword 112, and this constant selected the alternate output at dword 120. The trace now records both bindings inside their texture-store guards. The before and after patches show the resulting texels.
+
+The 104-second `diner-scene-patches-archive-set-20261204-060303-377156` replay captured 360 dispatches. The two output bindings shared the same Metal handle and title address. All 184,320 recorded pixel data words in the patch matched the after-dispatch texture bytes. The trace accounted for all 182,200 changed texels. All 4,185 positive-depth drops to zero came from the normal packed lighting stores at `0x1eec` and `0x2bcc`. None of those drops ran the explicit depth or rejection clear. At frame 1611 the second Gather wrote zero light throughout the 32×32 patch and wrote nonzero light in two sampled lanes elsewhere in the same dispatch. The run preserved both freeze guards and reported zero Metal errors under the same Rosetta 2 and MetalFX setup.
+
+For the second Gather, trace the three floating-point inputs at `0x2b3c` before RGB9E5 packing and the view constants read at `0x2b10` from slot 0 dword 184. Compare the affected pixels with the lit lanes in the same dispatch. The trace establishes which calculation wrote the loss and the inputs to that calculation still need to be isolated.
+
+The warm comparisons used a temporary diagnostic build which preserved both inputs to the verified `0f4492b6aa8c2022` cache fingerprint for the regular shaders. The trace variants still received separate keys. The benchmark override was removed from the source after building. For a normal build, warm the resulting fingerprint using the existing prebuild workflow. All game captures stay outside Git.
+
 ### Scene transitions and individual frame timing
 
 The opening is ready only when the diner entrance, phone close-up, prison title, and later camera changes each show the scene's characters, props, room and lighting on their first visible frames. Record the visual transition and the frame gaps together. A scene that fills in several seconds later still has a loading defect.

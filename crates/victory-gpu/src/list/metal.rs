@@ -45,6 +45,7 @@ mod material;
 mod bvh;
 #[path = "metal_probe.rs"]
 mod probe;
+pub(crate) use probe::gather_store_trace_origin;
 
 /// Expanded vertex buffer for a rectangle-list draw with an input layout:
 /// filled at submission time via `crate::primitive::expand_rects` so updates
@@ -2806,9 +2807,13 @@ impl Recording {
             let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.compute) else {
                 return true;
             };
-            let pppc_capture = p.pppc_trace_pipeline().filter(|_| max == 1)
-                .and_then(|pipeline| probe::pppc_trace_capture().map(|dump| (pipeline, dump)));
-            let p = pppc_capture.as_ref().map_or(p, |(pipeline, _)| *pipeline);
+            let trace_capture = if max == 1 {
+                probe::gather_store_capture(p).or_else(|| p.pppc_trace_pipeline()
+                    .and_then(|pipeline| probe::pppc_trace_capture().map(|dump| (pipeline, dump))))
+            } else {
+                None
+            };
+            let p = trace_capture.as_ref().map_or(p, |(pipeline, _)| *pipeline);
             self.flush_pending_clears();
             self.end_pass();
             // Group counts come from the records: user data reads 0, every lane.
@@ -2818,7 +2823,7 @@ impl Recording {
             let mut arguments = std::mem::take(&mut self.arg_buf);
             let mut arg_fixes = std::mem::take(&mut self.arg_fixes);
             if !self.arguments_into(p, 0, true, &mut arguments, &mut arg_fixes, ArgumentOverrides {
-                mesh_group_word: None, shadow_samples: pppc_capture.as_ref().map(|(_, dump)| dump.gpu()),
+                mesh_group_word: None, shadow_samples: trace_capture.as_ref().map(|(_, dump)| dump.gpu()),
             }) {
                 self.arg_buf = arguments;
                 self.arg_fixes = arg_fixes;
@@ -2832,8 +2837,10 @@ impl Recording {
             self.current.stream.fix_bytes(&arg_fixes);
             self.probe_sun_indirect(p, records_va, at, stride, max, count_va.zip(counted));
             self.probe_after_dispatch(p, None);
-            if let Some((_, dump)) = pppc_capture {
-                tracing::info!(frame = crate::frame::current(), mode = ?crate::pipeline::metal::pppc_trace(), "metal PPPC trace dispatched");
+            if let Some((_, dump)) = trace_capture {
+                if p.pppc_trace_pipeline().is_some() {
+                    tracing::info!(frame = crate::frame::current(), mode = ?crate::pipeline::metal::pppc_trace(), "metal PPPC trace dispatched");
+                }
                 self.current.stream.barrier();
                 self.current.target_dumps.push(dump);
             }

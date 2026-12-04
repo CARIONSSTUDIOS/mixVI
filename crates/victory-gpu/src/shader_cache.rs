@@ -550,6 +550,23 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    let key = if let Some(trace) = options.gather_store_trace {
+        use victory_shader::emit::GatherStoreTrace::{First, Second};
+        let (variant, origin) = match trace {
+            First(origin) => (0, origin),
+            Second(origin) => (1, origin),
+        };
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"Final Gather diffuse and alternate stores");
+        h.update(&[variant]);
+        for v in origin {
+            h.update(&v.to_le_bytes());
+        }
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.pppc_wave64 {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -736,6 +753,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         wave32_lockstep: false,
         shadow_sample_trace: false,
         pppc_trace: victory_shader::emit::PppcTrace::Off,
+        gather_store_trace: None,
         pppc_wave64: false,
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
         frame_seconds_at: None,
@@ -1388,6 +1406,21 @@ mod tests {
         assert_ne!(translation_build(off), translation_build(on(0x3a4)));
         assert_ne!(translation_build(on(0x3a4)), translation_build(on(0x3a8)));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { frame_seconds_at: None, ..off }));
+    }
+
+    #[test]
+    fn gather_store_traces_have_a_key_per_variant_and_patch() {
+        use victory_shader::emit::GatherStoreTrace::{First, Second};
+
+        let off = victory_shader::emit::Options::default();
+        let trace = |gather_store_trace| victory_shader::emit::Options {
+            gather_store_trace: Some(gather_store_trace), ..off
+        };
+        let first = translation_build(trace(First([352, 326])));
+        assert_ne!(first, translation_build(off));
+        assert_ne!(first, translation_build(trace(First([353, 326]))));
+        assert_ne!(first, translation_build(trace(First([352, 327]))));
+        assert_ne!(first, translation_build(trace(Second([352, 326]))));
     }
 
     /// Lane-dependent inputs kept out of the values one per console wave

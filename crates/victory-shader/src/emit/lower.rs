@@ -4375,6 +4375,14 @@ impl<'a> Lower<'a> {
         if self.x.mac.pppc_trace != super::PppcTrace::Off {
             self.trace_pppc_checkpoint(inst, b, i);
         }
+        if self.x.mac.gather_store_trace.is_some() && inst.machine.offset == 0x001c {
+            // One group confirms the trace binding before the first conditional store.
+            if let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) {
+                let zero = self.s.m.i32(0);
+                let first = self.s.m.cmp(self.cur, pred::EQ, group, zero);
+                self.trace_shadow_checkpoint_words(inst, [zero; 5], Some(first));
+            }
+        }
         match r {
             Ok(()) => Ok(()),
             Err(why) if effect => Err(unsupported(offset, why)),
@@ -9924,8 +9932,13 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 };
             }
+            let gather_output = self.x.mac.gather_store_trace.filter(|_| coords == 2 && self.used_kind(src)
+                .is_some_and(|used| used.slot == 1 && matches!(used.table_offset_dwords, 112 | 120)));
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
+            if let Some(trace) = gather_output {
+                self.trace_gather_store(trace, inst, [cs[0], cs[1]], [vals[0], vals[1], vals[2]]);
+            }
             let mut args = vec![h];
             args.extend(cs);
             args.extend(vals);
@@ -10495,15 +10508,40 @@ impl<'a> Lower<'a> {
         self.trace_shadow_checkpoint_words(inst, words, guard);
     }
 
+    fn trace_gather_store(&mut self, trace: super::GatherStoreTrace, inst: &Inst, [x, y]: [V; 2], rgb: [V; 3]) {
+        use super::GatherStoreTrace::{First, Second};
+        let origin = match trace {
+            First(origin) | Second(origin) => origin,
+        };
+        let [r, g, b] = rgb.map(|v| self.as_int(v));
+        let [ox, oy] = origin.map(|v| self.s.m.i32(v));
+        let limit = self.s.m.i32(32);
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { return };
+        let zero = self.s.m.i32(0);
+        let c = self.cur;
+        let dx = self.s.m.bin(c, Bin::Sub, x, ox);
+        let dy = self.s.m.bin(c, Bin::Sub, y, oy);
+        let in_x = self.s.m.cmp(c, pred::IULT, dx, limit);
+        let in_y = self.s.m.cmp(c, pred::IULT, dy, limit);
+        let inside = self.s.m.bin(c, Bin::And, in_x, in_y);
+        let first = self.s.m.cmp(c, pred::EQ, group, zero);
+        let selected = self.s.m.bin(c, Bin::Or, inside, first);
+        self.trace_shadow_checkpoint_words(inst, [x, y, r, g, b], Some(selected));
+    }
+
     /// One group per grid cell keeps the capture small while retaining all
     /// lanes of each selected group. One counter orders events within a lane.
     fn trace_shadow_words(&mut self, site: usize, index: V, words: [V; 5], guard: Option<V>) {
-        use super::{SHADOW_SAMPLE_HEADER_BYTES, SHADOW_SAMPLE_RECORD_BYTES, SHADOW_SAMPLE_RECORDS, SHADOW_SAMPLE_UAV};
+        use super::{GATHER_STORE_TRACE_RECORDS, SHADOW_SAMPLE_HEADER_BYTES, SHADOW_SAMPLE_RECORD_BYTES,
+            SHADOW_SAMPLE_RECORDS, SHADOW_SAMPLE_UAV};
         let Val::I32(x) = self.compute_id("groupId.i32", 94, 0) else { return };
         let Val::I32(y) = self.compute_id("groupId.i32", 94, 1) else { return };
         let c = self.cur;
         let [one, ten, twenty] = [1, 10, 20].map(|n| self.s.m.i32(n));
-        let (selected, thread) = if self.x.mac.pppc_trace != super::PppcTrace::Off {
+        let gather = self.x.mac.gather_store_trace.is_some();
+        let (selected, thread) = if gather {
+            (guard, None)
+        } else if self.x.mac.pppc_trace != super::PppcTrace::Off {
             // PPPC dispatches along x. A flat workgroup thread ID distinguishes
             // all four Metal SIMD groups that share the same tile.
             (guard, Some(self.relabelled_flat()))
@@ -10522,7 +10560,7 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let iu = self.s.m.undef(self.s.t.i32);
         let record = self.atomic_bin_op(c, &[h, zero, zero, iu, iu, one]);
-        let limit = self.s.m.i32(SHADOW_SAMPLE_RECORDS);
+        let limit = self.s.m.i32(if gather { GATHER_STORE_TRACE_RECORDS } else { SHADOW_SAMPLE_RECORDS });
         let fits = self.s.m.cmp(c, pred::IULT, record, limit);
         let inner = self.begin_guarded(Some(fits));
         let c = self.cur;

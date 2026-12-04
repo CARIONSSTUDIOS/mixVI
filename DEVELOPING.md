@@ -36,6 +36,7 @@ cargo xtask policy            # asset check
 
 Use the [MIXVI reproduction guide](docs/reproduce-mixvi.md) to match the native Metal launch profile, prewarm and opening test windows before comparing a collaborator's results.
 
+- After a change to rendering or texture loading, rerun native Metal shader and pipeline preparation with the same profile as the gameplay check. Verify that prewarm resolved every queued pipeline before evaluating the fix. When a translation changes the generated shader, update its cache key if the existing key would allow reuse of the previous shader.
 - For MIXVI opening replays, record the scene, elapsed time, render and output sizes, and switch values alongside the result. Keep the window captures outside Git and record their filenames in the [screenshot index](docs/screenshots.md). Update the [handoff](CONTINUE-WITH-AI.md) with the measurements and open issues.
 
 - **Use fixed views, so runs can be compared:**

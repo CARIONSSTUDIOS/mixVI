@@ -28,7 +28,9 @@ An opt-in Metal cache fix protects compiled pipelines when the original 32 archi
 
 A bounded timing replay reached the prison title with the cell wall and bunk visible. An earlier replay showed the yard through the missing wall at the same title. The cleaner timing run still had individual frame gaps up to 1.30 seconds and the phone went dark. An indexed texture cleanup experiment left the launcher defaults in place after a slower diner replay. A separate native release trial also produced more long frame gaps and logged one recovered GPU hang. The main branch retains the original release path. [Scene timing and cleanup measurements](CONTINUE-WITH-AI.md#scene-transitions-and-individual-frame-timing)
 
-The latest diner comparison traced a lighting dropout to the primary ray pass. Both acceleration structures had valid, mapped roots and every eligible triangle result reached the binning pass. Adding explicit root registration left the affected grid cell at 26 geometry hits against a cutoff of 128. The replay still showed uneven diner lighting. [Primary probe comparison](CONTINUE-WITH-AI.md#primary-probe-ray-coverage)
+A diner comparison traced a lighting dropout to the primary ray pass. Both acceleration structures had valid, mapped roots and every eligible triangle result reached the binning pass. Adding explicit root registration left the affected grid cell at 26 geometry hits against a cutoff of 128. The replay still showed uneven diner lighting. [Primary probe comparison](CONTINUE-WITH-AI.md#primary-probe-ray-coverage)
+
+The follow-up captured 57 in-range intersections on diner rays that ended as misses. All 57 passed the shader's face and distance tests. Six read a reserved material entry and 51 continued with populated material records. [Triangle filtering measurements](CONTINUE-WITH-AI.md#primary-traversal-and-triangle-filtering)
 
 ## Run the measured MIXVI profile
 

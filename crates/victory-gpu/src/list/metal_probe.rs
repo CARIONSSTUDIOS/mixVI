@@ -5,7 +5,7 @@ use super::{Recording, Root, This};
 use crate::metal::format::mtl;
 use crate::metal::{SharedBuffer, texture::MetalTexture};
 use crate::pipeline::metal::{
-    CHECK_PROBE_GEOMETRY, FINAL_GATHER_0, FINAL_GATHER_1, INJECT_PROBE_RADIANCE, MetalPipeline,
+    CHECK_PROBE_GEOMETRY, FINAL_GATHER_0, FINAL_GATHER_1, INJECT_PROBE_RADIANCE, MetalPipeline, PRIMARY_PROBE_WITH_FAR,
     REGISTER_PROBE_REQUESTS, RESOLVE_PROBE_RAY_MISS, UPDATE_PROBE_GRID, injection_trace_on,
     probe_allocation_trace_on, probe_geometry_trace_on, probe_material_trace, ray_miss_trace_on,
 };
@@ -568,7 +568,7 @@ pub(super) fn pppc_trace_capture() -> Option<TargetDump> {
 }
 
 pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static MetalPipeline, TargetDump)> {
-    static CAPTURED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    static CAPTURED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
     let trace = pipeline.gather_store_pipeline()?;
     let (shader, _) = pipeline.stages.first()?;
     let frame = crate::frame::current();
@@ -593,6 +593,7 @@ pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static
         REGISTER_PROBE_REQUESTS if trace_scene_gather(frame) && gather_atlas_frame(frame) => (4, "probe-allocation-requests"),
         UPDATE_PROBE_GRID if trace_scene_gather(frame) && gather_atlas_frame(frame) => (5, "probe-grid-update"),
         CHECK_PROBE_GEOMETRY if probe_geometry_frame(frame) => (6, "probe-geometry-stores"),
+        PRIMARY_PROBE_WITH_FAR if trace_scene_gather(frame) && gather_atlas_frame(frame) => (7, "primary-probe-traversal"),
         FINAL_GATHER_0 if trace_scene_gather(frame) => (0, "gather-stores-0"),
         FINAL_GATHER_1 if trace_scene_gather(frame) => (1, "gather-stores-1"),
         _ => return None,
@@ -613,6 +614,7 @@ pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static
             };
             (name, victory_shader::emit::SHADOW_SAMPLE_RECORDS)
         }
+        7 => (name, victory_shader::emit::PRIMARY_TRAVERSAL_TRACE_RECORDS),
         _ => (name, victory_shader::emit::GATHER_STORE_TRACE_RECORDS),
     };
     let dump = compute_trace_dump(folder, name, frame, capacity)?;

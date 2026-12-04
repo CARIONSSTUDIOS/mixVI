@@ -4,6 +4,120 @@ use super::{Bin, Inst, Lower, Reg, V, pred};
 use crate::emit::ProbeMaterialTrace;
 
 impl Lower<'_> {
+    fn primary_probe_ray(&mut self, cell: u32) -> Option<(V, V, V, V)> {
+        use Reg::{S, V};
+        let [Some(x), Some(y), Some(width), Some(slot), Some(active_cell)] = [
+            (0x019c, V(0)), (0x01b8, V(1)), (0x0088, S(61)),
+            (0x0368, S(58)), (0x01d0, S(62)),
+        ].map(|(site, reg)| self.probe_allocation_value(site, reg, true)) else { return None };
+        let c = self.cur;
+        let row = self.s.m.bin(c, Bin::Mul, y, width);
+        let direction = self.s.m.bin(c, Bin::Add, row, x);
+        let plane = self.s.m.bin(c, Bin::Mul, width, width);
+        let first = self.s.m.bin(c, Bin::Mul, slot, plane);
+        let index = self.s.m.bin(c, Bin::Add, first, direction);
+        let cascade_mask = self.s.m.i32(!0x7fff);
+        let cascade = self.s.m.bin(c, Bin::And, active_cell, cascade_mask);
+        let expected = self.s.m.i32(cell & !0x7fff);
+        let mut selected = self.s.m.cmp(c, pred::EQ, cascade, expected);
+        // Include immediate neighbors without crossing a grid edge or cascade.
+        for shift in [0, 5, 10] {
+            let axis = cell >> shift & 31;
+            let low = axis.saturating_sub(1);
+            let high = (axis + 1).min(31);
+            let shift = self.s.m.i32(shift);
+            let coordinate = self.s.m.bin(c, Bin::LShr, active_cell, shift);
+            let mask = self.s.m.i32(31);
+            let coordinate = self.s.m.bin(c, Bin::And, coordinate, mask);
+            let extent = self.s.m.i32(high - low + 1);
+            let low = self.s.m.i32(low);
+            let delta = self.s.m.bin(c, Bin::Sub, coordinate, low);
+            let in_range = self.s.m.cmp(c, pred::IULT, delta, extent);
+            selected = self.s.m.bin(c, Bin::And, selected, in_range);
+        }
+        Some((index, direction, active_cell, selected))
+    }
+
+    pub(super) fn trace_primary_probe_ray(&mut self, cell: u32, inst: &Inst, b: usize, i: usize) {
+        use Reg::V;
+        let site = inst.machine.offset;
+        if matches!(site, 0x142c | 0x1488 | 0x1544 | 0x400c | 0x4068 | 0x4124) {
+            self.trace_primary_triangle_gate(cell, inst, b, i);
+            return;
+        }
+        if !matches!(site, 0x074c | 0x8d00) {
+            return;
+        }
+        let Some((index, _, active_cell, selected)) = self.primary_probe_ray(cell) else { return };
+        let Ok(guard) = self.guard(b, i) else { return };
+        let selected = guard.map_or(selected, |g| self.s.m.bin(self.cur, Bin::And, selected, g));
+        if site == 0x074c {
+            let [Some(ox), Some(oy), Some(oz), Some(extent), Some(dx), Some(dy), Some(dz)] = [
+                (0x0304, V(7)), (0x030c, V(8)), (0x0314, V(9)), (site, V(18)),
+                (0x0598, V(5)), (0x05ac, V(6)), (0x0548, V(4)),
+            ].map(|(site, reg)| self.probe_allocation_value(site, reg, true)) else { return };
+            let zero = self.s.m.i32(0);
+            self.trace_shadow_words(site, index, [ox, oy, oz, extent, active_cell], Some(selected));
+            self.trace_shadow_words(site + 1, index, [dx, dy, dz, zero, zero], Some(selected));
+        } else {
+            let [Some(first), Some(second), Some(third), Some(word)] = [
+                (site, V(4)), (0x8d08, V(8)), (0x8d10, V(12)), (site, V(0)),
+            ].map(|(site, reg)| self.probe_allocation_value(site, reg, false)) else { return };
+            self.trace_shadow_words(site, index, [first, second, third, word, active_cell], Some(selected));
+        }
+    }
+
+    pub(super) fn trace_primary_probe_node(
+        &mut self, cell: u32, site: usize, [lo, hi, kind]: [V; 3], [r0, r1, r2, r3]: [V; 4], head: [V; 3],
+    ) {
+        let Some((index, selected)) = self.primary_probe_walk(cell) else { return };
+        self.trace_shadow_words(site, index, [lo, hi, kind, r0, r1], Some(selected));
+        let [h0, h1, extent] = head;
+        self.trace_shadow_words(site + 1, index, [r2, r3, h0, h1, extent], Some(selected));
+    }
+
+    fn primary_probe_walk(&mut self, cell: u32) -> Option<(V, V)> {
+        let (index, direction, active_cell, selected) = self.primary_probe_ray(cell)?;
+        // Keep every ray's inputs and result. Sample one walk in eight in the
+        // requested cell and one in 32 in each neighbor.
+        let three = self.s.m.i32(3);
+        let c = self.cur;
+        let center = self.s.m.i32(cell);
+        let center = self.s.m.cmp(c, pred::EQ, active_cell, center);
+        let seven = self.s.m.i32(7);
+        let thirty_one = self.s.m.i32(31);
+        let mask = self.s.m.select(c, center, seven, thirty_one);
+        let residue = self.s.m.bin(c, Bin::And, direction, mask);
+        let sample = self.s.m.cmp(c, pred::EQ, residue, three);
+        let selected = self.s.m.bin(c, Bin::And, selected, sample);
+        Some((index, selected))
+    }
+
+    fn trace_primary_triangle_gate(&mut self, cell: u32, inst: &Inst, b: usize, i: usize) {
+        use Reg::V;
+        let site = inst.machine.offset;
+        let fields = match site {
+            // Distance, extent, signed face test, instance flags, triangle type.
+            0x142c => [(0x1424, 42, false), (0x1424, 20, false), (0x1408, 54, false), (0x13e8, 34, false), (0x13d0, 50, false)],
+            0x400c => [(0x4004, 53, false), (0x4004, 36, false), (0x3fe8, 64, false), (0x3fc8, 38, false), (0x3fb0, 60, false)],
+            // Triangle passed the range and face tests. Record whether it
+            // needs a material lookup and the packed front-face code.
+            0x1488 => [(0x148c, 56, false), (0x1484, 53, true), (0x1424, 42, false), (0x1488, 27, false), (0x1448, 34, false)],
+            0x4068 => [(0x406c, 66, false), (0x4064, 63, true), (0x4004, 53, false), (0x4068, 34, false), (0x4028, 38, false)],
+            // Material index and the flags consumed by the next checks.
+            0x1544 => [(site, 57, false), (site, 55, true), (0x1424, 42, false), (0x1484, 53, true), (0x148c, 56, false)],
+            0x4124 => [(site, 67, false), (site, 64, true), (0x4004, 53, false), (0x4064, 63, true), (0x406c, 66, false)],
+            _ => return,
+        };
+        let Some((index, selected)) = self.primary_probe_walk(cell) else { return };
+        let [Some(a), Some(b_word), Some(c), Some(d), Some(e)] = fields.map(|(site, reg, written)| {
+            self.probe_allocation_value(site, V(reg), written)
+        }) else { return };
+        let Ok(guard) = self.guard(b, i) else { return };
+        let selected = guard.map_or(selected, |g| self.s.m.bin(self.cur, Bin::And, selected, g));
+        self.trace_shadow_words(site, index, [a, b_word, c, d, e], Some(selected));
+    }
+
     pub(super) fn trace_probe_requests(&mut self, inst: &Inst, b: usize, i: usize) {
         use Reg::{S, V};
         let site = inst.machine.offset;

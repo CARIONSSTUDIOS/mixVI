@@ -1,7 +1,7 @@
 //! Page windows for the screen-probe top-level acceleration structures.
 
 use super::{Recording, Root};
-use crate::pipeline::metal::MetalPipeline;
+use crate::pipeline::metal::{MetalPipeline, PRIMARY_PROBE_WITH_FAR};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,7 +12,7 @@ pub(super) const SCREEN_PROBE_ROOTS: [u32; 3] = [8, 24, 48];
 pub(super) fn primary_probe_roots(hash: &str) -> &'static [u32] {
     match hash {
         "aeb93e0888250bd3" => &[32],
-        "3592426e3e9142d8" => &[32, 48],
+        PRIMARY_PROBE_WITH_FAR => &[32, 48],
         _ => &[],
     }
 }

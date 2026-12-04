@@ -4413,6 +4413,9 @@ impl<'a> Lower<'a> {
             Some(super::GatherStoreTrace::ProbeMaterial(material)) => {
                 self.trace_probe_material(material, inst, b, i);
             }
+            Some(super::GatherStoreTrace::PrimaryTraversal(cell)) => {
+                self.trace_primary_probe_ray(cell, inst, b, i);
+            }
             _ => {}
         }
         match r {
@@ -5684,6 +5687,13 @@ impl<'a> Lower<'a> {
         coherent: bool,
         active: Option<V>,
     ) -> (V, V) {
+        let e = self.memory_access(lo, hi, bytes, write, coherent, active);
+        (e.handle, e.offset)
+    }
+
+    fn memory_access(
+        &mut self, lo: V, hi: V, bytes: u32, write: bool, coherent: bool, active: Option<V>,
+    ) -> MemoryEntry {
         let e = self.memory_entry(lo, hi, write, coherent);
         let c = self.cur;
         // Writes always mark (written or missed pages), reads only misses.
@@ -5736,7 +5746,7 @@ impl<'a> Lower<'a> {
         if !write && bytes > 4 && self.x.mac.cross_page_reads && !self.pages.one_page {
             self.page_tail(lo, hi, bytes, e.handle, e.offset, active);
         }
-        (e.handle, e.offset)
+        e
     }
 
     /// Bitmap bit for a page-table lookup: `l1` in block 0 when the 256 MiB
@@ -10544,7 +10554,7 @@ impl<'a> Lower<'a> {
     /// lanes of each selected group. One counter orders events within a lane.
     fn trace_shadow_words(&mut self, site: usize, index: V, words: [V; 5], guard: Option<V>) {
         use super::{GATHER_STORE_TRACE_RECORDS, GatherStoreTrace, INJECTION_TILE_TRACE_RECORDS,
-            PROBE_MATERIAL_TRACE_RECORDS, SHADOW_SAMPLE_HEADER_BYTES, SHADOW_SAMPLE_RECORD_BYTES,
+            PRIMARY_TRAVERSAL_TRACE_RECORDS, PROBE_MATERIAL_TRACE_RECORDS, SHADOW_SAMPLE_HEADER_BYTES, SHADOW_SAMPLE_RECORD_BYTES,
             SHADOW_SAMPLE_RECORDS, SHADOW_SAMPLE_UAV};
         let Val::I32(x) = self.compute_id("groupId.i32", 94, 0) else { return };
         let Val::I32(y) = self.compute_id("groupId.i32", 94, 1) else { return };
@@ -10575,6 +10585,7 @@ impl<'a> Lower<'a> {
         let capacity = match self.x.mac.gather_store_trace {
             Some(GatherStoreTrace::InjectTiles(_)) => INJECTION_TILE_TRACE_RECORDS,
             Some(GatherStoreTrace::ProbeMaterial(_)) => PROBE_MATERIAL_TRACE_RECORDS,
+            Some(GatherStoreTrace::PrimaryTraversal(_)) => PRIMARY_TRAVERSAL_TRACE_RECORDS,
             Some(GatherStoreTrace::RayMiss | GatherStoreTrace::RayMissTaps(_)) => SHADOW_SAMPLE_RECORDS,
             Some(_) => GATHER_STORE_TRACE_RECORDS,
             None => SHADOW_SAMPLE_RECORDS,

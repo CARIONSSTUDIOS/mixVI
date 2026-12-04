@@ -5131,12 +5131,9 @@ mod tests {
             return;
         }
         reset_for_test();
-        let make_mem = |w: u64, h: u32, mip0: bool| {
-            let res = crate::resource::test_texture(w, h, 87, 0);
-            let (_, mut desc) = crate::resource::texture_memory(res).expect("desc");
-            if mip0 {
-                desc.mip_levels = 0;
-            }
+        let make_mem = |w: u64, h: u32, mips: u16| {
+            let res = crate::resource::test_texture_mips(w, h, 87, 0, mips);
+            let (_, desc) = crate::resource::texture_memory(res).expect("desc");
             let layout = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.clone();
             let len = (layout.size as usize).next_multiple_of(1 << 16);
             // SAFETY: fresh allocation of ours.
@@ -5144,19 +5141,21 @@ mod tests {
             assert!(!mem.is_null());
             (mem, desc)
         };
-        let (dead_mem, dead_desc) = make_mem(1024, 1024, false);
-        let (live_spec_mem, live_spec_desc) = make_mem(1024, 1024, false);
-        let (needed_mem, needed_desc) = make_mem(512, 512, false);
-        let (oversized_mem, oversized_desc) = make_mem(1024, 1024, false);
+        let (dead_mem, dead_desc) = make_mem(1024, 1024, 1);
+        let (live_spec_mem, live_spec_desc) = make_mem(1024, 1024, 2);
+        let (needed_mem, needed_desc) = make_mem(512, 512, 2);
+        let (oversized_mem, oversized_desc) = make_mem(1024, 1024, 1);
 
         let dead = speculative(|| texture_of(dead_mem as usize, &dead_desc)).expect("dead copy");
         let live_spec = speculative(|| texture_of(live_spec_mem as usize, &live_spec_desc)).expect("live spec copy");
+        assert_eq!(live_spec.detail(), (0, 2), "a full-res chain can be demoted");
         add_slot(&live_spec);
         let drawn = texture_of(needed_mem as usize, &needed_desc).expect("drawn copy");
         add_slot(&drawn);
+        note_sampled(&drawn);
 
-        // Set cap so current copy_bytes (~9 MiB) is just above full_mib (3/4 cap)
-        // and well below 15/16 cap (~11.25 MiB): previously cull() freed 0 bytes here.
+        // The refused texture would exceed the three-quarter speculative limit
+        // while existing copies are still below the pressure sweep's limit.
         let cap = (copy_bytes() + 4096) * 4 / 3;
         TEST_CAP.store(cap, Ordering::Release);
         assert!(speculative(|| texture_of(oversized_mem as usize, &oversized_desc)).is_none(), "oversized 1-mip refused past 3/4 cap");
@@ -5167,12 +5166,12 @@ mod tests {
         assert!(cached(live_spec_mem as usize, &live_spec_desc).is_some(), "live speculative copy kept when dead reclamation suffices");
         assert!(cached(needed_mem as usize, &needed_desc).is_some(), "draw-sampled copy kept");
 
-        // Now simulate filling the 7/8 speculative low-detail limit: cull must
-        // evict the live full-res speculative copy while preserving `drawn`.
+        // Simulate filling the 7/8 speculative limit after the live copy has
+        // gone unused long enough to be eligible for demotion.
         let tight_cap = copy_bytes() * 8 / 7 + 4096;
         TEST_CAP.store(tight_cap, Ordering::Release);
         PRESSURE_SPARE_FULL.store(true, Ordering::Release);
-        cull(sweep_frame);
+        cull(crate::frame::current().saturating_add(30));
         assert!(cached(live_spec_mem as usize, &live_spec_desc).is_none(), "live full-res speculative copy evicted when 7/8 cap fills");
         assert!(cached(needed_mem as usize, &needed_desc).is_some(), "draw-sampled copy must not be evicted by speculative pressure");
 

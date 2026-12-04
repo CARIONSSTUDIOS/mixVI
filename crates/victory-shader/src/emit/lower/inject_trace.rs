@@ -1,4 +1,4 @@
-//! Trace one texel per screen probe from ray input to the radiance atlas.
+//! Trace screen-probe ray inputs and the radiance atlas.
 
 use super::{Bin, Inst, Lower, Reg, V, Val, pred};
 
@@ -10,6 +10,17 @@ impl Lower<'_> {
         let local = self.s.m.bin(self.cur, Bin::Or, x, y);
         let zero = self.s.m.i32(0);
         Some((probe, self.s.m.cmp(self.cur, pred::EQ, local, zero)))
+    }
+
+    fn injection_weight(&mut self, inst: &Inst, b: usize) -> Option<[V; 4]> {
+        let weight = self.i32_of(inst.read(Reg::V(18))?).ok()?;
+        // Read the accumulated values before the normalization overwrites them.
+        let sum = [(0x2038, 17), (0x203c, 16), (0x2040, 15)].map(|(site, reg)| {
+            let op = self.x.p.blocks[b].insts.iter().find(|op| op.machine.offset == site)?;
+            self.i32_of(op.read(Reg::V(reg))?).ok()
+        });
+        let [Some(r), Some(g), Some(b)] = sum else { return None };
+        Some([weight, r, g, b])
     }
 
     pub(super) fn trace_injection_input(&mut self, inst: &Inst, b: usize, i: usize) {
@@ -39,14 +50,7 @@ impl Lower<'_> {
                 [count, zero, zero, zero, zero]
             }
             Input::Weight => {
-                let Some(weight) = inst.read(Reg::V(18)).and_then(|value| self.i32_of(value).ok()) else { return };
-                // The three multiplies use the accumulated values that reach
-                // the normalization test before any of them is overwritten.
-                let sum = [(0x2038, 17), (0x203c, 16), (0x2040, 15)].map(|(site, reg)| {
-                    let op = self.x.p.blocks[b].insts.iter().find(|op| op.machine.offset == site)?;
-                    self.i32_of(op.read(Reg::V(reg))?).ok()
-                });
-                let [Some(r), Some(g), Some(b)] = sum else { return };
+                let Some([weight, r, g, b]) = self.injection_weight(inst, b) else { return };
                 [weight, r, g, b, zero]
             }
             Input::PackedRgb => {
@@ -59,6 +63,67 @@ impl Lower<'_> {
             }
         };
         self.trace_shadow_words(inst.machine.offset, probe, payload, Some(active));
+    }
+
+    pub(super) fn trace_injection_tile(&mut self, inst: &Inst, b: usize, i: usize, residue: u32) {
+        let site = inst.machine.offset;
+        if !matches!(site, 0x11dc | 0x11e4 | 0x1b08 | 0x2030) {
+            return;
+        }
+        let Some(words) = self.injection_tile_words(inst, b) else { return };
+        let Val::I32(probe) = self.compute_id("groupId.i32", 94, 0) else { return };
+        let mask = self.s.m.i32(7);
+        let residue = self.s.m.i32(residue);
+        let class = self.s.m.bin(self.cur, Bin::And, probe, mask);
+        let selected = self.s.m.cmp(self.cur, pred::EQ, class, residue);
+        let Ok(guard) = self.guard(b, i) else { return };
+        let active = guard.map_or(selected, |g| self.s.m.bin(self.cur, Bin::And, selected, g));
+        self.trace_shadow_words(site, probe, words, Some(active));
+    }
+
+    fn injection_tile_words(&mut self, inst: &Inst, b: usize) -> Option<[V; 5]> {
+        let zero = self.s.m.i32(0);
+        let words = match inst.machine.offset {
+            // Shared radiance is packed as RG and B/distance halves.
+            0x11dc => {
+                let [Some(address), Some(rg), Some(bd)] = [24, 23, 22]
+                    .map(|reg| self.i32_of(inst.read(Reg::V(reg))?).ok()) else { return None };
+                [address, rg, bd, zero, zero]
+            }
+            0x11e4 => {
+                let [Some(address), Some(x), Some(y)] = [27, 21, 20]
+                    .map(|reg| self.i32_of(inst.read(Reg::V(reg))?).ok()) else { return None };
+                let store = self.x.p.blocks[b].insts.iter().find(|op| op.machine.offset == 0x11ec)?;
+                let z = self.i32_of(store.read(Reg::V(18))?).ok()?;
+                [address, x, y, z, zero]
+            }
+            // The consumer's world direction and uniform ray-loop bound.
+            0x1b08 => {
+                let [Some(x), Some(y), Some(z)] = [(0x1afc, 5), (0x1b04, 9), (0x1b08, 25)]
+                    .map(|(site, reg)| {
+                        let op = self.x.p.blocks[b].insts.iter().find(|op| op.machine.offset == site)?;
+                        self.i32_of(op.write(Reg::V(reg))?).ok()
+                    }) else { return None };
+                let loop_start = self.x.p.blocks.iter().flat_map(|block| &block.insts)
+                    .find(|op| op.machine.offset == 0x1a64)?;
+                let limit = self.i32_of(loop_start.read(Reg::S(1))?).ok()?;
+                [self.injection_tile_texel()?, x, y, z, limit]
+            }
+            0x2030 => {
+                let [weight, r, g, b] = self.injection_weight(inst, b)?;
+                [self.injection_tile_texel()?, weight, r, g, b]
+            }
+            _ => return None,
+        };
+        Some(words)
+    }
+
+    fn injection_tile_texel(&mut self) -> Option<V> {
+        let Val::I32(x) = self.compute_id("threadIdInGroup.i32", 95, 0) else { return None };
+        let Val::I32(y) = self.compute_id("threadIdInGroup.i32", 95, 1) else { return None };
+        let three = self.s.m.i32(3);
+        let row = self.s.m.bin(self.cur, Bin::Shl, y, three);
+        Some(self.s.m.bin(self.cur, Bin::Or, x, row))
     }
 
     pub(super) fn trace_injection_store(&mut self, inst: &Inst, [x, y]: [V; 2], rgb: [V; 3]) {

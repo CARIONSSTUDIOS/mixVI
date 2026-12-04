@@ -567,8 +567,12 @@ pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static
     if CAPTURED[variant].fetch_max(frame, Ordering::AcqRel) >= frame {
         return None;
     }
-    let dump = compute_trace_dump(folder, name, frame,
-        victory_shader::emit::GATHER_STORE_TRACE_RECORDS)?;
+    let (name, capacity) = if variant == 2 && crate::pipeline::metal::injection_tile_trace().is_some() {
+        ("probe-inject-tiles", victory_shader::emit::INJECTION_TILE_TRACE_RECORDS)
+    } else {
+        (name, victory_shader::emit::GATHER_STORE_TRACE_RECORDS)
+    };
+    let dump = compute_trace_dump(folder, name, frame, capacity)?;
     Some((trace, dump))
 }
 
@@ -1329,7 +1333,7 @@ impl Recording {
             ("trace-binned-mixed-bvh-with-far-before", 0, 56) => 2 << 20,
             ("trace-binned-mixed-bvh-with-far-before", 1, 0) => 4 << 20,
             ("gather-1-inputs", 0, 264 | 280) => 256 << 10,
-            ("gather-inject-rays", 1, 32 | 40) => 2 << 20,
+            ("gather-inject-rays", 0, 56) | ("gather-inject-rays", 1, 32 | 40) => 2 << 20,
             ("ray-dispatch-bin-after", 1, 16) | ("ray-dispatch-miss-before", 1, 88) => 4 << 20,
             (stage, 1, _) if stage.starts_with("ray-dispatch-") => 2 << 20,
             (stage, 1, 16) if stage.starts_with("gather-prefilter-") => 256 << 10,
@@ -1708,6 +1712,9 @@ impl Recording {
                 (INJECT_PROBE_RADIANCE, "before") if injection_trace_on() => {
                     for word in [8, 32, 40, 48, 56, 72] {
                         self.probe_light_buffer(frame, "gather-inject-rays", (1, word));
+                    }
+                    if crate::pipeline::metal::injection_tile_trace().is_some() {
+                        self.probe_light_buffer(frame, "gather-inject-rays", (0, 56));
                     }
                     self.probe_post_constants(frame, "gather-inject-rays", 1, (1, 144));
                 }

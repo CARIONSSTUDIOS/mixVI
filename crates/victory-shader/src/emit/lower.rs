@@ -4396,8 +4396,12 @@ impl<'a> Lower<'a> {
                 _ => {}
             }
         }
-        if self.x.mac.gather_store_trace == Some(super::GatherStoreTrace::Inject) {
-            self.trace_injection_input(inst, b, i);
+        match self.x.mac.gather_store_trace {
+            Some(super::GatherStoreTrace::Inject) => self.trace_injection_input(inst, b, i),
+            Some(super::GatherStoreTrace::InjectTiles(residue)) => {
+                self.trace_injection_tile(inst, b, i, residue);
+            }
+            _ => {}
         }
         match r {
             Ok(()) => Ok(()),
@@ -10527,8 +10531,9 @@ impl<'a> Lower<'a> {
     /// One group per grid cell keeps the capture small while retaining all
     /// lanes of each selected group. One counter orders events within a lane.
     fn trace_shadow_words(&mut self, site: usize, index: V, words: [V; 5], guard: Option<V>) {
-        use super::{GATHER_STORE_TRACE_RECORDS, SHADOW_SAMPLE_HEADER_BYTES, SHADOW_SAMPLE_RECORD_BYTES,
-            SHADOW_SAMPLE_RECORDS, SHADOW_SAMPLE_UAV};
+        use super::{GATHER_STORE_TRACE_RECORDS, GatherStoreTrace, INJECTION_TILE_TRACE_RECORDS,
+            SHADOW_SAMPLE_HEADER_BYTES, SHADOW_SAMPLE_RECORD_BYTES, SHADOW_SAMPLE_RECORDS,
+            SHADOW_SAMPLE_UAV};
         let Val::I32(x) = self.compute_id("groupId.i32", 94, 0) else { return };
         let Val::I32(y) = self.compute_id("groupId.i32", 94, 1) else { return };
         let c = self.cur;
@@ -10555,7 +10560,12 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let iu = self.s.m.undef(self.s.t.i32);
         let record = self.atomic_bin_op(c, &[h, zero, zero, iu, iu, one]);
-        let limit = self.s.m.i32(if gather { GATHER_STORE_TRACE_RECORDS } else { SHADOW_SAMPLE_RECORDS });
+        let capacity = match self.x.mac.gather_store_trace {
+            Some(GatherStoreTrace::InjectTiles(_)) => INJECTION_TILE_TRACE_RECORDS,
+            Some(_) => GATHER_STORE_TRACE_RECORDS,
+            None => SHADOW_SAMPLE_RECORDS,
+        };
+        let limit = self.s.m.i32(capacity);
         let fits = self.s.m.cmp(c, pred::IULT, record, limit);
         let inner = self.begin_guarded(Some(fits));
         let c = self.cur;

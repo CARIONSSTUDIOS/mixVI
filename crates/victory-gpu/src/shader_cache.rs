@@ -551,19 +551,20 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         key
     };
     let key = if let Some(trace) = options.gather_store_trace {
-        use victory_shader::emit::GatherStoreTrace::{First, Second};
+        use victory_shader::emit::GatherStoreTrace::{First, Inject, InjectTiles, Second};
         let (variant, origin) = match trace {
             First(origin) => (0, origin),
             Second(origin) => (1, origin),
-            victory_shader::emit::GatherStoreTrace::Inject => (2, [0; 2]),
+            Inject => (2, [0; 2]),
+            InjectTiles(residue) => (3, [residue, 0]),
         };
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        if matches!(trace, victory_shader::emit::GatherStoreTrace::Inject) {
-            h.update(b"Radiance injection ray and normalization trace");
-        } else {
-            h.update(b"Final Gather probe and candidate selection trace");
-        }
+        match trace {
+            Inject => h.update(b"Radiance injection ray and normalization trace"),
+            InjectTiles(_) => h.update(b"Radiance injection shared ray tiles v2"),
+            First(_) | Second(_) => h.update(b"Final Gather probe and candidate selection trace"),
+        };
         h.update(&[variant]);
         for v in origin {
             h.update(&v.to_le_bytes());
@@ -1415,7 +1416,7 @@ mod tests {
 
     #[test]
     fn gather_store_traces_have_a_key_per_variant_and_patch() {
-        use victory_shader::emit::GatherStoreTrace::{First, Second};
+        use victory_shader::emit::GatherStoreTrace::{First, Inject, InjectTiles, Second};
 
         let off = victory_shader::emit::Options::default();
         let trace = |gather_store_trace| victory_shader::emit::Options {
@@ -1426,6 +1427,9 @@ mod tests {
         assert_ne!(first, translation_build(trace(First([353, 326]))));
         assert_ne!(first, translation_build(trace(First([352, 327]))));
         assert_ne!(first, translation_build(trace(Second([352, 326]))));
+        let tile = translation_build(trace(InjectTiles(0)));
+        assert_ne!(tile, translation_build(trace(Inject)));
+        assert_ne!(tile, translation_build(trace(InjectTiles(1))));
     }
 
     /// Lane-dependent inputs kept out of the values one per console wave

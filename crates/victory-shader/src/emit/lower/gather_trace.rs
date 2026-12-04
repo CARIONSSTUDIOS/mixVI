@@ -12,6 +12,7 @@ impl Lower<'_> {
                 self.trace_injection_store(inst, [x, y], rgb);
                 return;
             }
+            GatherStoreTrace::InjectTiles(_) => return,
         };
         let [r, g, b] = rgb.map(|v| self.as_int(v));
         let Some(selected) = self.gather_trace_pixels(origin, [x, y], 32) else { return };

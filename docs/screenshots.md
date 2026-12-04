@@ -140,3 +140,13 @@ Frame 1699 in `prison-cut-current-archive-set-20261204-171328-917183-pppc-contro
 In `prison-cut-current-levels-20261204-171701-791191-pppc-control-storage-10-phone-app-trace-late-inputs/0`, `window-085.jpg` shows the readable app print above the diagnostic square. Frame 1678 in `post/` contains the handset source, original emissive attachment, selected palette row and entire palette for source index 35234.
 
 In `prison-cut-current-levels-20261204-172509-649551-pppc-control-storage-10-rt-low-phone-app-trace-late-inputs/0`, `window-086.jpg` shows the darker reduced-ray version of the same shot. The full Metal palette files for frames 1723 and 1731 contain only the low-gain entry with the handset's blue tint.
+
+### Diner ceiling lighting
+
+In `prison-cut-current-levels-20261204-173128-372185-pppc-control-storage-10-ceiling-sun-0/0`, `window-091.jpg` shows the fluorescent fixture behind Lucia and the surrounding ceiling. The two native composites are in `post/` at frames 1704 and 1708.
+
+The writable sun-mask replay is `prison-cut-current-levels-20261204-173426-172068-pppc-control-storage-10-ceiling-sun-1/0`. Frame 1730 shows an earlier camera angle of the same diner. The control and trial differ in pose.
+
+The cold-cache shadow trial is `prison-cut-current-levels-20261204-173938-680179-pppc-control-storage-10-ceiling-sun-0-shadow-args-1/0`. At `window-095.jpg`, the diner dialogue appears over black while shader translation is still in progress.
+
+The corrected warm replay is `prison-cut-current-levels-20261204-174351-839233-pppc-control-storage-10-ceiling-sun-0-shadow-args-1/0`. `window-088.jpg` shows Lucia and the fluorescent fixture. The contacts in `ceiling-native.png` show native frames 1700 and 1703, with the lamp visible and uneven lighting still present.

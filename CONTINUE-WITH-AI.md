@@ -1469,6 +1469,16 @@ The 157.6-second bounded run reached frame 2414 with zero GPU errors, 11,703 MiB
 
 ## 4 Dec upstream lighting checks
 
+### Diner ceiling lighting and VIctory-xmem
+
+The normal-ray ceiling replay used the SSD `levels` cache, ten DirectStorage workers, both freeze guards and Rosetta 2. Scene rendering was 1066×600 and MetalFX presented at 1920×1080. The fixture above the waitress area was visible in native frames 1704 and 1708. Its bright pixels were already present in the tiled lighting output. Across 21,684 samples with similar ceiling depth and base color in both frames, median linear luminance was 0.394 and 0.411. The RGBA8 writable sun-mask trial also showed a glowing fixture. Its two captured cameras differed from the control, which prevents a reliable comparison at the fixture. The writable mask remains off in the playback profile.
+
+VIctory-xmem found that a batch can clamp a shadow dispatch's GPU-written indirect arguments before the title updates them. MIXVI's Metal bridge also batches indirect argument clamps across compute dispatches in a barrier-free region. The opt-in `VICTORY_METAL_SHADOW_ARGS_ALONE=1` puts stream barriers immediately around the five dispatch variants in the upstream report. The clamp stays next to the dispatch, and the remaining dispatches use the ordinary batching path. [Upstream patch](https://github.com/lobomfz/VIctory-xmem/pull/445)
+
+The first experimental replay entered a new shader-cache namespace `ec7dce31b4e80470`. The user saw a black screen, and the run translated 767 shaders before the 102-second cutoff. It logged zero GPU errors and never logged an isolated shadow dispatch. The first replay also passed an unsupported three-capture request to the probe. The capture harness now uses the supported two-frame request.
+
+The corrected 100-second replay reused the warm comparison namespace `0f4492b6aa8c2022`. It logged 3,162 cached shader translations, zero new shader translations and zero GPU errors or failed DirectStorage reads. The log confirmed isolation for `0873f80dd84a3c5c`. The diner rendered and the fixture glowed in frames 1700 and 1703. Comparing frame 1703 with control frame 1704, 26,690 ceiling samples matched within 3.5% depth and six byte levels per base-color channel. Median tiled linear luminance was 0.390 in the control and 0.286 with isolation. The median was also lower against control frame 1708. There were visible differences in actor poses and shadowing. This trial confirms that the Metal option runs. Leave it off in ordinary play pending a matched sequence with the actual shadow flicker. The normal-ray ceiling lighting defect remains open. [Local capture index](docs/screenshots.md#diner-ceiling-lighting)
+
 ### Radicle sun-shadow replay
 
 The [Radicle project](https://radicle.network/nodes/iris.radicle.network/rad%3Az2eMdsThVmw85DvnRgcYn5fjEAfhR) advertised `ad77f975` at `vimac-res-fix`. Its shader walk follows scalar copies, uniform phis, and SGPR spill restores when checking whether an EXEC skip can be opened for a whole-wave exchange. MIXVI trials it under `VICTORY_METAL_PPPC_SCALAR_ORIGINS=1` for the four tiled PPPC variants. The option uses a separate translation key. The Radicle texture-cache and queue changes were excluded from this comparison. The SSD replay has `VICTORY_METAL_TEXCACHE=0`.

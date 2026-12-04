@@ -68,6 +68,98 @@ fn wrapped_memory_is_filled_then_copied_by_the_gpu_in_order() {
     m.release(w.handle);
 }
 
+/// A sweep's eviction (`memory::evict_idle`) takes a wrap nothing has reached
+/// for its age out of the page tables and the GPU's residency set, and the
+/// next submission that reaches it names its pages and puts it back first. A
+/// wrap whose pages a registered title buffer or a live window still names is
+/// never unnamed: the table says a shader can read those pages at any moment.
+#[test]
+fn a_wrap_nothing_reaches_is_unnamed_by_a_sweep_and_named_again_by_the_next_submit() {
+    let name = "a_wrap_nothing_reaches_is_unnamed_by_a_sweep_and_named_again_by_the_next_submit";
+    let Some(m) = bridge(name) else { return };
+    let _held = memory::counting_tests();
+    let memory = Memory::new(1 << 16);
+    let (at, len) = (memory.at as usize, memory.len as u64);
+    pages::name_buffer(at as u64, len);
+    memory::wrap(at, memory.len);
+    let place = memory::translate(at as u64, 4).expect("wrapped");
+    assert!(pages::named_at(at as u64 + 0x100), "a title buffer names its pages");
+    // A recorded segment or a submission in flight names it: it stays.
+    let pinned: std::collections::HashSet<Handle> = [place.handle].into_iter().collect();
+    memory::evict_idle(1_000, m, 100, &pinned);
+    assert!(pages::named_at(at as u64 + 0x100), "pinned: never unnamed");
+    // A registered title buffer still names its pages, so the sweep leaves it
+    // named however idle it looks: a shader may compute an address there, and
+    // nothing names an evicted wrap again while its buffer stays registered.
+    let (_, _, renamed, _) = memory::eviction_counts();
+    let (wraps, bytes) = memory::evict_idle(1_000, m, 100, &pinned_except(place.handle));
+    assert_eq!((wraps, bytes), (0, 0), "a page a registered buffer names is never unnamed");
+    assert!(pages::named_at(at as u64 + 0x100), "still named: the buffer keeps its pages");
+    // Once the buffer is released, nothing covers it: the wrap goes. Every
+    // other backing is pinned: it is the process's, and other tests use it.
+    pages::buffer_released(at as u64, len);
+    let (wraps, bytes) = memory::evict_idle(1_000, m, 100, &pinned_except(place.handle));
+    assert!(wraps >= 1 && bytes >= len, "the wrap went: {wraps} wraps, {bytes} bytes");
+    assert!(!pages::named_at(at as u64 + 0x100), "unnamed: its pages read missing");
+    // Reached again: named again, and back in the residency set, before the
+    // submission that reaches it.
+    let back_in = crate::metal_residency::counts().3;
+    let again = memory::translate(at as u64, 4).expect("still wrapped");
+    assert_eq!(again.wrap_id, place.wrap_id, "the same wrap");
+    assert!(again.id.is_some(), "a fresh pair id");
+    assert!(memory::eviction_counts().2 > renamed, "counted as named again");
+    assert!(crate::metal_residency::counts().3 > back_in, "and put back in the residency set");
+    // The GPU still reads the wrap the tables name again.
+    let mut s = Stream::default();
+    s.fill(again.handle, 0, 0x100, 0x3c);
+    s.barrier();
+    s.copy((again.handle, 0), (again.handle, 0x2000), 0x100);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert!(memory.bytes()[0x2000..0x2100].iter().all(|&x| x == 0x3c), "the wrap named again is the GPU's");
+    assert_eq!(m.errors(), 0, "no command buffer failed");
+    pages::buffer_released(at as u64, len);
+    memory::unwrap(at, 0);
+}
+
+/// A wrap a live page window still names is never unnamed by a sweep: the
+/// window keeps the pages covered, and `name_holding`'s covered-page fast path
+/// never names an evicted wrap again. Once the window ages out the pages are
+/// uncovered and the wrap is the sweep's on the next pass.
+#[test]
+fn a_wrap_a_live_page_window_names_is_never_unnamed_until_the_window_ages_out() {
+    let name = "a_wrap_a_live_page_window_names_is_never_unnamed_until_the_window_ages_out";
+    let Some(m) = bridge(name) else { return };
+    let _held = memory::counting_tests();
+    let _pages = pages::pages_held();
+    let memory = Memory::new(1 << 16);
+    let (at, len) = (memory.at as usize, memory.len as u64);
+    // A root address outside every registered buffer makes a window over its
+    // page, the way a mirrored descriptor does.
+    pages::name_holding(at as u64 + 0x100, 4);
+    memory::wrap(at, memory.len);
+    let place = memory::translate(at as u64, 4).expect("wrapped");
+    assert!(pages::named_at(at as u64 + 0x100), "the window names the page");
+    // Idle for a hundred frames: the window is live, so the wrap stays named
+    // however old it looks. Every other backing is pinned.
+    let (wraps, bytes) = memory::evict_idle(1_000, m, 100, &pinned_except(place.handle));
+    assert_eq!((wraps, bytes), (0, 0), "a page a live window names is never unnamed");
+    assert!(pages::named_at(at as u64 + 0x100), "still named: the window keeps its page");
+    // Once nothing has named the address in the window for its age, the
+    // window goes, and with it the page's cover: the wrap is the sweep's now.
+    assert!(pages::age(2_000, 100) >= 1, "the window aged out");
+    let (wraps, bytes) = memory::evict_idle(2_000, m, 100, &pinned_except(place.handle));
+    assert!(wraps >= 1 && bytes >= len, "the wrap went once the window did");
+    assert!(!pages::named_at(at as u64 + 0x100), "unnamed: its pages read missing");
+    memory::unwrap(at, 0);
+}
+
+/// Every backing but `mine` pinned: a test's sweep looks at its own wrap only,
+/// never the ones other tests are using in the same process.
+fn pinned_except(mine: Handle) -> std::collections::HashSet<Handle> {
+    budget::candidates(&|_| false).into_iter().map(|c| c.handle).filter(|&h| h != mine).collect()
+}
+
 /// Title memory the write watch guards is read-only when it is wrapped;
 /// Metal then maps it read-only for the GPU and drops its stores without
 /// an error. The backend's wraps open such pages meanwhile
@@ -118,13 +210,228 @@ fn the_completion_word_moves_with_no_wait() {
 const BINDING: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-binding.dxil"));
 
 /// The converter runtime's heap entry: GPU address, texture view id, metadata.
-#[cfg(victory_dxc_metal)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Entry {
     gpu: u64,
     view: u64,
     metadata: u64,
+}
+
+fn lane_fixture_program(words: &[u32], wave64: bool, threads: [u32; 3]) -> victory_shader::NativeProgram {
+    use victory_shader::native::{ComputeIo, StageIo};
+    use victory_shader::{HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs: 32,
+        layout: vec![RootParam {
+            root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0,
+            lower_bound: 0, stride: 0, dwords: 4, user_data: 0, slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: (1 << 1) | (1 << 11), threads }),
+        code: words.iter().copied().flat_map(u32::to_le_bytes).collect(),
+    }
+}
+
+/// Wave32 byte-addressed neighbor reads and a cross-row read after EXEC
+/// widens, compiled by the recompiler and run by the Metal bridge.
+#[test]
+fn wave32_shadow_neighbor_reads_on_metal() {
+    use victory_shader::emit::{self, Options, root::{Visibility, with_root_signature}};
+    use victory_shader::Container;
+
+    let Some(m) = bridge("wave32_shadow_neighbor_reads_on_metal") else { return };
+    let words: [u32; 41] = [
+        0xbe840300, 0xbe850380, 0xf4080a02, 0xfa000000, // load the raw output descriptor
+        0xd7460000, 0x04010501, // v0 = (local_y << 2) + local_x
+        0x4a0400ff, 0x00003000, // v2 = 0x3000 + lane
+        0x4a0600ff, 0xbeef0000, 0x4a0800ff, 0xcafe0000, // v3/v4 = distinct sentinels
+        0x4a020088, 0x34020282, 0x4a0202ff, 0x00000103, // byte selector: (lane + 8) * 4 + 0x103
+        0x7d880090, 0xbe943c6a, 0xbf880003, // restrict EXEC to lanes 0..15
+        0xdacc0000, 0x03000201, 0xbf8cc07f, 0xbefe0314, // ds_bpermute_b32 v3, v1, v2; restore
+        0xbe8603ff, 0x76543210, 0xbe8703ff, 0xfedcba98, // preserve the index within each row
+        0x7d880090, 0xbe943c6a, 0xbf880006, // narrow EXEC again and take the branch
+        0xbe8e037e, 0xbefe03c1, // save and reopen EXEC inside the branch
+        0xd7780005, 0x001c0d02, // v_permlanex16_b32 v5, v2, s6, s7 (read the other row)
+        0xbefe030e, 0x7e080305, 0xbefe0314, // v4 keeps the result for lanes 0..15 only
+        0x34200083, 0xe0741000, 0x800a0310, 0xbf810000, // store both results for every lane
+    ];
+    let native = lane_fixture_program(&words, false, [4, 8, 1]);
+    let p = victory_shader::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = victory_shader::structure::structure(&p).unwrap();
+    let res = victory_shader::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = victory_shader::io::raise(&p, &native).unwrap();
+    let heap = Memory::new(1 << 16);
+    let data = Memory::new(1 << 16);
+    let wh = m.wrap(heap.at, heap.len).unwrap();
+    let wd = m.wrap(data.at, data.len).unwrap();
+    // SAFETY: heap contains a writable entry at index zero, and both wraps outlive the submits.
+    unsafe { heap.at.cast::<Entry>().write(Entry { gpu: wd.gpu, view: 0, metadata: 256 }) };
+    let mut baseline_dxil = Vec::new();
+    for wave32_lockstep in [false, true] {
+        let shader = emit::emit_with(
+            &Container { parts: Vec::new() }, &native, &p, &st, &io, &res,
+            Options { host_wave32: true, wave32_mask_joins: true, wave32_lockstep, ..Options::default() },
+        ).expect("translate the lane fixture");
+        if wave32_lockstep {
+            assert_ne!(shader.dxil, baseline_dxil, "lockstep fell back to the baseline translation");
+        } else {
+            baseline_dxil.clone_from(&shader.dxil);
+        }
+        let layout = crate::pipeline::layout::layout(&[(&shader, Visibility::All)], true, true);
+        let container = with_root_signature(&shader.dxil, &layout.root.serialize()).unwrap();
+        let pipeline = m.compute_pipeline(&container).expect("convert the lane fixture");
+        assert_eq!(pipeline.threads, [4, 8, 1]);
+        data.words()[..64].fill(0xdeadbeef);
+        let mut s = Stream::default();
+        s.dispatch(pipeline.handle, pipeline.threads, (wh.handle, 0), &[0; 16], [1, 1, 1]);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), 0);
+        for (lane, values) in data.words()[..64].chunks_exact(2).enumerate() {
+            let lane = lane as u32;
+            let nearest = match lane {
+                0..8 => 0x3008 + lane,
+                8..16 => 0,
+                _ => 0xbeef0000 + lane,
+            };
+            let opposite = if lane < 16 { 0x3010 + lane } else { 0xcafe0000 + lane };
+            assert_eq!(values, [nearest, opposite], "lockstep={wave32_lockstep} lane={lane}");
+        }
+        m.release(pipeline.handle);
+    }
+    for h in [wh.handle, wd.handle] {
+        m.release(h);
+    }
+}
+
+/// Two console waves each elect one lane to calculate a tile origin. Restoring EXEC
+/// must broadcast that origin through both host SIMD groups, including image rows 4–7.
+#[test]
+fn wave64_tile_origin_reaches_both_halves() {
+    use victory_shader::emit::{self, Options, root::{Visibility, with_root_signature}};
+    use victory_shader::Container;
+
+    let Some(m) = bridge("wave64_tile_origin_reaches_both_halves") else { return };
+    let words: [u32; 25] = [
+        0xbe840300, 0xbe850380, 0xf4080a02, 0xfa000000, // output descriptor
+        0xd7460010, 0x04010701, 0xd7650005, 0x020100c1, // flat thread index and low lane count
+        0xd7660007, 0x02020ac1, 0xbe87147e, 0xbe96047e, // high lane count, first active lane, saved EXEC
+        0x7e080280, 0x7d240e07, 0xbf880003, 0x4a0820b1, // elected lane computes its index + 0x31
+        0x7e0e0504, 0x7e080207, 0xbefe0416, 0x7e100504, // restore EXEC and broadcast the elected lane
+        0x7e040208, 0x34202082, 0xe0701000, 0x800a0210,
+        0xbf810000,
+    ];
+    let native = lane_fixture_program(&words, true, [8, 16, 1]);
+    let p = victory_shader::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = victory_shader::structure::structure(&p).unwrap();
+    let res = victory_shader::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = victory_shader::io::raise(&p, &native).unwrap();
+    let heap = Memory::new(1 << 16);
+    let data = Memory::new(1 << 16);
+    let wh = m.wrap(heap.at, heap.len).unwrap();
+    let wd = m.wrap(data.at, data.len).unwrap();
+    // SAFETY: both wraps live until the command writing these 512 bytes finishes.
+    unsafe { heap.at.cast::<Entry>().write(Entry { gpu: wd.gpu, view: 0, metadata: 512 }) };
+    let options = Options {
+        host_wave32: true, halves_local: true, halves_exchange: true, halves_walk: true,
+        halves_whole_wave: true, halves_whole_wave_no_lds: true, ..Options::default()
+    };
+    let shader = emit::emit_with(&Container { parts: Vec::new() }, &native, &p, &st, &io, &res, options)
+        .expect("translate the wave64 broadcast");
+    let layout = crate::pipeline::layout::layout(&[(&shader, Visibility::All)], true, true);
+    let container = with_root_signature(&shader.dxil, &layout.root.serialize()).unwrap();
+    let pipeline = m.compute_pipeline(&container).expect("convert the wave64 broadcast");
+    assert_eq!(pipeline.threads, [8, 16, 1]);
+    data.words()[..128].fill(0xdeadbeef);
+    let mut stream = Stream::default();
+    stream.dispatch(pipeline.handle, pipeline.threads, (wh.handle, 0), &[0; 16], [1, 1, 1]);
+    let serial = m.submit(&mut stream).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), 0);
+    for (lane, &value) in data.words()[..128].iter().enumerate() {
+        assert_eq!(value, 0x31 + (lane as u32 & !63), "flat thread {lane}");
+    }
+    m.release(pipeline.handle);
+    for h in [wh.handle, wd.handle] {
+        m.release(h);
+    }
+}
+
+/// A masked DPP8 reduction behind a divergent branch must combine both SIMD
+/// groups of each console wave without mixing the two waves in an 8×16 group.
+#[test]
+fn wave64_checkerboard_depth_extrema_reach_both_halves() {
+    use victory_shader::emit::{self, Options, root::{Visibility, with_root_signature}};
+    use victory_shader::Container;
+
+    let Some(m) = bridge("wave64_checkerboard_depth_extrema_reach_both_halves") else { return };
+    let words = [
+        0xbe840300, 0xbe850380, 0xf4080202, 0xfa000000, // output descriptor
+        0xd7460010, 0x04010701, 0x3a3220a0, 0x7e320d19, // value = float(flat thread id ^ 32)
+        0x36062081, 0xd4c2006a, 0x02020681, 0xbe8c246a, // select odd lanes
+        0xbf880031, // branch around the reductions and stores when EXEC is empty
+        // Minimum with +infinity for inactive lanes, then restore EXEC.
+        0xbe8025c1, 0x7e0402ff, 0x7f800000, 0xd5010002,
+        0x00023302, 0x1e0404e9, 0xde54c102, 0x1e0404e9,
+        0x93601202, 0x1e0404e9, 0x00092402, 0x1e0404fa,
+        0xff094002, 0xd7780003, 0x02010102, 0x1e040503,
+        0xd7600002, 0x02014102, 0x1e040402, 0xd7600002,
+        0x02010102, 0xbefe0400,
+        // Maximum with -infinity for inactive lanes.
+        0xbe8025c1, 0x7e0402ff,
+        0xff800000, 0xd5010002, 0x00023302, 0x200404e9,
+        0xde54c102, 0x200404e9, 0x93601202, 0x200404e9,
+        0x00092402, 0x200404fa, 0xff094002, 0xd7780003,
+        0x02010102, 0x20040503, 0xd7600003, 0x02014102,
+        0x20040403, 0xd7600003, 0x02010102, 0xbefe0400,
+        0x7e040202, 0x7e060203, 0x34202083, 0xe0741000, // store both extrema in the active lanes
+        0x80020210, 0xbefe040c, 0xbf810000,
+    ];
+    let native = lane_fixture_program(&words, true, [8, 16, 1]);
+    let p = victory_shader::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = victory_shader::structure::structure(&p).unwrap();
+    let res = victory_shader::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = victory_shader::io::raise(&p, &native).unwrap();
+    let heap = Memory::new(1 << 16);
+    let data = Memory::new(1 << 16);
+    let wh = m.wrap(heap.at, heap.len).unwrap();
+    let wd = m.wrap(data.at, data.len).unwrap();
+    // SAFETY: both wraps live until the command writing these 1024 bytes finishes.
+    unsafe { heap.at.cast::<Entry>().write(Entry { gpu: wd.gpu, view: 0, metadata: 1024 }) };
+    let options = Options {
+        host_wave32: true, halves_local: true, halves_exchange: true, halves_walk: true,
+        halves_whole_wave: true, halves_whole_wave_no_lds: true, ..Options::default()
+    };
+    let shader = emit::emit_with(&Container { parts: Vec::new() }, &native, &p, &st, &io, &res, options)
+        .expect("translate the checkerboard extrema");
+    let layout = crate::pipeline::layout::layout(&[(&shader, Visibility::All)], true, true);
+    let container = with_root_signature(&shader.dxil, &layout.root.serialize()).unwrap();
+    let pipeline = m.compute_pipeline(&container).expect("convert the checkerboard extrema");
+    assert_eq!(pipeline.threads, [8, 16, 1]);
+    data.words()[..256].fill(0xdeadbeef);
+    let mut stream = Stream::default();
+    stream.dispatch(pipeline.handle, pipeline.threads, (wh.handle, 0), &[0; 16], [1, 1, 1]);
+    let serial = m.submit(&mut stream).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), 0);
+    for (lane, pair) in data.words()[..256].chunks_exact(2).enumerate() {
+        let wave = (lane & !63) as f32;
+        let expected = if lane % 2 == 1 {
+            [(wave + 1.0).to_bits(), (wave + 63.0).to_bits()]
+        } else {
+            [0xdeadbeef; 2]
+        };
+        assert_eq!(pair, expected, "flat thread {lane}");
+    }
+    m.release(pipeline.handle);
+    for h in [wh.handle, wd.handle] {
+        m.release(h);
+    }
 }
 
 #[cfg(victory_dxc_metal)]
@@ -574,13 +881,15 @@ const PAGES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-pages.dxil"
 /// table named when it was made, and writes each plus one into a wrap made
 /// after it; reads of memory never wrapped, of a wrap no buffer covers, and
 /// of a wrap gone, miss (and read the null view, which must not fault),
-/// and writes there are dropped.
+/// and writes there are dropped. A retained BVH page stays readable after
+/// its neighboring window expires and becomes unreadable at its own expiry.
 #[cfg(victory_dxc_metal)]
 #[test]
 fn title_memory_is_read_and_written_through_the_page_table() {
     use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
     let name = "title_memory_is_read_and_written_through_the_page_table";
     let Some(m) = bridge(name) else { return };
+    let _pages = pages::pages_held();
     let layout = RootLayout {
         params: vec![
             Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All },
@@ -599,11 +908,12 @@ fn title_memory_is_read_and_written_through_the_page_table() {
         Err(e) => panic!("pipeline: {e}"),
     };
     let (read, written, never) = (Memory::new(1 << 20), Memory::new(1 << 16), Memory::new(1 << 16));
-    let uncovered = Memory::new(1 << 16);
+    let uncovered = Memory::new(2 << 16);
     for (k, w) in read.words().iter_mut().enumerate() {
         *w = 1000 + k as u32;
     }
     uncovered.words().fill(77);
+    uncovered.words()[0x4000..].fill(91);
     // Title buffers over `read` and `written`; none over `uncovered`.
     for m in [&read, &written] {
         pages::name_buffer(m.at as u64, m.len as u64);
@@ -644,6 +954,26 @@ fn title_memory_is_read_and_written_through_the_page_table() {
     run(from, written.at as u64 + 0x200);
     let out = &written.words()[0x80..0xc0];
     assert!(out.iter().all(|&w| w == 0xdead), "a wrap gone misses: {:x?}", &out[..8]);
+    // Put an ordinary window and a retained BVH window in the same wrap.
+    // The shader reads across the boundary in one dispatch.
+    let from = uncovered.at as u64 + 0x1_0000 - 0x80;
+    let to = written.at as u64 + 0x400;
+    pages::name_holding(uncovered.at as u64, 1);
+    assert_eq!(
+        pages::repair_sampled_bvh_page(uncovered.at as u64 + 0x1_0000),
+        pages::SampledBvhPage::Published,
+    );
+    run(from, to);
+    assert_eq!(&written.words()[0x100..0x120], &[78; 32]);
+    assert_eq!(&written.words()[0x120..0x140], &[92; 32]);
+    let frame = crate::frame::current();
+    pages::age(frame + 36, 32);
+    run(from, to);
+    assert_eq!(&written.words()[0x100..0x120], &[0xdead; 32]);
+    assert_eq!(&written.words()[0x120..0x140], &[92; 32]);
+    pages::age(frame + 96, 32);
+    run(from, to);
+    assert_eq!(&written.words()[0x100..0x140], &[0xdead; 64]);
     memory::unwrap(written.at as usize, 0);
     memory::unwrap(uncovered.at as usize, 0);
     for m in [&read, &written] {
@@ -1010,2028 +1340,474 @@ fn wrap_opens_write_watch_pages_for_gpu_writes() {
     unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
 }
 
-#[cfg(victory_dxc_metal)]
+/// A sampled texture's private copy taken out of the GPU's residency set keeps
+/// its texels, and reads them again once it is put back: what the copy cache's
+/// eviction rests on (`VICTORY_METAL_TEXTURE_CACHE_MB`,
+/// `crate::metal_residency`). Without this, a copy could only be evicted by
+/// throwing it away and detiling it again.
 #[test]
-fn labeled_compute_pipeline_passes_abi_label_and_runs_cleanly() {
-    let name = "labeled_compute_pipeline_passes_abi_label_and_runs_cleanly";
+fn a_texture_out_of_the_residency_set_keeps_its_texels() {
+    let name = "a_texture_out_of_the_residency_set_keeps_its_texels";
     let Some(m) = bridge(name) else { return };
-    let pipeline = match m.compute_pipeline_labeled(BINDING, "cs:deadbeef01234567") {
-        Ok(p) => p,
-        Err(e) if e.contains("VICTORY_MSC_LIB") => {
-            println!("SKIPPED {name}: {e}");
-            return;
-        }
-        Err(e) => panic!("labeled pipeline: {e}"),
-    };
-    assert_eq!(pipeline.threads, [64, 1, 1]);
-    assert_eq!(m.errors(), 0);
-    m.release(pipeline.handle);
-}
-
-#[cfg(victory_dxc_metal)]
-#[test]
-fn msaa_resolve_resolves_4x_color_target_direct_and_non_rt_fallback() {
-    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
-    let name = "msaa_resolve_resolves_4x_color_target_direct_and_non_rt_fallback";
-    let Some(m) = bridge(name) else { return };
-    let layout = RootLayout {
-        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
-        samplers: Vec::new(),
-        flags: RootLayout::flags_for(false),
-    };
-    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
-    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
     const RGBA8_UNORM: u64 = 70;
-    let mut targets = RenderTargets { samples: 4, topology: 3, ..Default::default() };
-    targets.colors[0] = RGBA8_UNORM;
-    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
-    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
-        Ok(p) => p,
-        Err(e) if e.contains("VICTORY_MSC_LIB") => {
-            println!("SKIPPED {name}: {e}");
-            return;
-        }
-        Err(e) => panic!("msaa pipeline: {e}"),
-    };
-    // 4x MSAA private render target (MTLTextureType2DMultisample = 4).
-    let msaa = m
-        .texture(TextureArgs { kind: 4, format: RGBA8_UNORM, width: 32, height: 32, layers: 1, levels: 1, samples: 4, usage: 1 | 4, storage: 2, ..Default::default() })
-        .expect("4x MSAA texture");
-    // Case A: direct RenderTarget resolve destination.
-    let dst_rt = m
-        .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 32, height: 32, layers: 1, levels: 1, samples: 1, usage: 1 | 4, storage: 2, ..Default::default() })
-        .expect("direct resolve dst");
-    // Case B: non-RenderTarget resolve destination (tests temp RT + blit fallback).
-    let dst_srv = m
-        .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 32, height: 32, layers: 1, levels: 1, samples: 1, usage: 1, storage: 2, ..Default::default() })
-        .expect("non-RT resolve dst");
-    let out_a = Memory::new(1 << 16);
-    let out_b = Memory::new(1 << 16);
-    let wa = m.wrap(out_a.at, out_a.len).unwrap();
-    let wb = m.wrap(out_b.at, out_b.len).unwrap();
-    let colour = [0.25f32, 0.5, 0.75, 1.0];
-    let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
+    // 64x16 texels of RGBA8: 256 bytes a row, 4096 in all.
+    let (w, h, bytes) = (64u64, 16u64, 4096usize);
+    let tex = m
+        .texture_sized(TextureArgs {
+            kind: 2,
+            format: RGBA8_UNORM,
+            width: w,
+            height: h,
+            levels: 1,
+            usage: 1 | 0x10,
+            // Private, as the copies of the title's textures are; and a buffer
+            // of its own, as a small Mac's are.
+            storage: 2,
+            exclusive: 1,
+            ..Default::default()
+        })
+        .expect("a private texture");
+    assert!(tex.1 >= (w * h * 4), "the library reports the allocation's size");
+    // A known pattern in a buffer of ours, and a destination for the readback.
+    let src = m.new_buffer_exclusive(bytes).expect("src");
+    let dst = m.new_buffer_exclusive(bytes).expect("dst");
+    // SAFETY: our own buffer, `bytes` of it.
+    let pixels = unsafe { std::slice::from_raw_parts_mut(src.cpu as *mut u8, bytes) };
+    for (i, p) in pixels.iter_mut().enumerate() {
+        *p = (i % 251) as u8;
+    }
     let mut s = Stream::default();
-    let att = stream::Attachment { texture: msaa.handle, load: 1, ..Default::default() };
-    s.pass(&[(att, [0.0; 4])], None, None, (32, 32), 4, 1);
-    s.render_pipeline(pipeline.handle, 0);
-    s.raster(0, 0, 0, [0.0; 3], 0);
-    s.viewports(&[[0.0, 0.0, 32.0, 32.0, 0.0, 1.0]]);
-    s.scissors(&[[0, 0, 32, 32]]);
-    s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
-    s.draw(3, 0, 3, 1, 0);
-    s.end_pass();
-    s.barrier();
-    s.resolve(msaa.handle, 0, 0, dst_rt.handle, 0, 0, RGBA8_UNORM, false);
-    s.resolve(msaa.handle, 0, 0, dst_srv.handle, 0, 0, RGBA8_UNORM, false);
-    s.barrier();
-    s.download(dst_rt.handle, 0, 0, [0; 3], [32, 32, 1], wa.handle, 0, 256, 256 * 32);
-    s.download(dst_srv.handle, 0, 0, [0; 3], [32, 32, 1], wb.handle, 0, 256, 256 * 32);
-    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("stream stopped at word {bad}"));
-    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "GPU did not finish");
-    assert_eq!(m.errors(), 0, "MSAA resolve caused a Metal error");
-    for (label, mem) in [("direct RT", &out_a), ("non-RT fallback", &out_b)] {
-        let px = &mem.bytes()[0..4];
-        assert!(
-            px[0].abs_diff(64) <= 1 && px[1].abs_diff(128) <= 1 && px[2].abs_diff(191) <= 1 && px[3] == 255,
-            "{label} resolved pixel mismatch: {px:?}"
-        );
-    }
-    for h in [wa.handle, wb.handle, msaa.handle, dst_rt.handle, dst_srv.handle, pipeline.handle] {
-        m.release(h);
-    }
+    s.upload(src.handle, 0, w * 4, w * h * 4, tex.0.handle, 0, 0, [0, 0, 0], [w as u32, h as u32, 1]);
+    let serial = m.submit(&mut s).expect("upload");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish the upload");
+    // Out of the set, then back in: the copy is untouched all along.
+    m.resident(tex.0.handle, false);
+    m.resident(tex.0.handle, true);
+    let mut s = Stream::default();
+    s.download(tex.0.handle, 0, 0, [0, 0, 0], [w as u32, h as u32, 1], dst.handle, 0, w * 4, w * h * 4);
+    let serial = m.submit(&mut s).expect("download");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish the download");
+    // SAFETY: our own buffer, and the GPU is done with both.
+    let back = unsafe { std::slice::from_raw_parts(dst.cpu as *const u8, bytes) };
+    assert_eq!(back, pixels, "the texels survived being taken out of the residency set");
+    assert_eq!(m.errors(), 0, "no command buffer failed");
+    m.release(tex.0.handle);
+    m.release(src.handle);
+    m.release(dst.handle);
 }
 
-#[cfg(victory_dxc_metal)]
+/// Taking an allocation out of the residency set, putting it back and taking
+/// it out again is safe, and one the set does not hold is never removed from
+/// it again: asking Metal to remove an allocation it does not have panicked
+/// the kernel (`Memory object not found in fMemoryCountedSet or
+/// fPendingMemorySet`, IOGPUGroupMemory.cpp), which is what a texture copy
+/// evicted from the set and freed later did.
 #[test]
-fn concurrent_multi_pass_disjoint_slices_and_same_target_hazards_order_cleanly() {
-    use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
-    let name = "concurrent_multi_pass_disjoint_slices_and_same_target_hazards_order_cleanly";
+fn an_allocation_the_set_does_not_hold_is_never_removed_again() {
+    let name = "an_allocation_the_set_does_not_hold_is_never_removed_again";
     let Some(m) = bridge(name) else { return };
-    let layout = RootLayout {
-        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
-        samplers: Vec::new(),
-        flags: RootLayout::flags_for(false),
-    };
-    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
-    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
-    const RGBA8_UNORM: u64 = 70;
-    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
-    targets.colors[0] = RGBA8_UNORM;
-    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
-    let pipeline = match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), &targets, &[]) {
-        Ok(p) => p,
-        Err(e) if e.contains("VICTORY_MSC_LIB") => {
-            println!("SKIPPED {name}: {e}");
-            return;
-        }
-        Err(e) => panic!("concurrent test pipeline: {e}"),
-    };
-
-    // 10-slice 2D array (> CONC_FENCE_N=8 to exercise fence-slot rollover as well as concurrency).
-    const SLICES: u32 = 10;
-    const DIM: u32 = 128;
-    let arr = m
-        .texture(TextureArgs { kind: 3, format: RGBA8_UNORM, width: u64::from(DIM), height: u64::from(DIM), layers: u64::from(SLICES), levels: 1, samples: 1, usage: 1 | 4, storage: 2, ..Default::default() })
-        .expect("array RT");
-    let same = m
-        .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: u64::from(DIM), height: u64::from(DIM), layers: 1, levels: 1, samples: 1, usage: 1 | 4, storage: 2, ..Default::default() })
-        .expect("same-target RT");
-    let row = u64::from(DIM) * 4;
-    let img = row * u64::from(DIM);
-    let rb_arr = m.new_buffer((img * u64::from(SLICES)) as usize).expect("rb_arr");
-    let rb_same = m.new_buffer(img as usize).expect("rb_same");
-    let buf_a = m.new_buffer(4096).expect("buf_a");
-    let buf_b = m.new_buffer(4096).expect("buf_b");
-
-    let errors_before = m.errors();
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let before = m.residency();
+    // Out, out again, in, out, in: no change may be made twice, and none may
+    // be made while the other is pending.
+    m.resident(w.handle, false);
+    m.resident(w.handle, false);
+    m.resident(w.handle, true);
+    m.resident(w.handle, false);
+    m.resident(w.handle, true);
+    // Freed while out of the set: the release must not ask Metal to remove an
+    // allocation it does not hold.
+    m.resident(w.handle, false);
+    memory::unwrap(memory.at as usize, 0);
+    let frame = crate::frame::current();
+    memory::reap(frame + 1, 0);
+    memory::reap(frame + 16, 0);
+    let after = m.residency();
+    assert!(
+        after.skipped > before.skipped,
+        "the library must have skipped removing an allocation the set did not hold"
+    );
+    assert_eq!(m.errors(), 0, "no command buffer failed");
+    // And a wrap put back still reads and writes through the GPU.
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    m.resident(w.handle, false);
+    m.resident(w.handle, true);
     let mut s = Stream::default();
-    // 1) 10 disjoint render passes targeting distinct array slices with NO K_BARRIER between them.
-    for sl in 0..SLICES {
-        let r = (sl as f32 + 1.0) / 16.0;
-        let g = (15.0 - sl as f32) / 16.0;
-        let b = 0.5f32;
-        let args: Vec<u8> = [r, g, b, 1.0f32].iter().flat_map(|c| c.to_le_bytes()).collect();
-        let att = stream::Attachment { texture: arr.handle, level: 0, slice: sl as u16, load: 2, store: 0 };
-        s.pass(&[(att, [0.0; 4])], None, None, (DIM, DIM), 1, 1);
-        s.render_pipeline(pipeline.handle, 0);
-        s.raster(0, 0, 0, [0.0; 3], 0);
-        s.viewports(&[[0.0, 0.0, DIM as f32, DIM as f32, 0.0, 1.0]]);
-        s.scissors(&[[0, 0, DIM, DIM]]);
-        s.args(stream::RenderStage::Fragment, (0, 0), &args);
-        s.draw(3, 0, 3, 1, 0);
-        s.end_pass();
-    }
-    // 2) 4 back-to-back render passes targeting the SAME (same, 0, 0) with NO K_BARRIER.
-    //    Pass 0 clears to red, Passes 1..3 overwrite; final color MUST deterministically be Pass 3.
-    let same_colors: &[[f32; 4]] = &[
-        [1.0, 0.0, 0.0, 1.0],
-        [0.0, 1.0, 0.0, 1.0],
-        [0.0, 0.0, 1.0, 1.0],
-        [0.25, 0.5, 0.75, 1.0],
-    ];
-    for c in same_colors {
-        let args: Vec<u8> = c.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let att = stream::Attachment { texture: same.handle, level: 0, slice: 0, load: 0, store: 0 };
-        s.pass(&[(att, [0.0; 4])], None, None, (DIM, DIM), 1, 1);
-        s.render_pipeline(pipeline.handle, 0);
-        s.raster(0, 0, 0, [0.0; 3], 0);
-        s.viewports(&[[0.0, 0.0, DIM as f32, DIM as f32, 0.0, 1.0]]);
-        s.scissors(&[[0, 0, DIM, DIM]]);
-        s.args(stream::RenderStage::Fragment, (0, 0), &args);
-        s.draw(3, 0, 3, 1, 0);
-        s.end_pass();
-    }
-    // 3) Overlapping buffer fill -> copy chain without explicit barrier (tests blit + epoch_res ordering).
-    s.fill(buf_a.handle, 0, 4096, 0x5A);
-    s.copy((buf_a.handle, 0), (buf_b.handle, 0), 4096);
-    s.fill(buf_a.handle, 0, 4096, 0x11);
-    // 4) Download all slices + `same` (no explicit barrier before download of `same` tests epoch_res!).
-    for sl in 0..SLICES {
-        s.download(arr.handle, 0, sl, [0; 3], [DIM, DIM, 1], rb_arr.handle, img * u64::from(sl), row, img);
-    }
-    s.download(same.handle, 0, 0, [0; 3], [DIM, DIM, 1], rb_same.handle, 0, row, img);
-
-    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("stream stopped at word {bad}"));
-    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "GPU did not finish");
-    assert_eq!(m.errors(), errors_before, "Metal error during concurrent stress test");
-
-    // Verify all 10 array slices.
-    // SAFETY: GPU finished `serial`.
-    let arr_bytes = unsafe { std::slice::from_raw_parts(rb_arr.cpu as *const u8, (img * u64::from(SLICES)) as usize) };
-    for sl in 0..SLICES {
-        let base = (img * u64::from(sl)) as usize;
-        let px = &arr_bytes[base..base + 4];
-        let er = (((sl as f32 + 1.0) / 16.0) * 255.0).round() as u8;
-        let eg = (((15.0 - sl as f32) / 16.0) * 255.0).round() as u8;
-        let eb = (0.5f32 * 255.0).round() as u8;
-        assert!(
-            px[0].abs_diff(er) <= 1 && px[1].abs_diff(eg) <= 1 && px[2].abs_diff(eb) <= 1 && px[3] == 255,
-            "slice {sl} pixel mismatch: got {px:?}, expected [{er}, {eg}, {eb}, 255]"
-        );
-    }
-    // Verify same-target serialized ordering.
-    // SAFETY: GPU finished `serial`.
-    let same_bytes = unsafe { std::slice::from_raw_parts(rb_same.cpu as *const u8, img as usize) };
-    let px = &same_bytes[0..4];
-    assert!(
-        px[0].abs_diff(64) <= 1 && px[1].abs_diff(128) <= 1 && px[2].abs_diff(191) <= 1 && px[3] == 255,
-        "same-target hazard race: got {px:?}"
-    );
-    // Verify buffer fill -> copy -> overwrite ordering: buf_b must be 0x5A, buf_a must be 0x11.
-    // SAFETY: GPU finished `serial`.
-    let a_bytes = unsafe { std::slice::from_raw_parts(buf_a.cpu as *const u8, 4096) };
-    let b_bytes = unsafe { std::slice::from_raw_parts(buf_b.cpu as *const u8, 4096) };
-    assert!(a_bytes.iter().all(|&b| b == 0x11), "buf_a final fill mismatch");
-    assert!(b_bytes.iter().all(|&b| b == 0x5A), "buf_b copy saw stale or overwritten data");
-
-    for h in [arr.handle, same.handle, rb_arr.handle, rb_same.handle, buf_a.handle, buf_b.handle, pipeline.handle] {
-        m.release(h);
-    }
+    s.fill(w.handle, 0, 0x100, 0x3c);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    // SAFETY: inside our pages, and the GPU is done.
+    let bytes = unsafe { std::slice::from_raw_parts(memory.at, 0x100) };
+    assert!(bytes.iter().all(|&b| b == 0x3c), "the wrap works after coming back");
+    memory::unwrap(memory.at as usize, 0);
 }
 
-#[cfg(victory_dxc_metal)]
-fn f32_to_f16_bits(v: f32) -> u16 {
-    let b = v.to_bits();
-    let sign = ((b >> 16) & 0x8000) as u16;
-    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
-    let mant = b & 0x007f_ffff;
-    if exp <= 0 {
-        sign
-    } else if exp >= 31 {
-        sign | 0x7c00
-    } else {
-        sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
-    }
-}
+// ---------------------------------------------------------------------------
+// VICTORY_AMBIENT=estimate: its passes, recorded through the Metal stream.
+// ---------------------------------------------------------------------------
 
-#[cfg(victory_dxc_metal)]
-#[test]
-fn metalfx_spatial_upscale_works() {
-    use super::format::mtl;
-    use super::stream::{MetalfxColorMode, MetalfxMode, MetalfxUpscale};
-    let Some(m) = bridge("metalfx_spatial_upscale_works") else { return };
-    const IW: u32 = 320;
-    const IH: u32 = 180;
-    const OW: u32 = 640;
-    const OH: u32 = 360;
-    let in_tex = m
-        .texture(TextureArgs {
+/// A 2D texture of `format` with `usage`, private, filled through `s` from
+/// `words` (4 bytes a texel) once the test submits.
+fn ambient_texture(
+    m: &Metal,
+    format: u64,
+    size: [u32; 2],
+    usage: u64,
+    words: &[u32],
+    s: &mut Stream,
+    keep: &mut Vec<Handle>,
+) -> Object {
+    let (tex, _) = m
+        .texture_sized(TextureArgs {
             kind: 2,
-            format: mtl::BGRA8_UNORM,
-            width: u64::from(IW),
-            height: u64::from(IH),
-            layers: 1,
+            format,
+            width: u64::from(size[0]),
+            height: u64::from(size[1]),
             levels: 1,
-            samples: 1,
-            usage: 1 | 4,
-            storage: 2,
-            ..Default::default()
-        })
-        .expect("spatial in tex");
-    let out_tex = m
-        .texture(TextureArgs {
-            kind: 2,
-            format: mtl::BGRA8_UNORM,
-            width: u64::from(OW),
-            height: u64::from(OH),
-            layers: 1,
-            levels: 1,
-            samples: 1,
-            usage: 1 | 2 | 4,
-            storage: 2,
-            ..Default::default()
-        })
-        .expect("spatial out tex");
-    let in_row = u64::from(IW) * 4;
-    let in_img = in_row * u64::from(IH);
-    let out_row = u64::from(OW) * 4;
-    let out_img = out_row * u64::from(OH);
-    let up = m.new_buffer(in_img as usize).expect("spatial up buf");
-    let rb = m.new_buffer(out_img as usize).expect("spatial rb buf");
-    // Left half red (BGRA: 20, 30, 230, 255), right half cyan (BGRA: 220, 210, 20, 255).
-    // SAFETY: `up` is a newly allocated shared Metal buffer.
-    let src = unsafe { std::slice::from_raw_parts_mut(up.cpu as *mut u8, in_img as usize) };
-    for y in 0..IH {
-        for x in 0..IW {
-            let off = (y as usize * IW as usize + x as usize) * 4;
-            if x < IW / 2 {
-                src[off..off + 4].copy_from_slice(&[20, 30, 230, 255]);
-            } else {
-                src[off..off + 4].copy_from_slice(&[220, 210, 20, 255]);
-            }
-        }
-    }
-    let errors_before = m.errors();
-    let mut s = Stream::default();
-    s.upload(up.handle, 0, in_row, in_img, in_tex.handle, 0, 0, [0; 3], [IW, IH, 1]);
-    s.barrier();
-    s.metalfx_upscale(&MetalfxUpscale {
-        mode: MetalfxMode::Spatial,
-        color: in_tex.handle,
-        depth: 0,
-        motion: 0,
-        reactive: 0,
-        exposure: 0,
-        output: out_tex.handle,
-        content_size: [IW, IH],
-        jitter: [0.0, 0.0],
-        motion_scale: [1.0, 1.0],
-        pre_exposure: 1.0,
-        reset: false,
-        depth_reversed: true,
-        auto_exposure: false,
-        color_mode: MetalfxColorMode::Perceptual,
-        sync_init: false,
-    });
-    s.download(out_tex.handle, 0, 0, [0; 3], [OW, OH, 1], rb.handle, 0, out_row, out_img);
-    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("spatial stream stopped at word {bad}"));
-    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "GPU did not finish");
-    assert_eq!(m.errors(), errors_before, "Metal error during MTLFXSpatialScaler");
-
-    // SAFETY: GPU finished `serial`.
-    let out = unsafe { std::slice::from_raw_parts(rb.cpu as *const u8, out_img as usize) };
-    let px = |x: u32, y: u32| -> [u8; 4] {
-        let o = (y as usize * OW as usize + x as usize) * 4;
-        [out[o], out[o + 1], out[o + 2], out[o + 3]]
-    };
-    let left = px(OW / 4, OH / 2);
-    let right = px((OW * 3) / 4, OH / 2);
-    assert!(
-        left[2] > 200 && left[0] < 50 && left[1] < 60,
-        "left upscaled pixel expected red-dominant BGRA, got {left:?}"
-    );
-    assert!(
-        right[0] > 190 && right[1] > 180 && right[2] < 50,
-        "right upscaled pixel expected cyan-dominant BGRA, got {right:?}"
-    );
-    for h in [in_tex.handle, out_tex.handle, up.handle, rb.handle] {
-        m.release(h);
-    }
-}
-
-#[cfg(victory_dxc_metal)]
-#[test]
-fn metalfx_temporal_upscale_works() {
-    use super::format::mtl;
-    use super::stream::{MetalfxColorMode, MetalfxMode, MetalfxUpscale};
-    let Some(m) = bridge("metalfx_temporal_upscale_works") else { return };
-    const IW: u32 = 320;
-    const IH: u32 = 180;
-    const OW: u32 = 640;
-    const OH: u32 = 360;
-    let color_t = m
-        .texture(TextureArgs {
-            kind: 2,
-            format: mtl::RGBA16_FLOAT,
-            width: u64::from(IW),
-            height: u64::from(IH),
-            layers: 1,
-            levels: 1,
-            samples: 1,
-            usage: 1 | 4,
-            storage: 2,
-            ..Default::default()
-        })
-        .expect("temporal color tex");
-    let depth_t = m
-        .texture(TextureArgs {
-            kind: 2,
-            format: mtl::R32_FLOAT,
-            width: u64::from(IW),
-            height: u64::from(IH),
-            layers: 1,
-            levels: 1,
-            samples: 1,
-            usage: 1,
-            storage: 2,
-            ..Default::default()
-        })
-        .expect("temporal depth tex");
-    let motion_t = m
-        .texture(TextureArgs {
-            kind: 2,
-            format: mtl::RG16_FLOAT,
-            width: u64::from(IW),
-            height: u64::from(IH),
-            layers: 1,
-            levels: 1,
-            samples: 1,
-            usage: 1,
-            storage: 2,
-            ..Default::default()
-        })
-        .expect("temporal motion tex");
-    let out_t = m
-        .texture(TextureArgs {
-            kind: 2,
-            format: mtl::RGBA16_FLOAT,
-            width: u64::from(OW),
-            height: u64::from(OH),
-            layers: 1,
-            levels: 1,
-            samples: 1,
-            usage: 1 | 2 | 4,
-            storage: 2,
-            ..Default::default()
-        })
-        .expect("temporal out tex");
-
-    let c_row = u64::from(IW) * 8;
-    let c_img = c_row * u64::from(IH);
-    let d_row = u64::from(IW) * 4;
-    let d_img = d_row * u64::from(IH);
-    let m_row = u64::from(IW) * 4;
-    let m_img = m_row * u64::from(IH);
-    let o_row = u64::from(OW) * 8;
-    let o_img = o_row * u64::from(OH);
-
-    let up_c = m.new_buffer(c_img as usize).expect("up_c");
-    let up_d = m.new_buffer(d_img as usize).expect("up_d");
-    let up_m = m.new_buffer(m_img as usize).expect("up_m");
-    let rb_o = m.new_buffer(o_img as usize).expect("rb_o");
-
-    let errors_before = m.errors();
-    let jitters: &[[f32; 2]] = &[[-0.25, -0.25], [0.25, 0.25], [-0.25, 0.25], [0.25, -0.25]];
-    let zero_h = f32_to_f16_bits(0.0);
-    let one_h = f32_to_f16_bits(1.0);
-    let bg_h = f32_to_f16_bits(0.05);
-    let fg_h = f32_to_f16_bits(0.95);
-    let mv_dx = f32_to_f16_bits(-8.0); // object moved +8 px/frame right -> previous frame is -8 px
-
-    for (frame, &jit) in jitters.iter().enumerate() {
-        let box_x0 = 80 + (frame as u32) * 8;
-        let box_x1 = box_x0 + 40;
-        let box_y0 = 60u32;
-        let box_y1 = 120u32;
-        // SAFETY: previous frame completed via `m.wait` before we refill staging buffers.
-        let c_slice = unsafe { std::slice::from_raw_parts_mut(up_c.cpu as *mut u16, (c_img / 2) as usize) };
-        let d_slice = unsafe { std::slice::from_raw_parts_mut(up_d.cpu as *mut f32, (d_img / 4) as usize) };
-        let m_slice = unsafe { std::slice::from_raw_parts_mut(up_m.cpu as *mut u16, (m_img / 2) as usize) };
-        for y in 0..IH {
-            for x in 0..IW {
-                let i = (y * IW + x) as usize;
-                let inside = x >= box_x0 && x < box_x1 && y >= box_y0 && y < box_y1;
-                if inside {
-                    c_slice[i * 4] = fg_h;
-                    c_slice[i * 4 + 1] = fg_h;
-                    c_slice[i * 4 + 2] = bg_h;
-                    c_slice[i * 4 + 3] = one_h;
-                    d_slice[i] = 0.8; // reversed-Z: closer
-                    m_slice[i * 2] = if frame == 0 { zero_h } else { mv_dx };
-                    m_slice[i * 2 + 1] = zero_h;
-                } else {
-                    c_slice[i * 4] = bg_h;
-                    c_slice[i * 4 + 1] = bg_h;
-                    c_slice[i * 4 + 2] = bg_h;
-                    c_slice[i * 4 + 3] = one_h;
-                    d_slice[i] = 0.1; // reversed-Z: farther
-                    m_slice[i * 2] = zero_h;
-                    m_slice[i * 2 + 1] = zero_h;
-                }
-            }
-        }
-        let mut s = Stream::default();
-        s.upload(up_c.handle, 0, c_row, c_img, color_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
-        s.upload(up_d.handle, 0, d_row, d_img, depth_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
-        s.upload(up_m.handle, 0, m_row, m_img, motion_t.handle, 0, 0, [0; 3], [IW, IH, 1]);
-        s.barrier();
-        s.metalfx_upscale(&MetalfxUpscale {
-            mode: MetalfxMode::Temporal,
-            color: color_t.handle,
-            depth: depth_t.handle,
-            motion: motion_t.handle,
-            reactive: 0,
-            exposure: 0,
-            output: out_t.handle,
-            content_size: [IW, IH],
-            jitter: jit,
-            motion_scale: [1.0, 1.0],
-            pre_exposure: 1.0,
-            reset: frame == 0,
-            depth_reversed: true,
-            auto_exposure: true,
-            color_mode: MetalfxColorMode::Perceptual,
-            sync_init: true,
-        });
-        if frame + 1 == jitters.len() {
-            s.download(out_t.handle, 0, 0, [0; 3], [OW, OH, 1], rb_o.handle, 0, o_row, o_img);
-        }
-        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("temporal stream frame {frame} stopped at word {bad}"));
-        assert!(m.wait(serial, Duration::from_secs(10)) >= serial, "GPU did not finish frame {frame}");
-    }
-    assert_eq!(m.errors(), errors_before, "Metal error during MTLFXTemporalScaler");
-
-    let f16_to_f32 = |h: u16| -> f32 {
-        let sign = u32::from(h & 0x8000) << 16;
-        let exp = (h >> 10) & 0x1f;
-        let mant = u32::from(h & 0x03ff);
-        if exp == 0 {
-            f32::from_bits(sign)
-        } else if exp == 31 {
-            f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
-        } else {
-            f32::from_bits(sign | ((u32::from(exp) + 112) << 23) | (mant << 13))
-        }
-    };
-    // SAFETY: GPU finished the final frame.
-    let out = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u16, (o_img / 2) as usize) };
-    let sample = |x: u32, y: u32| -> [f32; 3] {
-        let i = (y * OW + x) as usize * 4;
-        [f16_to_f32(out[i]), f16_to_f32(out[i + 1]), f16_to_f32(out[i + 2])]
-    };
-    // Final frame box is [104..144) x [60..120) at 320x180 -> [208..288) x [120..240) at 640x360.
-    let inside = sample(248, 180);
-    let outside = sample(60, 60);
-    assert!(
-        inside.iter().all(|v| v.is_finite()) && outside.iter().all(|v| v.is_finite()),
-        "temporal output had NaN/Inf: inside={inside:?}, outside={outside:?}"
-    );
-    assert!(
-        inside[0] > 0.7 && inside[1] > 0.7 && inside[2] < 0.25,
-        "temporal upscaled box center expected bright yellow, got {inside:?}"
-    );
-    assert!(
-        outside[0] < 0.2 && outside[1] < 0.2 && outside[2] < 0.2,
-        "temporal upscaled background expected dark, got {outside:?}"
-    );
-
-    for h in [color_t.handle, depth_t.handle, motion_t.handle, out_t.handle, up_c.handle, up_d.handle, up_m.handle, rb_o.handle] {
-        m.release(h);
-    }
-}
-
-#[cfg(victory_dxc_metal)]
-#[test]
-fn metalfx_frame_interpolator_works() {
-    use super::format::mtl;
-    use super::stream::MetalfxInterpolate;
-    let Some(m) = bridge("metalfx_frame_interpolator_works") else { return };
-    const W: u32 = 640;
-    const H: u32 = 360;
-    let make_color = |usage: u64| {
-        m.texture(TextureArgs {
-            kind: 2,
-            format: mtl::RGBA16_FLOAT,
-            width: u64::from(W),
-            height: u64::from(H),
-            layers: 1,
-            levels: 1,
-            samples: 1,
             usage,
             storage: 2,
+            exclusive: 1,
             ..Default::default()
         })
-        .expect("fg color tex")
-    };
-    let prev_t = make_color(1 | 4);
-    let curr_t = make_color(1 | 4);
-    let out_t = make_color(1 | 2 | 4);
-    let depth_t = m
-        .texture(TextureArgs {
-            kind: 2,
-            format: mtl::R32_FLOAT,
-            width: u64::from(W),
-            height: u64::from(H),
-            layers: 1,
-            levels: 1,
-            samples: 1,
-            usage: 1,
-            storage: 2,
-            ..Default::default()
-        })
-        .expect("fg depth tex");
-    let motion_t = m
-        .texture(TextureArgs {
-            kind: 2,
-            format: mtl::RG16_FLOAT,
-            width: u64::from(W),
-            height: u64::from(H),
-            layers: 1,
-            levels: 1,
-            samples: 1,
-            usage: 1,
-            storage: 2,
-            ..Default::default()
-        })
-        .expect("fg motion tex");
-    let ui_t = m
-        .texture(TextureArgs {
-            kind: 2,
-            format: mtl::RGBA8_UNORM,
-            width: u64::from(W),
-            height: u64::from(H),
-            layers: 1,
-            levels: 1,
-            samples: 1,
-            usage: 1,
-            storage: 2,
-            ..Default::default()
-        })
-        .expect("fg ui tex");
-
-    let c_row = u64::from(W) * 8;
-    let c_img = c_row * u64::from(H);
-    let d_row = u64::from(W) * 4;
-    let d_img = d_row * u64::from(H);
-    let m_row = u64::from(W) * 4;
-    let m_img = m_row * u64::from(H);
-    let u_row = u64::from(W) * 4;
-    let u_img = u_row * u64::from(H);
-
-    let up_prev = m.new_buffer(c_img as usize).expect("up_prev");
-    let up_curr = m.new_buffer(c_img as usize).expect("up_curr");
-    let up_d = m.new_buffer(d_img as usize).expect("up_d");
-    let up_m = m.new_buffer(m_img as usize).expect("up_m");
-    let up_u = m.new_buffer(u_img as usize).expect("up_u");
-    let rb_o = m.new_buffer(c_img as usize).expect("rb_o");
-
-    let zero_h = f32_to_f16_bits(0.0);
-    let one_h = f32_to_f16_bits(1.0);
-    let bg_h = f32_to_f16_bits(0.05);
-    let fg_h = f32_to_f16_bits(0.95);
-    let mv_dx = f32_to_f16_bits(-24.0); // block moved +24 px right between prev and curr
-
-    // Upload crisp static magenta UI block at [500..540) x [40..80) once.
-    // SAFETY: newly allocated shared Metal buffer.
-    let u_s = unsafe { std::slice::from_raw_parts_mut(up_u.cpu as *mut u8, u_img as usize) };
-    for y in 0..H {
-        for x in 0..W {
-            let i = (y * W + x) as usize;
-            if x >= 500 && x < 540 && y >= 40 && y < 80 {
-                u_s[i * 4..i * 4 + 4].copy_from_slice(&[255, 0, 255, 255]);
-            } else {
-                u_s[i * 4..i * 4 + 4].copy_from_slice(&[0, 0, 0, 0]);
-            }
-        }
+        .expect("an ambient texture");
+    let bytes = words.len() * 4;
+    let src = m.new_buffer_exclusive(bytes).expect("src");
+    // SAFETY: our own buffer, `bytes` of it.
+    let framed = unsafe { std::slice::from_raw_parts_mut(src.cpu as *mut u8, bytes) };
+    for (i, w) in words.iter().enumerate() {
+        framed[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
-
-    let errors_before = m.errors();
-    let mut init_s = Stream::default();
-    init_s.upload(up_u.handle, 0, u_row, u_img, ui_t.handle, 0, 0, [0; 3], [W, H, 1]);
-    let s0 = m.submit(&mut init_s).unwrap();
-    assert!(m.wait(s0, Duration::from_secs(5)) >= s0);
-
-    // Run 4 continuous frames (x0 = 120, 144, 168, 192; step = +24 px/frame) so MetalFX builds history.
-    // On final frame (frame=3): prev=[168..248) center 207.5, curr=[192..272) center 231.5, midpoint=219.5.
-    for frame in 0u32..4 {
-        let prev_x0 = if frame == 0 { 120 } else { 120 + (frame - 1) * 24 };
-        let curr_x0 = 120 + frame * 24;
-        // SAFETY: previous frame completed via `m.wait` before we refill staging buffers.
-        let prev_s = unsafe { std::slice::from_raw_parts_mut(up_prev.cpu as *mut u16, (c_img / 2) as usize) };
-        let curr_s = unsafe { std::slice::from_raw_parts_mut(up_curr.cpu as *mut u16, (c_img / 2) as usize) };
-        let d_s = unsafe { std::slice::from_raw_parts_mut(up_d.cpu as *mut f32, (d_img / 4) as usize) };
-        let m_s = unsafe { std::slice::from_raw_parts_mut(up_m.cpu as *mut u16, (m_img / 2) as usize) };
-        for y in 0..H {
-            for x in 0..W {
-                let i = (y * W + x) as usize;
-                let in_prev = x >= prev_x0 && x < prev_x0 + 80 && y >= 120 && y < 240;
-                let in_curr = x >= curr_x0 && x < curr_x0 + 80 && y >= 120 && y < 240;
-                if in_prev {
-                    prev_s[i * 4..i * 4 + 4].copy_from_slice(&[fg_h, fg_h, bg_h, one_h]);
-                } else {
-                    prev_s[i * 4..i * 4 + 4].copy_from_slice(&[bg_h, bg_h, bg_h, one_h]);
-                }
-                if in_curr {
-                    curr_s[i * 4..i * 4 + 4].copy_from_slice(&[fg_h, fg_h, bg_h, one_h]);
-                    d_s[i] = 0.8;
-                    m_s[i * 2] = if frame == 0 { zero_h } else { mv_dx };
-                    m_s[i * 2 + 1] = zero_h;
-                } else {
-                    curr_s[i * 4..i * 4 + 4].copy_from_slice(&[bg_h, bg_h, bg_h, one_h]);
-                    d_s[i] = 0.1;
-                    m_s[i * 2] = zero_h;
-                    m_s[i * 2 + 1] = zero_h;
-                }
-            }
-        }
-        let mut s = Stream::default();
-        s.upload(up_prev.handle, 0, c_row, c_img, prev_t.handle, 0, 0, [0; 3], [W, H, 1]);
-        s.upload(up_curr.handle, 0, c_row, c_img, curr_t.handle, 0, 0, [0; 3], [W, H, 1]);
-        s.upload(up_d.handle, 0, d_row, d_img, depth_t.handle, 0, 0, [0; 3], [W, H, 1]);
-        s.upload(up_m.handle, 0, m_row, m_img, motion_t.handle, 0, 0, [0; 3], [W, H, 1]);
-        s.barrier();
-        s.metalfx_interpolate(&MetalfxInterpolate {
-            color: curr_t.handle,
-            prev_color: prev_t.handle,
-            depth: depth_t.handle,
-            motion: motion_t.handle,
-            ui: ui_t.handle,
-            output: out_t.handle,
-            motion_scale: [1.0, 1.0],
-            jitter: [0.0, 0.0],
-            delta_time: 1.0 / 30.0,
-            near_plane: 0.1,
-            far_plane: 1000.0,
-            fov_deg: 60.0,
-            aspect_ratio: W as f32 / H as f32,
-            reset_history: frame == 0,
-            depth_reversed: true,
-            ui_composited: false,
-        });
-        if frame == 3 {
-            s.download(out_t.handle, 0, 0, [0; 3], [W, H, 1], rb_o.handle, 0, c_row, c_img);
-        }
-        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("fg stream frame {frame} stopped at word {bad}"));
-        assert!(m.wait(serial, Duration::from_secs(10)) >= serial, "GPU did not finish frame {frame}");
-    }
-    assert_eq!(m.errors(), errors_before, "Metal error during MTLFXFrameInterpolator");
-
-    let f16_to_f32 = |h: u16| -> f32 {
-        let sign = u32::from(h & 0x8000) << 16;
-        let exp = (h >> 10) & 0x1f;
-        let mant = u32::from(h & 0x03ff);
-        if exp == 0 {
-            f32::from_bits(sign)
-        } else if exp == 31 {
-            f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
-        } else {
-            f32::from_bits(sign | ((u32::from(exp) + 112) << 23) | (mant << 13))
-        }
-    };
-    // SAFETY: GPU finished the final frame.
-    let out = unsafe { std::slice::from_raw_parts(rb_o.cpu as *const u16, (c_img / 2) as usize) };
-    let sample = |x: u32, y: u32| -> [f32; 3] {
-        let i = (y * W + x) as usize * 4;
-        [f16_to_f32(out[i]), f16_to_f32(out[i + 1]), f16_to_f32(out[i + 2])]
-    };
-    // Final frame: prev=[168..248) center 207.5, curr=[192..272) center 231.5, midpoint=219.5.
-    let mut sum_wx = 0.0f64;
-    let mut sum_w = 0.0f64;
-    for x in 150..290 {
-        let c = sample(x, 180);
-        assert!(c.iter().all(|v| v.is_finite()), "NaN/Inf in interpolated row at x={x}: {c:?}");
-        let w = (f64::from(c[0]) + f64::from(c[1])) * 0.5 - 0.1;
-        if w > 0.0 {
-            sum_wx += w * f64::from(x);
-            sum_w += w;
-        }
-    }
-    assert!(sum_w > 10.0, "interpolated bright block missing (sum_w={sum_w})");
-    let centroid = sum_wx / sum_w;
-    println!("MTLFXFrameInterpolator moving-block centroid={centroid:.2} (prev=207.5, mid=219.5, curr=231.5)");
-    assert!(
-        (213.0..=226.0).contains(&centroid),
-        "expected interpolated midpoint near 219.5, got {centroid:.2}"
-    );
-    // Static UI crosshair at (520, 60) must be magenta and unwarped; background at (40, 40) dark.
-    let ui_px = sample(520, 60);
-    let bg_px = sample(40, 40);
-    assert!(
-        ui_px[0] > 0.8 && ui_px[1] < 0.2 && ui_px[2] > 0.8,
-        "UI overlay pixel expected crisp magenta, got {ui_px:?}"
-    );
-    assert!(
-        bg_px[0] < 0.2 && bg_px[1] < 0.2 && bg_px[2] < 0.2,
-        "background pixel expected dark, got {bg_px:?}"
-    );
-
-    for h in [
-        prev_t.handle, curr_t.handle, out_t.handle, depth_t.handle, motion_t.handle, ui_t.handle,
-        up_prev.handle, up_curr.handle, up_d.handle, up_m.handle, up_u.handle, rb_o.handle,
-    ] {
-        m.release(h);
-    }
+    let row = size[0] * 4;
+    s.upload(src.handle, 0, u64::from(row), u64::from(row * size[1]), tex.handle, 0, 0, [0; 3], [size[0], size[1], 1]);
+    keep.push(src.handle);
+    keep.push(tex.handle);
+    tex
 }
 
-#[cfg(victory_dxc_metal)]
-#[test]
-fn ambient_gather_fast_matches_reference_and_accelerates() {
-    use super::format::mtl;
-    let Some(m) = bridge("ambient_gather_fast_matches_reference_and_accelerates") else { return };
-    const W: u32 = 1280;
-    const H: u32 = 720;
-    let rad_t = m
-        .texture(TextureArgs {
-            kind: 2,
-            format: mtl::RGBA16_FLOAT,
-            width: u64::from(W),
-            height: u64::from(H),
-            layers: 1,
-            levels: 1,
-            samples: 1,
-            usage: 1,
-            storage: 2,
-            ..Default::default()
-        })
-        .expect("ambient radiance tex");
-    let depth_t = m
-        .texture(TextureArgs {
-            kind: 2,
-            format: mtl::R32_FLOAT,
-            width: u64::from(W),
-            height: u64::from(H),
-            layers: 1,
-            levels: 1,
-            samples: 1,
-            usage: 1,
-            storage: 2,
-            ..Default::default()
-        })
-        .expect("ambient depth tex");
-    let make_light = || {
-        m.texture(TextureArgs {
-            kind: 2,
-            format: mtl::R32_UINT,
-            width: u64::from(W),
-            height: u64::from(H),
-            layers: 1,
-            levels: 1,
-            samples: 1,
-            usage: 1 | 2,
-            storage: 2,
-            ..Default::default()
-        })
-        .expect("ambient light tex")
-    };
-    let light_ref = make_light();
-    let light_fast = make_light();
-
-    let r_row = u64::from(W) * 8;
-    let r_img = r_row * u64::from(H);
-    let d_row = u64::from(W) * 4;
-    let d_img = d_row * u64::from(H);
-    let up_r = m.new_buffer(r_img as usize).expect("up_r");
-    let up_d = m.new_buffer(d_img as usize).expect("up_d");
-    let rb_ref = m.new_buffer(d_img as usize).expect("rb_ref");
-    let rb_fast = m.new_buffer(d_img as usize).expect("rb_fast");
-
-    // Populate a realistic outdoor+streetlamp scene with sky discontinuity, ground gradient, and bright sign.
-    // SAFETY: newly allocated shared Metal buffers.
-    let r_s = unsafe { std::slice::from_raw_parts_mut(up_r.cpu as *mut u16, (r_img / 2) as usize) };
-    let d_s = unsafe { std::slice::from_raw_parts_mut(up_d.cpu as *mut f32, (d_img / 4) as usize) };
-    let one_h = f32_to_f16_bits(1.0);
-    let sky_c = [f32_to_f16_bits(0.6), f32_to_f16_bits(0.85), f32_to_f16_bits(1.4), one_h];
-    let gnd_c = [f32_to_f16_bits(0.35), f32_to_f16_bits(0.30), f32_to_f16_bits(0.25), one_h];
-    let lamp_c = [f32_to_f16_bits(6.0), f32_to_f16_bits(2.5), f32_to_f16_bits(0.5), one_h];
-    let wall_c = [f32_to_f16_bits(0.08), f32_to_f16_bits(0.09), f32_to_f16_bits(0.12), one_h];
-    let near_z = 0.1f32;
-    for y in 0..H {
-        for x in 0..W {
-            let i = (y * W + x) as usize;
-            let (col, z) = if y < H / 3 {
-                (sky_c, 500.0f32)
-            } else if x >= 180 && x < 340 && y >= 260 && y < 440 {
-                (lamp_c, 6.0f32)
-            } else if x >= 900 && y >= 240 && y < 560 {
-                (wall_c, 12.0f32)
-            } else {
-                let t = (y - H / 3) as f32 / (H - H / 3) as f32;
-                (gnd_c, 40.0 * (1.0 - t) + 3.0 * t)
-            };
-            r_s[i * 4..i * 4 + 4].copy_from_slice(&col);
-            d_s[i] = near_z / z; // reversed-Z
-        }
-    }
-
-    // AmbientSet struct layout (29 fields x 4 bytes = 116 bytes, matching AMBIENT_SOURCE).
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct AmbientSet {
-        level: f32, strength: f32, radius: f32, near_z: f32,
-        tan_y: f32, follow: f32, most: f32, width: u32,
-        height: u32, flat: u32, air: f32, slices: u32,
-        jump: f32, fresh: f32, dt: f32, held: f32,
-        mean_part: f32, turn: f32, least_part: f32, most_part: f32,
-        sky_gain: f32, sky_least: f32, sky_power: f32, floor_r: f32,
-        floor_g: f32, floor_b: f32, sky_width: u32, sky_height: u32,
-        reflect_least: f32,
-    }
-    let set = AmbientSet {
-        level: 1.0, strength: 0.0, radius: 2.0, near_z,
-        tan_y: 0.577, follow: 1.0, most: 0.0, width: W,
-        height: H, flat: 0, air: 0.0, slices: 1,
-        jump: 0.0, fresh: 0.0, dt: 1.0 / 60.0, held: 1.0,
-        mean_part: 0.15, turn: 0.6, least_part: 0.2, most_part: 2.0,
-        sky_gain: 0.0, sky_least: 0.0, sky_power: 1.0, floor_r: 0.01,
-        floor_g: 0.01, floor_b: 0.01, sky_width: 0, sky_height: 0,
+/// The estimate's constants for one pass.
+fn ambient_constants(size: [u32; 2], flat: bool) -> Vec<u8> {
+    let given = crate::ambient_estimate_set::Pass {
+        level: 1.0,
+        shade: [0.0, 0.0, 0.1, 0.6],
+        follow: 0.0,
+        most: 0.0,
+        size,
+        flat,
+        air: 0.0,
+        slices: 0,
+        jump: 0.0,
+        fresh: 0.0,
+        dt: 0.0,
+        held: 0.5,
+        mix: crate::ambient_estimate_set::MIX,
+        sky: [0.0, 0.0, 1.0],
+        floor: [0.05, 0.05, 0.06],
+        sky_size: [0, 0],
         reflect_least: 0.0,
     };
-    // SAFETY: `AmbientSet` is POD `#[repr(C)]`.
-    let set_bytes = unsafe { std::slice::from_raw_parts((&set as *const AmbientSet).cast::<u8>(), std::mem::size_of::<AmbientSet>()) };
+    crate::ambient_estimate_set::constants(&given).into_iter().flat_map(u32::to_le_bytes).collect()
+}
 
-    let errors_before = m.errors();
+/// The 9995 packing the estimate writes, unpacked: the same test-local
+/// arithmetic as the passes.
+fn unpack9995(v: u32) -> [f32; 3] {
+    let scale = f32::powi(2.0, ((v >> 27) as i32) - 24);
+    [v & 511, (v >> 9) & 511, (v >> 18) & 511].map(|m| m as f32 * scale)
+}
+
+#[test]
+fn the_ambient_estimate_lights_an_image_through_its_metal_passes() {
+    let name = "the_ambient_estimate_lights_an_image_through_its_metal_passes";
+    let Some(m) = bridge(name) else { return };
+    const RG11B10_FLOAT: u64 = 92;
+    const R32_UINT: u64 = 53;
+    use crate::ambient_estimate_set as set;
+    let size = [64u32, 36u32];
+    // A wall lit at 0.5 in green, as the title's radiance image would hold.
+    let lit = 0x001c_0000u32; // R11G11B10 of (0, 0.5, 0)
     let mut s = Stream::default();
-    s.upload(up_r.handle, 0, r_row, r_img, rad_t.handle, 0, 0, [0; 3], [W, H, 1]);
-    s.upload(up_d.handle, 0, d_row, d_img, depth_t.handle, 0, 0, [0; 3], [W, H, 1]);
-    s.barrier();
-    // 0: keep (64x36 / 8x4 = 8x9), 1: mean (1x1), 2: place (8x9)
-    s.ambient(0, 0, rad_t.handle, 0, [8, 9, 1], set_bytes);
-    s.ambient(1, 0, 0, 0, [1, 1, 1], set_bytes);
-    s.ambient(2, 0, depth_t.handle, 0, [8, 9, 1], set_bytes);
-    // Reference gather (pass 3: 160x90 / 8x4 = 20x23) -> raise (pass 4: 1280x720 / 8x8 = 160x90)
-    s.ambient(3, 0, depth_t.handle, 0, [20, 23, 1], set_bytes);
-    s.ambient(4, light_ref.handle, depth_t.handle, 0, [W / 8, H / 8, 1], set_bytes);
-    // Fast hierarchical gather (pass 7: coarsen + gather_fast) -> raise (pass 4)
-    s.ambient(7, 0, depth_t.handle, 0, [20, 23, 1], set_bytes);
-    s.ambient(4, light_fast.handle, depth_t.handle, 0, [W / 8, H / 8, 1], set_bytes);
-    s.barrier();
-    s.download(light_ref.handle, 0, 0, [0; 3], [W, H, 1], rb_ref.handle, 0, d_row, d_img);
-    s.download(light_fast.handle, 0, 0, [0; 3], [W, H, 1], rb_fast.handle, 0, d_row, d_img);
-    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("ambient stream stopped at word {bad}"));
-    assert!(m.wait(serial, Duration::from_secs(10)) >= serial, "GPU did not finish");
-    assert_eq!(m.errors(), errors_before, "Metal error during ambient_gather comparison");
-
-    let unpack9995 = |v: u32| -> [f32; 3] {
-        let scale = 2.0f32.powi(((v >> 27) as i32) - 24);
-        [
-            (v & 511) as f32 * scale,
-            ((v >> 9) & 511) as f32 * scale,
-            ((v >> 18) & 511) as f32 * scale,
-        ]
-    };
-    // SAFETY: GPU finished `serial`.
-    let ref_u = unsafe { std::slice::from_raw_parts(rb_ref.cpu as *const u32, (W * H) as usize) };
-    let fast_u = unsafe { std::slice::from_raw_parts(rb_fast.cpu as *const u32, (W * H) as usize) };
-    let mut sum_sq = 0.0f64;
-    let mut ref_sq = 0.0f64;
-    let mut max_abs = 0.0f64;
-    for (&rv, &fv) in ref_u.iter().zip(fast_u.iter()) {
-        let r = unpack9995(rv);
-        let f = unpack9995(fv);
-        for c in 0..3 {
-            let diff = f64::from(r[c] - f[c]);
-            sum_sq += diff * diff;
-            ref_sq += f64::from(r[c]) * f64::from(r[c]);
-            max_abs = max_abs.max(diff.abs());
-        }
+    let mut keep = Vec::new();
+    let radiance = ambient_texture(&m, RG11B10_FLOAT, size, 1 | 0x10, &vec![lit; 64 * 36], &mut s, &mut keep);
+    let light = ambient_texture(&m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
+    // The keep, the mean, then the raise with no depth: the slow mean alone.
+    let bytes = ambient_constants(size, true);
+    s.ambient(0, 0, radiance.handle, 0, [set::CX / 8, set::CY / 4, 1], &bytes);
+    s.ambient(1, 0, 0, 0, [1, 1, 1], &bytes);
+    s.ambient(4, light.handle, 0, 0, [size[0].div_ceil(8), size[1].div_ceil(8), 1], &bytes);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    let dst = m.new_buffer_exclusive(64 * 36 * 4).expect("dst");
+    let mut s = Stream::default();
+    s.download(light.handle, 0, 0, [0; 3], [size[0], size[1], 1], dst.handle, 0, 64 * 4, 64 * 36 * 4);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    // SAFETY: our own buffer, and the GPU is done with it.
+    let words = unsafe { std::slice::from_raw_parts(dst.cpu as *const u32, 64 * 36) };
+    let rgb = unpack9995(words[0]);
+    assert!(rgb[1] > 0.4 && rgb[1] < 0.6, "the estimate lit the image at the kept light's level: {rgb:?}");
+    // The floor is under every texel (`VICTORY_AMBIENT_FLOOR`'s light).
+    assert!((rgb[0] - 0.05).abs() < 0.01 && (rgb[2] - 0.06).abs() < 0.01, "the floor is under it: {rgb:?}");
+    assert_eq!(m.errors(), 0, "no command buffer failed");
+    for h in keep {
+        m.release(h);
     }
-    let rel_rms = (sum_sq / ref_sq.max(1e-12)).sqrt();
+    m.release(dst.handle);
+}
 
-    // Benchmark 40 dispatches of brute-force vs fast hierarchical gather on Metal GPU.
-    const ITERS: u32 = 40;
-    let bench = |pass: u64| -> f64 {
-        let g0 = super::GPU_NS.load(std::sync::atomic::Ordering::Relaxed);
-        let mut bs = Stream::default();
-        for _ in 0..ITERS {
-            bs.ambient(pass, 0, depth_t.handle, 0, [20, 23, 1], set_bytes);
-        }
-        let ser = m.submit(&mut bs).unwrap();
-        assert!(m.wait(ser, Duration::from_secs(10)) >= ser);
-        // Let the completedHandler add GPU time cleanly.
-        let mut g1 = super::GPU_NS.load(std::sync::atomic::Ordering::Relaxed);
-        for _ in 0..50 {
-            if g1 > g0 { break; }
-            std::thread::sleep(Duration::from_millis(2));
-            g1 = super::GPU_NS.load(std::sync::atomic::Ordering::Relaxed);
-        }
-        (g1.saturating_sub(g0) as f64) / (f64::from(ITERS) * 1e6)
+/// One NaN or infinite texel in the radiance image (a sun glint, a bad
+/// texel the title writes) must not reach the running mean: under Metal's
+/// fast math the keep's sanity tests were folded away, the mean went NaN and
+/// every texel the raise wrote with it (the black frame of jd-10).
+#[test]
+fn the_ambient_estimate_keeps_a_nan_texel_out_of_its_light_on_metal() {
+    let name = "the_ambient_estimate_keeps_a_nan_texel_out_of_its_light_on_metal";
+    let Some(m) = bridge(name) else { return };
+    const RG11B10_FLOAT: u64 = 92;
+    const R32_UINT: u64 = 53;
+    use crate::ambient_estimate_set as set;
+    let size = [64u32, 36u32];
+    let lit = 0x001c_0000u32; // (0, 0.5, 0)
+    let mut texels = vec![lit; 64 * 36];
+    texels[5] = 0x003f_0000; // green NaN
+    texels[77] = 0x003e_0000; // green +inf
+    let mut s = Stream::default();
+    let mut keep = Vec::new();
+    let radiance = ambient_texture(&m, RG11B10_FLOAT, size, 1 | 0x10, &texels, &mut s, &mut keep);
+    let light = ambient_texture(&m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
+    let bytes = ambient_constants(size, true);
+    s.ambient(0, 0, radiance.handle, 0, [set::CX / 8, set::CY / 4, 1], &bytes);
+    s.ambient(1, 0, 0, 0, [1, 1, 1], &bytes);
+    s.ambient(4, light.handle, 0, 0, [size[0].div_ceil(8), size[1].div_ceil(8), 1], &bytes);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    let dst = m.new_buffer_exclusive(64 * 36 * 4).expect("dst");
+    let mut s = Stream::default();
+    s.download(light.handle, 0, 0, [0; 3], [size[0], size[1], 1], dst.handle, 0, 64 * 4, 64 * 36 * 4);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    // SAFETY: our own buffer, and the GPU is done with it.
+    let words = unsafe { std::slice::from_raw_parts(dst.cpu as *const u32, 64 * 36) };
+    for (i, w) in words.iter().enumerate() {
+        let rgb = unpack9995(*w);
+        assert!(rgb.iter().all(|c| c.is_finite()), "texel {i} is not finite: {rgb:?}");
+        assert!(rgb[1] > 0.3, "texel {i} is lit, not black: {rgb:?}");
+    }
+    assert_eq!(m.errors(), 0, "no command buffer failed");
+    for h in keep {
+        m.release(h);
+    }
+    m.release(dst.handle);
+}
+
+/// The raising with a depth image: the cells are placed by the scene's
+/// depth (read as texels in Metal, from the title's D32S8 image), the
+/// 160x90 points are gathered, and the light image is written. The depth is
+/// read, not just bound: a texel beside a step in it is shaded darker
+/// (the creases' occlusion, `shade`'s strength and radius), where the same
+/// raising with no depth writes the light around.
+#[test]
+fn the_ambient_estimate_reads_the_depth_image_on_metal() {
+    let name = "the_ambient_estimate_reads_the_depth_image_on_metal";
+    let Some(m) = bridge(name) else { return };
+    const RG11B10_FLOAT: u64 = 92;
+    const R32_UINT: u64 = 53;
+    const DEPTH32_FLOAT_STENCIL8: u64 = 260;
+    use crate::ambient_estimate_set as set;
+    let size = [64u32, 36u32];
+    let lit = 0x001c_0000u32; // R11G11B10 of (0, 0.5, 0)
+    let mut s = Stream::default();
+    let mut keep = Vec::new();
+    let radiance = ambient_texture(&m, RG11B10_FLOAT, size, 1 | 0x10, &vec![lit; 64 * 36], &mut s, &mut keep);
+    let flat = ambient_texture(&m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
+    let shaded = ambient_texture(&m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
+    // A depth image of the light's size, half way to the near plane, with a
+    // step much nearer down its middle: a corner where less light reaches.
+    let (near, far) = (0.5f32.to_bits(), 0.02f32.to_bits());
+    let wall: Vec<u32> = (0..64 * 36).map(|i| if i % 64 < 32 { near } else { far }).collect();
+    let depth = ambient_texture(&m, DEPTH32_FLOAT_STENCIL8, size, 1 | 0x10 | 4, &wall, &mut s, &mut keep);
+    let flat_bytes = ambient_constants(size, true);
+    s.ambient(0, 0, radiance.handle, 0, [set::CX / 8, set::CY / 4, 1], &flat_bytes);
+    s.ambient(1, 0, 0, 0, [1, 1, 1], &flat_bytes);
+    s.ambient(4, flat.handle, 0, 0, [size[0].div_ceil(8), size[1].div_ceil(8), 1], &flat_bytes);
+    // The same, with the depth: place, gather, raise.
+    let mut given = ambient_constants(size, false);
+    // `shade`: strength, radius, near plane, tangent of the field of view.
+    for (i, f) in [0.9f32, 1.0f32, 0.1f32, 0.6f32].iter().enumerate() {
+        given[(4 + i) * 4..(5 + i) * 4].copy_from_slice(&f.to_bits().to_le_bytes());
+    }
+    s.ambient(2, 0, depth.handle, 0, [set::CX / 8, set::CY / 4, 1], &given);
+    s.ambient(3, 0, depth.handle, 0, [set::PX.div_ceil(8), set::PY.div_ceil(4), 1], &given);
+    s.ambient(4, shaded.handle, depth.handle, 0, [size[0].div_ceil(8), size[1].div_ceil(8), 1], &given);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    let read = |tex: Object| -> Vec<u32> {
+        let dst = m.new_buffer_exclusive(64 * 36 * 4).expect("dst");
+        let mut s = Stream::default();
+        s.download(tex.handle, 0, 0, [0; 3], [size[0], size[1], 1], dst.handle, 0, 64 * 4, 64 * 36 * 4);
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        // SAFETY: our own buffer, and the GPU is done with it.
+        let words = unsafe { std::slice::from_raw_parts(dst.cpu as *const u32, 64 * 36) }.to_vec();
+        m.release(dst.handle);
+        words
     };
-    let ref_ms = bench(3);
-    let fast_ms = bench(7);
-    let speedup = if fast_ms > 0.0 { ref_ms / fast_ms } else { 0.0 };
-    println!(
-        "ambient_gather A/B (M5 Max): ref={ref_ms:.3} ms/pass, fast={fast_ms:.3} ms/pass, speedup={speedup:.2}x, rel_rms={:.4}%, max_abs={max_abs:.4}",
-        rel_rms * 100.0
+    let (flat_words, shaded_words) = (read(flat), read(shaded));
+    let flat_rgb = unpack9995(flat_words[0]);
+    let shaded_rgb = unpack9995(shaded_words[0]);
+    assert!(flat_rgb[1] > 0.4, "the light around reached the texel with no depth: {flat_rgb:?}");
+    assert!(
+        shaded_rgb[1] < flat_rgb[1] * 0.9,
+        "the texel beside the step is shaded darker by the depth it read: {shaded_rgb:?} against {flat_rgb:?}"
     );
-    assert_eq!(m.errors(), errors_before, "Metal error during ambient_gather benchmark");
-    assert!(rel_rms < 0.05, "ambient_gather_fast relative RMS error too high: {:.4}%", rel_rms * 100.0);
-
-    for h in [rad_t.handle, depth_t.handle, light_ref.handle, light_fast.handle, up_r.handle, up_d.handle, rb_ref.handle, rb_fast.handle] {
+    assert_eq!(m.errors(), 0, "the depth image was readable by the passes");
+    for h in keep {
         m.release(h);
     }
 }
 
-#[cfg(victory_dxc_metal)]
+/// `VICTORY_ALPHA_LIGHT`'s passes on the title's 32x16x64 volume: one clear
+/// (mode 7, `clear_tex3d_f`) and one scale (mode 10, `scale_tex3d_f`), the
+/// two `list::metal::alpha_light` records for `0` and `<scale>`.
 #[test]
-fn atomic64_image_umax_and_shader_opts_on_metal() {
-    use super::format::mtl;
-    use victory_shader::emit::{self, Options};
-    use victory_shader::emit::root::{Visibility, with_root_signature};
-    use victory_shader::native::{ComputeIo, StageIo};
-    use victory_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
-
-    let Some(m) = bridge("atomic64_image_umax_and_shader_opts_on_metal") else { return };
-
-    // RDNA 2 wave32 compute shader: all 32 lanes compute distinct 64-bit keys
-    //   a(l) = (31 - l) | ((l & 3) << 62)  and  b(l) = (l + 100) | (1 << 32)
-    // and execute `image_atomic_umax` (glc=0) on:
-    //   - contended texel (0, 0) from ALL 32 lanes x 128 threadgroups (= 4,096 contending threads!)
-    //   - per-lane texel (l, 1) from all 128 threadgroups
-    let vop1 = |op: u32, vdst: u8, src0: u32| 0x7E00_0000 | (vdst as u32) << 17 | op << 9 | src0;
-    let s_mov_b32 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0;
-    let image_atomic = |op: u32, vdata: u8, vaddr: u8, srsrc: u8, dmask: u32, glc: bool| -> [u32; 2] {
-        [
-            0xF000_0000 | (op << 18) | (u32::from(glc) << 13) | (1 << 12) | (dmask << 8) | (1 << 3),
-            vaddr as u32 | (vdata as u32) << 8 | ((srsrc as u32) >> 2) << 16,
-        ]
-    };
-    let v0: u32 = 256;
-    let v5: u32 = 256 + 5;
-    let mut words = vec![
-        s_mov_b32(5, 0x80),
-        // s_load_dwordx8 s[8:15], s[4:5], 0 (UAV descriptor from table at user_data 4)
-        0x3D << 26 | 0x03 << 18 | 8 << 6 | (4 >> 1),
-        125 << 25,
-        0x1B << 25 | 5 << 17 | (v0 & 0xFF) << 9 | 131, // v_and_b32 v5, 3, v0
-        0x26 << 25 | 1 << 17 | (v0 & 0xFF) << 9 | 159, // v_sub_nc_u32 v1, 31, v0
-        0x1A << 25 | 2 << 17 | (v5 & 0xFF) << 9 | 158, // v_lshlrev_b32 v2, 30, v5
-        vop1(0x001, 14, 128), // v14 = 0 (x=0)
-        vop1(0x001, 15, 128), // v15 = 0 (y=0)
-        vop1(0x001, 3, v0),   // v3 = lane (x=l)
-        vop1(0x001, 4, 129),  // v4 = 1 (y=1)
-        vop1(0x001, 8, v0),   // v8 = l (b.lo)
-        vop1(0x001, 9, 129),  // v9 = 1 (b.hi)
-    ];
-    // 1) glc=0 umax a(l) into contended (0, 0) and per-lane (l, 1).
-    words.extend(image_atomic(0x17, 1, 14, 8, 3, false));
-    words.extend(image_atomic(0x17, 1, 3, 8, 3, false));
-    // 2) glc=1 umax b(l) into (l, 1), returning old value a(l) in v[8:9].
-    words.extend(image_atomic(0x17, 8, 3, 8, 3, true));
-    // 3) 64-bit swap (0x0F) old value v[8:9] into (l, 2).
-    words.push(vop1(0x001, 4, 130));
-    words.extend(image_atomic(0x0F, 8, 3, 8, 3, false));
-    // 4) 64-bit cmpswap (0x10) b(l) into (l, 3) where current == 0.
-    words.extend([
-        vop1(0x001, 4, 131),
-        vop1(0x001, 10, v0),
-        vop1(0x001, 11, 129),
-        vop1(0x001, 12, 128),
-        vop1(0x001, 13, 128),
-    ]);
-    words.extend(image_atomic(0x10, 10, 3, 8, 0xF, false));
-    words.push(0xBF81_0000); // s_endpgm
-
-    let param = |root, user_data, slot| RootParam {
-        root,
-        table_offset_dwords: 0,
-        sgprs: 1,
-        base_register: 0,
-        user_data,
-        slot,
-    };
-    let native = NativeProgram {
-        stage: HwStage::Cs,
-        wave64: false,
-        vgprs: 32,
-        layout: vec![
-            param(RootType::Constants, 0, 0),
-            param(RootType::Table, 4, 1),
-        ],
-        used: vec![UsedResource {
-            kind: ResourceType::Uav,
-            root: RootType::Table,
-            table_offset_dwords: 0,
-            lower_bound: 0,
-            stride: 0,
-            dwords: 8,
-            user_data: 4,
-            slot: 1,
-        }],
-        io: StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [32, 1, 1] }),
-        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-    };
-
-    let key = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
-    let a = |l: u32| key(31 - l, (l & 3) << 30);
-    let b = |l: u32| key(l, 1);
-    let want0 = (0..32).map(a).max().unwrap();
-
-    // Shared heap, lock buffer, and RG32_UINT target texture (32x4).
-    let tex = m
+fn the_alpha_light_volume_clears_and_scales_on_metal() {
+    let name = "the_alpha_light_volume_clears_and_scales_on_metal";
+    let Some(m) = bridge(name) else { return };
+    const RG11B10_FLOAT: u64 = 92;
+    let size = [8u32, 4u32, 4u32];
+    let volume = m
         .texture(TextureArgs {
-            kind: 2,
-            format: mtl::RG32_UINT,
-            width: 32,
-            height: 4,
-            layers: 1,
+            kind: 7,
+            format: RG11B10_FLOAT,
+            width: u64::from(size[0]),
+            height: u64::from(size[1]),
+            depth: u64::from(size[2]),
             levels: 1,
-            samples: 1,
-            usage: 1 | 2,
+            usage: 1 | 0x10 | 2,
             storage: 2,
+            exclusive: 1,
             ..Default::default()
         })
-        .expect("atomic64 rg32_uint tex");
-    let rb = m.new_buffer(32 * 4 * 8).expect("atomic64 rb");
-    let zero_buf = m.new_buffer(32 * 4 * 8).expect("atomic64 zero");
-    let heap = Memory::new(1 << 16);
-    let wh = m.wrap(heap.at, heap.len).expect("wrap heap");
-    let marks = m.new_buffer(4096).expect("marks");
-    let locks_buf = m.new_buffer(emit::VIEW_WRITES_BYTES as usize).expect("locks_buf");
-    // SAFETY: `marks` holds 4096 bytes.
-    unsafe {
-        let mp = marks.cpu as *mut u32;
-        mp.write(emit::VIEW_MARK_NONE);
-        mp.add(1).write(0);
-    }
-    // SAFETY: `heap` holds well over 1 Entry.
-    unsafe {
-        heap.at.cast::<Entry>().add(0).write(Entry { gpu: 0, view: tex.resource_id, metadata: 0 });
-    }
-
-    let configs: &[(&str, bool, bool, bool, u32, bool, bool)] = &[
-        ("native_64bit (atomic_locks=0)", false, false, false, 0, false, false),
-        ("locks+rounds (default)",        true,  true,  false, 0, false, false),
-        ("locks+rounds+umax",             true,  true,  true,  0, false, false),
-        ("locks+rounds+umax+clean+fast",  true,  true,  true,  u32::MAX, true, true),
-    ];
-
-    let mut empty_dxbc = Vec::with_capacity(32);
-    empty_dxbc.extend_from_slice(b"DXBC");
-    empty_dxbc.extend_from_slice(&[0u8; 16]);
-    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
-    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
-    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
-    let container_in = Container::parse(&empty_dxbc).expect("empty dxbc");
-    let ir_prog = victory_shader::ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let structured = victory_shader::structure::structure(&ir_prog).expect("structure");
-    let resources = victory_shader::resource::track(&ir_prog, &native.layout, native.stage, Some(&structured)).expect("track");
-    let stage_io = victory_shader::io::raise(&ir_prog, &native).expect("io::raise");
-
-    // Probe each 64-bit image atomic op individually in native mode (atomic_locks=false)
-    // to document exact libmetalirconverter support on this macOS/GPU.
-    let probe_native = |tag: &str, op_words: &[[u32; 2]]| -> bool {
-        let mut pw = vec![
-            s_mov_b32(5, 0x80),
-            0x3D << 26 | 0x03 << 18 | 8 << 6 | (4 >> 1),
-            125 << 25,
-            0x1B << 25 | 5 << 17 | (v0 & 0xFF) << 9 | 131,
-            0x26 << 25 | 1 << 17 | (v0 & 0xFF) << 9 | 159,
-            0x1A << 25 | 2 << 17 | (v5 & 0xFF) << 9 | 158,
-            vop1(0x001, 14, 128),
-            vop1(0x001, 15, 128),
-            vop1(0x001, 3, v0),
-            vop1(0x001, 4, 129),
-            vop1(0x001, 8, v0),
-            vop1(0x001, 9, 129),
-            vop1(0x001, 10, v0),
-            vop1(0x001, 11, 129),
-            vop1(0x001, 12, 128),
-            vop1(0x001, 13, 128),
-        ];
-        for w in op_words {
-            pw.extend_from_slice(w);
-        }
-        pw.push(0xBF81_0000);
-        let pn = NativeProgram { code: pw.iter().flat_map(|w| w.to_le_bytes()).collect(), ..native.clone() };
-        let pir = victory_shader::ir::build(&pn.code, pn.wave64, pn.vgprs).expect("probe ir");
-        let pst = victory_shader::structure::structure(&pir).expect("probe st");
-        let pres = victory_shader::resource::track(&pir, &pn.layout, pn.stage, Some(&pst)).expect("probe res");
-        let pio = victory_shader::io::raise(&pir, &pn).expect("probe io");
-        let mut popts = Options { atomic_locks: false, host_wave32: true, ..Default::default() };
-        popts.narrow_waves = true;
-        let psh = emit::emit_with(&container_in, &pn, &pir, &pst, &pio, &pres, popts).expect("probe emit");
-        let pbuilt = crate::pipeline::layout::layout(&[(&psh, Visibility::All)], true, true);
-        let pcont = with_root_signature(&psh.dxil, &pbuilt.root.serialize()).expect("probe sig");
-        match m.compute_pipeline(&pcont) {
-            Ok(p) => {
-                m.release(p.handle);
-                println!("AGE-11 native_probe [{tag}]: ACCEPTED by libmetalirconverter");
-                true
-            }
-            Err(e) => {
-                println!("AGE-11 native_probe [{tag}]: REJECTED ({e})");
-                false
-            }
-        }
-    };
-    let n_umax0 = probe_native("umax_glc0", &[image_atomic(0x17, 1, 14, 8, 3, false)]);
-    let n_umax1 = probe_native("umax_glc1", &[image_atomic(0x17, 8, 3, 8, 3, true)]);
-    let n_swap = probe_native("swap_64", &[image_atomic(0x0F, 8, 3, 8, 3, false)]);
-    let n_cmpswap = probe_native("cmpswap_64", &[image_atomic(0x10, 10, 3, 8, 0xF, false)]);
-    println!(
-        "AGE-11 native 64-bit matrix: umax(glc=0)={n_umax0}, umax(glc=1)={n_umax1}, swap={n_swap}, cmpswap={n_cmpswap}"
-    );
-
-    let mut native_worked = false;
-    let mut default_ms = 0.0f64;
-    let mut umax_ms = 0.0f64;
-
-    for &(label, atomic_locks, atomic_lock_rounds, atomic_umax, shader_clean, fast_math, fast_flush) in configs {
-        let mut opts = Options {
-            atomic_locks,
-            atomic_lock_rounds,
-            atomic_umax,
-            host_wave32: true,
-            shader_clean,
-            fast_math,
-            fast_flush,
-            ..Default::default()
-        };
-        opts.narrow_waves = true;
-        let shader = emit::emit_with(&container_in, &native, &ir_prog, &structured, &stage_io, &resources, opts).expect("emit atomic64");
-        let built = crate::pipeline::layout::layout(&[(&shader, Visibility::All)], true, true);
-        let container = with_root_signature(&shader.dxil, &built.root.serialize()).expect("root sig");
-        let pipe = match m.compute_pipeline(&container) {
-            Ok(p) => p,
-            Err(e) if e.contains("VICTORY_MSC_LIB") => {
-                println!("SKIPPED atomic64 test: {e}");
-                return;
-            }
-            Err(e) => {
-                println!("AGE-11 [{label}]: pipeline build FAILED: {e}");
-                assert!(!atomic_locks, "locked atomic64 pipeline must build: {e}");
-                continue;
-            }
-        };
-
-        // Build top-level argument buffer matching `built.root.params`.
-        let mut arg_bytes = Vec::new();
-        for p in &built.root.params {
-            match p.kind {
-                victory_shader::emit::root::ParamKind::Constants { dwords } => {
-                    for _ in 0..dwords {
-                        arg_bytes.extend_from_slice(&0u32.to_le_bytes());
-                    }
-                    if arg_bytes.len() % 8 != 0 {
-                        arg_bytes.extend_from_slice(&0u32.to_le_bytes());
-                    }
-                }
-                victory_shader::emit::root::ParamKind::Srv if p.space == emit::MEMORY_SPACE && p.register == emit::VIEW_MARKS => {
-                    arg_bytes.extend_from_slice(&marks.gpu.to_le_bytes());
-                }
-                victory_shader::emit::root::ParamKind::Uav if p.space == emit::MEMORY_SPACE && p.register == emit::VIEW_WRITES => {
-                    arg_bytes.extend_from_slice(&locks_buf.gpu.to_le_bytes());
-                }
-                _ => {
-                    arg_bytes.extend_from_slice(&0u64.to_le_bytes());
-                }
-            }
-        }
-
-        // First run a single-group exactness pass checking all 4 64-bit ops (umax glc=0, umax glc=1, swap, cmpswap).
-        let errors_before = m.errors();
-        let mut s1 = Stream::default();
-        s1.fill(locks_buf.handle, 0, emit::VIEW_WRITES_BYTES as u64, 0);
-        s1.upload(zero_buf.handle, 0, 32 * 8, 32 * 4 * 8, tex.handle, 0, 0, [0; 3], [32, 4, 1]);
-        s1.barrier();
-        s1.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), &arg_bytes, [1, 1, 1]);
-        s1.barrier();
-        s1.download(tex.handle, 0, 0, [0; 3], [32, 4, 1], rb.handle, 0, 32 * 8, 32 * 4 * 8);
-        let ser1 = m.submit(&mut s1).expect("submit atomic64 verify");
-        assert!(m.wait(ser1, Duration::from_secs(10)) >= ser1, "GPU verify timeout in {label}");
-        assert_eq!(m.errors(), errors_before, "Metal error in {label}");
-        // SAFETY: GPU finished `ser1`.
-        let got1 = unsafe { std::slice::from_raw_parts(rb.cpu as *const u64, 32 * 4) };
-        let exact = got1[0] == want0
-            && (0..32).all(|l| {
-                got1[32 + l as usize] == a(l).max(b(l))
-                    && got1[64 + l as usize] == a(l)
-                    && got1[96 + l as usize] == b(l)
-            });
-
-        // Then benchmark 128 threadgroups x 20 repeats under heavy contention.
-        let g0 = super::GPU_NS.load(std::sync::atomic::Ordering::Relaxed);
-        let mut s = Stream::default();
-        s.fill(locks_buf.handle, 0, emit::VIEW_WRITES_BYTES as u64, 0);
-        s.upload(zero_buf.handle, 0, 32 * 8, 32 * 4 * 8, tex.handle, 0, 0, [0; 3], [32, 4, 1]);
-        s.barrier();
-        const REPS: u32 = 20;
-        for _ in 0..REPS {
-            s.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), &arg_bytes, [128, 1, 1]);
-            s.barrier();
-        }
-        s.download(tex.handle, 0, 0, [0; 3], [32, 4, 1], rb.handle, 0, 32 * 8, 32 * 4 * 8);
-        let ser = m.submit(&mut s).expect("submit atomic64");
-        assert!(m.wait(ser, Duration::from_secs(10)) >= ser, "GPU timeout in {label}");
-        assert_eq!(m.errors(), errors_before, "Metal error in {label}");
-        let mut g1 = super::GPU_NS.load(std::sync::atomic::Ordering::Relaxed);
-        for _ in 0..50 {
-            if g1 > g0 { break; }
-            std::thread::sleep(Duration::from_millis(2));
-            g1 = super::GPU_NS.load(std::sync::atomic::Ordering::Relaxed);
-        }
-        let ms = (g1.saturating_sub(g0) as f64) / (f64::from(REPS) * 1e6);
-
-        // SAFETY: GPU finished `ser`.
-        let got = unsafe { std::slice::from_raw_parts(rb.cpu as *const u64, 32 * 4) };
-        let gave_up = unsafe { *(locks_buf.cpu as *const u32).add((emit::ATOMIC_LOCKS_GAVE_UP_AT / 4) as usize) };
-        let exact_contended = exact && got[0] == want0;
-        println!(
-            "AGE-11 [{label}]: dxil={}B, gpu={ms:.3} ms/dispatch, all4_ops_exact={exact_contended}, got0={:#018x}, gave_up={gave_up}",
-            shader.dxil.len(), got[0]
-        );
-        if !atomic_locks {
-            native_worked = exact_contended;
-        } else {
-            assert!(exact_contended, "{label} produced wrong 64-bit atomic result: got0={:#x} want={want0:#x}", got[0]);
-            if !atomic_umax { default_ms = ms; }
-            else if shader_clean == 0 { umax_ms = ms; }
-        }
-        m.release(pipe.handle);
-    }
-    println!(
-        "AGE-11 summary (M5 Max): native_64bit_image_atomic_works={native_worked}, default_locks={default_ms:.3}ms vs atomic_umax={umax_ms:.3}ms (speedup={:.2}x)",
-        if umax_ms > 0.0 { default_ms / umax_ms } else { 0.0 }
-    );
-
-    for h in [tex.handle, rb.handle, zero_buf.handle, wh.handle, marks.handle, locks_buf.handle] {
-        m.release(h);
-    }
-}
-
-#[cfg(victory_dxc_metal)]
-#[test]
-fn direct_msl_matches_dxil_and_benchmarks_on_metal() {
-    use victory_shader::emit::{self, Options};
-    use victory_shader::emit::root::{Visibility, with_root_signature};
-    use victory_shader::emit_msl;
-    use victory_shader::native::{ComputeIo, StageIo};
-    use victory_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
-
-    let Some(m) = bridge("direct_msl_matches_dxil_and_benchmarks_on_metal") else { return };
-
-    // Real RDNA 2 wave32 compute shader:
-    //   gid = tgid.x * 32 + tid.x  (s7 = tgid.x, v0 = tid.x)
-    //   x = in_buf[gid]            (table slot 0: s[8:11])
-    //   16x FMA + FP16 round-trip  (v_fmac_f32, v_mul_f32, v_add_f32, v_cvt_f16_f32, v_cvt_f32_f16)
-    //   out_buf[gid] = x           (table slot 1: s[12:15])
-    //   atomic_umax_x2(atomic_buf[0], (gid | (1 << 32))) (table slot 2: s[16:19])
-    let s_mov_b32 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0;
-    let s_lshl_b32 = |sdst: u8, src0: u32, src1: u32| 0x8F00_0000 | (sdst as u32) << 16 | src1 << 8 | src0;
-    let vop1 = |op: u32, vdst: u8, src0: u32| 0x7E00_0000 | (vdst as u32) << 17 | op << 9 | src0;
-    let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u32| (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0;
-    let mubuf = |op: u32, vaddr: u8, vdata: u8, srsrc: u8| -> [u32; 2] {
-        [
-            0xE000_0000 | (op << 18) | (1 << 12), // offen=1
-            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16) | (128 << 24),
-        ]
-    };
-    let s_load_x4 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
-        [
-            0x3D << 26 | 0x02 << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
-            (125 << 25) | (byte_off & 0x001f_ffff),
-        ]
-    };
-    let v0 = 256u32;
-    let mut words = vec![
-        s_mov_b32(5, 0x80),
-        // s[8:11] = slot 0 (in_buf, off 0), s[12:15] = slot 1 (out_buf, off 32), s[16:19] = slot 2 (atomic_buf, off 64)
-        s_load_x4(8, 4, 0)[0],
-        s_load_x4(8, 4, 0)[1],
-        s_load_x4(12, 4, 32)[0],
-        s_load_x4(12, 4, 32)[1],
-        s_load_x4(16, 4, 64)[0],
-        s_load_x4(16, 4, 64)[1],
-        // s20 = s7 << 5 (tgid.x * 32)
-        s_lshl_b32(20, 7, 128 + 5),
-        // v1 = s20 + v0 (global element id)
-        vop2(0x25, 1, 0, 20), // v_add_nc_u32 v1, s20, v0
-        // v2 = v1 << 2 (byte offset)
-        vop2(0x1A, 2, 1, 130), // v_lshlrev_b32 v2, 2, v1
-        // v3 = in_buf[v2]
-        mubuf(0x0c, 2, 3, 8)[0],
-        mubuf(0x0c, 2, 3, 8)[1],
-        // v4 = 0.5f, v5 = 1.0f
-        vop1(0x001, 4, 240), // 0.5
-        vop1(0x001, 5, 242), // 1.0
-    ];
-    // 16-step FMA/ALU chain + FP16 conversion round-trip.
-    for _ in 0..8 {
-        words.push(vop2(0x2b, 3, 4, 256 + 3)); // v_fmac_f32 v3, v3, v4  (v3 = v3*0.5 + v3 = 1.5*v3)
-        words.push(vop2(0x03, 3, 5, 256 + 3)); // v_add_f32 v3, v3, v5   (v3 += 1.0)
-        words.push(vop2(0x08, 3, 4, 256 + 3)); // v_mul_f32 v3, v3, v4   (v3 *= 0.5)
-    }
-    words.push(vop1(0x00a, 3, 256 + 3)); // v_cvt_f16_f32 v3, v3
-    words.push(vop1(0x00b, 3, 256 + 3)); // v_cvt_f32_f16 v3, v3
-    // out_buf[v2] = v3
-    words.extend(mubuf(0x1c, 2, 3, 12));
-    // atomic_umax(atomic_buf[0], v1) (32-bit, supported by both DXIL and Direct MSL)
-    words.push(vop1(0x001, 6, 128)); // v6 = 0 (offset)
-    words.push(vop1(0x001, 7, 256 + 1)); // v7 = gid
-    words.extend(mubuf(0x38, 6, 7, 16)); // buffer_atomic_umax
-    words.push(0xBF81_0000); // s_endpgm
-    let _ = v0;
-
-    let native = NativeProgram {
-        stage: HwStage::Cs,
-        wave64: false,
-        vgprs: 16,
-        layout: vec![
-            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
-            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
-        ],
-        used: vec![
-            UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
-            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 8, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
-            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 16, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
-        ],
-        io: StageIo::Cs(ComputeIo { rsrc2: (7 << 1) | (1 << 7), threads: [32, 1, 1] }),
-        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-    };
-
-    let mut empty_dxbc = Vec::with_capacity(32);
-    empty_dxbc.extend_from_slice(b"DXBC");
-    empty_dxbc.extend_from_slice(&[0u8; 16]);
-    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
-    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
-    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
-    let container_in = Container::parse(&empty_dxbc).expect("empty dxbc");
-    let ir_prog = victory_shader::ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
-    let structured = victory_shader::structure::structure(&ir_prog).expect("structure");
-    let resources = victory_shader::resource::track(&ir_prog, &native.layout, native.stage, Some(&structured)).expect("track");
-    let stage_io = victory_shader::io::raise(&ir_prog, &native).expect("io");
-
-    // Path A: RDNA 2 -> DXIL -> libmetalirconverter -> Metal pipeline
-    let t_dxil = Instant::now();
-    let mut opts = Options { host_wave32: true, ..Default::default() };
-    opts.narrow_waves = true;
-    let dxil_shader = emit::emit_with(&container_in, &native, &ir_prog, &structured, &stage_io, &resources, opts).expect("emit dxil");
-    let built = crate::pipeline::layout::layout(&[(&dxil_shader, Visibility::All)], true, true);
-    let container = with_root_signature(&dxil_shader.dxil, &built.root.serialize()).expect("root sig");
-    let pipe_dxil = match m.compute_pipeline(&container) {
-        Ok(p) => p,
-        Err(e) if e.contains("VICTORY_MSC_LIB") => {
-            println!("SKIPPED direct_msl test: {e}");
-            return;
-        }
-        Err(e) => panic!("DXIL pipeline failed: {e}"),
-    };
-    let dxil_compile_ms = t_dxil.elapsed().as_secs_f64() * 1000.0;
-
-    // Path B: RDNA 2 -> Direct MSL -> Metal pipeline (NO DXIL, NO libmetalirconverter!)
-    let t_msl = Instant::now();
-    let msl = emit_msl::try_emit_compute(&native, &ir_prog, &structured, &stage_io, &resources)
-        .expect("direct MSL emission");
-    assert_eq!(msl.user_data, dxil_shader.user_data, "direct MSL user_data must match DXIL layout");
-    let (pipe_msl, msl_conv_us, msl_build_us) = m
-        .compute_pipeline_msl(&msl.source, msl.threads, "cs:direct_msl_test")
-        .unwrap_or_else(|e| panic!("direct MSL pipeline compile failed: {e}\n--- MSL ---\n{}", msl.source));
-    let msl_compile_ms = t_msl.elapsed().as_secs_f64() * 1000.0;
-
-    // Allocate buffers for 65,536 elements (2,048 threadgroups x 32 lanes).
-    const ELEMS: usize = 65_536;
-    const BYTES: usize = ELEMS * 4;
-    let in_buf = m.new_buffer(BYTES).expect("in_buf");
-    let out_dxil = m.new_buffer(BYTES).expect("out_dxil");
-    let out_msl = m.new_buffer(BYTES).expect("out_msl");
-    let atom_dxil = m.new_buffer(64).expect("atom_dxil");
-    let atom_msl = m.new_buffer(64).expect("atom_msl");
-    // SAFETY: newly allocated shared buffer.
-    let in_s = unsafe { std::slice::from_raw_parts_mut(in_buf.cpu as *mut f32, ELEMS) };
-    for (i, slot) in in_s.iter_mut().enumerate() {
-        *slot = (i as f32) * 0.001 - 10.0;
-    }
-
-    let heap = Memory::new(1 << 16);
-    let wh = m.wrap(heap.at, heap.len).expect("wrap heap");
-    let mut arg_bytes = Vec::new();
-    for p in &built.root.params {
-        if let victory_shader::emit::root::ParamKind::Constants { dwords } = p.kind {
-            for _ in 0..dwords {
-                arg_bytes.extend_from_slice(&0u32.to_le_bytes());
-            }
-        }
-    }
-
-    let run_path = |pipe: ComputePipeline, out_gpu: u64, atom_h: Handle, atom_gpu: u64| -> f64 {
-        // SAFETY: `heap` holds well over 3 Entries.
-        unsafe {
-            let e = heap.at.cast::<Entry>();
-            e.add(0).write(Entry { gpu: in_buf.gpu, view: 0, metadata: BYTES as u64 });
-            e.add(1).write(Entry { gpu: out_gpu, view: 0, metadata: BYTES as u64 });
-            e.add(2).write(Entry { gpu: atom_gpu, view: 0, metadata: 64 });
-        }
-        let errors_before = m.errors();
-        let g0 = super::GPU_NS.load(std::sync::atomic::Ordering::Relaxed);
-        let mut s = Stream::default();
-        s.fill(atom_h, 0, 64, 0);
-        s.barrier();
-        const REPS: u32 = 40;
-        for _ in 0..REPS {
-            s.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), &arg_bytes, [(ELEMS / 32) as u32, 1, 1]);
-            s.barrier();
-        }
-        let ser = m.submit(&mut s).expect("submit");
-        assert!(m.wait(ser, Duration::from_secs(10)) >= ser, "GPU timeout");
-        assert_eq!(m.errors(), errors_before, "Metal error");
-        let mut g1 = super::GPU_NS.load(std::sync::atomic::Ordering::Relaxed);
-        for _ in 0..50 {
-            if g1 > g0 { break; }
-            std::thread::sleep(Duration::from_millis(2));
-            g1 = super::GPU_NS.load(std::sync::atomic::Ordering::Relaxed);
-        }
-        (g1.saturating_sub(g0) as f64) / (f64::from(REPS) * 1e6)
-    };
-
-    let dxil_gpu_ms = run_path(pipe_dxil, out_dxil.gpu, atom_dxil.handle, atom_dxil.gpu);
-    let msl_gpu_ms = run_path(pipe_msl, out_msl.gpu, atom_msl.handle, atom_msl.gpu);
-
-    // Compare ALL 65,536 outputs bit-for-bit + 32-bit atomic result!
-    // SAFETY: GPU finished both paths.
-    let od = unsafe { std::slice::from_raw_parts(out_dxil.cpu as *const u32, ELEMS) };
-    let om = unsafe { std::slice::from_raw_parts(out_msl.cpu as *const u32, ELEMS) };
-    let ad = unsafe { *(atom_dxil.cpu as *const u32) };
-    let am = unsafe { *(atom_msl.cpu as *const u32) };
-    let want_atom = (ELEMS as u32) - 1;
-    let mismatches = od.iter().zip(om.iter()).filter(|(a, b)| a != b).count();
-    println!(
-        "AGE-20 Direct RDNA2->MSL vs DXIL+IRConverter (M5 Max, {ELEMS} elems):\n  \
-         compile: DXIL+IR={dxil_compile_ms:.2} ms vs DirectMSL={msl_compile_ms:.2} ms (src={}B, msl_lib={msl_conv_us}us, pso={msl_build_us}us)\n  \
-         gpu:     DXIL+IR={dxil_gpu_ms:.4} ms/dispatch vs DirectMSL={msl_gpu_ms:.4} ms/dispatch\n  \
-         parity:  mismatches={mismatches}/{ELEMS}, atomic32 dxil={ad:#x} msl={am:#x} want={want_atom:#x}",
-        msl.source.len()
-    );
-    assert_eq!(mismatches, 0, "Direct MSL output diverged from DXIL+IRConverter on {mismatches} elements");
-    assert_eq!(ad, want_atom, "DXIL 32-bit buffer atomic mismatch");
-    assert_eq!(am, want_atom, "Direct MSL 32-bit buffer atomic mismatch");
-
-    // Bonus: verify native Metal 3.2 64-bit `buffer_atomic_umax_x2` (unsupported by DXIL emitter!)
-    // executes directly via Direct RDNA 2 -> MSL on Apple Silicon with zero spin-locks!
-    let mut words64 = vec![
-        s_mov_b32(5, 0x80),
-        s_load_x4(16, 4, 64)[0],
-        s_load_x4(16, 4, 64)[1],
-        s_lshl_b32(20, 7, 128 + 5),
-        vop2(0x25, 1, 0, 20),
-        vop1(0x001, 6, 128),
-        vop1(0x001, 7, 256 + 1),
-        vop1(0x001, 8, 129),
-    ];
-    words64.extend(mubuf(0x58, 6, 7, 16)); // buffer_atomic_umax_x2
-    words64.push(0xBF81_0000);
-    let nat64 = NativeProgram { code: words64.iter().flat_map(|w| w.to_le_bytes()).collect(), ..native };
-    let ir64 = victory_shader::ir::build(&nat64.code, nat64.wave64, nat64.vgprs).expect("ir64");
-    let st64 = victory_shader::structure::structure(&ir64).expect("st64");
-    let res64 = victory_shader::resource::track(&ir64, &nat64.layout, nat64.stage, Some(&st64)).expect("res64");
-    let io64 = victory_shader::io::raise(&ir64, &nat64).expect("io64");
-    let msl64 = emit_msl::try_emit_compute(&nat64, &ir64, &st64, &io64, &res64).expect("direct MSL 64-bit atomic");
-    let (pipe64, _, _) = m.compute_pipeline_msl(&msl64.source, msl64.threads, "cs:direct_msl_a64").expect("compile a64");
-    let _ = run_path(pipe64, out_msl.gpu, atom_msl.handle, atom_msl.gpu);
-    // SAFETY: GPU finished `run_path`.
-    let got64 = unsafe { *(atom_msl.cpu as *const u64) };
-    let want64 = ((ELEMS as u64) - 1) | (1u64 << 32);
-    println!("AGE-20 Direct MSL native 64-bit atomic_ulong: got={got64:#018x}, want={want64:#018x}");
-    assert_eq!(got64, want64, "Direct MSL native 64-bit buffer_atomic_umax_x2 mismatch");
-    m.release(pipe64.handle);
-
-    for h in [pipe_dxil.handle, pipe_msl.handle, in_buf.handle, out_dxil.handle, out_msl.handle, atom_dxil.handle, atom_msl.handle, wh.handle] {
-        m.release(h);
-    }
-}
-
-#[cfg(victory_dxc_metal)]
-#[test]
-fn direct_msl_textures_cbv_wave_and_f16_host_benchmark() {
-    use super::format::mtl;
-    use victory_shader::emit::{self, Options};
-    use victory_shader::emit::root::{Visibility, with_root_signature};
-    use victory_shader::emit_msl;
-    use victory_shader::native::{ComputeIo, StageIo};
-    use victory_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
-
-    let Some(m) = bridge("direct_msl_textures_cbv_wave_and_f16_host_benchmark") else { return };
-
-    let s_mov_b32 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0;
-    let s_lshl_b32 = |sdst: u8, src0: u32, src1: u32| 0x8F00_0000 | (sdst as u32) << 16 | src1 << 8 | src0;
-    let vop1 = |op: u32, vdst: u8, src0: u32| 0x7E00_0000 | (vdst as u32) << 17 | op << 9 | src0;
-    let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u32| (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0;
-    let vop3p = |op: u16, vdst: u8, src: [u16; 3]| -> [u32; 2] {
-        [
-            0xCC00_0000 | (op as u32) << 16 | (1 << 14) | u32::from(vdst),
-            (3 << 27)
-                | ((u32::from(src[2]) & 0x1FF) << 18)
-                | ((u32::from(src[1]) & 0x1FF) << 9)
-                | (u32::from(src[0]) & 0x1FF),
-        ]
-    };
-    let s_load_x4 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
-        [
-            0x3D << 26 | 0x02 << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
-            (125 << 25) | (byte_off & 0x001f_ffff),
-        ]
-    };
-    let s_load_x8 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
-        [
-            0x3D << 26 | 0x03 << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
-            (125 << 25) | (byte_off & 0x001f_ffff),
-        ]
-    };
-    let s_buf_load_x4 = |sdst: u8, srsrc: u8, byte_off: u32| -> [u32; 2] {
-        [
-            0x3D << 26 | 0x0A << 18 | (u32::from(sdst) << 6) | (u32::from(srsrc) >> 1),
-            (125 << 25) | (byte_off & 0x001f_ffff),
-        ]
-    };
-    let mubuf = |op: u32, vaddr: u8, vdata: u8, srsrc: u8| -> [u32; 2] {
-        [
-            0xE000_0000 | (op << 18) | (1 << 12),
-            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16) | (128 << 24),
-        ]
-    };
-    let mimg_2d = |op: u32, vdata: u8, vaddr: u8, srsrc: u8, dmask: u32| -> [u32; 2] {
-        [
-            0xF000_0000 | (op << 18) | (1 << 12) | (dmask << 8) | (1 << 3),
-            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16),
-        ]
-    };
-
-    let mut empty_dxbc = Vec::with_capacity(32);
-    empty_dxbc.extend_from_slice(b"DXBC");
-    empty_dxbc.extend_from_slice(&[0u8; 16]);
-    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
-    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
-    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
-    let container_in = Container::parse(&empty_dxbc).expect("empty dxbc");
-
-    // ------------------------------------------------------------------------
-    // Part A: Direct MSL 2D image_load + s_buffer_load_dwordx4 CBV + v_readfirstlane + image_store
-    // ------------------------------------------------------------------------
-    // Threadgroup (32, 1, 1), dispatch (1, 32, 1): x = tid.x (v0), y = tgid.y (s8)
-    let mut img_words = vec![
-        s_mov_b32(5, 0x80),
-        // slot 0 (off 0): CBV s[12:15]; slot 1 (off 32): SRV 2D tex s[16:23]; slot 2 (off 64): UAV 2D tex s[24:31]
-        s_load_x4(12, 4, 0)[0],
-        s_load_x4(12, 4, 0)[1],
-        s_load_x8(16, 4, 32)[0],
-        s_load_x8(16, 4, 32)[1],
-        s_load_x8(24, 4, 64)[0],
-        s_load_x8(24, 4, 64)[1],
-        // s[32:35] = CBV[0..4] (float4 scale/bias)
-        s_buf_load_x4(32, 12, 0)[0],
-        s_buf_load_x4(32, 12, 0)[1],
-        // v1 = tgid.y (s8), v6 = readfirstlane(v0) (0)
-        vop1(0x001, 1, 8),
-        vop1(0x002, 36, 256), // v_readfirstlane_b32 s36, v0
-        // image_load v[2:5], v[0:1], s[16:23] dmask:0xf
-        mimg_2d(0x00, 2, 0, 16, 0xf)[0],
-        mimg_2d(0x00, 2, 0, 16, 0xf)[1],
-        // v2 = v2 * cbv.x + cbv.y, v3 = v3 + cbv.z, v4 = v4 + float(s36), v5 = cbv.w
-        vop2(0x08, 2, 2, 32), // v_mul_f32 v2, s32, v2
-        vop2(0x03, 2, 2, 33), // v_add_f32 v2, s33, v2
-        vop2(0x03, 3, 3, 34), // v_add_f32 v3, s34, v3
-        vop1(0x006, 6, 36),   // v_cvt_f32_u32 v6, s36
-        vop2(0x03, 4, 4, 256 + 6),
-        vop1(0x001, 5, 35),
-        // image_store v[2:5], v[0:1], s[24:31] dmask:0xf
-        mimg_2d(0x08, 2, 0, 24, 0xf)[0],
-        mimg_2d(0x08, 2, 0, 24, 0xf)[1],
-        0xBF81_0000,
-    ];
-    let img_native = NativeProgram {
-        stage: HwStage::Cs,
-        wave64: false,
-        vgprs: 16,
-        layout: vec![
-            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
-            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
-        ],
-        used: vec![
-            UsedResource { kind: ResourceType::Cbv, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
-            UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 8, lower_bound: 0, stride: 0, dwords: 8, user_data: 4, slot: 1 },
-            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 16, lower_bound: 0, stride: 0, dwords: 8, user_data: 4, slot: 1 },
-        ],
-        io: StageIo::Cs(ComputeIo { rsrc2: (7 << 1) | (1 << 7) | (1 << 8), threads: [32, 1, 1] }),
-        code: img_words.drain(..).flat_map(|w| w.to_le_bytes()).collect(),
-    };
-    let i_ir = victory_shader::ir::build(&img_native.code, false, 16).expect("img ir");
-    let i_st = victory_shader::structure::structure(&i_ir).expect("img st");
-    let i_res = victory_shader::resource::track(&i_ir, &img_native.layout, HwStage::Cs, Some(&i_st)).expect("img res");
-    let i_io = victory_shader::io::raise(&i_ir, &img_native).expect("img io");
-    let i_msl = emit_msl::try_emit_compute(&img_native, &i_ir, &i_st, &i_io, &i_res).expect("img direct MSL");
-    let (i_pipe, _, _) = m
-        .compute_pipeline_msl(&i_msl.source, i_msl.threads, "cs:direct_msl_img")
-        .unwrap_or_else(|e| panic!("img direct MSL compile failed: {e}\n{}", i_msl.source));
-
-    let in_tex = m.texture(TextureArgs { kind: 2, format: mtl::RGBA32_FLOAT, width: 32, height: 32, layers: 1, levels: 1, samples: 1, usage: 1, storage: 2, ..Default::default() }).expect("in_tex");
-    let out_tex = m.texture(TextureArgs { kind: 2, format: mtl::RGBA32_FLOAT, width: 32, height: 32, layers: 1, levels: 1, samples: 1, usage: 1 | 2, storage: 2, ..Default::default() }).expect("out_tex");
-    let cbv_buf = m.new_buffer(64).expect("cbv_buf");
-    let tex_bytes = 32 * 32 * 16;
-    let up_tex = m.new_buffer(tex_bytes).expect("up_tex");
-    let rb_tex = m.new_buffer(tex_bytes).expect("rb_tex");
-    // SAFETY: newly allocated shared buffers.
-    unsafe {
-        let cp = cbv_buf.cpu as *mut f32;
-        cp.add(0).write(2.0); // scale
-        cp.add(1).write(0.5); // bias
-        cp.add(2).write(1.25); // g add
-        cp.add(3).write(0.75); // a const
-        let tp = std::slice::from_raw_parts_mut(up_tex.cpu as *mut f32, 32 * 32 * 4);
-        for y in 0..32 {
-            for x in 0..32 {
-                let o = (y * 32 + x) * 4;
-                tp[o] = x as f32;
-                tp[o + 1] = y as f32;
-                tp[o + 2] = 3.0;
-                tp[o + 3] = 1.0;
-            }
-        }
-    }
-    let heap = Memory::new(1 << 16);
-    let wh = m.wrap(heap.at, heap.len).expect("wrap heap");
-    // SAFETY: `heap` holds well over 3 Entries.
-    unsafe {
-        let e = heap.at.cast::<Entry>();
-        e.add(0).write(Entry { gpu: cbv_buf.gpu, view: 0, metadata: 64 });
-        e.add(1).write(Entry { gpu: 0, view: in_tex.resource_id, metadata: 0 });
-        e.add(2).write(Entry { gpu: 0, view: out_tex.resource_id, metadata: 0 });
-    }
-    let ud_zeros = vec![0u8; 32];
-    let errors_before = m.errors();
+        .expect("a 3D volume");
+    // Every texel (0.5, 0.5, 0.5), as the alpha light volume holds light.
+    let texels = size[0] * size[1] * size[2];
+    let half = r11g11b10(0.5);
+    let src = m.new_buffer_exclusive(texels as usize * 4).expect("src");
+    // SAFETY: our own buffer, `texels` words of it.
+    let words = unsafe { std::slice::from_raw_parts_mut(src.cpu as *mut u32, texels as usize) };
+    words.fill(half);
     let mut s = Stream::default();
-    s.upload(up_tex.handle, 0, 32 * 16, tex_bytes as u64, in_tex.handle, 0, 0, [0; 3], [32, 32, 1]);
-    s.barrier();
-    s.dispatch(i_pipe.handle, i_pipe.threads, (wh.handle, 0), &ud_zeros, [1, 32, 1]);
-    s.barrier();
-    s.download(out_tex.handle, 0, 0, [0; 3], [32, 32, 1], rb_tex.handle, 0, 32 * 16, tex_bytes as u64);
-    let ser = m.submit(&mut s).expect("submit img msl");
-    assert!(m.wait(ser, Duration::from_secs(5)) >= ser);
-    assert_eq!(m.errors(), errors_before, "Metal error in Direct MSL 2D texture + CBV pass");
-    // SAFETY: GPU finished `ser`.
-    let got_tex = unsafe { std::slice::from_raw_parts(rb_tex.cpu as *const f32, 32 * 32 * 4) };
-    for y in 0..32 {
-        for x in 0..32 {
-            let o = (y * 32 + x) * 4;
-            let want = [x as f32 * 2.0 + 0.5, y as f32 + 1.25, 3.0, 0.75];
-            assert_eq!(&got_tex[o..o + 4], &want, "Direct MSL 2D image/CBV pixel ({x},{y}) mismatch");
-        }
-    }
-
-    // ------------------------------------------------------------------------
-    // Part B: 3-way Packed FP16 (`v_pk_fma_f16` x 32 chain) M5 Max Benchmark (`AGE-16` + `AGE-20`)
-    //   1) DXIL default (`f16_host=false`)
-    //   2) DXIL + `VICTORY_F16_HOST=1` (`f16_host=true`, AGE-16)
-    //   3) Direct RDNA 2 -> MSL native `half2` (AGE-20)
-    // ------------------------------------------------------------------------
-    let mut fp16_words = vec![
-        s_mov_b32(5, 0x80),
-        s_load_x4(8, 4, 0)[0],
-        s_load_x4(8, 4, 0)[1],
-        s_load_x4(12, 4, 32)[0],
-        s_load_x4(12, 4, 32)[1],
-        s_lshl_b32(20, 7, 128 + 5),
-        vop2(0x25, 1, 0, 20), // v1 = gid
-        vop2(0x1A, 2, 1, 130), // v2 = gid * 4
-        mubuf(0x0c, 2, 3, 8)[0],
-        mubuf(0x0c, 2, 3, 8)[1],
-        // v4 = packed half2(0.5, 0.5) = 0x3800_3800, v5 = packed half2(0.25, 0.25) = 0x3400_3400
-        vop1(0x001, 4, 255),
-        0x3800_3800u32,
-        vop1(0x001, 5, 255),
-        0x3400_3400u32,
-    ];
-    for _ in 0..32 {
-        fp16_words.extend(vop3p(0x0E, 3, [256 + 3, 256 + 4, 256 + 5])); // v_pk_fma_f16 v3, v3, v4, v5
-    }
-    fp16_words.extend(mubuf(0x1c, 2, 3, 12));
-    fp16_words.push(0xBF81_0000);
-
-    let fp16_native = NativeProgram {
-        stage: HwStage::Cs,
-        wave64: false,
-        vgprs: 16,
-        layout: vec![
-            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
-            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
-        ],
-        used: vec![
-            UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
-            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 8, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
-        ],
-        io: StageIo::Cs(ComputeIo { rsrc2: (7 << 1) | (1 << 7), threads: [32, 1, 1] }),
-        code: fp16_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    s.upload(src.handle, 0, u64::from(size[0] * 4), u64::from(size[0] * size[1] * 4), volume.handle, 0, 0, [0; 3], size);
+    let serial = m.submit(&mut s).expect("upload");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish the upload");
+    let read = || -> Vec<u32> {
+        let dst = m.new_buffer_exclusive(texels as usize * 4).expect("dst");
+        let mut s = Stream::default();
+        s.download(volume.handle, 0, 0, [0; 3], size, dst.handle, 0, u64::from(size[0] * 4), u64::from(size[0] * size[1] * 4));
+        let serial = m.submit(&mut s).expect("download");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish the download");
+        // SAFETY: our own buffer, and the GPU is done with it.
+        let out = unsafe { std::slice::from_raw_parts(dst.cpu as *const u32, texels as usize) }.to_vec();
+        m.release(dst.handle);
+        out
     };
-    let f_ir = victory_shader::ir::build(&fp16_native.code, false, 16).expect("fp16 ir");
-    let f_st = victory_shader::structure::structure(&f_ir).expect("fp16 st");
-    let f_res = victory_shader::resource::track(&f_ir, &fp16_native.layout, HwStage::Cs, Some(&f_st)).expect("fp16 res");
-    let f_io = victory_shader::io::raise(&f_ir, &fp16_native).expect("fp16 io");
-
-    let build_dxil_fp16 = |f16_host: bool| -> Option<(ComputePipeline, usize, f64)> {
-        let t0 = Instant::now();
-        let mut opts = Options { host_wave32: true, f16_host, ..Default::default() };
-        opts.narrow_waves = true;
-        let sh = emit::emit_with(&container_in, &fp16_native, &f_ir, &f_st, &f_io, &f_res, opts).expect("emit fp16");
-        let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
-        let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
-        let pipe = match m.compute_pipeline(&cont) {
-            Ok(p) => p,
-            Err(e) if e.contains("VICTORY_MSC_LIB") => return None,
-            Err(e) => panic!("fp16 DXIL pipeline failed (f16_host={f16_host}): {e}"),
-        };
-        Some((pipe, sh.dxil.len(), t0.elapsed().as_secs_f64() * 1000.0))
-    };
-    let Some((p_soft, soft_bytes, soft_cms)) = build_dxil_fp16(false) else { return };
-    let Some((p_host, host_bytes, host_cms)) = build_dxil_fp16(true) else { return };
-    let t_msl = Instant::now();
-    let f_msl = emit_msl::try_emit_compute(&fp16_native, &f_ir, &f_st, &f_io, &f_res).expect("fp16 direct MSL");
-    let (p_msl, _, _) = m
-        .compute_pipeline_msl(&f_msl.source, f_msl.threads, "cs:direct_msl_fp16")
-        .unwrap_or_else(|e| panic!("fp16 direct MSL compile failed: {e}\n{}", f_msl.source));
-    let msl_cms = t_msl.elapsed().as_secs_f64() * 1000.0;
-
-    const PAIRS: usize = 65_536;
-    const PBYTES: usize = PAIRS * 4;
-    let fp_in = m.new_buffer(PBYTES).expect("fp_in");
-    let fp_soft = m.new_buffer(PBYTES).expect("fp_soft");
-    let fp_host = m.new_buffer(PBYTES).expect("fp_host");
-    let fp_msl_out = m.new_buffer(PBYTES).expect("fp_msl_out");
-    // SAFETY: newly allocated shared buffer.
-    let in_u16 = unsafe { std::slice::from_raw_parts_mut(fp_in.cpu as *mut u16, PAIRS * 2) };
-    for (i, slot) in in_u16.iter_mut().enumerate() {
-        *slot = f32_to_f16_bits(((i % 1024) as f32) * 0.005 - 2.0);
-    }
-
-    let run_fp16 = |pipe: ComputePipeline, out_gpu: u64| -> f64 {
-        // SAFETY: `heap` holds well over 2 Entries.
-        unsafe {
-            let e = heap.at.cast::<Entry>();
-            e.add(0).write(Entry { gpu: fp_in.gpu, view: 0, metadata: PBYTES as u64 });
-            e.add(1).write(Entry { gpu: out_gpu, view: 0, metadata: PBYTES as u64 });
-        }
-        let g0 = super::GPU_NS.load(std::sync::atomic::Ordering::Relaxed);
-        let mut bs = Stream::default();
-        const REPS: u32 = 40;
-        for _ in 0..REPS {
-            bs.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), &ud_zeros, [(PAIRS / 32) as u32, 1, 1]);
-            bs.barrier();
-        }
-        let ser = m.submit(&mut bs).expect("submit fp16");
-        assert!(m.wait(ser, Duration::from_secs(10)) >= ser);
-        let mut g1 = super::GPU_NS.load(std::sync::atomic::Ordering::Relaxed);
-        for _ in 0..50 {
-            if g1 > g0 { break; }
-            std::thread::sleep(Duration::from_millis(2));
-            g1 = super::GPU_NS.load(std::sync::atomic::Ordering::Relaxed);
-        }
-        (g1.saturating_sub(g0) as f64) / (f64::from(REPS) * 1e6)
-    };
-    let soft_ms = run_fp16(p_soft, fp_soft.gpu);
-    let host_ms = run_fp16(p_host, fp_host.gpu);
-    let msl_ms = run_fp16(p_msl, fp_msl_out.gpu);
-
-    // SAFETY: GPU finished all three runs.
-    let s_u16 = unsafe { std::slice::from_raw_parts(fp_soft.cpu as *const u16, PAIRS * 2) };
-    let h_u16 = unsafe { std::slice::from_raw_parts(fp_host.cpu as *const u16, PAIRS * 2) };
-    let m_u16 = unsafe { std::slice::from_raw_parts(fp_msl_out.cpu as *const u16, PAIRS * 2) };
-    let max_ulp_host = s_u16.iter().zip(h_u16.iter()).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
-    let max_ulp_msl = s_u16.iter().zip(m_u16.iter()).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
-    println!(
-        "AGE-16 + AGE-20 Packed FP16 (32x v_pk_fma_f16, 131072 halfs on M5 Max):\n  \
-         DXIL soft  (f16_host=0): dxil={soft_bytes}B, compile={soft_cms:.2}ms, gpu={soft_ms:.4} ms/dispatch\n  \
-         DXIL host  (f16_host=1): dxil={host_bytes}B, compile={host_cms:.2}ms, gpu={host_ms:.4} ms/dispatch (speedup={:.2}x, max_ulp={max_ulp_host})\n  \
-         Direct MSL (native half2): src={}B, compile={msl_cms:.2}ms, gpu={msl_ms:.4} ms/dispatch (speedup={:.2}x, max_ulp={max_ulp_msl})",
-        if host_ms > 0.0 { soft_ms / host_ms } else { 0.0 },
-        f_msl.source.len(),
-        if msl_ms > 0.0 { soft_ms / msl_ms } else { 0.0 },
+    assert!(read().iter().all(|&w| w == half), "the volume holds the light it was given");
+    // `<scale>`: every texel multiplied.
+    let mut s = Stream::default();
+    s.clear_uav(10, volume.handle, 0, u64::from(size[0]) | (u64::from(size[1]) << 32), u64::from(size[2]), [0.5f32.to_bits(), 0, 0, 0]);
+    let serial = m.submit(&mut s).expect("scale");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish the scale");
+    let scaled = read();
+    assert!(
+        scaled.iter().all(|&w| {
+            let rgb = unpack_r11g11b10(w);
+            rgb.iter().all(|c| (c - 0.25).abs() < 0.01)
+        }),
+        "every texel was halved: {:?}",
+        &scaled[..2]
     );
-    assert!(max_ulp_host <= 2, "f16_host ULP delta too high: {max_ulp_host}");
-    assert!(max_ulp_msl <= 2, "Direct MSL half2 ULP delta too high: {max_ulp_msl}");
-
-    for h in [
-        i_pipe.handle, in_tex.handle, out_tex.handle, cbv_buf.handle, up_tex.handle, rb_tex.handle,
-        p_soft.handle, p_host.handle, p_msl.handle, fp_in.handle, fp_soft.handle, fp_host.handle, fp_msl_out.handle, wh.handle,
-    ] {
-        m.release(h);
-    }
+    // `0`: cleared.
+    let mut s = Stream::default();
+    s.clear_uav(7, volume.handle, 0, u64::from(size[0]) | (u64::from(size[1]) << 32), u64::from(size[2]), [0; 4]);
+    let serial = m.submit(&mut s).expect("clear");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish the clear");
+    assert!(read().iter().all(|&w| w == 0), "the volume was cleared");
+    assert_eq!(m.errors(), 0, "no command buffer failed");
+    m.release(volume.handle);
+    m.release(src.handle);
 }
 
-/// AGE-21: End-to-end Apple Silicon hardware ray tracing prototype via
-/// `MTLAccelerationStructure` (BLAS + instanced TLAS) and MSL 3.2
-/// `metal::raytracing::intersector<triangle_data, instancing>`.
-/// Verifies closest-hit occlusion, multi-instance transforms, shadow any-hit,
-/// misses, and benchmarks hardware ray throughput in MRays/s.
-#[test]
-fn hardware_raytracing_blas_tlas_and_throughput_on_metal() {
-    #[repr(C)]
-    #[derive(Clone, Copy, Default)]
-    struct RtRay {
-        ox: f32,
-        oy: f32,
-        oz: f32,
-        tmin: f32,
-        dx: f32,
-        dy: f32,
-        dz: f32,
-        tmax: f32,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy, Default, Debug)]
-    struct RtHit {
-        t: f32,
-        inst_id: u32,
-        prim_id: u32,
-        hit: u32,
-        bary_u: f32,
-        bary_v: f32,
-        pad0: u32,
-        pad1: u32,
-    }
-
-    let Some(m) = bridge("hardware_raytracing_blas_tlas_and_throughput_on_metal") else { return };
-
-    // Build a 2-triangle quad BLAS spanning [-1, 1] x [-1, 1] at z = 0.
-    let verts: [[f32; 3]; 4] = [
-        [-1.0, -1.0, 0.0],
-        [1.0, -1.0, 0.0],
-        [1.0, 1.0, 0.0],
-        [-1.0, 1.0, 0.0],
-    ];
-    let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
-    let vb = m.new_buffer(4096).expect("rt vb");
-    let ib = m.new_buffer(4096).expect("rt ib");
-    // SAFETY: newly allocated shared buffers, larger than the vertex/index slices.
-    unsafe {
-        std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), vb.cpu as *mut u8, std::mem::size_of_val(&verts));
-        std::ptr::copy_nonoverlapping(indices.as_ptr().cast::<u8>(), ib.cpu as *mut u8, std::mem::size_of_val(&indices));
-    }
-    let (blas, blas_bytes) = match m.build_blas(vb.handle, 0, 12, 2, Some((ib.handle, 0, false))) {
-        Ok(v) => v,
-        Err(e) if e.contains("not supported") => {
-            eprintln!("skipping hardware RT test: {e}");
-            m.release(vb.handle);
-            m.release(ib.handle);
-            return;
+/// R11G11B10_FLOAT's packing of one colour, and back; exact for the values
+/// the tests use.
+fn r11g11b10(v: f32) -> u32 {
+    let small = |value: f32, bits: u32| -> u32 {
+        if value <= 0.0 {
+            return 0;
         }
-        Err(e) => panic!("build_blas failed: {e}"),
+        let e = value.log2().floor() as i32;
+        let mantissa = ((value / 2f32.powi(e) - 1.0) * (1 << bits) as f32).round() as u32;
+        ((e + 15) as u32) << bits | mantissa
     };
-    assert!(blas.handle != 0 && blas_bytes > 0);
+    small(v, 6) | small(v, 6) << 11 | small(v, 5) << 22
+}
 
-    // Build a 2-instance TLAS:
-    //   Instance 0: quad at z = 5.0, x in [-1.0, 1.0], y in [-1.0, 1.0]
-    //   Instance 1: quad at z = 12.0, x in [0.0, 2.0], y in [-1.0, 1.0] (overlaps x in [0, 1] behind Instance 0!)
-    let instances = [
-        super::bridge::RtInstance {
-            blas_handle: blas.handle,
-            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 5.0],
-            mask: 0x01,
-            options: 0,
-            pad0: 0,
-            pad1: 0,
-        },
-        super::bridge::RtInstance {
-            blas_handle: blas.handle,
-            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 12.0],
-            mask: 0x02,
-            options: 0,
-            pad0: 0,
-            pad1: 0,
-        },
-    ];
-    let (tlas, tlas_bytes) = m.build_tlas(&instances).expect("build_tlas");
-    assert!(tlas.handle != 0 && tlas_bytes > 0);
+fn unpack_r11g11b10(w: u32) -> [f32; 3] {
+    let part = |bits: u32, exponent_at: u32, mantissa_bits: u32| -> f32 {
+        let raw = (w >> (exponent_at)) & ((1 << bits) - 1);
+        let e = (raw >> mantissa_bits) as i32;
+        let m = (raw & ((1 << mantissa_bits) - 1)) as f32 / (1 << mantissa_bits) as f32;
+        if e == 0 { 0.0 } else { (1.0 + m) * 2f32.powi(e - 15) }
+    };
+    [part(11, 0, 6), part(11, 11, 6), part(10, 22, 5)]
+}
 
-    const N_RAYS: usize = 512 * 512; // 262,144 rays per dispatch
-    let ray_buf = m.new_buffer(N_RAYS * std::mem::size_of::<RtRay>()).expect("ray_buf");
-    let hit_buf = m.new_buffer(N_RAYS * std::mem::size_of::<RtHit>()).expect("hit_buf");
-    // SAFETY: newly allocated shared buffer sized for N_RAYS RtRay entries.
-    let rays = unsafe { std::slice::from_raw_parts_mut(ray_buf.cpu as *mut RtRay, N_RAYS) };
-    for (i, r) in rays.iter_mut().enumerate() {
-        let x = match i % 4 {
-            0 => -0.5, // hits only Instance 0 (z = 5)
-            1 => 0.5,  // hits both Instance 0 (z = 5) and Instance 1 (z = 12) -> closest must be Instance 0!
-            2 => 1.5,  // hits only Instance 1 (z = 12)
-            _ => 3.5,  // misses both
-        };
-        let y = (((i / 4) % 100) as f32 / 100.0) * 1.6 - 0.8;
-        *r = RtRay { ox: x, oy: y, oz: 0.0, tmin: 0.001, dx: 0.0, dy: 0.0, dz: 1.0, tmax: 100.0 };
-    }
-
-    let err0 = m.errors();
-    // 1. Correctness pass (closest-hit, mask = 0xFF).
+#[test]
+fn mixed_depth_plane_round_trip_preserves_stencil_and_clipped_region() {
+    use format::mtl::{DEPTH32_FLOAT, DEPTH32_FLOAT_STENCIL8, R8_UINT, X32_STENCIL8};
+    let Some(m) = bridge("mixed_depth_plane_round_trip") else { return };
+    let (w, h) = (64u32, 32u32);
+    let texture = |format, usage| m.texture(TextureArgs {
+        kind: texture::kind::TWO, format, width: w.into(), height: h.into(),
+        usage, storage: 2, ..Default::default()
+    }).expect("test texture");
+    let ds = texture(DEPTH32_FLOAT_STENCIL8, 1 | 4 | 16);
+    let depth = texture(DEPTH32_FLOAT, 1 | 4);
+    let stencil_copy = texture(R8_UINT, 1 | 2);
+    let stencil = m.texture_view(ViewArgs {
+        texture: ds.handle, format: X32_STENCIL8, kind: texture::kind::TWO,
+        levels: 1, slices: 1, ..Default::default()
+    }).expect("stencil plane view");
+    let memory = Memory::new(1 << 16);
+    let out = m.wrap(memory.at, memory.len).unwrap();
+    let attachment = |texture| stream::Attachment { texture, load: 1, store: 0, ..Default::default() };
+    let combined = (ds.handle, 0, 0);
+    let plain = (depth.handle, 0, 0);
+    let whole = [w, h, 1];
+    let errors = m.errors();
     let mut s = Stream::default();
-    s.rt_trace(tlas.handle, (ray_buf.handle, 0), (hit_buf.handle, 0), N_RAYS as u32, 0);
-    let ser = m.submit(&mut s).expect("submit rt_trace");
-    assert!(m.wait(ser, Duration::from_secs(10)) >= ser);
-    assert_eq!(m.errors(), err0, "Metal reported an error during rt_trace");
-
-    // SAFETY: GPU finished writing hit_buf.
-    let hits = unsafe { std::slice::from_raw_parts(hit_buf.cpu as *const RtHit, N_RAYS) };
-    let mut inst0_ok = 0usize;
-    let mut inst1_ok = 0usize;
-    let mut miss_ok = 0usize;
-    for (i, h) in hits.iter().enumerate() {
-        match i % 4 {
-            0 | 1 => {
-                assert_eq!(h.hit, 1, "ray {i} should hit inst 0: {h:?}");
-                assert_eq!(h.inst_id, 0, "ray {i} should hit closest inst 0: {h:?}");
-                assert!((h.t - 5.0).abs() < 1e-4, "ray {i} distance mismatch: {h:?}");
-                assert!(h.prim_id < 2);
-                inst0_ok += 1;
-            }
-            2 => {
-                assert_eq!(h.hit, 1, "ray {i} should hit inst 1: {h:?}");
-                assert_eq!(h.inst_id, 1, "ray {i} inst_id mismatch: {h:?}");
-                assert!((h.t - 12.0).abs() < 1e-4, "ray {i} distance mismatch: {h:?}");
-                assert!(h.prim_id < 2);
-                inst1_ok += 1;
-            }
-            _ => {
-                assert_eq!(h.hit, 0, "ray {i} should miss: {h:?}");
-                assert_eq!(h.inst_id, u32::MAX);
-                miss_ok += 1;
-            }
+    s.pass(&[], Some((attachment(ds.handle), 0.75)), Some((attachment(ds.handle), 0x5a)), (w, h), 1, 1);
+    s.end_pass();
+    s.copy_texture_region(combined, [0; 3], whole, plain, [0; 3], true);
+    s.pass(&[], Some((attachment(ds.handle), 0.25)), Some((attachment(ds.handle), 0x37)), (w, h), 1, 1);
+    s.end_pass();
+    s.copy_texture_region(plain, [5, 2, 0], [17, 9, 1], combined, [7, 11, 0], true);
+    s.copy_texture_region(combined, [0; 3], whole, plain, [0; 3], true);
+    s.download(depth.handle, 0, 0, [0; 3], whole, out.handle, 0, 256, 256 * u64::from(h));
+    s.sync_depth(5, stencil.handle, stencil_copy.handle, w, h);
+    s.barrier();
+    s.download(stencil_copy.handle, 0, 0, [0; 3], whole, out.handle, 16384, 256, 256 * u64::from(h));
+    let serial = m.submit(&mut s).expect("submitted depth copies");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), errors);
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let expected: f32 = if (7..24).contains(&x) && (11..20).contains(&y) { 0.75 } else { 0.25 };
+            assert_eq!(memory.words()[y * w as usize + x], expected.to_bits(), "depth at ({x},{y})");
+            assert_eq!(memory.bytes()[16384 + y * 256 + x], 0x37, "stencil at ({x},{y})");
         }
     }
-    assert_eq!(inst0_ok, N_RAYS / 2);
-    assert_eq!(inst1_ok, N_RAYS / 4);
-    assert_eq!(miss_ok, N_RAYS / 4);
-
-    // 2. Mask filtering + shadow any-hit pass: mask=0x02 skips Instance 0 so x=0.5 now hits Instance 1 at t=12!
-    let mut sm = Stream::default();
-    sm.rt_trace(tlas.handle, (ray_buf.handle, 0), (hit_buf.handle, 0), 16, 1 | (0x02u64 << 8));
-    let ser_m = m.submit(&mut sm).expect("submit masked rt_trace");
-    assert!(m.wait(ser_m, Duration::from_secs(10)) >= ser_m);
-    assert_eq!(hits[0].hit, 0, "mask 0x02 must skip inst 0 at x=-0.5");
-    assert_eq!((hits[1].hit, hits[1].inst_id), (1, 1), "mask 0x02 at x=0.5 must hit inst 1");
-    assert!((hits[1].t - 12.0).abs() < 1e-4);
-
-    // 3. Throughput benchmark: 10 dispatches x 262,144 rays = 2.62M hardware rays.
-    const REPS: u32 = 10;
-    let g0 = super::GPU_NS.load(std::sync::atomic::Ordering::Relaxed);
-    let mut sb = Stream::default();
-    for _ in 0..REPS {
-        sb.rt_trace(tlas.handle, (ray_buf.handle, 0), (hit_buf.handle, 0), N_RAYS as u32, 0);
-    }
-    let ser_b = m.submit(&mut sb).expect("submit rt bench");
-    assert!(m.wait(ser_b, Duration::from_secs(10)) >= ser_b);
-    let mut g1 = super::GPU_NS.load(std::sync::atomic::Ordering::Relaxed);
-    for _ in 0..50 {
-        if g1 > g0 { break; }
-        std::thread::sleep(Duration::from_millis(2));
-        g1 = super::GPU_NS.load(std::sync::atomic::Ordering::Relaxed);
-    }
-    let total_ns = g1.saturating_sub(g0);
-    let total_rays = (N_RAYS as f64) * f64::from(REPS);
-    let ms_per_pass = (total_ns as f64) / (f64::from(REPS) * 1e6);
-    let mrays_per_sec = if total_ns > 0 { (total_rays / 1e6) / (total_ns as f64 / 1e9) } else { 0.0 };
-    println!(
-        "AGE-21 Hardware RT on Metal (MTLAccelerationStructure, blas={blas_bytes}B, tlas={tlas_bytes}B):\n  \
-         {REPS} x {N_RAYS} rays: {ms_per_pass:.4} ms/pass ({mrays_per_sec:.1} MRays/s), \
-         inst0={inst0_ok}, inst1={inst1_ok}, miss={miss_ok}, errors=0"
-    );
-    assert_eq!(m.errors(), err0);
-
-    for h in [tlas.handle, blas.handle, ray_buf.handle, hit_buf.handle, vb.handle, ib.handle] {
-        m.release(h);
+    for object in [ds.handle, depth.handle, stencil.handle, stencil_copy.handle, out.handle] {
+        m.release(object);
     }
 }

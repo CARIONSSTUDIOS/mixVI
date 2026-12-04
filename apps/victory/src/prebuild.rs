@@ -39,6 +39,21 @@ enum Job {
 
 pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     let started = Instant::now();
+    let native_metal = std::env::var("VICTORY_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
+    let threads = if native_metal {
+        std::env::var("VICTORY_METAL_PREBUILD_WORKERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(threads.min(3))
+    } else {
+        threads
+    };
+    let deadline = native_metal
+        .then(|| std::env::var("VICTORY_METAL_PREBUILD_SECONDS").ok()?.parse::<u64>().ok())
+        .flatten()
+        .filter(|&seconds| seconds > 0)
+        .map(std::time::Duration::from_secs);
     pipeline::use_pipeline_cache(victory_core::Config::load()?.cache_subdir("pipelines")?);
     // The files that hold shaders (or the pack itself).
     let files: Vec<(PathBuf, Vec<u8>)> = paths
@@ -206,7 +221,7 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         Ok(p) if keys_only.is_some() => {
             lock(&lines).push(format!("{}\t{job:?}\t{}", p.key(), p.describe()))
         }
-        Ok(p) if pipeline::prebuilt(&p.key()) => drop(listed.fetch_add(1, Ordering::Relaxed)),
+        Ok(p) if !native_metal && pipeline::prebuilt(&p.key()) => drop(listed.fetch_add(1, Ordering::Relaxed)),
         Ok(p) => lock(&todo).push((!pipeline::wanted_early(&p.key()), job)),
         Err(why) => {
             if keys_only.is_some() {
@@ -233,7 +248,11 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         let workers: Vec<_> = (0..threads.min(todo.len()))
             .map(|_| {
                 s.spawn(|| {
-                    while let Some(&job) = todo.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    loop {
+                        if deadline.is_some_and(|limit| started.elapsed() >= limit) {
+                            break;
+                        }
+                        let Some(&job) = todo.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
                         if let Err(why) = prepare(job).and_then(|p| p.make()) {
                             skip(why);
                         }
@@ -244,17 +263,26 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         let (n, what) = (todo.len(), "pipelines to make");
         crate::translate::report(pack_path, n, what, &next, started, &workers, || {
             let (made, loaded) = counts();
-            format!("; {made} made, {loaded} found in the library")
+            if native_metal {
+                format!("; {made} native Metal states resolved")
+            } else {
+                format!("; {made} made, {loaded} found in the library")
+            }
         });
     });
     pipeline::save_pipeline_cache();
     let (made, loaded) = counts();
-    println!(
-        "pipelines    {} in the pack, {:.1} s: {made} made, {} already in the library",
-        jobs.len(),
-        started.elapsed().as_secs_f64(),
-        listed + loaded as usize,
-    );
+    if native_metal {
+        let status = if deadline.is_some_and(|limit| started.elapsed() >= limit) { "stopped at deadline" } else { "complete" };
+        println!("pipelines    {} in the pack, {:.1} s: {made} native Metal pipeline states resolved ({status})", jobs.len(), started.elapsed().as_secs_f64());
+    } else {
+        println!(
+            "pipelines    {} in the pack, {:.1} s: {made} made, {} already in the library",
+            jobs.len(),
+            started.elapsed().as_secs_f64(),
+            listed + loaded as usize,
+        );
+    }
     for (why, n) in lock(&skipped).iter() {
         println!("  {n:>7}  skipped: {why}");
     }

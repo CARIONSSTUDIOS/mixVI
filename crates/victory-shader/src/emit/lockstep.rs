@@ -116,6 +116,16 @@ pub(crate) struct Plan {
 /// access exact; `None` otherwise.
 pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShader> {
     let native = input.native;
+    if options.wave32_lockstep
+        && options.host_wave32
+        && !native.wave64
+        && let StageIo::Cs(cs) = &native.io
+        && cs.threads.iter().product::<u32>() == 32
+    {
+        // A console branch can widen EXEC again after entering its body.
+        // Keep the entire host wave present for those lane reads.
+        return one_wave_exact(input, options, cs, 32);
+    }
     if !(options.halves_whole_wave
         && options.halves_walk
         && options.halves_exchange
@@ -163,7 +173,8 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
     for &b in &wanted {
         around[b] = true;
     }
-    let (q, skips) = ir::walk::walked(input.p, &around)?;
+    let restored = options.pppc_scalar_origins.then_some(&input.st.restored);
+    let (q, skips) = ir::walk::walked_with_restored(input.p, &around, restored)?;
     let n = q.blocks.len();
 
     // Identify outermost opened skips: each must have a join and must not
@@ -480,7 +491,7 @@ fn one_wave_exact(
         looped,
         branches: Map::default(),
         barriers: Set::default(),
-        syncs_lds: cs.lds_bytes() > 0,
+        syncs_lds: input.native.wave64 && cs.lds_bytes() > 0,
     };
 
     // Classify every reachable branch block.
@@ -550,7 +561,7 @@ fn one_wave_exact(
                     if unsafe_scc {
                         return None;
                     }
-                    if mem_scalar.contains(&scc) {
+                    if input.native.wave64 && mem_scalar.contains(&scc) {
                         GroupCond::LaneZero(when)
                     } else {
                         continue;
@@ -603,7 +614,7 @@ fn one_wave_exact(
     // Order intra-wave LDS across the two 32-lane host waves: placing a group
     // barrier before and after every LDS write/atomic orders every RAW, WAR
     // and WAW pair across all paths and loop iterations.
-    if cs.lds_bytes() > 0 {
+    if plan.syncs_lds {
         for (b, block) in p.blocks.iter().enumerate() {
             if !reachable[b] {
                 continue;
@@ -1169,5 +1180,59 @@ fn const_u32(op: Operand) -> Option<u32> {
         Operand::Const(c @ 128..=192) => Some(u32::from(c - 128)),
         Operand::Literal(k) => Some(k),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::halves_local_tests::{
+        PROLOGUE, S_ENDPGM, V16_IS_32_TIMES_V0, k, native, sop1, store, v, vop1, vop3,
+    };
+
+    #[test]
+    fn wave32_can_widen_exec_inside_a_taken_branch() {
+        let mut words = PROLOGUE.to_vec();
+        words.extend([
+            V16_IS_32_TIMES_V0,
+            0x7DA2_008F, // v_cmpx_lt_u32 exec_lo, 15, v0
+            0xBF88_000A, // s_cbranch_execz to s_endpgm
+            vop1(11, 0x02, v(0)), // v_readfirstlane_b32 s11, v0 (lane 16)
+            sop1(14, 0x3d, 193),  // s_or_saveexec_b32 s14, -1
+        ]);
+        words.extend(vop3(2, 0x378, v(0), k(0), k(0))); // upper row reads lane 0
+        words.push(sop1(crate::ir::EXEC, 0x03, 14)); // restore the upper row
+        words.extend(store(2, 0));
+        words.push(vop1(3, 0x01, 11)); // v_mov_b32 v3, s11
+        words.extend(store(3, 4));
+        words.push(S_ENDPGM);
+
+        let mut native = native(&words, 32, 0);
+        native.wave64 = false;
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        let st = structure::structure(&p).expect("structured program");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+        let io = io::raise(&p, &native).expect("stage inputs");
+        let c = Container { parts: Vec::new() };
+        let input = EmitInput {
+            c: &c,
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+        };
+        let common = Options {
+            host_wave32: true,
+            ..Options::default()
+        };
+        assert!(exact(&input, common).is_none());
+        let baseline = emit_form(&input, common, None).expect("baseline");
+        let options = Options {
+            wave32_lockstep: true,
+            ..common
+        };
+        let converged = exact(&input, options).expect("wave32 lockstep");
+        assert_ne!(converged.dxil, baseline.dxil);
     }
 }

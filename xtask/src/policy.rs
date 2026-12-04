@@ -153,7 +153,9 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     // port, never game content), and only in docs/images.
     let readme_art = path.starts_with("docs/images/")
         && matches!(ext.as_deref(), Some("svg" | "png" | "jpg" | "jpeg" | "gif"));
+    let mac_source = path.starts_with("tools/macos/") && ext.as_deref() == Some("swift");
     let allowed = readme_art
+        || mac_source
         || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
@@ -266,6 +268,8 @@ mod tests {
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
         assert!(check("tools/macos/patches/x.patch", b"--- a/x.c\n+++ b/x.c\n").is_empty());
+        assert!(check("tools/macos/window.swift", b"import AppKit\n").is_empty());
+        assert!(!check("assets/window.swift", b"import AppKit\n").is_empty());
     }
 
     /// `.patch` files get the same size, magic, binary and hex checks as

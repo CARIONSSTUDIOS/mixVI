@@ -18,7 +18,7 @@
 //! draw's buffers. Not yet: input layouts in rectangle lists; such
 //! pipelines are refused and counted ([`refused`]).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_shader::emit::root::{Visibility, with_root_signature};
@@ -69,6 +69,199 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+}
+
+const CHECKERBOARD_SHADOW: &str = "5cf00dc39042edaf";
+pub(crate) const PPPC_CHECKERBOARD: &str = "20b78ee12ecdb57d";
+pub(crate) const FINAL_GATHER_0: &str = "2dc364df5d3278b8";
+pub(crate) const FINAL_GATHER_1: &str = "940c2635dc1312f4";
+pub(crate) const INDIRECT_SPATIAL_FILTER_STD: &str = "63381c3250b287fa";
+pub(crate) const REFLECTION_RAY_BUDGET: &str = "03e3e26783a5799b";
+pub(crate) const INDIRECT_FRAME_STATISTICS: &str = "71883e40620a567a";
+pub(crate) const TAA_RESOLVE: &str = "df11dcd012cd7382";
+pub(crate) const INJECT_PROBE_RADIANCE: &str = "6bb493a39685ddcc";
+pub(crate) const RESOLVE_PROBE_RAY_MISS: &str = "b48d48f8304e5bd3";
+pub(crate) const REGISTER_PROBE_REQUESTS: &str = "14264103296aa43a";
+pub(crate) const UPDATE_PROBE_GRID: &str = "715da27a0501263f";
+pub(crate) const CHECK_PROBE_GEOMETRY: &str = "fb351395fc26d2d8";
+pub(crate) const PRIMARY_PROBE_WITH_FAR: &str = "3592426e3e9142d8";
+static SHADOW_COMPARISON: OnceLock<Option<MetalPipeline>> = OnceLock::new();
+static SHADOW_SAMPLE_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
+static PPPC_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
+static GATHER_STORE_TRACE: [OnceLock<Option<MetalPipeline>>; 15] = [const { OnceLock::new() }; 15];
+
+static SHADOW_LINEAR_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
+
+pub(crate) fn shadow_filter_comparison_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| shadow_sample_trace_on()
+        && crate::switch::on("VICTORY_METAL_COMPARE_SCREEN_SHADOW_FILTER")
+        && !crate::switch::on("VICTORY_METAL_SCREEN_SHADOW_LINEAR"))
+}
+
+fn shadow_sample_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_METAL_TRACE_SHADOW_SAMPLES"))
+}
+
+pub(crate) fn pppc_trace() -> victory_shader::emit::PppcTrace {
+    use victory_shader::emit::PppcTrace;
+    static MODE: OnceLock<PppcTrace> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if !cfg!(feature = "diagnostics") {
+            PppcTrace::Off
+        } else if crate::switch::on("VICTORY_METAL_TRACE_PPPC_MASK") {
+            PppcTrace::Mask
+        } else if crate::switch::on("VICTORY_METAL_TRACE_PPPC_BRANCH") {
+            PppcTrace::Resampling
+        } else {
+            PppcTrace::Off
+        }
+    })
+}
+
+pub(crate) fn shadow_comparison_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics")
+            && crate::switch::on("VICTORY_METAL_COMPARE_SHADOW_LOCKSTEP")
+            && !crate::switch::on("VICTORY_METAL_SHADOW_LOCKSTEP")
+            && !shadow_sample_trace_on()
+    })
+}
+
+pub(super) fn retain_shadow_container(hash: &str) -> bool {
+    (hash == CHECKERBOARD_SHADOW && (shadow_sample_trace_on() || shadow_comparison_on()))
+        || (hash == PPPC_CHECKERBOARD && pppc_trace() != victory_shader::emit::PppcTrace::Off)
+        || gather_store_trace_options(hash).is_some()
+}
+
+pub(crate) fn injection_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics")
+            && (injection_tile_trace().is_some() || crate::switch::on("VICTORY_METAL_SCENE_PATCH_INJECT_TRACE"))
+    })
+}
+
+pub(crate) fn injection_tile_trace() -> Option<u32> {
+    static RESIDUE: OnceLock<Option<u32>> = OnceLock::new();
+    *RESIDUE.get_or_init(|| {
+        if !cfg!(feature = "diagnostics") {
+            return None;
+        }
+        std::env::var("VICTORY_METAL_SCENE_PATCH_INJECT_TILE_TRACE")
+            .ok()?.parse::<u32>().ok().filter(|residue| *residue < 8)
+    })
+}
+
+pub(crate) fn ray_miss_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics")
+            && (ray_miss_taps().is_some() || crate::switch::on("VICTORY_METAL_SCENE_PATCH_RAY_MISS_TRACE"))
+    })
+}
+
+pub(crate) fn ray_miss_taps() -> Option<u32> {
+    static RESIDUE: OnceLock<Option<u32>> = OnceLock::new();
+    *RESIDUE.get_or_init(|| {
+        if !cfg!(feature = "diagnostics") {
+            return None;
+        }
+        std::env::var("VICTORY_METAL_SCENE_PATCH_RAY_MISS_TAPS")
+            .ok()?.parse::<u32>().ok().filter(|residue| *residue < 32)
+    })
+}
+
+pub(crate) fn probe_allocation_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_METAL_SCENE_PATCH_PROBE_ALLOCATIONS")
+    })
+}
+
+pub(crate) fn probe_geometry_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_METAL_SCENE_PATCH_PROBE_GEOMETRY")
+    })
+}
+
+fn primary_traversal_trace() -> Option<victory_shader::emit::GatherStoreTrace> {
+    use victory_shader::emit::GatherStoreTrace::{PrimaryAuxiliary, PrimaryTraversal, PrimaryWinding};
+    static TRACE: OnceLock<Option<victory_shader::emit::GatherStoreTrace>> = OnceLock::new();
+    *TRACE.get_or_init(|| {
+        if !cfg!(feature = "diagnostics") {
+            return None;
+        }
+        let cell = |name| std::env::var(name).ok()?.parse::<u32>().ok();
+        cell("VICTORY_METAL_SCENE_PATCH_PRIMARY_WINDING").map(PrimaryWinding)
+            .or_else(|| cell("VICTORY_METAL_SCENE_PATCH_PRIMARY_AUXILIARY").map(PrimaryAuxiliary))
+            .or_else(|| cell("VICTORY_METAL_SCENE_PATCH_PRIMARY_TRAVERSAL").map(PrimaryTraversal))
+    })
+}
+
+pub(crate) fn probe_material_trace(hash: &str) -> Option<(usize, victory_shader::emit::ProbeMaterialTrace)> {
+    use victory_shader::emit::ProbeMaterialTrace::{Dirt, Standard, StandardHits, TwoLayer};
+    static MODES: OnceLock<(bool, bool)> = OnceLock::new();
+    let (atomics, hits) = *MODES.get_or_init(|| {
+        let diagnostics = cfg!(feature = "diagnostics");
+        (diagnostics && crate::switch::on("VICTORY_METAL_SCENE_PATCH_PROBE_MATERIAL"),
+         diagnostics && crate::switch::on("VICTORY_METAL_SCENE_PATCH_PROBE_MATERIAL_HITS"))
+    });
+    if hits && hash == "32738648a576fea0" {
+        return Some((7, StandardHits));
+    }
+    match hash {
+        "32738648a576fea0" if atomics => Some((7, Standard)),
+        "0ee452e79fc5b98c" if atomics => Some((8, Dirt)),
+        "4f9e4161d703f789" if atomics => Some((9, TwoLayer)),
+        _ => None,
+    }
+}
+
+fn gather_store_trace_options(hash: &str) -> Option<(usize, victory_shader::emit::GatherStoreTrace)> {
+    use victory_shader::emit::GatherStoreTrace::{
+        First, Inject, InjectTiles, ProbeGeometry, ProbeGridUpdate, ProbeMaterial, ProbeRequests,
+        RayMiss, RayMissTaps, ReflectionBudget, Second, SpatialFilter, TaaHistory, TemporalHistory,
+    };
+    let origin = crate::list::metal::gather_store_trace_origin;
+    match hash {
+        FINAL_GATHER_0 => Some((0, First(origin(hash)?))),
+        FINAL_GATHER_1 => Some((1, Second(origin(hash)?))),
+        INDIRECT_SPATIAL_FILTER_STD => Some((11, SpatialFilter(origin(hash)?))),
+        REFLECTION_RAY_BUDGET => Some((12, ReflectionBudget(origin(hash)?))),
+        INDIRECT_FRAME_STATISTICS => Some((13, TemporalHistory(origin(hash)?))),
+        TAA_RESOLVE => Some((14, TaaHistory(origin(hash)?))),
+        INJECT_PROBE_RADIANCE if injection_trace_on() => {
+            Some((2, injection_tile_trace().map_or(Inject, InjectTiles)))
+        }
+        RESOLVE_PROBE_RAY_MISS if ray_miss_trace_on() => Some((3, ray_miss_taps().map_or(RayMiss, RayMissTaps))),
+        REGISTER_PROBE_REQUESTS if probe_allocation_trace_on() => Some((4, ProbeRequests)),
+        UPDATE_PROBE_GRID if probe_allocation_trace_on() => Some((5, ProbeGridUpdate)),
+        CHECK_PROBE_GEOMETRY if probe_geometry_trace_on() => Some((6, ProbeGeometry)),
+        PRIMARY_PROBE_WITH_FAR => Some((10, primary_traversal_trace()?)),
+        _ => probe_material_trace(hash).map(|(index, material)| (index, ProbeMaterial(material))),
+    }
+}
+
+fn prepare_shadow_variant(shader: &Shader, options: victory_shader::emit::Options) -> Option<MetalPipeline> {
+    let bytes = {
+        let container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
+        if container.is_empty() {
+            let path = super::spill_path(super::SPILL_DIR.get()?, shader.spilled.get()?);
+            crate::read_file(&path).ok()?
+        } else {
+            container.clone()
+        }
+    };
+    let original = shader.translated()?;
+    let alternate = Shader::own(shader.stage, &bytes, options);
+    if alternate.translated()?.host.dxil == original.host.dxil {
+        return None;
+    }
+    MetalPipeline::build(&[alternate], None, false)
 }
 
 /// An input layout as the bridge takes it, its slots, and per-vertex
@@ -133,24 +326,34 @@ impl Drop for MetalPipeline {
     }
 }
 
+impl MetalPipeline {
+    /// Releases a pipeline that was built only to populate the binary archive.
+    /// It has never been submitted, so no frame retirement is needed.
+    pub(crate) fn release_unsubmitted(self) {
+        let handles = [self.handle, self.depth];
+        std::mem::forget(self);
+        if let Some(m) = crate::metal::metal() {
+            for handle in handles.into_iter().filter(|&h| h != 0) {
+                m.release(handle);
+            }
+        }
+    }
+}
+
 /// Pipelines made: compute, vertex, mesh, geometry.
 static MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-/// Pipelines refused: input layout, rectangle list, unsupported/converter/mesh>32KiB, untranslated stage.
-static REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// (compute, vertex, mesh, geometry) pipelines made so far.
 pub(crate) fn made() -> [u64; 4] {
     MADE.each_ref().map(|r| r.load(Ordering::Relaxed))
 }
 
-/// (input_layout, rect_list, unsupported_or_limit, untranslated) pipelines refused so far.
-pub(crate) fn refused() -> [u64; 4] {
-    REFUSED.each_ref().map(|r| r.load(Ordering::Relaxed))
+pub(crate) fn resolved() -> u64 {
+    made().into_iter().sum()
 }
 
-fn refuse(why: usize, text: &str, shaders: &[Arc<Shader>]) -> Option<MetalPipeline> {
-    REFUSED[why.min(REFUSED.len() - 1)].fetch_add(1, Ordering::Relaxed);
-    tracing::debug!(why, ?shaders, "metal: pipeline refused: {text}");
+fn refuse(_why: usize, text: &str, shaders: &[Arc<Shader>]) -> Option<MetalPipeline> {
+    tracing::debug!(?shaders, "metal: pipeline refused: {text}");
     None
 }
 
@@ -210,7 +413,7 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
     let blend = host_blend(&g.blend, &g.targets);
     let independent = blend.IndependentBlendEnable.as_bool();
     for i in 0..(g.targets.NumRenderTargets as usize).min(8) {
-        let format = format::pixel(g.targets.RTFormats[i].0 as u32);
+        let format = format::writable_color(format::pixel(g.targets.RTFormats[i].0 as u32));
         if format == mtl::INVALID && g.targets.RTFormats[i].0 != 0 {
             return Err("a target format Metal has not");
         }
@@ -273,6 +476,111 @@ impl MetalPipeline {
     /// pixel shaders with the graphics state `g`; `None` (said once per
     /// reason, counted in [`refused`]) when it cannot be made.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<MetalPipeline> {
+        if let [shader] = shaders
+            && let Some((variant, mode)) = gather_store_trace_options(&shader.hash)
+        {
+            GATHER_STORE_TRACE[variant].get_or_init(|| {
+                let pipeline = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    prepare_shadow_variant(shader, victory_shader::emit::Options {
+                        gather_store_trace: Some(mode),
+                        ..crate::shader_cache::runtime_options()
+                    })
+                })).ok().flatten().filter(|p| p.layout.stages[0].root_uavs.iter()
+                    .any(|(slot, _)| *slot == victory_shader::emit::SHADOW_SAMPLE_UAV));
+                tracing::info!(ready = pipeline.is_some(), hash = %shader.hash, ?mode,
+                    "metal screen probe trace pipeline");
+                pipeline
+            });
+        }
+        if let [shader] = shaders
+            && shader.hash == PPPC_CHECKERBOARD
+            && pppc_trace() != victory_shader::emit::PppcTrace::Off
+        {
+            PPPC_TRACE.get_or_init(|| {
+                let mode = pppc_trace();
+                let pipeline = prepare_shadow_variant(shader, victory_shader::emit::Options {
+                    pppc_trace: mode,
+                    ..crate::shader_cache::runtime_options()
+                });
+                tracing::info!(ready = pipeline.is_some(), ?mode, hash = PPPC_CHECKERBOARD, "metal PPPC trace pipeline");
+                pipeline
+            });
+        }
+        if let [shader] = shaders
+            && shader.hash == CHECKERBOARD_SHADOW
+            && shadow_sample_trace_on()
+        {
+            SHADOW_SAMPLE_TRACE.get_or_init(|| {
+                let pipeline = prepare_shadow_variant(shader, victory_shader::emit::Options {
+                    shadow_sample_trace: true,
+                    ..crate::shader_cache::runtime_options()
+                });
+                if let Some(point) = &pipeline && shadow_filter_comparison_on() {
+                    // Reuse the instrumented DXIL so both frames record the same shader sites.
+                    let linear = SHADOW_LINEAR_TRACE.get_or_init(|| {
+                        Self::build(std::slice::from_ref(&point.stages[0].0), None, true)
+                    });
+                    tracing::info!(ready = linear.is_some(), "metal checkerboard filter comparison prepared");
+                }
+                tracing::info!(ready = pipeline.is_some(), hash = CHECKERBOARD_SHADOW, "metal checkerboard sample trace pipeline");
+                pipeline
+            });
+        }
+        if let [shader] = shaders
+            && shader.hash == CHECKERBOARD_SHADOW
+            && shadow_comparison_on()
+        {
+            SHADOW_COMPARISON.get_or_init(|| {
+                let pipeline = prepare_shadow_variant(shader, victory_shader::emit::Options {
+                    wave32_lockstep: true,
+                    ..crate::shader_cache::runtime_options()
+                });
+                if pipeline.is_some() {
+                    tracing::info!(hash = CHECKERBOARD_SHADOW, "metal checkerboard comparison pipeline ready");
+                } else {
+                    tracing::warn!(hash = CHECKERBOARD_SHADOW, "metal checkerboard comparison pipeline unavailable");
+                }
+                pipeline
+            });
+        }
+        Self::build(shaders, g, false)
+    }
+
+    pub(crate) fn shadow_comparison(&self) -> Option<&'static Self> {
+        if self.compute && self.stages[0].0.hash == CHECKERBOARD_SHADOW && shadow_comparison_on() {
+            SHADOW_COMPARISON.get()?.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn shadow_sample_pipeline(&self, comparison_frame: impl FnOnce() -> bool) -> Option<&'static Self> {
+        if self.compute && self.stages[0].0.hash == CHECKERBOARD_SHADOW && shadow_sample_trace_on() {
+            if shadow_filter_comparison_on() && comparison_frame() {
+                SHADOW_LINEAR_TRACE.get()?.as_ref()
+            } else {
+                SHADOW_SAMPLE_TRACE.get()?.as_ref()
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn pppc_trace_pipeline(&self) -> Option<&'static Self> {
+        if self.compute && self.stages[0].0.hash == PPPC_CHECKERBOARD {
+            PPPC_TRACE.get()?.as_ref()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn gather_store_pipeline(&self) -> Option<&'static Self> {
+        let (shader, _) = self.stages.first()?;
+        let (variant, _) = gather_store_trace_options(&shader.hash)?;
+        GATHER_STORE_TRACE[variant].get()?.as_ref()
+    }
+
+    fn build(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, force_linear_shadow: bool) -> Option<MetalPipeline> {
         let m = crate::metal::metal()?;
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
@@ -324,7 +632,20 @@ impl MetalPipeline {
         }
         let host: Vec<(&victory_shader::emit::HostShader, Visibility)> =
             stages.iter().map(|(s, v)| Some((&s.translated()?.host, *v))).collect::<Option<_>>()?;
-        let layout = layout(&host, compute.is_some(), true);
+        let mut layout = layout(&host, compute.is_some(), true);
+        if compute.is_some_and(|shader| shader.hash == CHECKERBOARD_SHADOW)
+            && (force_linear_shadow || crate::switch::on("VICTORY_METAL_SCREEN_SHADOW_LINEAR"))
+            && let Some(sampler) = layout.root.samplers.iter_mut().find(|sampler| {
+                // Only the screen-space visibility taps use this point-border
+                // sampler. The checkerboard's other point sampler clamps.
+                sampler.filter == D3D12_FILTER_MIN_MAG_MIP_POINT.0 as u32
+                    && sampler.sampler.address == [D3D12_TEXTURE_ADDRESS_MODE_BORDER.0 as u32; 3]
+                    && sampler.sampler.comparison == D3D12_COMPARISON_FUNC_NEVER.0 as u32
+            })
+        {
+            sampler.filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT.0 as u32;
+            tracing::info!(register = sampler.register, "metal checkerboard visibility depth filter is linear");
+        }
         let stage_samplers = |v: Visibility| {
             let s = layout.root.for_stage(v).samplers;
             if s.is_empty() { 0 } else { crate::descriptor::metal::static_sampler_table(&s).unwrap_or(0) }
@@ -333,55 +654,6 @@ impl MetalPipeline {
             with_root_signature(&shader.dxil, &layout.root.for_stage(v).serialize())
         };
         if compute.is_some() {
-            let compute_samplers = vec![stage_samplers(Visibility::All)];
-            let label = format!("cs:{}", stages[0].0.hash);
-            if crate::mac_switches::direct_msl() {
-                let h0 = host[0].0;
-                let direct_ok = h0.root_cbvs.is_empty()
-                    && h0.root_srvs.is_empty()
-                    && h0.root_uavs.is_empty()
-                    && !h0.memory
-                    && !h0.memory_writes
-                    && !h0.view_addresses
-                    && !h0.view_marks
-                    && h0.static_samplers.is_empty();
-                if direct_ok
-                    && let Some(msl) = stages[0].0.try_direct_msl()
-                    && msl.user_data == h0.user_data
-                {
-                    match m.compute_pipeline_msl(&msl.source, msl.threads, &label) {
-                        Ok((p, convert_us, build_us)) => {
-                            tracing::info!(
-                                hash = %stages[0].0.hash,
-                                convert_us,
-                                build_us,
-                                "metal: compute shader compiled via direct RDNA 2 -> MSL (AGE-20)"
-                            );
-                            return Some(count_made(0, MetalPipeline {
-                                compute: true,
-                                mesh: false,
-                                handle: p.handle,
-                                threads: p.threads,
-                                depth: 0,
-                                raster: Raster::default(),
-                                layout,
-                                stages,
-                                geometry: None,
-                                vertex_slots: 0,
-                                rect_inputs: Vec::new(),
-                                static_samplers: compute_samplers,
-                            }));
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                hash = %stages[0].0.hash,
-                                error = %e,
-                                "metal: direct MSL compile failed, falling back to DXIL"
-                            );
-                        }
-                    }
-                }
-            }
             let c = match container(host[0].0, Visibility::All) {
                 Ok(c) => c,
                 Err(e) => {
@@ -389,7 +661,8 @@ impl MetalPipeline {
                     return refuse(2, "container", shaders);
                 }
             };
-            return match m.compute_pipeline_labeled(&c, &label) {
+            let compute_samplers = vec![stage_samplers(Visibility::All)];
+            return match m.compute_pipeline(&c) {
                 Ok(p) => Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
@@ -454,12 +727,7 @@ impl MetalPipeline {
             None if is_mesh => Program::Mesh(&containers[0]),
             None => Program::Vertex(&containers[0]),
         };
-        let prefix = if geometry.is_some() { "gs" } else if is_mesh { "ms" } else { "vs" };
-        let label = match stages.get(1) {
-            Some((ps, _)) => format!("{prefix}:{}+ps:{}", stages[0].0.hash, ps.hash),
-            None => format!("{prefix}:{}", stages[0].0.hash),
-        };
-        let pipeline = match m.render_pipeline_labeled(first, fragment, &targets, &inputs, &label) {
+        let pipeline = match m.render_pipeline(first, fragment, &targets, &inputs) {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "metal: render pipeline refused");

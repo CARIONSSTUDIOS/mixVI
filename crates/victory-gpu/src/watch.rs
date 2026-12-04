@@ -256,6 +256,8 @@ pub(crate) struct Tracked {
     start: usize,
     end: usize,
     changed: Arc<Changed>,
+    /// Only consumes explicit write and remap reports. Never guards pages.
+    reported_only: bool,
     /// Parts of the range on pages that are not the runtime's memory (in
     /// order): not tracked, copied whole at each use ([`Tracked::untracked`]).
     untracked: Vec<(usize, usize)>,
@@ -664,24 +666,29 @@ fn guard_aliases(g: &mut Guards, pairs: &[(usize, usize)], asked: &[(usize, Opti
 /// Only the pages of the range that are such memory are tracked; the rest is
 /// never guarded and is copied whole at each use, as memory with no tracker.
 pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
-    track_as(start, len, views, crate::nmt_pages::Kind::Texture)
+    track_as(start, len, views, crate::nmt_pages::Kind::Texture, false)
+}
+
+/// Track streamed writes the runtime already reports, without faulting title stores.
+pub(crate) fn track_reported_texture(start: usize, len: usize) -> Option<Tracked> {
+    track_as(start, len, true, crate::nmt_pages::Kind::Texture, true)
 }
 
 /// [`track`] for a host buffer copy: what shaders write lands in it, so a
 /// [`retake`] of its memory marks it.
 pub(crate) fn track_copy(start: usize, len: usize, views: bool) -> Option<Tracked> {
-    track_as(start, len, views, crate::nmt_pages::Kind::Copy)
+    track_as(start, len, views, crate::nmt_pages::Kind::Copy, false)
 }
 
 /// mac: [`track`] for a shader-visible descriptor heap in title memory, the
 /// same but for its kind (counted, `VICTORY_NMT_PAGES`).
 pub(crate) fn track_heap(start: usize, len: usize, views: bool) -> Option<Tracked> {
-    track_as(start, len, views, crate::nmt_pages::Kind::Heap)
+    track_as(start, len, views, crate::nmt_pages::Kind::Heap, false)
 }
 
-fn track_as(start: usize, len: usize, views: bool, kind: crate::nmt_pages::Kind) -> Option<Tracked> {
+fn track_as(start: usize, len: usize, views: bool, kind: crate::nmt_pages::Kind, reported_only: bool) -> Option<Tracked> {
     let copy = kind == crate::nmt_pages::Kind::Copy;
-    if len == 0 || !fault_tracking() {
+    if len == 0 || (!reported_only && !fault_tracking()) {
         return None;
     }
     let end = start + len;
@@ -689,7 +696,9 @@ fn track_as(start: usize, len: usize, views: bool, kind: crate::nmt_pages::Kind)
     if pages.is_empty() {
         return None;
     }
-    install();
+    if !reported_only {
+        install();
+    }
     // The rest of the range, as byte runs.
     let mut untracked: Vec<(usize, usize)> = Vec::new();
     let mut at = start;
@@ -713,6 +722,7 @@ fn track_as(start: usize, len: usize, views: bool, kind: crate::nmt_pages::Kind)
         start,
         end,
         changed,
+        reported_only,
         untracked,
     })
 }
@@ -1161,6 +1171,9 @@ impl Tracked {
         if from >= to {
             return (Vec::new(), Vec::new());
         }
+        if self.reported_only {
+            return self.take_reported(from, to);
+        }
         let pages: Vec<usize> = {
             #[cfg(feature = "diagnostics")]
             let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
@@ -1244,6 +1257,17 @@ impl Tracked {
             changed.remove(&page);
             self.changed.taken(page);
         }
+        if crate::metal::on() {
+            // Truly uncommitted (`!MEM_COMMIT`) pages (e.g. unmapped mip-0 tiles
+            // of sparse streaming textures) are re-marked by `remapped()` as soon
+            // as `XMemMapPhysicalPages` or `XMemVirtualAlloc` maps them. Leaving
+            // them in `changed` keeps `DIRTY[bit]` set forever and re-runs
+            // `take_split` + `VirtualQuery` + `detile_dirty` on 500+ textures
+            // every single frame.
+            for &page in &unmapped {
+                changed.remove(&page);
+            }
+        }
         set_dirty(self.changed.2, !changed.is_empty());
         drop(changed);
         // Pages opened now are changed in every tracker holding them (this
@@ -1261,6 +1285,22 @@ impl Tracked {
             crate::nmt_pages::guarded(self.changed.5, newly.len() as u64, aliased_pages(&newly));
         }
         split_runs(&pages, from, to, &unmapped)
+    }
+
+    fn take_reported(&self, from: usize, to: usize) -> (Runs, Runs) {
+        let g = guards_read();
+        let mut changed = self.changed.0.lock().unwrap_or_else(|err| err.into_inner());
+        let busy = |page| g.busy.iter().any(|&(start, end)| (start..end).contains(&page));
+        let pages: Vec<_> = changed.range(from / PAGE..to.div_ceil(PAGE)).copied()
+            .filter(|page| !busy(*page) && !g.alias_of.get(page).is_some_and(|aliases| aliases.iter().copied().any(busy)))
+            .collect();
+        for &page in &pages {
+            if (page * PAGE).max(self.start) >= from && ((page + 1) * PAGE).min(self.end) <= to {
+                changed.remove(&page);
+            }
+        }
+        set_dirty(self.changed.2, !changed.is_empty());
+        split_runs(&pages, from, to, &[])
     }
 
     /// mac (`VICTORY_PREP_FLUSH`, `crate::prep_cut`): [`Tracked::take_split`]
@@ -2522,6 +2562,35 @@ pub(crate) mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     pub(crate) const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    #[test]
+    fn reported_texture_takes_completed_alias_writes_without_guarding_memory() {
+        let base = pool(2);
+        let alias = pool(1);
+        let tracker = track_reported_texture(base, 2 * PAGE).expect("reported texture tracking");
+        assert_eq!(tracker.take(base, base + 2 * PAGE), vec![(base, base + 2 * PAGE)]);
+        assert!(tracker.clean());
+        assert!(writable(base) && writable(base + PAGE));
+
+        title_memory_aliased(alias, &[base + PAGE]);
+        let busy = writing(alias, PAGE);
+        assert!(tracker.take(base, base + 2 * PAGE).is_empty());
+        assert!(!tracker.clean());
+        drop(busy);
+        assert_eq!(tracker.take(base, base + 2 * PAGE), vec![(base + PAGE, base + 2 * PAGE)]);
+        assert!(tracker.clean());
+
+        title_memory_remapped(base, PAGE);
+        assert_eq!(tracker.take(base, base + 2 * PAGE), vec![(base, base + PAGE)]);
+        assert!(writable(base) && writable(base + PAGE));
+        drop(tracker);
+        title_memory_remapped(alias, PAGE);
+        // SAFETY: both reservations belong to this test and are no longer tracked.
+        unsafe {
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+            VirtualFree(alias as *mut _, 0, MEM_RELEASE);
+        }
+    }
 
     #[test]
     fn fault_tracking_follows_the_variable() {

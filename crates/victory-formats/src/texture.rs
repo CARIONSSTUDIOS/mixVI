@@ -189,30 +189,6 @@ pub struct Tail {
     pub y: u32,
 }
 
-/// Compact parameters for detiling one subresource (or row band) on the GPU
-/// without duplicating RDNA 2 micro-tile lookup tables.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GpuDetileInfo {
-    pub slice_size: u64,
-    pub mip_offset: u64,
-    pub width: u32,
-    pub rows: u32,
-    pub depth: u32,
-    pub row_start: u32,
-    pub first_slice: u32,
-    pub pitch: u32,
-    pub tail_x: u32,
-    pub tail_y: u32,
-    /// Packed 4-bit destination address bit positions for coordinate bits 0..N of each axis.
-    pub x_bits: u32,
-    pub y_bits: u32,
-    pub z_bits: u32,
-    /// Bit-packed metadata:
-    /// `0..4` elem_log2, `4..9` block_log2, `9..13` bw_log2, `13..17` bh_log2,
-    /// `17..21` bd_log2, `21` is_linear, `22` is_thick.
-    pub meta: u32,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layout {
     pub desc: Desc,
@@ -597,101 +573,6 @@ impl Layout {
     /// host renders; add them when a title copies into or out of one.
     pub fn addressable(&self) -> bool {
         self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty()
-    }
-
-    /// Returns compact bit-spread parameters for detiling `mip`/`slice` (or
-    /// `rows`, when given) in a GPU compute shader, matching [`Layout::detile`]
-    /// and [`Layout::detile_rows_band`] bit-for-bit.
-    pub fn gpu_detile_info(
-        &self,
-        mip: u32,
-        slice: u32,
-        rows: Option<std::ops::Range<u32>>,
-    ) -> Option<GpuDetileInfo> {
-        if !self.addressable() {
-            return None;
-        }
-        let m = self.mips.get(mip as usize)?;
-        let first_slice = if self.desc.dimension == Dimension::Tex3d {
-            if slice != 0 {
-                return None;
-            }
-            0
-        } else {
-            if slice >= self.slices {
-                return None;
-            }
-            slice
-        };
-        let row_range = match rows {
-            Some(r) => r.start.min(m.height)..r.end.min(m.height),
-            None => 0..m.height,
-        };
-        if row_range.is_empty() || m.width == 0 || m.depth == 0 {
-            return None;
-        }
-        let elem_log2 = self.desc.element_bytes.trailing_zeros();
-        let is_linear = self.desc.swizzle == Swizzle::LINEAR;
-        let (x_bits, y_bits, z_bits, block_log2, bw_log2, bh_log2, bd_log2) = if is_linear {
-            (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
-        } else {
-            let block_log2 = self.alignment.trailing_zeros();
-            if block_log2 > 16 {
-                return None;
-            }
-            let kind = if self.thick {
-                2
-            } else {
-                usize::from(self.desc.swizzle.display())
-            };
-            let axes = pattern(kind, elem_log2, block_log2);
-            let pack = |bits: &[u32]| -> Option<u32> {
-                if bits.len() > 8 {
-                    return None;
-                }
-                let mut out = 0u32;
-                for (i, &b) in bits.iter().enumerate() {
-                    if b >= 16 {
-                        return None;
-                    }
-                    out |= b << (4 * i);
-                }
-                Some(out)
-            };
-            (
-                pack(&axes[0])?,
-                pack(&axes[1])?,
-                pack(&axes[2])?,
-                block_log2,
-                self.block[0].trailing_zeros(),
-                self.block[1].trailing_zeros(),
-                self.block[2].trailing_zeros(),
-            )
-        };
-        let (tail_x, tail_y) = m.tail.map_or((0, 0), |t| (t.x, t.y));
-        let meta = (elem_log2 & 0xf)
-            | ((block_log2 & 0x1f) << 4)
-            | ((bw_log2 & 0xf) << 9)
-            | ((bh_log2 & 0xf) << 13)
-            | ((bd_log2 & 0xf) << 17)
-            | (u32::from(is_linear) << 21)
-            | (u32::from(self.thick) << 22);
-        Some(GpuDetileInfo {
-            slice_size: self.slice_size,
-            mip_offset: m.offset,
-            width: m.width,
-            rows: row_range.end - row_range.start,
-            depth: m.depth,
-            row_start: row_range.start,
-            first_slice,
-            pitch: m.pitch,
-            tail_x,
-            tail_y,
-            x_bits,
-            y_bits,
-            z_bits,
-            meta,
-        })
     }
 
     /// The slice and the depth inside it for `z` (an array slice or a 3D

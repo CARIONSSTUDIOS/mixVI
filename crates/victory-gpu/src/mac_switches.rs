@@ -189,41 +189,6 @@ pub(crate) fn halves_order() -> bool {
     })
 }
 
-/// Opt-in preset (`VICTORY_SHADER_SPEED=1`, off by default; `AGE-11`) that
-/// enables the four bit-exact shader speed optimizations together
-/// (`VICTORY_SHADER_CLEAN`, `VICTORY_FAST_MATH`, `VICTORY_FAST_FLUSH`, and
-/// `VICTORY_ATOMIC_UMAX`). Explicit `=0` or `=1` on any individual switch
-/// still overrides it.
-pub(crate) fn shader_speed() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("VICTORY_SHADER_SPEED").ok().as_deref(), false);
-        if on {
-            tracing::info!(
-                "VICTORY_SHADER_SPEED=1: enabling bit-exact shader opts (SHADER_CLEAN, FAST_MATH, FAST_FLUSH, ATOMIC_UMAX unless overridden)"
-            );
-        }
-        on
-    })
-}
-
-/// Opt-in direct RDNA 2 -> Metal Shading Language (MSL 3.2) compute shader
-/// compiler (`VICTORY_METAL_DIRECT_MSL=1`, off by default; `AGE-20`), bypassing
-/// DXIL + `libmetalirconverter` for supported shaders with transparent fallback.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn direct_msl() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("VICTORY_METAL_DIRECT_MSL").ok().as_deref(), false);
-        if on {
-            tracing::info!(
-                "VICTORY_METAL_DIRECT_MSL=1: direct RDNA 2 -> MSL compute compilation enabled (fallback to DXIL for unsupported ops)"
-            );
-        }
-        on
-    })
-}
-
 /// After notmytempo's `FAST_MATH` (ryriiiigh, `fork/victory-shader-speed.patch`):
 /// whether the float lowering leaves out what a known operand makes
 /// unnecessary (`victory_shader::emit::Options::fast_math`): the signed-zero
@@ -231,11 +196,11 @@ pub(crate) fn direct_msl() -> bool {
 /// is no zero, the flush of the other operand where that constant beats every
 /// denormal, and the zero tests of a legacy multiply with a constant, of a
 /// square, or of a positive constant times a value converted from an integer.
-/// Only with `VICTORY_FAST_MATH=1` (or `VICTORY_SHADER_SPEED=1`). The same results, bit for bit.
+/// Only with `VICTORY_FAST_MATH=1`. The same results, bit for bit.
 pub(crate) fn fast_math() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = setting(std::env::var("VICTORY_FAST_MATH").ok().as_deref(), shader_speed());
+        let on = setting(std::env::var("VICTORY_FAST_MATH").ok().as_deref(), false);
         if on {
             tracing::info!(
                 "VICTORY_FAST_MATH=1: minimum, maximum and legacy multiply leave out the fix-ups a known operand makes unnecessary"
@@ -268,11 +233,11 @@ pub(crate) fn fast_first() -> bool {
 /// value cannot be one (`victory_shader::emit::Options::fast_flush`): the
 /// result of a minimum, maximum or median, after an output modifier, a
 /// flushed value clamped, a converted integer, a constant. Only with
-/// `VICTORY_FAST_FLUSH=1` (or `VICTORY_SHADER_SPEED=1`). The same results, bit for bit.
+/// `VICTORY_FAST_FLUSH=1`. The same results, bit for bit.
 pub(crate) fn fast_flush() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = setting(std::env::var("VICTORY_FAST_FLUSH").ok().as_deref(), shader_speed());
+        let on = setting(std::env::var("VICTORY_FAST_FLUSH").ok().as_deref(), false);
         if on {
             tracing::info!(
                 "VICTORY_FAST_FLUSH=1: values that cannot be denormals are not flushed again"
@@ -726,12 +691,7 @@ pub(crate) fn shader_clean() -> u32 {
     *PASSES.get_or_init(|| {
         let on = std::env::var("VICTORY_SHADER_CLEAN").ok();
         let passes = std::env::var("VICTORY_SHADER_CLEAN_PASSES").ok();
-        let effective_on = match on.as_deref() {
-            Some(v) => Some(v),
-            None if shader_speed() => Some("1"),
-            None => None,
-        };
-        let passes = shader_clean_passes(effective_on, passes.as_deref());
+        let passes = shader_clean_passes(on.as_deref(), passes.as_deref());
         if passes != 0 {
             tracing::info!(passes, "VICTORY_SHADER_CLEAN=1: translated modules get the clean-up passes (notmytempo)");
         }

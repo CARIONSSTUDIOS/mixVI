@@ -370,22 +370,20 @@ pub(crate) const DEPTH_FORMATS: [(u32, u32); 4] = [(20, 19), (40, 39), (45, 44),
 
 /// Mip levels, the full chain for 0.
 pub(crate) fn mip_count(desc: &ResourceDesc) -> u32 {
+    match desc.mip_levels {
+        0 => full_mip_count(desc),
+        n => u32::from(n),
+    }
+}
+
+/// Number of distinct mip sizes supported by the texture dimensions.
+pub(crate) fn full_mip_count(desc: &ResourceDesc) -> u32 {
     let depth = if desc.dimension == TEXTURE_3D {
         u64::from(desc.depth_or_array_size)
     } else {
         1
     };
-    match desc.mip_levels {
-        0 => {
-            64 - desc
-                .width
-                .max(u64::from(desc.height))
-                .max(depth)
-                .max(1)
-                .leading_zeros()
-        }
-        n => u32::from(n),
-    }
+    desc.width.max(u64::from(desc.height)).max(depth).max(1).ilog2() + 1
 }
 
 #[repr(C)]
@@ -3053,6 +3051,21 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 /// `format`, console layout `layout` (1 linear), one mip.
 #[cfg(all(test, windows))]
 pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) -> This {
+    test_texture_with(width, height, format, layout, 1, 0)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_texture_mips(width: u64, height: u32, format: u32, layout: u32, mip_levels: u16) -> This {
+    test_texture_with(width, height, format, layout, mip_levels, 0)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn test_texture_flags(width: u64, height: u32, format: u32, layout: u32, flags: u32) -> This {
+    test_texture_with(width, height, format, layout, 1, flags)
+}
+
+#[cfg(all(test, windows))]
+fn test_texture_with(width: u64, height: u32, format: u32, layout: u32, mip_levels: u16, flags: u32) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -3066,12 +3079,12 @@ pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) ->
         width,
         height,
         depth_or_array_size: 1,
-        mip_levels: 1,
+        mip_levels,
         format,
         sample_count: 1,
         sample_quality: 0,
         layout,
-        flags: 0,
+        flags,
     };
     let mut out = std::ptr::null();
     let hr = create_committed(
@@ -3201,6 +3214,18 @@ mod tests {
             layout: 0,
             ..buffer(0)
         }
+    }
+
+    #[test]
+    fn scaled_texture_chain_preserves_guest_array_stride() {
+        let mut desc = texture(96, 54, 28, 8);
+        desc.depth_or_array_size = 256;
+        assert_eq!(mip_count(&desc), 8);
+        assert_eq!(full_mip_count(&desc), 7);
+        desc.mip_levels = 0;
+        assert_eq!(mip_count(&desc), 7);
+        desc.dimension = TEXTURE_3D;
+        assert_eq!(mip_count(&desc), 9);
     }
 
     fn heap(size: u64) -> This {

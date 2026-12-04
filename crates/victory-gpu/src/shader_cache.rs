@@ -117,16 +117,11 @@ fn atomic_lock_rounds() -> bool {
 /// Whether a glc-clear 64-bit `umax` first reduces each texel's lanes of
 /// a wave to their maximum key, one representative locking (`emit`,
 /// "Atomic locks"; #240): opt-in while it is measured,
-/// `VICTORY_ATOMIC_UMAX=1` (or `VICTORY_SHADER_SPEED=1`). Only with [`atomic_lock_rounds`].
+/// `VICTORY_ATOMIC_UMAX=1`. Only with [`atomic_lock_rounds`].
 fn atomic_umax() -> bool {
     static UMAX: OnceLock<bool> = OnceLock::new();
     *UMAX.get_or_init(|| {
-        let on = match std::env::var("VICTORY_ATOMIC_UMAX").as_deref() {
-            Ok("0") => false,
-            Ok("1") => true,
-            _ => crate::mac_switches::shader_speed(),
-        };
-        atomic_lock_rounds() && on
+        atomic_lock_rounds() && std::env::var("VICTORY_ATOMIC_UMAX").as_deref() == Ok("1")
     })
 }
 
@@ -507,6 +502,126 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    let key = if options.metal_read_feedback {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"metal read-only page feedback");
+        if options.metal_bvh_read_feedback_only {
+            h.update(b"bvh nodes only");
+        }
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if options.wave32_mask_joins {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"wave32 scalar mask joins v2");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if options.wave32_lockstep {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"wave32 lockstep branches");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if options.shadow_sample_trace {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"shadow comparison sample trace");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let pppc_tag: &[u8] = match options.pppc_trace {
+        victory_shader::emit::PppcTrace::Off => b"",
+        victory_shader::emit::PppcTrace::Resampling => b"pppc branch trace",
+        victory_shader::emit::PppcTrace::Mask => b"pppc mask inputs trace",
+    };
+    let key = if !pppc_tag.is_empty() {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(pppc_tag);
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if let Some(trace) = options.gather_store_trace {
+        use victory_shader::emit::GatherStoreTrace::{
+            First, Inject, InjectTiles, PrimaryAuxiliary, PrimaryTraversal, PrimaryWinding, ProbeGeometry, ProbeGridUpdate, ProbeMaterial, ProbeRequests,
+            RayMiss, RayMissTaps, ReflectionBudget, Second, SpatialFilter, TaaHistory, TemporalHistory,
+        };
+        use victory_shader::emit::ProbeMaterialTrace::{Dirt, Standard, StandardHits, TwoLayer};
+        let (variant, origin) = match trace {
+            First(origin) => (0, origin),
+            Second(origin) => (1, origin),
+            Inject => (2, [0; 2]),
+            InjectTiles(residue) => (3, [residue, 0]),
+            RayMiss => (4, [0; 2]),
+            RayMissTaps(residue) => (5, [residue, 0]),
+            ProbeRequests => (6, [0; 2]),
+            ProbeGridUpdate => (7, [0; 2]),
+            ProbeGeometry => (8, [0; 2]),
+            ProbeMaterial(Standard) => (9, [0; 2]),
+            ProbeMaterial(Dirt) => (10, [0; 2]),
+            ProbeMaterial(TwoLayer) => (11, [0; 2]),
+            ProbeMaterial(StandardHits) => (12, [0; 2]),
+            PrimaryTraversal(cell) => (13, [cell, 0]),
+            PrimaryAuxiliary(cell) => (14, [cell, 0]),
+            PrimaryWinding(cell) => (15, [cell, 0]),
+            SpatialFilter(origin) => (16, origin),
+            ReflectionBudget(origin) => (17, origin),
+            TemporalHistory(origin) => (18, origin),
+            TaaHistory(origin) => (19, origin),
+        };
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        match trace {
+            Inject => h.update(b"Radiance injection ray and normalization trace"),
+            InjectTiles(_) => h.update(b"Radiance injection shared ray tiles v2"),
+            RayMiss => h.update(b"Screen-probe ray-miss resolve input trace v2"),
+            RayMissTaps(_) => h.update(b"Screen-probe ray-miss lookup sample and object ID trace v2"),
+            ProbeRequests | ProbeGridUpdate => h.update(b"Screen-probe virtual allocation trace v2"),
+            ProbeGeometry => h.update(b"Screen-probe geometry ID selection trace"),
+            ProbeMaterial(StandardHits) => h.update(b"Screen-probe material hits and destination probe trace"),
+            ProbeMaterial(_) => h.update(b"Screen-probe material resolver atomics trace v2"),
+            PrimaryTraversal(_) => h.update(b"Primary probe neighborhood ray, triangle material selection and final packing trace"),
+            PrimaryAuxiliary(_) => h.update(b"Primary probe auxiliary distance and sparse wide neighborhood trace"),
+            PrimaryWinding(_) => h.update(b"Primary probe signed triangle intersection, raw vertices and grid inputs"),
+            SpatialFilter(_) => h.update(b"Standard spatial filter gates, taps and output trace"),
+            ReflectionBudget(_) => h.update(b"Reflection ray budget class, phase and output trace v2"),
+            TemporalHistory(_) => h.update(b"Temporal resolve reprojection and history eligibility trace v2"),
+            TaaHistory(_) => h.update(b"Main temporal AA history samples and blend trace v2"),
+            First(_) | Second(_) => h.update(b"Final Gather probe and candidate selection trace"),
+        };
+        h.update(&[variant]);
+        for v in origin {
+            h.update(&v.to_le_bytes());
+        }
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if options.pppc_wave64 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"pppc wave64 depth range");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if options.pppc_scalar_origins {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"pppc scalar origins");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the frame time read in place of a constant dword (the
     // auto-exposure's step, `VICTORY_EXPOSURE_REALTIME`); off, nothing.
     let key = if let Some(byte) = options.frame_seconds_at {
@@ -601,15 +716,6 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
-    // D3D12.X `OMSetSampleMaskX` (0x470) quad sample-mask discard prologue (`VICTORY_SAMPLE_MASK_X=1`).
-    let key = if options.sample_mask_x {
-        let mut h = blake3::Hasher::new();
-        h.update(&key);
-        h.update(b"sample mask x");
-        *h.finalize().as_bytes()
-    } else {
-        key
-    };
     if key == *build {
         return build;
     }
@@ -644,6 +750,7 @@ pub(crate) fn exact_options(thread_counts: bool) -> victory_shader::emit::Option
 }
 
 pub(crate) fn runtime_options() -> victory_shader::emit::Options {
+    static WAVE32_MASK_JOINS: OnceLock<bool> = OnceLock::new();
     // Writes through views mark their pages: copy-backs compare only those
     // (`crate::shadow::copy_back_marks`).
     // Under Wine (D3DMetal), 64-bit image atomics run under locks: its own
@@ -685,6 +792,17 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         halves_whole_wave_no_lds: false,
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
+        metal_read_feedback: crate::metal::pages::read_feedback_on(),
+        metal_bvh_read_feedback_only: crate::metal::pages::bvh_read_feedback_only(),
+        wave32_mask_joins: crate::metal::on() && *WAVE32_MASK_JOINS.get_or_init(|| {
+            crate::switch::on("VICTORY_METAL_WAVE32_MASK_JOINS")
+        }),
+        wave32_lockstep: false,
+        shadow_sample_trace: false,
+        pppc_trace: victory_shader::emit::PppcTrace::Off,
+        gather_store_trace: None,
+        pppc_wave64: false,
+        pppc_scalar_origins: false,
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
         frame_seconds_at: None,
         // Only for the BVH builder's pipelines, which ask for it
@@ -701,8 +819,6 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         no_write_marks: !crate::marks::write_marks(),
         host_read_marks: crate::marks::host_on(),
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
-        // Lazily enabled per pipeline on non-full 0x470 draws (`VICTORY_SAMPLE_MASK_X=1`).
-        sample_mask_x: false,
     }
 }
 
@@ -718,7 +834,37 @@ pub(crate) fn host_shader_with(
     container: &[u8],
     options: victory_shader::emit::Options,
 ) -> (Result<HostShader, String>, bool) {
+    static SHADOW_LOCKSTEP: OnceLock<bool> = OnceLock::new();
+    static PPPC_WAVE64: OnceLock<bool> = OnceLock::new();
+    static PPPC_SCALAR_ORIGINS: OnceLock<bool> = OnceLock::new();
     let mut options = options;
+    if crate::metal::on()
+        && *SHADOW_LOCKSTEP.get_or_init(|| crate::switch::on("VICTORY_METAL_SHADOW_LOCKSTEP"))
+        && &blake3::hash(container).to_hex()[..16] == "5cf00dc39042edaf"
+    {
+        options.wave32_lockstep = true;
+    }
+    if crate::metal::on()
+        && *PPPC_WAVE64.get_or_init(|| crate::switch::on("VICTORY_METAL_PPPC_WAVE64"))
+        && &blake3::hash(container).to_hex()[..16] == crate::pipeline::metal::PPPC_CHECKERBOARD
+    {
+        options.pppc_wave64 = true;
+    }
+    if crate::metal::on()
+        && *PPPC_SCALAR_ORIGINS.get_or_init(|| crate::switch::on("VICTORY_METAL_PPPC_SCALAR_ORIGINS"))
+    {
+        let hash = blake3::hash(container).to_hex();
+        options.pppc_scalar_origins = matches!(
+            &hash[..16],
+            crate::pipeline::metal::PPPC_CHECKERBOARD
+                | "56f3bf2d9388e5a7"
+                | "ce79e9eba7ae0348"
+                | "466ec41d3f9d24c0"
+        );
+        if options.pppc_scalar_origins {
+            tracing::debug!(hash = &hash[..16], "metal PPPC scalar origins enabled");
+        }
+    }
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
     // The whole-wave switch's LDS part, if a list leaves this program out.
@@ -1326,6 +1472,61 @@ mod tests {
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { frame_seconds_at: None, ..off }));
     }
 
+    #[test]
+    fn gather_store_traces_have_a_key_per_variant_and_patch() {
+        use victory_shader::emit::GatherStoreTrace::{
+            First, Inject, InjectTiles, PrimaryAuxiliary, PrimaryTraversal, PrimaryWinding, ProbeGeometry, ProbeGridUpdate, ProbeMaterial, ProbeRequests,
+            RayMiss, RayMissTaps, ReflectionBudget, Second, SpatialFilter, TaaHistory, TemporalHistory,
+        };
+        use victory_shader::emit::ProbeMaterialTrace::{Dirt, Standard, StandardHits, TwoLayer};
+
+        let off = victory_shader::emit::Options::default();
+        let trace = |gather_store_trace| victory_shader::emit::Options {
+            gather_store_trace: Some(gather_store_trace), ..off
+        };
+        let first = translation_build(trace(First([352, 326])));
+        assert_ne!(first, translation_build(off));
+        assert_ne!(first, translation_build(trace(First([353, 326]))));
+        assert_ne!(first, translation_build(trace(First([352, 327]))));
+        assert_ne!(first, translation_build(trace(Second([352, 326]))));
+        let tile = translation_build(trace(InjectTiles(0)));
+        assert_ne!(tile, translation_build(trace(Inject)));
+        assert_ne!(tile, translation_build(trace(InjectTiles(1))));
+        assert_ne!(translation_build(trace(RayMiss)), tile);
+        assert_ne!(translation_build(trace(RayMissTaps(0))), translation_build(trace(RayMiss)));
+        assert_ne!(translation_build(trace(RayMissTaps(0))), translation_build(trace(RayMissTaps(1))));
+        assert_ne!(translation_build(trace(ProbeRequests)), translation_build(trace(ProbeGridUpdate)));
+        assert_ne!(translation_build(trace(ProbeGeometry)), translation_build(trace(ProbeGridUpdate)));
+        let materials = [Standard, Dirt, TwoLayer].map(|m| translation_build(trace(ProbeMaterial(m))));
+        assert_ne!(materials[0], translation_build(trace(ProbeGeometry)));
+        assert_ne!(materials[0], materials[1]);
+        assert_ne!(materials[0], materials[2]);
+        assert_ne!(materials[1], materials[2]);
+        assert_ne!(translation_build(trace(ProbeMaterial(StandardHits))), materials[0]);
+        let traversal = translation_build(trace(PrimaryTraversal(16880)));
+        assert_ne!(traversal, materials[0]);
+        assert_ne!(traversal, translation_build(trace(PrimaryTraversal(16849))));
+        assert_ne!(traversal, translation_build(trace(PrimaryAuxiliary(16880))));
+        assert_ne!(translation_build(trace(PrimaryAuxiliary(16880))), translation_build(trace(PrimaryWinding(16880))));
+        let spatial = translation_build(trace(SpatialFilter([352, 326])));
+        assert_ne!(spatial, first);
+        assert_ne!(spatial, translation_build(off));
+        assert_ne!(spatial, translation_build(trace(SpatialFilter([353, 326]))));
+        let budget = translation_build(trace(ReflectionBudget([352, 326])));
+        assert_ne!(budget, spatial);
+        assert_ne!(budget, translation_build(off));
+        assert_ne!(budget, translation_build(trace(ReflectionBudget([352, 327]))));
+        let temporal = translation_build(trace(TemporalHistory([352, 326])));
+        assert_ne!(temporal, spatial);
+        assert_ne!(temporal, budget);
+        assert_ne!(temporal, translation_build(off));
+        assert_ne!(temporal, translation_build(trace(TemporalHistory([352, 327]))));
+        let taa = translation_build(trace(TaaHistory([352, 326])));
+        assert_ne!(taa, temporal);
+        assert_ne!(taa, translation_build(off));
+        assert_ne!(taa, translation_build(trace(TaaHistory([352, 327]))));
+    }
+
     /// Lane-dependent inputs kept out of the values one per console wave
     /// (`Options::halves_uniform_strict`) change translations, so the cache
     /// keys on it; off, the key is the one without it.
@@ -1437,14 +1638,6 @@ mod tests {
         assert_eq!(marks_key(*build(), marks), *build(), "both kept: the key before the switches");
         let lone_verify = victory_shader::emit::Options { read_marks_verify: true, ..marks };
         assert_eq!(translation_build(lone_verify), translation_build(marks), "verify alone is nothing");
-    }
-
-    #[test]
-    fn the_cache_keys_on_sample_mask_x() {
-        let off = victory_shader::emit::Options::default();
-        let on = victory_shader::emit::Options { sample_mask_x: true, ..off };
-        assert_ne!(translation_build(off), translation_build(on));
-        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { sample_mask_x: false, ..off }));
     }
 
     fn shader() -> HostShader {

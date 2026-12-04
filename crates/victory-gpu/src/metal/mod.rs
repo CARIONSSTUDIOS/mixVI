@@ -13,9 +13,13 @@ pub(crate) mod memory;
 pub(crate) mod pages;
 pub(crate) mod queue;
 pub(crate) mod stream;
+pub(crate) mod texcache;
 pub(crate) mod texture;
 #[cfg(test)]
 mod tests;
+
+/// The room title memory keeps in the residency set ([`crate::metal_residency`]).
+pub(crate) use crate::metal_residency as budget;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -24,10 +28,13 @@ use std::time::{Duration, Instant};
 #[cfg(all(test, victory_dxc_metal))]
 use bridge::RegionArgs;
 use bridge::{
-    Bridge, Call, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs, SubmitArgs, WaitArgs,
-    WrapArgs,
+    AliasableArgs, Bridge, Call, InitArgs, LayerArgs, NewBufferArgs, PipelineArgs, PresentArgs, ReleaseArgs,
+    ResidentArgs, SubmitArgs, WaitArgs, WrapArgs,
 };
-pub(crate) use bridge::{DepthArgs, SamplerArgs, TextureArgs, VertexInput, ViewArgs, blend_word};
+pub(crate) use bridge::{
+    DepthArgs, SamplerArgs, TEX_FLAG_ALIAS_POOL, TEX_FLAG_EXCLUSIVE, TEX_FLAG_RT_POOL, TextureArgs, VertexInput,
+    ViewArgs, blend_word,
+};
 pub(crate) use stream::{Handle, Stream};
 
 /// Whether `VICTORY_GPU=metal` asks for this backend (read once).
@@ -82,6 +89,7 @@ fn make() -> Result<Metal, String> {
         working_set: 0,
         unified: 0,
         max_samplers: 0,
+        physical_memory: 0,
         name: [0; 64],
         err: [0; 128],
     };
@@ -102,11 +110,13 @@ fn make() -> Result<Metal, String> {
         device = bridge::text(&init.name),
         max_buffer_gib = init.max_buffer as f64 / f64::from(1u32 << 30),
         working_set_gib = init.working_set as f64 / f64::from(1u32 << 30),
+        physical_gib = init.physical_memory as f64 / f64::from(1u32 << 30),
         unified = init.unified != 0,
         argument_buffer_samplers = init.max_samplers,
         call_ns,
         "Metal device ready through the bridge"
     );
+    budget::announce(init.physical_memory, init.working_set);
     crate::pipeline::note_skips();
     crate::pipeline::no_depth_write::note();
     crate::ambient::announce();
@@ -173,6 +183,77 @@ pub(crate) struct SharedBuffer {
     pub(crate) cpu: usize,
 }
 
+/// What the GPU residency set holds (`VICTORY_METAL_WRAP_BUDGET_MB`): its
+/// bytes and allocations, and the device's allocated bytes and working set.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Residency {
+    pub(crate) bytes: u64,
+    /// What the set holds, by the library's own count of it.
+    pub(crate) members: u64,
+    pub(crate) allocations: u64,
+    /// Adds the library's allocation cap refused.
+    pub(crate) refused: u64,
+    /// Removals skipped because the set did not hold the allocation.
+    pub(crate) skipped: u64,
+    pub(crate) allocated: u64,
+    pub(crate) working_set: u64,
+    /// What the set holds by kind: heaps and how much of them their textures
+    /// use, textures of their own, buffers of their own.
+    pub(crate) heap_bytes: u64,
+    pub(crate) heap_used: u64,
+    pub(crate) heaps: u64,
+    pub(crate) tex_bytes: u64,
+    pub(crate) textures: u64,
+    pub(crate) buf_bytes: u64,
+    pub(crate) buffers: u64,
+    /// The bytes the per-submission scratch rings hold: buffers of the device
+    /// the set does not hold (`VICTORY_METAL_SCRATCH_MB`).
+    pub(crate) scratch_bytes: u64,
+    /// The heap pools, allocated and used (staging buffers, streamed copies,
+    /// render targets, aliasable transient render targets).
+    pub(crate) staging_bytes: u64,
+    pub(crate) staging_used: u64,
+    pub(crate) copy_heap_bytes: u64,
+    pub(crate) copy_heap_used: u64,
+    pub(crate) rt_heap_bytes: u64,
+    pub(crate) rt_heap_used: u64,
+    pub(crate) alias_rt_bytes: u64,
+    pub(crate) alias_rt_used: u64,
+    /// Live allocations explicitly evicted from the residency set.
+    pub(crate) evicted_bytes: u64,
+}
+
+impl Residency {
+    fn of(a: &bridge::ResidentArgs) -> Residency {
+        Residency {
+            bytes: a.bytes,
+            members: a.members,
+            allocations: a.allocations,
+            refused: a.refused,
+            skipped: a.skipped,
+            allocated: a.allocated,
+            working_set: a.working_set,
+            heap_bytes: a.heap_bytes,
+            heap_used: a.heap_used,
+            heaps: a.heaps,
+            tex_bytes: a.tex_bytes,
+            textures: a.textures,
+            buf_bytes: a.buf_bytes,
+            buffers: a.buffers,
+            scratch_bytes: a.scratch_bytes,
+            staging_bytes: a.staging_bytes,
+            staging_used: a.staging_used,
+            copy_heap_bytes: a.copy_heap_bytes,
+            copy_heap_used: a.copy_heap_used,
+            rt_heap_bytes: a.rt_heap_bytes,
+            rt_heap_used: a.rt_heap_used,
+            alias_rt_bytes: a.alias_rt_bytes,
+            alias_rt_used: a.alias_rt_used,
+            evicted_bytes: a.evicted_bytes,
+        }
+    }
+}
+
 /// A texture or sampler: its handle and the resource id heap entries hold.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Object {
@@ -193,14 +274,57 @@ impl Metal {
     /// Allocates a shared, untracked Metal buffer of `len` zeroed bytes,
     /// resident until released (directly or via its owning heap).
     pub(crate) fn new_buffer(&self, len: usize) -> Option<SharedBuffer> {
-        let mut a = NewBufferArgs { len: len as u64, ..Default::default() };
+        self.buffer(len, false)
+    }
+
+    /// [`Metal::new_buffer`] of a buffer of its own, not a suballocation of a
+    /// pooled heap: the only kind the GPU's residency set can hold apart from
+    /// the others (`crate::metal_residency`).
+    pub(crate) fn new_buffer_exclusive(&self, len: usize) -> Option<SharedBuffer> {
+        self.buffer(len, true)
+    }
+
+    fn buffer(&self, len: usize, exclusive: bool) -> Option<SharedBuffer> {
+        let mut a = NewBufferArgs { len: len as u64, exclusive: u64::from(exclusive), ..Default::default() };
         // SAFETY: the entry's struct.
-        unsafe { self.bridge.call(Call::NewBuffer, &mut a) };
-        (a.ok != 0 && a.cpu != 0).then_some(SharedBuffer {
+        let status = unsafe { self.bridge.call(Call::NewBuffer, &mut a) };
+        if a.ok == 0 || a.cpu == 0 {
+            tracing::warn!(len, exclusive, status, ok = a.ok, cpu = a.cpu, "metal: new_buffer failed");
+            return None;
+        }
+        Some(SharedBuffer {
             handle: a.handle,
             gpu: a.gpu,
             cpu: a.cpu as usize,
         })
+    }
+
+    /// Keeps the allocations behind `handles` in the GPU residency set (`on`)
+    /// or takes them out, reporting the set's bytes and allocations.
+    pub(crate) fn residents(&self, handles: &[Handle], on: bool) -> Residency {
+        let mut a = ResidentArgs {
+            handles: handles.as_ptr() as u64,
+            count: handles.len() as u64,
+            on: u64::from(on),
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct; the handles are live allocations and
+        // the slice outlives the call.
+        unsafe { self.bridge.call(Call::Resident, &mut a) };
+        Residency::of(&a)
+    }
+
+    /// [`Metal::residents`] of one allocation.
+    pub(crate) fn resident(&self, handle: Handle, on: bool) -> Residency {
+        self.residents(&[handle], on)
+    }
+
+    /// The residency set's totals, and the device's, without changing them.
+    pub(crate) fn residency(&self) -> Residency {
+        let mut a = ResidentArgs::default();
+        // SAFETY: the entry reads no addresses.
+        unsafe { self.bridge.call(Call::Resident, &mut a) };
+        Residency::of(&a)
     }
 
     /// Releases a handle the library handed out.
@@ -210,19 +334,27 @@ impl Metal {
         unsafe { self.bridge.call(Call::Release, &mut a) };
     }
 
-    /// A compute pipeline from a DXIL container that carries its root
-    /// signature.
-    #[cfg(test)]
-    pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
-        self.compute_pipeline_labeled(dxil, "")
+    /// Flushes binary archive entries produced by a standalone pipeline prebuild.
+    pub(crate) fn flush_archives(&self) {
+        self.bridge.flush_archives();
     }
 
-    /// Like [`Metal::compute_pipeline`], attaching a short profiler label
-    /// (e.g. `cs:<shader-hash>`).
-    pub(crate) fn compute_pipeline_labeled(&self, dxil: &[u8], label: &str) -> Result<ComputePipeline, String> {
-        let mut label_buf = [0u8; 48];
-        let n = label.len().min(label_buf.len() - 1);
-        label_buf[..n].copy_from_slice(&label.as_bytes()[..n]);
+    /// Marks a heap-backed resource aliasable (`[r makeAliasable]`) so its
+    /// heap bytes can be reused immediately by subsequent allocations on the
+    /// same `MTLHeap`.
+    pub(crate) fn make_aliasable(&self, handle: Handle) -> bool {
+        if handle == 0 {
+            return false;
+        }
+        let mut a = AliasableArgs { handle, ok: 0 };
+        // SAFETY: the entry's struct; caller ensures no future submission uses `handle`.
+        unsafe { self.bridge.call(Call::MakeAliasable, &mut a) };
+        a.ok != 0
+    }
+
+    /// A compute pipeline from a DXIL container that carries its root
+    /// signature.
+    pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
         let mut a = PipelineArgs {
             kind: 0,
             dxil: dxil.as_ptr() as u64,
@@ -232,7 +364,6 @@ impl Metal {
             threads: [0; 3],
             convert_us: 0,
             build_us: 0,
-            label: label_buf,
             err: [0; 256],
         };
         // SAFETY: the entry's struct; `dxil` outlives the call.
@@ -244,42 +375,9 @@ impl Metal {
         Ok(ComputePipeline { handle: a.handle, threads: a.threads })
     }
 
-    /// Direct MSL compute pipeline (`kind = 100`, `AGE-20`), bypassing DXIL and
-    /// `libmetalirconverter.dylib`.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn compute_pipeline_msl(
-        &self,
-        msl: &str,
-        threads: [u32; 3],
-        label: &str,
-    ) -> Result<(ComputePipeline, u64, u64), String> {
-        let mut label_buf = [0u8; 48];
-        let n = label.len().min(label_buf.len() - 1);
-        label_buf[..n].copy_from_slice(&label.as_bytes()[..n]);
-        let mut a = PipelineArgs {
-            kind: 100,
-            dxil: msl.as_ptr() as u64,
-            len: msl.len() as u64,
-            ok: 0,
-            handle: 0,
-            threads: [u64::from(threads[0]), u64::from(threads[1]), u64::from(threads[2])],
-            convert_us: 0,
-            build_us: 0,
-            label: label_buf,
-            err: [0; 256],
-        };
-        // SAFETY: the entry's struct; `msl` outlives the call.
-        unsafe { self.bridge.call(Call::Pipeline, &mut a) };
-        if a.ok == 0 {
-            return Err(bridge::text(&a.err));
-        }
-        Ok((ComputePipeline { handle: a.handle, threads: a.threads }, a.convert_us, a.build_us))
-    }
-
     /// A render pipeline from a vertex (or, with `mesh`, a mesh) program and
     /// an optional fragment program, each a DXIL container that carries its
     /// own root signature.
-    #[cfg(test)]
     pub(crate) fn render_pipeline(
         &self,
         first: Program<'_>,
@@ -287,26 +385,10 @@ impl Metal {
         targets: &RenderTargets,
         inputs: &[VertexInput],
     ) -> Result<RenderPipeline, String> {
-        self.render_pipeline_labeled(first, fragment, targets, inputs, "")
-    }
-
-    /// Like [`Metal::render_pipeline`], attaching a short profiler label
-    /// (e.g. `ms:<hash>+ps:<hash>`).
-    pub(crate) fn render_pipeline_labeled(
-        &self,
-        first: Program<'_>,
-        fragment: Option<&[u8]>,
-        targets: &RenderTargets,
-        inputs: &[VertexInput],
-        label: &str,
-    ) -> Result<RenderPipeline, String> {
         let mut input = [VertexInput::default(); 16];
         for (to, from) in input.iter_mut().zip(inputs) {
             *to = *from;
         }
-        let mut label_buf = [0u8; 48];
-        let n = label.len().min(label_buf.len() - 1);
-        label_buf[..n].copy_from_slice(&label.as_bytes()[..n]);
         let (kind, first, geometry) = match first {
             Program::Vertex(v) => (1, v, None),
             Program::Mesh(m) => (2, m, None),
@@ -335,7 +417,6 @@ impl Metal {
             threads: [0; 3],
             convert_us: 0,
             build_us: 0,
-            label: label_buf,
             err: [0; 256],
         };
         // SAFETY: the entry's struct; the containers outlive the call.
@@ -396,10 +477,15 @@ impl Metal {
     }
 
     /// A texture, resident until released.
-    pub(crate) fn texture(&self, mut desc: TextureArgs) -> Option<Object> {
+    pub(crate) fn texture(&self, desc: TextureArgs) -> Option<Object> {
+        self.texture_sized(desc).map(|(object, _)| object)
+    }
+
+    /// [`Metal::texture`], with the allocation's size in bytes.
+    pub(crate) fn texture_sized(&self, mut desc: TextureArgs) -> Option<(Object, u64)> {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Texture, &mut desc) };
-        (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
+        (desc.ok != 0).then(|| (Object { handle: desc.handle, resource_id: desc.resource_id }, desc.bytes))
     }
 
     /// A view of a texture (another format, type, levels, slices or
@@ -414,6 +500,33 @@ impl Metal {
         (a.ok != 0).then_some(Object { handle: a.handle, resource_id: a.resource_id })
     }
 
+    /// A zero-copy 2D linear texture backed directly by wrapped buffer `buffer`
+    /// at byte `offset` with `row_bytes` stride.
+    pub(crate) fn linear_texture(
+        &self,
+        buffer: Handle,
+        offset: u64,
+        width: u64,
+        height: u64,
+        row_bytes: u64,
+        format: u64,
+        usage: u64,
+    ) -> Option<Object> {
+        let mut a = bridge::LinearTextureArgs {
+            buffer,
+            offset,
+            width,
+            height,
+            row_bytes,
+            format,
+            usage,
+            ..Default::default()
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::LinearTexture, &mut a) };
+        (a.ok != 0).then_some(Object { handle: a.handle, resource_id: a.resource_id })
+    }
+
     pub(crate) fn texture_view(&self, mut desc: ViewArgs) -> Option<Object> {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::View, &mut desc) };
@@ -425,58 +538,6 @@ impl Metal {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Sampler, &mut desc) };
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
-    }
-
-    /// Build a hardware ray tracing triangle BLAS (`AGE-21`).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn build_blas(
-        &self,
-        vertex_buf: Handle,
-        vertex_offset: u64,
-        vertex_stride: u64,
-        triangle_count: u64,
-        index: Option<(Handle, u64, bool)>,
-    ) -> Result<(Object, u64), String> {
-        let (buf1, off1, flags) = match index {
-            Some((b, o, wide32)) => (b, o, u64::from(wide32)),
-            None => (0, 0, 0),
-        };
-        let mut a = bridge::AccelArgs {
-            mode: 0,
-            buf0: vertex_buf,
-            off0: vertex_offset,
-            stride: vertex_stride,
-            count: triangle_count,
-            buf1,
-            off1,
-            flags,
-            ..Default::default()
-        };
-        // SAFETY: `AccelArgs` matches `struct accel_args` in `metal-bridge.sh`.
-        unsafe { self.bridge.call(Call::Accel, &mut a) };
-        if a.ok == 0 {
-            Err(bridge::text(&a.err))
-        } else {
-            Ok((Object { handle: a.handle, resource_id: a.resource_id }, a.size_bytes))
-        }
-    }
-
-    /// Build a hardware ray tracing instanced TLAS (`AGE-21`).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn build_tlas(&self, instances: &[bridge::RtInstance]) -> Result<(Object, u64), String> {
-        let mut a = bridge::AccelArgs {
-            mode: 1,
-            buf0: instances.as_ptr() as u64,
-            count: instances.len() as u64,
-            ..Default::default()
-        };
-        // SAFETY: `instances` outlives the synchronous unix call.
-        unsafe { self.bridge.call(Call::Accel, &mut a) };
-        if a.ok == 0 {
-            Err(bridge::text(&a.err))
-        } else {
-            Ok((Object { handle: a.handle, resource_id: a.resource_id }, a.size_bytes))
-        }
     }
 
     /// Copies a 2D region of level 0, slice 0 of a shared texture from
@@ -499,6 +560,37 @@ impl Metal {
     }
 }
 
+pub(crate) fn present_trace_threshold() -> Option<Duration> {
+    static TRACE_MS: OnceLock<Option<Duration>> = OnceLock::new();
+    *TRACE_MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_METAL_TRACE_PRESENT_MS").ok()?.parse::<u64>().ok()?;
+        (ms != 0).then(|| Duration::from_millis(ms))
+    })
+}
+
+/// CPU timestamps for one present request, only collected when tracing is on.
+pub(super) struct PresentTiming {
+    requested: Instant,
+    ready: Instant,
+    queued: Instant,
+    started: Instant,
+}
+
+impl PresentTiming {
+    fn new(requested: Instant) -> Self {
+        let ready = Instant::now();
+        Self { requested, ready, queued: ready, started: ready }
+    }
+
+    fn queue(&mut self) {
+        self.queued = Instant::now();
+    }
+
+    fn start(&mut self) {
+        self.started = Instant::now();
+    }
+}
+
 /// The window's layer and what presenting cost.
 #[derive(Default)]
 struct Presenting {
@@ -512,6 +604,73 @@ struct Presenting {
     cpu_ns: u64,
     since: Option<Instant>,
     size: (u64, u64),
+    /// Intervals between successful Metal present submissions.
+    last_present: Option<Instant>,
+    last_request: Option<Instant>,
+    present_gaps: Vec<Duration>,
+    queue_phase_ns: [u64; 6],
+    gpu_phase_ns: u64,
+}
+
+impl Presenting {
+    fn trace_gap(
+        &mut self, gap: Duration, threshold: Duration, now: Instant, args: &PresentArgs,
+        timing: Option<PresentTiming>,
+    ) {
+        let queue_ns = queue::phase_ns(false);
+        let gpu_ns = GPU_NS.load(Ordering::Relaxed);
+        if let Some(timing) = timing {
+            let previous = self.last_request.replace(timing.requested);
+            if gap >= threshold {
+                let dt = |end: Instant, start: Instant| end.saturating_duration_since(start).as_secs_f64() * 1e3;
+                tracing::info!(frame = args.frame,
+                    request_gap_ms = format_args!("{:.2}", previous.map_or(0.0, |start| dt(timing.requested, start))),
+                    caller_ms = format_args!("{:.2}", dt(timing.ready, timing.requested)),
+                    enqueue_ms = format_args!("{:.2}", dt(timing.queued, timing.ready)),
+                    submit_queue_ms = format_args!("{:.2}", dt(timing.started, timing.queued)),
+                    worker_ms = format_args!("{:.2}", dt(now, timing.started)),
+                    request_to_present_ms = format_args!("{:.2}", dt(now, timing.requested)),
+                    drawable_wait_ms = format_args!("{:.2}", args.waited_ns as f64 / 1e6),
+                    refit = args.refit != 0, "metal slow present delivery");
+            }
+        }
+        if gap >= threshold {
+            let ms = |ns: u64| ns as f64 / 1e6;
+            let [upload, complete, sync, pump, encode, reap] =
+                std::array::from_fn(|i| queue_ns[i].saturating_sub(self.queue_phase_ns[i]));
+            // CPU timer deltas can overlap, and the GPU timer advances on completion.
+            tracing::info!(frame = args.frame, gap_ms = format_args!("{:.2}", gap.as_secs_f64() * 1e3),
+                upload_ms = format_args!("{:.2}", ms(upload)),
+                complete_ms = format_args!("{:.2}", ms(complete)),
+                sync_ms = format_args!("{:.2}", ms(sync)),
+                pump_ms = format_args!("{:.2}", ms(pump)),
+                encode_ms = format_args!("{:.2}", ms(encode)),
+                reap_ms = format_args!("{:.2}", ms(reap)),
+                completed_gpu_ms = format_args!("{:.2}", ms(gpu_ns.saturating_sub(self.gpu_phase_ns))),
+                present_ms = format_args!("{:.2}", ms(args.cpu_ns)), refit = args.refit != 0, "metal slow present interval");
+        }
+        self.queue_phase_ns = queue_ns;
+        self.gpu_phase_ns = gpu_ns;
+    }
+
+    fn report_gaps(&mut self, frame: u64) {
+        let samples = self.present_gaps.len();
+        if samples == 0 {
+            return;
+        }
+        self.present_gaps.sort_unstable();
+        let percentile_ms = |percentile: usize| {
+            let rank = (samples * percentile).div_ceil(100);
+            self.present_gaps[rank - 1].as_secs_f64() * 1e3
+        };
+        let over_100_ms = samples - self.present_gaps.partition_point(|gap| *gap <= Duration::from_millis(100));
+        tracing::info!(frame, samples, over_100_ms,
+            p50_ms = format_args!("{:.1}", percentile_ms(50)),
+            p95_ms = format_args!("{:.1}", percentile_ms(95)),
+            max_ms = format_args!("{:.1}", percentile_ms(100)),
+            "metal present intervals");
+        self.present_gaps.clear();
+    }
 }
 
 /// How often the frame line is written.
@@ -565,7 +724,10 @@ impl Metal {
 
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in VIctory's window.
-    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool) {
+    pub(super) fn present(
+        &self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool,
+        timing: Option<PresentTiming>,
+    ) {
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;
@@ -580,6 +742,24 @@ impl Metal {
         p.cpu_ns += args.cpu_ns;
         if args.ok != 0 {
             p.size = (args.width, args.height);
+            static STATS: OnceLock<bool> = OnceLock::new();
+            let stats = *STATS.get_or_init(|| crate::switch::on("VICTORY_METAL_STATS"));
+            let threshold = present_trace_threshold();
+            if stats || threshold.is_some() {
+                if let Some(last) = p.last_present.replace(now) {
+                    let gap = now - last;
+                    if stats {
+                        p.present_gaps.push(gap);
+                    }
+                    if let Some(threshold) = threshold {
+                        p.trace_gap(gap, threshold, now, &args, timing);
+                    }
+                } else if threshold.is_some() {
+                    p.last_request = timing.map(|t| t.requested);
+                    p.queue_phase_ns = queue::phase_ns(false);
+                    p.gpu_phase_ns = GPU_NS.load(Ordering::Relaxed);
+                }
+            }
         }
         let elapsed = now - since;
         if elapsed >= REPORT {
@@ -587,28 +767,140 @@ impl Metal {
             let seconds = elapsed.as_secs_f64();
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
-            let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
+            let [upload_ns, complete_ns, sync_ns, pump_ns, encode_ns, reap_ns] = queue::phase_ns(true);
+            let upload_ms = upload_ns as f64 / 1e6 / frames;
+            p.queue_phase_ns = [0; 6];
+            p.gpu_phase_ns = 0;
+            let complete_ms = complete_ns as f64 / 1e6 / frames;
+            let sync_ms = sync_ns as f64 / 1e6 / frames;
+            let pump_ms = pump_ns as f64 / 1e6 / frames;
+            let encode_ms = encode_ns as f64 / 1e6 / frames;
+            let reap_ms = reap_ns as f64 / 1e6 / frames;
             let (bytes, wraps, ..) = memory::counts();
+            let (managed, taken, taken_mib, back_in) = budget::counts();
+            let (textures_live, textures_unused, textures_out) = texture::cache_bytes();
+            let textures_all = textures_live + textures_unused + textures_out;
+            let (refused, refused_spare, refused_needed) = texture::refused_copies();
+            let (targets, targets_bytes) = texture::targets();
+            let remade = texture::remade();
+            let (remade_freed, targets_deduped, targets_deferred, targets_forgotten) = texture::target_stats();
+            let (alias_evicts, targets_idle_evicted) = texture::alias_stats();
+            let (depth_twins, depth_twins_bytes) = texture::depth_twins();
+            let tc = texcache::stats();
+            let targets_deferred_slots = crate::descriptor::metal::deferred_target_slots();
+            let set = self.residency();
+            let device_budget = budget::settings().map_or(0, |s| s.budget);
+            let (page_windows, pages_unnamed) = pages::counts();
+            let (wraps_unnamed, wraps_unnamed_bytes, wraps_renamed, residency_candidates) = memory::eviction_counts();
+            // What the device holds that is not a wrap (which the budget
+            // counts) nor a copy of the title's textures: the scratch rings,
+            // the heaps (their whole allocations, however little is used),
+            // textures and buffers of their own. `outside_mib` is what the set
+            // does not hold at all (broken down into explicitly evicted live
+            // allocations, scratch rings, and driver/pipeline/drawable memory).
+            let other_mib = set.allocated.saturating_sub(managed).saturating_sub(textures_all) >> 20;
+            let outside_mib = set.allocated.saturating_sub(set.bytes) >> 20;
+            let evicted_mib = set.evicted_bytes >> 20;
+            let outside_other_mib =
+                outside_mib.saturating_sub(evicted_mib).saturating_sub(set.scratch_bytes >> 20);
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
+            // mac: the indirect light stand-in's passes, when they run here
+            // (`VICTORY_AMBIENT=estimate`, or a plain on value under metal).
+            crate::ambient_estimate::log(frames);
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
                 frame_ms = format_args!("{:.1}", seconds * 1e3 / frames),
                 gpu_ms = format_args!("{gpu_ms:.1}"),
                 upload_ms = format_args!("{upload_ms:.1}"),
+                sync_ms = format_args!("{sync_ms:.1}"),
+                pump_ms = format_args!("{pump_ms:.1}"),
+                encode_ms = format_args!("{encode_ms:.1}"),
+                reap_ms = format_args!("{reap_ms:.1}"),
+                complete_ms = format_args!("{complete_ms:.1}"),
                 present_ms = format_args!("{:.2}", p.cpu_ns as f64 / 1e6 / frames),
                 drawable = format_args!("{}x{}", p.size.0, p.size.1),
                 wrapped_mib = bytes >> 20,
                 wraps,
+                page_windows,
+                pages_unnamed_mib = pages_unnamed >> 20,
+                residency_candidates,
+                wraps_unnamed,
+                wraps_unnamed_mib = wraps_unnamed_bytes >> 20,
+                wraps_renamed,
+                resident_mib = set.bytes >> 20,
+                resident_allocs = set.allocations,
+                resident_members = set.members,
+                refused_adds = set.refused,
+                skipped_removals = set.skipped,
+                managed_mib = managed >> 20,
+                taken_out = taken,
+                taken_out_mib = taken_mib >> 20,
+                taken_back_in = back_in,
+                textures_mib = (textures_live + textures_unused + textures_out) >> 20,
+                textures_unused_mib = textures_unused >> 20,
+                textures_out_mib = textures_out >> 20,
+                textures_refused = refused,
+                textures_refused_spare = refused_spare,
+                textures_refused_needed = refused_needed,
+                textures_refused_one_mip = texture::refused_one_mip(),
+                textures_low = texture::low_detail().0,
+                textures_low_mib = texture::low_detail().1 >> 20,
+                textures_low_made = texture::low_copies_made().0,
+                textures_upgraded = texture::low_copies_made().1,
+                zc_linear = texture::zero_copy_linear_count(),
+                up_cnt = ?texture::take_upload_counts(),
+                texcache_hits = tc.hits,
+                texcache_misses = tc.misses,
+                texcache_writes = tc.writes,
+                texcache_evicts = tc.evicts,
+                texcache_stale = tc.stale,
+                texcache_mib = tc.disk_bytes >> 20,
+                texcache_hit_mib = tc.hit_bytes >> 20,
+                targets = targets,
+                targets_mib = targets_bytes >> 20,
+                depth_twins,
+                depth_twins_mib = depth_twins_bytes >> 20,
+                alias_evicts,
+                targets_idle_evicted,
+                remade = remade.0,
+                remade_mib = remade.1 >> 20,
+                remade_freed,
+                targets_deduped,
+                targets_deferred,
+                targets_deferred_slots,
+                targets_forgotten,
+                device_mib = set.allocated >> 20,
+                device_budget_mib = device_budget >> 20,
+                device_unspent_mib = device_budget.saturating_sub(set.allocated) >> 20,
+                working_set_mib = set.working_set >> 20,
+                outside_mib,
+                evicted_mib,
+                outside_other_mib,
+                other_mib,
+                scratch_mib = set.scratch_bytes >> 20,
+                heaps_mib = set.heap_bytes >> 20,
+                heaps_used_mib = set.heap_used >> 20,
+                heaps = set.heaps,
+                staging_heap_mib = set.staging_bytes >> 20,
+                staging_heap_used_mib = set.staging_used >> 20,
+                copy_heap_mib = set.copy_heap_bytes >> 20,
+                copy_heap_used_mib = set.copy_heap_used >> 20,
+                rt_heap_mib = set.rt_heap_bytes >> 20,
+                rt_heap_used_mib = set.rt_heap_used >> 20,
+                alias_rt_heap_mib = set.alias_rt_bytes >> 20,
+                alias_rt_heap_used_mib = set.alias_rt_used >> 20,
+                own_textures_mib = set.tex_bytes >> 20,
+                own_textures = set.textures,
+                own_buffers_mib = set.buf_bytes >> 20,
+                own_buffers = set.buffers,
                 pipelines = ?crate::pipeline::metal::made(),
-                refused = ?crate::pipeline::metal::refused(),
-                dropped = ?crate::list::metal::dropped(),
-                tbdr_dontcare = ?crate::list::metal::tbdr_dontcare(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),
                 "metal frame summary"
             );
+            p.report_gaps(frame);
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
         }
     }

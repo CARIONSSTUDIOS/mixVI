@@ -18,6 +18,9 @@ const S_ENDPGM: u32 = 0xBF81_0000;
 const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F;
 const EXEC: u8 = 126;
 const ORDER: Mac = Mac {
+    shadow_sample_trace: false,
+    pppc_trace: super::PppcTrace::Off,
+    gather_store_trace: None,
     early_depth: false,
     lock_helpers: false,
     lock_keys: false,
@@ -36,6 +39,9 @@ const ORDER: Mac = Mac {
     whole_wave_no_lds: false,
     code_table_loads: false,
     cross_page_reads: false,
+    metal_read_feedback: false,
+    metal_bvh_read_feedback_only: false,
+    wave32_mask_joins: false,
     frame_seconds_at: None,
     uniform_strict: false,
     halves_order: false,
@@ -46,7 +52,6 @@ const ORDER: Mac = Mac {
     no_write_marks: false,
     host_read_marks: false,
     read_marks_verify: false,
-    sample_mask_x: false,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.

@@ -79,6 +79,14 @@
 //!   `VICTORY_AMBIENT_REFLECT`); the fork leaves them alone (`0` here).
 //!   `VICTORY_AMBIENT_REFLECT_FLOOR` (off unless set) also holds them to
 //!   no less than a part of it, for metal, whose light comes all from them.
+//!
+//! The native Metal backend (`VICTORY_GPU=metal`) records the same passes
+//! through [`crate::metal::Stream`] ([`metal_keep`], [`metal_raise`],
+//! [`metal_air`], [`metal_hold`]; the shaders are the MSL mirror of
+//! `crate::ambient_estimate_set::SOURCE` in the bridge), because every pass
+//! above is built from `host()`, and `host()` is `None` under metal. There
+//! a plain on `VICTORY_AMBIENT` (`1`) asks for the estimate as well: the
+//! constant stand-in cannot run there either.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -99,9 +107,27 @@ fn var(name: &str) -> Option<String> {
 
 /// The share of the estimate asked for (`VICTORY_AMBIENT=estimate` or
 /// `estimate:<share>`), if the estimate is. Read once.
+///
+/// On the native Metal backend (`VICTORY_GPU=metal`) a plain on value
+/// (`VICTORY_AMBIENT=1`, the launchers' own switch) is the estimate's too:
+/// there the constant stand-in's pass cannot be made (`crate::ambient`
+/// needs the D3D12 host, `host()` is `None` under metal), so the estimate
+/// is the stand-in that runs, with the same `VICTORY_AMBIENT_SKY` and
+/// floor.
 fn share() -> Option<f32> {
     static SHARE: OnceLock<Option<f32>> = OnceLock::new();
-    *SHARE.get_or_init(|| set::share(var("VICTORY_AMBIENT").as_deref()))
+    *SHARE.get_or_init(|| {
+        let value = var("VICTORY_AMBIENT");
+        let share = set::share_beside_the_constant(value.as_deref(), crate::metal::on());
+        if set::share(value.as_deref()).is_none() && share.is_some() {
+            tracing::info!(
+                value = value.as_deref().unwrap_or_default(),
+                "VICTORY_AMBIENT: the constant stand-in's pass needs the D3D12 host, which VICTORY_GPU=metal does \
+                 not have; the estimate stands in for it, all of it"
+            );
+        }
+        share
+    })
 }
 
 /// Whether the stand-in is the estimate.
@@ -604,6 +630,16 @@ pub(crate) fn log(frames: f64) {
         return;
     };
     let per_frame = [0, 1, 2, 3].map(|i| RECORDED[i].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
+    // The probe: the frames of the line above were recorded with the step
+    // that is on now; the next lines' with the next, if this one is over.
+    let step = probe().map(|each| set::probe_step(LINES.fetch_add(1, Ordering::Relaxed), each));
+    // Under metal the cells are the bridge's, out of this side's reach: the
+    // counts say whether the passes ran.
+    if host().is_none() {
+        let kept = KEPT.load(Ordering::Relaxed);
+        tracing::info!("{}", set::frame_line_of_counts(share, floor_share(), kept, per_frame, step));
+        return;
+    }
     let made = KEPT.load(Ordering::Relaxed).then(|| host().and_then(pass)).flatten();
     let seen = made.map(|pass| {
         // SAFETY: inside the buffers' mappings, which live as the passes do.
@@ -618,9 +654,6 @@ pub(crate) fn log(frames: f64) {
         let (points, written, under) = set::over_the_picture(points, share, luminance);
         set::Seen { mean, floor, points, written, under }
     });
-    // The probe: the frames of the line above were recorded with the step
-    // that is on now; the next lines' with the next, if this one is over.
-    let step = probe().map(|each| set::probe_step(LINES.fetch_add(1, Ordering::Relaxed), each));
     tracing::info!("{}", set::frame_line(share, floor_share(), seen, per_frame, step));
 }
 
@@ -958,11 +991,31 @@ pub(crate) fn metal_keep(
     if left_out() & set::NO_KEEP != 0 {
         return false;
     }
-    let Some(t) = crate::metal::texture::texture(radiance) else { return false };
+    let Some(t) = crate::metal::texture::texture(radiance) else {
+        static MISSING: std::sync::Once = std::sync::Once::new();
+        MISSING.call_once(|| {
+            tracing::warn!("no ambient estimate: the light visible surfaces send out has no Metal texture")
+        });
+        return false;
+    };
     if (t.kind != kind::TWO && t.kind != kind::TWO_ARRAY) || !format::view_compatible(t.format, mtl::RG11B10_FLOAT) {
+        static REFUSED: std::sync::Once = std::sync::Once::new();
+        REFUSED.call_once(|| {
+            tracing::warn!(
+                format = t.format,
+                kind = t.kind,
+                "no ambient estimate: the light visible surfaces send out is not an R11G11B10_FLOAT image (metal)"
+            );
+        });
         return false;
     }
-    let Some(rad_view) = t.view((mtl::RG11B10_FLOAT, kind::TWO, 0, 1, 0, 1, 0)) else { return false };
+    let Some(rad_view) = t.view((mtl::RG11B10_FLOAT, kind::TWO, 0, 1, 0, 1, 0)) else {
+        static NO_VIEW: std::sync::Once = std::sync::Once::new();
+        NO_VIEW.call_once(|| {
+            tracing::warn!("no ambient estimate: no R11G11B10_FLOAT view of the light visible surfaces send out (metal)")
+        });
+        return false;
+    };
     let (level, tint, follows) = crate::ambient::light_settings();
     let dome = METAL_SKY.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let (sky, floor) = set::floor_of(floor_share(), level, tint, follows, dome.is_some());
@@ -986,6 +1039,16 @@ pub(crate) fn metal_keep(
         sky_size,
         ..settings(share)
     };
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        tracing::info!(
+            share,
+            width = t.width,
+            height = t.height,
+            sky = dome.is_some(),
+            "ambient estimate: the first light it keeps (metal)"
+        );
+    });
     let bytes = constants_bytes(&given);
     stream.ambient(0, 0, rad_view.handle, 0, [set::CX / 8, set::CY / 4, 1], &bytes);
     stream.ambient(1, 0, 0, sky_handle, [1, 1, 1], &bytes);
@@ -1009,8 +1072,22 @@ pub(crate) fn metal_raise(
     if !KEPT.load(Ordering::Relaxed) || left_out() & set::NO_RAISE != 0 {
         return false;
     }
-    let Some(lt) = crate::metal::texture::texture(light) else { return false };
+    let Some(lt) = crate::metal::texture::texture(light) else {
+        static MISSING: std::sync::Once = std::sync::Once::new();
+        MISSING.call_once(|| {
+            tracing::warn!("no ambient estimate: the resolve's light image has no Metal texture")
+        });
+        return false;
+    };
     if (lt.kind != kind::TWO && lt.kind != kind::TWO_ARRAY) || !format::view_compatible(lt.format, mtl::R32_UINT) {
+        static REFUSED: std::sync::Once = std::sync::Once::new();
+        REFUSED.call_once(|| {
+            tracing::warn!(
+                format = lt.format,
+                kind = lt.kind,
+                "no ambient estimate: the light image is not one a 32-bit integer view can be made of (metal)"
+            );
+        });
         return false;
     }
     let Some(light_view) = lt.view((mtl::R32_UINT, kind::TWO, 0, 1, 0, 1, 0)) else { return false };
@@ -1025,6 +1102,23 @@ pub(crate) fn metal_raise(
         flat: depth_view.is_none(),
         ..settings(share)
     };
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        tracing::info!(
+            share,
+            width = lt.width,
+            height = lt.height,
+            format = lt.format,
+            depth = depth_view.is_some(),
+            "ambient estimate: the first image it writes (metal)"
+        );
+        if depth_view.is_none() {
+            tracing::warn!(
+                "ambient estimate: no depth image of the light's size on metal: every texel gets the mean of the \
+                 light around"
+            );
+        }
+    });
     let bytes = constants_bytes(&given);
     let dh = depth_view.map_or(0, |v| v.handle);
     if dh != 0 && left_out() & set::NO_GATHER == 0 {
@@ -1055,11 +1149,29 @@ pub(crate) fn metal_air(
     }
     let Some(t) = crate::metal::texture::texture(scattered) else { return false };
     if t.kind != kind::THREE || !format::view_compatible(t.format, mtl::RG11B10_FLOAT) {
+        static REFUSED: std::sync::Once = std::sync::Once::new();
+        REFUSED.call_once(|| {
+            tracing::warn!(
+                format = t.format,
+                kind = t.kind,
+                "the air is not bounded on metal: what it scatters is not an R11G11B10_FLOAT volume"
+            );
+        });
         return false;
     }
     let Some(view) = t.view((mtl::RG11B10_FLOAT, kind::THREE, 0, 1, 0, 1, 0)) else { return false };
     let slices = t.depth_or_layers.max(1);
     let given = set::Pass { size: [t.width, t.height], slices, ..settings(share) };
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        tracing::info!(
+            bound = air_bound(),
+            width = t.width,
+            height = t.height,
+            slices,
+            "ambient estimate: the first volume of air it bounds (metal)"
+        );
+    });
     let bytes = constants_bytes(&given);
     stream.ambient(5, view.handle, 0, 0, [t.width.div_ceil(8), t.height.div_ceil(8), slices.div_ceil(2)], &bytes);
     keep.push(t);
@@ -1085,6 +1197,16 @@ pub(crate) fn metal_hold(
     }
     let Some(view) = t.view((mtl::R32_UINT, kind::TWO, 0, 1, 0, 1, 0)) else { return false };
     let given = set::Pass { size: [t.width, t.height], ..settings(share) };
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        tracing::info!(
+            held = reflect_part(),
+            least = reflect_floor(),
+            width = t.width,
+            height = t.height,
+            "ambient estimate: reflections held to the light around (metal)"
+        );
+    });
     let bytes = constants_bytes(&given);
     stream.ambient(6, view.handle, 0, 0, [t.width.div_ceil(8), t.height.div_ceil(8), 1], &bytes);
     keep.push(t);

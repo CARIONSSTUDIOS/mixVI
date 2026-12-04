@@ -27,6 +27,8 @@ cargo xtask policy            # asset check
 
 ## Measuring a change
 
+- For MIXVI opening replays, record the scene, elapsed time, render and output sizes, and switch values alongside the result. Keep the window captures outside Git and record their filenames in the [screenshot index](docs/screenshots.md). Update the [handoff](CONTINUE-WITH-AI.md) with the measurements and open issues.
+
 - **Use fixed views, so runs can be compared:**
   - the prison checkpoint, with a picture at the end;
   - the boat save: the opening cutscene (30 to 90 s after the first world frame) and the driving scene with the water running (180 to 270 s) are very different, so measure and name them apart;

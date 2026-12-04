@@ -58,6 +58,9 @@ mod census_fast;
 mod census_maps;
 #[cfg(windows)]
 mod composite;
+// mac: `VICTORY_DOF_SKIP=1`, off by default.
+#[cfg(windows)]
+mod dof_skip;
 #[cfg(windows)]
 mod compute;
 pub mod console;
@@ -108,6 +111,10 @@ mod list_bench;
 mod memory;
 #[cfg(windows)]
 pub(crate) mod metal;
+/// mac: how much of the title's memory stays in the GPU's reach
+/// (`crate::metal`'s residency set); plain std, so its rules' tests run
+/// anywhere.
+pub(crate) mod metal_residency;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -242,6 +249,11 @@ pub use alias::{
 // mac: in every build (`VICTORY_ALIAS_PHYSICAL=cpu`).
 #[cfg(windows)]
 pub use alias::{MetalPhysicalHeap, PhysicalHeap, metal_detach_view, metal_physical_heaps, physical_heap};
+/// mac: the pages one XMem physical section may hold on Metal, so a section is
+/// a Metal buffer the GPU's residency set can hold apart from the others
+/// (`VICTORY_METAL_WRAP_BUDGET_MB`).
+#[cfg(windows)]
+pub use alias::section_pages as metal_physical_section_pages;
 
 /// Registers a direct-mapped Metal physical-page reservation `[base, base + len)`
 /// with the write watch so vetting needs no `VirtualQuery` syscalls.
@@ -265,8 +277,19 @@ pub use physical_runs::{
 /// Wraps committed title memory `[at, at + len)` for Metal (`VICTORY_GPU=metal`).
 #[cfg(windows)]
 pub fn title_memory_committed(at: usize, len: usize) {
+    title_memory_committed_kind(at, len, 0x800, 3);
+}
+
+/// Wraps committed title memory `[at, at + len)` for Metal with its console
+/// protection (`protect`) and XMem `flags` so CPU-only allocations can stay
+/// lazily wrapped until the GPU actually touches them.
+#[cfg(windows)]
+pub fn title_memory_committed_kind(at: usize, len: usize, protect: u32, flags: u64) {
     if metal::on() && at != 0 {
-        metal::memory::wrap(at, len);
+        if len != 0 {
+            watch::title_memory_remapped(at, len);
+        }
+        metal::memory::wrap_committed(at, len, protect, flags);
     }
 }
 
@@ -274,7 +297,7 @@ pub fn title_memory_committed(at: usize, len: usize) {
 #[cfg(windows)]
 pub fn metal_memory_unmapping(at: usize, len: usize) {
     if metal::on() && at != 0 {
-        metal::memory::unwrap(at, len);
+        metal::memory::unmap_title_memory(at, len);
     }
 }
 

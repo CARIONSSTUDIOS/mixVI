@@ -97,39 +97,18 @@ pub fn asked_output() -> Option<(u32, u32)> {
     size
 }
 
-/// Parses `VICTORY_UI_SIZE`: an explicit mode from [`MODES`], or `"auto"` /
-/// `"output"` to match `output` (`VICTORY_OUTPUT`).
-pub fn parse_ui_size(spec: &str, output: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    let trimmed = spec.trim();
-    if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("output") {
-        return output;
-    }
-    parse_output(trimmed)
-}
-
-/// `VICTORY_UI_SIZE=<w>x<h>|auto`: one of [`MODES`] (or `auto` to follow
-/// `VICTORY_OUTPUT`), the size the title's largest display mode is given
-/// ([`DISPLAY_MODE`]). `None` if unset or not one (said why).
-pub fn asked_ui_size_for(output: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    let spec = std::env::var("VICTORY_UI_SIZE").ok()?;
-    let trimmed = spec.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let size = parse_ui_size(trimmed, output);
-    if size.is_none() && !(trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("output")) {
-        eprintln!(
-            "VIctory: VICTORY_UI_SIZE={spec}: expected auto or one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160"
-        );
-    }
-    size
-}
-
 /// `VICTORY_UI_SIZE=<w>x<h>`: one of [`MODES`], the size the title's
 /// largest display mode is given ([`DISPLAY_MODE`]). `None` if unset or not
 /// one (said why).
 pub fn asked_ui_size() -> Option<(u32, u32)> {
-    asked_ui_size_for(asked_output())
+    let spec = std::env::var("VICTORY_UI_SIZE").ok()?;
+    let size = parse_output(&spec);
+    if size.is_none() {
+        eprintln!(
+            "VIctory: VICTORY_UI_SIZE={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160"
+        );
+    }
+    size
 }
 
 pub fn parse_output(spec: &str) -> Option<(u32, u32)> {
@@ -206,14 +185,14 @@ fn fits(output: (u32, u32), scale: f32) -> bool {
     w <= MAX_RENDER.0 && h <= MAX_RENDER.1
 }
 
-/// 0.5 to 2.0 (0.5: half the output's width and height; above 1.0 a
+/// 0.3 to 2.0 (0.5: half the output's width and height; above 1.0 a
 /// render size larger than the output). The title's own clamp is 0.2 to
 /// 1.0; above 1.0 [`OWN_SCALE_CLAMP`] is lifted with it.
 pub fn parse_render_scale(spec: &str) -> Option<f32> {
     spec.trim()
         .parse::<f32>()
         .ok()
-        .filter(|s| (0.5..=2.0).contains(s))
+        .filter(|s| (0.3..=2.0).contains(s))
 }
 
 /// `<w>x<h>` for `output`: the scale whose [`render_size`] is exactly that
@@ -566,18 +545,11 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         }
         asked.push((group, format!("{w}x{h}")));
     }
-    if let Some((w, h)) = asked_ui_size_for(output) {
+    if let Some((w, h)) = asked_ui_size() {
         asked.push((
             vec![(&DISPLAY_MODE, display_mode_code(w, h))],
             format!("{w}x{h}"),
         ));
-    } else if let Some((w, h)) = output
-        && (w, h) != SETTINGS_OUTPUT
-    {
-        tracing::info!(
-            output = %format!("{w}x{h}"),
-            "resolution: VICTORY_UI_SIZE unset; HUD/UI stays sized for 3840x2160 (set VICTORY_UI_SIZE=auto or {w}x{h} to match output)"
-        );
     }
     let scale = asked_render_scale(output);
     {
@@ -671,8 +643,9 @@ mod tests {
         assert_eq!(parse_output("1080p"), None);
         assert_eq!(parse_render_scale("0.67"), Some(0.67));
         assert_eq!(parse_render_scale("0.5"), Some(0.5));
+        assert_eq!(parse_render_scale("0.4"), Some(0.4));
         assert_eq!(parse_render_scale("1"), Some(1.0));
-        assert_eq!(parse_render_scale("0.4"), None);
+        assert_eq!(parse_render_scale("0.2"), None);
         assert_eq!(parse_render_scale("1.5"), Some(1.5));
         assert_eq!(parse_render_scale("2.5"), None);
     }
@@ -1094,20 +1067,5 @@ mod tests {
             CloseHandle(section);
             VirtualFree(first.cast(), 0, MEM_RELEASE);
         }
-    }
-
-    #[test]
-    fn ui_size_supports_explicit_modes_and_auto_matching_output() {
-        assert_eq!(parse_ui_size("1920x1080", None), Some((1920, 1080)));
-        assert_eq!(parse_ui_size("1280x720", Some((1920, 1080))), Some((1280, 720)));
-        assert_eq!(parse_ui_size("auto", Some((1920, 1080))), Some((1920, 1080)));
-        assert_eq!(parse_ui_size("output", Some((2560, 1440))), Some((2560, 1440)));
-        assert_eq!(parse_ui_size("auto", None), None);
-        assert_eq!(parse_ui_size("999x999", Some((1920, 1080))), None);
-        let code = display_mode_code(1920, 1080);
-        assert_eq!(code.len(), DISPLAY_MODE.bytes.len());
-        assert_eq!(u32::from_le_bytes(code[0..4].try_into().unwrap()), 1920);
-        assert_eq!(u32::from_le_bytes(code[4..8].try_into().unwrap()), 1080);
-        assert_eq!(&code[8..], &DISPLAY_MODE.bytes[8..]);
     }
 }

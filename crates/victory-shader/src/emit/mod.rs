@@ -330,6 +330,7 @@ mod memory_tests;
 #[cfg(test)]
 mod mesh_probe_tests;
 mod mesh_size;
+mod pppc;
 mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;
@@ -367,6 +368,11 @@ pub use shader::{
     VIEW_READS, VIEW_READS_VERIFY, VIEW_SIGNED, VIEW_STRIDE_BITS, VIEW_STRIDES, VIEW_WRITE_BITS,
     VIEW_WRITES, VIEW_WRITES_BYTES,
 };
+
+/// Flag in a native Metal page-table view index that permits loads only.
+pub const METAL_READ_ONLY_PAGE: u32 = 1 << 31;
+/// First bit of the absolute-address read bitmap following the write marks.
+pub const METAL_READ_FEEDBACK_START: u32 = 1 << 22;
 
 /// Mac (prep115, [`Options::host_read_marks`]): most programs a read mark's
 /// heap index gives ([`HostShader::host_reads`]: one for each value a
@@ -704,6 +710,59 @@ pub const ROOT_UAV_VIEW: u32 = 3;
 /// address's byte offset in the view [`ROOT_SRV_VIEW`] or [`ROOT_UAV_VIEW`]
 /// names.
 pub const ROOT_VIEW_OFFSET: u32 = 4;
+/// Host-only root UAV for a bounded checkerboard shadow trace.
+pub const SHADOW_SAMPLE_UAV: u8 = 253;
+pub const SHADOW_SAMPLE_RECORDS: u32 = 262_144;
+pub const SHADOW_SAMPLE_RECORD_BYTES: u32 = 32;
+pub const SHADOW_SAMPLE_HEADER_BYTES: u32 = 16;
+pub const GATHER_STORE_TRACE_RECORDS: u32 = 32_768;
+pub const REFLECTION_BUDGET_TRACE_RECORDS: u32 = 4_096;
+pub const TEMPORAL_HISTORY_TRACE_RECORDS: u32 = 8_192;
+pub const TAA_HISTORY_TRACE_RECORDS: u32 = 327_680;
+pub const INJECTION_TILE_TRACE_RECORDS: u32 = 131_072;
+pub const PROBE_MATERIAL_TRACE_RECORDS: u32 = 65_536;
+pub const PRIMARY_TRAVERSAL_TRACE_RECORDS: u32 = 65_536;
+
+/// Captures for the screen-probe lighting pipeline on Metal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatherStoreTrace {
+    First([u32; 2]),
+    Second([u32; 2]),
+    Inject,
+    InjectTiles(u32),
+    RayMiss,
+    RayMissTaps(u32),
+    ProbeRequests,
+    ProbeGridUpdate,
+    ProbeGeometry,
+    ProbeMaterial(ProbeMaterialTrace),
+    PrimaryTraversal(u32),
+    PrimaryAuxiliary(u32),
+    PrimaryWinding(u32),
+    SpatialFilter([u32; 2]),
+    ReflectionBudget([u32; 2]),
+    TemporalHistory([u32; 2]),
+    TaaHistory([u32; 2]),
+}
+
+/// Material resolver variants selected by the Metal pipeline's shader identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeMaterialTrace {
+    Standard,
+    Dirt,
+    TwoLayer,
+    StandardHits,
+}
+
+/// The PPPC checkerboard diagnostics to record for a requested dispatch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PppcTrace {
+    #[default]
+    Off,
+    Resampling,
+    Mask,
+}
+
 /// `RootType::Other` code of a user-data dword the host fills at a dispatch
 /// whose counts are threads, not groups (the console's `DispatchX` with its
 /// thread-dimensions flag, 0x20): the dispatch's thread count in dimension
@@ -718,11 +777,6 @@ pub const USER_DISPATCH_THREADS: u32 = 0x106;
 /// only by translations made with [`Options::frame_seconds_at`], in place
 /// of the title's dword there.
 pub const USER_FRAME_SECONDS: u32 = 0x107;
-/// `RootType::Other` code of two user-data dwords the host fills with the
-/// D3D12.X `OMSetSampleMaskX` (0x470) 64-bit 2x2 quad sample mask (`dword`
-/// 0 = low 32 bits, `dword` 1 = high 32 bits): read only by pixel shader
-/// translations made with [`Options::sample_mask_x`].
-pub const USER_SAMPLE_MASK_X: u32 = 0x108;
 
 /// One dword of user data and the root parameter that fills it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -932,6 +986,26 @@ pub struct Options {
     /// where the next page is another copy's: 0. The shader cache keys on
     /// it. Mac.
     pub cross_page_reads: bool,
+    /// Native Metal reports and refreshes read-only title pages through a
+    /// separate bitmap in the title-memory write-mark buffer.
+    pub metal_read_feedback: bool,
+    /// Limit read feedback to BVH node loads. All shaders still respect Metal page permissions.
+    pub metal_bvh_read_feedback_only: bool,
+    /// Use control-flow liveness to discard unused scalar inputs at wave32
+    /// compute mask joins. Metal experiment.
+    pub wave32_mask_joins: bool,
+    /// Keep a 32-thread wave32 compute group converged while emulating EXEC.
+    pub wave32_lockstep: bool,
+    /// Record bindless comparison samples and adaptive decisions from selected checkerboard groups.
+    pub shadow_sample_trace: bool,
+    /// Record the PPPC checkerboard depth test or the earlier mask decisions.
+    pub pppc_trace: PppcTrace,
+    /// Record screen-probe lighting inputs and outputs on Metal.
+    pub gather_store_trace: Option<GatherStoreTrace>,
+    /// Keep empty PPPC waves present for the depth-range exchange on Metal.
+    pub pppc_wave64: bool,
+    /// Resolve scalar copies and restored SGPRs when opening PPPC EXEC skips.
+    pub pppc_scalar_origins: bool,
     /// The dword at this byte of a constant buffer in a descriptor table,
     /// read by a scalar buffer load at a constant offset, is the host's
     /// frame time instead: user data [`USER_FRAME_SECONDS`]
@@ -1030,11 +1104,6 @@ pub struct Options {
     /// [`VIEW_READS_VERIFY`], so the host can count reads it did not work
     /// out. The shader cache keys on it.
     pub read_marks_verify: bool,
-    /// Pixel shaders discard pixels whose 16-bit lane of the per-draw 64-bit
-    /// `OMSetSampleMaskX` (0x470) 2x2 quad mask (`USER_SAMPLE_MASK_X`) is 0
-    /// (for dithered LOD fades). Compiled lazily only for pipelines drawn with
-    /// non-full masks so opaque Early-Z stays intact. The shader cache keys on it.
-    pub sample_mask_x: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1162,13 +1231,11 @@ struct Prepared<'a> {
 }
 
 fn prepare(container: &[u8]) -> Result<Prepared<'_>, ShaderError> {
-    prepare_for(container, false)
+    prepare_for(container, Options::default())
 }
 
-/// [`prepare`]; `thread_counts`: a compute program is structured with EXEC
-/// on entry the lanes a dispatch counted in threads launches
-/// ([`Options::thread_counts`]).
-fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, ShaderError> {
+/// [`prepare`] with the requested control-flow options.
+fn prepare_for(container: &[u8], options: Options) -> Result<Prepared<'_>, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
@@ -1188,14 +1255,21 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
         })?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
-    if thread_counts && native.stage == HwStage::Cs {
+    let mut code = native.patched_code();
+    if options.pppc_wave64 {
+        pppc::keep_empty_waves(&native, options, &mut code)?;
+    }
+    let (mut p, mut st) = crate::range::build(&code, native.wave64, native.vgprs)?;
+    if options.thread_counts && native.stage == HwStage::Cs {
         p.thread_counts = true;
         st = structure::structure(&p);
     }
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
+    if options.pppc_wave64 {
+        pppc::verify(&p, &st)?;
+    }
     Ok(Prepared {
         c,
         native,
@@ -1249,7 +1323,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
-    let prep = prepare_for(container, options.thread_counts)?;
+    let prep = prepare_for(container, options)?;
     emit_pruned(
         &EmitInput {
             c: &prep.c,
@@ -1582,6 +1656,12 @@ fn emit_form_with(
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
             cross_page_reads: options.cross_page_reads,
+            metal_read_feedback: options.metal_read_feedback,
+            metal_bvh_read_feedback_only: options.metal_bvh_read_feedback_only,
+            wave32_mask_joins: options.wave32_mask_joins,
+            shadow_sample_trace: options.shadow_sample_trace,
+            pppc_trace: options.pppc_trace,
+            gather_store_trace: options.gather_store_trace,
             frame_seconds_at: options.frame_seconds_at,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,
@@ -1595,7 +1675,6 @@ fn emit_form_with(
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
-            sample_mask_x: options.sample_mask_x,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {
@@ -4288,72 +4367,6 @@ mod tests {
                 assert_eq!(drawn(&soft), half, "{label}: the discard");
                 assert_eq!(soft, hard, "{label}");
             }
-        }
-    }
-
-    #[test]
-    fn sample_mask_x_emits_quad_discard_and_user_data() {
-        let words = [
-            0x7E00_02F2u32, // v_mov_b32 v0, 1.0
-            0xF800_180F,
-            0x0000_0000, // exp mrt0, v0, v0, v0, v0 done vm
-            0xBF81_0000, // s_endpgm
-        ];
-        // Test both with SV_Position already in ISG1 and with empty ISG1.
-        for (label, isg1) in [
-            ("with SV_Position", rows(&[("SV_Position", 3, false)], true)),
-            ("without SV_Position", rows(&[], true)),
-        ] {
-            let osg1 = rows(&[("SV_Target", 16, false)], false);
-            let native = super::NativeProgram {
-                stage: super::HwStage::Ps,
-                wave64: false,
-                vgprs: 8,
-                layout: vec![],
-                used: vec![],
-                io: crate::native::StageIo::Ps {
-                    inputs: vec![],
-                    input_addr: 0,
-                    db_shader_control: 0,
-                    patches: vec![],
-                },
-                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-            };
-            let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
-            let c = Container::parse(&bytes).unwrap();
-            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
-            let st = structure::structure(&p).unwrap();
-            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
-            let io = io::raise(&p, &native).unwrap();
-            let off = emit_with(&c, &native, &p, &st, &io, &res, Options::default())
-                .unwrap_or_else(|e| panic!("{label} off: {e}"));
-            assert!(
-                !off.user_data.iter().any(|u| u.root == RootType::Other(USER_SAMPLE_MASK_X)),
-                "{label}: default translation must not request USER_SAMPLE_MASK_X"
-            );
-            let on = emit_with(
-                &c,
-                &native,
-                &p,
-                &st,
-                &io,
-                &res,
-                Options { sample_mask_x: true, ..Options::default() },
-            )
-            .unwrap_or_else(|e| panic!("{label} on: {e}"));
-            let lo = on.user_data.iter().find(|u| u.root == RootType::Other(USER_SAMPLE_MASK_X) && u.dword == 0);
-            let hi = on.user_data.iter().find(|u| u.root == RootType::Other(USER_SAMPLE_MASK_X) && u.dword == 1);
-            assert!(lo.is_some() && hi.is_some(), "{label}: missing USER_SAMPLE_MASK_X dwords: {:?}", on.user_data);
-            assert_eq!(hi.unwrap().index, lo.unwrap().index + 1, "{label}: hi dword should follow lo dword");
-            assert!(on.user_data_dwords() >= hi.unwrap().index + 1);
-            assert!(on.dxil.len() > off.dxil.len(), "{label}: masked DXIL should include discard prologue");
-            let parsed = Container::parse(&on.dxil).expect("valid DXBC container");
-            assert!(parsed.part(FourCC::DXIL).is_some(), "{label}: missing DXIL chunk");
-            let isg = parsed.part(FourCC::ISG1).expect("ISG1 chunk").data;
-            assert!(
-                isg.windows(b"SV_Position".len()).any(|w| w == b"SV_Position"),
-                "{label}: expected SV_Position in masked PS ISG1"
-            );
         }
     }
 }

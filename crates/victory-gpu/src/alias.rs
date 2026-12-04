@@ -847,6 +847,14 @@ pub(crate) fn physical_on() -> bool {
 /// one shared `MTLBuffer` per physical section, with mapped title views
 /// remapped directly onto it via `mach_vm_remap` instead of wrapping each
 /// 64 KiB view separately.
+///
+/// `victory_hle`'s `XMemAllocatePhysicalPages` gives each section at most
+/// [`SECTION_PIECES`] pages ([`section_pages`]), so one section is one buffer
+/// of a few MiB. That is what lets the GPU's residency set hold a section
+/// apart from the others: a heap's suballocations share the heap's residency,
+/// so a section must be a buffer of its own, and a section of ~100 MiB would
+/// stay resident as a whole as soon as one page of it was named in a page
+/// table (`VICTORY_METAL_WRAP_BUDGET_MB`, `crate::metal_residency`).
 pub struct MetalPhysicalHeap {
     handle: crate::metal::Handle,
     gpu: u64,
@@ -854,14 +862,35 @@ pub struct MetalPhysicalHeap {
     len: usize,
 }
 
+/// The largest a physical section may be: 32 MiB (512 pages of 64 KiB).
+/// Larger sections let contiguous multi-view buffers stay within a single
+/// backing `MTLBuffer` (`same_section == true` virtual spans), eliminating
+/// hundreds of duplicate `newBufferWithBytesNoCopy` owned spans and
+/// `[MTLResidencySet commit]` stalls.
+pub const SECTION_PIECES: usize = 32 << 20;
+
+/// The pages `XMemAllocatePhysicalPages` gives one section on Metal.
+pub fn section_pages() -> usize {
+    SECTION_PIECES >> 16
+}
+
 impl MetalPhysicalHeap {
     /// Allocates a zeroed, resident shared Metal buffer of `len` bytes
-    /// (64 KiB aligned).
+    /// (64 KiB aligned), of its own rather than from a pooled heap.
     pub fn new(len: usize) -> Option<Self> {
         if len == 0 || !len.is_multiple_of(PAGE) {
             return None;
         }
-        let buf = crate::metal::metal()?.new_buffer(len)?;
+        let pool = std::env::var("VICTORY_METAL_POOL_SECTIONS")
+            .ok()
+            .as_deref()
+            .map_or(true, |v| v.trim() != "0");
+        let m = crate::metal::metal()?;
+        let buf = if pool { m.new_buffer(len)? } else { m.new_buffer_exclusive(len)? };
+        if !pool {
+            // Exclusive sections are residency allocations of their own.
+            crate::metal_residency::register(buf.handle, len as u64);
+        }
         Some(Self {
             handle: buf.handle,
             gpu: buf.gpu,

@@ -20,10 +20,13 @@ cc="$2"
 mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
 so="$out/x86_64-unix/victory_metal.so"
 dll="$out/x86_64-windows/victory_metal.dll"
+so_tmp="$so.tmp.$$"
+dll_tmpdir=$(mktemp -d); dll_tmp="$dll_tmpdir/victory_metal.dll"
+trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
-    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/victory_metal.so -o "$so" \
-    -x objective-c - -lz -framework Metal -weak_framework MetalFX -framework QuartzCore -framework Foundation <<'OBJC'
+    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/victory_metal.so -o "$so_tmp" \
+    -x objective-c - -framework Metal -weak_framework MetalFX -framework QuartzCore -framework Foundation <<'OBJC'
 // The unix side of VIctory's Metal backend. Wine calls these entries from
 // victory.exe through ntdll's __wine_unix_call with one argument pointer, on
 // the calling thread's unix stack (1 MiB). Every argument struct holds only
@@ -48,50 +51,216 @@ dll="$out/x86_64-windows/victory_metal.dll"
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <sys/sysctl.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
-#include <zlib.h>
 
 typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 20
+#define ABI 23
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLSharedEvent> event;
-// Every resource is untracked, so Metal orders nothing by itself: by default
-// every encoder waits for `fence` when it starts and updates it when it ends.
-// With `VICTORY_METAL_CONCURRENT=1`, intra-CB encoders in the same barrier
-// epoch overlap concurrently using ping-pong banks of `CONC_FENCE_N` fences,
-// synchronizing only on `K_BARRIER`, overlapping resource/subresource writes,
-// internal scratch handoffs, and CB boundaries (`fence`).
+// Every resource is untracked, so Metal orders nothing by itself: every
+// encoder waits for this fence when it starts and updates it when it ends,
+// which keeps all work on the queue in order (to be relaxed later).
 static id<MTLFence> fence;
-#define CONC_FENCE_N 8
-static id<MTLFence> conc_fences[2][CONC_FENCE_N];
-static id<MTLResidencySet> residency;
+#define RES_SHARDS 32
+static id<MTLResidencySet> res_shards[RES_SHARDS];
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
-static int residency_dirty;
-static int small_heaps;
-static int heap_stats;
-// Metal IR (converted MTLLibrary + reflection) and MTLBinaryArchive disk cache.
+// Sharded residency sets: shard 0 holds pooled MTLHeaps (rarely modified after
+// boot); shards 1..RES_SHARDS-1 hold individual MTLBuffers/MTLTextures using an
+// active bucket so a single new span commits only a tiny <=64-allocation shard
+// instead of re-validating 2,500+ allocations (~50 ms) in the kernel.
+static NSMutableDictionary<NSValue *, NSNumber *> *residency_members;
+static NSMutableSet *shard_pending_add[RES_SHARDS];
+static NSMutableSet *shard_pending_remove[RES_SHARDS];
+static int shard_added[RES_SHARDS];
+static u64 shard_removed[RES_SHARDS];
+static u64 shard_ops[RES_SHARDS];
+static u64 shard_count[RES_SHARDS];
+static int active_buf_shard = 1;
+static int residency_added;
+static u64 residency_removed;
+static u64 residency_kept_off;   // removals of allocations the set did not hold
+static u64 residency_commits;
+static u64 residency_ops;
+// What the set holds, by kind (bytes and allocations), so the frame line can
+// say what is in it beside the wraps the budget moves: the texture copies'
+// heaps (whole heaps, however little of them is used), textures of their own,
+// buffers of their own. Kept at add and remove, where the object is alive and
+// its kind is known.
+static u64 residency_heap_bytes, residency_tex_bytes, residency_buf_bytes;
+static u64 residency_heaps, residency_textures, residency_buffers;
+static NSMutableSet *residency_heap_set;
+// Allocations explicitly removed from the residency set via `resident_call`
+// (`on=0`) that are still alive on the device (and therefore count toward
+// `outside_mib` until re-added or released).
+static NSMutableDictionary<NSValue *, NSNumber *> *residency_evicted;
+static u64 residency_evicted_bytes;
+static const u64 RESIDENCY_BATCH = 512;
+/// Allocations the set may hold: past this, the backend asks for less rather
+/// than grow it (the kernel's accounting of one set was where a 12,146
+/// allocation set panicked).
+static const u64 RESIDENCY_MAX_ALLOCATIONS = 8192;
+// Metal IR (converted MTLLibrary + reflection) and sharded MTLBinaryArchive cache.
+// `read_archives` is swapped under `archive_read_lock` only when a shard is opened
+// on demand (see `load_archive_shard`), so all pipeline worker threads look up
+// cached binaries in parallel. Cache misses compile and return immediately, then
+// record asynchronously into a small <=32 MiB delta shard on a background serial
+// queue (never blocking lookups or stalling on huge saves).
+//
+// A small Mac opens one shard at init and the others as its compiles miss
+// (`VICTORY_METAL_ARCHIVE_SHARDS`), and keeps fewer converted programs in memory
+// (`VICTORY_METAL_IR_CACHE_ENTRIES`): the converted libraries and their
+// reflection are the pipeline state that stays in RAM with the title's shaders.
 static NSString *ir_cache_dir;
-static NSString *archive_path;
+static NSString *archive_root;
+static NSString *write_archive_path;
 static NSMutableDictionary<NSString *, NSArray *> *ir_cache;
+static NSMutableArray<NSString *> *ir_order;
 static os_unfair_lock ir_cache_lock = OS_UNFAIR_LOCK_INIT;
-static id<MTLBinaryArchive> binary_archive;
-static pthread_rwlock_t archive_lock = PTHREAD_RWLOCK_INITIALIZER;
+static u64 ir_cache_max;
+static NSArray<id<MTLBinaryArchive>> *read_archives;
+static os_unfair_lock archive_read_lock = OS_UNFAIR_LOCK_INIT;
+static id<MTLBinaryArchive> write_archive;
+static int write_archive_loaded;
+static int write_shard_idx;
 static dispatch_queue_t archive_save_queue;
-static _Atomic u64 archive_dirty_count, archive_save_scheduled;
+static _Atomic u64 archive_dirty_count, archive_save_scheduled, archive_pending;
+static _Atomic u64 archive_hits, archive_misses, archive_grown;
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
+
+static const u64 ARCHIVE_SHARD_MAX_BYTES = 32ull << 20;
+/// A constant expression, so the shard tables below are plain arrays.
+enum { LEGACY_LAST_SHARD = 31, EXTENDED_LAST_SHARD = 99 };
+static int archive_last_shard = LEGACY_LAST_SHARD;
+static int extended_writer_lock = -1;
+/// Shards found on disk at init, whether each was opened, and how many to open
+/// at init (0: all of them, as before).
+static unsigned char archive_present[EXTENDED_LAST_SHARD + 1];
+static unsigned char archive_open[EXTENDED_LAST_SHARD + 1];
+static int archive_shards;
+static int archive_eager;
+static int archive_limited;
+
+static NSString *archive_shard_path(int idx)
+{
+    if (!archive_root) return nil;
+    if (idx <= 0) return [archive_root stringByAppendingPathComponent:@"pipelines.metallib"];
+    return [archive_root stringByAppendingPathComponent:[NSString stringWithFormat:@"pipelines-%02d.metallib", idx]];
+}
+
+static u64 file_size_bytes(NSString *path)
+{
+    if (!path) return 0;
+    struct stat st;
+    return (stat(path.UTF8String, &st) == 0 && st.st_size > 0) ? (u64)st.st_size : 0;
+}
+
+/// The Mac's memory. The driver's working set on this M3 Pro (18 GB) is 13.3 GiB
+/// for a title that commits more than that, so what the backend keeps in memory
+/// of its own has to be smaller there than on a large Mac; the PE side cannot
+/// ask (it runs under Wine and Rosetta), so the memory is read here.
+static u64 physical_memory_bytes(void)
+{
+    static u64 bytes;
+    if (!bytes) bytes = (u64)[[NSProcessInfo processInfo] physicalMemory];
+    return bytes;
+}
+
+/// A switch's value, `fallback` when unset, empty or not a number.
+static u64 env_u64(const char *name, u64 fallback)
+{
+    const char *v = getenv(name);
+    if (!v || !v[0]) return fallback;
+    char *end = NULL;
+    unsigned long long n = strtoull(v, &end, 10);
+    return end == v ? fallback : (u64)n;
+}
+
+/// Whether this is a small Mac (under 32 GB): the switches below default on only
+/// there, and leave the backend as it was on a large one.
+static int small_mac(void)
+{
+    static int small = -1;
+    if (small < 0) small = physical_memory_bytes() != 0 && physical_memory_bytes() < (32ull << 30);
+    return small;
+}
+
+/// Opens archive shard `idx` and adds it to what lookups see; whether it opened.
+static int load_archive_shard(int idx)
+{
+    NSString *p = archive_shard_path(idx);
+    if (!p || !archive_present[idx] || archive_open[idx]) return 0;
+    MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+    bd.url = [NSURL fileURLWithPath:p];
+    NSError *err = nil;
+    id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:bd error:&err];
+    if (!a) {
+        fprintf(stderr, "victory_metal: binary archive %s reload failed (%s), skipping\n",
+                p.lastPathComponent.UTF8String ?: "?", err.localizedDescription.UTF8String ?: "?");
+        return 0;
+    }
+    os_unfair_lock_lock(&archive_read_lock);
+    NSMutableArray<id<MTLBinaryArchive>> *m = [read_archives mutableCopy] ?: [NSMutableArray new];
+    [m addObject:a];
+    read_archives = [m copy];
+    archive_open[idx] = 1;
+    os_unfair_lock_unlock(&archive_read_lock);
+    return 1;
+}
+
+/// The archives lookups use (0: not loaded). Read under the lock, since a shard
+/// may be opened on demand by another worker thread's miss.
+static NSArray<id<MTLBinaryArchive>> *archives_for_lookup(void)
+{
+    os_unfair_lock_lock(&archive_read_lock);
+    NSArray<id<MTLBinaryArchive>> *a = read_archives;
+    os_unfair_lock_unlock(&archive_read_lock);
+    return a;
+}
+
+/// Opens the next shard not open yet: one more gets looked in, once its miss
+/// says the shards in memory do not hold the pipeline. Returns whether one opened.
+static int grow_archives(void)
+{
+    if (!archive_limited) return 0;
+    // One worker opens the next shard; the others' misses look again after it.
+    static os_unfair_lock grow_lock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&grow_lock);
+    for (int idx = 0; idx <= archive_last_shard; idx++) {
+        if (load_archive_shard(idx)) {
+            atomic_fetch_add(&archive_grown, 1);
+            os_unfair_lock_unlock(&grow_lock);
+            return 1;
+        }
+    }
+    os_unfair_lock_unlock(&grow_lock);
+    return 0;
+}
 
 static void init_cache(void)
 {
     for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
     ir_cache = [NSMutableDictionary new];
+    ir_order = [NSMutableArray new];
+    // Converted programs kept in memory (`VICTORY_METAL_IR_CACHE_ENTRIES`): each
+    // holds its MTLLibrary and the converter's reflection, about 0.2 MiB by the
+    // 81 shaders of the first run on this Mac. The cache was emptied wholesale at
+    // 512 entries; now the oldest half goes instead, and a small Mac keeps 96.
+    // 0: no cap.
+    ir_cache_max = env_u64("VICTORY_METAL_IR_CACHE_ENTRIES", small_mac() ? 96 : 512);
+    // Archive shards opened at init (`VICTORY_METAL_ARCHIVE_SHARDS`): the rest are
+    // opened on demand, one at a time, as compiles miss. 0: every shard, as before.
+    archive_eager = (int)env_u64("VICTORY_METAL_ARCHIVE_SHARDS", small_mac() ? 1 : 0);
     if (getenv("VICTORY_METAL_NO_CACHE")) return;
     const char *raw = getenv("VICTORY_METAL_CACHE");
     if (!raw || !raw[0]) raw = getenv("VICTORY_CACHE_DIR");
@@ -107,62 +276,177 @@ static void init_cache(void)
     NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d", gpu_family];
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
-    archive_path = [root stringByAppendingPathComponent:@"pipelines.metallib"];
+    archive_root = root;
     NSError *err = nil;
     if (![[NSFileManager defaultManager] createDirectoryAtPath:ir_cache_dir withIntermediateDirectories:YES attributes:nil error:&err]) {
         ir_cache_dir = nil;
-        archive_path = nil;
+        archive_root = nil;
         return;
     }
-    archive_save_queue = dispatch_queue_create("victory.metal.archive_save", DISPATCH_QUEUE_SERIAL);
-    MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:archive_path]) {
-        bd.url = [NSURL fileURLWithPath:archive_path];
-        binary_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
-        if (!binary_archive) {
-            fprintf(stderr, "victory_metal: binary archive reload failed (%s), starting fresh\n",
-                    err.localizedDescription.UTF8String ?: "?");
-            bd.url = nil;
-            binary_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
+    dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
+    archive_save_queue = dispatch_queue_create("victory.metal.archive_save", qa);
+    read_archives = @[];
+    const char *extend = getenv("VICTORY_METAL_EXTEND_ARCHIVE");
+    if (extend && strcmp(extend, "1") == 0) archive_last_shard = EXTENDED_LAST_SHARD;
+    int last_existing = -1;
+    u64 last_size = 0;
+    for (int idx = 0; idx <= archive_last_shard; idx++) {
+        u64 sz = file_size_bytes(archive_shard_path(idx));
+        if (!sz) continue;
+        archive_present[idx] = 1;
+        archive_shards++;
+        last_existing = idx;
+        last_size = sz;
+    }
+    archive_limited = archive_eager > 0 && archive_eager < archive_shards;
+    for (int idx = 0, opened = 0; idx <= archive_last_shard && opened < (archive_limited ? archive_eager : archive_shards); idx++) {
+        if (load_archive_shard(idx)) opened++;
+    }
+    if (archive_limited) {
+        fprintf(stderr, "victory_metal: %d of %d binary archive shards opened at init, the rest on demand "
+                        "(VICTORY_METAL_ARCHIVE_SHARDS)\n", archive_eager, archive_shards);
+    }
+    // The optional writer owns only shards 32..99. Existing launchers can
+    // keep using the first 32, even while another process records additions.
+    if (archive_last_shard == EXTENDED_LAST_SHARD) {
+        NSString *lock_path = [archive_root stringByAppendingPathComponent:@"archive-extension.lock"];
+        extended_writer_lock = open(lock_path.fileSystemRepresentation, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (extended_writer_lock < 0 || flock(extended_writer_lock, LOCK_EX | LOCK_NB) != 0) {
+            if (extended_writer_lock >= 0) close(extended_writer_lock);
+            extended_writer_lock = -1;
+            return; // Read-only while another writer holds the extension.
         }
+        // Rescan while holding the lock: a preceding writer may have just exited.
+        last_existing = LEGACY_LAST_SHARD;
+        last_size = ARCHIVE_SHARD_MAX_BYTES;
+        for (int i = LEGACY_LAST_SHARD + 1; i <= archive_last_shard; i++) {
+            u64 size = file_size_bytes(archive_shard_path(i));
+            if (size) { last_existing = i; last_size = size; }
+        }
+        if (last_existing == archive_last_shard && last_size >= ARCHIVE_SHARD_MAX_BYTES) return;
+    }
+    if (last_existing < 0) {
+        write_shard_idx = 0;
+    } else if (last_size < ARCHIVE_SHARD_MAX_BYTES) {
+        write_shard_idx = last_existing;
+    } else if (last_existing < archive_last_shard) {
+        write_shard_idx = last_existing + 1;
     } else {
-        binary_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        write_shard_idx = archive_last_shard;
+    }
+    write_archive_path = archive_shard_path(write_shard_idx);
+}
+
+static void ensure_write_archive_on_queue(void)
+{
+    if (write_archive_loaded) return;
+    write_archive_loaded = 1;
+    if (!write_archive_path) return;
+    MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+    NSError *err = nil;
+    u64 sz = file_size_bytes(write_archive_path);
+    if (sz > 0 && sz < ARCHIVE_SHARD_MAX_BYTES) {
+        bd.url = [NSURL fileURLWithPath:write_archive_path];
+        write_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
+    }
+    if (!write_archive && sz && archive_last_shard == EXTENDED_LAST_SHARD) {
+        // Preserve an archive Metal could not reopen, even when partially full.
+        if (write_shard_idx == archive_last_shard) { write_archive_path = nil; return; }
+        write_archive_path = archive_shard_path(++write_shard_idx);
+    }
+    if (!write_archive) {
+        bd.url = nil;
+        write_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
     }
 }
 
-static void save_archive_now(void)
+static void save_archive_on_queue(void)
 {
-    if (!binary_archive || !archive_path) return;
+    if (!write_archive || !write_archive_path) return;
     u64 dirty = atomic_exchange(&archive_dirty_count, 0);
     if (!dirty) return;
-    NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d", archive_path, (int)getpid()];
+    NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d", write_archive_path, (int)getpid()];
     NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
     NSError *err = nil;
-    pthread_rwlock_wrlock(&archive_lock);
-    BOOL ok = [binary_archive serializeToURL:tmp_url error:&err];
-    pthread_rwlock_unlock(&archive_lock);
+    BOOL ok = [write_archive serializeToURL:tmp_url error:&err];
     if (ok) {
-        rename(tmp.UTF8String, archive_path.UTF8String);
+        if (rename(tmp.UTF8String, write_archive_path.UTF8String) != 0) {
+            unlink(tmp.UTF8String);
+            return;
+        }
+        if (archive_last_shard == EXTENDED_LAST_SHARD && write_shard_idx == archive_last_shard
+            && file_size_bytes(write_archive_path) >= ARCHIVE_SHARD_MAX_BYTES) {
+            write_archive = nil;
+            write_archive_path = nil;
+            return;
+        }
+        if (file_size_bytes(write_archive_path) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx < archive_last_shard) {
+            write_shard_idx++;
+            write_archive_path = archive_shard_path(write_shard_idx);
+            MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+            write_archive = [device newBinaryArchiveWithDescriptor:bd error:nil];
+        }
     } else {
         unlink(tmp.UTF8String);
     }
 }
 
-static void mark_archive_dirty(void)
+static void mark_archive_dirty_on_queue(void)
 {
     u64 n = atomic_fetch_add(&archive_dirty_count, 1) + 1;
     if (!archive_save_queue) return;
-    if (n >= 128 && atomic_exchange(&archive_save_scheduled, 1) == 0) {
-        dispatch_async(archive_save_queue, ^{
-            save_archive_now();
-            atomic_store(&archive_save_scheduled, 0);
-        });
-    } else if (atomic_exchange(&archive_save_scheduled, 1) == 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8LL * NSEC_PER_SEC), archive_save_queue, ^{
-            save_archive_now();
+    if (n >= 64) {
+        save_archive_on_queue();
+        return;
+    }
+    if (atomic_exchange(&archive_save_scheduled, 1) == 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15LL * NSEC_PER_SEC), archive_save_queue, ^{
+            @autoreleasepool {
+                save_archive_on_queue();
+            }
             atomic_store(&archive_save_scheduled, 0);
         });
     }
+}
+
+static int archive_write_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) on = !getenv("MTL_SHADER_VALIDATION");
+    return on && archive_save_queue != nil;
+}
+
+static void enqueue_archive_add(void (^add_fn)(id<MTLBinaryArchive>))
+{
+    if (!archive_write_enabled()) return;
+    if (atomic_fetch_add(&archive_pending, 1) >= 128) {
+        atomic_fetch_sub(&archive_pending, 1);
+        return;
+    }
+    dispatch_async(archive_save_queue, ^{
+        @autoreleasepool {
+            ensure_write_archive_on_queue();
+            if (write_archive) {
+                add_fn(write_archive);
+                mark_archive_dirty_on_queue();
+            }
+        }
+        atomic_fetch_sub(&archive_pending, 1);
+    });
+}
+
+// 20: persist every pipeline archive addition queued before this call.
+static NTSTATUS flush_archives(void *p)
+{
+    (void)p;
+    if (!archive_save_queue) return 0;
+    dispatch_sync(archive_save_queue, ^{
+        @autoreleasepool {
+            ensure_write_archive_on_queue();
+            save_archive_on_queue();
+        }
+    });
+    return 0;
 }
 // Serials are taken and committed under this lock, so they rise in the
 // queue's order.
@@ -182,817 +466,72 @@ static u64 now_ns(void)
     return mach_absolute_time() * base.numer / base.denom;
 }
 
-// ============================================================================
-// Opt-in per-pass Metal GPU profiler (`VICTORY_METAL_PROFILE`, off by default).
-//   VICTORY_METAL_PROFILE=1 / pass     : stage-boundary GPU timestamps per encoder
-//                                        (zero extra splits, faithful to real timing)
-//   VICTORY_METAL_PROFILE=2 / dispatch : splits compute encoders on pipeline/pass
-//                                        switches to isolate every compute shader
-//   VICTORY_METAL_PROFILE_SECS=<float> : report interval in seconds (default 5.0)
-// ============================================================================
-enum {
-    PROF_RENDER = 0,
-    PROF_COMPUTE = 1,
-    PROF_BLIT = 2,
-    PROF_AMBIENT = 3,
-    PROF_CLAMP = 4,
-    PROF_CLEAR_UAV = 5,
-    PROF_SYNC_DEPTH = 6,
-    PROF_EXPAND_RECTS = 7,
-    PROF_PRESENT = 8,
-    PROF_KIND_COUNT = 9,
+// Opt-in GPU stream profiler (`VICTORY_METAL_STATS=1`): summarizes per-frame
+// Metal encoder/draw/dispatch/barrier/residency counts every ~5 s on stderr.
+static int metal_stats = -1;
+struct stream_stats {
+    u64 frames, cbs, words, tlab_bytes;
+    u64 compute_enc, render_enc, blit_enc;
+    u64 dispatches, draws, mesh_draws;
+    u64 ind_c_batches, ind_c_calls, ind_r_batches, ind_r_calls;
+    u64 barriers_c, barriers_r, ambient, sync_depth, clear_uav, res_commits;
+    u64 t_lock_ns, t_scratch_ns, t_enc_ns, t_res_ns, t_com_ns;
+    u64 last_report_ns;
 };
+static struct stream_stats gstats;
 
-static const char *const PROF_KIND_NAME[PROF_KIND_COUNT] = {
-    "render", "compute", "blit", "ambient", "clamp",
-    "clear_uav", "sync_depth", "expand_rects", "present",
-};
-
-#define PROF_SB_POOL 32
-// Apple Silicon caps MTLCounterSampleBuffer at 32,768 bytes (4,096 x 8-byte timestamps).
-#define PROF_MAX_SAMPLES 4096
-#define PROF_LABEL_CAP 32768
-#define PROF_ENTRY_CAP 4096
-#define PROF_FRAME_RING 256
-#define PROF_FRAME_SAMPLES 512
-
-static int prof_mode;                  // 0=off, 1=pass, 2=dispatch
-static u64 prof_report_ns = 5000000000ull;
-static id<MTLCounterSet> prof_ts_set;
-static int prof_stage_sampling;
-static MTLTimestamp prof_cal_cpu0, prof_cal_gpu0;
-static double prof_ts_scale = 1.0;
-static int prof_ts_calibrated;
-
-// Pipeline handle -> short label ("cs:<hash>", "ms:<hash>+ps:<hash>", ...).
-struct prof_label_slot { u64 handle; char label[48]; };
-static struct prof_label_slot *prof_labels;
-static uint32_t prof_label_used, prof_label_tomb;
-static os_unfair_lock prof_label_lock = OS_UNFAIR_LOCK_INIT;
-
-static u64 prof_fnv1a(const uint8_t *p, size_t len)
+static int stats_enabled(void)
 {
-    u64 h = 0xcbf29ce484222325ull;
-    for (size_t i = 0; i < len; i++) { h ^= p[i]; h *= 0x100000001b3ull; }
-    return h;
-}
-
-static u64 prof_hash_u64(u64 x)
-{
-    x ^= x >> 33; x *= 0xff51afd7ed558ccdull;
-    x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull;
-    return x ^ (x >> 33);
-}
-
-static void prof_label_rehash_locked(void)
-{
-    struct prof_label_slot *fresh = calloc(PROF_LABEL_CAP, sizeof(*fresh));
-    if (!fresh) return;
-    uint32_t live = 0;
-    for (uint32_t i = 0; i < PROF_LABEL_CAP; i++) {
-        u64 h = prof_labels[i].handle;
-        if (h <= 1) continue;
-        uint32_t idx = (uint32_t)(prof_hash_u64(h) & (PROF_LABEL_CAP - 1));
-        while (fresh[idx].handle != 0) idx = (idx + 1) & (PROF_LABEL_CAP - 1);
-        fresh[idx] = prof_labels[i];
-        live++;
+    if (metal_stats < 0) {
+        const char *v = getenv("VICTORY_METAL_STATS");
+        metal_stats = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
     }
-    free(prof_labels);
-    prof_labels = fresh;
-    prof_label_used = live;
-    prof_label_tomb = 0;
+    return metal_stats;
 }
 
-static void prof_label_put(u64 handle, const char *label, const char *fallback_prefix, const void *dxil, size_t dxil_len)
+static void stats_maybe_report_locked(void)
 {
-    if (!prof_mode || !prof_labels || handle <= 1) return;
-    char buf[48];
-    if (label && label[0]) {
-        strncpy(buf, label, sizeof(buf) - 1);
-        buf[sizeof(buf) - 1] = 0;
-    } else if (dxil && dxil_len) {
-        snprintf(buf, sizeof(buf), "%s:%016llx", fallback_prefix, prof_fnv1a((const uint8_t *)dxil, dxil_len));
-    } else {
-        snprintf(buf, sizeof(buf), "%s:%llx", fallback_prefix, handle);
-    }
-    os_unfair_lock_lock(&prof_label_lock);
-    if (prof_label_tomb > PROF_LABEL_CAP / 4) prof_label_rehash_locked();
-    if (prof_label_used + prof_label_tomb < (PROF_LABEL_CAP * 3) / 4) {
-        uint32_t idx = (uint32_t)(prof_hash_u64(handle) & (PROF_LABEL_CAP - 1));
-        uint32_t first_tomb = UINT32_MAX;
-        for (uint32_t n = 0; n < PROF_LABEL_CAP; n++) {
-            u64 cur = prof_labels[idx].handle;
-            if (cur == handle) {
-                memcpy(prof_labels[idx].label, buf, sizeof(buf));
-                os_unfair_lock_unlock(&prof_label_lock);
-                return;
-            }
-            if (cur == 0) {
-                uint32_t dst = (first_tomb != UINT32_MAX) ? first_tomb : idx;
-                if (first_tomb != UINT32_MAX && prof_label_tomb > 0) prof_label_tomb--;
-                prof_labels[dst].handle = handle;
-                memcpy(prof_labels[dst].label, buf, sizeof(buf));
-                prof_label_used++;
-                os_unfair_lock_unlock(&prof_label_lock);
-                return;
-            }
-            if (cur == 1 && first_tomb == UINT32_MAX) first_tomb = idx;
-            idx = (idx + 1) & (PROF_LABEL_CAP - 1);
-        }
-    }
-    os_unfair_lock_unlock(&prof_label_lock);
-}
-
-static void prof_label_del(u64 handle)
-{
-    if (!prof_mode || !prof_labels || handle <= 1) return;
-    os_unfair_lock_lock(&prof_label_lock);
-    uint32_t idx = (uint32_t)(prof_hash_u64(handle) & (PROF_LABEL_CAP - 1));
-    for (uint32_t n = 0; n < PROF_LABEL_CAP; n++) {
-        u64 cur = prof_labels[idx].handle;
-        if (cur == 0) break;
-        if (cur == handle) {
-            prof_labels[idx].handle = 1;
-            if (prof_label_used > 0) prof_label_used--;
-            prof_label_tomb++;
-            break;
-        }
-        idx = (idx + 1) & (PROF_LABEL_CAP - 1);
-    }
-    os_unfair_lock_unlock(&prof_label_lock);
-}
-
-static void prof_label_get(u64 handle, char *out, size_t cap)
-{
-    if (!cap) return;
-    if (prof_labels && handle > 1) {
-        os_unfair_lock_lock(&prof_label_lock);
-        uint32_t idx = (uint32_t)(prof_hash_u64(handle) & (PROF_LABEL_CAP - 1));
-        for (uint32_t n = 0; n < PROF_LABEL_CAP; n++) {
-            u64 cur = prof_labels[idx].handle;
-            if (cur == 0) break;
-            if (cur == handle) {
-                strncpy(out, prof_labels[idx].label, cap - 1);
-                out[cap - 1] = 0;
-                os_unfair_lock_unlock(&prof_label_lock);
-                return;
-            }
-            idx = (idx + 1) & (PROF_LABEL_CAP - 1);
-        }
-        os_unfair_lock_unlock(&prof_label_lock);
-    }
-    snprintf(out, cap, "pipe:%llx", handle);
-}
-
-// Counter sample buffer pool (protected by submit_lock on acquire; released atomically
-// at the end of completedHandler after resolveCounterRange: finishes).
-static __strong id<MTLCounterSampleBuffer> prof_sb_ring[PROF_SB_POOL];
-static _Atomic int prof_sb_busy[PROF_SB_POOL];
-
-static id<MTLCounterSampleBuffer> prof_acquire_sb(int *out_slot)
-{
-    *out_slot = -1;
-    if (!prof_stage_sampling || !prof_ts_set) return nil;
-    for (int i = 0; i < PROF_SB_POOL; i++) {
-        if (atomic_load_explicit(&prof_sb_busy[i], memory_order_acquire) == 0) {
-            if (!prof_sb_ring[i]) {
-                MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
-                d.counterSet = prof_ts_set;
-                d.storageMode = MTLStorageModeShared;
-                d.sampleCount = PROF_MAX_SAMPLES;
-                d.label = @"victory.prof";
-                NSError *err = nil;
-                prof_sb_ring[i] = [device newCounterSampleBufferWithDescriptor:d error:&err];
-                if (!prof_sb_ring[i]) {
-                    static _Atomic u64 sb_err_said;
-                    if (atomic_fetch_add(&sb_err_said, 1) < 2)
-                        fprintf(stderr, "victory_metal: counter sample buffer failed: %s\n",
-                                err.localizedDescription.UTF8String ?: "?");
-                    return nil;
-                }
-            }
-            atomic_store_explicit(&prof_sb_busy[i], 1, memory_order_release);
-            *out_slot = i;
-            return prof_sb_ring[i];
-        }
-    }
-    MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
-    d.counterSet = prof_ts_set;
-    d.storageMode = MTLStorageModeShared;
-    d.sampleCount = PROF_MAX_SAMPLES;
-    return [device newCounterSampleBufferWithDescriptor:d error:nil];
-}
-
-static void prof_release_sb(int slot)
-{
-    if (slot >= 0 && slot < PROF_SB_POOL)
-        atomic_store_explicit(&prof_sb_busy[slot], 0, memory_order_release);
-}
-
-struct prof_pass {
-    int kind;
-    int32_t s0, s1, s2, s3;
-    u64 ops;
-    char key[64];
-};
-
-struct prof_cb {
-    u64 frame_id;
-    int is_present;
-    int sb_slot;
-    uint32_t sample_count, count, cap, overflow;
-    struct prof_pass *passes;
-};
-
-static struct prof_cb *prof_cb_new(u64 frame_id, int is_present, int sb_slot)
-{
-    struct prof_cb *cb = calloc(1, sizeof(*cb));
-    if (!cb) return NULL;
-    cb->frame_id = frame_id;
-    cb->is_present = is_present;
-    cb->sb_slot = sb_slot;
-    cb->cap = is_present ? 2 : 64;
-    cb->passes = malloc(cb->cap * sizeof(*cb->passes));
-    if (!cb->passes) { free(cb); return NULL; }
-    return cb;
-}
-
-static void prof_cb_free(struct prof_cb *cb)
-{
-    if (!cb) return;
-    free(cb->passes);
-    free(cb);
-}
-
-static void prof_cb_push(struct prof_cb *cb, int kind, int32_t s0, int32_t s1, int32_t s2, int32_t s3, u64 ops, const char *key)
-{
-    if (!cb) return;
-    if (cb->count >= cb->cap) {
-        uint32_t ncap = cb->cap * 2;
-        struct prof_pass *np = realloc(cb->passes, ncap * sizeof(*np));
-        if (!np) return;
-        cb->passes = np;
-        cb->cap = ncap;
-    }
-    struct prof_pass *e = &cb->passes[cb->count++];
-    e->kind = kind;
-    e->s0 = s0; e->s1 = s1; e->s2 = s2; e->s3 = s3;
-    e->ops = ops;
-    strncpy(e->key, key ? key : "?", sizeof(e->key) - 1);
-    e->key[sizeof(e->key) - 1] = 0;
-}
-
-// Per-CB active encoder trackers (used only when prof_active != 0).
-struct prof_compute_trk {
-    int active, kind;
-    u64 first_pipe, last_pipe;
-    uint32_t distinct_pipes;
-    int32_t s0, s1;
-    u64 ops;
-    char tag[48];
-};
-
-struct prof_blit_trk {
-    int active, kind;
-    uint32_t mask;
-    int32_t s0, s1;
-    u64 ops;
-};
-
-struct prof_render_trk {
-    int active;
-    u64 w, h;
-    int32_t s0, s1, s2, s3;
-    u64 ops;
-    uint32_t n_pipes;
-    u64 pipe_h[16];
-    u64 pipe_d[16];
-};
-
-static void prof_note_compute_trk(struct prof_compute_trk *t, int kind, u64 pipe, const char *tag)
-{
-    if (!t->active) return;
-    if (t->ops == 0) {
-        t->kind = kind;
-        t->first_pipe = pipe;
-        t->last_pipe = pipe;
-        t->distinct_pipes = 1;
-        if (tag && tag[0]) { strncpy(t->tag, tag, sizeof(t->tag) - 1); t->tag[sizeof(t->tag) - 1] = 0; }
-        else t->tag[0] = 0;
-    } else if (kind != t->kind || pipe != t->last_pipe || (tag && tag[0] && strcmp(t->tag, tag) != 0)) {
-        t->last_pipe = pipe;
-        t->distinct_pipes++;
-    }
-    t->ops++;
-}
-
-static void prof_finish_compute_trk(struct prof_cb *cb, struct prof_compute_trk *t)
-{
-    if (!t->active) return;
-    char key[64];
-    if (t->ops == 0) {
-        snprintf(key, sizeof(key), "compute:empty");
-    } else if (t->tag[0]) {
-        if (t->distinct_pipes > 1) snprintf(key, sizeof(key), "%.44s (+%u)", t->tag, t->distinct_pipes - 1);
-        else snprintf(key, sizeof(key), "%s", t->tag);
-    } else {
-        char plab[48];
-        prof_label_get(t->first_pipe, plab, sizeof(plab));
-        if (t->distinct_pipes > 1) snprintf(key, sizeof(key), "%.44s (+%u)", plab, t->distinct_pipes - 1);
-        else snprintf(key, sizeof(key), "%s", plab);
-    }
-    prof_cb_push(cb, t->ops ? t->kind : PROF_COMPUTE, t->s0, t->s1, -1, -1, t->ops, key);
-    memset(t, 0, sizeof(*t));
-}
-
-static void prof_note_blit_trk(struct prof_blit_trk *t, int kind, uint32_t bit)
-{
-    if (!t->active) return;
-    if (t->ops == 0) t->kind = kind;
-    else if (t->kind != kind) t->kind = PROF_BLIT;
-    t->mask |= bit;
-    t->ops++;
-}
-
-static void prof_finish_blit_trk(struct prof_cb *cb, struct prof_blit_trk *t)
-{
-    if (!t->active) return;
-    const char *key = "blit:empty";
-    switch (t->mask) {
-    case 0:  key = "blit:empty"; break;
-    case 1:  key = "blit:upload"; break;
-    case 2:  key = "blit:download"; break;
-    case 4:  key = "blit:copy_tex"; break;
-    case 8:  key = "blit:copy_buf"; break;
-    case 16: key = "blit:fill"; break;
-    case 32: key = "sync_depth:blit"; break;
-    default: key = "blit:mixed"; break;
-    }
-    prof_cb_push(cb, t->ops ? t->kind : PROF_BLIT, t->s0, t->s1, -1, -1, t->ops, key);
-    memset(t, 0, sizeof(*t));
-}
-
-static void prof_note_render_draw(struct prof_render_trk *t, u64 pipe)
-{
-    if (!t->active) return;
-    t->ops++;
-    if (!pipe) return;
-    for (uint32_t i = 0; i < t->n_pipes && i < 16; i++) {
-        if (t->pipe_h[i] == pipe) { t->pipe_d[i]++; return; }
-    }
-    if (t->n_pipes < 16) {
-        t->pipe_h[t->n_pipes] = pipe;
-        t->pipe_d[t->n_pipes] = 1;
-    }
-    t->n_pipes++;
-}
-
-static void prof_finish_render_trk(struct prof_cb *cb, struct prof_render_trk *t)
-{
-    if (!t->active) return;
-    char key[64];
-    if (t->ops == 0) {
-        snprintf(key, sizeof(key), "rp:%llux%llu [clear]", t->w, t->h);
-    } else if (t->n_pipes == 0) {
-        snprintf(key, sizeof(key), "rp:%llux%llu [no-pipe]", t->w, t->h);
-    } else {
-        u64 best_h = t->pipe_h[0], best_d = t->pipe_d[0];
-        uint32_t lim = t->n_pipes < 16 ? t->n_pipes : 16;
-        for (uint32_t i = 1; i < lim; i++) {
-            if (t->pipe_d[i] > best_d) { best_d = t->pipe_d[i]; best_h = t->pipe_h[i]; }
-        }
-        char plab[48];
-        prof_label_get(best_h, plab, sizeof(plab));
-        if (t->n_pipes == 1)
-            snprintf(key, sizeof(key), "rp:%llux%llu %.44s", t->w, t->h, plab);
-        else
-            snprintf(key, sizeof(key), "rp:%llux%llu [%up] %.36s", t->w, t->h, t->n_pipes, plab);
-    }
-    prof_cb_push(cb, PROF_RENDER, t->s0, t->s1, t->s2, t->s3, t->ops, key);
-    memset(t, 0, sizeof(*t));
-}
-
-// Aggregated stats (protected by prof_stats_lock).
-struct prof_entry {
-    int used;
-    int kind;
-    char key[64];
-    double total_ns, vert_ns, frag_ns;
-    u64 encoders, ops;
-};
-
-struct prof_frame_bucket {
-    u64 frame_id;
-    double gpu_ns;
-    uint32_t pending_cbs;
-    int closed;
-};
-
-static pthread_mutex_t prof_stats_lock = PTHREAD_MUTEX_INITIALIZER;
-static u64 prof_frame_id; // guarded by submit_lock
-static struct prof_entry *prof_entries;
-static uint32_t prof_entry_count;
-static struct prof_frame_bucket prof_frames[PROF_FRAME_RING];
-static double prof_frame_samples[PROF_FRAME_SAMPLES];
-static uint32_t prof_frame_sample_count;
-static u64 prof_win_start_ns;
-static u64 prof_win_presents, prof_win_cbs, prof_win_encoders, prof_win_overflow;
-static double prof_win_cb_ns, prof_win_active_ns, prof_win_sum_ns, prof_win_gap_ns;
-static double prof_win_kind_ns[PROF_KIND_COUNT], prof_win_render_v_ns, prof_win_render_f_ns;
-
-static uint32_t prof_str_hash(int kind, const char *s)
-{
-    uint32_t h = 2166136261u ^ (uint32_t)kind;
-    for (; *s; s++) { h ^= (uint8_t)*s; h *= 16777619u; }
-    return h;
-}
-
-static void prof_add_entry_locked(int kind, const char *key, double ns, double v_ns, double f_ns, u64 ops)
-{
-    if (!prof_entries) return;
-    uint32_t idx = prof_str_hash(kind, key) & (PROF_ENTRY_CAP - 1);
-    for (uint32_t n = 0; n < PROF_ENTRY_CAP; n++) {
-        struct prof_entry *e = &prof_entries[idx];
-        if (!e->used) {
-            e->used = 1;
-            e->kind = kind;
-            strncpy(e->key, key, sizeof(e->key) - 1);
-            e->key[sizeof(e->key) - 1] = 0;
-            e->total_ns = ns;
-            e->vert_ns = v_ns;
-            e->frag_ns = f_ns;
-            e->encoders = 1;
-            e->ops = ops;
-            prof_entry_count++;
-            return;
-        }
-        if (e->kind == kind && strcmp(e->key, key) == 0) {
-            e->total_ns += ns;
-            e->vert_ns += v_ns;
-            e->frag_ns += f_ns;
-            e->encoders += 1;
-            e->ops += ops;
-            return;
-        }
-        idx = (idx + 1) & (PROF_ENTRY_CAP - 1);
-    }
-}
-
-static int prof_cmp_double(const void *a, const void *b)
-{
-    double da = *(const double *)a, db = *(const double *)b;
-    return (da < db) ? -1 : (da > db ? 1 : 0);
-}
-
-static int prof_cmp_entry_desc(const void *a, const void *b)
-{
-    const struct prof_entry *ea = *(const struct prof_entry *const *)a;
-    const struct prof_entry *eb = *(const struct prof_entry *const *)b;
-    return (eb->total_ns > ea->total_ns) ? 1 : ((eb->total_ns < ea->total_ns) ? -1 : 0);
-}
-
-struct prof_span { u64 a, b; };
-static int prof_cmp_span(const void *p, const void *q)
-{
-    const struct prof_span *x = p, *y = q;
-    return (x->a < y->a) ? -1 : ((x->a > y->a) ? 1 : 0);
-}
-
-static void prof_flush_locked(u64 now, const char *reason)
-{
-    if (prof_win_cbs == 0) return;
-    double elapsed_s = prof_win_start_ns ? (double)(now - prof_win_start_ns) * 1e-9 : 0.0;
-    int has_frames = prof_win_presents > 0;
-    double denom = has_frames ? (double)prof_win_presents : 1.0;
-    const char *unit = has_frames ? "/f" : " tot";
-
-    double avg_ms = prof_win_cb_ns * 1e-6 / denom;
-    double p50_ms = avg_ms, p95_ms = avg_ms, max_ms = avg_ms;
-    if (prof_frame_sample_count > 0) {
-        uint32_t n = prof_frame_sample_count;
-        qsort(prof_frame_samples, n, sizeof(double), prof_cmp_double);
-        p50_ms = prof_frame_samples[(n * 50) / 100] * 1e-6;
-        uint32_t i95 = (n * 95) / 100;
-        if (i95 >= n) i95 = n - 1;
-        p95_ms = prof_frame_samples[i95] * 1e-6;
-        max_ms = prof_frame_samples[n - 1] * 1e-6;
-    }
-
-    double active_ms = prof_win_active_ns * 1e-6 / denom;
-    double sum_ms = prof_win_sum_ns * 1e-6 / denom;
-    double overlap_ms = (sum_ms > active_ms) ? (sum_ms - active_ms) : 0.0;
-    double gap_ms = prof_win_gap_ns * 1e-6 / denom;
-
-    if (has_frames) {
-        fprintf(stderr,
-                "victory_metal: profile [%s%s] %llu frames (%.2fs) | GPU/f: avg=%.2fms p50=%.2fms p95=%.2fms max=%.2fms"
-                " | CBs/f=%.1f enc/f=%.1f | active=%.2fms sum=%.2fms overlap=%.2fms gaps=%.2fms%s\n",
-                prof_mode == 2 ? "dispatch" : "pass", reason ? reason : "",
-                prof_win_presents, elapsed_s, avg_ms, p50_ms, p95_ms, max_ms,
-                (double)prof_win_cbs / denom, (double)prof_win_encoders / denom,
-                active_ms, sum_ms, overlap_ms, gap_ms,
-                prof_win_overflow ? " [sample-overflow]" : "");
-    } else {
-        fprintf(stderr,
-                "victory_metal: profile [%s%s] %llu CBs (%.2fs, no presents) | GPU tot=%.2fms"
-                " | enc=%llu | active=%.2fms sum=%.2fms overlap=%.2fms gaps=%.2fms%s\n",
-                prof_mode == 2 ? "dispatch" : "pass", reason ? reason : "",
-                prof_win_cbs, elapsed_s, avg_ms,
-                prof_win_encoders, active_ms, sum_ms, overlap_ms, gap_ms,
-                prof_win_overflow ? " [sample-overflow]" : "");
-    }
-    fprintf(stderr,
-            "  by kind (ms%s): render=%.2f (v=%.2f f=%.2f) compute=%.2f ambient=%.2f clamp=%.2f"
-            " clear_uav=%.2f sync_depth=%.2f expand_rects=%.2f blit=%.2f present=%.2f gaps=%.2f\n",
-            unit,
-            prof_win_kind_ns[PROF_RENDER] * 1e-6 / denom,
-            prof_win_render_v_ns * 1e-6 / denom,
-            prof_win_render_f_ns * 1e-6 / denom,
-            prof_win_kind_ns[PROF_COMPUTE] * 1e-6 / denom,
-            prof_win_kind_ns[PROF_AMBIENT] * 1e-6 / denom,
-            prof_win_kind_ns[PROF_CLAMP] * 1e-6 / denom,
-            prof_win_kind_ns[PROF_CLEAR_UAV] * 1e-6 / denom,
-            prof_win_kind_ns[PROF_SYNC_DEPTH] * 1e-6 / denom,
-            prof_win_kind_ns[PROF_EXPAND_RECTS] * 1e-6 / denom,
-            prof_win_kind_ns[PROF_BLIT] * 1e-6 / denom,
-            prof_win_kind_ns[PROF_PRESENT] * 1e-6 / denom,
-            gap_ms);
-
-    if (prof_entries && prof_entry_count > 0) {
-        struct prof_entry **list = malloc(prof_entry_count * sizeof(*list));
-        if (list) {
-            uint32_t k = 0;
-            for (uint32_t i = 0; i < PROF_ENTRY_CAP && k < prof_entry_count; i++) {
-                if (prof_entries[i].used) list[k++] = &prof_entries[i];
-            }
-            qsort(list, k, sizeof(*list), prof_cmp_entry_desc);
-            uint32_t top = k < 20 ? k : 20;
-            fprintf(stderr, "  top %u passes/pipelines:\n", top);
-            double pct_base = prof_win_cb_ns > 0.0 ? prof_win_cb_ns : (prof_win_sum_ns > 0.0 ? prof_win_sum_ns : 1.0);
-            for (uint32_t i = 0; i < top; i++) {
-                const struct prof_entry *e = list[i];
-                double ms = e->total_ns * 1e-6 / denom;
-                double pct = (e->total_ns / pct_base) * 100.0;
-                double enc_per = (double)e->encoders / denom;
-                double ops_per = (double)e->ops / denom;
-                double us_enc = e->encoders ? (e->total_ns * 1e-3 / (double)e->encoders) : 0.0;
-                if (e->kind == PROF_RENDER) {
-                    fprintf(stderr, "    #%-2u %6.2f ms%s (%5.1f%%) enc%s=%5.1f ops%s=%6.1f %7.1f us/enc [%-12s] %s (v=%.2f f=%.2f)\n",
-                            i + 1, ms, unit, pct, unit, enc_per, unit, ops_per, us_enc,
-                            PROF_KIND_NAME[e->kind], e->key,
-                            e->vert_ns * 1e-6 / denom, e->frag_ns * 1e-6 / denom);
-                } else {
-                    fprintf(stderr, "    #%-2u %6.2f ms%s (%5.1f%%) enc%s=%5.1f ops%s=%6.1f %7.1f us/enc [%-12s] %s\n",
-                            i + 1, ms, unit, pct, unit, enc_per, unit, ops_per, us_enc,
-                            PROF_KIND_NAME[e->kind], e->key);
-                }
-            }
-            free(list);
-        }
-        memset(prof_entries, 0, PROF_ENTRY_CAP * sizeof(*prof_entries));
-        prof_entry_count = 0;
-    }
-
-    prof_frame_sample_count = 0;
-    prof_win_start_ns = now;
-    prof_win_presents = 0;
-    prof_win_cbs = 0;
-    prof_win_encoders = 0;
-    prof_win_overflow = 0;
-    prof_win_cb_ns = 0.0;
-    prof_win_active_ns = 0.0;
-    prof_win_sum_ns = 0.0;
-    prof_win_gap_ns = 0.0;
-    memset(prof_win_kind_ns, 0, sizeof(prof_win_kind_ns));
-    prof_win_render_v_ns = 0.0;
-    prof_win_render_f_ns = 0.0;
-}
-
-static void prof_atexit_flush(void)
-{
-    if (!prof_mode) return;
-    pthread_mutex_lock(&prof_stats_lock);
-    prof_flush_locked(now_ns(), ":exit");
-    pthread_mutex_unlock(&prof_stats_lock);
-}
-
-static void prof_init(void)
-{
-    const char *e = getenv("VICTORY_METAL_PROFILE");
-    if (!e || !e[0] || strcmp(e, "0") == 0 || strcasecmp(e, "off") == 0 || strcasecmp(e, "false") == 0) {
-        prof_mode = 0;
+    if (!stats_enabled()) return;
+    gstats.frames++;
+    u64 now = now_ns();
+    if (!gstats.last_report_ns) {
+        gstats.last_report_ns = now;
         return;
     }
-    if (strcmp(e, "2") == 0 || strcasecmp(e, "dispatch") == 0 || strcasecmp(e, "split") == 0)
-        prof_mode = 2;
-    else
-        prof_mode = 1;
-
-    const char *secs = getenv("VICTORY_METAL_PROFILE_SECS");
-    if (secs && secs[0]) {
-        double v = atof(secs);
-        if (v >= 0.25 && v <= 3600.0) prof_report_ns = (u64)(v * 1e9);
-    }
-
-    prof_labels = calloc(PROF_LABEL_CAP, sizeof(*prof_labels));
-    prof_entries = calloc(PROF_ENTRY_CAP, sizeof(*prof_entries));
-    prof_stage_sampling = [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary] ? 1 : 0;
-    if (prof_stage_sampling) {
-        for (id<MTLCounterSet> cs in device.counterSets) {
-            if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) {
-                prof_ts_set = cs;
-                break;
-            }
-        }
-        if (!prof_ts_set) prof_stage_sampling = 0;
-    }
-    [device sampleTimestamps:&prof_cal_cpu0 gpuTimestamp:&prof_cal_gpu0];
-    prof_win_start_ns = now_ns();
-
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ atexit(prof_atexit_flush); });
-
-    fprintf(stderr, "victory_metal: GPU profiler enabled (mode=%s, interval=%.1fs, stage_timestamps=%s)\n",
-            prof_mode == 2 ? "dispatch" : "pass",
-            (double)prof_report_ns * 1e-9,
-            prof_stage_sampling ? "on" : "unavailable");
-}
-
-static void prof_on_commit(u64 frame_id, int is_present)
-{
-    pthread_mutex_lock(&prof_stats_lock);
-    struct prof_frame_bucket *b = &prof_frames[frame_id & (PROF_FRAME_RING - 1)];
-    if (b->frame_id != frame_id) {
-        b->frame_id = frame_id;
-        b->gpu_ns = 0.0;
-        b->pending_cbs = 0;
-        b->closed = 0;
-    }
-    b->pending_cbs++;
-    if (is_present) b->closed = 1;
-    pthread_mutex_unlock(&prof_stats_lock);
-}
-
-static inline int prof_ts_valid(u64 t)
-{
-    return t != 0 && t != MTLCounterErrorValue;
-}
-
-static void prof_on_complete(struct prof_cb *pcb, id<MTLCounterSampleBuffer> sb, id<MTLCommandBuffer> done)
-{
-    if (!pcb) return;
-    double cb_ns = 0.0;
-    if (done.status == MTLCommandBufferStatusCompleted
-        && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
-        cb_ns = (done.GPUEndTime - done.GPUStartTime) * 1e9;
-    }
-
-    NSData *resolved = nil;
-    const MTLCounterResultTimestamp *ts = NULL;
-    uint32_t ts_count = 0;
-    if (sb && pcb->sample_count > 0 && done.status == MTLCommandBufferStatusCompleted) {
-        resolved = [sb resolveCounterRange:NSMakeRange(0, pcb->sample_count)];
-        if (resolved && resolved.length >= (size_t)pcb->sample_count * sizeof(MTLCounterResultTimestamp)) {
-            ts = (const MTLCounterResultTimestamp *)resolved.bytes;
-            ts_count = pcb->sample_count;
+    u64 dt_ns = now - gstats.last_report_ns;
+    if (dt_ns < 5000000000ull || !gstats.frames) return;
+    double f = (double)gstats.frames;
+    os_unfair_lock_lock(&residency_lock);
+    u64 res_allocs = 0, res_bytes = 0;
+    for (int s = 0; s < RES_SHARDS; s++) {
+        if (res_shards[s]) {
+            res_allocs += res_shards[s].allocationCount;
+            res_bytes += res_shards[s].allocatedSize;
         }
     }
-    // Release the counter buffer slot immediately after resolving so submit() can reuse it.
-    prof_release_sb(pcb->sb_slot);
-
-    // Calibrate GPU timestamp tick -> ns once after >= 10 ms have elapsed since init.
-    if (!prof_ts_calibrated && prof_cal_gpu0 != 0) {
-        MTLTimestamp c1 = 0, g1 = 0;
-        [device sampleTimestamps:&c1 gpuTimestamp:&g1];
-        if (c1 > prof_cal_cpu0 + 10000000ull && g1 > prof_cal_gpu0) {
-            double r = (double)(c1 - prof_cal_cpu0) / (double)(g1 - prof_cal_gpu0);
-            if (r > 0.01 && r < 1000.0)
-                prof_ts_scale = (r > 0.995 && r < 1.005) ? 1.0 : r;
-            prof_ts_calibrated = 1;
-        }
-    }
-    double scale = prof_ts_scale;
-
-    struct prof_span stack_spans[128];
-    struct prof_span *spans = (pcb->count <= 128) ? stack_spans : malloc(pcb->count * sizeof(*spans));
-    uint32_t n_spans = 0;
-
-    double stack_pns[128], stack_vns[128], stack_fns[128];
-    double *pns = (pcb->count <= 128) ? stack_pns : malloc(pcb->count * sizeof(double));
-    double *vns = (pcb->count <= 128) ? stack_vns : malloc(pcb->count * sizeof(double));
-    double *fns = (pcb->count <= 128) ? stack_fns : malloc(pcb->count * sizeof(double));
-    double sum_ns = 0.0;
-
-    if (pns && vns && fns) {
-        for (uint32_t i = 0; i < pcb->count; i++) {
-            const struct prof_pass *p = &pcb->passes[i];
-            double dur = 0.0, v = 0.0, f = 0.0;
-            u64 span_a = 0, span_b = 0;
-            if (ts) {
-                if (p->kind == PROF_RENDER || p->kind == PROF_PRESENT) {
-                    u64 t0 = (p->s0 >= 0 && (uint32_t)p->s0 < ts_count) ? ts[p->s0].timestamp : 0;
-                    u64 t1 = (p->s1 >= 0 && (uint32_t)p->s1 < ts_count) ? ts[p->s1].timestamp : 0;
-                    u64 t2 = (p->s2 >= 0 && (uint32_t)p->s2 < ts_count) ? ts[p->s2].timestamp : 0;
-                    u64 t3 = (p->s3 >= 0 && (uint32_t)p->s3 < ts_count) ? ts[p->s3].timestamp : 0;
-                    if (prof_ts_valid(t0) && prof_ts_valid(t1) && t1 > t0) {
-                        double d = (double)(t1 - t0) * scale;
-                        if (d < 10e9) { v = d; span_a = t0; span_b = t1; }
-                    }
-                    if (prof_ts_valid(t2) && prof_ts_valid(t3) && t3 > t2) {
-                        double d = (double)(t3 - t2) * scale;
-                        if (d < 10e9) {
-                            f = d;
-                            if (!span_a || t2 < span_a) span_a = t2;
-                            if (t3 > span_b) span_b = t3;
-                        }
-                    }
-                    if (span_b > span_a) {
-                        double d = (double)(span_b - span_a) * scale;
-                        dur = (d < 10e9) ? d : (v + f);
-                    } else {
-                        dur = v + f;
-                    }
-                } else {
-                    u64 t0 = (p->s0 >= 0 && (uint32_t)p->s0 < ts_count) ? ts[p->s0].timestamp : 0;
-                    u64 t1 = (p->s1 >= 0 && (uint32_t)p->s1 < ts_count) ? ts[p->s1].timestamp : 0;
-                    if (prof_ts_valid(t0) && prof_ts_valid(t1) && t1 > t0) {
-                        double d = (double)(t1 - t0) * scale;
-                        if (d < 10e9) { dur = d; span_a = t0; span_b = t1; }
-                    }
-                }
-            }
-            pns[i] = dur; vns[i] = v; fns[i] = f;
-            sum_ns += dur;
-            if (spans && span_b > span_a) {
-                spans[n_spans].a = span_a;
-                spans[n_spans].b = span_b;
-                n_spans++;
-            }
-        }
-    }
-
-    double active_ns = 0.0;
-    if (spans && n_spans > 0) {
-        qsort(spans, n_spans, sizeof(*spans), prof_cmp_span);
-        u64 cur_a = spans[0].a, cur_b = spans[0].b;
-        for (uint32_t i = 1; i < n_spans; i++) {
-            if (spans[i].a <= cur_b) {
-                if (spans[i].b > cur_b) cur_b = spans[i].b;
-            } else {
-                active_ns += (double)(cur_b - cur_a) * scale;
-                cur_a = spans[i].a; cur_b = spans[i].b;
-            }
-        }
-        active_ns += (double)(cur_b - cur_a) * scale;
-    } else {
-        active_ns = sum_ns;
-    }
-    double gap_ns = (cb_ns > active_ns) ? (cb_ns - active_ns) : 0.0;
-
-    u64 now = now_ns();
-    pthread_mutex_lock(&prof_stats_lock);
-    prof_win_cbs++;
-    if (pcb->is_present) prof_win_presents++;
-    prof_win_encoders += pcb->count;
-    prof_win_overflow += pcb->overflow;
-    prof_win_cb_ns += cb_ns;
-    prof_win_active_ns += active_ns;
-    prof_win_sum_ns += sum_ns;
-    prof_win_gap_ns += gap_ns;
-
-    if (pns && vns && fns) {
-        for (uint32_t i = 0; i < pcb->count; i++) {
-            const struct prof_pass *p = &pcb->passes[i];
-            if (p->kind >= 0 && p->kind < PROF_KIND_COUNT) {
-                prof_win_kind_ns[p->kind] += pns[i];
-                if (p->kind == PROF_RENDER) {
-                    prof_win_render_v_ns += vns[i];
-                    prof_win_render_f_ns += fns[i];
-                }
-            }
-            prof_add_entry_locked(p->kind, p->key, pns[i], vns[i], fns[i], p->ops);
-        }
-    }
-
-    struct prof_frame_bucket *b = &prof_frames[pcb->frame_id & (PROF_FRAME_RING - 1)];
-    if (b->frame_id == pcb->frame_id) {
-        b->gpu_ns += cb_ns;
-        if (b->pending_cbs > 0) b->pending_cbs--;
-        if (b->closed && b->pending_cbs == 0 && prof_frame_sample_count < PROF_FRAME_SAMPLES) {
-            prof_frame_samples[prof_frame_sample_count++] = b->gpu_ns;
-        }
-    }
-
-    if (prof_win_start_ns && now >= prof_win_start_ns + prof_report_ns && (pcb->is_present || prof_win_presents == 0)) {
-        prof_flush_locked(now, NULL);
-    }
-    pthread_mutex_unlock(&prof_stats_lock);
-
-    if (spans != stack_spans) free(spans);
-    if (pns != stack_pns) free(pns);
-    if (vns != stack_vns) free(vns);
-    if (fns != stack_fns) free(fns);
-    prof_cb_free(pcb);
+    os_unfair_lock_unlock(&residency_lock);
+    fprintf(stderr,
+            "victory_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
+            "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f r=%.1f/%.1f) "
+            "bar(c=%.1f r=%.1f) amb=%.1f sdepth=%.1f clruav=%.1f res_commit=%.2f "
+            "t_ms(lock=%.1f scr=%.1f enc=%.1f res=%.1f com=%.1f) "
+            "tlab=%.0fKiB res=%llu(%.2fGiB) dev=%.2fGiB arch=%llu/%llu+%llu\n",
+            gstats.frames, dt_ns * 1e-9,
+            gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
+            gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
+            gstats.ind_c_batches / f, gstats.ind_c_calls / f,
+            gstats.ind_r_batches / f, gstats.ind_r_calls / f,
+            gstats.barriers_c / f, gstats.barriers_r / f,
+            gstats.ambient / f, gstats.sync_depth / f, gstats.clear_uav / f,
+            gstats.res_commits / f,
+            (gstats.t_lock_ns / 1e6) / f, (gstats.t_scratch_ns / 1e6) / f,
+            (gstats.t_enc_ns / 1e6) / f, (gstats.t_res_ns / 1e6) / f, (gstats.t_com_ns / 1e6) / f,
+            (gstats.tlab_bytes / f) / 1024.0,
+            res_allocs, res_bytes / 1073741824.0,
+            device ? device.currentAllocatedSize / 1073741824.0 : 0.0,
+            atomic_load(&archive_hits), atomic_load(&archive_misses), atomic_load(&archive_grown));
+    memset(&gstats, 0, sizeof(gstats));
+    gstats.last_report_ns = now;
 }
 
 #define SAY(field, ...) snprintf(field, sizeof(field), __VA_ARGS__)
@@ -1000,85 +539,318 @@ static void prof_on_complete(struct prof_cb *pcb, id<MTLCounterSampleBuffer> sb,
 
 static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void *)object; }
 
-static u64 host_mem_bytes, host_wire_limit_bytes;
-static _Atomic u64 wrap_refused_total;
-static id<NSObject> app_nap_activity;
-
-// Scoped per-process App Nap suppression (never touches global NSAppSleepDisabled).
-// Default ON once a presentation window attaches (disable with VICTORY_NO_APPNAP=0);
-// also activates in init() when VICTORY_NO_APPNAP=1 is set explicitly.
-static void app_nap_suppress(int from_init)
-{
-    const char *e = getenv("VICTORY_NO_APPNAP");
-    if (e && (strcmp(e, "0") == 0 || strcasecmp(e, "off") == 0 || strcasecmp(e, "false") == 0))
-        return;
-    if (from_init && (!e || !e[0])) return;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSActivityOptions opts = NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical;
-        app_nap_activity = [[NSProcessInfo processInfo] beginActivityWithOptions:opts
-                                                                          reason:@"VIctory Metal GPU rendering"];
-        if (app_nap_activity) {
-            fprintf(stderr, "victory_metal: App Nap suppressed for this process "
-                    "(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)\n");
-        }
-    });
-}
-
-static void os_health_init(void)
-{
-    size_t sz = sizeof(host_mem_bytes);
-    if (sysctlbyname("hw.memsize", &host_mem_bytes, &sz, NULL, 0) != 0) host_mem_bytes = 0;
-    sz = sizeof(host_wire_limit_bytes);
-    if (sysctlbyname("vm.global_user_wire_limit", &host_wire_limit_bytes, &sz, NULL, 0) != 0) host_wire_limit_bytes = 0;
-
-    u64 ws = device ? (u64)device.recommendedMaxWorkingSetSize : 0;
-    int low_48g = (host_mem_bytes >= 51539607552ull && host_wire_limit_bytes > 0 && host_wire_limit_bytes < 68719476736ull);
-    int below_ws = (ws > 0 && host_wire_limit_bytes > 0 && host_wire_limit_bytes < ws);
-    if (low_48g || below_ws) {
-        fprintf(stderr,
-                "victory_metal: WARNING: vm.global_user_wire_limit is %.1f GiB "
-                "(RAM %.1f GiB, Metal working set %.1f GiB) — GPU evictions (\"FAILED To Free\") "
-                "may cause 3-4x submission stalls; run tools/macos/macos-health.sh or see README \"Optional: the wire limit\"\n",
-                host_wire_limit_bytes / 1073741824.0,
-                host_mem_bytes / 1073741824.0,
-                ws / 1073741824.0);
-    }
-    app_nap_suppress(1);
-}
-
-static void report_heap_pool_memory(void);
-
 // GPU memory and residency summary, reported on GPU errors and refused wraps.
 static void say_memory(const char *when)
 {
     os_unfair_lock_lock(&residency_lock);
-    u64 resident = residency.allocatedSize, count = residency.allocationCount;
+    u64 resident = 0, count = 0;
+    for (int s = 0; s < RES_SHARDS; s++) {
+        if (res_shards[s]) {
+            resident += res_shards[s].allocatedSize;
+            count += res_shards[s].allocationCount;
+        }
+    }
     os_unfair_lock_unlock(&residency_lock);
-    u64 refused = atomic_load(&wrap_refused_total);
-    fprintf(stderr,
-            "victory_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set"
-            " (wire_limit %.1f GiB); residency set %.1f GiB in %llu allocations; refused_wraps=%llu\n",
+    fprintf(stderr, "victory_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
-            host_wire_limit_bytes / 1073741824.0, resident / 1073741824.0, count, refused);
-    if (heap_stats) report_heap_pool_memory();
+            resident / 1073741824.0, count);
+}
+
+static NSValue *residency_key(id allocation)
+{
+    return [NSValue valueWithPointer:(__bridge void *)allocation];
+}
+
+/// Which kind an allocation is, for the frame line's breakdown of the set.
+enum { RES_OTHER, RES_HEAP, RES_TEXTURE, RES_BUFFER };
+
+static int residency_kind(id allocation)
+{
+    if ([allocation conformsToProtocol:@protocol(MTLHeap)]) return RES_HEAP;
+    if ([allocation conformsToProtocol:@protocol(MTLTexture)]) return RES_TEXTURE;
+    if ([allocation conformsToProtocol:@protocol(MTLBuffer)]) return RES_BUFFER;
+    return RES_OTHER;
+}
+
+/// Counts `allocation` into the set's breakdown (`on` 1: added, 0: removed),
+/// and keeps the heaps for the used-size report.
+static void residency_count_kind(id<MTLAllocation> allocation, int on)
+{
+    u64 bytes = (u64)allocation.allocatedSize;
+    switch (residency_kind(allocation)) {
+    case RES_HEAP:
+        if (!residency_heap_set) residency_heap_set = [NSMutableSet new];
+        if (on) {
+            [residency_heap_set addObject:allocation];
+            residency_heap_bytes += bytes;
+            residency_heaps++;
+        } else {
+            [residency_heap_set removeObject:allocation];
+            residency_heap_bytes -= bytes < residency_heap_bytes ? bytes : residency_heap_bytes;
+            if (residency_heaps) residency_heaps--;
+        }
+        break;
+    case RES_TEXTURE:
+        if (on) { residency_tex_bytes += bytes; residency_textures++; }
+        else { residency_tex_bytes -= bytes < residency_tex_bytes ? bytes : residency_tex_bytes; if (residency_textures) residency_textures--; }
+        break;
+    case RES_BUFFER:
+        if (on) { residency_buf_bytes += bytes; residency_buffers++; }
+        else { residency_buf_bytes -= bytes < residency_buf_bytes ? bytes : residency_buf_bytes; if (residency_buffers) residency_buffers--; }
+        break;
+    default:
+        break;
+    }
+}
+
+/// The bytes of the heaps in the set that their textures and buffers use
+/// (`usedSize`): a 256 MiB staging heap holding one 1 MiB upload is 1 MiB used.
+static u64 residency_heap_used_bytes(void)
+{
+    u64 total = 0;
+    for (id<MTLHeap> h in residency_heap_set) total += (u64)h.usedSize;
+    return total;
+}
+
+/// Commits one shard; nothing pending in it is a no-op.
+static void residency_commit_shard_locked(int s)
+{
+    if (!res_shards[s] || (!shard_added[s] && shard_removed[s] == 0)) return;
+    [res_shards[s] commit];
+    residency_removed -= shard_removed[s] < residency_removed ? shard_removed[s] : residency_removed;
+    residency_ops -= shard_ops[s] < residency_ops ? shard_ops[s] : residency_ops;
+    shard_added[s] = 0;
+    shard_removed[s] = 0;
+    shard_ops[s] = 0;
+    [shard_pending_add[s] removeAllObjects];
+    [shard_pending_remove[s] removeAllObjects];
+    residency_commits++;
+}
+
+/// Commits only shards with pending additions (used right before CB submit).
+static u64 residency_commit_adds_locked(void)
+{
+    u64 n = 0;
+    for (int s = 0; s < RES_SHARDS; s++) {
+        if (shard_added[s]) {
+            residency_commit_shard_locked(s);
+            n++;
+        }
+    }
+    residency_added = 0;
+    return n;
+}
+
+/// Commits every shard with pending adds or removals; nothing pending is a no-op.
+static void residency_commit_locked(void)
+{
+    if (!residency_added && residency_removed == 0) return;
+    for (int s = 0; s < RES_SHARDS; s++) {
+        if (shard_added[s] || shard_removed[s]) {
+            residency_commit_shard_locked(s);
+        }
+    }
+    residency_added = 0;
+    residency_removed = 0;
+    residency_ops = 0;
+}
+
+static void residency_evicted_clear_locked(NSValue *k)
+{
+    if (!residency_evicted) return;
+    NSNumber *sz = residency_evicted[k];
+    if (sz) {
+        u64 b = sz.unsignedLongLongValue;
+        residency_evicted_bytes -= b < residency_evicted_bytes ? b : residency_evicted_bytes;
+        [residency_evicted removeObjectForKey:k];
+    }
+}
+
+static void residency_evicted_mark_locked(id<MTLAllocation> allocation)
+{
+    if (!residency_evicted) residency_evicted = [NSMutableDictionary new];
+    NSValue *k = residency_key(allocation);
+    if (residency_evicted[k]) return;
+    u64 b = (u64)allocation.allocatedSize;
+    residency_evicted[k] = @(b);
+    residency_evicted_bytes += b;
+}
+
+/// Puts `allocation` in a shard unless it is already resident.
+static void residency_add_locked(id<MTLAllocation> allocation)
+{
+    if (!residency_members) {
+        residency_members = [NSMutableDictionary new];
+        for (int s = 0; s < RES_SHARDS; s++) {
+            shard_pending_add[s] = [NSMutableSet new];
+            shard_pending_remove[s] = [NSMutableSet new];
+        }
+    }
+    NSValue *k = residency_key(allocation);
+    residency_evicted_clear_locked(k);
+    if (residency_members[k]) return;
+    int s = 0;
+    if (residency_kind(allocation) != RES_HEAP) {
+        if (shard_count[active_buf_shard] >= 64) {
+            int best = 1;
+            u64 best_n = shard_count[1];
+            for (int j = 2; j < RES_SHARDS; j++) {
+                if (shard_count[j] < best_n) {
+                    best = j;
+                    best_n = shard_count[j];
+                }
+            }
+            active_buf_shard = best;
+        }
+        s = active_buf_shard;
+    }
+    if ([shard_pending_remove[s] containsObject:k]) residency_commit_shard_locked(s);
+    [res_shards[s] addAllocation:allocation];
+    residency_members[k] = @(s);
+    [shard_pending_add[s] addObject:k];
+    shard_count[s]++;
+    residency_count_kind(allocation, 1);
+    shard_added[s] = 1;
+    residency_added = 1;
+    shard_ops[s]++;
+    residency_ops++;
+    if (shard_ops[s] >= RESIDENCY_BATCH) residency_commit_shard_locked(s);
+}
+
+/// Takes `allocation` out of its owning shard if it is resident.
+static void residency_remove_locked(id<MTLAllocation> allocation)
+{
+    if (!residency_members) return;
+    NSValue *k = residency_key(allocation);
+    NSNumber *sn = residency_members[k];
+    if (!sn) {
+        residency_kept_off++;
+        return;
+    }
+    int s = sn.intValue;
+    if ([shard_pending_add[s] containsObject:k]) residency_commit_shard_locked(s);
+    [res_shards[s] removeAllocation:allocation];
+    [residency_members removeObjectForKey:k];
+    [shard_pending_remove[s] addObject:k];
+    if (shard_count[s]) shard_count[s]--;
+    residency_count_kind(allocation, 0);
+    shard_removed[s]++;
+    residency_removed++;
+    shard_ops[s]++;
+    residency_ops++;
+    if (shard_ops[s] >= RESIDENCY_BATCH) residency_commit_shard_locked(s);
+}
+
+static u64 residency_count(void)
+{
+    return residency_members ? (u64)residency_members.count : 0;
 }
 
 static void make_resident(id<MTLAllocation> allocation)
 {
     os_unfair_lock_lock(&residency_lock);
-    [residency addAllocation:allocation];
-    residency_dirty = 1;
+    residency_add_locked(allocation);
     os_unfair_lock_unlock(&residency_lock);
 }
 
-static void cap_init(void);
+// Opt-in MetalFX spatial upscaling. Keep one scaler and its two scratch
+// textures for the active dimensions; the game's UI is still composited
+// after the scaler, at the drawable resolution.
+static int mfx_spatial_ok;
+static int mfx_spatial_enabled;
+static int mfx_trace;
+static int mfx_initialized;
+static _Atomic int mfx_traced_success;
+static CGSize mfx_drawable_size;
+static id<MTLFXSpatialScaler> mfx_spatial;
+static u64 mfx_in_w, mfx_in_h, mfx_out_w, mfx_out_h, mfx_in_fmt, mfx_out_fmt;
+static id<MTLTexture> mfx_input, mfx_output;
+static u64 mfx_input_w, mfx_input_h, mfx_input_fmt, mfx_input_usage;
+static u64 mfx_output_w, mfx_output_h, mfx_output_fmt, mfx_output_usage;
 static void mfx_init(void);
-static void rt_init(void);
+
+static void mfx_init(void)
+{
+    if ([MTLFXSpatialScalerDescriptor class])
+        mfx_spatial_ok = [MTLFXSpatialScalerDescriptor supportsDevice:device] ? 1 : 0;
+    const char *mode = getenv("VICTORY_METALFX");
+    mfx_spatial_enabled = mfx_spatial_ok && mode &&
+        (strcasecmp(mode, "spatial") == 0 || strcmp(mode, "1") == 0);
+    const char *trace = getenv("VICTORY_METALFX_TRACE");
+    mfx_trace = trace && strcmp(trace, "1") == 0;
+    const char *output = getenv("VICTORY_METALFX_OUTPUT");
+    if (mfx_spatial_enabled && output && output[0]) {
+        unsigned w, h;
+        char trailing;
+        if (sscanf(output, "%ux%u%c", &w, &h, &trailing) == 2 &&
+            w > 0 && h > 0 && w <= 4096 && h <= 4096) {
+            mfx_drawable_size = CGSizeMake(w, h);
+        } else {
+            fprintf(stderr, "victory_metal: VICTORY_METALFX_OUTPUT expects WxH (max 4096)\n");
+        }
+    }
+    if (mode && mode[0]) {
+        fprintf(stderr, "victory_metal: MetalFX spatial %s (supported=%d, output=%lux%lu)\n",
+                mfx_spatial_enabled ? "enabled" : "unavailable or disabled",
+                mfx_spatial_ok, (unsigned long)mfx_drawable_size.width,
+                (unsigned long)mfx_drawable_size.height);
+    }
+}
+
+static id<MTLTexture> mfx_private_texture(__strong id<MTLTexture> *slot,
+        u64 *sw, u64 *sh, u64 *sfmt, u64 *susage,
+        u64 w, u64 h, MTLPixelFormat fmt, MTLTextureUsage usage)
+{
+    if (*slot && *sw == w && *sh == h && *sfmt == (u64)fmt && (*susage & usage) == usage)
+        return *slot;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                  width:(NSUInteger)w
+                                                                                 height:(NSUInteger)h
+                                                                              mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = usage;
+    td.hazardTrackingMode = MTLHazardTrackingModeTracked;
+    id<MTLTexture> texture = [device newTextureWithDescriptor:td];
+    if (!texture) return nil;
+    make_resident(texture);
+    *slot = texture;
+    *sw = w; *sh = h; *sfmt = (u64)fmt; *susage = (u64)usage;
+    return texture;
+}
+
+static id<MTLFXSpatialScaler> mfx_get_spatial_scaler(MTLPixelFormat in_fmt,
+        MTLPixelFormat out_fmt, NSUInteger in_w, NSUInteger in_h,
+        NSUInteger out_w, NSUInteger out_h)
+{
+    if (!mfx_spatial_enabled || !in_w || !in_h || !out_w || !out_h) return nil;
+    if (mfx_spatial && mfx_in_w == in_w && mfx_in_h == in_h &&
+        mfx_out_w == out_w && mfx_out_h == out_h &&
+        mfx_in_fmt == (u64)in_fmt && mfx_out_fmt == (u64)out_fmt)
+        return mfx_spatial;
+    MTLFXSpatialScalerDescriptor *desc = [MTLFXSpatialScalerDescriptor new];
+    desc.colorTextureFormat = in_fmt;
+    desc.outputTextureFormat = out_fmt;
+    desc.inputWidth = in_w;
+    desc.inputHeight = in_h;
+    desc.outputWidth = out_w;
+    desc.outputHeight = out_h;
+    desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+    id<MTLFXSpatialScaler> scaler = [desc newSpatialScalerWithDevice:device];
+    if (!scaler) {
+        fprintf(stderr, "victory_metal: MTLFXSpatialScaler creation failed (%lux%lu -> %lux%lu)\n",
+                (unsigned long)in_w, (unsigned long)in_h,
+                (unsigned long)out_w, (unsigned long)out_h);
+        return nil;
+    }
+    mfx_spatial = scaler;
+    mfx_in_w = in_w; mfx_in_h = in_h; mfx_out_w = out_w; mfx_out_h = out_h;
+    mfx_in_fmt = (u64)in_fmt; mfx_out_fmt = (u64)out_fmt;
+    return scaler;
+}
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, physical_memory; char name[64]; char err[128]; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1090,35 +862,26 @@ static NTSTATUS init(void *p)
         }
         if (!device) {
             device = MTLCreateSystemDefaultDevice();
-            const char *heaps = getenv("VICTORY_METAL_SMALL_HEAPS");
-            const char *stats = getenv("VICTORY_METAL_HEAP_STATS");
-            small_heaps = heaps && strcmp(heaps, "1") == 0;
-            heap_stats = small_heaps || (stats && strcmp(stats, "1") == 0);
-            if (small_heaps)
-                fprintf(stderr, "victory_metal: small heaps enabled (sampled 16 MiB, targets 32 MiB, shared 64 MiB)\n");
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
             fence = [device newFence];
-            for (int b = 0; b < 2; b++)
-                for (int fi = 0; fi < CONC_FENCE_N; fi++)
-                    conc_fences[b][fi] = [device newFence];
-            MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
-            rd.label = @"victory";
-            rd.initialCapacity = 4096;
-            NSError *e = nil;
-            residency = [device newResidencySetWithDescriptor:rd error:&e];
-            if (residency) {
-                [residency requestResidency];
-                [queue addResidencySet:residency];
+            for (int s = 0; s < RES_SHARDS; s++) {
+                MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
+                rd.label = [NSString stringWithFormat:@"victory-%d", s];
+                rd.initialCapacity = (s == 0) ? 512 : 128;
+                NSError *e = nil;
+                res_shards[s] = [device newResidencySetWithDescriptor:rd error:&e];
+                if (res_shards[s]) {
+                    [res_shards[s] requestResidency];
+                    [queue addResidencySet:res_shards[s]];
+                }
             }
             init_cache();
-            os_health_init();
-            prof_init();
-            cap_init();
-            mfx_init();
-            rt_init();
         }
-        if (!device || !queue || !event || !fence || !residency) {
+        if (!mfx_initialized) { mfx_init(); mfx_initialized = 1; }
+        int all_shards_ok = 1;
+        for (int s = 0; s < RES_SHARDS; s++) if (!res_shards[s]) all_shards_ok = 0;
+        if (!device || !queue || !event || !fence || !all_shards_ok) {
             SAY(a->err, "no Metal device, queue, event or residency set");
             return 0;
         }
@@ -1129,6 +892,9 @@ static NTSTATUS init(void *p)
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
         a->max_samplers = device.maxArgumentBufferSamplerCount;
+        // The Mac's memory, which decides what a small Mac keeps resident
+        // (the PE side cannot ask: it runs under Wine and Rosetta).
+        a->physical_memory = [[NSProcessInfo processInfo] physicalMemory];
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
         a->ok = 1;
     }
@@ -1159,7 +925,6 @@ struct macdrv_functions {
 static struct macdrv_functions *macdrv;
 static CAMetalLayer *layer;
 static void *metal_view;
-static CGSize mfx_drawable_size;
 
 // The layer's size in pixels from its bounds, on the main thread; set as
 // its drawable size when it differs (the window was resized).
@@ -1210,7 +975,6 @@ static NTSTATUS make_layer(void *p)
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
             });
-            app_nap_suppress(0);
         }
         CGSize size = fit_layer();
         a->width = size.width;
@@ -1228,8 +992,8 @@ struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
     float color[4];
-    uint32_t count, fps_chars, pad0, pad1;
-    uint8_t chars[32];
+    uint32_t count0, fps_chars, count1, pad1;
+    uint8_t chars[64];
 };
 static NSString *const PRESENT_SOURCE = @
     "#include <metal_stdlib>\n"
@@ -1253,10 +1017,10 @@ static NSString *const PRESENT_SOURCE = @
     "    float4 rect;\n"
     "    float4 inv_target;\n"
     "    float4 color;\n"
-    "    uint count, fps_chars, pad0, pad1;\n"
-    "    uchar chars[32];\n"
+    "    uint count0, fps_chars, count1, pad1;\n"
+    "    uchar chars[64];\n"
     "};\n"
-    "constant uchar kHudGlyphs[19][7] = {\n"
+    "constant uchar kHudGlyphs[26][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
     "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
     "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
@@ -1276,16 +1040,32 @@ static NSString *const PRESENT_SOURCE = @
     "    {0x00,0x00,0x0F,0x10,0x0E,0x01,0x1E},\n" // 16: s
     "    {0x00,0x00,0x00,0x1F,0x00,0x00,0x00},\n" // 17: -
     "    {0x00,0x00,0x00,0x04,0x00,0x00,0x00},\n" // 18: dot sep
+    "    {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E},\n" // 19: C
+    "    {0x11,0x11,0x11,0x11,0x11,0x11,0x0E},\n" // 20: U
+    "    {0x18,0x19,0x02,0x04,0x08,0x13,0x03},\n" // 21: %
+    "    {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11},\n" // 22: R
+    "    {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11},\n" // 23: A
+    "    {0x11,0x1B,0x15,0x15,0x11,0x11,0x11},\n" // 24: M
+    "    {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F},\n" // 25: G
     "};\n"
-    "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &ci_out) {\n"
-    "    if (gp.x < 0 || gp.y < 0 || gp.y >= 7) return false;\n"
+    "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out) {\n"
+    "    if (gp.x < 0 || gp.y < 0) return false;\n"
+    "    uint row, ry, cnt;\n"
+    "    if (gp.y < 7) {\n"
+    "        row = 0u; ry = uint(gp.y); cnt = h.count0;\n"
+    "    } else if (gp.y >= 10 && gp.y < 17) {\n"
+    "        row = 1u; ry = uint(gp.y - 10); cnt = h.count1;\n"
+    "    } else {\n"
+    "        return false;\n"
+    "    }\n"
     "    uint ci = uint(gp.x) / 6u;\n"
     "    uint gx = uint(gp.x) % 6u;\n"
-    "    if (ci >= h.count || gx >= 5u) return false;\n"
-    "    uchar g = h.chars[ci];\n"
-    "    if (g >= 19u) return false;\n"
+    "    if (ci >= cnt || gx >= 5u) return false;\n"
+    "    uchar g = h.chars[row * 32u + ci];\n"
+    "    if (g >= 26u) return false;\n"
+    "    row_out = row;\n"
     "    ci_out = ci;\n"
-    "    return ((kHudGlyphs[g][gp.y] >> (4u - gx)) & 1u) != 0u;\n"
+    "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
     "}\n"
     "vertex V fps_hud_vertex(uint id [[vertex_id]], constant FpsHud &h [[buffer(0)]]) {\n"
     "    const float2 c[6] = { float2(0,0), float2(1,0), float2(0,1), float2(1,0), float2(1,1), float2(0,1) };\n"
@@ -1306,13 +1086,13 @@ static NSString *const PRESENT_SOURCE = @
     "    float4 bg = mix(float4(0.05, 0.07, 0.10, 0.76), float4(1.0, 1.0, 1.0, 0.24), border);\n"
     "    bg.a *= edge_a;\n"
     "    int2 gp = int2(floor((v.uv - float2(5.0 * sc, 3.0 * sc)) / sc));\n"
-    "    uint ci = 0;\n"
-    "    if (hud_hit(gp, h, ci)) {\n"
-    "        float3 fg = (ci < h.fps_chars) ? h.color.rgb : float3(0.86, 0.90, 0.94);\n"
+    "    uint row = 0, ci = 0;\n"
+    "    if (hud_hit(gp, h, row, ci)) {\n"
+    "        float3 fg = (row == 0u) ? ((ci < h.fps_chars) ? h.color.rgb : float3(0.86, 0.90, 0.94)) : float3(0.76, 0.84, 0.92);\n"
     "        return float4(fg, 0.98 * edge_a);\n"
     "    }\n"
-    "    uint sci = 0;\n"
-    "    if (hud_hit(gp - int2(1, 1), h, sci)) {\n"
+    "    uint srow = 0, sci = 0;\n"
+    "    if (hud_hit(gp - int2(1, 1), h, srow, sci)) {\n"
     "        return float4(0.0, 0.0, 0.0, 0.85 * edge_a);\n"
     "    }\n"
     "    return bg;\n"
@@ -1341,6 +1121,13 @@ static uint8_t hud_char_code(char ch)
     case 's': return 16;
     case '-': return 17;
     case '|': return 18;
+    case 'C': return 19;
+    case 'U': return 20;
+    case '%': return 21;
+    case 'R': return 22;
+    case 'A': return 23;
+    case 'M': return 24;
+    case 'G': return 25;
     default:  return 11;
     }
 }
@@ -1350,7 +1137,10 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     static u64 ts[64];
     static int head = 0, count = 0;
     static double disp_fps = -1.0, disp_ms = -1.0;
-    static u64 last_update = 0;
+    static double disp_cpu = -1.0, disp_ram_gb = -1.0;
+    static u64 last_update = 0, last_sys_update = 0;
+    static int have_cpu = 0;
+    static u64 prev_active = 0, prev_total = 0;
 
     u64 now = now_ns();
     ts[head] = now;
@@ -1375,26 +1165,67 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         }
     }
 
-    char buf[32];
+    if (last_sys_update == 0 || now - last_sys_update >= 500000000ull) {
+        last_sys_update = now;
+        host_cpu_load_info_data_t cpu;
+        mach_msg_type_number_t ccnt = HOST_CPU_LOAD_INFO_COUNT;
+        if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&cpu, &ccnt) == KERN_SUCCESS) {
+            u64 active = (u64)cpu.cpu_ticks[CPU_STATE_USER]
+                       + (u64)cpu.cpu_ticks[CPU_STATE_SYSTEM]
+                       + (u64)cpu.cpu_ticks[CPU_STATE_NICE];
+            u64 total = active + (u64)cpu.cpu_ticks[CPU_STATE_IDLE];
+            if (have_cpu && total > prev_total) {
+                double pct = 100.0 * (double)(active - prev_active) / (double)(total - prev_total);
+                if (pct < 0.0) pct = 0.0;
+                if (pct > 100.0) pct = 100.0;
+                disp_cpu = pct;
+            }
+            prev_active = active;
+            prev_total = total;
+            have_cpu = 1;
+        }
+        task_vm_info_data_t vm;
+        mach_msg_type_number_t vcnt = TASK_VM_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vcnt) == KERN_SUCCESS) {
+            u64 bytes = vm.phys_footprint ? (u64)vm.phys_footprint : (u64)vm.resident_size;
+            disp_ram_gb = (double)bytes / 1073741824.0;
+        }
+    }
+
+    char row0[32], row1[32];
     int fps_len = 8;
     if (disp_fps >= 0.0) {
         double f = disp_fps > 999.9 ? 999.9 : disp_fps;
         double m = disp_ms > 999.9 ? 999.9 : disp_ms;
-        snprintf(buf, sizeof(buf), "%4.1f FPS | %4.1f ms", f, m);
+        snprintf(row0, sizeof(row0), "%4.1f FPS | %4.1f ms", f, m);
     } else {
-        snprintf(buf, sizeof(buf), "--.- FPS | --.- ms");
+        snprintf(row0, sizeof(row0), "--.- FPS | --.- ms");
+    }
+    if (disp_cpu >= 0.0 && disp_ram_gb >= 0.0) {
+        double r = disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb;
+        snprintf(row1, sizeof(row1), "CPU %3.0f%% | RAM %4.1fG", disp_cpu, r);
+    } else if (disp_ram_gb >= 0.0) {
+        double r = disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb;
+        snprintf(row1, sizeof(row1), "CPU  --%% | RAM %4.1fG", r);
+    } else {
+        snprintf(row1, sizeof(row1), "CPU  --%% | RAM --.-G");
     }
 
     memset(hud, 0, sizeof(*hud));
-    uint32_t len = (uint32_t)strlen(buf);
-    if (len > 32) len = 32;
-    for (uint32_t i = 0; i < len; i++) hud->chars[i] = hud_char_code(buf[i]);
-    hud->count = len;
+    uint32_t len0 = (uint32_t)strlen(row0);
+    uint32_t len1 = (uint32_t)strlen(row1);
+    if (len0 > 32) len0 = 32;
+    if (len1 > 32) len1 = 32;
+    for (uint32_t i = 0; i < len0; i++) hud->chars[i] = hud_char_code(row0[i]);
+    for (uint32_t i = 0; i < len1; i++) hud->chars[32u + i] = hud_char_code(row1[i]);
+    hud->count0 = len0;
     hud->fps_chars = (uint32_t)fps_len;
+    hud->count1 = len1;
 
+    uint32_t max_len = len0 > len1 ? len0 : len1;
     float sc = (target_h >= 1200.0f) ? 4.0f : ((target_h >= 800.0f) ? 3.0f : 2.0f);
-    float box_w = ((float)(len * 6u - 1u) + 10.0f) * sc;
-    float box_h = (7.0f + 6.0f) * sc;
+    float box_w = ((float)(max_len * 6u - 1u) + 10.0f) * sc;
+    float box_h = (17.0f + 6.0f) * sc;
     float margin = 6.0f * sc;
     hud->rect[0] = margin;
     hud->rect[1] = margin;
@@ -1443,713 +1274,6 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     return present_pipeline;
 }
 
-// ============================================================================
-// Opt-in HUD-free lossless Metal frame capture (`VICTORY_METAL_CAPTURE`, off by default).
-//   VICTORY_METAL_CAPTURE=<dir>          : POSIX or Wine Z:\... folder outside git repo
-//   VICTORY_METAL_CAPTURE_FRAMES=<spec>  : "every:N" (default every:60), "all", or "f1,f2,..."
-// Captures the composited world + UI overlay at native world-plane resolution BEFORE
-// the FPS HUD pill is drawn, writing lossless RGB24 PNGs asynchronously via zlib.
-// ============================================================================
-static NSString *cap_dir;
-static int cap_mode;       // 0=off, 1=every:N, 2=list, 3=all
-static u64 cap_every = 60;
-static u64 cap_list[256];
-static int cap_list_len;
-static dispatch_queue_t cap_write_queue;
-static id<MTLTexture> cap_tex;
-static u64 cap_tex_w, cap_tex_h;
-static _Atomic u64 cap_saved_count;
-
-static int cap_path_inside_repo(NSString *path)
-{
-    NSString *cur = [path stringByStandardizingPath];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    for (int depth = 0; depth < 64 && cur.length > 0; depth++) {
-        NSString *marker = [cur stringByAppendingPathComponent:@".victory-root"];
-        if ([fm fileExistsAtPath:marker]) return 1;
-        NSString *parent = [cur stringByDeletingLastPathComponent];
-        if ([parent isEqualToString:cur]) break;
-        cur = parent;
-    }
-    return 0;
-}
-
-static void cap_atexit_drain(void)
-{
-    if (cap_write_queue) dispatch_sync(cap_write_queue, ^{});
-    u64 n = atomic_load(&cap_saved_count);
-    if (n > 0 && cap_dir)
-        fprintf(stderr, "victory_metal: frame capture saved %llu PNG(s) to %s\n", n, cap_dir.UTF8String);
-}
-
-static void cap_init(void)
-{
-    const char *raw = getenv("VICTORY_METAL_CAPTURE");
-    if (!raw || !raw[0]) return;
-    char buf[1024];
-    size_t i = 0, o = 0;
-    if ((raw[0] == 'Z' || raw[0] == 'z') && raw[1] == ':') i = 2;
-    for (; raw[i] && o + 1 < sizeof(buf); i++) buf[o++] = raw[i] == '\\' ? '/' : raw[i];
-    buf[o] = 0;
-    if (buf[0] != '/') {
-        fprintf(stderr, "victory_metal: VICTORY_METAL_CAPTURE must be an absolute path (got %s)\n", raw);
-        return;
-    }
-    NSString *dir = [[NSString stringWithUTF8String:buf] stringByStandardizingPath];
-    if (cap_path_inside_repo(dir)) {
-        fprintf(stderr, "victory_metal: refusing VICTORY_METAL_CAPTURE inside repository (%s)\n", dir.UTF8String);
-        return;
-    }
-    NSError *err = nil;
-    if (![[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&err]) {
-        fprintf(stderr, "victory_metal: VICTORY_METAL_CAPTURE mkdir failed (%s): %s\n",
-                dir.UTF8String, err.localizedDescription.UTF8String ?: "?");
-        return;
-    }
-    cap_dir = dir;
-    cap_mode = 1;
-    cap_every = 60;
-    const char *spec = getenv("VICTORY_METAL_CAPTURE_FRAMES");
-    if (spec && spec[0]) {
-        if (strcasecmp(spec, "all") == 0) {
-            cap_mode = 3;
-        } else if (strncasecmp(spec, "every:", 6) == 0) {
-            long long n = atoll(spec + 6);
-            cap_mode = 1;
-            cap_every = (n >= 1) ? (u64)n : 60;
-        } else {
-            cap_mode = 2;
-            cap_list_len = 0;
-            const char *p = spec;
-            while (*p && cap_list_len < 256) {
-                char *end = NULL;
-                unsigned long long v = strtoull(p, &end, 10);
-                if (end > p) cap_list[cap_list_len++] = (u64)v;
-                while (*end && (*end == ',' || *end == ' ')) end++;
-                if (end == p) break;
-                p = end;
-            }
-            if (cap_list_len == 0) { cap_mode = 1; cap_every = 60; }
-        }
-    }
-    cap_write_queue = dispatch_queue_create("victory.metal.capture", DISPATCH_QUEUE_SERIAL);
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ atexit(cap_atexit_drain); });
-    fprintf(stderr, "victory_metal: frame capture enabled -> %s (spec=%s)\n",
-            cap_dir.UTF8String, (spec && spec[0]) ? spec : "every:60");
-}
-
-static int cap_wanted(u64 frame)
-{
-    if (!cap_mode) return 0;
-    if (cap_mode == 3) return 1;
-    if (cap_mode == 1) return frame > 0 && (frame % cap_every) == 0;
-    for (int i = 0; i < cap_list_len; i++) {
-        if (cap_list[i] == frame) return 1;
-    }
-    return 0;
-}
-
-static void png_append_chunk(NSMutableData *out, const char type[4], const void *data, uint32_t len)
-{
-    uint8_t be[4] = { (uint8_t)(len >> 24), (uint8_t)(len >> 16), (uint8_t)(len >> 8), (uint8_t)len };
-    [out appendBytes:be length:4];
-    [out appendBytes:type length:4];
-    if (len && data) [out appendBytes:data length:len];
-    uLong c = crc32(0L, Z_NULL, 0);
-    c = crc32(c, (const Bytef *)type, 4);
-    if (len && data) c = crc32(c, (const Bytef *)data, len);
-    uint8_t cbe[4] = { (uint8_t)(c >> 24), (uint8_t)(c >> 16), (uint8_t)(c >> 8), (uint8_t)c };
-    [out appendBytes:cbe length:4];
-}
-
-static int cap_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w, uint32_t h, size_t bpr)
-{
-    if (!bgra || !w || !h) return 0;
-    size_t row_bytes = (size_t)w * 3 + 1;
-    size_t raw_len = row_bytes * (size_t)h;
-    uint8_t *raw = malloc(raw_len);
-    if (!raw) return 0;
-    for (uint32_t y = 0; y < h; y++) {
-        uint8_t *dst = raw + (size_t)y * row_bytes;
-        const uint8_t *src = bgra + (size_t)y * bpr;
-        dst[0] = 0; // PNG filter: None
-        dst++;
-        for (uint32_t x = 0; x < w; x++) {
-            dst[x * 3 + 0] = src[x * 4 + 2];
-            dst[x * 3 + 1] = src[x * 4 + 1];
-            dst[x * 3 + 2] = src[x * 4 + 0];
-        }
-    }
-    uLongf comp_cap = compressBound((uLong)raw_len);
-    uint8_t *comp = malloc(comp_cap);
-    if (!comp) { free(raw); return 0; }
-    int zrc = compress2(comp, &comp_cap, raw, (uLong)raw_len, 3);
-    free(raw);
-    if (zrc != Z_OK) { free(comp); return 0; }
-
-    NSMutableData *png = [NSMutableData dataWithCapacity:comp_cap + 64];
-    static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a };
-    [png appendBytes:sig length:8];
-    uint8_t ihdr[13] = {
-        (uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w,
-        (uint8_t)(h >> 24), (uint8_t)(h >> 16), (uint8_t)(h >> 8), (uint8_t)h,
-        8, 2, 0, 0, 0
-    };
-    png_append_chunk(png, "IHDR", ihdr, 13);
-    png_append_chunk(png, "IDAT", comp, (uint32_t)comp_cap);
-    png_append_chunk(png, "IEND", NULL, 0);
-    free(comp);
-
-    NSString *dst_path = [NSString stringWithUTF8String:path];
-    NSString *tmp_path = [NSString stringWithFormat:@"%@.tmp.%d", dst_path, (int)getpid()];
-    BOOL ok = [png writeToFile:tmp_path atomically:NO];
-    if (ok) {
-        if (rename(tmp_path.UTF8String, path) != 0) { unlink(tmp_path.UTF8String); return 0; }
-        return 1;
-    }
-    unlink(tmp_path.UTF8String);
-    return 0;
-}
-
-static id<MTLTexture> cap_ensure_texture(u64 w, u64 h)
-{
-    if (cap_tex && cap_tex_w == w && cap_tex_h == h) return cap_tex;
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                  width:(NSUInteger)w
-                                                                                 height:(NSUInteger)h
-                                                                              mipmapped:NO];
-    td.storageMode = MTLStorageModePrivate;
-    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-    td.hazardTrackingMode = MTLHazardTrackingModeTracked;
-    cap_tex = [device newTextureWithDescriptor:td];
-    cap_tex_w = cap_tex ? w : 0;
-    cap_tex_h = cap_tex ? h : 0;
-    return cap_tex;
-}
-
-// ============================================================================
-// Opt-in Apple MetalFX upscaling (`VICTORY_METALFX=spatial|temporal`, off by default).
-//   - `VICTORY_METALFX=spatial`: upscales the 3D world plane in `present()` using
-//     `MTLFXSpatialScaler` before compositing the crisp native-res UI overlay on top.
-//   - `VICTORY_METALFX_COLOR=perceptual|linear|hdr`: spatial color processing mode.
-//   - `VICTORY_METALFX_OUTPUT=WxH`: use a fixed spatial output drawable size.
-//   - `VICTORY_METALFX_TRACE=1`: report the first successfully encoded and completed spatial frame.
-//   - `K_METALFX_UPSCALE`: stream opcode for explicit spatial or `MTLFXTemporalScaler`
-//     passes (color + depth + motion vectors + jitter + optional reactive mask).
-// ============================================================================
-static int mfx_mode;        // 0=off, 1=spatial, 2=temporal
-static int mfx_color_mode;  // 0=perceptual, 1=linear, 2=hdr
-static int mfx_spatial_ok;
-static int mfx_temporal_ok;
-static int mfx_fg_enabled;  // VICTORY_METALFX_FG=1 (opt-in)
-static int mfx_fg_ok;
-static int mfx_fg_mtl4_ok;
-static int mfx_trace;
-static _Atomic int mfx_traced_success;
-// Opt-in one-frame render-target & MetalFX candidate inspector (`VICTORY_METAL_INSPECT_FRAME=N`).
-static u64 inspect_frame;
-static u64 inspect_cur_frame = 1;
-static u64 inspect_pass_seq;
-
-static const char *inspect_fmt_name(MTLPixelFormat fmt)
-{
-    switch ((u64)fmt) {
-    case 10: return "R8Unorm";
-    case 25: return "R16F";
-    case 55: return "R32F";
-    case 60: return "RG16Unorm";
-    case 62: return "RG16Snorm";
-    case 65: return "RG16F";
-    case 70: return "RGBA8";
-    case 71: return "RGBA8_sRGB";
-    case 80: return "BGRA8";
-    case 81: return "BGRA8_sRGB";
-    case 90: return "RGB10A2";
-    case 92: return "RG11B10F";
-    case 93: return "RGB9E5";
-    case 105: return "RG32F";
-    case 115: return "RGBA16F";
-    case 125: return "RGBA32F";
-    case 250: return "D16";
-    case 252: return "D32F";
-    case 260: return "D32FS8";
-    default: return "fmt";
-    }
-}
-
-static const char *inspect_candidate_tag(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, int is_depth)
-{
-    if (w < 320 || h < 180) return "";
-    if (is_depth || fmt == MTLPixelFormatDepth32Float || fmt == MTLPixelFormatDepth32Float_Stencil8
-        || fmt == MTLPixelFormatDepth16Unorm || fmt == MTLPixelFormatR32Float)
-        return " [DEPTH]";
-    if (fmt == MTLPixelFormatRG16Float || fmt == MTLPixelFormatRG32Float
-        || fmt == MTLPixelFormatRG16Snorm || fmt == MTLPixelFormatRG16Unorm)
-        return " [MOTION_VEC]";
-    if (fmt == MTLPixelFormatRGBA16Float || fmt == MTLPixelFormatRG11B10Float || fmt == MTLPixelFormatRGB10A2Unorm)
-        return " [COLOR_HDR]";
-    if (fmt == MTLPixelFormatBGRA8Unorm || fmt == MTLPixelFormatBGRA8Unorm_sRGB
-        || fmt == MTLPixelFormatRGBA8Unorm || fmt == MTLPixelFormatRGBA8Unorm_sRGB)
-        return " [COLOR_LDR]";
-    return "";
-}
-
-struct mfx_scaler_entry {
-    int used;
-    uint32_t mode; // 0=spatial, 1=temporal
-    u64 color_fmt, depth_fmt, motion_fmt, reactive_fmt, output_fmt;
-    u64 in_w, in_h, out_w, out_h;
-    u64 desc_flags; // spatial: color_mode; temporal: bit0=auto_exp, bit1=sync_init, bit2=dyn_res, bit3=reactive
-    u64 last_use;
-    __strong id<MTLFXSpatialScaler> spatial;
-    __strong id<MTLFXTemporalScaler> temporal;
-};
-#define MFX_SCALER_CACHE_CAP 8
-static struct mfx_scaler_entry mfx_cache[MFX_SCALER_CACHE_CAP];
-
-struct mfx_fg_entry {
-    int used;
-    u64 color_fmt, depth_fmt, motion_fmt, ui_fmt, output_fmt;
-    u64 in_w, in_h, out_w, out_h;
-    u64 last_use;
-    __strong id interp; // id<MTLFXFrameInterpolator> on macOS 26+
-};
-#define MFX_FG_CACHE_CAP 4
-static struct mfx_fg_entry mfx_fg_cache[MFX_FG_CACHE_CAP];
-static u64 mfx_use_clock;
-static id<MTLTexture> mfx_present_out;
-static u64 mfx_present_out_w, mfx_present_out_h, mfx_present_out_fmt, mfx_present_out_usage;
-static id<MTLTexture> mfx_present_in;
-static u64 mfx_present_in_w, mfx_present_in_h, mfx_present_in_fmt, mfx_present_in_usage;
-
-static void mfx_init(void)
-{
-    if ([MTLFXSpatialScalerDescriptor class])
-        mfx_spatial_ok = [MTLFXSpatialScalerDescriptor supportsDevice:device] ? 1 : 0;
-    if ([MTLFXTemporalScalerDescriptor class])
-        mfx_temporal_ok = [MTLFXTemporalScalerDescriptor supportsDevice:device] ? 1 : 0;
-    if (@available(macOS 26.0, *)) {
-        if ([MTLFXFrameInterpolatorDescriptor class]) {
-            mfx_fg_ok = [MTLFXFrameInterpolatorDescriptor supportsDevice:device] ? 1 : 0;
-            mfx_fg_mtl4_ok = [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:device] ? 1 : 0;
-        }
-    }
-    const char *raw = getenv("VICTORY_METALFX");
-    if (raw && raw[0]) {
-        if (strcasecmp(raw, "spatial") == 0 || strcmp(raw, "1") == 0) {
-            mfx_mode = mfx_spatial_ok ? 1 : 0;
-            if (!mfx_spatial_ok)
-                fprintf(stderr, "victory_metal: VICTORY_METALFX=spatial requested but device lacks MTLFXSpatialScaler\n");
-        } else if (strcasecmp(raw, "temporal") == 0) {
-            mfx_mode = mfx_temporal_ok ? 2 : 0;
-            if (!mfx_temporal_ok)
-                fprintf(stderr, "victory_metal: VICTORY_METALFX=temporal requested but device lacks MTLFXTemporalScaler\n");
-        }
-    }
-    const char *fg = getenv("VICTORY_METALFX_FG");
-    if (fg && fg[0] && strcmp(fg, "0") != 0 && strcasecmp(fg, "false") != 0 && strcasecmp(fg, "off") != 0) {
-        if (mfx_fg_ok) {
-            mfx_fg_enabled = 1;
-            fprintf(stderr, "victory_metal: MetalFX Frame Interpolation enabled (fg=1, metal4fx=%d)\n", mfx_fg_mtl4_ok);
-        } else {
-            fprintf(stderr, "victory_metal: VICTORY_METALFX_FG=1 requested but MTLFXFrameInterpolator is unavailable on this OS/GPU; falling back cleanly\n");
-        }
-    }
-    const char *cm = getenv("VICTORY_METALFX_COLOR");
-    if (cm && cm[0]) {
-        if (strcasecmp(cm, "linear") == 0) mfx_color_mode = 1;
-        else if (strcasecmp(cm, "hdr") == 0) mfx_color_mode = 2;
-        else mfx_color_mode = 0;
-    }
-    if (mfx_mode > 0) {
-        fprintf(stderr, "victory_metal: MetalFX enabled (mode=%s, color=%s, spatial=%d, temporal=%d, fg=%d, metal4fx=%d)\n",
-                mfx_mode == 1 ? "spatial" : "temporal",
-                mfx_color_mode == 1 ? "linear" : (mfx_color_mode == 2 ? "hdr" : "perceptual"),
-                mfx_spatial_ok, mfx_temporal_ok, mfx_fg_ok, mfx_fg_mtl4_ok);
-    }
-    const char *output = getenv("VICTORY_METALFX_OUTPUT");
-    if (mfx_mode == 1 && output && output[0]) {
-        unsigned w, h;
-        char trailing;
-        if (sscanf(output, "%ux%u%c", &w, &h, &trailing) == 2 &&
-            w > 0 && h > 0 && w <= 4096 && h <= 4096) {
-            mfx_drawable_size = CGSizeMake(w, h);
-            fprintf(stderr, "victory_metal: fixed MetalFX drawable %ux%u\n", w, h);
-        } else {
-            fprintf(stderr, "victory_metal: VICTORY_METALFX_OUTPUT expects WxH, up to 4096 per side\n");
-        }
-    }
-    const char *trace = getenv("VICTORY_METALFX_TRACE");
-    mfx_trace = trace && strcmp(trace, "1") == 0;
-    const char *ins = getenv("VICTORY_METAL_INSPECT_FRAME");
-    if (ins && ins[0]) {
-        long long n = atoll(ins);
-        if (n >= 1) {
-            inspect_frame = (u64)n;
-            fprintf(stderr, "victory_metal: one-frame target inspector armed for frame %llu\n", inspect_frame);
-        }
-    }
-}
-
-static id<MTLFXSpatialScaler> mfx_get_spatial_scaler(
-    MTLPixelFormat color_fmt, MTLPixelFormat output_fmt,
-    NSUInteger in_w, NSUInteger in_h, NSUInteger out_w, NSUInteger out_h,
-    int color_mode)
-{
-    if (!mfx_spatial_ok || !in_w || !in_h || !out_w || !out_h) return nil;
-    u64 df = (u64)(color_mode & 3);
-    int victim = 0;
-    u64 oldest = ~0ull;
-    for (int i = 0; i < MFX_SCALER_CACHE_CAP; i++) {
-        struct mfx_scaler_entry *e = &mfx_cache[i];
-        if (e->used && e->mode == 0 && e->color_fmt == (u64)color_fmt && e->output_fmt == (u64)output_fmt
-            && e->in_w == (u64)in_w && e->in_h == (u64)in_h
-            && e->out_w == (u64)out_w && e->out_h == (u64)out_h
-            && e->desc_flags == df && e->spatial) {
-            e->last_use = ++mfx_use_clock;
-            return e->spatial;
-        }
-        if (!e->used) { victim = i; oldest = 0; }
-        else if (e->last_use < oldest) { oldest = e->last_use; victim = i; }
-    }
-    MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
-    d.colorTextureFormat = color_fmt;
-    d.outputTextureFormat = output_fmt;
-    d.inputWidth = in_w;
-    d.inputHeight = in_h;
-    d.outputWidth = out_w;
-    d.outputHeight = out_h;
-    d.colorProcessingMode = (color_mode == 1) ? MTLFXSpatialScalerColorProcessingModeLinear
-                          : (color_mode == 2) ? MTLFXSpatialScalerColorProcessingModeHDR
-                                              : MTLFXSpatialScalerColorProcessingModePerceptual;
-    id<MTLFXSpatialScaler> sc = [d newSpatialScalerWithDevice:device];
-    if (!sc) {
-        static _Atomic u64 sp_fail;
-        if (atomic_fetch_add(&sp_fail, 1) < 4)
-            fprintf(stderr, "victory_metal: MTLFXSpatialScaler creation failed (%lux%lu fmt=%lu -> %lux%lu fmt=%lu)\n",
-                    (unsigned long)in_w, (unsigned long)in_h, (unsigned long)color_fmt,
-                    (unsigned long)out_w, (unsigned long)out_h, (unsigned long)output_fmt);
-        return nil;
-    }
-    struct mfx_scaler_entry *slot = &mfx_cache[victim];
-    slot->used = 1;
-    slot->mode = 0;
-    slot->color_fmt = (u64)color_fmt;
-    slot->depth_fmt = 0;
-    slot->motion_fmt = 0;
-    slot->reactive_fmt = 0;
-    slot->output_fmt = (u64)output_fmt;
-    slot->in_w = (u64)in_w;
-    slot->in_h = (u64)in_h;
-    slot->out_w = (u64)out_w;
-    slot->out_h = (u64)out_h;
-    slot->desc_flags = df;
-    slot->last_use = ++mfx_use_clock;
-    slot->spatial = sc;
-    slot->temporal = nil;
-    return sc;
-}
-
-static id<MTLFXTemporalScaler> mfx_get_temporal_scaler(
-    MTLPixelFormat color_fmt, MTLPixelFormat depth_fmt, MTLPixelFormat motion_fmt,
-    MTLPixelFormat reactive_fmt, MTLPixelFormat output_fmt,
-    NSUInteger in_w, NSUInteger in_h, NSUInteger out_w, NSUInteger out_h,
-    int auto_exp, int sync_init, int dyn_res)
-{
-    if (!mfx_temporal_ok || !in_w || !in_h || !out_w || !out_h) return nil;
-    u64 df = (auto_exp ? 1ull : 0ull) | (sync_init ? 2ull : 0ull) | (dyn_res ? 4ull : 0ull)
-           | (reactive_fmt != MTLPixelFormatInvalid ? 8ull : 0ull);
-    int victim = 0;
-    u64 oldest = ~0ull;
-    for (int i = 0; i < MFX_SCALER_CACHE_CAP; i++) {
-        struct mfx_scaler_entry *e = &mfx_cache[i];
-        if (e->used && e->mode == 1 && e->color_fmt == (u64)color_fmt
-            && e->depth_fmt == (u64)depth_fmt && e->motion_fmt == (u64)motion_fmt
-            && e->reactive_fmt == (u64)reactive_fmt && e->output_fmt == (u64)output_fmt
-            && e->in_w == (u64)in_w && e->in_h == (u64)in_h
-            && e->out_w == (u64)out_w && e->out_h == (u64)out_h
-            && e->desc_flags == df && e->temporal) {
-            e->last_use = ++mfx_use_clock;
-            return e->temporal;
-        }
-        if (!e->used) { victim = i; oldest = 0; }
-        else if (e->last_use < oldest) { oldest = e->last_use; victim = i; }
-    }
-    MTLFXTemporalScalerDescriptor *d = [MTLFXTemporalScalerDescriptor new];
-    d.colorTextureFormat = color_fmt;
-    d.depthTextureFormat = depth_fmt;
-    d.motionTextureFormat = motion_fmt;
-    d.outputTextureFormat = output_fmt;
-    d.inputWidth = in_w;
-    d.inputHeight = in_h;
-    d.outputWidth = out_w;
-    d.outputHeight = out_h;
-    d.autoExposureEnabled = auto_exp ? YES : NO;
-    d.requiresSynchronousInitialization = sync_init ? YES : NO;
-    if (dyn_res) {
-        d.inputContentPropertiesEnabled = YES;
-        d.inputContentMinScale = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
-        d.inputContentMaxScale = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
-    }
-    if (reactive_fmt != MTLPixelFormatInvalid) {
-        d.reactiveMaskTextureEnabled = YES;
-        d.reactiveMaskTextureFormat = reactive_fmt;
-    }
-    id<MTLFXTemporalScaler> sc = [d newTemporalScalerWithDevice:device];
-    if (!sc) {
-        static _Atomic u64 tp_fail;
-        if (atomic_fetch_add(&tp_fail, 1) < 4)
-            fprintf(stderr, "victory_metal: MTLFXTemporalScaler creation failed (%lux%lu c=%lu d=%lu mv=%lu -> %lux%lu o=%lu)\n",
-                    (unsigned long)in_w, (unsigned long)in_h, (unsigned long)color_fmt,
-                    (unsigned long)depth_fmt, (unsigned long)motion_fmt,
-                    (unsigned long)out_w, (unsigned long)out_h, (unsigned long)output_fmt);
-        return nil;
-    }
-    struct mfx_scaler_entry *slot = &mfx_cache[victim];
-    slot->used = 1;
-    slot->mode = 1;
-    slot->color_fmt = (u64)color_fmt;
-    slot->depth_fmt = (u64)depth_fmt;
-    slot->motion_fmt = (u64)motion_fmt;
-    slot->reactive_fmt = (u64)reactive_fmt;
-    slot->output_fmt = (u64)output_fmt;
-    slot->in_w = (u64)in_w;
-    slot->in_h = (u64)in_h;
-    slot->out_w = (u64)out_w;
-    slot->out_h = (u64)out_h;
-    slot->desc_flags = df;
-    slot->last_use = ++mfx_use_clock;
-    slot->spatial = nil;
-    slot->temporal = sc;
-    return sc;
-}
-
-static id<MTLTexture> mfx_ensure_private_tex(
-    __strong id<MTLTexture> *slot, u64 *sw, u64 *sh, u64 *sfmt, u64 *susage,
-    u64 w, u64 h, MTLPixelFormat fmt, MTLTextureUsage usage)
-{
-    if (*slot && *sw == w && *sh == h && *sfmt == (u64)fmt && (*susage & usage) == usage)
-        return *slot;
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
-                                                                                  width:(NSUInteger)w
-                                                                                 height:(NSUInteger)h
-                                                                              mipmapped:NO];
-    td.storageMode = MTLStorageModePrivate;
-    td.usage = usage;
-    td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-    id<MTLTexture> t = [device newTextureWithDescriptor:td];
-    if (!t) return nil;
-    make_resident(t);
-    *slot = t;
-    *sw = w;
-    *sh = h;
-    *sfmt = (u64)fmt;
-    *susage = (u64)usage;
-    return t;
-}
-
-API_AVAILABLE(macos(26.0))
-static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
-    MTLPixelFormat color_fmt, MTLPixelFormat depth_fmt, MTLPixelFormat motion_fmt,
-    MTLPixelFormat ui_fmt, MTLPixelFormat output_fmt,
-    NSUInteger in_w, NSUInteger in_h, NSUInteger out_w, NSUInteger out_h)
-{
-    if (!mfx_fg_ok || !in_w || !in_h || !out_w || !out_h) return nil;
-    int victim = 0;
-    u64 oldest = ~0ull;
-    for (int i = 0; i < MFX_FG_CACHE_CAP; i++) {
-        struct mfx_fg_entry *e = &mfx_fg_cache[i];
-        if (e->used && e->color_fmt == (u64)color_fmt && e->depth_fmt == (u64)depth_fmt
-            && e->motion_fmt == (u64)motion_fmt && e->ui_fmt == (u64)ui_fmt
-            && e->output_fmt == (u64)output_fmt
-            && e->in_w == (u64)in_w && e->in_h == (u64)in_h
-            && e->out_w == (u64)out_w && e->out_h == (u64)out_h && e->interp) {
-            e->last_use = ++mfx_use_clock;
-            return (id<MTLFXFrameInterpolator>)e->interp;
-        }
-        if (!e->used) { victim = i; oldest = 0; }
-        else if (e->last_use < oldest) { oldest = e->last_use; victim = i; }
-    }
-    MTLFXFrameInterpolatorDescriptor *d = [MTLFXFrameInterpolatorDescriptor new];
-    d.colorTextureFormat = color_fmt;
-    d.outputTextureFormat = output_fmt;
-    d.depthTextureFormat = depth_fmt;
-    d.motionTextureFormat = motion_fmt;
-    if (ui_fmt != MTLPixelFormatInvalid) d.uiTextureFormat = ui_fmt;
-    d.inputWidth = in_w;
-    d.inputHeight = in_h;
-    d.outputWidth = out_w;
-    d.outputHeight = out_h;
-    id<MTLFXFrameInterpolator> fg = [d newFrameInterpolatorWithDevice:device];
-    if (!fg) {
-        static _Atomic u64 fg_fail;
-        if (atomic_fetch_add(&fg_fail, 1) < 4)
-            fprintf(stderr, "victory_metal: MTLFXFrameInterpolator creation failed (%lux%lu c=%lu d=%lu mv=%lu ui=%lu -> %lux%lu o=%lu)\n",
-                    (unsigned long)in_w, (unsigned long)in_h, (unsigned long)color_fmt,
-                    (unsigned long)depth_fmt, (unsigned long)motion_fmt, (unsigned long)ui_fmt,
-                    (unsigned long)out_w, (unsigned long)out_h, (unsigned long)output_fmt);
-        return nil;
-    }
-    struct mfx_fg_entry *slot = &mfx_fg_cache[victim];
-    slot->used = 1;
-    slot->color_fmt = (u64)color_fmt;
-    slot->depth_fmt = (u64)depth_fmt;
-    slot->motion_fmt = (u64)motion_fmt;
-    slot->ui_fmt = (u64)ui_fmt;
-    slot->output_fmt = (u64)output_fmt;
-    slot->in_w = (u64)in_w;
-    slot->in_h = (u64)in_h;
-    slot->out_w = (u64)out_w;
-    slot->out_h = (u64)out_h;
-    slot->last_use = ++mfx_use_clock;
-    slot->interp = fg;
-    return fg;
-}
-
-// Opt-in hardware ray tracing prototype via Apple MTLAccelerationStructure +
-// MSL 3.2 metal::raytracing::intersector<triangle_data, instancing> (AGE-21).
-// Enable via VICTORY_METAL_RT=1 (direct bridge API is always available when
-// device.supportsRaytracing is true).
-static int rt_supported = 0;
-static int rt_enabled = 0;
-static id<MTLComputePipelineState> rt_trace_pso;
-static os_unfair_lock rt_lock = OS_UNFAIR_LOCK_INIT;
-static NSMutableDictionary<NSNumber *, NSArray<id<MTLAccelerationStructure>> *> *rt_tlas_blases;
-
-static void rt_init(void)
-{
-    rt_supported = (device && device.supportsRaytracing) ? 1 : 0;
-    const char *env = getenv("VICTORY_METAL_RT");
-    rt_enabled = (env && env[0] && env[0] != '0') ? 1 : 0;
-    rt_tlas_blases = [NSMutableDictionary new];
-    if (rt_enabled) {
-        fprintf(stderr, "victory_metal: hardware ray tracing enabled (supportsRaytracing=%d)\n", rt_supported);
-    }
-}
-
-static void rt_remember_tlas(u64 handle, NSArray<id<MTLAccelerationStructure>> *blases)
-{
-    if (!handle || !blases) return;
-    os_unfair_lock_lock(&rt_lock);
-    if (!rt_tlas_blases) rt_tlas_blases = [NSMutableDictionary new];
-    rt_tlas_blases[@(handle)] = [blases copy];
-    os_unfair_lock_unlock(&rt_lock);
-}
-
-static NSArray<id<MTLAccelerationStructure>> *rt_get_tlas_blases(u64 handle)
-{
-    if (!handle) return nil;
-    os_unfair_lock_lock(&rt_lock);
-    NSArray<id<MTLAccelerationStructure>> *res = rt_tlas_blases[@(handle)];
-    os_unfair_lock_unlock(&rt_lock);
-    return res;
-}
-
-static void rt_forget_tlas(u64 handle)
-{
-    if (!handle || !rt_tlas_blases) return;
-    os_unfair_lock_lock(&rt_lock);
-    [rt_tlas_blases removeObjectForKey:@(handle)];
-    os_unfair_lock_unlock(&rt_lock);
-}
-
-static NSString *const RT_SOURCE = @
-    "#include <metal_stdlib>\n"
-    "#include <metal_raytracing>\n"
-    "using namespace metal;\n"
-    "using namespace metal::raytracing;\n"
-    "struct RtRay {\n"
-    "    float ox, oy, oz, tmin;\n"
-    "    float dx, dy, dz, tmax;\n"
-    "};\n"
-    "struct RtHit {\n"
-    "    float t;\n"
-    "    uint inst_id;\n"
-    "    uint prim_id;\n"
-    "    uint hit;\n"
-    "    float bary_u;\n"
-    "    float bary_v;\n"
-    "    uint pad0;\n"
-    "    uint pad1;\n"
-    "};\n"
-    "struct RtParams {\n"
-    "    uint count;\n"
-    "    uint mask;\n"
-    "    uint any_hit;\n"
-    "    uint pad;\n"
-    "};\n"
-    "kernel void rt_trace_rays(\n"
-    "    instance_acceleration_structure tlas [[buffer(0)]],\n"
-    "    device const RtRay *rays [[buffer(1)]],\n"
-    "    device RtHit *hits [[buffer(2)]],\n"
-    "    constant RtParams &p [[buffer(3)]],\n"
-    "    uint gid [[thread_position_in_grid]])\n"
-    "{\n"
-    "    if (gid >= p.count) return;\n"
-    "    RtRay r = rays[gid];\n"
-    "    ray mr;\n"
-    "    mr.origin = float3(r.ox, r.oy, r.oz);\n"
-    "    mr.direction = float3(r.dx, r.dy, r.dz);\n"
-    "    mr.min_distance = r.tmin;\n"
-    "    mr.max_distance = r.tmax;\n"
-    "    intersector<triangle_data, instancing> inter;\n"
-    "    inter.assume_geometry_type(geometry_type::triangle);\n"
-    "    inter.force_opacity(forced_opacity::opaque);\n"
-    "    inter.accept_any_intersection(p.any_hit != 0u);\n"
-    "    auto res = inter.intersect(mr, tlas, p.mask);\n"
-    "    RtHit out;\n"
-    "    out.pad0 = 0;\n"
-    "    out.pad1 = 0;\n"
-    "    if (res.type == intersection_type::triangle) {\n"
-    "        out.t = res.distance;\n"
-    "        out.inst_id = res.instance_id;\n"
-    "        out.prim_id = res.primitive_id;\n"
-    "        out.hit = 1u;\n"
-    "        out.bary_u = res.triangle_barycentric_coord.x;\n"
-    "        out.bary_v = res.triangle_barycentric_coord.y;\n"
-    "    } else {\n"
-    "        out.t = r.tmax;\n"
-    "        out.inst_id = 0xFFFFFFFFu;\n"
-    "        out.prim_id = 0xFFFFFFFFu;\n"
-    "        out.hit = 0u;\n"
-    "        out.bary_u = 0.0f;\n"
-    "        out.bary_v = 0.0f;\n"
-    "    }\n"
-    "    hits[gid] = out;\n"
-    "}\n";
-
-static id<MTLComputePipelineState> rt_pipeline(void)
-{
-    if (!rt_supported) return nil;
-    os_unfair_lock_lock(&rt_lock);
-    id<MTLComputePipelineState> pso = rt_trace_pso;
-    os_unfair_lock_unlock(&rt_lock);
-    if (pso) return pso;
-    NSError *err = nil;
-    MTLCompileOptions *opts = [MTLCompileOptions new];
-    opts.languageVersion = MTLLanguageVersion3_2;
-    id<MTLLibrary> lib = [device newLibraryWithSource:RT_SOURCE options:opts error:&err];
-    if (!lib) {
-        fprintf(stderr, "victory_metal: rt shader compile failed: %s\n",
-                err.localizedDescription.UTF8String ?: "?");
-        return nil;
-    }
-    id<MTLFunction> fn = [lib newFunctionWithName:@"rt_trace_rays"];
-    if (!fn) return nil;
-    pso = [device newComputePipelineStateWithFunction:fn error:&err];
-    if (!pso) {
-        fprintf(stderr, "victory_metal: rt pipeline failed: %s\n",
-                err.localizedDescription.UTF8String ?: "?");
-        return nil;
-    }
-    os_unfair_lock_lock(&rt_lock);
-    if (!rt_trace_pso) rt_trace_pso = pso;
-    pso = rt_trace_pso;
-    os_unfair_lock_unlock(&rt_lock);
-    return pso;
-}
-
 // 3: presents frame `frame`: texture `texture` scaled to the drawable, or a
 // clear to a colour that moves with the frame number when it is 0. The
 // present is committed behind everything submitted before it. `cpu_ns` is
@@ -2158,6 +1282,11 @@ static id<MTLComputePipelineState> rt_pipeline(void)
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
 static NTSTATUS present(void *p)
 {
+    static _Thread_local int present_qos_set = 0;
+    if (!present_qos_set) {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        present_qos_set = 1;
+    }
     struct present_args *a = p;
     @autoreleasepool {
         if (!layer) return 0;
@@ -2188,145 +1317,81 @@ static NTSTATUS present(void *p)
         // be committed in the order its fence waits were encoded, or one
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
-        id<MTLCounterSampleBuffer> prof_sb = nil;
-        struct prof_cb *pcb = NULL;
-        if (__builtin_expect(prof_mode > 0, 0)) {
-            int sb_slot = -1;
-            prof_sb = prof_acquire_sb(&sb_slot);
-            u64 fid = prof_frame_id++;
-            pcb = prof_cb_new(fid, 1, sb_slot);
-            int32_t s0 = -1, s1 = -1, s2 = -1, s3 = -1;
-            if (prof_sb && pcb) {
-                s0 = 0; s1 = 1; s2 = 2; s3 = 3;
-                pcb->sample_count = 4;
-                pass.sampleBufferAttachments[0].sampleBuffer = prof_sb;
-                pass.sampleBufferAttachments[0].startOfVertexSampleIndex = s0;
-                pass.sampleBufferAttachments[0].endOfVertexSampleIndex = s1;
-                pass.sampleBufferAttachments[0].startOfFragmentSampleIndex = s2;
-                pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = s3;
-            }
-            if (pcb) {
-                char pkey[64];
-                snprintf(pkey, sizeof(pkey), "present:%lux%lu", (unsigned long)target.width, (unsigned long)target.height);
-                prof_cb_push(pcb, PROF_PRESENT, s0, s1, s2, s3, 1, pkey);
-                prof_on_commit(fid, 1);
-            } else {
-                prof_release_sb(sb_slot);
-            }
-        }
         id<MTLCommandBuffer> commands = [queue commandBuffer];
-        if (__builtin_expect(inspect_frame > 0 && inspect_cur_frame == inspect_frame, 0)) {
-            id<MTLTexture> wt = a->texture ? OBJ(a->texture) : nil;
-            id<MTLTexture> ot = a->overlay ? OBJ(a->overlay) : nil;
-            fprintf(stderr,
-                    "victory_metal: inspect[f=%llu PRESENT] drawable=%lux%lu world=%#llx(%lux%lu %s/%lu) overlay=%#llx(%lux%lu %s/%lu) passes=%llu\n",
-                    inspect_cur_frame,
-                    (unsigned long)target.width, (unsigned long)target.height,
-                    a->texture, (unsigned long)(wt ? wt.width : 0), (unsigned long)(wt ? wt.height : 0),
-                    wt ? inspect_fmt_name(wt.pixelFormat) : "none", (unsigned long)(wt ? wt.pixelFormat : 0),
-                    a->overlay, (unsigned long)(ot ? ot.width : 0), (unsigned long)(ot ? ot.height : 0),
-                    ot ? inspect_fmt_name(ot.pixelFormat) : "none", (unsigned long)(ot ? ot.pixelFormat : 0),
-                    inspect_pass_seq);
-        }
-        if (inspect_frame > 0) inspect_cur_frame++;
-        // Opt-in MetalFX Spatial Upscaling (`VICTORY_METALFX=spatial`): upscale the 3D world plane
-        // to the drawable resolution via MTLFXSpatialScaler before compositing crisp UI overlay on top.
+        int commands_have_blit = 0;
         id<MTLTexture> present_src = a->texture ? OBJ(a->texture) : nil;
-        NSUInteger scaled_input_w = 0, scaled_input_h = 0;
-        if (__builtin_expect(mfx_mode == 1 && pipeline != nil && present_src != nil, 0)) {
+        if (mfx_spatial_enabled && pipeline && present_src &&
+            target.width >= present_src.width && target.height >= present_src.height &&
+            (target.width != present_src.width || target.height != present_src.height)) {
             NSUInteger iw = present_src.width, ih = present_src.height;
-            NSUInteger ow = target.width, oh = target.height;
-            if (iw > 0 && ih > 0 && ow >= iw && oh >= ih && (ow != iw || oh != ih)) {
-                id<MTLFXSpatialScaler> sc = mfx_get_spatial_scaler(
-                    present_src.pixelFormat, MTLPixelFormatBGRA8Unorm, iw, ih, ow, oh, mfx_color_mode);
-                if (sc) {
-                    MTLTextureUsage out_u = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | sc.outputTextureUsage;
-                    id<MTLTexture> out_t = mfx_ensure_private_tex(
-                        &mfx_present_out, &mfx_present_out_w, &mfx_present_out_h,
-                        &mfx_present_out_fmt, &mfx_present_out_usage,
-                        ow, oh, MTLPixelFormatBGRA8Unorm, out_u);
-                    id<MTLTexture> in_t = present_src;
-                    if (out_t && (in_t.usage & sc.colorTextureUsage) != sc.colorTextureUsage) {
-                        MTLTextureUsage in_u = MTLTextureUsageShaderRead | sc.colorTextureUsage;
-                        id<MTLTexture> tmp_in = mfx_ensure_private_tex(
-                            &mfx_present_in, &mfx_present_in_w, &mfx_present_in_h,
-                            &mfx_present_in_fmt, &mfx_present_in_usage,
-                            iw, ih, in_t.pixelFormat, in_u);
-                        if (tmp_in) {
-                            id<MTLBlitCommandEncoder> mblit = [commands blitCommandEncoder];
-                            [mblit waitForFence:fence];
-                            [mblit copyFromTexture:in_t sourceSlice:0 sourceLevel:0
-                                      sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(iw, ih, 1)
-                                         toTexture:tmp_in destinationSlice:0 destinationLevel:0
-                                 destinationOrigin:MTLOriginMake(0, 0, 0)];
-                            [mblit updateFence:fence];
-                            [mblit endEncoding];
-                            in_t = tmp_in;
-                        } else {
-                            out_t = nil;
-                        }
-                    }
-                    if (out_t) {
-                        os_unfair_lock_lock(&residency_lock);
-                        if (residency_dirty) { [residency commit]; residency_dirty = 0; }
-                        os_unfair_lock_unlock(&residency_lock);
-                        sc.colorTexture = in_t;
-                        sc.outputTexture = out_t;
-                        sc.inputContentWidth = iw;
-                        sc.inputContentHeight = ih;
-                        sc.fence = fence;
-                        [sc encodeToCommandBuffer:commands];
-                        if (mfx_trace && !atomic_load(&mfx_traced_success)) {
-                            scaled_input_w = iw;
-                            scaled_input_h = ih;
-                        }
-                        sc.colorTexture = nil;
-                        sc.outputTexture = nil;
-                        present_src = out_t;
+            id<MTLFXSpatialScaler> scaler = mfx_get_spatial_scaler(
+                present_src.pixelFormat, MTLPixelFormatBGRA8Unorm,
+                iw, ih, target.width, target.height);
+            if (scaler) {
+                MTLTextureUsage out_usage = MTLTextureUsageShaderRead |
+                    MTLTextureUsageRenderTarget | scaler.outputTextureUsage;
+                id<MTLTexture> out = mfx_private_texture(
+                    &mfx_output, &mfx_output_w, &mfx_output_h,
+                    &mfx_output_fmt, &mfx_output_usage,
+                    target.width, target.height, MTLPixelFormatBGRA8Unorm, out_usage);
+                id<MTLTexture> input = present_src;
+                MTLTextureUsage in_usage = MTLTextureUsageShaderRead | scaler.colorTextureUsage;
+                if (out && (input.usage & scaler.colorTextureUsage) != scaler.colorTextureUsage) {
+                    input = mfx_private_texture(&mfx_input, &mfx_input_w, &mfx_input_h,
+                        &mfx_input_fmt, &mfx_input_usage,
+                        iw, ih, present_src.pixelFormat, in_usage);
+                    if (input) {
+                        id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+                        [blit waitForFence:fence];
+                        [blit copyFromTexture:present_src sourceSlice:0 sourceLevel:0
+                                sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(iw, ih, 1)
+                                   toTexture:input destinationSlice:0 destinationLevel:0
+                           destinationOrigin:MTLOriginMake(0, 0, 0)];
+                        [blit updateFence:fence];
+                        [blit endEncoding];
+                        commands_have_blit = 1;
                     }
                 }
-            }
-        }
-        // Optional HUD-free lossless frame capture (VICTORY_METAL_CAPTURE): composites
-        // world (or MetalFX-upscaled world) + UI overlay before the FPS HUD pill is drawn.
-        id<MTLBuffer> cap_buf = nil;
-        uint32_t cap_w = 0, cap_h = 0;
-        size_t cap_bpr = 0;
-        u64 cap_frame = a->frame;
-        if (__builtin_expect(cap_mode > 0 && pipeline != nil && present_src != nil && cap_wanted(cap_frame), 0)) {
-            u64 cw = present_src.width, ch = present_src.height;
-            id<MTLTexture> ct = (cw > 0 && ch > 0) ? cap_ensure_texture(cw, ch) : nil;
-            if (ct) {
-                size_t bpr = ((size_t)cw * 4 + 255) & ~(size_t)255;
-                size_t bytes = bpr * (size_t)ch;
-                id<MTLBuffer> cb = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-                if (cb) {
-                    MTLRenderPassDescriptor *cpass = [MTLRenderPassDescriptor renderPassDescriptor];
-                    cpass.colorAttachments[0].texture = ct;
-                    cpass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
-                    cpass.colorAttachments[0].storeAction = MTLStoreActionStore;
-                    id<MTLRenderCommandEncoder> cenc = [commands renderCommandEncoderWithDescriptor:cpass];
-                    [cenc waitForFence:fence beforeStages:MTLRenderStageFragment];
-                    [cenc setRenderPipelineState:pipeline];
-                    [cenc setFragmentTexture:present_src atIndex:0];
-                    [cenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                    if (a->overlay && overlay_pipeline) {
-                        [cenc setRenderPipelineState:overlay_pipeline];
-                        [cenc setFragmentTexture:OBJ(a->overlay) atIndex:0];
-                        [cenc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                if (out && input) {
+                    os_unfair_lock_lock(&residency_lock);
+                    if (residency_added) residency_commit_locked();
+                    os_unfair_lock_unlock(&residency_lock);
+                    scaler.colorTexture = input;
+                    scaler.outputTexture = out;
+                    scaler.inputContentWidth = iw;
+                    scaler.inputContentHeight = ih;
+                    scaler.fence = fence;
+                    // Keep MetalFX on its own retained command buffer. D3DMetal
+                    // submits the title through the same queue; separating the
+                    // scaler from our multi-pass present buffer avoids mixing
+                    // MetalFX's internal work with unretained title resources.
+                    if (commands_have_blit) {
+                        [commands commit];
+                        commands_have_blit = 0;
                     }
-                    [cenc updateFence:fence afterStages:MTLRenderStageFragment];
-                    [cenc endEncoding];
-                    id<MTLBlitCommandEncoder> cblit = [commands blitCommandEncoder];
-                    [cblit copyFromTexture:ct sourceSlice:0 sourceLevel:0
-                              sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(cw, ch, 1)
-                                  toBuffer:cb destinationOffset:0
-                      destinationBytesPerRow:bpr destinationBytesPerImage:bytes];
-                    [cblit endEncoding];
-                    cap_buf = cb;
-                    cap_w = (uint32_t)cw;
-                    cap_h = (uint32_t)ch;
-                    cap_bpr = bpr;
+                    id<MTLCommandBuffer> mfx_commands = [queue commandBuffer];
+                    [scaler encodeToCommandBuffer:mfx_commands];
+                    scaler.colorTexture = nil;
+                    scaler.outputTexture = nil;
+                    NSUInteger mfx_frame = a->frame;
+                    NSUInteger mfx_out_w = target.width, mfx_out_h = target.height;
+                    [mfx_commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                        if (done.status == MTLCommandBufferStatusCompleted && mfx_trace &&
+                            !atomic_exchange(&mfx_traced_success, 1)) {
+                            fprintf(stderr, "victory_metal: MetalFX spatial completed frame %llu (%lux%lu -> %lux%lu)\n",
+                                    (unsigned long long)mfx_frame, (unsigned long)iw,
+                                    (unsigned long)ih, (unsigned long)mfx_out_w,
+                                    (unsigned long)mfx_out_h);
+                        } else if (done.status == MTLCommandBufferStatusError) {
+                            static _Atomic u64 mfx_errors_said;
+                            if (atomic_fetch_add(&mfx_errors_said, 1) < 4)
+                                fprintf(stderr, "victory_metal: MetalFX spatial command buffer failed: code %ld, %s\n",
+                                        (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+                        }
+                    }];
+                    [mfx_commands commit];
+                    commands = [queue commandBuffer];
+                    present_src = out;
                 }
             }
         }
@@ -2354,24 +1419,7 @@ static NTSTATUS present(void *p)
         }
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
-        NSUInteger scaled_output_w = target.width, scaled_output_h = target.height;
-        u64 presented_frame = a->frame;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            if (pcb) prof_on_complete(pcb, prof_sb, done);
-            if (scaled_input_w && done.status == MTLCommandBufferStatusCompleted &&
-                !atomic_exchange(&mfx_traced_success, 1)) {
-                fprintf(stderr, "victory_metal: MetalFX spatial completed frame %llu (%lux%lu -> %lux%lu)\n",
-                        presented_frame, (unsigned long)scaled_input_w, (unsigned long)scaled_input_h,
-                        (unsigned long)scaled_output_w, (unsigned long)scaled_output_h);
-            }
-            if (cap_buf && done.status == MTLCommandBufferStatusCompleted && cap_write_queue && cap_dir) {
-                NSString *out_file = [cap_dir stringByAppendingPathComponent:
-                    [NSString stringWithFormat:@"frame-%06llu.png", cap_frame]];
-                dispatch_async(cap_write_queue, ^{
-                    if (cap_write_bgra_png(out_file.UTF8String, (const uint8_t *)cap_buf.contents, cap_w, cap_h, cap_bpr))
-                        atomic_fetch_add(&cap_saved_count, 1);
-                });
-            }
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
@@ -2381,6 +1429,13 @@ static NTSTATUS present(void *p)
         }];
         [commands presentDrawable:drawable];
         [commands commit];
+        os_unfair_lock_lock(&residency_lock);
+        if (residency_added || (residency_removed && (residency_removed >= 64 || (a->frame & 15) == 0))) {
+            residency_commit_locked();
+            if (stats_enabled()) gstats.res_commits++;
+        }
+        os_unfair_lock_unlock(&residency_lock);
+        stats_maybe_report_locked();
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;
         a->height = target.height;
@@ -2436,7 +1491,12 @@ static NTSTATUS wrap(void *p)
                                                     options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
                                                 deallocator:nil];
         if (!b) {
-            if (atomic_fetch_add(&wrap_refused_total, 1) < 4) say_memory("a refused wrap");
+            static _Atomic u64 refused;
+            if (atomic_fetch_add(&refused, 1) < 4) {
+                char why[96];
+                snprintf(why, sizeof(why), "a refused wrap (va=0x%llx len=%llu)", a->va, a->len);
+                say_memory(why);
+            }
             return 0;
         }
         make_resident(b);
@@ -2455,16 +1515,18 @@ static NTSTATUS release_handle(void *p)
 {
     struct release_args *a = p;
     @autoreleasepool {
-        if (__builtin_expect(prof_mode > 0, 0)) prof_label_del(a->handle);
-        rt_forget_tlas(a->handle);
         id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
-        // Heap-backed resources stay resident via their owning MTLHeap and are
-        // never added to or removed from the residency set individually.
+        // Heap-backed resources stay resident via their owning MTLHeap, and
+        // texture/buffer views stay resident via their parent; none of them
+        // are added to or removed from the residency set individually.
         int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
-        if (!from_heap && [object conformsToProtocol:@protocol(MTLAllocation)]) {
+        int is_view = [object conformsToProtocol:@protocol(MTLTexture)]
+            && ([(id<MTLTexture>)object parentTexture] != nil || [(id<MTLTexture>)object buffer] != nil);
+        if (!from_heap && !is_view && [object conformsToProtocol:@protocol(MTLAllocation)]) {
+            id<MTLAllocation> alloc = (id<MTLAllocation>)object;
             os_unfair_lock_lock(&residency_lock);
-            [residency removeAllocation:object];
-            residency_dirty = 1;
+            residency_evicted_clear_locked(residency_key(alloc));
+            residency_remove_locked(alloc);
             os_unfair_lock_unlock(&residency_lock);
         }
         object = nil;
@@ -2577,7 +1639,6 @@ static void configure(IRCompiler *compiler)
     // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
     // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 10), and 0x600.
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
-    if (family < 1010) flags |= 8 | 32 | 0x100;
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
@@ -2643,6 +1704,25 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
 
 static void on_big_stack(void (^body)(void));
 
+/// Keeps a converted program (its library, entry and reflection) in memory, and
+/// keeps at most `ir_cache_max` of them (`VICTORY_METAL_IR_CACHE_ENTRIES`; 0: no
+/// cap): the oldest half goes when the cache is full, so a small Mac's pipeline
+/// state stays bounded instead of the 512 entries it was emptied at wholesale.
+static void ir_cache_put(NSString *key, NSArray *value)
+{
+    os_unfair_lock_lock(&ir_cache_lock);
+    if (ir_cache_max && ir_order.count >= ir_cache_max) {
+        NSUInteger drop = ir_cache_max / 2 ?: 1;
+        for (NSUInteger i = 0; i < drop && ir_order.count; i++) {
+            [ir_cache removeObjectForKey:ir_order[0]];
+            [ir_order removeObjectAtIndex:0];
+        }
+    }
+    ir_cache[key] = value;
+    [ir_order addObject:key];
+    os_unfair_lock_unlock(&ir_cache_lock);
+}
+
 // Converts one DXIL container (carrying its root signature) to a Metal
 // function; with `json`, the converter's reflection as text. The emulated
 // programs are specialized with the vertex program's output size,
@@ -2667,7 +1747,6 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
         NSString *r = cached[2];
         reflected = r.length ? r : nil;
     }
-
     // 2. On-disk IR cache lookup.
     NSString *file_path = (!library && ir_cache_dir) ? [ir_cache_dir stringByAppendingPathComponent:[key stringByAppendingString:@".ir"]] : nil;
     if (!library && file_path) {
@@ -2686,10 +1765,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
                     library = lib;
                     entry = e_str;
                     reflected = j_str;
-                    os_unfair_lock_lock(&ir_cache_lock);
-                    if (ir_cache_dir && ir_cache.count >= 512) [ir_cache removeAllObjects];
-                    ir_cache[key] = @[library, entry, reflected ?: @""];
-                    os_unfair_lock_unlock(&ir_cache_lock);
+                    ir_cache_put(key, @[library, entry, reflected ?: @""]);
                 }
             }
         }
@@ -2771,10 +1847,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             snprintf(err, errlen, "newLibraryWithData: %s", lib_err.localizedDescription.UTF8String ?: "?");
             return nil;
         }
-        os_unfair_lock_lock(&ir_cache_lock);
-        if (ir_cache_dir && ir_cache.count >= 512) [ir_cache removeAllObjects];
-        ir_cache[key] = @[library, entry, reflected ?: @""];
-        os_unfair_lock_unlock(&ir_cache_lock);
+        ir_cache_put(key, @[library, entry, reflected ?: @""]);
         if (file_path) {
             NSData *e_data = [entry dataUsingEncoding:NSUTF8StringEncoding];
             NSData *j_data = reflected ? [reflected dataUsingEncoding:NSUTF8StringEncoding] : [NSData data];
@@ -2854,72 +1927,64 @@ static void on_big_stack(void (^body)(void))
 
 // 6: a compute pipeline from a DXIL container that carries its root
 // signature; `threads` is its thread-group size.
-struct pipeline_args { u64 kind, dxil, len, ok, handle, threads_x, threads_y, threads_z, convert_us, build_us; char label[48]; char err[256]; };
+struct pipeline_args { u64 kind, dxil, len, ok, handle, threads_x, threads_y, threads_z, convert_us, build_us; char err[256]; };
 static int use_binary_archive(void)
 {
     static int on = -1;
     if (on < 0) on = !getenv("MTL_SHADER_VALIDATION");
-    return on && binary_archive != nil;
+    return on && archives_for_lookup().count > 0;
+}
+
+/// Makes a pipeline by looking in the binary archives, and, where the shards not
+/// opened yet may hold it (`VICTORY_METAL_ARCHIVE_SHARDS`), opens one more shard
+/// and looks again. `nil` when no archive holds it: the caller compiles and
+/// records it.
+static id with_archive(id (^make)(NSArray<id<MTLBinaryArchive>> *archives))
+{
+    if (!use_binary_archive()) return nil;
+    id pipeline = make(archives_for_lookup());
+    if (pipeline) return pipeline;
+    while (grow_archives()) {
+        pipeline = make(archives_for_lookup());
+        if (pipeline) return pipeline;
+    }
+    return nil;
 }
 
 static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
-    if (a->kind != 0 && a->kind != 100) {
+    if (a->kind != 0) {
         SAY(a->err, "pipeline kind %llu: use the graphics entry", a->kind);
         return 0;
     }
     @autoreleasepool {
         u64 t = now_ns();
-        NSError *error = nil;
-        id<MTLFunction> function = nil;
-        if (a->kind == 100) {
-            // Direct MSL compute shader (`VICTORY_METAL_DIRECT_MSL=1`, AGE-20):
-            // compiles UTF-8 MSL source directly via Metal, bypassing DXIL + libmetalirconverter.
-            NSString *src = [[NSString alloc] initWithBytes:(const void *)(uintptr_t)a->dxil
-                                                     length:(NSUInteger)a->len
-                                                   encoding:NSUTF8StringEncoding];
-            MTLCompileOptions *opts = [MTLCompileOptions new];
-            opts.languageVersion = MTLLanguageVersion3_2;
-            id<MTLLibrary> lib = src ? [device newLibraryWithSource:src options:opts error:&error] : nil;
-            if (!lib) {
-                SAY(a->err, "msl compile: %s", error.localizedDescription.UTF8String ?: "?");
-                return 0;
-            }
-            function = [lib newFunctionWithName:@"cs_main"];
-            a->convert_us = (now_ns() - t) / 1000;
-            if (!function) {
-                SAY(a->err, "msl: missing cs_main entry point");
-                return 0;
-            }
-        } else {
-            NSString *json = nil;
-            function = convert(a->dxil, a->len, a->err, sizeof(a->err), &json);
-            a->convert_us = (now_ns() - t) / 1000;
-            if (!function) return 0;
-            three(json, "tg_size", &a->threads_x);
-        }
+        NSString *json = nil;
+        id<MTLFunction> function = convert(a->dxil, a->len, a->err, sizeof(a->err), &json);
+        a->convert_us = (now_ns() - t) / 1000;
+        if (!function) return 0;
+        three(json, "tg_size", &a->threads_x);
         t = now_ns();
+        NSError *error = nil;
         id<MTLComputePipelineState> pipeline = nil;
-        if (use_binary_archive()) {
-            MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
-            cd.computeFunction = function;
-            cd.binaryArchives = @[binary_archive];
-            pthread_rwlock_rdlock(&archive_lock);
-            pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
-            pthread_rwlock_unlock(&archive_lock);
-            if (!pipeline) {
-                cd.binaryArchives = nil;
-                pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
-                if (pipeline) {
-                    pthread_rwlock_wrlock(&archive_lock);
-                    [binary_archive addComputePipelineFunctionsWithDescriptor:cd error:nil];
-                    pthread_rwlock_unlock(&archive_lock);
-                    mark_archive_dirty();
-                }
-            }
+        MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+        cd.computeFunction = function;
+        pipeline = with_archive(^id(NSArray<id<MTLBinaryArchive>> *archives) {
+            cd.binaryArchives = archives;
+            return [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+        });
+        if (pipeline) {
+            atomic_fetch_add(&archive_hits, 1);
         } else {
-            pipeline = [device newComputePipelineStateWithFunction:function error:&error];
+            if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
+            cd.binaryArchives = nil;
+            pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
+            if (pipeline) {
+                enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
+                    [wa addComputePipelineFunctionsWithDescriptor:cd error:nil];
+                });
+            }
         }
         a->build_us = (now_ns() - t) / 1000;
         if (!pipeline) {
@@ -2927,12 +1992,6 @@ static NTSTATUS make_pipeline(void *p)
             return 0;
         }
         a->handle = hand_out(pipeline);
-        if (__builtin_expect(prof_mode > 0, 0)) {
-            char lbuf[49];
-            memcpy(lbuf, a->label, 48);
-            lbuf[48] = 0;
-            prof_label_put(a->handle, lbuf, "cs", (const void *)(uintptr_t)a->dxil, (size_t)a->len);
-        }
         a->ok = 1;
     }
     return 0;
@@ -2960,7 +2019,6 @@ struct graphics_args {
     u64 inputs;
     struct vertex_input input[16];
     u64 ok, handle, threads[3], convert_us, build_us;
-    char label[48];
     char err[256];
 };
 static NTSTATUS make_graphics(void *p)
@@ -3048,23 +2106,21 @@ static NTSTATUS make_graphics(void *p)
                     }
                     d.vertexDescriptor = v;
                 }
-                if (use_binary_archive()) {
-                    d.binaryArchives = @[binary_archive];
-                    pthread_rwlock_rdlock(&archive_lock);
-                    pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
-                    pthread_rwlock_unlock(&archive_lock);
-                    if (!pipeline) {
-                        d.binaryArchives = nil;
-                        pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
-                        if (pipeline) {
-                            pthread_rwlock_wrlock(&archive_lock);
-                            [binary_archive addRenderPipelineFunctionsWithDescriptor:d error:nil];
-                            pthread_rwlock_unlock(&archive_lock);
-                            mark_archive_dirty();
-                        }
-                    }
+                pipeline = with_archive(^id(NSArray<id<MTLBinaryArchive>> *archives) {
+                    d.binaryArchives = archives;
+                    return [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+                });
+                if (pipeline) {
+                    atomic_fetch_add(&archive_hits, 1);
                 } else {
+                    if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
+                    d.binaryArchives = nil;
                     pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
+                    if (pipeline) {
+                        enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
+                            [wa addRenderPipelineFunctionsWithDescriptor:d error:nil];
+                        });
+                    }
                 }
             } else if (a->kind == 2) {
                 three(json, "num_threads", a->threads);
@@ -3078,23 +2134,21 @@ static NTSTATUS make_graphics(void *p)
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
                 u64 threads = a->threads[0] * (a->threads[1] ? a->threads[1] : 1) * (a->threads[2] ? a->threads[2] : 1);
                 if (threads) d.maxTotalThreadsPerMeshThreadgroup = threads;
-                if (use_binary_archive()) {
-                    d.binaryArchives = @[binary_archive];
-                    pthread_rwlock_rdlock(&archive_lock);
-                    pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
-                    pthread_rwlock_unlock(&archive_lock);
-                    if (!pipeline) {
-                        d.binaryArchives = nil;
-                        pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-                        if (pipeline) {
-                            pthread_rwlock_wrlock(&archive_lock);
-                            [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
-                            pthread_rwlock_unlock(&archive_lock);
-                            mark_archive_dirty();
-                        }
-                    }
+                pipeline = with_archive(^id(NSArray<id<MTLBinaryArchive>> *archives) {
+                    d.binaryArchives = archives;
+                    return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+                });
+                if (pipeline) {
+                    atomic_fetch_add(&archive_hits, 1);
                 } else {
+                    if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
+                    d.binaryArchives = nil;
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
+                    if (pipeline) {
+                        enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
+                            [wa addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+                        });
+                    }
                 }
             } else if (a->kind == 3) {
                 long payload = number(json, "max_payload_size_in_bytes", 0);
@@ -3112,23 +2166,21 @@ static NTSTATUS make_graphics(void *p)
                 d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
                 d.rasterSampleCount = a->samples ? a->samples : 1;
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
-                if (use_binary_archive()) {
-                    d.binaryArchives = @[binary_archive];
-                    pthread_rwlock_rdlock(&archive_lock);
-                    pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
-                    pthread_rwlock_unlock(&archive_lock);
-                    if (!pipeline) {
-                        d.binaryArchives = nil;
-                        pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-                        if (pipeline) {
-                            pthread_rwlock_wrlock(&archive_lock);
-                            [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
-                            pthread_rwlock_unlock(&archive_lock);
-                            mark_archive_dirty();
-                        }
-                    }
+                pipeline = with_archive(^id(NSArray<id<MTLBinaryArchive>> *archives) {
+                    d.binaryArchives = archives;
+                    return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+                });
+                if (pipeline) {
+                    atomic_fetch_add(&archive_hits, 1);
                 } else {
+                    if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
+                    d.binaryArchives = nil;
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
+                    if (pipeline) {
+                        enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
+                            [wa addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+                        });
+                    }
                 }
                 // Whole triangles: as many as the payload holds and an
                 // object thread group runs.
@@ -3152,13 +2204,6 @@ static NTSTATUS make_graphics(void *p)
                 return 0;
             }
             a->handle = hand_out(pipeline);
-            if (__builtin_expect(prof_mode > 0, 0)) {
-                char lbuf[49];
-                memcpy(lbuf, a->label, 48);
-                lbuf[48] = 0;
-                const char *pfx = a->kind == 3 ? "gs" : (a->kind == 2 ? "ms" : "vs");
-                prof_label_put(a->handle, lbuf, pfx, (const void *)(uintptr_t)a->first, (size_t)a->first_len);
-            }
             a->ok = 1;
         }
     return 0;
@@ -3202,7 +2247,7 @@ static NTSTATUS make_depth(void *p)
 // operands. Kinds (crates/victory-gpu/src/metal/stream.rs keeps the same):
 enum {
     K_DISPATCH = 1,  // pipeline, resource heap, sampler heap, tlab address, tlab bytes, groups x y z, threads x y z
-    K_BARRIER = 2,   // (nothing): earlier writes are visible to later commands
+    K_BARRIER = 2,   // earlier writes are visible; optional 1 ends the compute encoder
     K_COPY = 3,      // source buffer, source offset, destination buffer, destination offset, bytes
     K_FILL = 4,      // buffer, offset, bytes, byte value
     K_PASS = 5,      // a render pass: 8 colours (texture, level | slice << 16, load | store << 8,
@@ -3242,15 +2287,8 @@ enum {
     K_AMBIENT = 24, // pass (0 keep..6 hold), uav tex, srv tex, sky tex, gx, gy, gz, const_ptr, const_len
     K_CLEAR_UAV = 25, // mode (0 buf, 1..9 tex), handle, p2, p3, p4, v0|v1, v2|v3
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
-    K_RESOLVE = 27, // src tex, src_lvl | src_slc<<16, dst tex, dst_lvl | dst_slc<<16, format (0: src), flags (bit0: depth)
-    K_DETILE_UPLOAD = 28, // src_buf, src_buf_off, src_bias, src_len, tex, slice_size, mip_off, dst_row, dst_img,
-                          // w|rows, depth|row_start, first_slice|pitch, tail_x|tail_y, x_bits|y_bits, z_bits|meta,
-                          // mip|slice, ox|oy, oz|sx, sy|sz (19 operands)
-    K_METALFX_UPSCALE = 29, // mode_flags, color_tex, depth_tex, motion_tex, reactive_tex, exposure_tex,
-                            // output_tex, content_w|h, jitter_x|y, mv_scale_x|y, pre_exposure, reserved (12 operands)
-    K_METALFX_INTERPOLATE = 30, // flags, color_tex, prev_color_tex, depth_tex, motion_tex, ui_tex, output_tex,
-                                // mv_scale_x|y, jitter_x|y, dt|near, far|fov, aspect, reserved (13 operands)
-    K_RT_TRACE = 31, // tlas, ray_buf, ray_off, out_buf, out_off, ray_count, flags (7 operands)
+    K_COPY_DEPTH_PLANE = 28, // same operands as K_COPY_TEXTURE
+    K_PROBE_CLAMPED_MESH = 27, // output buffer, records to capture
 };
 
 // Indirect records are clamped on the GPU before they run, as the D3D12
@@ -3367,31 +2405,196 @@ static id<MTLComputePipelineState> sync_depth_pipeline(u64 mode)
     return mode < 4 ? made[mode] : nil;
 }
 
+// Per-submission scratch rings: buffers a submission writes its indirect-
+// command clamp jobs, TLAB arguments, expanded rectangle lists and depth-sync
+// images into. They must outlive the GPU's run of that submission, so a slot
+// is only reused once `serials[i] <= done_serial`. They are buffers of the
+// device that are not in the residency set and that no budget of ours counted,
+// which is why run jd-17 held 3,061 MiB outside the set: every one of the 96
+// slots could grow to the largest submission ever seen and stay there.
+//
+// They are bounded now (`VICTORY_METAL_SCRATCH_MB`, 512 MiB together): a slot
+// takes the size of the submission that needed it (rounded up to 64 KiB), the
+// smallest idle slot that fits is reused, the largest idle slot is replaced
+// rather than a ring of the largest size ever seen kept, and a slot no
+// submission has used for `VICTORY_METAL_SCRATCH_IDLE` submissions (600) is
+// let go. The frame line reports what they hold (`scratch_mib`).
+#define SCRATCH_SLOTS 32   /* indirect-command scratch, TLAB arguments */
+#define RECT_SLOTS 16      /* expanded rectangle lists */
+#define DEPTH_SLOTS 16     /* depth-sync images */
+static u64 scratch_serial[SCRATCH_SLOTS], tlab_serial[SCRATCH_SLOTS];
+static __strong id<MTLBuffer> scratch_buf[SCRATCH_SLOTS], tlab_buf[SCRATCH_SLOTS];
+static u64 rect_ring_serial[RECT_SLOTS], depth_ring_serial[DEPTH_SLOTS];
+static __strong id<MTLBuffer> rect_ring_buf[RECT_SLOTS], depth_ring_buf[DEPTH_SLOTS];
+static u64 scratch_live;   // bytes the rings hold, under `submit_lock`
+
+static u64 scratch_env(const char *name, u64 fallback)
+{
+    const char *v = getenv(name);
+    return v ? strtoull(v, NULL, 10) : fallback;
+}
+
+/// The bytes the scratch rings may hold together (`VICTORY_METAL_SCRATCH_MB`,
+/// 64 MiB on <32 GB Macs else 512 MiB; `0` no budget).
+static u64 scratch_budget_bytes(void)
+{
+    static u64 v;
+    static int done;
+    if (!done) { done = 1; v = scratch_env("VICTORY_METAL_SCRATCH_MB", small_mac() ? 128 : 512) << 20; }
+    return v;
+}
+
+/// The submissions a scratch slot may go unused before it is let go
+/// (`VICTORY_METAL_SCRATCH_IDLE`, 180 on <32 GB Macs else 600; `0` never).
+static u64 scratch_idle_submissions(void)
+{
+    static u64 v;
+    static int done;
+    if (!done) { done = 1; v = scratch_env("VICTORY_METAL_SCRATCH_IDLE", small_mac() ? 180 : 600); }
+    return v;
+}
+
+/// Lets go of a ring slot's buffer, giving its bytes back to the rings' budget.
+static void scratch_slot_clear(__strong id<MTLBuffer> *ring, u64 *serials, int i)
+{
+    if (!ring[i]) return;
+    u64 length = ring[i].length;
+    ring[i] = nil;
+    serials[i] = 0;
+    scratch_live -= length < scratch_live ? length : scratch_live;
+}
+
+/// The bytes the per-submission scratch rings hold now.
+static u64 scratch_ring_bytes(void)
+{
+    return scratch_live;
+}
+
+/// Lets go of scratch ring slots no submission has used for a while, then of
+/// the largest idle slots while the rings hold more than their budget. Runs
+/// under `submit_lock`, where the slots are written, with `done_serial` the
+/// last submission the GPU has finished.
+static void scratch_trim(u64 now, u64 done_serial)
+{
+    u64 idle = scratch_idle_submissions();
+    if (idle) {
+        for (int i = 0; i < SCRATCH_SLOTS; i++) {
+            if (scratch_buf[i] && scratch_serial[i] && scratch_serial[i] <= done_serial && now - scratch_serial[i] >= idle)
+                scratch_slot_clear(scratch_buf, scratch_serial, i);
+            if (tlab_buf[i] && tlab_serial[i] && tlab_serial[i] <= done_serial && now - tlab_serial[i] >= idle)
+                scratch_slot_clear(tlab_buf, tlab_serial, i);
+        }
+        for (int i = 0; i < RECT_SLOTS; i++) {
+            if (rect_ring_buf[i] && rect_ring_serial[i] && rect_ring_serial[i] <= done_serial && now - rect_ring_serial[i] >= idle)
+                scratch_slot_clear(rect_ring_buf, rect_ring_serial, i);
+            if (depth_ring_buf[i] && depth_ring_serial[i] && depth_ring_serial[i] <= done_serial && now - depth_ring_serial[i] >= idle)
+                scratch_slot_clear(depth_ring_buf, depth_ring_serial, i);
+        }
+    }
+    u64 budget = scratch_budget_bytes();
+    while (budget && scratch_live > budget) {
+        // The largest idle slot goes first: it gives the most room back.
+        __strong id<MTLBuffer> *rb = nil;
+        u64 *rs = nil;
+        int victim = -1;
+        u64 biggest = 0;
+        int n = SCRATCH_SLOTS;
+        for (int k = 0; k < 2 * n; k++) {
+            int i = k % n;
+            __strong id<MTLBuffer> *ring = k < n ? scratch_buf : tlab_buf;
+            u64 *serials = k < n ? scratch_serial : tlab_serial;
+            if (!ring[i] || serials[i] > done_serial || ring[i].length <= biggest) continue;
+            rb = ring;
+            rs = serials;
+            victim = i;
+            biggest = ring[i].length;
+        }
+        n = RECT_SLOTS;
+        for (int k = 0; k < 2 * n; k++) {
+            int i = k % n;
+            __strong id<MTLBuffer> *ring = k < n ? rect_ring_buf : depth_ring_buf;
+            u64 *serials = k < n ? rect_ring_serial : depth_ring_serial;
+            if (!ring[i] || serials[i] > done_serial || ring[i].length <= biggest) continue;
+            rb = ring;
+            rs = serials;
+            victim = i;
+            biggest = ring[i].length;
+        }
+        if (victim < 0) break;
+        scratch_slot_clear(rb, rs, victim);
+    }
+}
+
+/// A slot's buffer of at least `bytes` (`shared` 1: the CPU writes it, else a
+/// private one the GPU writes), or a new one of the size the submission needs:
+/// the smallest idle slot that fits, else the largest idle slot replaced, else
+/// a free slot. Never overwrites a buffer the GPU may still be reading.
+static id<MTLBuffer> acquire_scratch(
+    __strong id<MTLBuffer> *ring, u64 *serials, int cap_slots,
+    u64 bytes, u64 done_serial, int shared, int *out_slot)
+{
+    *out_slot = -1;
+    int best = -1;
+    for (int i = 0; i < cap_slots; i++) {
+        if (!ring[i] || serials[i] > done_serial || ring[i].length < bytes) continue;
+        if (best < 0 || ring[i].length < ring[best].length) best = i;
+    }
+    if (best >= 0) {
+        serials[best] = 0;   // this submission's, until its serial is assigned
+        *out_slot = best;
+        return ring[best];
+    }
+    u64 want = (bytes + 65535ull) & ~65535ull;
+    if (want < (1ull << 20)) want = 1ull << 20;
+    // Over the rings' budget: the largest idle slot goes, so one burst does
+    // not pin the largest size it needed for the run.
+    u64 budget = scratch_budget_bytes();
+    while (budget && scratch_live + want > budget) {
+        int victim = -1;
+        u64 biggest = 0;
+        for (int i = 0; i < cap_slots; i++) {
+            if (!ring[i] || serials[i] > done_serial || ring[i].length <= biggest) continue;
+            victim = i;
+            biggest = ring[i].length;
+        }
+        if (victim < 0) break;
+        scratch_slot_clear(ring, serials, victim);
+    }
+    MTLResourceOptions options = (shared ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate)
+        | MTLResourceHazardTrackingModeUntracked;
+    id<MTLBuffer> next = [device newBufferWithLength:want options:options];
+    if (!next) return nil;
+    int victim = -1;
+    u64 biggest = 0;
+    for (int i = 0; i < cap_slots; i++) {
+        if (!ring[i] || serials[i] > done_serial || ring[i].length <= biggest) continue;
+        victim = i;
+        biggest = ring[i].length;
+    }
+    if (victim < 0) {
+        for (int i = 0; i < cap_slots; i++) {
+            if (!ring[i]) { victim = i; break; }
+        }
+    }
+    if (victim >= 0) {
+        scratch_slot_clear(ring, serials, victim);
+        ring[victim] = next;
+        serials[victim] = 0;
+        scratch_live += want;
+        *out_slot = victim;
+    }
+    // No slot free (the GPU is a ring's worth of submissions behind): the
+    // buffer is not kept, and the submission's completion handler holds it
+    // until the GPU has run it.
+    return next;
+}
+
 // Serial-ring pool of private scratch MTLBuffers (never overwritten while in-flight on GPU).
 static id<MTLBuffer> acquire_private_scratch(
     __strong id<MTLBuffer> *ring, u64 *serials, int cap_slots,
     u64 bytes, u64 done_serial, int *out_slot)
 {
-    *out_slot = -1;
-    for (int i = 0; i < cap_slots; i++) {
-        if (ring[i] && serials[i] <= done_serial && ring[i].length >= bytes) {
-            *out_slot = i;
-            return ring[i];
-        }
-    }
-    u64 want = (bytes + 65535ull) & ~65535ull;
-    if (want < (1ull << 20)) want = 1ull << 20;
-    id<MTLBuffer> next = [device newBufferWithLength:want
-                                             options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
-    if (!next) return nil;
-    for (int i = 0; i < cap_slots; i++) {
-        if (!ring[i] || serials[i] <= done_serial) {
-            ring[i] = next;
-            *out_slot = i;
-            break;
-        }
-    }
-    return next;
+    return acquire_scratch(ring, serials, cap_slots, bytes, done_serial, 0, out_slot);
 }
 
 // Compute kernels for ClearUnorderedAccessViewUint / Float (buffers & 2D/2DArray/3D textures).
@@ -3585,151 +2788,16 @@ static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
     return made[rewrite ? 1 : 0];
 }
 
-// GPU compute kernel for Xbox RDNA 2 non-XOR texture detiling (VICTORY_METAL_GPU_DETILE=1).
-// Reads directly from zero-copy wrapped title memory into a pooled private linear scratch buffer,
-// followed by a GPU blit into the private MTLTexture (supports all formats including BC1-BC7, sRGB,
-// 1D/2D/2DArray/3D thick/thin, mip tails, and partial row bands).
-static const char *DETILE_SOURCE =
-    "#include <metal_stdlib>\n"
-    "using namespace metal;\n"
-    "struct DetileParams {\n"
-    "    ulong src_bias;\n"
-    "    ulong src_len;\n"
-    "    ulong slice_size;\n"
-    "    ulong mip_offset;\n"
-    "    ulong dst_row_bytes;\n"
-    "    ulong dst_image_bytes;\n"
-    "    uint src_sub_off;\n"
-    "    uint width;\n"
-    "    uint rows;\n"
-    "    uint depth;\n"
-    "    uint row_start;\n"
-    "    uint first_slice;\n"
-    "    uint pitch;\n"
-    "    uint tail_x;\n"
-    "    uint tail_y;\n"
-    "    uint x_bits;\n"
-    "    uint y_bits;\n"
-    "    uint z_bits;\n"
-    "    uint meta;\n"
-    "    uint _pad;\n"
-    "};\n"
-    "static inline uint spread_bits(uint coord, uint bit_map, uint nbits) {\n"
-    "    uint out = 0u;\n"
-    "    for (uint i = 0u; i < nbits; i++) {\n"
-    "        out |= ((coord >> i) & 1u) << ((bit_map >> (i * 4u)) & 15u);\n"
-    "    }\n"
-    "    return out;\n"
-    "}\n"
-    "kernel void detile_to_linear(device const uchar *src [[buffer(0)]],\n"
-    "                             device uchar *dst [[buffer(1)]],\n"
-    "                             constant DetileParams &p [[buffer(2)]],\n"
-    "                             uint3 gid [[thread_position_in_grid]]) {\n"
-    "    if (gid.x >= p.width || gid.y >= p.rows || gid.z >= p.depth) return;\n"
-    "    uint elem_log2  = p.meta & 15u;\n"
-    "    uint block_log2 = (p.meta >> 4u) & 31u;\n"
-    "    uint bw_log2    = (p.meta >> 9u) & 15u;\n"
-    "    uint bh_log2    = (p.meta >> 13u) & 15u;\n"
-    "    uint bd_log2    = (p.meta >> 17u) & 15u;\n"
-    "    bool is_linear  = ((p.meta >> 21u) & 1u) != 0u;\n"
-    "    bool is_thick   = ((p.meta >> 22u) & 1u) != 0u;\n"
-    "    uint elem_bytes = 1u << elem_log2;\n"
-    "    uint x = gid.x;\n"
-    "    uint y = p.row_start + gid.y;\n"
-    "    uint z_abs = p.first_slice + gid.z;\n"
-    "    uint slice = is_thick ? (z_abs >> bd_log2) : z_abs;\n"
-    "    uint z_in  = is_thick ? (z_abs & ((1u << bd_log2) - 1u)) : 0u;\n"
-    "    ulong base = ulong(slice) * p.slice_size + p.mip_offset;\n"
-    "    ulong tiled_off;\n"
-    "    if (is_linear) {\n"
-    "        tiled_off = base + (ulong(y) * ulong(p.pitch) + ulong(x)) * ulong(elem_bytes);\n"
-    "    } else {\n"
-    "        uint tx = x + p.tail_x;\n"
-    "        uint ty = y + p.tail_y;\n"
-    "        uint bx = tx >> bw_log2;\n"
-    "        uint by = ty >> bh_log2;\n"
-    "        uint lx = tx & ((1u << bw_log2) - 1u);\n"
-    "        uint ly = ty & ((1u << bh_log2) - 1u);\n"
-    "        uint pitch_blocks = p.pitch >> bw_log2;\n"
-    "        ulong blocks = ulong(by) * ulong(pitch_blocks) + ulong(bx);\n"
-    "        uint intra = spread_bits(lx, p.x_bits, bw_log2)\n"
-    "                   | spread_bits(ly, p.y_bits, bh_log2)\n"
-    "                   | spread_bits(z_in, p.z_bits, bd_log2);\n"
-    "        tiled_off = base + (blocks << block_log2) + ulong(intra);\n"
-    "    }\n"
-    "    if (tiled_off < p.src_bias || (tiled_off - p.src_bias) + ulong(elem_bytes) > p.src_len) return;\n"
-    "    ulong s_off = (tiled_off - p.src_bias) + ulong(p.src_sub_off);\n"
-    "    ulong d_off = ulong(gid.z) * p.dst_image_bytes\n"
-    "                + ulong(gid.y) * p.dst_row_bytes\n"
-    "                + ulong(gid.x) * ulong(elem_bytes);\n"
-    "    if (elem_bytes == 16u) {\n"
-    "        if (((s_off | d_off) & 15ul) == 0ul) {\n"
-    "            *(device uint4 *)(dst + d_off) = *(device const uint4 *)(src + s_off);\n"
-    "        } else if (((s_off | d_off) & 3ul) == 0ul) {\n"
-    "            device const uint *sp = (device const uint *)(src + s_off);\n"
-    "            device uint *dp = (device uint *)(dst + d_off);\n"
-    "            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = sp[3];\n"
-    "        } else {\n"
-    "            for (uint i = 0u; i < 16u; i++) dst[d_off + i] = src[s_off + i];\n"
-    "        }\n"
-    "    } else if (elem_bytes == 8u) {\n"
-    "        if (((s_off | d_off) & 7ul) == 0ul) {\n"
-    "            *(device uint2 *)(dst + d_off) = *(device const uint2 *)(src + s_off);\n"
-    "        } else if (((s_off | d_off) & 3ul) == 0ul) {\n"
-    "            device const uint *sp = (device const uint *)(src + s_off);\n"
-    "            device uint *dp = (device uint *)(dst + d_off);\n"
-    "            dp[0] = sp[0]; dp[1] = sp[1];\n"
-    "        } else {\n"
-    "            for (uint i = 0u; i < 8u; i++) dst[d_off + i] = src[s_off + i];\n"
-    "        }\n"
-    "    } else if (elem_bytes == 4u) {\n"
-    "        if (((s_off | d_off) & 3ul) == 0ul) {\n"
-    "            *(device uint *)(dst + d_off) = *(device const uint *)(src + s_off);\n"
-    "        } else {\n"
-    "            for (uint i = 0u; i < 4u; i++) dst[d_off + i] = src[s_off + i];\n"
-    "        }\n"
-    "    } else if (elem_bytes == 2u) {\n"
-    "        if (((s_off | d_off) & 1ul) == 0ul) {\n"
-    "            *(device ushort *)(dst + d_off) = *(device const ushort *)(src + s_off);\n"
-    "        } else {\n"
-    "            dst[d_off] = src[s_off]; dst[d_off + 1u] = src[s_off + 1u];\n"
-    "        }\n"
-    "    } else {\n"
-    "        dst[d_off] = src[s_off];\n"
-    "    }\n"
-    "}\n";
-
-struct detile_params {
-    uint64_t src_bias, src_len, slice_size, mip_offset, dst_row_bytes, dst_image_bytes;
-    uint32_t src_sub_off, width, rows, depth, row_start, first_slice, pitch;
-    uint32_t tail_x, tail_y, x_bits, y_bits, z_bits, meta, _pad;
-};
-_Static_assert(sizeof(struct detile_params) == 104, "detile_params layout matches MSL");
-
-static id<MTLComputePipelineState> detile_pipeline(void)
-{
-    static id<MTLComputePipelineState> made;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:DETILE_SOURCE] options:nil error:&e];
-        id<MTLFunction> f = [l newFunctionWithName:@"detile_to_linear"];
-        made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-        if (!made) fprintf(stderr, "victory_metal: detile_to_linear failed: %s\n", e.localizedDescription.UTF8String ?: "?");
-    });
-    return made;
-}
-
 // Compute kernels for VICTORY_AMBIENT=estimate (exact MSL mirror of ambient_estimate_set.rs::SOURCE).
 static const char *AMBIENT_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "constant uint CX = 64u, CY = 36u, CELLS = 2304u, PX = 160u, PY = 90u, FLOOR_AT = 2u * 2304u + 1u;\n"
-    "constant uint CCX = 16u, CCY = 9u, CCELLS = 144u;\n"
-    "constant uint COARSE_POS_AT = FLOOR_AT + 1u;\n"
-    "constant uint COARSE_COL_AT = COARSE_POS_AT + CCELLS;\n"
-    "constant uint BLOCK_POS_AT  = COARSE_COL_AT + CCELLS;\n"
-    "constant uint BLOCK_COL_AT  = BLOCK_POS_AT + CELLS;\n"
+    "constant float AMBIENT_RAD[12] = {\n"
+    "    0.20412415f, 0.35355339f, 0.45643546f, 0.54006172f,\n"
+    "    0.61237244f, 0.67700320f, 0.73598007f, 0.79056942f,\n"
+    "    0.84162541f, 0.88975652f, 0.93541435f, 0.97894501f\n"
+    "};\n"
     "struct AmbientSet {\n"
     "    float level; float strength; float radius; float near_z;\n"
     "    float tan_y; float follow; float most; uint width;\n"
@@ -3741,6 +2809,17 @@ static const char *AMBIENT_SOURCE =
     "    float reflect_least;\n"
     "};\n"
     "static inline float luma(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }\n"
+    "static inline bool fin3(float3 c) { return all((as_type<uint3>(c) & 0x7f800000u) != 0x7f800000u); }\n"
+    "static inline float3 clean3(float3 c) { return fin3(c) ? c : float3(0.0f); }\n"
+    "static inline float seen_z(texture2d<float, access::read> depth, int2 p, int2 max_p, float near_z) {\n"
+    "    int2 c = clamp(p, int2(0, 0), max_p);\n"
+    "    return min(near_z / max(depth.read(uint2(c)).x, 1e-7f), 1000.0f);\n"
+    "}\n"
+    "static inline float3 seen_fast(texture2d<float, access::read> depth, int2 p, int2 max_p,\n"
+    "                               float2 half_size, float2 proj_scale, float near_z) {\n"
+    "    float z = seen_z(depth, p, max_p, near_z);\n"
+    "    return float3((float2(p) - half_size) * proj_scale * z, z);\n"
+    "}\n"
     "static inline float3 seen(texture2d<float, access::read> depth, int2 p, float2 size, float near_z, float tan_y) {\n"
     "    int2 c = clamp(p, int2(0, 0), int2(size) - 1);\n"
     "    float d = depth.read(uint2(c)).x;\n"
@@ -3769,7 +2848,7 @@ static const char *AMBIENT_SOURCE =
     "            uint2 p = uint2((float2(at) + (float2(x, y) + 0.5f) / 5.0f) * float2(s.width, s.height) / float2(CX, CY));\n"
     "            p = min(p, uint2(s.width - 1, s.height - 1));\n"
     "            float3 c = radiance.read(p).xyz;\n"
-    "            bool sane = c.x >= 0.0f && c.y >= 0.0f && c.z >= 0.0f && c.x < 65100.0f && c.y < 65100.0f && c.z < 65100.0f;\n"
+    "            bool sane = fin3(c) && c.x >= 0.0f && c.y >= 0.0f && c.z >= 0.0f && c.x < 65100.0f && c.y < 65100.0f && c.z < 65100.0f;\n"
     "            if (!sane) c = float3(0.0f);\n"
     "            sum += c / max(1.0f, luma(c) / 20.0f);\n"
     "        }\n"
@@ -3792,7 +2871,7 @@ static const char *AMBIENT_SOURCE =
     "        const uint N = 8u;\n"
     "        uint x = lid & 7u, y = lid >> 3u;\n"
     "        uint2 sp = uint2((x * 2u + 1u) * s.sky_width / (N * 2u), (y * 2u + 1u) * s.sky_height / (N * 2u));\n"
-    "        sky_partial[lid] = clamp(sky.read(sp).xyz, 0.0f, 8.0f);\n"
+    "        sky_partial[lid] = clamp(clean3(sky.read(sp).xyz), 0.0f, 8.0f);\n"
     "    }\n"
     "    if (do_sky) {\n"
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -3803,7 +2882,8 @@ static const char *AMBIENT_SOURCE =
     "    }\n"
     "    if (lid != 0u) return;\n"
     "    float4 was = cells[CELLS];\n"
-    "    float3 mean = partial[0] / float(CELLS);\n"
+    "    if (!fin3(was.xyz) || !fin3(float3(was.w))) was = float4(0.0f);\n"
+    "    float3 mean = clean3(partial[0] / float(CELLS));\n"
     "    float a = max(luma(mean), 1e-5f), b = max(luma(was.xyz), 1e-5f);\n"
     "    bool jumped = s.jump > 0.0f && max(a / b, b / a) > s.jump;\n"
     "    float age = 0.001f;\n"
@@ -3817,7 +2897,7 @@ static const char *AMBIENT_SOURCE =
     "        float3 hue = mix(NIGHT, mix(float3(1.0f), dome / max(m, 1e-6f), 0.5f), saturate(m / 0.05f));\n"
     "        least_light = hue * (s.sky_gain * pow(max(m, 0.0f), s.sky_power) + s.sky_least);\n"
     "    }\n"
-    "    cells[FLOOR_AT] = float4(least_light, 1.0f);\n"
+    "    cells[FLOOR_AT] = float4(clean3(least_light), 1.0f);\n"
     "}\n"
     "kernel void ambient_place(device float4 *cells [[buffer(0)]], constant AmbientSet &s [[buffer(2)]],\n"
     "                          texture2d<float, access::read> depth [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
@@ -3868,157 +2948,69 @@ static const char *AMBIENT_SOURCE =
     "    points[at0 + 1u] = float4(green / whole - light.y * toward, light.y);\n"
     "    points[at0 + 2u] = float4(blue / whole - light.z * toward, light.z);\n"
     "}\n"
-    "// Two-level Barnes-Hut hierarchical ambient gather (`VICTORY_AMBIENT_FAST=1`, AGE-12):\n"
-    "// collapses 64x36 fine cells into 16x9 coarse 4x4 super-cells + block-contiguous fine layout.\n"
-    "kernel void ambient_coarsen(device float4 *cells [[buffer(0)]], uint bi [[thread_position_in_grid]]) {\n"
-    "    if (bi >= CCELLS) return;\n"
-    "    uint bx = bi & 15u, by = bi >> 4u;\n"
-    "    float3 pos16[16];\n"
-    "    float wsum = 0.0f;\n"
-    "    float3 psum = float3(0.0f), lsum = float3(0.0f);\n"
-    "    uint dst_base = bi * 16u;\n"
-    "    for (uint dy = 0u; dy < 4u; dy++) {\n"
-    "        uint row = (by * 4u + dy) * CX + (bx * 4u);\n"
-    "        for (uint dx = 0u; dx < 4u; dx++) {\n"
-    "            uint k = dy * 4u + dx;\n"
-    "            uint fi = row + dx;\n"
-    "            float4 cp = cells[CELLS + 1u + fi];\n"
-    "            float4 cc = cells[fi];\n"
-    "            cells[BLOCK_POS_AT + dst_base + k] = cp;\n"
-    "            cells[BLOCK_COL_AT + dst_base + k] = cc;\n"
-    "            pos16[k] = cp.xyz;\n"
-    "            float w = cp.w;\n"
-    "            wsum += w; psum += w * cp.xyz; lsum += w * cc.xyz;\n"
-    "        }\n"
-    "    }\n"
-    "    float inv = 1.0f / max(wsum, 1e-6f);\n"
-    "    float3 pavg = psum * inv;\n"
-    "    float3 lavg = lsum * inv;\n"
-    "    float spread2 = 0.0f;\n"
-    "    for (uint k = 0u; k < 16u; k++) {\n"
-    "        float3 dp = pos16[k] - pavg;\n"
-    "        spread2 = max(spread2, dot(dp, dp));\n"
-    "    }\n"
-    "    cells[COARSE_POS_AT + bi] = float4(pavg, wsum);\n"
-    "    cells[COARSE_COL_AT + bi] = float4(lavg, spread2);\n"
-    "}\n"
-    "kernel void ambient_gather_fast(device const float4 *cells [[buffer(0)]], device float4 *points [[buffer(1)]],\n"
-    "                                constant AmbientSet &s [[buffer(2)]], texture2d<float, access::read> depth [[texture(1)]],\n"
-    "                                uint2 at [[thread_position_in_grid]], uint lid [[thread_index_in_threadgroup]]) {\n"
-    "    bool in_bounds = (at.x < PX && at.y < PY);\n"
-    "    float3 p = float3(0.0f);\n"
-    "    float r2 = 0.25f;\n"
-    "    int my_bx = 0, my_by = 0;\n"
-    "    if (in_bounds) {\n"
-    "        float2 size = float2(s.width, s.height);\n"
-    "        p = seen(depth, int2((float2(at) + 0.5f) * size / float2(PX, PY)), size, s.near_z, s.tan_y);\n"
-    "        r2 = 0.25f + 0.0025f * p.z * p.z;\n"
-    "        my_bx = int(min(at.x / 10u, CCX - 1u));\n"
-    "        my_by = int(min(at.y / 10u, CCY - 1u));\n"
-    "    }\n"
-    "    threadgroup float4 cpos[144];\n"
-    "    threadgroup float4 ccol[144];\n"
-    "    threadgroup float4 fpos[16];\n"
-    "    threadgroup float4 fcol[16];\n"
-    "    for (uint idx = lid; idx < CCELLS; idx += 32u) {\n"
-    "        cpos[idx] = cells[COARSE_POS_AT + idx];\n"
-    "        ccol[idx] = cells[COARSE_COL_AT + idx];\n"
-    "    }\n"
-    "    simdgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "    float whole = 0.0f;\n"
-    "    float3 toward = float3(0.0f), light = float3(0.0f), red = float3(0.0f), green = float3(0.0f), blue = float3(0.0f);\n"
-    "    for (uint bi = 0u; bi < CCELLS; bi++) {\n"
-    "        float4 cp = cpos[bi];\n"
-    "        float4 cc = ccol[bi];\n"
-    "        float3 dc = cp.xyz - p;\n"
-    "        float ddc = dot(dc, dc);\n"
-    "        int bx = int(bi & 15u), by = int(bi >> 4u);\n"
-    "        bool near_screen = (abs(bx - my_bx) <= 1) && (abs(by - my_by) <= 1);\n"
-    "        bool need_fine = in_bounds && (near_screen || cc.w > 0.25f * (ddc + r2));\n"
-    "        if (simd_any(need_fine)) {\n"
-    "            if (lid < 16u) {\n"
-    "                uint off = bi * 16u + lid;\n"
-    "                fpos[lid] = cells[BLOCK_POS_AT + off];\n"
-    "                fcol[lid] = cells[BLOCK_COL_AT + off];\n"
-    "            }\n"
-    "            simdgroup_barrier(mem_flags::mem_threadgroup);\n"
-    "            if (in_bounds) {\n"
-    "                for (uint k = 0u; k < 16u; k++) {\n"
-    "                    float4 c = fpos[k];\n"
-    "                    float3 L = fcol[k].xyz;\n"
-    "                    float3 d = c.xyz - p;\n"
-    "                    float dd = dot(d, d);\n"
-    "                    float w = c.w / (dd + r2);\n"
-    "                    float3 dir = d * rsqrt(dd + 0.25f * r2);\n"
-    "                    whole += w; toward += w * dir; light += w * L;\n"
-    "                    red += w * L.x * dir; green += w * L.y * dir; blue += w * L.z * dir;\n"
-    "                }\n"
-    "            }\n"
-    "        } else if (in_bounds) {\n"
-    "            float w = cp.w / (ddc + r2);\n"
-    "            float3 dir = dc * rsqrt(ddc + 0.25f * r2);\n"
-    "            float3 L = cc.xyz;\n"
-    "            whole += w; toward += w * dir; light += w * L;\n"
-    "            red += w * L.x * dir; green += w * L.y * dir; blue += w * L.z * dir;\n"
-    "        }\n"
-    "    }\n"
-    "    if (!in_bounds) return;\n"
-    "    whole = max(whole, 1e-6f); light /= whole; toward /= whole;\n"
-    "    uint at0 = (at.y * PX + at.x) * 3u;\n"
-    "    points[at0]      = float4(red / whole - light.x * toward, light.x);\n"
-    "    points[at0 + 1u] = float4(green / whole - light.y * toward, light.y);\n"
-    "    points[at0 + 2u] = float4(blue / whole - light.z * toward, light.z);\n"
-    "}\n"
     "kernel void ambient_raise(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
     "                          constant AmbientSet &s [[buffer(2)]], texture2d<uint, access::read_write> light [[texture(0)]],\n"
     "                          texture2d<float, access::read> depth [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
     "    if (at.x >= s.width || at.y >= s.height) return;\n"
     "    float2 size = float2(s.width, s.height);\n"
+    "    int2 max_p = int2(s.width - 1u, s.height - 1u);\n"
     "    int2 p = int2(at);\n"
     "    float4 around = cells[CELLS];\n"
     "    float3 found = around.xyz * s.level;\n"
     "    float open = 1.0f;\n"
     "    if (s.flat == 0u) {\n"
-    "        float3 c = seen(depth, p, size, s.near_z, s.tan_y);\n"
-    "        float3 l = seen(depth, p + int2(-1, 0), size, s.near_z, s.tan_y);\n"
-    "        float3 r = seen(depth, p + int2(1, 0), size, s.near_z, s.tan_y);\n"
-    "        float3 u = seen(depth, p + int2(0, -1), size, s.near_z, s.tan_y);\n"
-    "        float3 d = seen(depth, p + int2(0, 1), size, s.near_z, s.tan_y);\n"
+    "        float2 half_size = 0.5f * size - 0.5f;\n"
+    "        float py_scale = 2.0f * s.tan_y / size.y;\n"
+    "        float2 proj_scale = float2(py_scale, -py_scale);\n"
+    "        float3 c = seen_fast(depth, p, max_p, half_size, proj_scale, s.near_z);\n"
+    "        float3 l = seen_fast(depth, p + int2(-1, 0), max_p, half_size, proj_scale, s.near_z);\n"
+    "        float3 r = seen_fast(depth, p + int2(1, 0), max_p, half_size, proj_scale, s.near_z);\n"
+    "        float3 u = seen_fast(depth, p + int2(0, -1), max_p, half_size, proj_scale, s.near_z);\n"
+    "        float3 d = seen_fast(depth, p + int2(0, 1), max_p, half_size, proj_scale, s.near_z);\n"
     "        float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;\n"
     "        float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;\n"
     "        float3 n = normalize(cross(dy, dx) + float3(0.0f, 0.0f, -1e-9f));\n"
     "        if (dot(n, c) > 0.0f) n = -n;\n"
-    "        float px = min(s.radius * size.y / (2.0f * s.tan_y * c.z), 128.0f);\n"
+    "        float inv_cz = 1.0f / c.z;\n"
+    "        float px = min(s.radius * inv_cz / py_scale, 128.0f);\n"
     "        float noise = fract(52.9829189f * fract(dot(float2(p), float2(0.06711056f, 0.00583715f))));\n"
     "        if (s.strength > 0.0f && px >= 1.5f && c.z < 400.0f) {\n"
+    "            const float rot_c = -0.73736888f, rot_s = 0.67549029f;\n"
+    "            float ca;\n"
+    "            float sa = sincos(noise * 6.2831853f, ca);\n"
+    "            float inv_r2 = 1.0f / (s.radius * s.radius);\n"
+    "            float bias = 0.004f * c.z + 0.005f;\n"
     "            float shut = 0.0f;\n"
-    "            const int N = 12;\n"
-    "            for (int i = 0; i < N; i++) {\n"
-    "                float a = float(i) * 2.399963f + noise * 6.2831853f;\n"
-    "                float2 o = float2(cos(a), sin(a)) * (sqrt((float(i) + 0.5f) / float(N)) * px);\n"
-    "                float3 v = seen(depth, p + int2(round(o)), size, s.near_z, s.tan_y) - c;\n"
+    "            for (int i = 0; i < 8; i++) {\n"
+    "                float2 o = float2(ca, sa) * (AMBIENT_RAD[i] * px);\n"
+    "                float3 v = seen_fast(depth, p + int2(round(o)), max_p, half_size, proj_scale, s.near_z) - c;\n"
     "                float vv = dot(v, v);\n"
-    "                float over = dot(v, n) - 0.004f * c.z - 0.005f;\n"
-    "                shut += max(over, 0.0f) * rsqrt(vv + 1e-6f) * saturate(1.0f - vv / (s.radius * s.radius));\n"
+    "                float over = dot(v, n) - bias;\n"
+    "                shut += max(over, 0.0f) * rsqrt(vv + 1e-6f) * saturate(1.0f - vv * inv_r2);\n"
+    "                float nca = ca * rot_c - sa * rot_s;\n"
+    "                sa = ca * rot_s + sa * rot_c;\n"
+    "                ca = nca;\n"
     "            }\n"
-    "            open = saturate(1.0f - s.strength * 2.0f * shut / float(N));\n"
+    "            open = saturate(1.0f - s.strength * (2.0f / 8.0f) * shut);\n"
     "        }\n"
-    "        float2 g = (float2(p) + 0.5f) / size * float2(PX, PY) - 0.5f + (noise - 0.5f) * 0.5f;\n"
+    "        float2 cell_scale = size / float2(PX, PY);\n"
+    "        float2 g = (float2(p) + 0.5f) * (float2(PX, PY) / size) - 0.5f + (noise - 0.5f) * 0.5f;\n"
     "        int2 g0 = int2(floor(g));\n"
     "        float2 f = g - float2(g0);\n"
     "        float4 sr = float4(0.0f), sg = float4(0.0f), sb = float4(0.0f);\n"
     "        float sum = 0.0f;\n"
     "        for (int k = 0; k < 4; k++) {\n"
     "            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));\n"
-    "            float z = seen(depth, int2((float2(q) + 0.5f) * size / float2(PX, PY)), size, s.near_z, s.tan_y).z;\n"
+    "            float z = seen_z(depth, int2((float2(q) + 0.5f) * cell_scale), max_p, s.near_z);\n"
     "            float bx = (k & 1) != 0 ? f.x : 1.0f - f.x;\n"
     "            float by = (k >> 1) != 0 ? f.y : 1.0f - f.y;\n"
-    "            float w = (bx * by + 1e-3f) / (0.02f + abs(z - c.z) / c.z);\n"
+    "            float w = (bx * by + 1e-3f) / (0.02f + abs(z - c.z) * inv_cz);\n"
     "            uint at0 = uint(q.y * int(PX) + q.x) * 3u;\n"
     "            sr += w * points[at0]; sg += w * points[at0 + 1u]; sb += w * points[at0 + 2u]; sum += w;\n"
     "        }\n"
-    "        float3 all = float3(sr.w, sg.w, sb.w) / sum;\n"
-    "        float3 lit = all + s.turn * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;\n"
+    "        float inv_sum = 1.0f / sum;\n"
+    "        float3 all = float3(sr.w, sg.w, sb.w) * inv_sum;\n"
+    "        float3 lit = all + s.turn * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) * inv_sum;\n"
     "        lit = clamp(lit, s.least_part * all, s.most_part * all);\n"
     "        found = mix(lit, around.xyz, s.mean_part) * s.level * open;\n"
     "    }\n"
@@ -4032,6 +3024,7 @@ static const char *AMBIENT_SOURCE =
     "        was *= min(1.0f, top / max(luma(was), 1e-6f));\n"
     "        written = max(was, found);\n"
     "    }\n"
+    "    if (!fin3(written)) written = clean3(cells[FLOOR_AT].xyz);\n"
     "    light.write(uint4(pack9995(written), 0u, 0u, 0u), at);\n"
     "}\n"
     "kernel void ambient_air(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
@@ -4045,7 +3038,8 @@ static const char *AMBIENT_SOURCE =
     "    float cap = s.air * max(mix(luma(cells[CELLS].xyz), luma(seen_there), away), luma(cells[FLOOR_AT].xyz));\n"
     "    float4 c = scattered.read(at);\n"
     "    float has = luma(c.xyz);\n"
-    "    if (has > cap) scattered.write(float4(c.xyz * (cap / has), c.w), at);\n"
+    "    if (!fin3(c.xyz)) scattered.write(float4(0.0f, 0.0f, 0.0f, c.w), at);\n"
+    "    else if (has > cap && fin3(float3(cap))) scattered.write(float4(c.xyz * (cap / has), c.w), at);\n"
     "}\n"
     "kernel void ambient_hold(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
     "                         constant AmbientSet &s [[buffer(2)]], texture2d<uint, access::read_write> light [[texture(0)]],\n"
@@ -4057,6 +3051,7 @@ static const char *AMBIENT_SOURCE =
     "    float cap = max(luma(mix(seen_there, cells[CELLS].xyz, s.mean_part)) * s.level, luma(cells[FLOOR_AT].xyz)) * s.held;\n"
     "    float3 there = unpack9995(light.read(at).x);\n"
     "    float has = luma(there);\n"
+    "    if (!fin3(float3(cap))) return;\n"
     "    if (has > cap) {\n"
     "        light.write(uint4(pack9995(there * (cap / has)), 0u, 0u, 0u), at);\n"
     "    } else if (s.reflect_least > 0.0f) {\n"
@@ -4069,42 +3064,29 @@ static const char *AMBIENT_SOURCE =
 
 static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
 {
-    static id<MTLComputePipelineState> made[9];
+    static id<MTLComputePipelineState> made[7];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        // Layout: [0..2303] col, [2304] mean, [2305..4608] pos, [4609] floor,
-        //         [4610..4753] coarse pos, [4754..4897] coarse col,
-        //         [4898..7201] block-packed pos, [7202..9505] block-packed col.
-        ambient_cells = [device newBufferWithLength:(4 * 2304 + 2 + 2 * 144) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        ambient_cells = [device newBufferWithLength:(2 * 2304 + 2) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
         if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
         NSError *e = nil;
-        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:nil error:&e];
+        // IEEE math: under fast math the compiler may assume no NaN/inf and
+        // fold away the sanity tests, so one bad radiance texel poisoned the
+        // running mean and every texel the raise writes (a black frame).
+        MTLCompileOptions *ao = [MTLCompileOptions new];
+        ao.fastMathEnabled = NO;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:ao error:&e];
         if (!l) fprintf(stderr, "victory_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
-        static NSString *names[9] = {
-            @"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather",
-            @"ambient_raise", @"ambient_air", @"ambient_hold",
-            @"ambient_coarsen", @"ambient_gather_fast"
-        };
-        for (int i = 0; i < 9; i++) {
+        static NSString *names[7] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold"};
+        for (int i = 0; i < 7; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!made[i]) fprintf(stderr, "victory_metal: ambient[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
     });
-    return pass < 9 ? made[pass] : nil;
-}
-
-static int ambient_fast_enabled(void)
-{
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("VICTORY_AMBIENT_FAST");
-        on = (e && e[0] && strcmp(e, "0") != 0 && strcasecmp(e, "false") != 0 && strcasecmp(e, "off") != 0) ? 1 : 0;
-        if (on) fprintf(stderr, "victory_metal: hierarchical ambient_gather enabled (VICTORY_AMBIENT_FAST=1)\n");
-    }
-    return on;
+    return pass < 7 ? made[pass] : nil;
 }
 
 static id<MTLComputePipelineState> clamp_batch_pipeline(void)
@@ -4177,41 +3159,27 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
             e.localizedDescription.UTF8String ?: "?");
 }
 
-// Per-epoch resource hazard tracker for `VICTORY_METAL_CONCURRENT=1`
-// (`sub == ~0ull` matches any subresource / whole buffer).
-struct epoch_res_key { u64 handle; u64 sub; };
-static inline int epoch_res_conflicts(const struct epoch_res_key *arr, uint32_t n, u64 h, u64 sub)
-{
-    if (!h) return 0;
-    if (n >= 128) return 1;
-    for (uint32_t i = 0; i < n; i++) {
-        if (arr[i].handle == h && (arr[i].sub == ~0ull || sub == ~0ull || arr[i].sub == sub))
-            return 1;
-    }
-    return 0;
-}
-static inline void epoch_res_add(struct epoch_res_key *arr, uint32_t *n, u64 h, u64 sub)
-{
-    if (!h || *n >= 128) return;
-    for (uint32_t i = 0; i < *n; i++) {
-        if (arr[i].handle == h && arr[i].sub == sub) return;
-    }
-    arr[(*n)++] = (struct epoch_res_key){ h, sub };
-}
-
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
 struct submit_args { u64 stream, words, ok, serial, bad; };
 static NTSTATUS submit(void *p)
 {
+    static _Thread_local int submit_qos_set = 0;
+    if (!submit_qos_set) {
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        submit_qos_set = 1;
+    }
     struct submit_args *a = p;
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
+        int st_on = stats_enabled();
+        u64 ts0 = st_on ? now_ns() : 0;
         // Encoded and committed under the submit lock, in one piece: fence
         // waits are ordered as encoded (see `present`).
         pthread_mutex_lock(&submit_lock);
-        id<MTLCommandBuffer> commands = nil;
+        u64 ts1 = st_on ? now_ns() : 0;
+        id<MTLCommandBuffer> commands = [queue commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
         id<MTLRenderCommandEncoder> render = nil;
@@ -4221,28 +3189,14 @@ static NTSTATUS submit(void *p)
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
-        // Dependency-tracked GPU concurrency (`VICTORY_METAL_CONCURRENT=1`, off by default):
-        // relaxes the single global MTLFence between independent encoders in the same barrier
-        // epoch and defaults compute encoders to MTLDispatchTypeConcurrent (override with
-        // `VICTORY_METAL_SERIAL_COMPUTE=1` to A/B test relaxed fences alone).
-        static int conc_mode = -1;
+        // Concurrent compute encoders allow independent dispatches between
+        // explicit K_BARRIERs to overlap across Apple Silicon GPU cores
+        // (`VICTORY_METAL_SERIAL_COMPUTE=1` opts back into serial dispatch).
         static int serial_compute = -1;
-        if (conc_mode < 0) {
-            const char *c = getenv("VICTORY_METAL_CONCURRENT");
-            conc_mode = (c && c[0] && strcmp(c, "0") != 0 && strcasecmp(c, "false") != 0 && strcasecmp(c, "off") != 0);
+        if (serial_compute < 0) {
             const char *v = getenv("VICTORY_METAL_SERIAL_COMPUTE");
-            if (v && v[0]) serial_compute = (strcmp(v, "0") != 0);
-            else serial_compute = !conc_mode;
-            if (conc_mode) {
-                fprintf(stderr, "victory_metal: dependency-tracked GPU concurrency enabled (compute=%s)\n",
-                        serial_compute ? "serial" : "concurrent");
-            }
+            serial_compute = (v && strcmp(v, "1") == 0);
         }
-        int wait_global = 1, wbank = 0, wait_bank = 0;
-        uint32_t wait_mask = 0, written_mask = 0;
-        int detile_scratch_dirty = 0;
-        struct epoch_res_key epoch_res[128];
-        uint32_t epoch_res_n = 0;
         static id<MTLDepthStencilState> default_depth = nil;
         if (!default_depth) {
             MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
@@ -4250,110 +3204,32 @@ static NTSTATUS submit(void *p)
             dd.depthWriteEnabled = NO;
             default_depth = [device newDepthStencilStateWithDescriptor:dd];
         }
+        u64 st_cenc = 0, st_renc = 0, st_benc = 0;
+        u64 st_disp = 0, st_draw = 0, st_mesh = 0;
+        u64 st_icb = 0, st_icc = 0, st_irb = 0, st_irc = 0;
+        u64 st_bc = 0, st_br = 0, st_amb = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0;
         u64 pass_w = 0, pass_h = 0;
-        NSMutableArray *resolve_keep = nil;
-        int prof_active = (prof_mode > 0);
-        int prof_split = (prof_mode == 2);
-        int prof_sb_slot = -1;
-        id<MTLCounterSampleBuffer> prof_sb = prof_active ? prof_acquire_sb(&prof_sb_slot) : nil;
-        struct prof_cb *pcb = prof_active ? prof_cb_new(prof_frame_id, 0, prof_sb_slot) : NULL;
-        if (prof_active && !pcb) { prof_release_sb(prof_sb_slot); prof_sb = nil; prof_active = 0; prof_split = 0; }
-        struct prof_compute_trk cprof = {0};
-        struct prof_blit_trk bprof = {0};
-        struct prof_render_trk rprof = {0};
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
-#define EPOCH_BARRIER do { \
-            if (conc_mode) { \
-                if (written_mask) { \
-                    wait_bank = wbank; wait_mask = written_mask; \
-                    wbank ^= 1; written_mask = 0; wait_global = 0; \
-                } \
-                epoch_res_n = 0; \
-            } \
-        } while (0)
-#define ENSURE_FENCE_SLOT if (conc_mode && written_mask == ((1u << CONC_FENCE_N) - 1u)) { EPOCH_BARRIER; }
-#define WAIT_NONRENDER(enc) do { \
-            if (!conc_mode || wait_global) { [enc waitForFence:fence]; } \
-            else { for (int _fi = 0; _fi < CONC_FENCE_N; _fi++) if (wait_mask & (1u << _fi)) [enc waitForFence:conc_fences[wait_bank][_fi]]; } \
-        } while (0)
-#define UPDATE_NONRENDER(enc) do { \
-            if (!conc_mode) { [enc updateFence:fence]; } \
-            else { int _s = __builtin_ctz(~written_mask); [enc updateFence:conc_fences[wbank][_s]]; written_mask |= (1u << _s); } \
-        } while (0)
-#define WAIT_RENDER(enc) do { \
-            if (!conc_mode || wait_global) { [enc waitForFence:fence beforeStages:ALL_RENDER]; } \
-            else { for (int _fi = 0; _fi < CONC_FENCE_N; _fi++) if (wait_mask & (1u << _fi)) [enc waitForFence:conc_fences[wait_bank][_fi] beforeStages:ALL_RENDER]; } \
-        } while (0)
-#define UPDATE_RENDER(enc) do { \
-            if (!conc_mode) { [enc updateFence:fence afterStages:ALL_RENDER]; } \
-            else { int _s = __builtin_ctz(~written_mask); [enc updateFence:conc_fences[wbank][_s] afterStages:ALL_RENDER]; written_mask |= (1u << _s); } \
-        } while (0)
-#define END_COMPUTE if (compute) { UPDATE_NONRENDER(compute); [compute endEncoding]; compute = nil; compute_dirty = 0; RESET_COMPUTE_CACHE(); \
-            if (__builtin_expect(prof_active, 0)) prof_finish_compute_trk(pcb, &cprof); }
-#define END_BLIT if (blit) { UPDATE_NONRENDER(blit); [blit endEncoding]; blit = nil; \
-            if (__builtin_expect(prof_active, 0)) prof_finish_blit_trk(pcb, &bprof); }
-#define END_RENDER if (render) { UPDATE_RENDER(render); [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); \
-            if (__builtin_expect(prof_active, 0)) prof_finish_render_trk(pcb, &rprof); }
-#define COMPUTE if (!compute) { END_BLIT END_RENDER ENSURE_FENCE_SLOT \
-            if (__builtin_expect(prof_active, 0)) { \
-                int32_t ps0 = -1, ps1 = -1; \
-                if (prof_sb && pcb->sample_count + 2 <= PROF_MAX_SAMPLES) { \
-                    ps0 = (int32_t)pcb->sample_count; ps1 = ps0 + 1; pcb->sample_count += 2; \
-                    MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
-                    cpd.dispatchType = serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
-                    cpd.sampleBufferAttachments[0].sampleBuffer = prof_sb; \
-                    cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = (NSUInteger)ps0; \
-                    cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = (NSUInteger)ps1; \
-                    compute = [commands computeCommandEncoderWithDescriptor:cpd]; \
-                } else { \
-                    if (prof_sb) pcb->overflow++; \
-                    compute = [commands computeCommandEncoderWithDispatchType:serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
-                } \
-                memset(&cprof, 0, sizeof(cprof)); cprof.active = 1; cprof.s0 = ps0; cprof.s1 = ps1; \
-            } else { \
-                compute = [commands computeCommandEncoderWithDispatchType:serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
-            } \
-            WAIT_NONRENDER(compute); }
-#define BLIT if (!blit) { END_COMPUTE END_RENDER ENSURE_FENCE_SLOT \
-            if (__builtin_expect(prof_active, 0)) { \
-                int32_t ps0 = -1, ps1 = -1; \
-                if (prof_sb && pcb->sample_count + 2 <= PROF_MAX_SAMPLES) { \
-                    ps0 = (int32_t)pcb->sample_count; ps1 = ps0 + 1; pcb->sample_count += 2; \
-                    MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
-                    bpd.sampleBufferAttachments[0].sampleBuffer = prof_sb; \
-                    bpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = (NSUInteger)ps0; \
-                    bpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = (NSUInteger)ps1; \
-                    blit = [commands blitCommandEncoderWithDescriptor:bpd]; \
-                } else { \
-                    if (prof_sb) pcb->overflow++; \
-                    blit = [commands blitCommandEncoder]; \
-                } \
-                memset(&bprof, 0, sizeof(bprof)); bprof.active = 1; bprof.s0 = ps0; bprof.s1 = ps1; \
-            } else { \
-                blit = [commands blitCommandEncoder]; \
-            } \
-            WAIT_NONRENDER(blit); }
-#define PROF_COMPUTE_STEP(pkind, ppipe, ptag) do { \
-            if (__builtin_expect(prof_active, 0)) { \
-                const char *_pt = (ptag); \
-                if (prof_split && cprof.ops > 0 \
-                    && (cprof.kind != (pkind) || cprof.last_pipe != (ppipe) || (_pt && strcmp(cprof.tag, _pt) != 0))) { \
-                    END_COMPUTE COMPUTE \
-                } \
-                prof_note_compute_trk(&cprof, (pkind), (ppipe), _pt); \
-            } \
-        } while (0)
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; RESET_COMPUTE_CACHE(); }
+#define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
+#define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define COMPUTE if (!compute) { END_BLIT END_RENDER \
+            compute = [commands computeCommandEncoderWithDispatchType:serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
+            [compute waitForFence:fence]; st_cenc++; }
+#define BLIT if (!blit) { END_COMPUTE END_RENDER \
+            blit = [commands blitCommandEncoder]; \
+            [blit waitForFence:fence]; st_benc++; }
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
         // instead of per-call `setBytes:`.
         u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0;
-        u64 rect_expands = 0, rect_scratch_bytes = 0, sync_depth_max_bytes = 0;
-        u64 detile_total_bytes = 0, detile_max_single = 0;
-        int has_metalfx = 0;
+        u64 rect_expands = 0, rect_scratch_bytes = 0, sync_depth_max_bytes = 0, sync_depth_run_bytes = 0;
+        const u64 SYNC_DEPTH_BATCH_CAP = 16ull << 20;
         for (u64 i = 0; i < a->words;) {
             u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
             if (l == 0) break;
+            if (k != K_SYNC_DEPTH) sync_depth_run_bytes = 0;
             if (k == K_DISPATCH && l == 12) {
                 tlab_bytes += (w[i + 5] + 15) & ~15ull;
             } else if (k == K_ARGS && l == 6) {
@@ -4367,109 +3243,66 @@ static NTSTATUS submit(void *p)
                 rect_expands++;
                 u64 out_b = w[i + 5] * 6ull * (w[i + 4] & 0xffffffffu);
                 rect_scratch_bytes += (out_b + 15) & ~15ull;
+            } else if (k == K_COPY_DEPTH_PLANE && l == 16) {
+                // A command buffer owns this scratch until its completion serial.
+                u64 row = (w[i + 7] * 4 + 255) & ~255ull;
+                u64 bytes = row * w[i + 8] * w[i + 9];
+                if (bytes > sync_depth_max_bytes) sync_depth_max_bytes = bytes;
+                sync_depth_run_bytes = 0;
             } else if (k == K_SYNC_DEPTH && l == 6) {
                 u64 smode = w[i + 1];
                 if (smode == 0 || smode == 2 || smode == 4) {
                     u64 sw = w[i + 4], sh = w[i + 5];
                     u64 sbpp = (smode == 4) ? 1 : 4;
                     u64 sbpr = ((sw * sbpp) + 255ull) & ~255ull;
-                    u64 sb = sbpr * sh;
+                    u64 sb = (sbpr * sh + 255ull) & ~255ull;
                     if (sb > sync_depth_max_bytes) sync_depth_max_bytes = sb;
+                    if (sync_depth_run_bytes + sb <= SYNC_DEPTH_BATCH_CAP) {
+                        sync_depth_run_bytes += sb;
+                    } else {
+                        sync_depth_run_bytes = sb;
+                    }
+                    if (sync_depth_run_bytes > sync_depth_max_bytes) sync_depth_max_bytes = sync_depth_run_bytes;
+                } else {
+                    sync_depth_run_bytes = 0;
                 }
-            } else if (k == K_DETILE_UPLOAD && l == 20) {
-                u64 img = w[i + 9];
-                u64 depth = w[i + 11] & 0xffffffffu;
-                u64 need = ((img * depth) + 255ull) & ~255ull;
-                detile_total_bytes += need;
-                if (need > detile_max_single) detile_max_single = need;
-            } else if ((k == K_METALFX_UPSCALE && l == 13) || (k == K_METALFX_INTERPOLATE && l == 14) || (k == K_RT_TRACE && l == 8)) {
-                has_metalfx = 1;
             }
             i += l;
         }
-        commands = has_metalfx ? [queue commandBuffer] : [queue commandBufferWithUnretainedReferences];
-        u64 detile_scratch_bytes = 0;
-        if (detile_total_bytes > 0) {
-            u64 cap = 32ull << 20;
-            if (detile_max_single > cap) cap = detile_max_single;
-            detile_scratch_bytes = detile_total_bytes < cap ? detile_total_bytes : cap;
-        }
-        static u64 rect_ring_serial[16], depth_ring_serial[16], detile_ring_serial[16];
-        static __strong id<MTLBuffer> rect_ring_buf[16], depth_ring_buf[16], detile_ring_buf[16];
-        static u64 scratch_serial[32];
-        static __strong id<MTLBuffer> scratch_buf[32];
         id<MTLBuffer> scratch = nil;
-        int scratch_slot = -1, rect_slot = -1, depth_slot = -1, detile_slot = -1;
+        int scratch_slot = -1, rect_slot = -1, depth_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
-        u64 done_serial = (indirect || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes || detile_scratch_bytes) ? event.signaledValue : 0;
+        u64 last_mesh_offset = 0, last_mesh_records = 0;
+        u64 done_serial = (indirect || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes || (scratch_live && (last_serial & 15) == 0))
+            ? event.signaledValue : 0;
+        if (done_serial) scratch_trim(last_serial, done_serial);
         id<MTLBuffer> rect_scratch = rect_scratch_bytes > 0
-            ? acquire_private_scratch(rect_ring_buf, rect_ring_serial, 16, rect_scratch_bytes, done_serial, &rect_slot)
+            ? acquire_scratch(rect_ring_buf, rect_ring_serial, RECT_SLOTS, rect_scratch_bytes, done_serial, 0, &rect_slot)
             : nil;
         id<MTLBuffer> depth_scratch = sync_depth_max_bytes > 0
-            ? acquire_private_scratch(depth_ring_buf, depth_ring_serial, 16, sync_depth_max_bytes, done_serial, &depth_slot)
-            : nil;
-        id<MTLBuffer> detile_scratch = detile_scratch_bytes > 0
-            ? acquire_private_scratch(detile_ring_buf, detile_ring_serial, 16, detile_scratch_bytes, done_serial, &detile_slot)
+            ? acquire_scratch(depth_ring_buf, depth_ring_serial, DEPTH_SLOTS, sync_depth_max_bytes, done_serial, 0, &depth_slot)
             : nil;
         u64 *rect_offs = rect_expands ? calloc(rect_expands, sizeof(u64)) : NULL;
         u64 rect_scratch_used = 0, rect_seen = 0, rect_prepped = 0;
         if (indirect) {
-            for (int i = 0; i < 32; i++) {
-                if (scratch_buf[i] && scratch_serial[i] <= done_serial && scratch_buf[i].length >= scratch_bytes) {
-                    scratch = scratch_buf[i];
-                    scratch_slot = i;
-                    break;
-                }
-            }
-            if (!scratch) {
-                u64 want = (scratch_bytes + 65535) & ~65535ull;
-                scratch = [device newBufferWithLength:want options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-                if (scratch) {
-                    for (int i = 0; i < 32; i++) {
-                        if (!scratch_buf[i] || scratch_serial[i] <= done_serial) {
-                            scratch_buf[i] = scratch;
-                            scratch_slot = i;
-                            break;
-                        }
-                    }
-                }
-            }
+            scratch = acquire_scratch(scratch_buf, scratch_serial, SCRATCH_SLOTS, scratch_bytes, done_serial, 1, &scratch_slot);
             if (scratch) memset(scratch.contents, 0, 16);
             clamped_at = calloc(indirect, sizeof(u64));
         }
-        static u64 tlab_serial[32];
-        static __strong id<MTLBuffer> tlab_buf[32];
         id<MTLBuffer> tlab = nil;
         uint8_t *tlab_ptr = NULL;
         u64 tlab_cap = 0, tlab_used = 0;
         int tlab_slot = -1;
         if (tlab_bytes) {
-            for (int i = 0; i < 32; i++) {
-                if (tlab_buf[i] && tlab_serial[i] <= done_serial && tlab_buf[i].length >= tlab_bytes) {
-                    tlab = tlab_buf[i];
-                    tlab_slot = i;
-                    break;
-                }
-            }
-            if (!tlab) {
-                u64 want = (tlab_bytes + 262143) & ~262143ull;
-                if (want < 1048576) want = 1048576;
-                tlab = [device newBufferWithLength:want options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-                if (tlab) {
-                    for (int i = 0; i < 32; i++) {
-                        if (!tlab_buf[i] || tlab_serial[i] <= done_serial) {
-                            tlab_buf[i] = tlab;
-                            tlab_slot = i;
-                            break;
-                        }
-                    }
-                }
-            }
+            // TLAB arguments are 256-byte aligned for their offsets.
+            u64 want = (tlab_bytes + 262143) & ~262143ull;
+            tlab = acquire_scratch(tlab_buf, tlab_serial, SCRATCH_SLOTS, want, done_serial, 1, &tlab_slot);
             if (tlab) {
                 tlab_ptr = (uint8_t *)tlab.contents;
                 tlab_cap = tlab.length;
             }
         }
+        u64 ts2 = st_on ? now_ns() : 0;
         u64 at = 0;
         int ok = 1;
         while (at < a->words) {
@@ -4481,6 +3314,7 @@ static NTSTATUS submit(void *p)
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
                 u64 k = indirect_seen++, records = o[4];
+                last_mesh_offset = 0;
                 if (!records) { rect_expanded_next = 0; break; }
                 u64 off = ~0ull;
                 if (o[0] == 2) {
@@ -4488,9 +3322,9 @@ static NTSTATUS submit(void *p)
                     if (clamped_at && clamped_at[k]) {
                         off = clamped_at[k];
                     } else if (scratch && clamped_at) {
-                        // Batch consecutive kind-2 K_INDIRECTs; under `conc_mode`, also batch
-                        // across intervening K_DISPATCHes in the same barrier-free compute run
-                        // (D3D12 mandates a ResourceBarrier before ExecuteIndirect reads GPU-written args).
+                        // Batch all kind-2 K_INDIRECTs within the same barrier-free compute
+                        // region (K_DISPATCH without an intervening K_BARRIER cannot write an
+                        // INDIRECT_ARGUMENT buffer under D3D12 rules), cutting encoder splits.
                         u64 n_jobs = 0;
                         for (u64 si = at, sk = k; si < a->words;) {
                             u64 sh = w[si], sl = (sh >> 16) & 0xffff, skind = sh & 0xffff;
@@ -4498,8 +3332,8 @@ static NTSTATUS submit(void *p)
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                 if (!clamped_at[sk] && w[si + 5] && w[si + 2]) n_jobs++;
                                 sk++;
-                            } else if (conc_mode && skind == K_DISPATCH) {
-                                // Continue scanning across barrier-free compute dispatches.
+                            } else if (skind == K_DISPATCH && sl == 12) {
+                                // Barrier-free compute dispatch: safe to look past.
                             } else {
                                 break;
                             }
@@ -4535,7 +3369,8 @@ static NTSTATUS submit(void *p)
                                         clamped_at[sk] = out_off;
                                     }
                                     sk++;
-                                } else if (conc_mode && skind == K_DISPATCH) {
+                                } else if (skind == K_DISPATCH && sl == 12) {
+                                    // Barrier-free compute dispatch: keep scanning.
                                 } else {
                                     break;
                                 }
@@ -4545,20 +3380,18 @@ static NTSTATUS submit(void *p)
                                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                                 compute_dirty = 0;
                             }
-                            PROF_COMPUTE_STEP(PROF_CLAMP, 0, "clamp:compute");
                             dispatch_clamp_batch(compute, scratch, jobs_off, ji);
+                            st_icb++;
                             // End and restart the compute encoder so the indirect command
                             // processor waits on the MTLFence before reading clamped args
                             // from `scratch` (`MTLBarrierScopeBuffers` only orders shader
                             // buffer reads, not indirect dispatch fetches).
                             END_COMPUTE
-                            EPOCH_BARRIER;
                             COMPUTE
                         }
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }
                     if (off == ~0ull) break;
-                    PROF_COMPUTE_STEP(PROF_COMPUTE, o[8], NULL);
                     if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
@@ -4575,17 +3408,19 @@ static NTSTATUS submit(void *p)
                     for (u64 r = 0; r < records; r++)
                         [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:off + 20 * r
                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
+                    st_icc += records;
                     compute_dirty = 1;
                     break;
                 }
                 if (!render) { ok = 0; break; }
                 off = clamped_at ? clamped_at[k] : 0;
                 if (!off || off == ~0ull) { rect_expanded_next = 0; break; }
-                render_dirty = 1;
-                if (__builtin_expect(prof_active, 0)) {
-                    prof_note_render_draw(&rprof, cur_rpipe);
-                    if (records > 1) rprof.ops += records - 1;
+                if (o[0] == 3) {
+                    last_mesh_offset = off;
+                    last_mesh_records = records;
                 }
+                render_dirty = 1;
+                st_irc += records;
                 if (o[0] == 4 || o[0] == 5) {
                     uint32_t vertices = (uint32_t)o[8], prims = (uint32_t)o[9];
                     if (!vertices || !prims) break;
@@ -4624,7 +3459,6 @@ static NTSTATUS submit(void *p)
             case K_DISPATCH:
                 if (len != 12) { ok = 0; break; }
                 COMPUTE
-                PROF_COMPUTE_STEP(PROF_COMPUTE, o[0], NULL);
                 if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
@@ -4640,74 +3474,60 @@ static NTSTATUS submit(void *p)
                 }
                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
+                st_disp++;
                 compute_dirty = 1;
                 break;
             case K_BARRIER:
-                // Inside a compute encoder or a render pass, a memory barrier;
-                // under `conc_mode`, close any open compute encoder and advance the
-                // epoch so a following blit or render pass cannot overlap with it.
-                if (compute) {
-                    if (conc_mode) {
-                        END_COMPUTE
-                        EPOCH_BARRIER;
-                    } else if (compute_dirty) {
-                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                        compute_dirty = 0;
-                    }
-                } else if (render) {
-                    if (conc_mode && written_mask) {
-                        for (int _fi = 0; _fi < CONC_FENCE_N; _fi++) {
-                            if (written_mask & (1u << _fi))
-                                [render waitForFence:conc_fences[wbank][_fi] beforeStages:ALL_RENDER];
-                        }
-                        wait_bank = wbank;
-                        wait_mask = written_mask;
-                        wbank ^= 1;
-                        written_mask = 0;
-                        wait_global = 0;
-                    }
-                    if (render_dirty) {
-                        [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
-                                           afterStages:ALL_RENDER
-                                          beforeStages:ALL_RENDER];
-                        render_dirty = 0;
-                    }
-                } else {
+                if (len == 2 && o[0] == 1) {
+                    END_COMPUTE
                     END_BLIT
-                    EPOCH_BARRIER;
+                    break;
+                }
+                // Inside a compute encoder or a render pass, a memory barrier;
+                // skip redundant barriers with no intervening work (new encoders
+                // already synchronized via `waitForFence:`).
+                if (compute && compute_dirty) {
+                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    st_bc++;
+                    compute_dirty = 0;
+                }
+                if (render && render_dirty) {
+                    [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
+                                       afterStages:ALL_RENDER
+                                      beforeStages:ALL_RENDER];
+                    st_br++;
+                    render_dirty = 0;
+                }
+                END_BLIT
+                break;
+            case K_PROBE_CLAMPED_MESH: {
+                if (len != 3 || o[1] > 4) { ok = 0; break; }
+                id<MTLBuffer> output = OBJ(o[0]);
+                u64 bytes = 20 * o[1];
+                if (!output.contents || output.length < 4 + bytes) { ok = 0; break; }
+                // All-ones budget identifies a capture without clamped arguments.
+                *(uint32_t *)output.contents = UINT32_MAX;
+                if (scratch && last_mesh_offset && o[1] <= last_mesh_records) {
+                    BLIT
+                    [blit copyFromBuffer:scratch sourceOffset:0 toBuffer:output destinationOffset:0 size:4];
+                    [blit copyFromBuffer:scratch sourceOffset:last_mesh_offset toBuffer:output destinationOffset:4 size:bytes];
                 }
                 break;
+            }
             case K_COPY:
                 if (len != 6) { ok = 0; break; }
-                if (conc_mode && (!blit || written_mask)
-                    && (epoch_res_conflicts(epoch_res, epoch_res_n, o[0], ~0ull)
-                        || epoch_res_conflicts(epoch_res, epoch_res_n, o[2], ~0ull))) {
-                    END_COMPUTE END_RENDER END_BLIT EPOCH_BARRIER;
-                }
                 BLIT
-                if (conc_mode) {
-                    epoch_res_add(epoch_res, &epoch_res_n, o[0], ~0ull);
-                    epoch_res_add(epoch_res, &epoch_res_n, o[2], ~0ull);
-                }
-                if (__builtin_expect(prof_active, 0)) prof_note_blit_trk(&bprof, PROF_BLIT, 8);
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] toBuffer:OBJ(o[2]) destinationOffset:o[3] size:o[4]];
                 break;
             case K_FILL:
                 if (len != 5) { ok = 0; break; }
-                if (conc_mode && (!blit || written_mask)
-                    && epoch_res_conflicts(epoch_res, epoch_res_n, o[0], ~0ull)) {
-                    END_COMPUTE END_RENDER END_BLIT EPOCH_BARRIER;
-                }
                 BLIT
-                if (conc_mode) epoch_res_add(epoch_res, &epoch_res_n, o[0], ~0ull);
-                if (__builtin_expect(prof_active, 0)) prof_note_blit_trk(&bprof, PROF_BLIT, 16);
                 [blit fillBuffer:OBJ(o[0]) range:NSMakeRange(o[1], o[2]) value:(uint8_t)o[3]];
                 break;
             case K_PASS: {
                 if (len != 53) { ok = 0; break; }
                 END_BLIT
                 END_RENDER
-                int did_prepass = 0;
                 // The pass's indirect draws, clamped in one batched compute dispatch before it starts.
                 if (clamped_at && scratch) {
                     u64 n_jobs = 0;
@@ -4756,9 +3576,8 @@ static NTSTATUS submit(void *p)
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                             compute_dirty = 0;
                         }
-                        PROF_COMPUTE_STEP(PROF_CLAMP, 0, "clamp:render");
                         dispatch_clamp_batch(compute, scratch, jobs_off, ji);
-                        did_prepass = 1;
+                        st_irb++;
                         RESET_COMPUTE_CACHE();
                     }
                     // GPU-side indirect RECTANGLE_LIST vertex expansion right after clamping.
@@ -4774,8 +3593,6 @@ static NTSTATUS submit(void *p)
                             id<MTLComputePipelineState> ep = expand_rects_pipeline(0);
                             id<MTLComputePipelineState> rp = expand_rects_pipeline(1);
                             COMPUTE
-                            PROF_COMPUTE_STEP(PROF_EXPAND_RECTS, 0, "expand_rects");
-                            did_prepass = 1;
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                             for (u64 i = at + len, k = indirect_seen; i < a->words;) {
                                 u64 h = w[i], l = (h >> 16) & 0xffff;
@@ -4850,42 +3667,35 @@ static NTSTATUS submit(void *p)
                     }
                 }
                 END_COMPUTE
-                if (conc_mode) {
-                    int conflict = did_prepass;
-                    if (!conflict) {
-                        for (int i = 0; i < 8 && !conflict; i++) {
-                            const u64 *c = o + 5 * i;
-                            if (c[0] && epoch_res_conflicts(epoch_res, epoch_res_n, c[0], c[1] & 0xffffffffu)) conflict = 1;
-                        }
-                        if (!conflict && o[40] && epoch_res_conflicts(epoch_res, epoch_res_n, o[40], o[41] & 0xffffffffu)) conflict = 1;
-                        if (!conflict && o[44] && epoch_res_conflicts(epoch_res, epoch_res_n, o[44], o[45] & 0xffffffffu)) conflict = 1;
-                    }
-                    if (conflict) EPOCH_BARRIER;
-                    for (int i = 0; i < 8; i++) {
-                        const u64 *c = o + 5 * i;
-                        if (c[0]) epoch_res_add(epoch_res, &epoch_res_n, c[0], c[1] & 0xffffffffu);
-                    }
-                    if (o[40]) epoch_res_add(epoch_res, &epoch_res_n, o[40], o[41] & 0xffffffffu);
-                    if (o[44]) epoch_res_add(epoch_res, &epoch_res_n, o[44], o[45] & 0xffffffffu);
-                    ENSURE_FENCE_SLOT
-                }
-                MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                // Reuse one MTLRenderPassDescriptor across all render passes
+                // under submit_lock (saves ~150 ObjC allocations/frame).
+                static MTLRenderPassDescriptor *reused_pass = nil;
+                static uint32_t prev_color_mask = 0;
+                static int prev_has_depth = 0, prev_has_stencil = 0, prev_has_array = 0;
+                if (!reused_pass) reused_pass = [MTLRenderPassDescriptor new];
+                MTLRenderPassDescriptor *pass = reused_pass;
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};
                 static const MTLStoreAction stores[2] = {MTLStoreActionStore, MTLStoreActionDontCare};
+                uint32_t cur_color_mask = 0;
                 for (int i = 0; i < 8; i++) {
                     const u64 *c = o + 5 * i;
-                    if (!c[0]) continue;
+                    if (!c[0]) {
+                        if (prev_color_mask & (1u << i)) pass.colorAttachments[i].texture = nil;
+                        continue;
+                    }
+                    cur_color_mask |= (1u << i);
                     __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *d = pass.colorAttachments[i];
                     __unsafe_unretained id<MTLTexture> ct = OBJ(c[0]);
                     d.texture = ct;
                     d.level = c[1] & 0xffff;
                     // A 3D texture's slices are its depth planes.
-                    if (ct.textureType == MTLTextureType3D) d.depthPlane = c[1] >> 16 & 0xffff;
-                    else d.slice = c[1] >> 16 & 0xffff;
+                    if (ct.textureType == MTLTextureType3D) { d.depthPlane = c[1] >> 16 & 0xffff; d.slice = 0; }
+                    else { d.slice = c[1] >> 16 & 0xffff; d.depthPlane = 0; }
                     d.loadAction = loads[(c[2] & 0xff) % 3];
                     d.storeAction = stores[(c[2] >> 8 & 0xff) % 2];
                     d.clearColor = MTLClearColorMake(as_float(c[3]), as_float(c[3] >> 32), as_float(c[4]), as_float(c[4] >> 32));
                 }
+                prev_color_mask = cur_color_mask;
                 const u64 *dp = o + 40, *st = o + 44;
                 if (dp[0]) {
                     __unsafe_unretained MTLRenderPassDepthAttachmentDescriptor *da = pass.depthAttachment;
@@ -4895,6 +3705,10 @@ static NTSTATUS submit(void *p)
                     da.loadAction = loads[(dp[2] & 0xff) % 3];
                     da.storeAction = stores[(dp[2] >> 8 & 0xff) % 2];
                     da.clearDepth = as_float(dp[3]);
+                    prev_has_depth = 1;
+                } else if (prev_has_depth) {
+                    pass.depthAttachment.texture = nil;
+                    prev_has_depth = 0;
                 }
                 if (st[0]) {
                     __unsafe_unretained MTLRenderPassStencilAttachmentDescriptor *sa = pass.stencilAttachment;
@@ -4904,61 +3718,28 @@ static NTSTATUS submit(void *p)
                     sa.loadAction = loads[(st[2] & 0xff) % 3];
                     sa.storeAction = stores[(st[2] >> 8 & 0xff) % 2];
                     sa.clearStencil = (uint32_t)st[3];
-                }
-                if (__builtin_expect(inspect_frame > 0 && inspect_cur_frame == inspect_frame, 0)) {
-                    u64 pseq = ++inspect_pass_seq;
-                    char line[512];
-                    int pos = snprintf(line, sizeof(line), "victory_metal: inspect[f=%llu pass=%llu] %llux%llu",
-                                       inspect_cur_frame, pseq, o[48], o[49]);
-                    for (int i = 0; i < 8; i++) {
-                        const u64 *c = o + 5 * i;
-                        if (!c[0] || pos >= (int)sizeof(line) - 64) continue;
-                        __unsafe_unretained id<MTLTexture> ct = OBJ(c[0]);
-                        pos += snprintf(line + pos, sizeof(line) - (size_t)pos,
-                                        " C%d=%#llx(%s/%lu %lux%lu%s)",
-                                        i, c[0], inspect_fmt_name(ct.pixelFormat), (unsigned long)ct.pixelFormat,
-                                        (unsigned long)ct.width, (unsigned long)ct.height,
-                                        inspect_candidate_tag(ct.pixelFormat, ct.width, ct.height, 0));
-                    }
-                    if (dp[0] && pos < (int)sizeof(line) - 64) {
-                        __unsafe_unretained id<MTLTexture> dt = OBJ(dp[0]);
-                        pos += snprintf(line + pos, sizeof(line) - (size_t)pos,
-                                        " D=%#llx(%s/%lu %lux%lu%s)",
-                                        dp[0], inspect_fmt_name(dt.pixelFormat), (unsigned long)dt.pixelFormat,
-                                        (unsigned long)dt.width, (unsigned long)dt.height,
-                                        inspect_candidate_tag(dt.pixelFormat, dt.width, dt.height, 1));
-                    }
-                    fprintf(stderr, "%s\n", line);
+                    prev_has_stencil = 1;
+                } else if (prev_has_stencil) {
+                    pass.stencilAttachment.texture = nil;
+                    prev_has_stencil = 0;
                 }
                 // A pass with no attachment (rasterizing for its side effects)
                 // needs its size and sample count given.
                 pass.renderTargetWidth = o[48];
                 pass.renderTargetHeight = o[49];
                 pass.defaultRasterSampleCount = o[50] ? o[50] : 1;
-                if (o[51] > 1) pass.renderTargetArrayLength = o[51];
-                int32_t rs0 = -1, rs1 = -1, rs2 = -1, rs3 = -1;
-                if (__builtin_expect(prof_active, 0)) {
-                    if (prof_sb && pcb->sample_count + 4 <= PROF_MAX_SAMPLES) {
-                        rs0 = (int32_t)pcb->sample_count; rs1 = rs0 + 1; rs2 = rs0 + 2; rs3 = rs0 + 3;
-                        pcb->sample_count += 4;
-                        pass.sampleBufferAttachments[0].sampleBuffer = prof_sb;
-                        pass.sampleBufferAttachments[0].startOfVertexSampleIndex = (NSUInteger)rs0;
-                        pass.sampleBufferAttachments[0].endOfVertexSampleIndex = (NSUInteger)rs1;
-                        pass.sampleBufferAttachments[0].startOfFragmentSampleIndex = (NSUInteger)rs2;
-                        pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = (NSUInteger)rs3;
-                    } else if (prof_sb) {
-                        pcb->overflow++;
-                    }
+                if (o[51] > 1) {
+                    pass.renderTargetArrayLength = o[51];
+                    prev_has_array = 1;
+                } else if (prev_has_array) {
+                    pass.renderTargetArrayLength = 0;
+                    prev_has_array = 0;
                 }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
-                if (__builtin_expect(prof_active, 0)) {
-                    memset(&rprof, 0, sizeof(rprof));
-                    rprof.active = 1; rprof.w = o[48]; rprof.h = o[49];
-                    rprof.s0 = rs0; rprof.s1 = rs1; rprof.s2 = rs2; rprof.s3 = rs3;
-                }
+                st_renc++;
                 RESET_RENDER_CACHE();
-                WAIT_RENDER(render);
+                [render waitForFence:fence beforeStages:ALL_RENDER];
                 pass_w = o[48];
                 pass_h = o[49];
                 break;
@@ -5075,13 +3856,13 @@ static NTSTATUS submit(void *p)
             case K_DRAW:
                 if (len != 6 || !render) { ok = 0; break; }
                 render_dirty = 1;
-                if (__builtin_expect(prof_active, 0)) prof_note_render_draw(&rprof, cur_rpipe);
+                st_draw++;
                 [render drawPrimitives:(MTLPrimitiveType)o[0] vertexStart:o[1] vertexCount:o[2] instanceCount:o[3] baseInstance:o[4]];
                 break;
             case K_DRAW_INDEXED:
                 if (len != 9 || !render) { ok = 0; break; }
                 render_dirty = 1;
-                if (__builtin_expect(prof_active, 0)) prof_note_render_draw(&rprof, cur_rpipe);
+                st_draw++;
                 [render drawIndexedPrimitives:(MTLPrimitiveType)o[0] indexCount:o[1]
                                     indexType:o[2] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
                                   indexBuffer:OBJ(o[3]) indexBufferOffset:o[4]
@@ -5089,51 +3870,53 @@ static NTSTATUS submit(void *p)
                 break;
             case K_UPLOAD:
                 if (len != 14) { ok = 0; break; }
-                if (conc_mode && (!blit || written_mask)
-                    && (epoch_res_conflicts(epoch_res, epoch_res_n, o[0], ~0ull)
-                        || epoch_res_conflicts(epoch_res, epoch_res_n, o[4], (o[5] & 0xffff) | ((o[6] & 0xffff) << 16)))) {
-                    END_COMPUTE END_RENDER END_BLIT EPOCH_BARRIER;
-                }
                 BLIT
-                if (conc_mode) {
-                    epoch_res_add(epoch_res, &epoch_res_n, o[0], ~0ull);
-                    epoch_res_add(epoch_res, &epoch_res_n, o[4], (o[5] & 0xffff) | ((o[6] & 0xffff) << 16));
-                }
-                if (__builtin_expect(prof_active, 0)) prof_note_blit_trk(&bprof, PROF_BLIT, 1);
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] sourceBytesPerRow:o[2] sourceBytesPerImage:o[3]
                           sourceSize:MTLSizeMake(o[10], o[11], o[12]) toTexture:OBJ(o[4]) destinationSlice:o[6]
                     destinationLevel:o[5] destinationOrigin:MTLOriginMake(o[7], o[8], o[9])];
                 break;
+            case K_COPY_DEPTH_PLANE: {
+                if (len != 16) { ok = 0; break; }
+                if (!depth_scratch) {
+                    // A failed optional copy must not cancel other work in this submission.
+                    static _Atomic u64 skipped;
+                    u64 n = atomic_fetch_add(&skipped, 1) + 1;
+                    if ((n & (n - 1)) == 0) fprintf(stderr, "victory_metal: depth-plane scratch unavailable (%llu)\n", n);
+                    break;
+                }
+                id<MTLTexture> src = OBJ(o[0]), dst = OBJ(o[9]);
+                NSUInteger row = (o[6] * 4 + 255) & ~255ull, image = row * o[7];
+                if (image * o[8] > depth_scratch.length) { ok = 0; break; }
+                MTLSize size = MTLSizeMake(o[6], o[7], o[8]);
+                MTLBlitOption read = src.pixelFormat == MTLPixelFormatDepth32Float_Stencil8
+                    ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
+                MTLBlitOption write = dst.pixelFormat == MTLPixelFormatDepth32Float_Stencil8
+                    ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
+                // Fence both uses of the untracked scratch, including consecutive copies.
+                END_BLIT
+                BLIT
+                [blit copyFromTexture:src sourceSlice:o[1] sourceLevel:o[2]
+                    sourceOrigin:MTLOriginMake(o[3], o[4], o[5]) sourceSize:size
+                    toBuffer:depth_scratch destinationOffset:0 destinationBytesPerRow:row
+                    destinationBytesPerImage:image options:read];
+                END_BLIT
+                BLIT
+                [blit copyFromBuffer:depth_scratch sourceOffset:0 sourceBytesPerRow:row
+                    sourceBytesPerImage:image sourceSize:size toTexture:dst destinationSlice:o[10]
+                    destinationLevel:o[11] destinationOrigin:MTLOriginMake(o[12], o[13], o[14]) options:write];
+                END_BLIT
+                break;
+            }
             case K_COPY_TEXTURE:
                 if (len != 16) { ok = 0; break; }
-                if (conc_mode && (!blit || written_mask)
-                    && (epoch_res_conflicts(epoch_res, epoch_res_n, o[0], (o[2] & 0xffff) | ((o[1] & 0xffff) << 16))
-                        || epoch_res_conflicts(epoch_res, epoch_res_n, o[9], (o[11] & 0xffff) | ((o[10] & 0xffff) << 16)))) {
-                    END_COMPUTE END_RENDER END_BLIT EPOCH_BARRIER;
-                }
                 BLIT
-                if (conc_mode) {
-                    epoch_res_add(epoch_res, &epoch_res_n, o[0], (o[2] & 0xffff) | ((o[1] & 0xffff) << 16));
-                    epoch_res_add(epoch_res, &epoch_res_n, o[9], (o[11] & 0xffff) | ((o[10] & 0xffff) << 16));
-                }
-                if (__builtin_expect(prof_active, 0)) prof_note_blit_trk(&bprof, PROF_BLIT, 4);
                 [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[1] sourceLevel:o[2] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
                            sourceSize:MTLSizeMake(o[6], o[7], o[8]) toTexture:OBJ(o[9]) destinationSlice:o[10]
                      destinationLevel:o[11] destinationOrigin:MTLOriginMake(o[12], o[13], o[14])];
                 break;
             case K_DOWNLOAD:
                 if (len != 14) { ok = 0; break; }
-                if (conc_mode && (!blit || written_mask)
-                    && (epoch_res_conflicts(epoch_res, epoch_res_n, o[0], (o[1] & 0xffff) | ((o[2] & 0xffff) << 16))
-                        || epoch_res_conflicts(epoch_res, epoch_res_n, o[9], ~0ull))) {
-                    END_COMPUTE END_RENDER END_BLIT EPOCH_BARRIER;
-                }
                 BLIT
-                if (conc_mode) {
-                    epoch_res_add(epoch_res, &epoch_res_n, o[0], (o[1] & 0xffff) | ((o[2] & 0xffff) << 16));
-                    epoch_res_add(epoch_res, &epoch_res_n, o[9], ~0ull);
-                }
-                if (__builtin_expect(prof_active, 0)) prof_note_blit_trk(&bprof, PROF_BLIT, 2);
                 [blit copyFromTexture:OBJ(o[0]) sourceSlice:o[2] sourceLevel:o[1] sourceOrigin:MTLOriginMake(o[3], o[4], o[5])
                            sourceSize:MTLSizeMake(o[6], o[7], o[8]) toBuffer:OBJ(o[9]) destinationOffset:o[10]
                destinationBytesPerRow:o[11] destinationBytesPerImage:o[12]];
@@ -5164,7 +3947,7 @@ static NTSTATUS submit(void *p)
                 [render setObjectBytes:&info length:sizeof(info) atIndex:5];
                 [render setMeshBytes:&info length:sizeof(info) atIndex:5];
                 render_dirty = 1;
-                if (__builtin_expect(prof_active, 0)) prof_note_render_draw(&rprof, cur_rpipe);
+                st_mesh++;
                 [render drawMeshThreadgroups:MTLSizeMake((count + vertices - 1) / vertices, instances, 1)
                  threadsPerObjectThreadgroup:MTLSizeMake(vertices, 1, 1)
                    threadsPerMeshThreadgroup:MTLSizeMake(prims, 1, 1)];
@@ -5173,7 +3956,7 @@ static NTSTATUS submit(void *p)
             case K_DRAW_MESH:
                 if (len != 7 || !render) { ok = 0; break; }
                 render_dirty = 1;
-                if (__builtin_expect(prof_active, 0)) prof_note_render_draw(&rprof, cur_rpipe);
+                st_mesh++;
                 [render drawMeshThreadgroups:MTLSizeMake(o[0], o[1], o[2])
                  threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
                    threadsPerMeshThreadgroup:MTLSizeMake(o[3], o[4], o[5])];
@@ -5182,32 +3965,37 @@ static NTSTATUS submit(void *p)
                 if (len != 6) { ok = 0; break; }
                 u64 mode = o[0], w = o[3], h = o[4];
                 if (!o[1] || !o[2] || !w || !h) break;
-                END_COMPUTE
-                END_BLIT
-                END_RENDER
-                EPOCH_BARRIER;
-                static const char *const sync_tags[6] = {
-                    "sync_depth:u16->d", "sync_depth:d->u16",
-                    "sync_depth:u32->d", "sync_depth:d->u32",
-                    "sync_depth:u8->s",  "sync_depth:s->u8",
-                };
+                st_sdepth++;
                 if (mode == 1 || mode == 3 || mode == 5) {
                     // Depth/stencil -> color uint twin: compute read of depth/stencil is valid on Metal.
                     u64 pidx = mode == 1 ? 1 : (mode == 3 ? 2 : 3);
                     __unsafe_unretained id<MTLComputePipelineState> sp = sync_depth_pipeline(pidx);
                     if (!sp) break;
                     COMPUTE
-                    PROF_COMPUTE_STEP(PROF_SYNC_DEPTH, 0, sync_tags[mode]);
-                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                    if (compute_dirty) {
+                        // Compute may have written buffers as well as textures, so
+                        // a texture-only barrier cannot clear the dirty flag.
+                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        compute_dirty = 0;
+                    }
                     [compute setComputePipelineState:sp];
                     cur_cpipe = 0;
                     [compute setTexture:OBJ(o[1]) atIndex:0];
                     [compute setTexture:OBJ(o[2]) atIndex:1];
                     [compute dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1)
                             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-                    [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
-                    END_COMPUTE
-                    EPOCH_BARRIER;
+                    int next_read_sync = 0;
+                    if (at + len < a->words) {
+                        const u64 *nc = o - 1 + len;
+                        u64 nh = nc[0];
+                        if ((nh & 0xffff) == K_SYNC_DEPTH && ((nh >> 16) & 0xffff) == 6) {
+                            u64 nm = nc[1];
+                            next_read_sync = (nm == 1 || nm == 3 || nm == 5);
+                        }
+                    }
+                    if (!next_read_sync) {
+                        [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                    }
                 } else if (mode == 0 || mode == 2 || mode == 4) {
                     // Color uint twin -> depth/stencil: use blit via scratch buffer (Apple Silicon forbids
                     // compute shader writes directly to depth/stencil pixel formats).
@@ -5225,98 +4013,148 @@ static NTSTATUS submit(void *p)
                         bopt = (mode == 4) ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil;
                     }
                     if (mode == 0 && dfmt != MTLPixelFormatDepth16Unorm) {
-                        // Upgraded D16 -> Depth32Float / Depth32Float_Stencil8: expand u16 to float32 in scratch.
+                        // Upgraded D16 -> Depth32Float / Depth32Float_Stencil8: batch consecutive
+                        // u16-expand slices/mips into one compute encoder + one blit encoder.
                         __unsafe_unretained id<MTLComputePipelineState> sp = sync_depth_pipeline(0);
                         u64 bpr = ((w * 4) + 255ull) & ~255ull;
                         u64 bytes = bpr * h;
                         id<MTLBuffer> ds_buf = (sp && depth_scratch && depth_scratch.length >= bytes) ? depth_scratch : nil;
                         if (!ds_buf) break;
-                        uint32_t stride = (uint32_t)(bpr / 4);
+                        struct {
+                            __unsafe_unretained id<MTLTexture> sv, dt;
+                            NSUInteger dl, ds;
+                            u64 w, h, bpr, bytes, off;
+                            MTLBlitOption bopt;
+                        } ebatch[64];
+                        int nb = 1;
+                        ebatch[0] = (typeof(ebatch[0])){ sv, dt, dl, ds, w, h, bpr, bytes, 0, bopt };
+                        u64 used_off = (bytes + 255ull) & ~255ull;
+                        u64 next_at = at + len;
+                        const u64 *sw_base = (const u64 *)(uintptr_t)a->stream;
+                        while (nb < 64 && next_at < a->words) {
+                            u64 nh = sw_base[next_at];
+                            if ((nh & 0xffff) != K_SYNC_DEPTH || ((nh >> 16) & 0xffff) != 6) break;
+                            const u64 *no = sw_base + next_at + 1;
+                            if (no[0] != 0 || !no[1] || !no[2] || !no[3] || !no[4]) break;
+                            __unsafe_unretained id<MTLTexture> dv2 = OBJ(no[2]);
+                            __unsafe_unretained id<MTLTexture> dt2 = dv2.parentTexture ?: dv2;
+                            MTLPixelFormat dfmt2 = dt2.pixelFormat;
+                            if (dfmt2 == MTLPixelFormatDepth16Unorm) break;
+                            u64 bpr2 = ((no[3] * 4) + 255ull) & ~255ull;
+                            u64 bytes2 = bpr2 * no[4];
+                            if (used_off + bytes2 > ds_buf.length) break;
+                            MTLBlitOption bopt2 = (dfmt2 == MTLPixelFormatDepth32Float_Stencil8)
+                                ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
+                            ebatch[nb++] = (typeof(ebatch[0])){
+                                OBJ(no[1]), dt2,
+                                dv2.parentTexture ? dv2.parentRelativeLevel : 0,
+                                dv2.parentTexture ? dv2.parentRelativeSlice : 0,
+                                no[3], no[4], bpr2, bytes2, used_off, bopt2
+                            };
+                            used_off += (bytes2 + 255ull) & ~255ull;
+                            st_sdepth++;
+                            next_at += 6;
+                        }
                         COMPUTE
-                        PROF_COMPUTE_STEP(PROF_SYNC_DEPTH, 0, sync_tags[0]);
                         if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         [compute setComputePipelineState:sp];
                         RESET_COMPUTE_CACHE();
-                        [compute setTexture:sv atIndex:0];
-                        [compute setBuffer:ds_buf offset:0 atIndex:0];
-                        [compute setBytes:&stride length:sizeof(stride) atIndex:1];
-                        [compute dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1)
-                                threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-                        END_COMPUTE
-                        EPOCH_BARRIER;
+                        for (int j = 0; j < nb; j++) {
+                            uint32_t stride = (uint32_t)(ebatch[j].bpr / 4);
+                            [compute setTexture:ebatch[j].sv atIndex:0];
+                            [compute setBuffer:ds_buf offset:ebatch[j].off atIndex:0];
+                            [compute setBytes:&stride length:sizeof(stride) atIndex:1];
+                            [compute dispatchThreadgroups:MTLSizeMake((ebatch[j].w + 7) / 8, (ebatch[j].h + 7) / 8, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                        }
                         BLIT
-                        if (__builtin_expect(prof_active, 0)) prof_note_blit_trk(&bprof, PROF_SYNC_DEPTH, 32);
-                        [blit copyFromBuffer:ds_buf sourceOffset:0 sourceBytesPerRow:bpr sourceBytesPerImage:bytes
-                                  sourceSize:MTLSizeMake(w, h, 1)
-                                   toTexture:dt destinationSlice:ds destinationLevel:dl
-                           destinationOrigin:MTLOriginMake(0, 0, 0) options:bopt];
-                        END_BLIT
-                        EPOCH_BARRIER;
+                        for (int j = 0; j < nb; j++) {
+                            [blit copyFromBuffer:ds_buf sourceOffset:ebatch[j].off
+                               sourceBytesPerRow:ebatch[j].bpr sourceBytesPerImage:ebatch[j].bytes
+                                      sourceSize:MTLSizeMake(ebatch[j].w, ebatch[j].h, 1)
+                                       toTexture:ebatch[j].dt destinationSlice:ebatch[j].ds destinationLevel:ebatch[j].dl
+                               destinationOrigin:MTLOriginMake(0, 0, 0) options:ebatch[j].bopt];
+                        }
+                        at = next_at - len;
                     } else {
                         u64 bpp = (mode == 0) ? 2 : (mode == 2 ? 4 : 1);
                         u64 bpr = ((w * bpp) + 255ull) & ~255ull;
                         u64 bytes = bpr * h;
                         id<MTLBuffer> ds_buf = (depth_scratch && depth_scratch.length >= bytes) ? depth_scratch : nil;
                         if (!ds_buf) break;
+                        struct {
+                            __unsafe_unretained id<MTLTexture> st, dt;
+                            NSUInteger sl, ss, dl, ds;
+                            u64 w, h, bpr, bytes, off;
+                            MTLBlitOption bopt;
+                        } dbatch[64];
+                        int nb = 1;
+                        dbatch[0] = (typeof(dbatch[0])){ st, dt, sl, ss, dl, ds, w, h, bpr, bytes, 0, bopt };
+                        u64 used_off = (bytes + 255ull) & ~255ull;
+                        u64 next_at = at + len;
+                        const u64 *sw_base = (const u64 *)(uintptr_t)a->stream;
+                        while (nb < 64 && next_at < a->words) {
+                            u64 nh = sw_base[next_at];
+                            if ((nh & 0xffff) != K_SYNC_DEPTH || ((nh >> 16) & 0xffff) != 6) break;
+                            const u64 *no = sw_base + next_at + 1;
+                            u64 nm = no[0];
+                            if ((nm != 0 && nm != 2 && nm != 4) || !no[1] || !no[2] || !no[3] || !no[4]) break;
+                            __unsafe_unretained id<MTLTexture> sv2 = OBJ(no[1]);
+                            __unsafe_unretained id<MTLTexture> dv2 = OBJ(no[2]);
+                            __unsafe_unretained id<MTLTexture> dt2 = dv2.parentTexture ?: dv2;
+                            MTLPixelFormat dfmt2 = dt2.pixelFormat;
+                            if (nm == 0 && dfmt2 != MTLPixelFormatDepth16Unorm) break;
+                            u64 bpp2 = (nm == 0) ? 2 : (nm == 2 ? 4 : 1);
+                            u64 bpr2 = ((no[3] * bpp2) + 255ull) & ~255ull;
+                            u64 bytes2 = bpr2 * no[4];
+                            if (used_off + bytes2 > ds_buf.length) break;
+                            MTLBlitOption bopt2 = MTLBlitOptionNone;
+                            if (dfmt2 == MTLPixelFormatDepth32Float_Stencil8) {
+                                bopt2 = (nm == 4) ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil;
+                            }
+                            dbatch[nb++] = (typeof(dbatch[0])){
+                                sv2.parentTexture ?: sv2, dt2,
+                                sv2.parentTexture ? sv2.parentRelativeLevel : 0,
+                                sv2.parentTexture ? sv2.parentRelativeSlice : 0,
+                                dv2.parentTexture ? dv2.parentRelativeLevel : 0,
+                                dv2.parentTexture ? dv2.parentRelativeSlice : 0,
+                                no[3], no[4], bpr2, bytes2, used_off, bopt2
+                            };
+                            used_off += (bytes2 + 255ull) & ~255ull;
+                            st_sdepth++;
+                            next_at += 6;
+                        }
                         BLIT
-                        if (__builtin_expect(prof_active, 0)) prof_note_blit_trk(&bprof, PROF_SYNC_DEPTH, 32);
-                        [blit copyFromTexture:st sourceSlice:ss sourceLevel:sl
-                                 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
-                                     toBuffer:ds_buf destinationOffset:0
-                         destinationBytesPerRow:bpr destinationBytesPerImage:bytes];
-                        // Separate write and read on the untracked scratch buffer via a fence.
+                        for (int j = 0; j < nb; j++) {
+                            [blit copyFromTexture:dbatch[j].st sourceSlice:dbatch[j].ss sourceLevel:dbatch[j].sl
+                                     sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(dbatch[j].w, dbatch[j].h, 1)
+                                         toBuffer:ds_buf destinationOffset:dbatch[j].off
+                             destinationBytesPerRow:dbatch[j].bpr destinationBytesPerImage:dbatch[j].bytes];
+                        }
+                        // Separate write and read on the untracked scratch buffer via a single fence.
                         END_BLIT
-                        EPOCH_BARRIER;
                         BLIT
-                        if (__builtin_expect(prof_active, 0)) prof_note_blit_trk(&bprof, PROF_SYNC_DEPTH, 32);
-                        [blit copyFromBuffer:ds_buf sourceOffset:0 sourceBytesPerRow:bpr sourceBytesPerImage:bytes
-                                  sourceSize:MTLSizeMake(w, h, 1)
-                                   toTexture:dt destinationSlice:ds destinationLevel:dl
-                           destinationOrigin:MTLOriginMake(0, 0, 0) options:bopt];
-                        END_BLIT
-                        EPOCH_BARRIER;
+                        for (int j = 0; j < nb; j++) {
+                            [blit copyFromBuffer:ds_buf sourceOffset:dbatch[j].off
+                               sourceBytesPerRow:dbatch[j].bpr sourceBytesPerImage:dbatch[j].bytes
+                                      sourceSize:MTLSizeMake(dbatch[j].w, dbatch[j].h, 1)
+                                       toTexture:dbatch[j].dt destinationSlice:dbatch[j].ds destinationLevel:dbatch[j].dl
+                               destinationOrigin:MTLOriginMake(0, 0, 0) options:dbatch[j].bopt];
+                        }
+                        at = next_at - len;
                     }
                 }
                 break;
             }
             case K_AMBIENT: {
                 if (len != 10) { ok = 0; break; }
-                u64 apass = o[0];
-                int use_fast = (apass == 7) || (apass == 3 && ambient_fast_enabled());
-                if (use_fast) {
-                    __unsafe_unretained id<MTLComputePipelineState> cp = ambient_pipeline(7);
-                    __unsafe_unretained id<MTLComputePipelineState> gp = ambient_pipeline(8);
-                    if (!cp || !gp || !ambient_cells || !ambient_points || !o[4] || !o[5] || !o[6]) break;
-                    COMPUTE
-                    PROF_COMPUTE_STEP(PROF_AMBIENT, 0, "ambient:gather_fast");
-                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                    [compute setComputePipelineState:cp];
-                    RESET_COMPUTE_CACHE();
-                    [compute setBuffer:ambient_cells offset:0 atIndex:0];
-                    [compute dispatchThreadgroups:MTLSizeMake(5, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                    [compute setComputePipelineState:gp];
-                    [compute setBuffer:ambient_cells offset:0 atIndex:0];
-                    [compute setBuffer:ambient_points offset:0 atIndex:1];
-                    [compute setBytes:(const void *)(uintptr_t)o[7] length:o[8] atIndex:2];
-                    if (o[2]) [compute setTexture:OBJ(o[2]) atIndex:1];
-                    [compute dispatchThreadgroups:MTLSizeMake(o[4], o[5], o[6])
-                            threadsPerThreadgroup:MTLSizeMake(8, 4, 1)];
-                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                    compute_dirty = 0;
-                    break;
-                }
-                __unsafe_unretained id<MTLComputePipelineState> ap = ambient_pipeline(apass);
+                __unsafe_unretained id<MTLComputePipelineState> ap = ambient_pipeline(o[0]);
                 if (!ap || !ambient_cells || !ambient_points || !o[4] || !o[5] || !o[6]) break;
+                st_amb++;
                 static const MTLSize tgs[7] = {
                     {8, 4, 1}, {256, 1, 1}, {8, 4, 1}, {8, 4, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}
                 };
-                static const char *const ambient_tags[7] = {
-                    "ambient:keep", "ambient:mean", "ambient:place", "ambient:gather",
-                    "ambient:raise", "ambient:air", "ambient:hold"
-                };
                 COMPUTE
-                PROF_COMPUTE_STEP(PROF_AMBIENT, 0, ambient_tags[apass]);
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 [compute setComputePipelineState:ap];
                 RESET_COMPUTE_CACHE();
@@ -5327,7 +4165,7 @@ static NTSTATUS submit(void *p)
                 if (o[2]) [compute setTexture:OBJ(o[2]) atIndex:1];
                 if (o[3]) [compute setTexture:OBJ(o[3]) atIndex:2];
                 [compute dispatchThreadgroups:MTLSizeMake(o[4], o[5], o[6])
-                        threadsPerThreadgroup:tgs[apass]];
+                        threadsPerThreadgroup:tgs[o[0]]];
                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 compute_dirty = 0;
                 break;
@@ -5337,6 +4175,7 @@ static NTSTATUS submit(void *p)
                 u64 mode = o[0];
                 __unsafe_unretained id<MTLComputePipelineState> cp = clear_uav_pipeline(mode);
                 if (!cp || !o[1]) break;
+                st_cuav++;
                 struct clear_uav_args ca = {
                     .v = { (uint32_t)o[5], (uint32_t)(o[5] >> 32), (uint32_t)o[6], (uint32_t)(o[6] >> 32) },
                     .x0 = (uint32_t)o[2],
@@ -5351,24 +4190,22 @@ static NTSTATUS submit(void *p)
                 if (mode == 0) {
                     if (!ca.w) break;
                     COMPUTE
-                    PROF_COMPUTE_STEP(PROF_CLEAR_UAV, 0, "clear_uav:buf");
-                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                     [compute setComputePipelineState:cp];
                     RESET_COMPUTE_CACHE();
                     [compute setBuffer:OBJ(o[1]) offset:o[2] atIndex:0];
                     [compute setBytes:&ca length:sizeof(ca) atIndex:1];
                     [compute dispatchThreadgroups:MTLSizeMake((ca.w + 63) / 64, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                    compute_dirty = 1;
+                    // The clear is complete for the encoders after it, buffers and
+                    // textures alike, so no later command reads it before it runs.
+                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    compute_dirty = 0;
                 } else if (mode <= 10) {
                     if (!ca.w || !ca.h) break;
                     u64 z = (mode >= 4) ? (ca.slices ? ca.slices : 1) : 1;
-                    const char *ctag = (mode <= 3) ? "clear_uav:tex2d"
-                        : ((mode <= 6) ? "clear_uav:tex2da"
-                        : ((mode <= 9) ? "clear_uav:tex3d" : "clear_uav:scale3d"));
                     COMPUTE
-                    PROF_COMPUTE_STEP(PROF_CLEAR_UAV, 0, ctag);
-                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                     [compute setComputePipelineState:cp];
                     RESET_COMPUTE_CACHE();
                     [compute setTexture:OBJ(o[1]) atIndex:0];
@@ -5380,7 +4217,8 @@ static NTSTATUS submit(void *p)
                         [compute dispatchThreadgroups:MTLSizeMake((ca.w + 7) / 8, (ca.h + 7) / 8, z)
                                 threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                     }
-                    compute_dirty = 1;
+                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    compute_dirty = 0;
                 }
                 break;
             }
@@ -5395,521 +4233,6 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             }
-            case K_RESOLVE: {
-                if (len != 7) { ok = 0; break; }
-                if (!o[0] || !o[2]) break;
-                END_COMPUTE
-                END_BLIT
-                END_RENDER
-                id<MTLTexture> src_t = OBJ(o[0]);
-                id<MTLTexture> dst_t = OBJ(o[2]);
-                NSUInteger slvl = (NSUInteger)(o[1] & 0xffff), sslc = (NSUInteger)((o[1] >> 16) & 0xffff);
-                NSUInteger dlvl = (NSUInteger)(o[3] & 0xffff), dslc = (NSUInteger)((o[3] >> 16) & 0xffff);
-                NSUInteger sw = src_t.width >> slvl; if (!sw) sw = 1;
-                NSUInteger sh = src_t.height >> slvl; if (!sh) sh = 1;
-                NSUInteger dw = dst_t.width >> dlvl; if (!dw) dw = 1;
-                NSUInteger dh = dst_t.height >> dlvl; if (!dh) dh = 1;
-                if (src_t.sampleCount <= 1) {
-                    NSUInteger cw = sw < dw ? sw : dw, ch = sh < dh ? sh : dh;
-                    BLIT
-                    if (__builtin_expect(prof_active, 0)) prof_note_blit_trk(&bprof, PROF_BLIT, 4);
-                    [blit copyFromTexture:src_t sourceSlice:sslc sourceLevel:slvl
-                             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(cw, ch, 1)
-                                toTexture:dst_t destinationSlice:dslc destinationLevel:dlvl
-                        destinationOrigin:MTLOriginMake(0, 0, 0)];
-                    break;
-                }
-                if (dst_t.sampleCount != 1 || !(src_t.usage & MTLTextureUsageRenderTarget)) break;
-                MTLPixelFormat fmt = o[4] ? (MTLPixelFormat)o[4] : src_t.pixelFormat;
-                id<MTLTexture> src_v = src_t;
-                if (src_t.pixelFormat != fmt && (src_t.usage & MTLTextureUsagePixelFormatView)) {
-                    id<MTLTexture> v = [src_t newTextureViewWithPixelFormat:fmt];
-                    if (v) {
-                        if (!resolve_keep) resolve_keep = [NSMutableArray new];
-                        [resolve_keep addObject:v];
-                        src_v = v;
-                    } else {
-                        fmt = src_t.pixelFormat;
-                    }
-                } else {
-                    fmt = src_t.pixelFormat;
-                }
-                id<MTLTexture> tmp_t = nil;
-                id<MTLTexture> target_dst = dst_t;
-                NSUInteger target_lvl = dlvl, target_slc = dslc;
-                int direct_ok = ((dst_t.usage & MTLTextureUsageRenderTarget) != 0) && (sw == dw && sh == dh);
-                if (direct_ok && dst_t.pixelFormat != fmt) {
-                    if (dst_t.usage & MTLTextureUsagePixelFormatView) {
-                        id<MTLTexture> v = [dst_t newTextureViewWithPixelFormat:fmt];
-                        if (v) {
-                            if (!resolve_keep) resolve_keep = [NSMutableArray new];
-                            [resolve_keep addObject:v];
-                            target_dst = v;
-                        } else {
-                            direct_ok = 0;
-                        }
-                    } else {
-                        direct_ok = 0;
-                    }
-                }
-                if (!direct_ok) {
-                    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
-                                                                                                  width:sw height:sh mipmapped:NO];
-                    td.storageMode = MTLStorageModePrivate;
-                    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-                    td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-                    tmp_t = [device newTextureWithDescriptor:td];
-                    if (!tmp_t) break;
-                    if (!resolve_keep) resolve_keep = [NSMutableArray new];
-                    [resolve_keep addObject:tmp_t];
-                    target_dst = tmp_t;
-                    target_lvl = 0;
-                    target_slc = 0;
-                }
-                MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-                if (o[5] & 1) {
-                    rpd.depthAttachment.texture = src_v;
-                    rpd.depthAttachment.level = slvl;
-                    rpd.depthAttachment.slice = sslc;
-                    rpd.depthAttachment.loadAction = MTLLoadActionLoad;
-                    rpd.depthAttachment.resolveTexture = target_dst;
-                    rpd.depthAttachment.resolveLevel = target_lvl;
-                    rpd.depthAttachment.resolveSlice = target_slc;
-                    rpd.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
-                    rpd.depthAttachment.storeAction = MTLStoreActionMultisampleResolve;
-                } else {
-                    rpd.colorAttachments[0].texture = src_v;
-                    rpd.colorAttachments[0].level = slvl;
-                    rpd.colorAttachments[0].slice = sslc;
-                    rpd.colorAttachments[0].loadAction = MTLLoadActionLoad;
-                    rpd.colorAttachments[0].resolveTexture = target_dst;
-                    rpd.colorAttachments[0].resolveLevel = target_lvl;
-                    rpd.colorAttachments[0].resolveSlice = target_slc;
-                    rpd.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
-                }
-                int32_t rs0 = -1, rs1 = -1, rs2 = -1, rs3 = -1;
-                if (__builtin_expect(prof_active, 0)) {
-                    if (prof_sb && pcb->sample_count + 4 <= PROF_MAX_SAMPLES) {
-                        rs0 = (int32_t)pcb->sample_count; rs1 = rs0 + 1; rs2 = rs0 + 2; rs3 = rs0 + 3;
-                        pcb->sample_count += 4;
-                        rpd.sampleBufferAttachments[0].sampleBuffer = prof_sb;
-                        rpd.sampleBufferAttachments[0].startOfVertexSampleIndex = (NSUInteger)rs0;
-                        rpd.sampleBufferAttachments[0].endOfVertexSampleIndex = (NSUInteger)rs1;
-                        rpd.sampleBufferAttachments[0].startOfFragmentSampleIndex = (NSUInteger)rs2;
-                        rpd.sampleBufferAttachments[0].endOfFragmentSampleIndex = (NSUInteger)rs3;
-                    } else if (prof_sb) {
-                        pcb->overflow++;
-                    }
-                }
-                if (conc_mode) {
-                    if (epoch_res_conflicts(epoch_res, epoch_res_n, o[0], o[1] & 0xffffffffu)
-                        || epoch_res_conflicts(epoch_res, epoch_res_n, o[2], o[3] & 0xffffffffu)) {
-                        EPOCH_BARRIER;
-                    }
-                    ENSURE_FENCE_SLOT
-                }
-                id<MTLRenderCommandEncoder> renc = [commands renderCommandEncoderWithDescriptor:rpd];
-                if (!renc) { ok = 0; break; }
-                WAIT_RENDER(renc);
-                UPDATE_RENDER(renc);
-                [renc endEncoding];
-                if (__builtin_expect(prof_active, 0)) {
-                    char rkey[64];
-                    snprintf(rkey, sizeof(rkey), "resolve:%lux%lu (%lux)", (unsigned long)sw, (unsigned long)sh, (unsigned long)src_t.sampleCount);
-                    prof_cb_push(pcb, PROF_RENDER, rs0, rs1, rs2, rs3, 1, rkey);
-                }
-                if (tmp_t) {
-                    EPOCH_BARRIER;
-                    NSUInteger cw = sw < dw ? sw : dw, ch = sh < dh ? sh : dh;
-                    BLIT
-                    if (__builtin_expect(prof_active, 0)) prof_note_blit_trk(&bprof, PROF_BLIT, 4);
-                    [blit copyFromTexture:tmp_t sourceSlice:0 sourceLevel:0
-                             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(cw, ch, 1)
-                                toTexture:dst_t destinationSlice:dslc destinationLevel:dlvl
-                        destinationOrigin:MTLOriginMake(0, 0, 0)];
-                }
-                if (conc_mode) {
-                    epoch_res_add(epoch_res, &epoch_res_n, o[0], o[1] & 0xffffffffu);
-                    epoch_res_add(epoch_res, &epoch_res_n, o[2], o[3] & 0xffffffffu);
-                }
-                break;
-            }
-            case K_DETILE_UPLOAD: {
-                if (len != 20) { ok = 0; break; }
-                __unsafe_unretained id<MTLComputePipelineState> dp = detile_pipeline();
-                if (!dp || !detile_scratch) { ok = 0; break; }
-                u64 cap = detile_scratch.length;
-                // Batch contiguous K_DETILE_UPLOAD commands into disjoint slices of `detile_scratch`
-                // so a streaming burst runs as ONE compute encoder + ONE fence + ONE blit encoder.
-                u64 run_end = at, run_bytes = 0, run_count = 0;
-                while (run_end < a->words) {
-                    u64 rh = w[run_end], rk = rh & 0xffff, rl = (rh >> 16) & 0xffff;
-                    if (rk != K_DETILE_UPLOAD || rl != 20) break;
-                    const u64 *ro = w + run_end + 1;
-                    u64 depth = ro[10] & 0xffffffffu;
-                    u64 need = ((ro[8] * depth) + 255ull) & ~255ull;
-                    if (run_count > 0 && run_bytes + need > cap) break;
-                    if (need > cap) { ok = 0; break; }
-                    run_bytes += need;
-                    run_count++;
-                    run_end += rl;
-                }
-                if (!ok || run_count == 0) break;
-                if (conc_mode) {
-                    int conflict = detile_scratch_dirty;
-                    for (u64 ci = at; ci < run_end && !conflict; ci += 20) {
-                        const u64 *ro = w + ci + 1;
-                        u64 sub_key = (ro[15] & 0xffff) | (((ro[15] >> 32) & 0xffff) << 16);
-                        if (epoch_res_conflicts(epoch_res, epoch_res_n, ro[0], ~0ull)
-                            || epoch_res_conflicts(epoch_res, epoch_res_n, ro[4], sub_key)) {
-                            conflict = 1;
-                        }
-                    }
-                    if (conflict) {
-                        END_COMPUTE END_BLIT END_RENDER EPOCH_BARRIER;
-                        detile_scratch_dirty = 0;
-                    }
-                }
-                COMPUTE
-                PROF_COMPUTE_STEP(PROF_COMPUTE, 0, "detile:gpu");
-                if (__builtin_expect(prof_active, 0) && run_count > 1) cprof.ops += run_count - 1;
-                if (compute_dirty) {
-                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                    compute_dirty = 0;
-                }
-                [compute setComputePipelineState:dp];
-                RESET_COMPUTE_CACHE();
-                u64 dst_off = 0;
-                for (u64 ci = at; ci < run_end; ci += 20) {
-                    const u64 *ro = w + ci + 1;
-                    u64 src_buf_h = ro[0];
-                    u64 src_buf_off = ro[1];
-                    u64 width_e = ro[9] & 0xffffffffu;
-                    u64 rows_e = ro[9] >> 32;
-                    u64 depth = ro[10] & 0xffffffffu;
-                    u64 need = ((ro[8] * depth) + 255ull) & ~255ull;
-                    if (src_buf_h && ro[4] && width_e && rows_e && depth) {
-                        u64 aligned_src_off = src_buf_off & ~15ull;
-                        struct detile_params prm = {
-                            .src_bias = ro[2],
-                            .src_len = ro[3],
-                            .slice_size = ro[5],
-                            .mip_offset = ro[6],
-                            .dst_row_bytes = ro[7],
-                            .dst_image_bytes = ro[8],
-                            .src_sub_off = (uint32_t)(src_buf_off & 15ull),
-                            .width = (uint32_t)width_e,
-                            .rows = (uint32_t)rows_e,
-                            .depth = (uint32_t)depth,
-                            .row_start = (uint32_t)(ro[10] >> 32),
-                            .first_slice = (uint32_t)(ro[11] & 0xffffffffu),
-                            .pitch = (uint32_t)(ro[11] >> 32),
-                            .tail_x = (uint32_t)(ro[12] & 0xffffffffu),
-                            .tail_y = (uint32_t)(ro[12] >> 32),
-                            .x_bits = (uint32_t)(ro[13] & 0xffffffffu),
-                            .y_bits = (uint32_t)(ro[13] >> 32),
-                            .z_bits = (uint32_t)(ro[14] & 0xffffffffu),
-                            .meta = (uint32_t)(ro[14] >> 32),
-                            ._pad = 0,
-                        };
-                        [compute setBuffer:OBJ(src_buf_h) offset:aligned_src_off atIndex:0];
-                        [compute setBuffer:detile_scratch offset:dst_off atIndex:1];
-                        [compute setBytes:&prm length:sizeof(prm) atIndex:2];
-                        [compute dispatchThreadgroups:MTLSizeMake((width_e + 7) / 8, (rows_e + 7) / 8, depth)
-                                threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-                    }
-                    dst_off += need;
-                }
-                compute_dirty = 1;
-                END_COMPUTE
-                EPOCH_BARRIER;
-                BLIT
-                dst_off = 0;
-                for (u64 ci = at; ci < run_end; ci += 20) {
-                    const u64 *ro = w + ci + 1;
-                    u64 width_e = ro[9] & 0xffffffffu;
-                    u64 rows_e = ro[9] >> 32;
-                    u64 depth = ro[10] & 0xffffffffu;
-                    u64 need = ((ro[8] * depth) + 255ull) & ~255ull;
-                    if (ro[0] && ro[4] && width_e && rows_e && depth) {
-                        if (__builtin_expect(prof_active, 0)) prof_note_blit_trk(&bprof, PROF_BLIT, 1);
-                        u64 dm = ro[15] & 0xffffffffu, ds = ro[15] >> 32;
-                        u64 ox = ro[16] & 0xffffffffu, oy = ro[16] >> 32;
-                        u64 oz = ro[17] & 0xffffffffu, sx = ro[17] >> 32;
-                        u64 sy = ro[18] & 0xffffffffu, sz = ro[18] >> 32;
-                        [blit copyFromBuffer:detile_scratch sourceOffset:dst_off
-                           sourceBytesPerRow:ro[7] sourceBytesPerImage:ro[8]
-                                  sourceSize:MTLSizeMake(sx, sy, sz)
-                                   toTexture:OBJ(ro[4]) destinationSlice:ds destinationLevel:dm
-                           destinationOrigin:MTLOriginMake(ox, oy, oz)];
-                        if (conc_mode) {
-                            epoch_res_add(epoch_res, &epoch_res_n, ro[4], (dm & 0xffff) | ((ds & 0xffff) << 16));
-                        }
-                    }
-                    dst_off += need;
-                }
-                detile_scratch_dirty = 1;
-                at = run_end - len;
-                break;
-            }
-            case K_METALFX_UPSCALE: {
-                if (len != 13) { ok = 0; break; }
-                END_COMPUTE
-                END_BLIT
-                END_RENDER
-                if (conc_mode && (written_mask || (!wait_global && wait_mask))) {
-                    id<MTLBlitCommandEncoder> sync = [commands blitCommandEncoder];
-                    if (!wait_global) {
-                        for (int _fi = 0; _fi < CONC_FENCE_N; _fi++) {
-                            if (wait_mask & (1u << _fi)) [sync waitForFence:conc_fences[wait_bank][_fi]];
-                        }
-                    }
-                    for (int _fi = 0; _fi < CONC_FENCE_N; _fi++) {
-                        if (written_mask & (1u << _fi)) [sync waitForFence:conc_fences[wbank][_fi]];
-                    }
-                    [sync updateFence:fence];
-                    [sync endEncoding];
-                    written_mask = 0;
-                    wait_mask = 0;
-                    wait_global = 1;
-                    epoch_res_n = 0;
-                }
-                u64 mf = o[0];
-                u64 umode = mf & 0xffu;
-                int reset = ((mf >> 8) & 1u) != 0;
-                int depth_rev = ((mf >> 9) & 1u) != 0;
-                int auto_exp = ((mf >> 10) & 1u) != 0;
-                int cproc = (int)((mf >> 11) & 3u);
-                int sync_init = ((mf >> 13) & 1u) != 0;
-                id<MTLTexture> color_t = o[1] ? OBJ(o[1]) : nil;
-                id<MTLTexture> depth_t = o[2] ? OBJ(o[2]) : nil;
-                id<MTLTexture> motion_t = o[3] ? OBJ(o[3]) : nil;
-                id<MTLTexture> reactive_t = o[4] ? OBJ(o[4]) : nil;
-                id<MTLTexture> exposure_t = o[5] ? OBJ(o[5]) : nil;
-                id<MTLTexture> out_t = o[6] ? OBJ(o[6]) : nil;
-                if (!color_t || !out_t) { ok = 0; break; }
-                NSUInteger iw = color_t.width, ih = color_t.height;
-                NSUInteger ow = out_t.width, oh = out_t.height;
-                NSUInteger cw = (NSUInteger)(o[7] & 0xffffffffu);
-                NSUInteger ch = (NSUInteger)(o[7] >> 32);
-                if (!cw) cw = iw;
-                if (!ch) ch = ih;
-                if (umode == 0) {
-                    id<MTLFXSpatialScaler> sc = mfx_get_spatial_scaler(
-                        color_t.pixelFormat, out_t.pixelFormat, iw, ih, ow, oh, cproc);
-                    if (!sc) { ok = 0; break; }
-                    sc.colorTexture = color_t;
-                    sc.outputTexture = out_t;
-                    sc.inputContentWidth = cw;
-                    sc.inputContentHeight = ch;
-                    sc.fence = fence;
-                    [sc encodeToCommandBuffer:commands];
-                    sc.colorTexture = nil;
-                    sc.outputTexture = nil;
-                    if (!resolve_keep) resolve_keep = [NSMutableArray new];
-                    [resolve_keep addObject:sc];
-                } else if (umode == 1) {
-                    if (!depth_t || !motion_t) { ok = 0; break; }
-                    int dyn_res = (cw < iw || ch < ih) ? 1 : 0;
-                    MTLPixelFormat rfmt = reactive_t ? reactive_t.pixelFormat : MTLPixelFormatInvalid;
-                    id<MTLFXTemporalScaler> sc = mfx_get_temporal_scaler(
-                        color_t.pixelFormat, depth_t.pixelFormat, motion_t.pixelFormat,
-                        rfmt, out_t.pixelFormat, iw, ih, ow, oh, auto_exp, sync_init, dyn_res);
-                    if (!sc) { ok = 0; break; }
-                    sc.colorTexture = color_t;
-                    sc.depthTexture = depth_t;
-                    sc.motionTexture = motion_t;
-                    sc.outputTexture = out_t;
-                    if (reactive_t) sc.reactiveMaskTexture = reactive_t;
-                    if (!auto_exp && exposure_t) sc.exposureTexture = exposure_t;
-                    sc.inputContentWidth = cw;
-                    sc.inputContentHeight = ch;
-                    sc.jitterOffsetX = as_float(o[8] & 0xffffffffu);
-                    sc.jitterOffsetY = as_float(o[8] >> 32);
-                    sc.motionVectorScaleX = as_float(o[9] & 0xffffffffu);
-                    sc.motionVectorScaleY = as_float(o[9] >> 32);
-                    float pe = o[10] ? as_float(o[10] & 0xffffffffu) : 1.0f;
-                    sc.preExposure = pe;
-                    sc.reset = reset ? YES : NO;
-                    sc.depthReversed = depth_rev ? YES : NO;
-                    sc.fence = fence;
-                    [sc encodeToCommandBuffer:commands];
-                    sc.colorTexture = nil;
-                    sc.depthTexture = nil;
-                    sc.motionTexture = nil;
-                    sc.outputTexture = nil;
-                    sc.reactiveMaskTexture = nil;
-                    sc.exposureTexture = nil;
-                    if (!resolve_keep) resolve_keep = [NSMutableArray new];
-                    [resolve_keep addObject:sc];
-                } else {
-                    ok = 0;
-                }
-                break;
-            }
-            case K_METALFX_INTERPOLATE: {
-                if (len != 14) { ok = 0; break; }
-                END_COMPUTE
-                END_BLIT
-                END_RENDER
-                if (conc_mode && (written_mask || (!wait_global && wait_mask))) {
-                    id<MTLBlitCommandEncoder> sync = [commands blitCommandEncoder];
-                    if (!wait_global) {
-                        for (int _fi = 0; _fi < CONC_FENCE_N; _fi++) {
-                            if (wait_mask & (1u << _fi)) [sync waitForFence:conc_fences[wait_bank][_fi]];
-                        }
-                    }
-                    for (int _fi = 0; _fi < CONC_FENCE_N; _fi++) {
-                        if (written_mask & (1u << _fi)) [sync waitForFence:conc_fences[wbank][_fi]];
-                    }
-                    [sync updateFence:fence];
-                    [sync endEncoding];
-                    written_mask = 0;
-                    wait_mask = 0;
-                    wait_global = 1;
-                    epoch_res_n = 0;
-                }
-                u64 fg_flags = o[0];
-                int reset_hist = (fg_flags & 1u) != 0;
-                int depth_rev = ((fg_flags >> 1) & 1u) != 0;
-                int ui_comp = ((fg_flags >> 2) & 1u) != 0;
-                id<MTLTexture> color_t = o[1] ? OBJ(o[1]) : nil;
-                id<MTLTexture> prev_t = o[2] ? OBJ(o[2]) : nil;
-                id<MTLTexture> depth_t = o[3] ? OBJ(o[3]) : nil;
-                id<MTLTexture> motion_t = o[4] ? OBJ(o[4]) : nil;
-                id<MTLTexture> ui_t = o[5] ? OBJ(o[5]) : nil;
-                id<MTLTexture> out_t = o[6] ? OBJ(o[6]) : nil;
-                if (!color_t || !out_t) { ok = 0; break; }
-                int encoded = 0;
-                if (@available(macOS 26.0, *)) {
-                    if (mfx_fg_ok && prev_t && depth_t && motion_t) {
-                        MTLPixelFormat uifmt = ui_t ? ui_t.pixelFormat : MTLPixelFormatInvalid;
-                        id<MTLFXFrameInterpolator> fg = mfx_get_frame_interpolator(
-                            color_t.pixelFormat, depth_t.pixelFormat, motion_t.pixelFormat,
-                            uifmt, out_t.pixelFormat,
-                            depth_t.width, depth_t.height, out_t.width, out_t.height);
-                        if (fg) {
-                            fg.colorTexture = color_t;
-                            fg.prevColorTexture = prev_t;
-                            fg.depthTexture = depth_t;
-                            fg.motionTexture = motion_t;
-                            if (ui_t) {
-                                fg.uiTexture = ui_t;
-                                fg.uiTextureComposited = ui_comp ? YES : NO;
-                            } else {
-                                fg.uiTexture = nil;
-                                fg.uiTextureComposited = NO;
-                            }
-                            fg.outputTexture = out_t;
-                            fg.motionVectorScaleX = as_float(o[7] & 0xffffffffu);
-                            fg.motionVectorScaleY = as_float(o[7] >> 32);
-                            fg.jitterOffsetX = as_float(o[8] & 0xffffffffu);
-                            fg.jitterOffsetY = as_float(o[8] >> 32);
-                            float dt = as_float(o[9] & 0xffffffffu);
-                            float near_p = as_float(o[9] >> 32);
-                            float far_p = as_float(o[10] & 0xffffffffu);
-                            float fov = as_float(o[10] >> 32);
-                            float aspect = as_float(o[11] & 0xffffffffu);
-                            fg.deltaTime = dt > 0.0f ? dt : (1.0f / 30.0f);
-                            fg.nearPlane = near_p > 0.0f ? near_p : 0.1f;
-                            fg.farPlane = far_p > 0.0f ? far_p : 1000.0f;
-                            fg.fieldOfView = fov > 0.0f ? fov : 60.0f;
-                            fg.aspectRatio = aspect > 0.0f ? aspect : ((float)out_t.width / (float)out_t.height);
-                            fg.shouldResetHistory = reset_hist ? YES : NO;
-                            fg.depthReversed = depth_rev ? YES : NO;
-                            fg.fence = fence;
-                            [fg encodeToCommandBuffer:commands];
-                            fg.colorTexture = nil;
-                            fg.prevColorTexture = nil;
-                            fg.depthTexture = nil;
-                            fg.motionTexture = nil;
-                            fg.uiTexture = nil;
-                            fg.outputTexture = nil;
-                            if (!resolve_keep) resolve_keep = [NSMutableArray new];
-                            [resolve_keep addObject:fg];
-                            encoded = 1;
-                        }
-                    }
-                }
-                if (!encoded) {
-                    // Graceful fallback when Metal 4 / MTLFXFrameInterpolator is unavailable: copy color -> out.
-                    if (color_t.pixelFormat == out_t.pixelFormat
-                        && color_t.width == out_t.width && color_t.height == out_t.height) {
-                        id<MTLBlitCommandEncoder> fb = [commands blitCommandEncoder];
-                        [fb waitForFence:fence];
-                        [fb copyFromTexture:color_t sourceSlice:0 sourceLevel:0
-                               sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(color_t.width, color_t.height, 1)
-                                  toTexture:out_t destinationSlice:0 destinationLevel:0
-                          destinationOrigin:MTLOriginMake(0, 0, 0)];
-                        [fb updateFence:fence];
-                        [fb endEncoding];
-                    }
-                }
-                break;
-            }
-            case K_RT_TRACE: {
-                if (len != 8) { ok = 0; break; }
-                END_COMPUTE
-                END_BLIT
-                END_RENDER
-                if (conc_mode && (written_mask || (!wait_global && wait_mask))) {
-                    id<MTLBlitCommandEncoder> sync = [commands blitCommandEncoder];
-                    if (!wait_global) {
-                        for (int _fi = 0; _fi < CONC_FENCE_N; _fi++) {
-                            if (wait_mask & (1u << _fi)) [sync waitForFence:conc_fences[wait_bank][_fi]];
-                        }
-                    }
-                    for (int _fi = 0; _fi < CONC_FENCE_N; _fi++) {
-                        if (written_mask & (1u << _fi)) [sync waitForFence:conc_fences[wbank][_fi]];
-                    }
-                    [sync updateFence:fence];
-                    [sync endEncoding];
-                    written_mask = 0;
-                    wait_mask = 0;
-                    wait_global = 1;
-                    epoch_res_n = 0;
-                }
-                id<MTLComputePipelineState> pso = rt_pipeline();
-                id<MTLAccelerationStructure> tlas = o[0] ? OBJ(o[0]) : nil;
-                id<MTLBuffer> ray_b = o[1] ? OBJ(o[1]) : nil;
-                u64 ray_off = o[2];
-                id<MTLBuffer> out_b = o[3] ? OBJ(o[3]) : nil;
-                u64 out_off = o[4];
-                u64 ray_count = o[5];
-                u64 rt_flags = o[6];
-                if (!pso || !tlas || !ray_b || !out_b) { ok = 0; break; }
-                if (ray_count > 0) {
-                    NSArray<id<MTLAccelerationStructure>> *children = rt_get_tlas_blases(o[0]);
-                    id<MTLComputeCommandEncoder> rce = [commands computeCommandEncoder];
-                    [rce waitForFence:fence];
-                    [rce setComputePipelineState:pso];
-                    [rce setAccelerationStructure:tlas atBufferIndex:0];
-                    for (id<MTLAccelerationStructure> b in children) {
-                        [rce useResource:b usage:MTLResourceUsageRead];
-                    }
-                    [rce setBuffer:ray_b offset:ray_off atIndex:1];
-                    [rce setBuffer:out_b offset:out_off atIndex:2];
-                    struct { uint32_t count, mask, any_hit, pad; } rp;
-                    rp.count = (uint32_t)ray_count;
-                    rp.mask = (uint32_t)((rt_flags >> 8) & 0xFFu);
-                    if (!rp.mask) rp.mask = 0xFFu;
-                    rp.any_hit = (uint32_t)(rt_flags & 1u);
-                    rp.pad = 0;
-                    [rce setBytes:&rp length:sizeof(rp) atIndex:3];
-                    NSUInteger tgw = pso.maxTotalThreadsPerThreadgroup;
-                    if (tgw > 64) tgw = 64;
-                    if (tgw == 0) tgw = 1;
-                    [rce dispatchThreads:MTLSizeMake((NSUInteger)ray_count, 1, 1)
-                   threadsPerThreadgroup:MTLSizeMake(tgw, 1, 1)];
-                    [rce updateFence:fence];
-                    [rce endEncoding];
-                    if (children) {
-                        if (!resolve_keep) resolve_keep = [NSMutableArray new];
-                        [resolve_keep addObject:children];
-                    }
-                }
-                break;
-            }
             default:
                 ok = 0;
             }
@@ -5919,64 +4242,60 @@ static NTSTATUS submit(void *p)
         END_COMPUTE
         END_BLIT
         END_RENDER
-        if (ok && conc_mode && (written_mask || (!wait_global && wait_mask))) {
-            id<MTLBlitCommandEncoder> fin = [commands blitCommandEncoder];
-            if (!wait_global) {
-                for (int _fi = 0; _fi < CONC_FENCE_N; _fi++) {
-                    if (wait_mask & (1u << _fi)) [fin waitForFence:conc_fences[wait_bank][_fi]];
-                }
-            }
-            for (int _fi = 0; _fi < CONC_FENCE_N; _fi++) {
-                if (written_mask & (1u << _fi)) [fin waitForFence:conc_fences[wbank][_fi]];
-            }
-            [fin updateFence:fence];
-            [fin endEncoding];
-        }
         free(clamped_at);
         free(rect_offs);
 #undef RESET_COMPUTE_CACHE
 #undef RESET_RENDER_CACHE
-#undef EPOCH_BARRIER
-#undef ENSURE_FENCE_SLOT
-#undef WAIT_NONRENDER
-#undef UPDATE_NONRENDER
-#undef WAIT_RENDER
-#undef UPDATE_RENDER
 #undef END_COMPUTE
 #undef END_BLIT
 #undef END_RENDER
 #undef COMPUTE
 #undef BLIT
-#undef PROF_COMPUTE_STEP
         if (!ok) {
-            if (pcb) { prof_release_sb(pcb->sb_slot); prof_cb_free(pcb); pcb = NULL; }
             a->bad = at;
             pthread_mutex_unlock(&submit_lock);
             return 0;
         }
+        u64 ts3 = st_on ? now_ns() : 0;
         os_unfair_lock_lock(&residency_lock);
-        if (residency_dirty) {
-            [residency commit];
-            residency_dirty = 0;
+        if (residency_added) {
+            st_rcom += residency_commit_adds_locked();
         }
         os_unfair_lock_unlock(&residency_lock);
+        u64 ts4 = st_on ? now_ns() : 0;
+        if (st_on) {
+            gstats.cbs++;
+            gstats.words += a->words;
+            gstats.tlab_bytes += tlab_used;
+            gstats.compute_enc += st_cenc;
+            gstats.render_enc += st_renc;
+            gstats.blit_enc += st_benc;
+            gstats.dispatches += st_disp;
+            gstats.draws += st_draw;
+            gstats.mesh_draws += st_mesh;
+            gstats.ind_c_batches += st_icb;
+            gstats.ind_c_calls += st_icc;
+            gstats.ind_r_batches += st_irb;
+            gstats.ind_r_calls += st_irc;
+            gstats.barriers_c += st_bc;
+            gstats.barriers_r += st_br;
+            gstats.ambient += st_amb;
+            gstats.sync_depth += st_sdepth;
+            gstats.clear_uav += st_cuav;
+            gstats.res_commits += st_rcom;
+        }
         u64 serial = ++last_serial;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
         if (rect_slot >= 0) rect_ring_serial[rect_slot] = serial;
         if (depth_slot >= 0) depth_ring_serial[depth_slot] = serial;
-        if (detile_slot >= 0) detile_ring_serial[detile_slot] = serial;
-        if (pcb) prof_on_commit(pcb->frame_id, 0);
         [commands encodeSignalEvent:event value:serial];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-            // Keep pooled scratch, TLAB, rect-expand, depth-sync, and detile buffers alive until the GPU finishes.
+            // Keep pooled scratch, TLAB, rect-expand, and depth-sync buffers alive until the GPU finishes.
             (void)scratch;
             (void)tlab;
             (void)rect_scratch;
             (void)depth_scratch;
-            (void)detile_scratch;
-            (void)resolve_keep;
-            if (pcb) prof_on_complete(pcb, prof_sb, done);
             if (done.status == MTLCommandBufferStatusError && error_word) {
                 atomic_fetch_add(error_word, 1);
                 report_error(done, serial);
@@ -5989,6 +4308,14 @@ static NTSTATUS submit(void *p)
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
         }];
         [commands commit];
+        u64 ts5 = st_on ? now_ns() : 0;
+        if (st_on) {
+            gstats.t_lock_ns += ts1 - ts0;
+            gstats.t_scratch_ns += ts2 - ts1;
+            gstats.t_enc_ns += ts3 - ts2;
+            gstats.t_res_ns += ts4 - ts3;
+            gstats.t_com_ns += ts5 - ts4;
+        }
         pthread_mutex_unlock(&submit_lock);
         a->serial = serial;
         a->ok = 1;
@@ -6009,42 +4336,39 @@ static NTSTATUS wait_serial(void *p)
     return 0;
 }
 
-// Private texture heap pools: separate long-lived render/depth targets from
-// streamed CPU-fed textures so transient loading textures never pin target heaps.
+// Private texture heap pools: separate long-lived render/depth/UAV targets,
+// aliased transient targets (`makeAliasable`), and streamed CPU-fed textures so
+// transient allocations never pin unrelated heaps and empty heaps reclaim
+// immediately. On <32 GB Macs, 32 MiB heaps cut unused slack in half.
 static NSMutableArray<id<MTLHeap>> *tex_heaps;
 static NSMutableArray<id<MTLHeap>> *rt_heaps;
+static NSMutableArray<id<MTLHeap>> *alias_rt_heaps;
 static NSMutableArray<id<MTLHeap>> *buf_heaps;
 static os_unfair_lock tex_heap_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock buf_heap_lock = OS_UNFAIR_LOCK_INIT;
-static const NSUInteger TEX_HEAP_BYTES = 64ull << 20;
-static const NSUInteger RT_HEAP_BYTES = 64ull << 20;
 static const NSUInteger TEX_HEAP_MAX_ALLOC = 64ull << 20;
+static const u64 TEX_FLAG_EXCLUSIVE = 1ull;
+static const u64 TEX_FLAG_RT_POOL = 2ull;
+static const u64 TEX_FLAG_ALIAS_POOL = 4ull;
 
-struct heap_pool_usage { u64 count, size, used; };
-
-static struct heap_pool_usage heap_usage(NSArray<id<MTLHeap>> *pool)
+static NSUInteger tex_heap_bytes(void)
 {
-    struct heap_pool_usage usage = { .count = pool.count };
-    for (id<MTLHeap> heap in pool) {
-        usage.size += heap.size;
-        usage.used += heap.usedSize;
-    }
-    return usage;
+    return small_mac() ? (16ull << 20) : (64ull << 20);
 }
 
-static void report_heap_pool_memory(void)
+static NSUInteger rt_heap_bytes(void)
 {
-    os_unfair_lock_lock(&tex_heap_lock);
-    struct heap_pool_usage sampled = heap_usage(tex_heaps);
-    struct heap_pool_usage targets = heap_usage(rt_heaps);
-    os_unfair_lock_unlock(&tex_heap_lock);
-    os_unfair_lock_lock(&buf_heap_lock);
-    struct heap_pool_usage shared = heap_usage(buf_heaps);
-    os_unfair_lock_unlock(&buf_heap_lock);
-    fprintf(stderr, "victory_metal: heap pools, used/reserved MiB: sampled %llu/%llu (%llu), targets %llu/%llu (%llu), shared %llu/%llu (%llu)\n",
-            sampled.used >> 20, sampled.size >> 20, sampled.count,
-            targets.used >> 20, targets.size >> 20, targets.count,
-            shared.used >> 20, shared.size >> 20, shared.count);
+    return small_mac() ? (32ull << 20) : (64ull << 20);
+}
+
+static NSUInteger alias_rt_heap_bytes(void)
+{
+    return 32ull << 20;
+}
+
+static NSUInteger buf_heap_bytes(void)
+{
+    return small_mac() ? (64ull << 20) : (256ull << 20);
 }
 
 static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep)
@@ -6054,36 +4378,53 @@ static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger
         id<MTLHeap> eh = pool[(NSUInteger)k];
         if (eh.usedSize == 0) {
             os_unfair_lock_lock(&residency_lock);
-            [residency removeAllocation:eh];
-            residency_dirty = 1;
+            residency_remove_locked(eh);
             os_unfair_lock_unlock(&residency_lock);
             [pool removeObjectAtIndex:(NSUInteger)k];
         }
     }
 }
 
+/// Lets go of every empty heap in the pools and commits residency removals so
+/// freed heaps drop out of `device.currentAllocatedSize` immediately.
 static void prune_empty_tex_heaps(void)
 {
     os_unfair_lock_lock(&tex_heap_lock);
-    prune_heap_pool_locked(tex_heaps, small_heaps ? 0 : 2);
-    prune_heap_pool_locked(rt_heaps, small_heaps ? 0 : 1);
+    prune_heap_pool_locked(tex_heaps, 0);
+    prune_heap_pool_locked(rt_heaps, 0);
+    prune_heap_pool_locked(alias_rt_heaps, 0);
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
-    prune_heap_pool_locked(buf_heaps, small_heaps ? 0 : 1);
+    prune_heap_pool_locked(buf_heaps, 0);
     os_unfair_lock_unlock(&buf_heap_lock);
 }
 
-static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
+/// The bytes one heap pool holds and how much of them is used: the frame line
+/// says which pool is the memory (staging, streamed copies, render targets).
+static void heap_pool_bytes(NSMutableArray<id<MTLHeap>> *pool, u64 *bytes, u64 *used)
+{
+    u64 total = 0;
+    u64 use = 0;
+    for (id<MTLHeap> h in pool) {
+        total += (u64)h.allocatedSize;
+        use += (u64)h.usedSize;
+    }
+    *bytes = total;
+    *used = use;
+}
+
+static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d, u64 flags)
 {
     MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
-    int is_rt = (d.usage & MTLTextureUsageRenderTarget) != 0;
+    int is_alias = (flags & TEX_FLAG_ALIAS_POOL) != 0;
+    int is_rt = !is_alias && (((flags & TEX_FLAG_RT_POOL) != 0) || ((d.usage & MTLTextureUsageRenderTarget) != 0));
     os_unfair_lock_lock(&tex_heap_lock);
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
-    NSMutableArray<id<MTLHeap>> *pool = is_rt ? rt_heaps : tex_heaps;
-    NSUInteger heap_bytes = is_rt ? RT_HEAP_BYTES : TEX_HEAP_BYTES;
-    if (small_heaps) heap_bytes = (is_rt ? 32ull : 16ull) << 20;
+    if (!alias_rt_heaps) alias_rt_heaps = [NSMutableArray new];
+    NSMutableArray<id<MTLHeap>> *pool = is_alias ? alias_rt_heaps : (is_rt ? rt_heaps : tex_heaps);
+    NSUInteger heap_bytes = is_alias ? alias_rt_heap_bytes() : (is_rt ? rt_heap_bytes() : tex_heap_bytes());
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
     // First-fit from oldest heap so long-lived textures pack into early heaps
@@ -6096,7 +4437,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         }
     }
     if (!t) {
-        prune_heap_pool_locked(pool, small_heaps ? 0 : (is_rt ? 1 : 2));
+        prune_heap_pool_locked(pool, 0);
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
         hd.type = MTLHeapTypeAutomatic;
         hd.storageMode = MTLStorageModePrivate;
@@ -6115,8 +4456,11 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
 }
 
 // 9: a texture, made resident. `usage` and `storage` are MTLTextureUsage and
-// MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries.
-struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id; };
+// MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries,
+// and `bytes` the allocation's size. `exclusive` is a pool flags bitmask:
+// bit 0 = dedicated allocation outside pooled heaps, bit 1 = RT/target pool,
+// bit 2 = aliasable transient RT pool.
+struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, exclusive, ok, handle, resource_id, bytes; };
 
 static NTSTATUS make_texture(void *p)
 {
@@ -6137,13 +4481,14 @@ static NTSTATUS make_texture(void *p)
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         id<MTLTexture> t = nil;
         int pooled = 0;
-        if (a->storage == MTLStorageModePrivate) {
-            t = alloc_private_texture(d);
+        if (!(a->exclusive & TEX_FLAG_EXCLUSIVE) && a->storage == MTLStorageModePrivate) {
+            t = alloc_private_texture(d, a->exclusive);
             pooled = (t != nil);
         }
         if (!t) t = [device newTextureWithDescriptor:d];
         if (!t) return 0;
         if (!pooled) make_resident(t);
+        a->bytes = t.allocatedSize;
         a->resource_id = t.gpuResourceID._impl;
         a->handle = hand_out(t);
         a->ok = 1;
@@ -6272,12 +4617,16 @@ static NTSTATUS make_buffer_view(void *p)
 // Shared buffer heap pool for PhysicalHeap sections <= 32 MiB (64 KiB aligned),
 // keeping the residency set small even when the title allocates many small
 // physical-page sections.
-static const NSUInteger BUF_HEAP_BYTES = 256ull << 20;
 static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
 
 // 16: allocates a shared, untracked Metal buffer of `len` bytes (zeroed) for
 // backing a physical-page section, made resident (directly or via its heap).
-struct new_buffer_args { u64 len, ok, handle, gpu, cpu; };
+// 16: a shared, untracked Metal buffer of `len` zeroed bytes. `exclusive`
+// makes it a buffer of its own rather than a suballocation of a pooled heap:
+// the GPU's residency set holds a heap as one allocation, so only a buffer of
+// its own can leave the set without the others in its heap
+// (`VICTORY_METAL_WRAP_BUDGET_MB`, the pieces of a physical section).
+struct new_buffer_args { u64 len, exclusive, ok, handle, gpu, cpu; };
 static NTSTATUS make_buffer(void *p)
 {
     struct new_buffer_args *a = p;
@@ -6286,10 +4635,11 @@ static NTSTATUS make_buffer(void *p)
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> b = nil;
         int pooled = 0;
-        // Suballocate 64 KiB-multiple sections up to 32 MiB from shared
-        // heaps; verify 16 KiB page alignment required by mach_vm_remap.
-        NSUInteger heap_bytes = small_heaps ? 64ull << 20 : BUF_HEAP_BYTES;
-        if (a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
+        // Suballocate 64 KiB-multiple sections up to 32 MiB from shared heaps
+        // (32 MiB heaps on <32 GB Macs, 256 MiB on larger Macs); verify 16 KiB
+        // page alignment required by mach_vm_remap.
+        NSUInteger heap_bytes = buf_heap_bytes();
+        if (!a->exclusive && a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
             MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:a->len options:opts];
             if (sa.size > 0 && sa.size <= heap_bytes) {
                 os_unfair_lock_lock(&buf_heap_lock);
@@ -6307,7 +4657,7 @@ static NTSTATUS make_buffer(void *p)
                     }
                 }
                 if (!b) {
-                    prune_heap_pool_locked(buf_heaps, small_heaps ? 0 : 1);
+                    prune_heap_pool_locked(buf_heaps, 0);
                     MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
                     hd.type = MTLHeapTypeAutomatic;
                     hd.storageMode = MTLStorageModeShared;
@@ -6344,159 +4694,170 @@ static NTSTATUS make_buffer(void *p)
     return 0;
 }
 
-// 17: builds a hardware ray tracing acceleration structure (mode 0 = triangle
-// BLAS, mode 1 = instanced TLAS) via MTLAccelerationStructureCommandEncoder.
-struct rt_instance_in {
-    u64 blas_handle;
-    float transform[12]; // 4 columns x 3 rows (MTLPackedFloat4x3 layout)
-    uint32_t mask;
-    uint32_t options;
-    uint32_t pad0;
-    uint32_t pad1;
-};
-struct accel_args {
-    u64 mode, buf0, off0, stride, count, buf1, off1, flags;
-    u64 ok, handle, resource_id, size_bytes;
-    char err[128];
-};
-static NTSTATUS make_accel(void *p)
+// 17: keeps the allocations behind `count` handles (a PE-side array of u64)
+// in the GPU residency set (`on` 1) or takes them out (0) until the next `on`,
+// and reports the set's totals. `count` 0 only reports. Every resource here is
+// untracked, so residency is what lets the GPU touch an allocation: a resource
+// taken out stays alive and keeps its address, and the caller puts it back
+// before a submission names it again.
+struct resident_args { u64 handles, count, on, ok, refused, skipped, members, bytes, allocations, allocated, working_set,
+                      heap_bytes, heap_used, heaps, tex_bytes, textures, buf_bytes, buffers, scratch_bytes,
+                      staging_bytes, staging_used, copy_heap_bytes, copy_heap_used, rt_heap_bytes, rt_heap_used,
+                      alias_rt_bytes, alias_rt_used, evicted_bytes; };
+static NTSTATUS resident_call(void *p)
 {
-    struct accel_args *a = p;
+    struct resident_args *a = p;
     @autoreleasepool {
-        if (!device || !device.supportsRaytracing) {
-            SAY(a->err, "hardware ray tracing is not supported on this Metal device");
-            return 0;
-        }
-        if (a->count == 0) {
-            SAY(a->err, "acceleration structure count must be > 0");
-            return 0;
-        }
-        MTLAccelerationStructureDescriptor *desc = nil;
-        NSArray<id<MTLAccelerationStructure>> *tlas_children = nil;
-        id<MTLBuffer> inst_buf = nil;
-        if (a->mode == 0) {
-            id<MTLBuffer> vb = a->buf0 ? OBJ(a->buf0) : nil;
-            if (!vb) {
-                SAY(a->err, "BLAS requires a valid vertex buffer handle");
-                return 0;
-            }
-            MTLAccelerationStructureTriangleGeometryDescriptor *geo =
-                [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
-            geo.vertexBuffer = vb;
-            geo.vertexBufferOffset = (NSUInteger)a->off0;
-            geo.vertexStride = (NSUInteger)(a->stride ? a->stride : 12);
-            geo.vertexFormat = MTLAttributeFormatFloat3;
-            geo.triangleCount = (NSUInteger)a->count;
-            geo.opaque = (a->flags & 2u) == 0 ? YES : NO;
-            if (a->buf1) {
-                geo.indexBuffer = OBJ(a->buf1);
-                geo.indexBufferOffset = (NSUInteger)a->off1;
-                geo.indexType = (a->flags & 1u) ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
-            }
-            MTLPrimitiveAccelerationStructureDescriptor *pdesc =
-                [MTLPrimitiveAccelerationStructureDescriptor descriptor];
-            pdesc.geometryDescriptors = @[geo];
-            desc = pdesc;
-        } else if (a->mode == 1) {
-            const struct rt_instance_in *ins = (const struct rt_instance_in *)(uintptr_t)a->buf0;
-            if (!ins) {
-                SAY(a->err, "TLAS requires a non-null instance array pointer");
-                return 0;
-            }
-            NSMutableArray<id<MTLAccelerationStructure>> *unique_blases = [NSMutableArray new];
-            NSMutableDictionary<NSNumber *, NSNumber *> *idx_map = [NSMutableDictionary new];
-            inst_buf = [device newBufferWithLength:(NSUInteger)(a->count * sizeof(MTLAccelerationStructureInstanceDescriptor))
-                                           options:MTLResourceStorageModeShared];
-            if (!inst_buf) {
-                SAY(a->err, "failed to allocate TLAS instance descriptor buffer");
-                return 0;
-            }
-            MTLAccelerationStructureInstanceDescriptor *out =
-                (MTLAccelerationStructureInstanceDescriptor *)inst_buf.contents;
-            for (u64 i = 0; i < a->count; i++) {
-                u64 bh = ins[i].blas_handle;
-                id<MTLAccelerationStructure> blas = bh ? OBJ(bh) : nil;
-                if (!blas) {
-                    SAY(a->err, "TLAS instance %llu has null BLAS handle", (unsigned long long)i);
-                    return 0;
-                }
-                NSNumber *key = @(bh);
-                NSNumber *idx_num = idx_map[key];
-                uint32_t bidx;
-                if (idx_num) {
-                    bidx = idx_num.unsignedIntValue;
-                } else {
-                    bidx = (uint32_t)unique_blases.count;
-                    [unique_blases addObject:blas];
-                    idx_map[key] = @(bidx);
-                }
-                memset(&out[i], 0, sizeof(out[i]));
-                out[i].accelerationStructureIndex = bidx;
-                out[i].options = (MTLAccelerationStructureInstanceOptions)ins[i].options;
-                out[i].mask = ins[i].mask ? ins[i].mask : 0xFFu;
-                out[i].intersectionFunctionTableOffset = 0;
-                for (int c = 0; c < 4; c++) {
-                    out[i].transformationMatrix.columns[c] = MTLPackedFloat3Make(
-                        ins[i].transform[c * 3 + 0],
-                        ins[i].transform[c * 3 + 1],
-                        ins[i].transform[c * 3 + 2]);
-                }
-            }
-            MTLInstanceAccelerationStructureDescriptor *tdesc =
-                [MTLInstanceAccelerationStructureDescriptor descriptor];
-            tdesc.instancedAccelerationStructures = unique_blases;
-            tdesc.instanceCount = (NSUInteger)a->count;
-            tdesc.instanceDescriptorBuffer = inst_buf;
-            tdesc.instanceDescriptorStride = sizeof(MTLAccelerationStructureInstanceDescriptor);
-            desc = tdesc;
-            tlas_children = unique_blases;
-        } else {
-            SAY(a->err, "unknown acceleration structure mode %llu", (unsigned long long)a->mode);
-            return 0;
-        }
-
-        MTLAccelerationStructureSizes sizes = [device accelerationStructureSizesWithDescriptor:desc];
-        NSUInteger as_size = sizes.accelerationStructureSize;
-        NSUInteger scratch_size = sizes.buildScratchBufferSize < 256 ? 256 : sizes.buildScratchBufferSize;
-        id<MTLAccelerationStructure> accel = [device newAccelerationStructureWithSize:as_size];
-        if (!accel) {
-            SAY(a->err, "newAccelerationStructureWithSize(%lu) failed", (unsigned long)as_size);
-            return 0;
-        }
-        id<MTLBuffer> scratch = [device newBufferWithLength:scratch_size options:MTLResourceStorageModePrivate];
-        if (!scratch) {
-            SAY(a->err, "failed to allocate RT build scratch buffer (%lu bytes)", (unsigned long)scratch_size);
-            return 0;
-        }
-        make_resident(accel);
-
+        const u64 *handles = (const u64 *)(uintptr_t)a->handles;
+        u64 done = 0;
+        u64 full = 0;
+        // The scratch rings are written by submissions under the submit lock;
+        // trim and read their sizes under it too, before the residency lock
+        // (which a submission takes while it holds that one).
         pthread_mutex_lock(&submit_lock);
-        os_unfair_lock_lock(&residency_lock);
-        if (residency_dirty) {
-            [residency commit];
-            residency_dirty = 0;
-        }
-        os_unfair_lock_unlock(&residency_lock);
-        id<MTLCommandBuffer> cb = [queue commandBuffer];
-        id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
-        [enc waitForFence:fence];
-        [enc buildAccelerationStructure:accel descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
-        [enc updateFence:fence];
-        [enc endEncoding];
-        [cb commit];
+        scratch_trim(last_serial, event.signaledValue);
+        u64 scratch_bytes = scratch_ring_bytes();
         pthread_mutex_unlock(&submit_lock);
-        [cb waitUntilCompleted];
-        (void)inst_buf;
-        if (cb.status != MTLCommandBufferStatusCompleted) {
-            SAY(a->err, "accel build failed: %s", cb.error.localizedDescription.UTF8String ?: "?");
-            return 0;
+        // The heap pools have their own locks, and pruning takes the
+        // residency lock from inside them: both before the residency lock, in
+        // the order the allocation paths take them.
+        u64 staging_bytes = 0, staging_used = 0, copy_heap_bytes = 0, copy_heap_used = 0;
+        u64 rt_heap_bytes_out = 0, rt_heap_used_out = 0, alias_rt_bytes = 0, alias_rt_used = 0;
+        prune_empty_tex_heaps();
+        os_unfair_lock_lock(&tex_heap_lock);
+        heap_pool_bytes(tex_heaps, &copy_heap_bytes, &copy_heap_used);
+        heap_pool_bytes(rt_heaps, &rt_heap_bytes_out, &rt_heap_used_out);
+        heap_pool_bytes(alias_rt_heaps, &alias_rt_bytes, &alias_rt_used);
+        os_unfair_lock_unlock(&tex_heap_lock);
+        os_unfair_lock_lock(&buf_heap_lock);
+        heap_pool_bytes(buf_heaps, &staging_bytes, &staging_used);
+        os_unfair_lock_unlock(&buf_heap_lock);
+        os_unfair_lock_lock(&residency_lock);
+        for (u64 k = 0; a->count && k < a->count; k++) {
+            u64 raw_h = handles[k];
+            // Valid Metal handles are heap-allocated Obj-C objects (8-byte
+            // aligned, never tagged pointers or low synthetic test integers).
+            if (raw_h < 0x100000ull || (raw_h & 7ull) != 0) continue;
+            id object = OBJ(raw_h);
+            if (!object) continue;
+            // A resource in a heap is resident through the heap, and a view
+            // through its parent; the heap or parent is the allocation.
+            id<MTLAllocation> owner = object;
+            if ([object conformsToProtocol:@protocol(MTLResource)]) {
+                id<MTLResource> r = (id<MTLResource>)object;
+                if (r.heap) owner = r.heap;
+            }
+            if (![owner conformsToProtocol:@protocol(MTLAllocation)]) continue;
+            if (a->on) {
+                if (residency_count() >= RESIDENCY_MAX_ALLOCATIONS) {
+                    // Refused: the set may not grow past the cap. The caller
+                    // keeps what it can and logs.
+                    full++;
+                    continue;
+                }
+                residency_add_locked(owner);
+            } else {
+                residency_remove_locked(owner);
+                residency_evicted_mark_locked(owner);
+            }
+            done++;
         }
+        // Always commit any pending adds/removals (including empty heaps
+        // pruned above and recently released handles) before sampling sizes.
+        residency_commit_locked();
+        a->ok = done;
+        a->refused = full;
+        a->skipped = residency_kept_off;
+        a->members = residency_count();
+        u64 total_bytes = 0, total_allocs = 0;
+        for (int s = 0; s < RES_SHARDS; s++) {
+            if (res_shards[s]) {
+                total_bytes += res_shards[s].allocatedSize;
+                total_allocs += res_shards[s].allocationCount;
+            }
+        }
+        a->bytes = total_bytes;
+        a->allocations = total_allocs;
+        // What the set is made of, and what the device holds outside it (the
+        // difference between `allocated` and `bytes`): on an 18 GB Mac that was
+        // 3,061 MiB in run jd-17, more than the texture copies themselves.
+        a->heap_bytes = residency_heap_bytes;
+        a->heap_used = residency_heap_used_bytes();
+        a->heaps = residency_heaps;
+        a->tex_bytes = residency_tex_bytes;
+        a->textures = residency_textures;
+        a->buf_bytes = residency_buf_bytes;
+        a->buffers = residency_buffers;
+        a->scratch_bytes = scratch_bytes;
+        a->staging_bytes = staging_bytes;
+        a->staging_used = staging_used;
+        a->copy_heap_bytes = copy_heap_bytes;
+        a->copy_heap_used = copy_heap_used;
+        a->rt_heap_bytes = rt_heap_bytes_out;
+        a->rt_heap_used = rt_heap_used_out;
+        a->alias_rt_bytes = alias_rt_bytes;
+        a->alias_rt_used = alias_rt_used;
+        a->evicted_bytes = residency_evicted_bytes;
+        os_unfair_lock_unlock(&residency_lock);
+        a->allocated = device.currentAllocatedSize;
+        a->working_set = device.recommendedMaxWorkingSetSize;
+    }
+    return 0;
+}
 
-        u64 h = hand_out(accel);
-        if (tlas_children) rt_remember_tlas(h, tlas_children);
-        a->handle = h;
-        a->resource_id = accel.gpuResourceID._impl;
-        a->size_bytes = as_size;
+// 18: marks a heap-backed texture/buffer aliasable (`makeAliasable`) so its
+// heap bytes can be immediately reused by subsequent allocations on the same
+// `MTLHeap` (synchronized by the queue's global `MTLFence`). The caller must
+// never submit future GPU commands referencing `handle` after this call.
+struct aliasable_args { u64 handle, ok; };
+static NTSTATUS make_aliasable(void *p)
+{
+    struct aliasable_args *a = p;
+    @autoreleasepool {
+        id object = OBJ(a->handle);
+        if (!object) return 0;
+        if ([object conformsToProtocol:@protocol(MTLTexture)] && [(id<MTLTexture>)object parentTexture] != nil)
+            return 0;
+        if ([object conformsToProtocol:@protocol(MTLResource)]) {
+            id<MTLResource> r = (id<MTLResource>)object;
+            os_unfair_lock_lock(&tex_heap_lock);
+            if (r.heap && !r.isAliasable) {
+                [r makeAliasable];
+                a->ok = 1;
+            }
+            os_unfair_lock_unlock(&tex_heap_lock);
+        }
+    }
+    return 0;
+}
+
+// 19: a zero-copy 2D linear texture backed directly by a shared MTLBuffer
+// over title memory (zero copy_heap, zero detile, zero upload).
+struct linear_tex_args { u64 buffer, offset, width, height, row_bytes, format, usage, ok, handle, resource_id; };
+static NTSTATUS make_linear_texture(void *p)
+{
+    struct linear_tex_args *a = p;
+    @autoreleasepool {
+        id<MTLBuffer> b = OBJ(a->buffer);
+        if (!b || !a->width || !a->height || !a->row_bytes) return 0;
+        MTLPixelFormat fmt = (MTLPixelFormat)a->format;
+        NSUInteger align = [device minimumLinearTextureAlignmentForPixelFormat:fmt];
+        if (!align || (a->offset % align) != 0 || (a->row_bytes % align) != 0) return 0;
+        u64 need = a->row_bytes * a->height;
+        if (a->offset > b.length || need > b.length - a->offset) return 0;
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+                                                                                     width:a->width
+                                                                                    height:a->height
+                                                                                 mipmapped:NO];
+        d.storageMode = b.storageMode;
+        d.cpuCacheMode = b.cpuCacheMode;
+        d.hazardTrackingMode = b.hazardTrackingMode;
+        d.usage = (MTLTextureUsage)a->usage;
+        id<MTLTexture> t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->row_bytes];
+        if (!t) return 0;
+        // Stays resident through its parent MTLBuffer (`release_handle` sees `t.buffer != nil`).
+        a->resource_id = t.gpuResourceID._impl;
+        a->handle = hand_out(t);
         a->ok = 1;
     }
     return 0;
@@ -6520,12 +4881,15 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     make_view,
     make_buffer_view,
     make_buffer,
-    make_accel,
+    resident_call,
+    make_aliasable,
+    make_linear_texture,
+    flush_archives,
 };
 OBJC
-codesign -s - -f "$so" 2>/dev/null
+codesign -s - -f "$so_tmp" 2>/dev/null
 
-"$cc" -O2 -shared -o "$dll" -x c - <<'C'
+"$cc" -O2 -shared -o "$dll_tmp" -x c - <<'C'
 /* The PE side of the Metal bridge: nothing but a module for Wine to bind
    victory_metal.so to. VIctory finds the library's calls through ntdll. */
 #include <windows.h>
@@ -6539,7 +4903,9 @@ C
 # offset 0x40 (server/mapping.c). That is in the DOS stub, before the PE
 # header (its offset is the 32-bit word at 0x3c), which must start at 0x60
 # or later for the 32 bytes to fit.
-pe=$(od -An -t u4 -j 60 -N 4 "$dll" | tr -d ' ')
+pe=$(od -An -t u4 -j 60 -N 4 "$dll_tmp" | tr -d ' ')
 [ "$pe" -ge 96 ] || { echo "$dll: PE header at $pe, inside the builtin mark" >&2; exit 1; }
-{ printf 'Wine builtin DLL'; head -c 16 /dev/zero; } | dd of="$dll" bs=1 seek=64 conv=notrunc 2>/dev/null
-nm -gU "$so" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
+{ printf 'Wine builtin DLL'; head -c 16 /dev/zero; } | dd of="$dll_tmp" bs=1 seek=64 conv=notrunc 2>/dev/null
+nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
+mv -f "$so_tmp" "$so"
+mv -f "$dll_tmp" "$dll"

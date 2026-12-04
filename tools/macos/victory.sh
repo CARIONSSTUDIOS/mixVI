@@ -52,4 +52,12 @@ export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
 # Rosetta tells the game about AVX and AVX2, which it may check for.
 export ROSETTA_ADVERTISE_AVX=1
-exec "$WINE" "$target_dir/$TARGET/release/victory.exe" "$@"
+exe="$target_dir/$TARGET/release/victory.exe"
+if [ "${VICTORY_PREWARM:-0}" = 1 ] && [ "${1:-}" = run ] && [ "${VICTORY_GPU:-}" = metal ]; then
+    [ "${2:-}" = --execute ] && [ -n "${3:-}" ] || {
+        echo "VICTORY_PREWARM=1 expects run --execute <game executable>" >&2
+        exit 2
+    }
+    sh tools/macos/prewarm-metal.sh "$WINE" "$exe" "$3"
+fi
+exec "$WINE" "$exe" "$@"

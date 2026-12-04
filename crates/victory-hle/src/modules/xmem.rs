@@ -228,7 +228,7 @@ pub extern "system" fn XMemVirtualAlloc(
         victory_gpu::metal_physical_reserved(at as usize, size);
     }
     if !at.is_null() && !placeholder && kind & MEM_COMMIT != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
-        victory_gpu::title_memory_committed(at as usize, size);
+        victory_gpu::title_memory_committed_kind(at as usize, size, asked, flags);
     }
     if !at.is_null() && aliasing {
         let eligible = kind & MEM_COMMIT != 0
@@ -770,7 +770,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         return 0;
     };
     if victory_gpu::metal_physical_heaps() {
-        let Some(sections) = allocate_sections(n, |pages| {
+        // One section is one Metal buffer, and the GPU's residency set holds a
+        // buffer apart from the others only if it is a buffer of its own: the
+        // sections of one request are small pieces
+        // (`victory_gpu::metal_physical_section_pages`), so a page a shader
+        // can reach pins a few MiB, not the whole request.
+        let cap = victory_gpu::metal_physical_section_pages();
+        let Some(sections) = allocate_sections(n, cap, |pages| {
             let size = pages * PAGE;
             let metal_heap = victory_gpu::MetalPhysicalHeap::new(size)?;
             Some(Arc::new(Section {
@@ -878,11 +884,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     1
 }
 
-/// Splits a physical-page allocation across multiple Metal heaps if a single
-/// allocation exceeds Metal's maximum buffer length.
-fn allocate_sections<T>(n: usize, mut make: impl FnMut(usize) -> Option<T>) -> Option<Vec<(usize, T)>> {
+/// Splits a physical-page allocation across sections of at most `cap` pages:
+/// what Metal's maximum buffer length needs, and what
+/// [`victory_gpu::metal_physical_section_pages`] asks for on Metal so each
+/// section is a buffer the GPU's residency set can hold apart from the others.
+fn allocate_sections<T>(n: usize, cap: usize, mut make: impl FnMut(usize) -> Option<T>) -> Option<Vec<(usize, T)>> {
     let mut left = n;
-    let mut limit = n;
+    let mut limit = n.min(cap.max(1));
     let mut sections = Vec::new();
     while left != 0 {
         let size = left.min(limit);
@@ -1973,6 +1981,37 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A physical allocation is cut into sections of at most `cap` pages, in
+    /// order and without losing one: on Metal each section is one Metal buffer
+    /// the GPU's residency set can hold apart from the others
+    /// (`VICTORY_METAL_WRAP_BUDGET_MB`).
+    #[test]
+    fn a_physical_allocation_is_split_into_sections_of_at_most_the_cap() {
+        // 10 pages, 4 to a section: 4, 4, 2.
+        let mut asked = Vec::new();
+        let sections = allocate_sections(10, 4, |pages| {
+            asked.push(pages);
+            Some(pages)
+        })
+        .expect("sections");
+        assert_eq!(asked, vec![4, 4, 2]);
+        assert_eq!(sections.iter().map(|&(n, _)| n).collect::<Vec<_>>(), vec![4, 4, 2]);
+        assert_eq!(sections.iter().map(|&(n, _)| n).sum::<usize>(), 10);
+        // The cap is never exceeded, not even by one section.
+        assert!(asked.iter().all(|&n| n <= 4));
+        // A size the host refuses halves, as before.
+        let mut asked = Vec::new();
+        let sections = allocate_sections(10, 4, |pages| {
+            asked.push(pages);
+            (pages <= 2).then_some(pages)
+        })
+        .expect("sections");
+        assert_eq!(asked, vec![4, 2, 2, 2, 2, 2]);
+        assert_eq!(sections.iter().map(|&(n, _)| n).sum::<usize>(), 10);
+        // A cap of 0 still asks for whole pages one at a time.
+        assert_eq!(allocate_sections(2, 0, |pages| Some(pages)).map(|s| s.len()), Some(2));
+    }
 
     #[test]
     fn page_numbers_freed_are_given_again_past_the_title_s_21_bits() {

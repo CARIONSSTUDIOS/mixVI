@@ -48,22 +48,12 @@ pub(crate) fn timing_tests() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(any(feature = "diagnostics", test))]
 fn test_interval(requested: Duration, hz: Option<&str>) -> Duration {
-    let Some(raw) = hz.map(str::trim).filter(|s| !s.is_empty()) else {
-        return requested;
-    };
-    if raw.eq_ignore_ascii_case("unlimited") || raw.eq_ignore_ascii_case("uncapped") {
-        return Duration::from_micros(1);
-    }
-    raw.parse::<u32>()
-        .ok()
+    hz.and_then(|hz| hz.parse::<u32>().ok())
         .and_then(|hz| Duration::from_secs(1).checked_div(hz))
         .filter(|interval| !interval.is_zero())
         .unwrap_or(requested)
-}
-
-fn configured_interval(requested: Duration) -> Duration {
-    test_interval(requested, std::env::var("VICTORY_FRAME_HZ").ok().as_deref())
 }
 
 /// Device method: a frame every `length` microseconds. The period is how
@@ -80,7 +70,10 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    let interval = configured_interval(requested);
+    #[cfg(feature = "diagnostics")]
+    let interval = test_interval(requested, std::env::var("VICTORY_FRAME_HZ").ok().as_deref());
+    #[cfg(not(feature = "diagnostics"))]
+    let interval = requested;
     if interval != requested {
         tracing::info!(?interval, ?requested, "frame interval override");
     } else {
@@ -139,7 +132,7 @@ fn next_tick(kind: u32, limit: Duration) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: configured_interval(SIXTIETH),
+        interval: SIXTIETH,
         first: 0,
     });
     let elapsed = c.start.elapsed().as_nanos();
@@ -259,15 +252,6 @@ mod tests {
         for value in [None, Some("0"), Some("invalid"), Some("1000000001")] {
             assert_eq!(test_interval(requested, value), requested);
         }
-    }
-
-    #[test]
-    fn custom_and_unlimited_frame_rates_override_interval() {
-        let requested = Duration::from_micros(33_333);
-        assert_eq!(test_interval(requested, Some("40")), Duration::from_millis(25));
-        assert_eq!(test_interval(requested, Some("120")), Duration::from_nanos(8_333_333));
-        assert_eq!(test_interval(requested, Some("unlimited")), Duration::from_micros(1));
-        assert_eq!(test_interval(requested, Some("UNCAPPED")), Duration::from_micros(1));
     }
 
     #[test]

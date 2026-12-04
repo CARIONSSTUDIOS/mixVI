@@ -19,7 +19,12 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 20;
+pub(crate) const ABI: u64 = 23;
+
+/// Pool flag bits packed in [`TextureArgs::exclusive`].
+pub(crate) const TEX_FLAG_EXCLUSIVE: u64 = 1;
+pub(crate) const TEX_FLAG_RT_POOL: u64 = 2;
+pub(crate) const TEX_FLAG_ALIAS_POOL: u64 = 4;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -43,69 +48,76 @@ pub(crate) enum Call {
     View = 14,
     BufferView = 15,
     NewBuffer = 16,
-    #[cfg_attr(not(test), allow(dead_code))]
-    Accel = 17,
+    Resident = 17,
+    MakeAliasable = 18,
+    LinearTexture = 19,
+    FlushArchives = 20,
 }
 
-/// One instance entry passed to `make_accel` (`mode = 1`, TLAS build).
-#[cfg_attr(not(test), allow(dead_code))]
+/// The allocations behind `count` handles (a slice in this process's memory)
+/// in the GPU residency set (`on` 1 keeps them, 0 takes them out until the
+/// next 1), and the set's totals: what it holds, its resident bytes and
+/// allocations, the device's allocated bytes and its working set. `refused`
+/// counts the adds the set's allocation cap would not take; `members` is what
+/// the library knows the set holds.
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RtInstance {
-    pub(crate) blas_handle: u64,
-    /// 4 columns × 3 rows (`MTLPackedFloat4x3`: col0.xyz, col1.xyz, col2.xyz, translation.xyz).
-    pub(crate) transform: [f32; 12],
-    pub(crate) mask: u32,
-    pub(crate) options: u32,
-    pub(crate) pad0: u32,
-    pub(crate) pad1: u32,
-}
-
-/// Hardware ray tracing acceleration structure build arguments (`make_accel`, entry 17).
-#[cfg_attr(not(test), allow(dead_code))]
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct AccelArgs {
-    pub(crate) mode: u64,
-    pub(crate) buf0: u64,
-    pub(crate) off0: u64,
-    pub(crate) stride: u64,
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ResidentArgs {
+    pub(crate) handles: u64,
     pub(crate) count: u64,
-    pub(crate) buf1: u64,
-    pub(crate) off1: u64,
-    pub(crate) flags: u64,
+    pub(crate) on: u64,
     pub(crate) ok: u64,
+    pub(crate) refused: u64,
+    /// Removals the set did not need: an allocation it no longer holds.
+    pub(crate) skipped: u64,
+    pub(crate) members: u64,
+    pub(crate) bytes: u64,
+    pub(crate) allocations: u64,
+    pub(crate) allocated: u64,
+    pub(crate) working_set: u64,
+    /// What the set holds by kind: heaps and how much of them their textures
+    /// use, textures of their own, buffers of their own.
+    pub(crate) heap_bytes: u64,
+    pub(crate) heap_used: u64,
+    pub(crate) heaps: u64,
+    pub(crate) tex_bytes: u64,
+    pub(crate) textures: u64,
+    pub(crate) buf_bytes: u64,
+    pub(crate) buffers: u64,
+    /// The bytes the per-submission scratch rings hold: buffers of the device
+    /// the set does not hold and no budget of ours counts
+    /// (`VICTORY_METAL_SCRATCH_MB`).
+    pub(crate) scratch_bytes: u64,
+    /// The heap pools, allocated and used: staging buffers, streamed copies,
+    /// render targets, and aliasable transient render targets.
+    pub(crate) staging_bytes: u64,
+    pub(crate) staging_used: u64,
+    pub(crate) copy_heap_bytes: u64,
+    pub(crate) copy_heap_used: u64,
+    pub(crate) rt_heap_bytes: u64,
+    pub(crate) rt_heap_used: u64,
+    pub(crate) alias_rt_bytes: u64,
+    pub(crate) alias_rt_used: u64,
+    /// Live allocations explicitly evicted from the residency set (`on = 0`).
+    pub(crate) evicted_bytes: u64,
+}
+
+/// Marks a heap-backed resource aliasable (`makeAliasable`, entry 18).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct AliasableArgs {
     pub(crate) handle: u64,
-    pub(crate) resource_id: u64,
-    pub(crate) size_bytes: u64,
-    pub(crate) err: [u8; 128],
+    pub(crate) ok: u64,
 }
 
-impl Default for AccelArgs {
-    fn default() -> Self {
-        Self {
-            mode: 0,
-            buf0: 0,
-            off0: 0,
-            stride: 0,
-            count: 0,
-            buf1: 0,
-            off1: 0,
-            flags: 0,
-            ok: 0,
-            handle: 0,
-            resource_id: 0,
-            size_bytes: 0,
-            err: [0; 128],
-        }
-    }
-}
-
-/// A shared, untracked Metal buffer (`make_buffer`).
+/// A shared, untracked Metal buffer (`make_buffer`); `exclusive` keeps it out
+/// of the pooled heaps, so it is an allocation of its own in the GPU's
+/// residency set.
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct NewBufferArgs {
     pub(crate) len: u64,
+    pub(crate) exclusive: u64,
     pub(crate) ok: u64,
     pub(crate) handle: u64,
     pub(crate) gpu: u64,
@@ -158,6 +170,8 @@ pub(crate) struct InitArgs {
     pub(crate) working_set: u64,
     pub(crate) unified: u64,
     pub(crate) max_samplers: u64,
+    /// The Mac's memory (the PE side cannot ask).
+    pub(crate) physical_memory: u64,
     pub(crate) name: [u8; 64],
     pub(crate) err: [u8; 128],
 }
@@ -213,7 +227,6 @@ pub(crate) struct PipelineArgs {
     pub(crate) threads: [u64; 3],
     pub(crate) convert_us: u64,
     pub(crate) build_us: u64,
-    pub(crate) label: [u8; 48],
     pub(crate) err: [u8; 256],
 }
 
@@ -264,7 +277,6 @@ pub(crate) struct GraphicsArgs {
     pub(crate) threads: [u64; 3],
     pub(crate) convert_us: u64,
     pub(crate) build_us: u64,
-    pub(crate) label: [u8; 48],
     pub(crate) err: [u8; 256],
 }
 
@@ -332,9 +344,13 @@ pub(crate) struct TextureArgs {
     pub(crate) samples: u64,
     pub(crate) usage: u64,
     pub(crate) storage: u64,
+    /// Out of the pooled heaps: an allocation of its own in the residency set.
+    pub(crate) exclusive: u64,
     pub(crate) ok: u64,
     pub(crate) handle: u64,
     pub(crate) resource_id: u64,
+    /// The allocation's size, as the library reports it.
+    pub(crate) bytes: u64,
 }
 
 /// `MTLSamplerMinMagFilter`, `MTLSamplerMipFilter`, `MTLSamplerAddressMode`,
@@ -379,6 +395,21 @@ pub(crate) struct RegionArgs {
     pub(crate) row_bytes: u64,
     pub(crate) image_bytes: u64,
     pub(crate) ok: u64,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct LinearTextureArgs {
+    pub(crate) buffer: u64,
+    pub(crate) offset: u64,
+    pub(crate) width: u64,
+    pub(crate) height: u64,
+    pub(crate) row_bytes: u64,
+    pub(crate) format: u64,
+    pub(crate) usage: u64,
+    pub(crate) ok: u64,
+    pub(crate) handle: u64,
+    pub(crate) resource_id: u64,
 }
 
 /// A NUL-ended byte array as text.
@@ -459,5 +490,11 @@ impl Bridge {
     pub(crate) fn nop(&self) {
         // SAFETY: the entry reads nothing.
         unsafe { (self.unix_call)(self.handle, Call::Nop as u32, std::ptr::null_mut()) };
+    }
+
+    /// Flushes pending native Metal binary-archive additions to disk.
+    pub(crate) fn flush_archives(&self) {
+        // SAFETY: entry 20 takes no arguments and synchronizes its serial save queue.
+        unsafe { (self.unix_call)(self.handle, Call::FlushArchives as u32, std::ptr::null_mut()) };
     }
 }

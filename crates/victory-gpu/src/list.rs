@@ -1582,7 +1582,7 @@ impl Upload {
         }
         crate::shadow::register(at, at as u64, alloc_len as u64);
         if on_metal {
-            crate::metal::memory::wrap(at, alloc_len);
+            crate::metal::memory::wrap_permanent(at, alloc_len);
             crate::metal::pages::name_buffer(at as u64, alloc_len as u64);
         }
         UPLOADS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);

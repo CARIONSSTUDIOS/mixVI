@@ -65,6 +65,9 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     #[cfg(windows)]
     full_hash: [u8; 32],
+    /// The title's depth-of-field compute program in this container, if any.
+    #[cfg(windows)]
+    depth_of_field: Option<&'static str>,
     /// The container's length, as logged once its bytes are gone.
     size: usize,
     /// Released after translation unless an experimental mesh/pixel pair may need it.
@@ -194,6 +197,8 @@ impl Shader {
             hash: digest.to_hex()[..16].to_owned(),
             #[cfg(windows)]
             full_hash: *digest.as_bytes(),
+            #[cfg(windows)]
+            depth_of_field: crate::dof_skip::program(bytes),
             size: bytes.len(),
             #[cfg(any(windows, test))]
             container: Mutex::new(bytes.to_vec()),
@@ -233,37 +238,6 @@ pub(crate) struct Translated {
 
 #[cfg(windows)]
 impl Shader {
-    /// Attempts direct RDNA 2 -> MSL compute emission (`VICTORY_METAL_DIRECT_MSL=1`,
-    /// `AGE-20`) from the shader's raw container bytes; returns `None` to fall back
-    /// cleanly to DXIL + `libmetalirconverter`.
-    #[cfg(windows)]
-    pub(crate) fn try_direct_msl(&self) -> Option<victory_shader::emit_msl::MslShader> {
-        if self.stage != "compute" {
-            return None;
-        }
-        let bytes = {
-            let mut c = self.container.lock().unwrap_or_else(|e| e.into_inner());
-            if c.is_empty()
-                && let (Some(full), Some(dir)) = (self.spilled.get(), SPILL_DIR.get())
-            {
-                *c = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
-            }
-            std::mem::take(&mut *c)
-        };
-        if bytes.is_empty() {
-            return None;
-        }
-        let container = victory_shader::Container::parse(&bytes).ok()?;
-        let dxil_part = container.part(victory_shader::FourCC::DXIL)?;
-        let programs = victory_shader::native_programs(dxil_part.data).ok()?;
-        let native = programs.into_iter().find(|n| n.stage == victory_shader::HwStage::Cs)?;
-        let ir = victory_shader::ir::build(&native.patched_code(), native.wave64, native.vgprs).ok()?;
-        let st = victory_shader::structure::structure(&ir).ok()?;
-        let res = victory_shader::resource::track(&ir, &native.layout, native.stage, Some(&st)).ok()?;
-        let io = victory_shader::io::raise(&ir, &native).ok()?;
-        victory_shader::emit_msl::try_emit_compute(&native, &ir, &st, &io, &res)
-    }
-
     /// The translation, made on first use (or taken from the cache); a
     /// shader that does not translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -284,15 +258,13 @@ impl Shader {
                     note_halves_order(&self.hash, &done);
                     // After the translation, not before: if it panics, the
                     // bytes are still there for the next try.
-                    let keep = (link_mesh_outputs() || sample_mask_x_enabled())
-                        && done.0.as_ref().is_ok_and(|t| {
+                    let keep = metal::retain_shadow_container(&self.hash)
+                        || link_mesh_outputs() && done.0.as_ref().is_ok_and(|t| {
                             self.stage == "pixel"
-                                || (link_mesh_outputs()
-                                    && self.stage == "mesh"
+                                || (self.stage == "mesh"
                                     && victory_shader::emit::mesh_outputs(&t.host.dxil)
                                         .is_some_and(|o| o.bytes().max(o.metal_bytes()) > link_mesh_over()))
-                        })
-                        || (crate::mac_switches::direct_msl() && self.stage == "compute");
+                        });
                     if !keep {
                         *container = Vec::new();
                     }
@@ -315,21 +287,37 @@ impl Shader {
                         );
                         // D3DMetal makes such a pipeline and marks it a no-op:
                         // its draws are dropped without an error (#132).
+                        // When mesh-output linking is active, linked pipelines
+                        // strip unused outputs down to Metal's limit, so log
+                        // the standalone pre-link check at debug level instead.
                         use victory_shader::emit::{METAL_MESH_OUTPUT_BYTES, mesh_outputs};
                         if let Some(o) = mesh_outputs(&t.host.dxil)
                             .filter(|o| o.bytes() > METAL_MESH_OUTPUT_BYTES)
                             .filter(|_| crate::shader_cache::under_wine())
                         {
-                            tracing::warn!(
-                                hash = %self.hash,
-                                bytes = o.bytes(),
-                                limit = METAL_MESH_OUTPUT_BYTES,
-                                vertices = o.vertices,
-                                primitives = o.primitives,
-                                vertex_components = o.vertex_components,
-                                primitive_components = o.primitive_components,
-                                "mesh shader outputs exceed Metal's limit; its draws are likely dropped"
-                            );
+                            if link_mesh_outputs() {
+                                tracing::debug!(
+                                    hash = %self.hash,
+                                    bytes = o.bytes(),
+                                    limit = METAL_MESH_OUTPUT_BYTES,
+                                    vertices = o.vertices,
+                                    primitives = o.primitives,
+                                    vertex_components = o.vertex_components,
+                                    primitive_components = o.primitive_components,
+                                    "standalone mesh shader outputs exceed Metal's limit; will strip on link"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    hash = %self.hash,
+                                    bytes = o.bytes(),
+                                    limit = METAL_MESH_OUTPUT_BYTES,
+                                    vertices = o.vertices,
+                                    primitives = o.primitives,
+                                    vertex_components = o.vertex_components,
+                                    primitive_components = o.primitive_components,
+                                    "mesh shader outputs exceed Metal's limit; its draws are likely dropped"
+                                );
+                            }
                         }
                     }
                     Err(e) => tracing::warn!(
@@ -498,18 +486,56 @@ pub(crate) fn merge_mesh_rows() -> u8 {
     })
 }
 
+/// The size of a mesh and pixel pair under which D3DMetal is linked: it counts
+/// a row of several elements larger than Metal does, so a pair that fits
+/// Metal's own count can still be over there (`VICTORY_LINK_MESH_OVER`).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const LINK_OVER_D3DMETAL: u32 = 24576;
+
+/// [`link_mesh_over`]'s rule, as data: `merge` is `VICTORY_MERGE_MESH_ROWS`,
+/// `metal` whether the native Metal backend draws, and `set` the switch.
+///
+/// With `merge` 0 a pair is only linked when the callers' count is over
+/// Metal's limit, as before. Merged rows are the macOS port's, so the mark
+/// follows the host: D3DMetal links early, at [`LINK_OVER_D3DMETAL`], because
+/// it sizes a row of several elements by the whole row; the native Metal
+/// backend sizes it by Metal's own count, so there is nothing to gain from
+/// linking a pair that already fits Metal's limit. Linking such a pair costs
+/// more than size: the title's hair (`MS_VS_PedTransformPreSkinD` with
+/// `PS_DeferredPedTexturedNC`, 28672 bytes as Metal counts it) linked down to
+/// 19456, and Metal's compiler then refused the linked program on every run
+/// (`XPC_ERROR_CONNECTION_INTERRUPTED`) while the unlinked pair makes a
+/// pipeline. `VICTORY_LINK_MESH_OVER=24576` links them anyway.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn link_mesh_over_for(merge: u8, metal: bool, set: Option<u32>) -> u32 {
+    if merge == 0 {
+        return victory_shader::emit::METAL_MESH_OUTPUT_BYTES;
+    }
+    match set {
+        Some(bytes) => bytes,
+        None if metal => victory_shader::emit::METAL_MESH_OUTPUT_BYTES,
+        None => LINK_OVER_D3DMETAL,
+    }
+}
+
 /// The output size, as VIctory counts it, above which a mesh shader is
 /// translated again with its pixel shader: Metal's limit, or with
 /// `VICTORY_MERGE_MESH_ROWS` a lower mark (`VICTORY_LINK_MESH_OVER`, bytes;
-/// 24576 if unset), because D3DMetal counts rows of several elements larger.
+/// 24576 if unset, and Metal's limit on the native Metal backend, whose
+/// count is Metal's own: see [`link_mesh_over_for`]).
 #[cfg(windows)]
 pub(crate) fn link_mesh_over() -> u32 {
     static OVER: OnceLock<u32> = OnceLock::new();
     *OVER.get_or_init(|| {
-        if merge_mesh_rows() == 0 {
-            return victory_shader::emit::METAL_MESH_OUTPUT_BYTES;
-        }
-        std::env::var("VICTORY_LINK_MESH_OVER").ok().and_then(|v| v.parse().ok()).unwrap_or(24576)
+        let metal = crate::metal::on();
+        let set = std::env::var_os("VICTORY_LINK_MESH_OVER").and_then(|v| v.to_str().and_then(|v| v.trim().parse().ok()));
+        let over = link_mesh_over_for(merge_mesh_rows(), metal, set);
+        tracing::info!(
+            bytes = over,
+            metal,
+            "VICTORY_LINK_MESH_OVER: a mesh and pixel pair is linked above this many output bytes"
+        );
+        over
     })
 }
 
@@ -545,6 +571,7 @@ impl Shader {
             stage: self.stage,
             hash: self.hash.clone(),
             full_hash: self.full_hash,
+            depth_of_field: self.depth_of_field,
             size: self.size,
             container: Mutex::new(Vec::new()),
             spilled: OnceLock::new(),
@@ -736,56 +763,6 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
-/// Opt-in D3D12.X `OMSetSampleMaskX` (0x470) per-draw 2x2 quad dithered LOD
-/// sample mask (`VICTORY_SAMPLE_MASK_X=1`, off by default). Lazily compiles a
-/// masked pixel-shader variant only for pipelines drawn with non-full masks so
-/// opaque Early-Z / TBDR HSR is completely unaffected.
-#[cfg(windows)]
-pub(crate) fn sample_mask_x_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = crate::switch::on("VICTORY_SAMPLE_MASK_X");
-        if on {
-            tracing::info!("VICTORY_SAMPLE_MASK_X=1: D3D12.X 0x470 quad sample mask enabled (lazy masked PS variants)");
-        }
-        on
-    })
-}
-
-/// Returns a lazily translated clone of pixel shader `self` with
-/// `Options::sample_mask_x = true` (cached by hash so multiple pipelines
-/// sharing the same pixel shader compile the masked DXIL once).
-#[cfg(windows)]
-pub(crate) fn shader_with_sample_mask_x(ps: &Arc<Shader>) -> Option<Arc<Shader>> {
-    if ps.stage != "pixel" {
-        return None;
-    }
-    static MASKED_PS: Mutex<Option<HashMap<String, Arc<Shader>>>> = Mutex::new(None);
-    {
-        let map = MASKED_PS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = map.as_ref().and_then(|m| m.get(&ps.hash)) {
-            return Some(s.clone());
-        }
-    }
-    let bytes = {
-        let mut container = ps.container.lock().unwrap_or_else(|e| e.into_inner());
-        if container.is_empty()
-            && let (Some(full), Some(dir)) = (ps.spilled.get(), SPILL_DIR.get())
-        {
-            *container = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
-        }
-        container.clone()
-    };
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut opts = ps.options.unwrap_or_else(crate::shader_cache::runtime_options);
-    opts.sample_mask_x = true;
-    let made = Shader::own("pixel", &bytes, opts);
-    let mut map = MASKED_PS.lock().unwrap_or_else(|e| e.into_inner());
-    Some(map.get_or_insert_with(HashMap::new).entry(ps.hash.clone()).or_insert(made).clone())
-}
-
 /// The Metal pipeline of a title pipeline (`VICTORY_GPU=metal`).
 #[cfg(windows)]
 pub(crate) fn metal_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipeline> {
@@ -793,17 +770,6 @@ pub(crate) fn metal_pipeline<'a>(this: This) -> Option<&'a metal::MetalPipeline>
         return None;
     }
     make::ready_metal(&pipeline(this).host)
-}
-
-/// The lazily-built masked-PS variant of a Metal graphics pipeline for
-/// `VICTORY_SAMPLE_MASK_X=1` draws with non-full `0x470` quad masks; falls
-/// back to the normal pipeline if it has no pixel shader.
-#[cfg(windows)]
-pub(crate) fn metal_pipeline_masked<'a>(this: This) -> Option<&'a metal::MetalPipeline> {
-    if this.is_null() {
-        return None;
-    }
-    make::ready_metal_masked(&pipeline(this).host)
 }
 
 /// How a dispatch counted in threads (`DispatchX` with flag 0x20) runs
@@ -1006,6 +972,27 @@ fn skip_hashes() -> &'static [String] {
     })
 }
 
+/// Extends explicit hash skips with the title's named depth-of-field shaders
+/// when the one-frame visual workaround is requested.
+#[cfg(windows)]
+fn skip_hashes_for(shaders: &[Arc<Shader>]) -> Vec<String> {
+    let mut hashes = skip_hashes().to_vec();
+    if !crate::dof_skip::enabled() {
+        return hashes;
+    }
+    for shader in shaders.iter().filter(|shader| shader.depth_of_field.is_some()) {
+        crate::dof_skip::note_program(
+            shader.stage,
+            &shader.hash,
+            shader.depth_of_field.expect("filtered DOF shader"),
+        );
+        if !hashes.iter().any(|hash| hash == &shader.hash) {
+            hashes.push(shader.hash.clone());
+        }
+    }
+    hashes
+}
+
 /// The line logged once when `VICTORY_SKIP_PIPELINES` is set to `value` and
 /// `hashes` of its entries are shader hashes; none when it is unset or empty.
 #[cfg(any(windows, test))]
@@ -1126,7 +1113,7 @@ fn hand_out(
     let (host, threads) = match forms {
         Some(f) => (f.plain, Some(f.threads)),
         None => (
-            Arc::new(make::Pending::new(shaders.clone(), graphics, skip_hashes())),
+            Arc::new(make::Pending::new(shaders.clone(), graphics, &skip_hashes_for(&shaders))),
             None,
         ),
     };
@@ -1378,6 +1365,9 @@ pub(crate) mod no_depth_write;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod screen;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod small;
 #[cfg(all(test, windows, feature = "diagnostics"))]
 mod placed_uav_tests;
 
@@ -1398,7 +1388,13 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 /// Saves the pipeline cache now if anything was added (at the end of a run).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
-    library::save(true);
+    if crate::metal::on() {
+        if let Some(m) = crate::metal::metal() {
+            m.flush_archives();
+        }
+    } else {
+        library::save(true);
+    }
 }
 
 /// The pre-build: a title pipeline made ahead of a run into the pipeline
@@ -1457,6 +1453,16 @@ impl Prebuild {
     /// Makes the host pipeline, or finds it in the library; why not if it
     /// gets none.
     pub fn make(&self) -> Result<(), String> {
+        if crate::metal::on() {
+            let Some(pipeline) = metal::MetalPipeline::new(&self.shaders, self.graphics.as_deref()) else {
+                return Err(match self.shaders.iter().find(|s| s.translated().is_none()) {
+                    Some(s) => format!("{} shader does not translate", s.stage),
+                    None => "the native Metal backend refused it".into(),
+                });
+            };
+            pipeline.release_unsubmitted();
+            return Ok(());
+        }
         let key = self.key();
         library::keep_early_list();
         // Without the run's log lines per shader and pipeline: tens of
@@ -1487,7 +1493,11 @@ impl Prebuild {
 #[cfg(windows)]
 pub fn pipeline_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    (library::MADE.load(Relaxed), library::LOADED.load(Relaxed))
+    if crate::metal::on() {
+        (metal::resolved(), 0)
+    } else {
+        (library::MADE.load(Relaxed), library::LOADED.load(Relaxed))
+    }
 }
 
 /// Whether a pre-build has put the title pipeline `key` in the library
@@ -1531,6 +1541,38 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// Metal's limit is the mark when there is nothing to merge, and the
+    /// switch's value wins when it is set: both hosts.
+    #[test]
+    fn the_link_mark_is_metals_limit_without_merged_rows_or_with_a_set_switch() {
+        let limit = victory_shader::emit::METAL_MESH_OUTPUT_BYTES;
+        assert_eq!(limit, 32768);
+        assert_eq!(super::link_mesh_over_for(0, false, None), limit);
+        assert_eq!(super::link_mesh_over_for(0, true, None), limit);
+        assert_eq!(super::link_mesh_over_for(8, false, Some(4096)), 4096);
+        assert_eq!(super::link_mesh_over_for(8, true, Some(4096)), 4096);
+        assert_eq!(super::link_mesh_over_for(0, true, Some(4096)), limit);
+    }
+
+    /// Merged rows are D3DMetal's count: the D3D12 host links a pair from
+    /// 24576 bytes, the native Metal backend only over Metal's own limit.
+    #[test]
+    fn merged_rows_link_early_on_d3dmetal_and_at_metals_limit_on_metal() {
+        assert_eq!(super::link_mesh_over_for(8, false, None), super::LINK_OVER_D3DMETAL);
+        assert_eq!(super::link_mesh_over_for(8, false, None), 24576);
+        assert_eq!(super::link_mesh_over_for(8, true, None), 32768);
+    }
+
+    /// The title's hair: 28672 bytes as Metal counts it, so the native Metal
+    /// backend leaves the pair unlinked (Metal's compiler refused the linked
+    /// program) while D3DMetal still links it.
+    #[test]
+    fn the_hair_pair_is_left_unlinked_on_metal() {
+        let hair = 28672;
+        assert!(hair > super::link_mesh_over_for(8, false, None), "D3DMetal links it");
+        assert!(hair <= super::link_mesh_over_for(8, true, None), "Metal leaves it whole");
+    }
 
     /// The slice a title's stream (or a pre-build's) is in need not be
     /// 8-aligned: its bytecode is read as it lies.

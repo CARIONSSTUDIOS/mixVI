@@ -43,16 +43,72 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// hold the address (10 and 11).
 type Shape = (bool, [u32; 14], [u32; 14]);
 
-/// The shapes of placed views named whole, and where each is. A lock of its
-/// own: nearly every placed view has a shape seen before, so it is taken
-/// shared, apart from the table's.
-struct Shapes {
-    list: Vec<Shape>,
-    index: std::collections::BTreeMap<Shape, u32>,
+#[inline]
+fn hash_shape(s: &Shape) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = u64::from(s.0).wrapping_mul(K);
+    for &w in &s.1 {
+        h = (h.rotate_left(5) ^ u64::from(w)).wrapping_mul(K);
+    }
+    for &w in &s.2 {
+        h = (h.rotate_left(5) ^ u64::from(w)).wrapping_mul(K);
+    }
+    h ^ (h >> 32)
 }
 
-static SHAPE_TABLE: std::sync::RwLock<Shapes> =
-    std::sync::RwLock::new(Shapes { list: Vec::new(), index: std::collections::BTreeMap::new() });
+#[derive(Default)]
+struct ShapeHasher(u64);
+
+impl std::hash::Hasher for ShapeHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let v = u64::from_ne_bytes(c.try_into().unwrap());
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+}
+
+#[derive(Default)]
+struct ShapeHashBuilder;
+
+impl std::hash::BuildHasher for ShapeHashBuilder {
+    type Hasher = ShapeHasher;
+    #[inline]
+    fn build_hasher(&self) -> ShapeHasher {
+        ShapeHasher(0)
+    }
+}
+
+/// The shapes of placed views named whole, and where each is. Append-only and
+/// immutable once assigned, so thread-local direct-mapped caches avoid taking
+/// the shared lock on repeated shapes and descriptor syncs.
+struct Shapes {
+    list: Vec<Shape>,
+    index: Option<std::collections::HashMap<Shape, u32, ShapeHashBuilder>>,
+}
+
+static SHAPE_TABLE: std::sync::RwLock<Shapes> = std::sync::RwLock::new(Shapes { list: Vec::new(), index: None });
+static SHAPE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+const TLS_CACHE_LEN: usize = 128;
+thread_local! {
+    static SHAPE_NUM_CACHE: std::cell::RefCell<Box<[Option<(u64, Shape, u32)>; TLS_CACHE_LEN]>> =
+        std::cell::RefCell::new(Box::new([None; TLS_CACHE_LEN]));
+    static SHAPE_BY_ID_CACHE: std::cell::RefCell<Box<[Option<(u32, Shape)>; TLS_CACHE_LEN]>> =
+        std::cell::RefCell::new(Box::new([None; TLS_CACHE_LEN]));
+}
 
 /// The kind a record's `generation` word says (0: a table entry).
 pub(super) fn kind(generation: u32) -> u32 {
@@ -107,19 +163,46 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
 /// The number of `shape`, a new one if it is not there yet; `None` when the
 /// shapes are full (the view is then a table entry).
 fn shape_number(shape: Shape) -> Option<u32> {
-    if let Some(&at) = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).index.get(&shape) {
-        return Some(at);
+    let h = hash_shape(&shape);
+    let slot = (h as usize) & (TLS_CACHE_LEN - 1);
+    let cached = SHAPE_NUM_CACHE.with(|c| {
+        let arr = c.borrow();
+        match arr[slot] {
+            Some((ch, ref cs, id)) if ch == h && *cs == shape => Some(id),
+            _ => None,
+        }
+    });
+    if let Some(id) = cached {
+        return Some(id);
     }
-    let mut shapes = SHAPE_TABLE.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(&at) = shapes.index.get(&shape) {
-        return Some(at);
-    }
-    if shapes.list.len() >= SHAPES {
-        return None;
-    }
-    let at = shapes.list.len() as u32;
-    shapes.list.push(shape);
-    shapes.index.insert(shape, at);
+    let found = {
+        let shapes = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner());
+        shapes.index.as_ref().and_then(|m| m.get(&shape).copied())
+    };
+    let at = match found {
+        Some(at) => at,
+        None => {
+            let mut shapes = SHAPE_TABLE.write().unwrap_or_else(|e| e.into_inner());
+            let map = shapes
+                .index
+                .get_or_insert_with(|| std::collections::HashMap::with_hasher(ShapeHashBuilder));
+            if let Some(&at) = map.get(&shape) {
+                at
+            } else {
+                if shapes.list.len() >= SHAPES {
+                    return None;
+                }
+                let at = shapes.list.len() as u32;
+                shapes.list.push(shape);
+                shapes.index.as_mut().unwrap().insert(shape, at);
+                SHAPE_COUNT.store(shapes.list.len(), std::sync::atomic::Ordering::Release);
+                at
+            }
+        }
+    };
+    SHAPE_NUM_CACHE.with(|c| {
+        c.borrow_mut()[slot] = Some((h, shape, at));
+    });
     Some(at)
 }
 
@@ -149,8 +232,25 @@ pub(super) fn view_of(i: u32, generation: u32) -> Option<View> {
         PLACED => {
             let payload = payload(i, generation);
             let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-            let shapes = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner());
-            let &(unordered, resource, rest) = shapes.list.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+            let id = (payload >> PLACED_ADDRESS_BITS) as u32;
+            let slot = (id as usize) & (TLS_CACHE_LEN - 1);
+            let shape = SHAPE_BY_ID_CACHE.with(|c| match c.borrow()[slot] {
+                Some((cid, s)) if cid == id => Some(s),
+                _ => None,
+            });
+            let (unordered, resource, rest) = match shape {
+                Some(s) => s,
+                None => {
+                    let s = {
+                        let shapes = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner());
+                        *shapes.list.get(id as usize)?
+                    };
+                    SHAPE_BY_ID_CACHE.with(|c| {
+                        c.borrow_mut()[slot] = Some((id, s));
+                    });
+                    s
+                }
+            };
             let mut desc = [0u32; 16];
             desc[..10].copy_from_slice(&rest[..10]);
             (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
@@ -169,7 +269,7 @@ pub(super) fn current(i: u32, generation: u32) -> bool {
         CONSTANT => true,
         PLACED => {
             let shape = (payload(i, generation) >> PLACED_ADDRESS_BITS) as usize;
-            shape < SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).list.len()
+            shape < SHAPE_COUNT.load(std::sync::atomic::Ordering::Acquire)
         }
         _ => false,
     }
@@ -178,7 +278,7 @@ pub(super) fn current(i: u32, generation: u32) -> bool {
 /// The shapes of placed views kept (for the views line).
 #[cfg(windows)]
 pub(super) fn shapes() -> usize {
-    SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner()).list.len()
+    SHAPE_COUNT.load(std::sync::atomic::Ordering::Acquire)
 }
 
 #[cfg(test)]

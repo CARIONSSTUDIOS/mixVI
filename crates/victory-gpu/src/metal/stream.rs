@@ -16,7 +16,8 @@ pub(crate) enum Kind {
     /// pipeline, resource heap, sampler heap, arguments address, argument
     /// bytes, groups x y z, threads x y z.
     Dispatch = 1,
-    /// Earlier writes are visible to later commands.
+    /// Earlier writes are visible to later commands. An operand of 1 also
+    /// closes the compute encoder and hands off through its fence.
     Barrier = 2,
     /// source buffer, source offset, destination buffer, destination offset, bytes.
     Copy = 3,
@@ -49,7 +50,7 @@ pub(crate) enum Kind {
     Download = 18,
     /// A draw through a geometry pipeline ([`Stream::draw_geometry`]).
     DrawGeometry = 19,
-    /// A texture region into another texture ([`Stream::copy_texture`]).
+    /// A texture region into another texture ([`Stream::copy_texture_region`]).
     CopyTexture = 20,
     /// ExecuteIndirect of one argument ([`Stream::indirect`]).
     Indirect = 21,
@@ -63,97 +64,10 @@ pub(crate) enum Kind {
     ClearUav = 25,
     /// GPU-side rectangle-list vertex expansion for an indirect non-indexed draw.
     ExpandRectsIndirect = 26,
-    /// MSAA resolve from multisampled `src` to single-sampled `dst`.
-    Resolve = 27,
-    /// GPU compute detile from wrapped tiled title memory into private scratch,
-    /// then blit into a private `MTLTexture` (`VICTORY_METAL_GPU_DETILE=1`).
-    DetileUpload = 28,
-    /// Apple MetalFX spatial or temporal upscaling pass (`AGE-18`).
-    MetalfxUpscale = 29,
-    /// Metal 4 `MTLFXFrameInterpolator` pass (`AGE-19`, macOS 26+ with clean fallback).
-    MetalfxInterpolate = 30,
-    /// Hardware ray tracing pass via `MTLAccelerationStructure` (`AGE-21`).
-    RtTrace = 31,
-}
-
-/// Parameters for one [`Kind::MetalfxInterpolate`] command (`AGE-19`).
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct MetalfxInterpolate {
-    pub(crate) color: Handle,
-    pub(crate) prev_color: Handle,
-    pub(crate) depth: Handle,
-    pub(crate) motion: Handle,
-    pub(crate) ui: Handle,
-    pub(crate) output: Handle,
-    pub(crate) motion_scale: [f32; 2],
-    pub(crate) jitter: [f32; 2],
-    pub(crate) delta_time: f32,
-    pub(crate) near_plane: f32,
-    pub(crate) far_plane: f32,
-    pub(crate) fov_deg: f32,
-    pub(crate) aspect_ratio: f32,
-    pub(crate) reset_history: bool,
-    pub(crate) depth_reversed: bool,
-    pub(crate) ui_composited: bool,
-}
-
-/// MetalFX upscaling mode for [`Kind::MetalfxUpscale`].
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum MetalfxMode {
-    Spatial = 0,
-    Temporal = 1,
-}
-
-/// Color processing mode for `MTLFXSpatialScaler`.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum MetalfxColorMode {
-    Perceptual = 0,
-    Linear = 1,
-    Hdr = 2,
-}
-
-/// Parameters for one [`Kind::MetalfxUpscale`] command.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct MetalfxUpscale {
-    pub(crate) mode: MetalfxMode,
-    pub(crate) color: Handle,
-    pub(crate) depth: Handle,
-    pub(crate) motion: Handle,
-    pub(crate) reactive: Handle,
-    pub(crate) exposure: Handle,
-    pub(crate) output: Handle,
-    pub(crate) content_size: [u32; 2],
-    pub(crate) jitter: [f32; 2],
-    pub(crate) motion_scale: [f32; 2],
-    pub(crate) pre_exposure: f32,
-    pub(crate) reset: bool,
-    pub(crate) depth_reversed: bool,
-    pub(crate) auto_exposure: bool,
-    pub(crate) color_mode: MetalfxColorMode,
-    pub(crate) sync_init: bool,
-}
-
-/// Parameters for one [`Kind::DetileUpload`] command.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DetileUpload {
-    pub(crate) src_buf: Handle,
-    pub(crate) src_buf_offset: u64,
-    pub(crate) src_bias: u64,
-    pub(crate) src_len: u64,
-    pub(crate) tex: Handle,
-    pub(crate) dst_row_bytes: u64,
-    pub(crate) dst_image_bytes: u64,
-    pub(crate) info: victory_formats::texture::GpuDetileInfo,
-    pub(crate) mip: u32,
-    pub(crate) slice: u32,
-    pub(crate) origin: [u32; 3],
-    pub(crate) size: [u32; 3],
+    /// Destination buffer and the number of clamped records to read.
+    ProbeClampedMesh = 27,
+    /// Copy the float depth plane between combined and depth-only textures.
+    CopyDepthPlane = 28,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -163,15 +77,6 @@ pub(crate) enum Indirect<'a> {
     Dispatch { pipeline: Handle, threads: [u64; 3], heaps: (Handle, Handle), arguments: &'a [u8] },
     Mesh { threads: [u64; 3] },
     Geometry { sizes: GeometrySizes, indices: Option<GeometryIndices> },
-}
-
-/// Attachment slot inside a recorded `Kind::Pass` command for retroactive
-/// `MTLStoreActionDontCare` patching (`VICTORY_METAL_TBDR_DISCARD=1`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PassAttachmentSlot {
-    Color(u8),
-    Depth,
-    Stencil,
 }
 
 /// A render pass attachment: texture, mip level, array slice, load (0 load,
@@ -348,6 +253,10 @@ impl Stream {
         }
     }
 
+    pub(crate) fn compute_boundary(&mut self) {
+        self.push(Kind::Barrier, &[1]);
+    }
+
     pub(crate) fn copy(&mut self, from: (Handle, u64), to: (Handle, u64), bytes: u64) {
         self.push(Kind::Copy, &[from.0, from.1, to.0, to.1, bytes]);
     }
@@ -402,6 +311,10 @@ impl Stream {
         self.push(Kind::Indirect, &words);
     }
 
+    pub(crate) fn probe_clamped_mesh(&mut self, destination: Handle, records: u32) {
+        self.push(Kind::ProbeClampedMesh, &[destination, u64::from(records)]);
+    }
+
     /// Binds vertex buffers for a pipeline with an input layout: per title
     /// slot, the buffer, offset and stride.
     pub(crate) fn vertex_buffers(&mut self, buffers: &[(u32, Handle, u64, u32)]) {
@@ -418,12 +331,11 @@ impl Stream {
         self.push(Kind::VertexBuffers, &words[..1 + 4 * n]);
     }
 
-    /// Copies `size` texels of `from` (texture, level, slice) at `origin`
-    /// into `to` (texture, level, slice) at `at`; same pixel format.
-    pub(crate) fn copy_texture(&mut self, from: (Handle, u32, u32), origin: [u32; 3], size: [u32; 3], to: (Handle, u32, u32), at: [u32; 3]) {
+    /// Copy between equal formats, or only the float depth plane for a mixed depth pair.
+    pub(crate) fn copy_texture_region(&mut self, from: (Handle, u32, u32), origin: [u32; 3], size: [u32; 3], to: (Handle, u32, u32), at: [u32; 3], depth_plane: bool) {
         let w = |v: u32| u64::from(v);
         self.push(
-            Kind::CopyTexture,
+            if depth_plane { Kind::CopyDepthPlane } else { Kind::CopyTexture },
             &[
                 from.0,
                 w(from.2),
@@ -450,7 +362,7 @@ impl Stream {
 
     /// Begins a render pass on up to 8 colour targets (their clear colours
     /// beside them), a depth and a stencil target; `size` and `samples` (and
-    /// `layers`) matter when it has no target. Returns the header word index.
+    /// `layers`) matter when it has no target.
     pub(crate) fn pass(
         &mut self,
         colors: &[(Attachment, [f32; 4])],
@@ -459,7 +371,7 @@ impl Stream {
         size: (u32, u32),
         samples: u32,
         layers: u32,
-    ) -> usize {
+    ) {
         let mut o = [0u64; 52];
         for (i, (a, c)) in colors.iter().take(8).enumerate() {
             o[5 * i..5 * i + 5].copy_from_slice(&[a.texture, a.place(), a.actions(), pair(c[0], c[1]), pair(c[2], c[3])]);
@@ -471,36 +383,7 @@ impl Stream {
             o[44..48].copy_from_slice(&[a.texture, a.place(), a.actions(), u64::from(clear)]);
         }
         o[48..52].copy_from_slice(&[u64::from(size.0), u64::from(size.1), u64::from(samples), u64::from(layers)]);
-        let word = self.words.len();
         self.push(Kind::Pass, &o);
-        word
-    }
-
-    /// Retroactively updates `slot`'s store action in the recorded `Kind::Pass`
-    /// at `pass_word` from `Store` (0) to `DontCare` (1). Returns true if changed.
-    pub(crate) fn set_pass_store_dont_care(&mut self, pass_word: usize, slot: PassAttachmentSlot) -> bool {
-        let expected_hdr = Kind::Pass as u64 | (53u64 << 16);
-        if self.words.get(pass_word).copied() != Some(expected_hdr) {
-            return false;
-        }
-        let op_off = match slot {
-            PassAttachmentSlot::Color(i) if i < 8 => 5 * usize::from(i) + 2,
-            PassAttachmentSlot::Depth => 42,
-            PassAttachmentSlot::Stencil => 46,
-            _ => return false,
-        };
-        let tex_idx = pass_word + 1 + op_off - 2;
-        let act_idx = pass_word + 1 + op_off;
-        if self.words.get(tex_idx).copied().unwrap_or(0) == 0 {
-            return false;
-        }
-        if let Some(w) = self.words.get_mut(act_idx)
-            && ((*w >> 8) & 0xff) == 0
-        {
-            *w = (*w & !0xff00) | (1u64 << 8);
-            return true;
-        }
-        false
     }
 
     pub(crate) fn end_pass(&mut self) {
@@ -752,139 +635,6 @@ impl Stream {
         self.push(
             Kind::Download,
             &[texture, u64::from(level), u64::from(slice), o[0], o[1], o[2], n[0], n[1], n[2], buffer, offset, row, image],
-        );
-    }
-
-    /// Resolves multisampled `src` (`src_level`, `src_slice`) into single-sampled
-    /// `dst` (`dst_level`, `dst_slice`) using optional `format` (`MTLPixelFormat`,
-    /// 0 to inherit `src`'s format) and `depth` flag (1 for depth resolve).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resolve(
-        &mut self,
-        src: Handle,
-        src_level: u32,
-        src_slice: u32,
-        dst: Handle,
-        dst_level: u32,
-        dst_slice: u32,
-        format: u64,
-        depth: bool,
-    ) {
-        self.push(
-            Kind::Resolve,
-            &[
-                src,
-                u64::from(src_level) | (u64::from(src_slice) << 16),
-                dst,
-                u64::from(dst_level) | (u64::from(dst_slice) << 16),
-                format,
-                u64::from(depth),
-            ],
-        );
-    }
-
-    /// Detiles a subresource (or row band) from wrapped title memory on the GPU
-    /// into a private scratch buffer and blits it into `d.tex`.
-    pub(crate) fn detile_upload(&mut self, d: &DetileUpload) {
-        let pack = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
-        let i = &d.info;
-        self.push(
-            Kind::DetileUpload,
-            &[
-                d.src_buf,
-                d.src_buf_offset,
-                d.src_bias,
-                d.src_len,
-                d.tex,
-                i.slice_size,
-                i.mip_offset,
-                d.dst_row_bytes,
-                d.dst_image_bytes,
-                pack(i.width, i.rows),
-                pack(i.depth, i.row_start),
-                pack(i.first_slice, i.pitch),
-                pack(i.tail_x, i.tail_y),
-                pack(i.x_bits, i.y_bits),
-                pack(i.z_bits, i.meta),
-                pack(d.mip, d.slice),
-                pack(d.origin[0], d.origin[1]),
-                pack(d.origin[2], d.size[0]),
-                pack(d.size[1], d.size[2]),
-            ],
-        );
-    }
-
-    /// Encode an Apple MetalFX spatial or temporal upscaling pass.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn metalfx_upscale(&mut self, d: &MetalfxUpscale) {
-        let flags = u64::from(d.mode as u8)
-            | (u64::from(d.reset) << 8)
-            | (u64::from(d.depth_reversed) << 9)
-            | (u64::from(d.auto_exposure) << 10)
-            | (u64::from(d.color_mode as u8 & 3) << 11)
-            | (u64::from(d.sync_init) << 13);
-        let pack_u32 = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
-        let pack_f32 = |lo: f32, hi: f32| pack_u32(lo.to_bits(), hi.to_bits());
-        self.push(
-            Kind::MetalfxUpscale,
-            &[
-                flags,
-                d.color,
-                d.depth,
-                d.motion,
-                d.reactive,
-                d.exposure,
-                d.output,
-                pack_u32(d.content_size[0], d.content_size[1]),
-                pack_f32(d.jitter[0], d.jitter[1]),
-                pack_f32(d.motion_scale[0], d.motion_scale[1]),
-                u64::from(d.pre_exposure.to_bits()),
-                0,
-            ],
-        );
-    }
-
-    /// Encode a Metal 4 `MTLFXFrameInterpolator` pass (graceful copy fallback on macOS < 26).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn metalfx_interpolate(&mut self, d: &MetalfxInterpolate) {
-        let flags = u64::from(d.reset_history)
-            | (u64::from(d.depth_reversed) << 1)
-            | (u64::from(d.ui_composited) << 2);
-        let pack_f32 = |lo: f32, hi: f32| u64::from(lo.to_bits()) | (u64::from(hi.to_bits()) << 32);
-        self.push(
-            Kind::MetalfxInterpolate,
-            &[
-                flags,
-                d.color,
-                d.prev_color,
-                d.depth,
-                d.motion,
-                d.ui,
-                d.output,
-                pack_f32(d.motion_scale[0], d.motion_scale[1]),
-                pack_f32(d.jitter[0], d.jitter[1]),
-                pack_f32(d.delta_time, d.near_plane),
-                pack_f32(d.far_plane, d.fov_deg),
-                u64::from(d.aspect_ratio.to_bits()),
-                0,
-            ],
-        );
-    }
-
-    /// Encode a hardware ray tracing pass (`Kind::RtTrace`, `AGE-21`).
-    /// `flags`: bit 0 = any-hit (shadow ray), bits 8..15 = instance mask (0 -> 0xFF).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn rt_trace(
-        &mut self,
-        tlas: Handle,
-        rays: (Handle, u64),
-        hits: (Handle, u64),
-        ray_count: u32,
-        flags: u64,
-    ) {
-        self.push(
-            Kind::RtTrace,
-            &[tlas, rays.0, rays.1, hits.0, hits.1, u64::from(ray_count), flags],
         );
     }
 

@@ -236,7 +236,7 @@ pub(super) fn translated(
     let start = (&p, &st, &io, &res);
     if mac.walk
         && host_wave32
-        && let Some(exact) = walk::open(&native, start, mac.whole_wave, lower)
+        && let Some(exact) = walk::open(&native, start, mac.whole_wave, false, lower)
     {
         return Ok(exact);
     }

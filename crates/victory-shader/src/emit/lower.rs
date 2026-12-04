@@ -30,6 +30,10 @@ mod exchange;
 mod f64_cvt;
 mod f64_sum;
 mod fast_math;
+mod gather_trace;
+mod ray_miss_trace;
+mod probe_allocation_trace;
+mod inject_trace;
 mod halves;
 mod host16;
 mod known;
@@ -623,6 +627,8 @@ struct MemoryEntry {
     l1: V,
     /// No host copy holds the page.
     miss: V,
+    /// Whether this page is specially mapped for reads by native Metal.
+    read_only: Option<V>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1838,10 +1844,6 @@ impl<'a> Lower<'a> {
         if p.thread_counts {
             self.launched();
         }
-        // D3D12.X `OMSetSampleMaskX` (0x470): per-draw 2x2 quad dithered LOD sample mask.
-        if self.x.mac.sample_mask_x && self.s.pixel {
-            self.sample_mask_x_prologue();
-        }
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
@@ -2063,89 +2065,6 @@ impl<'a> Lower<'a> {
     fn has_done_export(&self, b: usize) -> bool {
         (0..self.x.p.blocks[b].insts.len())
             .any(|i| self.exports.get(&(b, i)).is_some_and(|e| e.done))
-    }
-
-    /// Pixel shader entry prologue for `Options::sample_mask_x`: reads the
-    /// per-draw 64-bit `OMSetSampleMaskX` (0x470) 2x2 quad sample mask from
-    /// two user-data dwords (`USER_SAMPLE_MASK_X` dwords 0 and 1), tests the
-    /// 16-bit lane for `(floor(SV_Position.x) & 1, floor(SV_Position.y) & 1)`,
-    /// and discards pixels whose 16-bit mask is 0.
-    fn sample_mask_x_prologue(&mut self) {
-        let free_row = self
-            .s
-            .inputs
-            .iter()
-            .filter_map(|e| e.row)
-            .map(|r| r + 1)
-            .max()
-            .unwrap_or(0);
-        let pos_id = match self.s.inputs.iter().position(|e| e.kind == 3) {
-            Some(id) => id,
-            None => {
-                self.s.inputs.push(SigElement {
-                    name: "SV_Position".into(),
-                    index: 0,
-                    kind: 3,
-                    comp: 9,
-                    interp: 4,
-                    row: Some(free_row),
-                    col: 0,
-                    cols: 4,
-                    usage: 0,
-                    half: false,
-                });
-                self.s.inputs.len() - 1
-            }
-        };
-        let e = self.s.entry;
-        let Val::I32(px_bits) = self.load_any_input(pos_id, 0) else {
-            return;
-        };
-        let Val::I32(py_bits) = self.load_any_input(pos_id, 1) else {
-            return;
-        };
-        let px_f = self.s.m.cast(e, Cast::Bitcast, px_bits, self.s.t.f32);
-        let py_f = self.s.m.cast(e, Cast::Bitcast, py_bits, self.s.t.f32);
-        let ix = self.s.m.cast(e, Cast::FpToUi, px_f, self.s.t.i32);
-        let iy = self.s.m.cast(e, Cast::FpToUi, py_f, self.s.t.i32);
-
-        let layout_end = self
-            .x
-            .native
-            .layout
-            .iter()
-            .map(|rp| u32::from(rp.user_data) + rp.sgprs)
-            .max()
-            .unwrap_or(0);
-        let free = layout_end.max(self.s.user_data);
-        let mask_lo = self.user_at(UserData {
-            index: free,
-            slot: 0,
-            root: RootType::Other(super::USER_SAMPLE_MASK_X),
-            dword: 0,
-        });
-        let mask_hi = self.user_at(UserData {
-            index: free + 1,
-            slot: 0,
-            root: RootType::Other(super::USER_SAMPLE_MASK_X),
-            dword: 1,
-        });
-        let zero = self.s.m.i32(0);
-        let one = self.s.m.i32(1);
-        let sixteen = self.s.m.i32(16);
-        let ffff = self.s.m.i32(0xffff);
-        let xb = self.s.m.bin(e, Bin::And, ix, one);
-        let yb = self.s.m.bin(e, Bin::And, iy, one);
-        let x_odd = self.s.m.cmp(e, pred::NE, xb, zero);
-        let y_odd = self.s.m.cmp(e, pred::NE, yb, zero);
-        let word = self.s.m.select(e, y_odd, mask_hi, mask_lo);
-        let shift = self.s.m.select(e, x_odd, sixteen, zero);
-        let shifted = self.s.m.bin(e, Bin::LShr, word, shift);
-        let pmask = self.s.m.bin(e, Bin::And, shifted, ffff);
-        let kill = self.s.m.cmp(e, pred::EQ, pmask, zero);
-        self.s
-            .op(e, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
-        self.has_discard = true;
     }
 
     /// Values of the program's input registers.
@@ -4454,6 +4373,72 @@ impl<'a> Lower<'a> {
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
+        if self.x.mac.shadow_sample_trace {
+            self.trace_shadow_checkpoint(inst, b, i);
+        }
+        if self.x.mac.pppc_trace != super::PppcTrace::Off {
+            self.trace_pppc_checkpoint(inst, b, i);
+        }
+        if self.x.mac.gather_store_trace.is_some() && inst.machine.offset == 0x001c {
+            // One group confirms the trace binding before the first conditional store.
+            if let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) {
+                let zero = self.s.m.i32(0);
+                let first = self.s.m.cmp(self.cur, pred::EQ, group, zero);
+                self.trace_shadow_checkpoint_words(inst, [zero; 5], Some(first));
+            }
+        }
+        if let Some(super::GatherStoreTrace::Second(origin)) = self.x.mac.gather_store_trace {
+            match inst.machine.offset {
+                0x29ac | 0x2a48 | 0x2b0c => self.trace_gather_contribution(origin, inst, b, i),
+                0x2578 | 0x26c8 | 0x2948 => self.trace_gather_base(origin, inst, b, i),
+                0x2588 | 0x2590 | 0x2598 | 0x25a0 | 0x26a0 => self.trace_gather_probe(origin, inst, b, i),
+                0x12c4 | 0x167c | 0x19f4 | 0x145c | 0x154c | 0x1814 | 0x1904 | 0x1b8c | 0x1c7c | 0x1f0c => {
+                    self.trace_gather_selection(origin, inst, b, i);
+                }
+                _ => {}
+            }
+        }
+        match self.x.mac.gather_store_trace {
+            Some(super::GatherStoreTrace::Inject) => self.trace_injection_input(inst, b, i),
+            Some(super::GatherStoreTrace::InjectTiles(residue)) => {
+                self.trace_injection_tile(inst, b, i, residue);
+            }
+            Some(super::GatherStoreTrace::RayMiss) => self.trace_ray_miss(inst, b, i, None),
+            Some(super::GatherStoreTrace::RayMissTaps(residue)) => {
+                self.trace_ray_miss(inst, b, i, Some(residue));
+            }
+            Some(super::GatherStoreTrace::ProbeRequests) => self.trace_probe_requests(inst, b, i),
+            Some(super::GatherStoreTrace::ProbeGridUpdate) => self.trace_probe_grid_update(inst, b, i),
+            Some(super::GatherStoreTrace::ProbeGeometry) => self.trace_probe_geometry(inst, b, i),
+            Some(super::GatherStoreTrace::ProbeMaterial(material)) => {
+                self.trace_probe_material(material, inst, b, i);
+            }
+            Some(super::GatherStoreTrace::PrimaryTraversal(cell)) => {
+                self.trace_primary_probe_ray(cell, inst, b, i, false);
+            }
+            Some(super::GatherStoreTrace::PrimaryAuxiliary(cell)) => {
+                self.trace_primary_probe_ray(cell, inst, b, i, true);
+            }
+            Some(super::GatherStoreTrace::PrimaryWinding(cell)) => {
+                self.trace_primary_probe_ray(cell, inst, b, i, true);
+                if inst.machine.offset == 0x1488 {
+                    self.trace_primary_triangle_gate(cell, inst, b, i, true);
+                }
+            }
+            Some(super::GatherStoreTrace::SpatialFilter(origin)) => {
+                self.trace_spatial_filter_taps(origin, inst, b, i);
+            }
+            Some(super::GatherStoreTrace::ReflectionBudget(origin)) => {
+                self.trace_reflection_budget(origin, inst, b, i);
+            }
+            Some(super::GatherStoreTrace::TemporalHistory(origin)) => {
+                self.trace_temporal_history(origin, inst, b, i);
+            }
+            Some(super::GatherStoreTrace::TaaHistory(origin)) => {
+                self.trace_taa_history(origin, inst, b, i);
+            }
+            _ => {}
+        }
         match r {
             Ok(()) => Ok(()),
             Err(why) if effect => Err(unsupported(offset, why)),
@@ -5723,6 +5708,13 @@ impl<'a> Lower<'a> {
         coherent: bool,
         active: Option<V>,
     ) -> (V, V) {
+        let e = self.memory_access(lo, hi, bytes, write, coherent, active);
+        (e.handle, e.offset)
+    }
+
+    fn memory_access(
+        &mut self, lo: V, hi: V, bytes: u32, write: bool, coherent: bool, active: Option<V>,
+    ) -> MemoryEntry {
         let e = self.memory_entry(lo, hi, write, coherent);
         let c = self.cur;
         // Writes always mark (written or missed pages), reads only misses.
@@ -5737,7 +5729,11 @@ impl<'a> Lower<'a> {
         let missed = self.memory_mark_index(e.entry, e.block, e.l1);
         let first = self.s.m.select(c, e.miss, missed, e.entry);
         let bitmap = self.s.memory_dirty_handle();
-        if write {
+        let feedback_read = !write && (!self.x.mac.metal_bvh_read_feedback_only || self.pages.one_page);
+        if let Some(read_only) = e.read_only.filter(|_| feedback_read) {
+            let feedback = self.s.m.bin(c, Bin::Or, e.miss, read_only);
+            self.mark_metal_read_page(bitmap, lo, hi, feedback, active);
+        } else if write {
             self.mark_memory_bit_if_clear(bitmap, first, marks);
         } else {
             let at = self.begin_guarded(marks);
@@ -5771,7 +5767,7 @@ impl<'a> Lower<'a> {
         if !write && bytes > 4 && self.x.mac.cross_page_reads && !self.pages.one_page {
             self.page_tail(lo, hi, bytes, e.handle, e.offset, active);
         }
-        (e.handle, e.offset)
+        e
     }
 
     /// Bitmap bit for a page-table lookup: `l1` in block 0 when the 256 MiB
@@ -5826,6 +5822,44 @@ impl<'a> Lower<'a> {
         (word, self.s.m.bin(c, Bin::Shl, one, bit))
     }
 
+    /// Reports misses and reads of short-lived Metal mappings by absolute
+    /// page number, including pages in regions with no level-2 block yet.
+    fn mark_metal_read_page(&mut self, bitmap: V, lo: V, hi: V, feedback: V, active: Option<V>) {
+        let c = self.cur;
+        let limit = self.s.m.i32(256);
+        let inside = self.s.m.cmp(c, pred::IULT, hi, limit);
+        let mut guard = self.s.m.bin(c, Bin::And, feedback, inside);
+        if let Some(active) = active {
+            guard = self.s.m.bin(c, Bin::And, guard, active);
+        }
+        let outer = self.begin_guarded(Some(guard));
+        let c = self.cur;
+        let shift = self.s.m.i32(16);
+        let high = self.s.m.bin(c, Bin::Shl, hi, shift);
+        let low = self.s.m.bin(c, Bin::LShr, lo, shift);
+        let page = self.s.m.bin(c, Bin::Or, high, low);
+        let start = self.s.m.i32(super::METAL_READ_FEEDBACK_START);
+        let bit = self.s.m.bin(c, Bin::Add, start, page);
+        self.mark_memory_bit_if_clear(bitmap, bit, None);
+        self.end_guarded(outer, &[]);
+    }
+
+    /// Strip a native Metal page permission before indexing the heap.
+    fn page_view(&mut self, encoded: V, null: V, write: bool) -> (V, Option<V>) {
+        if !self.x.mac.metal_read_feedback {
+            return (encoded, None);
+        }
+        let c = self.cur;
+        let flag = self.s.m.i32(super::METAL_READ_ONLY_PAGE);
+        let index_mask = self.s.m.i32(!super::METAL_READ_ONLY_PAGE);
+        let zero = self.s.m.i32(0);
+        let permission = self.s.m.bin(c, Bin::And, encoded, flag);
+        let read_only = self.s.m.cmp(c, pred::NE, permission, zero);
+        let index = self.s.m.bin(c, Bin::And, encoded, index_mask);
+        let view = if write { self.s.m.select(c, read_only, null, index) } else { index };
+        (view, Some(read_only))
+    }
+
     /// The level-2 page-table index, block, and level-1 index of title
     /// address `(hi:lo)` (`block == 0` when the 256 MiB region has no block).
     fn memory_page(&mut self, lo: V, hi: V) -> (V, V, V) {
@@ -5870,6 +5904,7 @@ impl<'a> Lower<'a> {
             self.as_int(x)
         });
         let null = self.memory_null();
+        let (view, read_only) = self.page_view(view, null, write);
         let miss = self.s.m.cmp(c, pred::EQ, view, null);
         // Views come in pairs: the raw SRV, then the raw UAV of one copy.
         // Globally coherent reads also use the UAV with `IsGloballyCoherent`
@@ -5891,6 +5926,7 @@ impl<'a> Lower<'a> {
             block,
             l1,
             miss,
+            read_only,
         }
     }
 
@@ -7605,7 +7641,13 @@ impl<'a> Lower<'a> {
                 }
                 let (a, bb) = (s(self, 0)?, s(self, 1)?);
                 let r = self.s.m.select(c, cond, bb, a);
-                int(self, r)
+                int(self, r)?;
+                if self.x.mac.shadow_sample_trace && inst.machine.offset == 0x661c {
+                    let keep = self.s.m.cast(self.cur, Cast::ZExt, cond, self.s.t.i32);
+                    let zero = self.s.m.i32(0);
+                    self.trace_shadow_checkpoint_words(inst, [a, bb, keep, r, zero], guard);
+                }
+                Ok(())
             }
             "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32"
             | "v_sub_co_ci_u32" | "v_subrev_co_ci_u32" => {
@@ -7758,6 +7800,29 @@ impl<'a> Lower<'a> {
                 int(self, a)
             }
             "v_readfirstlane_b32" => {
+                if self.lockstep.is_some() && !self.x.native.wave64 {
+                    let exec = inst.read(Reg::S(EXEC)).ok_or("a first-lane EXEC input")?;
+                    let &mask = self
+                        .x
+                        .st
+                        .masks
+                        .get(&exec)
+                        .ok_or("a first-lane EXEC mask")?;
+                    let active = self.boolean(mask, c)?;
+                    let i32t = self.s.t.i32;
+                    let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                    let ballot =
+                        self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[active]);
+                    let bits = self.s.m.extract(c, ballot, 0);
+                    let first = self.unary_bits(c, 32, bits);
+                    let zero = self.s.m.i32(0);
+                    let empty = self.s.m.cmp(c, pred::EQ, bits, zero);
+                    let lane = self.s.m.select(c, empty, zero, first);
+                    let a = s(self, 0)?;
+                    self.s.flags |= flags::WAVE_OPS;
+                    let r = self.read_lane(a, lane);
+                    return int(self, r);
+                }
                 // In halves the host wave's first lane is the console's only
                 // for a value the same in both halves, or where the group is
                 // one host wave; else refused, or with half-local reads the
@@ -9930,8 +9995,16 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 };
             }
+            let gather_output = self.x.mac.gather_store_trace.filter(|trace| coords == 2 && self.used_kind(src)
+                .is_some_and(|used| used.slot == 1 && match trace {
+                    super::GatherStoreTrace::SpatialFilter(_) => used.table_offset_dwords == 72,
+                    _ => matches!(used.table_offset_dwords, 112 | 120),
+                }));
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
+            if let Some(trace) = gather_output {
+                self.trace_gather_store(trace, inst, [cs[0], cs[1]], [vals[0], vals[1], vals[2]]);
+            }
             let mut args = vec![h];
             args.extend(cs);
             args.extend(vals);
@@ -10012,6 +10085,7 @@ impl<'a> Lower<'a> {
         let h = self.handle(site, src, false, props)?;
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
+        let mut shadow_sample = None;
         let r = if sample {
             let ss = self
                 .descriptors
@@ -10268,8 +10342,15 @@ impl<'a> Lower<'a> {
                     } else {
                         "sampleCmpLevelZero.f32"
                     };
-                    self.s
-                        .op(c, name, Attr::ReadOnly, self.s.t.res_ret, op, &args)
+                    let result = self.s.op(c, name, Attr::ReadOnly, self.s.t.res_ret, op, &args);
+                    if self.x.mac.shadow_sample_trace && op == 65 && matches!(kind, 2 | 7)
+                        && let Some(index) = self.s.m.heap_handle_index(h)
+                    {
+                        let slice = if kind == 7 { cs[2] } else { self.s.m.f32(0) };
+                        let value = self.s.m.extract(c, result, dmask.trailing_zeros());
+                        shadow_sample = Some((index, [cs[0], cs[1], slice, reference, value]));
+                    }
+                    result
                 }
                 62 => {
                     let lod = if name == "image_sample_l" {
@@ -10280,14 +10361,24 @@ impl<'a> Lower<'a> {
                     };
                     args.extend(&os);
                     args.push(lod);
-                    self.s.op(
+                    let result = self.s.op(
                         c,
                         "sampleLevel.f32",
                         Attr::ReadOnly,
                         self.s.t.res_ret,
                         62,
                         &args,
-                    )
+                    );
+                    if self.x.mac.shadow_sample_trace
+                        && matches!(inst.machine.offset, 0x6c64 | 0x6cb0 | 0x6dfc | 0x6eec)
+                        && kind == 2
+                        && let Some(index) = self.s.m.heap_handle_index(h)
+                    {
+                        let zero = self.s.m.f32(0);
+                        let value = self.s.m.extract(c, result, dmask.trailing_zeros());
+                        shadow_sample = Some((index, [cs[0], cs[1], zero, lod, value]));
+                    }
+                    result
                 }
                 _ => {
                     if name == "image_gather4" {
@@ -10380,7 +10471,179 @@ impl<'a> Lower<'a> {
         for (k, x) in xs.into_iter().enumerate() {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
+        if let Some((index, values)) = shadow_sample {
+            let words = values.map(|f| self.as_int(f));
+            self.trace_shadow_words(inst.machine.offset, index, words, guard);
+        }
         Ok(())
+    }
+
+    /// Log the adaptive gates and the register values from sampling through
+    /// the final direct term. The adaptive select records its own predicate.
+    fn trace_shadow_checkpoint(&mut self, inst: &Inst, b: usize, i: usize) {
+        let (inputs, result, gate): (&[u8], Option<u8>, Option<u8>) = match (inst.machine.offset, inst.name()) {
+            (0x5a38, "s_and_saveexec_b32") => (&[], None, Some(16)),
+            (0x64c8, "s_and_saveexec_b32") => (&[], None, Some(21)),
+            (0x64b8, "v_cmp_le_f32") => (&[41, 49], None, None),
+            (0x663c, "v_sub_f32") => (&[39, 40], Some(46), None),
+            (0x6648, "v_fmac_f32") => (&[46, 43, 40], Some(40), None),
+            (0x664c, "v_fmac_f32") => (&[41, 43, 58], Some(58), None),
+            (0x71bc, "v_mul_legacy_f32") => (&[50, 40], Some(41), None),
+            (0x71c0, "v_mul_legacy_f32") => (&[47, 58], Some(39), None),
+            (0x71cc, "v_mul_legacy_f32") => (&[41, 32], Some(32), None),
+            (0x7720, "v_add_f32") => (&[31, 32], Some(34), None),
+            (0x774c, "v_cvt_u32_f32") => (&[32], Some(45), None),
+            _ => return,
+        };
+        let zero = self.s.m.i32(0);
+        let mut payload = [zero; 5];
+        let guard = if let Some(input) = gate {
+            let bit = |lower: &mut Self, code| {
+                let val = inst.read(Reg::S(code)).ok_or("missing shadow trace mask")?;
+                let &mask = lower.x.st.masks.get(&val).or_else(|| lower.x.st.other.get(&val))
+                    .ok_or("untracked shadow trace mask")?;
+                lower.boolean(mask, lower.cur)
+            };
+            let (Ok(take), Ok(active)) = (bit(self, input), bit(self, EXEC)) else { return };
+            payload[0] = self.s.m.cast(self.cur, Cast::ZExt, take, self.s.t.i32);
+            Some(active)
+        } else {
+            for (&reg, slot) in inputs.iter().zip(&mut payload) {
+                let Some(value) = inst.read(Reg::V(reg)) else { return };
+                let Ok(word) = self.i32_of(value) else { return };
+                *slot = word;
+            }
+            if let Some(reg) = result {
+                let Some(value) = inst.write(Reg::V(reg)) else { return };
+                let Ok(word) = self.i32_of(value) else { return };
+                payload[inputs.len()] = word;
+            }
+            let Ok(guard) = self.guard(b, i) else { return };
+            guard
+        };
+        self.trace_shadow_checkpoint_words(inst, payload, guard);
+    }
+
+    fn trace_shadow_checkpoint_words(&mut self, inst: &Inst, words: [V; 5], guard: Option<V>) {
+        // The resource index is absent at these sites. The reserved value
+        // separates their raw dwords from a comparison's five floats.
+        let checkpoint = self.s.m.i32(u32::MAX);
+        self.trace_shadow_words(inst.machine.offset, checkpoint, words, guard);
+    }
+
+    fn trace_pppc_checkpoint(&mut self, inst: &Inst, b: usize, i: usize) {
+        use super::PppcTrace::{Mask, Resampling};
+        use Reg::{S, V};
+        let (inputs, result): (&[Reg], Option<Reg>) = match (self.x.mac.pppc_trace, inst.machine.offset, inst.name()) {
+            (Resampling, 0x110e0, "v_min_f32") => (&[V(23), V(24)], None),
+            (Resampling, 0x11198, "v_rcp_f32") => (&[S(2)], None),
+            (Resampling, 0x111a0, "v_mad_f32") => (&[S(3), V(25)], None),
+            (Resampling, 0x111e4, "v_cmp_eq_u32") => (&[V(25)], None),
+            (Resampling, 0x11298, "v_cmpx_ne_u32") => (&[V(23)], None),
+            // Tile receiver header, material classification and main branch.
+            (Mask, 0x0274, "v_readfirstlane_b32") => (&[V(1)], Some(S(89))),
+            (Mask, 0x02ec, "s_and_b32") => (&[S(68)], None),
+            (Mask, 0x1128, "v_and_b32") => (&[V(31)], Some(V(37))),
+            (Mask, 0x1134, "v_mov_b32") => (&[], Some(V(8))),
+            (Mask, 0x1154, "v_and_b32") => (&[V(32)], Some(V(7))),
+            (Mask, 0x11b8, "v_cmpx_ngt_f32") => (&[V(50)], None),
+            (Mask, 0x9148, "v_and_b32") => (&[V(31)], Some(V(49))),
+            (Mask, 0xcd84, "v_mov_b32") => (&[], Some(V(54))),
+            (Mask, 0xd470, "v_cmpx_eq_u32") => (&[V(54)], None),
+            // Output of each main shading path before the partner branch.
+            (Mask, 0x9120, "v_fmac_f32") => (&[S(0), V(25)], Some(V(8))),
+            (Mask, 0xcd70, "v_fmac_f32") => (&[S(2), V(25)], Some(V(8))),
+            (Mask, 0x11070, "v_fmac_f32") => (&[S(0), V(25)], Some(V(8))),
+            (_, 0x225b4, "image_store") => (&[V(4), V(0), V(8), V(9), V(10)], None),
+            (_, 0x22694, "image_store") => (&[V(16), V(0), V(8), V(9), V(10)], None),
+            _ => return,
+        };
+        let zero = self.s.m.i32(0);
+        let mut words = [zero; 5];
+        for (&reg, out) in inputs.iter().zip(&mut words) {
+            let Some(value) = inst.read(reg) else { return };
+            let Ok(word) = self.i32_of(value) else { return };
+            *out = word;
+        }
+        if let Some(reg) = result {
+            let Some(value) = inst.write(reg) else { return };
+            let Ok(word) = self.i32_of(value) else { return };
+            words[inputs.len()] = word;
+        }
+        let Ok(guard) = self.guard(b, i) else { return };
+        self.trace_shadow_checkpoint_words(inst, words, guard);
+    }
+
+    /// One group per grid cell keeps the capture small while retaining all
+    /// lanes of each selected group. One counter orders events within a lane.
+    fn trace_shadow_words(&mut self, site: usize, index: V, words: [V; 5], guard: Option<V>) {
+        use super::{
+            GATHER_STORE_TRACE_RECORDS, GatherStoreTrace, INJECTION_TILE_TRACE_RECORDS,
+            PRIMARY_TRAVERSAL_TRACE_RECORDS, PROBE_MATERIAL_TRACE_RECORDS, REFLECTION_BUDGET_TRACE_RECORDS,
+            SHADOW_SAMPLE_HEADER_BYTES, SHADOW_SAMPLE_RECORD_BYTES, SHADOW_SAMPLE_RECORDS, SHADOW_SAMPLE_UAV,
+            TAA_HISTORY_TRACE_RECORDS, TEMPORAL_HISTORY_TRACE_RECORDS,
+        };
+        let Val::I32(x) = self.compute_id("groupId.i32", 94, 0) else { return };
+        let Val::I32(y) = self.compute_id("groupId.i32", 94, 1) else { return };
+        let c = self.cur;
+        let [one, ten, twenty] = [1, 10, 20].map(|n| self.s.m.i32(n));
+        let gather = self.x.mac.gather_store_trace.is_some();
+        let (selected, thread) = if gather {
+            (guard, None)
+        } else if self.x.mac.pppc_trace != super::PppcTrace::Off {
+            // PPPC dispatches along x. A flat workgroup thread ID distinguishes
+            // all four Metal SIMD groups that share the same tile.
+            (guard, Some(self.relabelled_flat()))
+        } else {
+            let [three, seven] = [3, 7].map(|n| self.s.m.i32(n));
+            let gx = self.s.m.bin(c, Bin::And, x, seven);
+            let gy = self.s.m.bin(c, Bin::And, y, seven);
+            let on_x = self.s.m.cmp(c, pred::EQ, gx, one);
+            let on_y = self.s.m.cmp(c, pred::EQ, gy, three);
+            let selected = self.s.m.bin(c, Bin::And, on_x, on_y);
+            (Some(guard.map_or(selected, |g| self.s.m.bin(c, Bin::And, selected, g))), None)
+        };
+        let outer = self.begin_guarded(selected);
+        let c = self.cur;
+        let h = self.s.root_uav_handle(SHADOW_SAMPLE_UAV, false);
+        let zero = self.s.m.i32(0);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let record = self.atomic_bin_op(c, &[h, zero, zero, iu, iu, one]);
+        let capacity = match self.x.mac.gather_store_trace {
+            Some(GatherStoreTrace::InjectTiles(_)) => INJECTION_TILE_TRACE_RECORDS,
+            Some(GatherStoreTrace::ProbeMaterial(_)) => PROBE_MATERIAL_TRACE_RECORDS,
+            Some(GatherStoreTrace::PrimaryTraversal(_) | GatherStoreTrace::PrimaryAuxiliary(_) | GatherStoreTrace::PrimaryWinding(_)) => PRIMARY_TRAVERSAL_TRACE_RECORDS,
+            Some(GatherStoreTrace::RayMiss | GatherStoreTrace::RayMissTaps(_)) => SHADOW_SAMPLE_RECORDS,
+            Some(GatherStoreTrace::ReflectionBudget(_)) => REFLECTION_BUDGET_TRACE_RECORDS,
+            Some(GatherStoreTrace::TemporalHistory(_)) => TEMPORAL_HISTORY_TRACE_RECORDS,
+            Some(GatherStoreTrace::TaaHistory(_)) => TAA_HISTORY_TRACE_RECORDS,
+            Some(_) => GATHER_STORE_TRACE_RECORDS,
+            None => SHADOW_SAMPLE_RECORDS,
+        };
+        let limit = self.s.m.i32(capacity);
+        let fits = self.s.m.cmp(c, pred::IULT, record, limit);
+        let inner = self.begin_guarded(Some(fits));
+        let c = self.cur;
+        let lane = thread.unwrap_or_else(|| self.lane_index());
+        let y = self.s.m.bin(c, Bin::Shl, y, ten);
+        let lane = self.s.m.bin(c, Bin::Shl, lane, twenty);
+        let xy = self.s.m.bin(c, Bin::Or, x, y);
+        let pixel = self.s.m.bin(c, Bin::Or, xy, lane);
+        let site = self.s.m.i32(site as u32);
+        let [first, second, third, fourth, fifth] = words;
+        let stride = self.s.m.i32(SHADOW_SAMPLE_RECORD_BYTES);
+        let base = self.s.m.bin(c, Bin::Mul, record, stride);
+        let mask = self.s.m.i8(0xF);
+        let align = self.s.m.i32(4);
+        for (offset, words) in [[pixel, site, index, first], [second, third, fourth, fifth]].into_iter().enumerate() {
+            let offset = self.s.m.i32(SHADOW_SAMPLE_HEADER_BYTES + 16 * offset as u32);
+            let at = self.s.m.bin(c, Bin::Add, base, offset);
+            let [a, b, d, e] = words;
+            self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, self.s.t.void, 140,
+                &[h, at, iu, a, b, d, e, mask, align]);
+        }
+        self.end_guarded(inner, &[]);
+        self.end_guarded(outer, &[]);
     }
 
     /// The direction a cube sample's face coordinates stand for: the
@@ -11683,6 +11946,10 @@ impl<'a> Lower<'a> {
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
         }
+        let wave32_masks = self.x.mac.wave32_mask_joins
+            && self.x.native.stage == HwStage::Cs
+            && self.console_lanes
+            && !self.x.native.wave64;
         while let Some((v, b, i)) = self.pending_masks.pop() {
             let phi = &p.blocks[b].phis[i];
             let offset = p.blocks[b].offset;
@@ -11697,9 +11964,17 @@ impl<'a> Lower<'a> {
                 // own bit of the number, as `Atom::Opaque`.
                 let number = self.console_lanes && !self.x.native.wave64 && self.uniform_join(b);
                 let x = match (self.x.st.masks.get(&arg), self.vals.get(&arg)) {
+                    // A tracked mask can depend on further joins. Avoid lowering
+                    // that chain on an edge which no lane can ever take.
+                    _ if wave32_masks && self.never_taken(q, b) => self.s.m.bool(false),
                     (Some(&m), _) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
                     (None, Some(&Val::I32(word))) if number => self.lane_bit(qb, word, None),
                     (None, _) if !self.uniform_join(b) && self.no_mask_lane_on_edge(b, &phi.args, n) => {
+                        self.s.m.bool(false)
+                    }
+                    // The register can hold unrelated scalar data on an
+                    // edge where no lane reads its incoming mask.
+                    (None, _) if wave32_masks && self.dead_on_edge(b, n, phi.reg) => {
                         self.s.m.bool(false)
                     }
                     // A mask nothing else read as one (`Structured::joined`).

@@ -1,0 +1,48 @@
+# MIXVI screenshots
+
+Game captures are stored on KINGSTON at `/Volumes/KINGSTON/MIXVI-local-diagnostics/screenshots/`. Each filename below is a copy of an original game-window capture from a bounded replay. Times start at GameInput initialization.
+
+| Capture | Time | What is visible |
+| --- | ---: | --- |
+| `diner-entrance-control-114021.jpg` | +78 s | Both diners have visible clothing detail. The left diner wears reflective glasses. The entrance is bright behind them. |
+| `diner-entrance-whole-wave-trial-114249.jpg` | +86 s | At the same line of dialogue, the left diner's face and clothing lack detail. The right diner's face is visible. The tested option was whole-wave ordering on the second temporal resolve. |
+| `diner-phone-reflection-budget-121054.jpg` | +93 s | The phone displays its app and account message. Lucia's hands, sleeves and tabletop materials are visible. The HUD shows 2.9 FPS during the diagnostic replay. |
+| `diner-phone-gpu-phase-121808.jpg` | +93 s | The phone is black at the same line of dialogue in the GPU phase replay. The glass, menus and hands remain visible. |
+| `diner-entrance-temporal-history-122738.jpg` | +84 s | The title and both shirts are visible. The left diner's face remains dark. |
+| `diner-lucia-temporal-history-122738.jpg` | +93 s | Lucia's face, curls and hoodie are visible. The wall and window frame have grainy shadows. |
+| `diner-lucia-gpu-blend-123736.jpg` | +93 s | Lucia's face and curls are visible while she orders coffee. A sharply uneven band of shadow remains beside the window. |
+| `diner-lucia-window-capture-124747.jpg` | +88 s | The camera is back on Lucia and the window. The lit column and shadowed wall are visible together. This image triggered the adjacent native captures. |
+| `diner-lucia-taa-guides-125306.jpg` | +87 s | Lucia looks down at her phone by the window. This image triggered the capture of the motion and depth guides and the following frame's history read. |
+| `diner-lucia-taa-taps-130016.jpg` | +90 s | Lucia's hair and the wall beside her have uneven highlights. This image triggered the capture of the five history taps used by temporal anti-aliasing. |
+| `prison-cut-glare-130939.jpg` | +134 s | Glare at the prison cut obscures much of the window view. |
+| `prison-prologue-wall-130939.jpg` | +148 s | The prologue title is visible with the cell wall, bunk, window and Lucia's uniform. |
+| `diner-cull-trace-131802.jpg` | +89 s | Lucia's face, curls and hoodie are visible. The face remains dim beside the bright window. |
+| `prison-shoulder-gaps-cull-trace-131802.jpg` | +148 s | The wall, wired window, bunk and ponytail are visible. Both outer shoulders of the red uniform have large gaps. |
+| `prison-cut-glare-ssd-log-132102.jpg` | +134 s | Glare washes out nearly the entire window and yard during the cut. |
+| `prison-uniform-ssd-log-132102.jpg` | +148 s | The window, wall, ponytail and orange uniform are visible. The shoulders are continuous in this pose. |
+| `prison-downstream-shoulder-gaps-132532.jpg` | +148 s | The room and window are visible while large gaps expose the background through both shoulders. |
+| `prison-shoulder-gaps-interactive-132532.jpg` | +157 s | The movement tutorial is visible and the shoulder gaps persist in direct sunlight. |
+| `prison-cull-skip-trial-132918.jpg` | +148 s | Lucia's uniform and ponytail are visible in a rear cinematic close-up with the experimental scan skip enabled. |
+| `prison-cull-skip-control-133155.jpg` | +148 s | The control shows the uniform and ponytail in a similar cinematic close-up. This moment precedes the playable camera. |
+| `prison-garment-cutscene-133441.jpg` | +130 s | The prologue title is readable, with the visible shoulder intact in the cinematic close-up. |
+| `prison-garment-gameplay-start-133441.jpg` | +146 s | Both shoulders are continuous after player control begins. Lighting on the right sleeve and the cell interior is uneven. |
+| `prison-garment-gameplay-intact-133441.jpg` | +154 s | Both sleeves and the movement tutorial are visible in nearly the same camera view as the earlier capture with gaps. |
+| `prison-gap-watch-ssd-134032.jpg` | +160 s | The tutorial, both shoulders, bunk and window are visible in the SSD-log repeat. |
+| `prison-gap-watch-kingston-134404.jpg` | +169 s | Both shoulders are intact in the KINGSTON-log repeat. The HUD shows 1.2 FPS and lighting remains uneven around the bunk. |
+| `prison-garment-mesh-inputs-135038.jpg` | +143 s | The playable reference shows continuous shoulders and uneven window lighting. This shot triggered the same-draw mesh input capture. |
+| `prison-preskin-missing-135520.jpg` | +172 s | Both shoulders show large openings before the camera turns. The sampled upper-back draw received zero positions. |
+| `prison-preskin-missing-after-turn-135520.jpg` | +178 s | The openings persist after a rightward camera turn. The window and bunks are visible. |
+| `diner-entrance-radicle-control-141705.jpg` | +75 s | The entrance is bright behind the two men, and facial detail is dim. |
+| `diner-entrance-radicle-restored-141950.jpg` | +75 s | The doorway remains overexposed and both faces still have heavy shadow. |
+| `diner-phone-radicle-control-141705.jpg` | +84 s | Lucia holds a dark phone screen by the table. |
+| `diner-window-face-radicle-control-141705.jpg` | +86 s | Lucia's face and most of her hoodie are in deep shadow beside the window. |
+| `diner-window-face-radicle-restored-141950.jpg` | +88 s | Lucia's face, hoodie and window trim are clearly lit. The camera pose differs slightly. |
+| `diner-final-closeup-radicle-control-141705.jpg` | +125 s | Lucia looks down near the end of the diner cut. Part of her hoodie appears dark. |
+| `diner-final-closeup-radicle-restored-141950.jpg` | +131 s | Lucia looks down in the same sequence, and her gray hoodie is visible. |
+| `prison-cell-radicle-control-141705.jpg` | +148 s | The wall, bunks and window frame are visible around Lucia. |
+| `prison-open-walls-radicle-restored-141950.jpg` | +148 s | The view exposes more of the yard and parts of the cell are missing. |
+| `diner-phone-side-radicle-repeat-142248.jpg` | +84 s | The repeat shows the phone interface through reflections at an angle. |
+| `diner-phone-icons-radicle-repeat-142248.jpg` | +86 s | Rows of icons are visible on the phone screen. |
+| `diner-window-face-radicle-repeat-142248.jpg` | +88 s | The warmed shader replay shows Lucia's face and gray hoodie beside the window again. |
+
+The entrance captures show different poses and loading times. The replays used the M4's native Metal backend, Rosetta 2, 1066×600 scene rendering and 1920×1080 MetalFX output. The HUD records the instrumented replay at each capture. See the [lighting measurements](../CONTINUE-WITH-AI.md#indirect-light-across-alternating-output-textures) and [scene timing notes](../CONTINUE-WITH-AI.md#scene-transitions-and-individual-frame-timing).

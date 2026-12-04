@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 use super::screen;
+use super::small;
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -43,9 +44,6 @@ pub(crate) struct Pending {
     made: OnceLock<Option<HostPipeline>>,
     /// The Metal pipeline (`VICTORY_GPU=metal`), made where `made` is.
     metal: OnceLock<Option<super::metal::MetalPipeline>>,
-    /// Lazily built masked-PS variant for `VICTORY_SAMPLE_MASK_X=1` draws
-    /// with non-full `0x470` quad sample masks.
-    masked_metal: OnceLock<Option<super::metal::MetalPipeline>>,
     /// A pass over the screen (see [`screen`]).
     screen: bool,
     /// Its shader named by `VICTORY_SKIP_PIPELINES`, if one is: it has no
@@ -92,7 +90,6 @@ impl Pending {
             taken: AtomicBool::new(false),
             made,
             metal: OnceLock::new(),
-            masked_metal: OnceLock::new(),
             skipped_shader,
             used: AtomicBool::new(false),
         }
@@ -225,6 +222,20 @@ static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 /// Waiting allowed per title frame, over all threads.
 const BUDGET: Duration = Duration::from_millis(500);
 
+/// Tighter per-frame wait budget for non-screen graphics pipelines (mesh,
+/// material, particle, decal) during live gameplay (`frame >= 300`), so bursts
+/// of new combat shaders compile in the background instead of stalling the
+/// frame at 5 fps. Override with `VICTORY_GRAPHICS_BUDGET_MS`.
+fn graphics_budget() -> Duration {
+    static MS: OnceLock<u64> = OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("VICTORY_GRAPHICS_BUDGET_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(25)
+    }))
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -254,40 +265,38 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// within the per-frame budget just like [`ready`].
 pub(crate) fn ready_metal(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeline> {
     let _ = ready(p);
-    p.metal.get()?.as_ref()
+    let result = p.metal.get().and_then(Option::as_ref);
+    if result.is_none() {
+        note_metal_missing(p);
+    }
+    result
 }
 
-/// Lazily builds (on first non-full `0x470` draw) a Metal pipeline variant
-/// whose pixel shader was translated with `Options::sample_mask_x = true`.
-pub(crate) fn ready_metal_masked(p: &Arc<Pending>) -> Option<&super::metal::MetalPipeline> {
-    let base = ready_metal(p)?;
-    if base.compute || !p.shaders.iter().any(|s| s.stage == "pixel") {
-        return Some(base);
+/// Optional evidence for late geometry: distinguish compilation still in
+/// progress from intentional skips and permanent shader/pipeline failures.
+/// Once per pipeline and reason, so a pending pipeline may later log failed.
+fn note_metal_missing(p: &Pending) {
+    use std::collections::HashSet;
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_METAL_PIPELINE_MISS_LOG").is_ok_and(|v| v == "1")) {
+        return;
     }
-    p.masked_metal
-        .get_or_init(|| {
-            let mut masked_shaders = Vec::with_capacity(p.shaders.len());
-            let mut replaced = false;
-            for s in &p.shaders {
-                if s.stage == "pixel" {
-                    let ms = super::shader_with_sample_mask_x(s)?;
-                    masked_shaders.push(ms);
-                    replaced = true;
-                } else {
-                    masked_shaders.push(s.clone());
-                }
-            }
-            if !replaced {
-                return None;
-            }
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                super::metal::MetalPipeline::new(&masked_shaders, p.graphics.as_deref())
-            }))
-            .ok()
-            .flatten()
-        })
-        .as_ref()
-        .or(Some(base))
+    let reason = if p.skipped_shader.is_some() {
+        "intentionally skipped"
+    } else if p.made.get().is_none() {
+        "still compiling after wait budget"
+    } else {
+        "shader translation or Metal pipeline creation failed"
+    };
+    static SEEN: Mutex<Option<HashSet<(String, &'static str)>>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.get_or_insert_with(HashSet::new).insert((p.key.clone(), reason)) {
+        tracing::info!(
+            frame = crate::frame::current(), key = %p.key, shaders = ?p.shaders,
+            reason, queued = waiting(), graphics = p.graphics.is_some(),
+            "metal pipeline unavailable at draw or dispatch"
+        );
+    }
 }
 
 /// Starts making `p` now, without waiting for it.
@@ -347,7 +356,15 @@ fn wait(p: &Pending, frame: u64) {
     if FRAME.swap(frame, Ordering::Relaxed) != frame {
         WAITED_US.store(0, Ordering::Relaxed);
     }
-    let left = BUDGET.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
+    let budget = if p.graphics.is_some() && frame >= 300 {
+        graphics_budget()
+    } else {
+        BUDGET
+    };
+    let left = budget.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
+    if left.is_zero() {
+        return;
+    }
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -404,22 +421,26 @@ static QUEUES: [Queues; 2] = [
     (Mutex::new([VecDeque::new(), VecDeque::new()]), Condvar::new()),
 ];
 
-/// Hands `p` to the workers (half the logical processors, 2 to 8, and
-/// [`screen::WORKERS`] for screen passes), started on first use.
+/// Hands `p` to the workers (on Metal [`small::limits`]: two thirds of the
+/// logical processors, 2 to 12, and two for screen passes, fewer on a Mac under
+/// 32 GB; half the logical processors, 2 to 8, on the D3D12 path), started on
+/// first use.
 fn queue(p: Arc<Pending>, now: bool) {
     static WORKERS: [OnceLock<usize>; 2] = [const { OnceLock::new() }; 2];
     let kind = usize::from(p.screen);
     let workers = *WORKERS[kind].get_or_init(|| {
         let n = if p.screen {
+            let n = if crate::metal::on() { small::limits().screen } else { screen::WORKERS };
             tracing::info!(
-                workers = screen::WORKERS,
+                workers = n,
                 wait_s = screen::budget().map_or(0, |b| b.as_secs()),
                 "screen-pass pipelines have workers and a wait of their own"
             );
-            screen::WORKERS
+            n
+        } else if crate::metal::on() {
+            small::limits().workers
         } else {
-            let max_workers = if crate::metal::on() { 12 } else { 8 };
-            std::thread::available_parallelism().map_or(2, |n| (n.get() * 2 / 3).clamp(2, max_workers))
+            std::thread::available_parallelism().map_or(2, |n| (n.get() * 2 / 3).clamp(2, 8))
         };
         let name = if p.screen { "victory-pipelines-screen" } else { "victory-pipelines" };
         (0..n)
@@ -582,6 +603,7 @@ mod tests {
                 stage,
                 hash: "0123456789abcdef".into(),
                 full_hash: [0; 32],
+                depth_of_field: None,
                 size: 0,
                 container: Mutex::new(Vec::new()),
                 translated: OnceLock::new(),
@@ -608,6 +630,8 @@ mod tests {
             hash: "0123456789abcdef".into(),
             #[cfg(windows)]
             full_hash: [0; 32],
+            #[cfg(windows)]
+            depth_of_field: None,
             size: 0,
             container: Mutex::new(Vec::new()),
             translated: OnceLock::new(),

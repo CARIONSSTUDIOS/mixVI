@@ -717,28 +717,33 @@ fn plane_resources(planes: u32, plane: *const Plane) -> Vec<Vec<This>> {
 #[cfg(windows)]
 fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
     use std::sync::Mutex;
-    /// A resource's width, height and host format.
-    type Shown = (u64, u32, i32);
-    static LAST: Mutex<Option<(u32, Vec<Vec<Shown>>)>> = Mutex::new(None);
-    let sizes: Vec<Vec<Shown>> = found
+    /// A resource's width, height and reported DXGI format.
+    type Dimensions = (u64, u32, i64);
+    static LAST: Mutex<Option<(u32, usize, Vec<Vec<Dimensions>>)>> = Mutex::new(None);
+    let native = crate::metal::on();
+    let sizes: Vec<Vec<Dimensions>> = found
         .iter()
         .map(|plane| {
             plane
                 .iter()
                 .map(|&r| {
+                    if native {
+                        return crate::resource::texture_kind(r)
+                            .map_or((0, 0, -1), |(w, h, f)| (w, h, i64::from(f)));
+                    }
                     crate::resource::host_resource(r).map_or((0, 0, -1), |t| {
                         // SAFETY: a live resource.
                         let d = unsafe { t.GetDesc() };
-                        (d.Width, d.Height, d.Format.0)
+                        (d.Width, d.Height, i64::from(d.Format.0))
                     })
                 })
                 .collect()
         })
         .collect();
-    let now = Some((planes, sizes));
+    let now = Some((planes, shown, sizes));
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if *last != now {
-        let (planes, sizes) = now.as_ref().expect("just set");
+        let (planes, shown, sizes) = now.as_ref().expect("just set");
         tracing::info!(
             frame,
             planes,
@@ -811,6 +816,12 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(windows)]
     let _inside = crate::flights::threads::Inside::enter();
+    #[cfg(windows)]
+    let present_request = if crate::metal::on() {
+        crate::metal::present_trace_threshold().map(|_| std::time::Instant::now())
+    } else {
+        None
+    };
     // What may run before the frame is shown does.
     // shortcut: PresentX does not wait behind work the queue still holds (it
     // shows the frame as far as it ran); the frame line names such work.
@@ -903,7 +914,7 @@ extern "system" fn present(
             .flatten()
             .filter(|&o| Some(o) != plane(shown))
             .and_then(crate::metal::texture::texture);
-        crate::metal::queue::present(frame, size, texture, overlay);
+        crate::metal::queue::present(frame, size, texture, overlay, present_request);
     }
     #[cfg(all(windows, feature = "diagnostics"))]
     if present_target(frame) {

@@ -22,6 +22,16 @@ pub(crate) fn share(value: Option<&str>) -> Option<f32> {
     Some(share.filter(|s: &f32| s.is_finite() && *s > 0.0).unwrap_or(1.0))
 }
 
+/// The share the estimate runs at, and why: [`share`]; or, where the
+/// constant stand-in cannot run (`stand_in`: the native Metal backend,
+/// `VICTORY_GPU=metal`, whose passes need the D3D12 host), any value that
+/// switches the stand-in on (`crate::ambient_set::is_on`) gives the
+/// estimate — the stand-in that does run there — all of it (1). `None`
+/// while neither asks for it.
+pub(crate) fn share_beside_the_constant(value: Option<&str>, stand_in: bool) -> Option<f32> {
+    share(value).or_else(|| (stand_in && crate::ambient_set::is_on(value)).then_some(1.0))
+}
+
 /// `VICTORY_AMBIENT_LEFT=<multiple>`: how much of what the title's resolve
 /// left in the light image counts, as a multiple of the estimate's
 /// luminance there; the written light is the larger of the two. 0 (the
@@ -831,6 +841,42 @@ pub(crate) fn frame_line(
     )
 }
 
+/// The same line as [`frame_line`], for a backend whose cells this side
+/// cannot read (the native Metal backend keeps them in the bridge): `kept`
+/// says the light was kept, `per_frame` the passes recorded.
+pub(crate) fn frame_line_of_counts(
+    share: f32,
+    floor: f32,
+    kept: bool,
+    per_frame: [f64; 4],
+    probe: Option<usize>,
+) -> String {
+    let [keeps, raises, airs, holds] = per_frame;
+    let probe = match probe {
+        Some(step) => format!(
+            "; probe (VICTORY_AMBIENT_PROBE) step {step} of {}: these frames were recorded without {}",
+            PROBE.len(),
+            PROBE[step % PROBE.len()].1
+        ),
+        None => String::new(),
+    };
+    let what = if kept {
+        format!(
+            "its cells are the bridge's, out of this side's reach; no texel gets less than the floor \
+             (VICTORY_AMBIENT_FLOOR={floor}), and texels are written about the share {share} of the estimate"
+        )
+    } else {
+        format!(
+            "nothing kept yet: no dispatch of {} seen, or its image was not found, the title's own light stays",
+            String::from_utf8_lossy(RADIANCE_PROGRAM)
+        )
+    };
+    format!(
+        "ambient estimate (VICTORY_AMBIENT=estimate): {what}; {keeps:.1} keepings, {raises:.1} \
+         raisings, {holds:.1} holds of reflections and {airs:.1} bounds of the air/frame{probe}"
+    )
+}
+
 /// The passes' arithmetic on the CPU, as [`SOURCE`] has it: what the tests
 /// here and the GPU tests of `crate::ambient_estimate` compare with.
 #[cfg(test)]
@@ -1210,6 +1256,29 @@ mod tests {
         }
     }
 
+    /// Where the constant stand-in cannot run (the native Metal backend,
+    /// `VICTORY_GPU=metal`), a plain on value gives the estimate all of it:
+    /// `VICTORY_AMBIENT=1`, the switch the launchers set, keeps shade lit
+    /// there instead of announcing a pass that cannot be made.
+    #[test]
+    fn on_metal_a_plain_on_value_is_the_estimate() {
+        let on = ["1", "on", "true", "yes", "0.6"];
+        let off = [None, Some(""), Some("0"), Some("off"), Some("  "), Some("OFF")];
+        for value in on {
+            assert_eq!(share_beside_the_constant(Some(value), true), Some(1.0), "{value:?}");
+            assert_eq!(share_beside_the_constant(Some(value), false), None, "{value:?}");
+        }
+        for value in off {
+            assert_eq!(share_beside_the_constant(value, true), None, "{value:?}");
+            assert_eq!(share_beside_the_constant(value, false), None, "{value:?}");
+        }
+        // The estimate's own value means the same either way, its share kept.
+        assert_eq!(share_beside_the_constant(Some("estimate"), false), Some(1.0));
+        assert_eq!(share_beside_the_constant(Some("estimate:0.8"), true), Some(0.8));
+        // Something that is neither.
+        assert_eq!(share_beside_the_constant(Some("constant:0.3"), true), Some(1.0));
+    }
+
     /// The air is left alone unless a multiple above 0 is set; then it
     /// scatters no more than that many times the light around: the slow
     /// mean near the eye, what is seen in its direction far away.
@@ -1547,6 +1616,15 @@ mod tests {
         assert!(line.ends_with("; 1.0 keepings, 2.0 raisings, 1.0 holds of reflections and 0.0 bounds of the air/frame"), "{line}");
         let line = frame_line(1.0, 0.3, None, [0.0; 4], None);
         assert!(line.contains("nothing kept yet: no dispatch of CS_CacheScreenSpaceRadiance seen"), "{line}");
+        // The backend that cannot read the cells (metal) says the same, from
+        // the counts.
+        let line = frame_line_of_counts(1.0, 0.1, true, [2.0, 2.0, 0.0, 1.0], None);
+        assert!(line.starts_with("ambient estimate (VICTORY_AMBIENT=estimate): its cells are the bridge's"), "{line}");
+        assert!(line.contains("VICTORY_AMBIENT_FLOOR=0.1"), "{line}");
+        assert!(line.ends_with("; 2.0 keepings, 2.0 raisings, 1.0 holds of reflections and 0.0 bounds of the air/frame"), "{line}");
+        let line = frame_line_of_counts(1.0, 0.1, false, [0.0; 4], Some(2));
+        assert!(line.contains("nothing kept yet: no dispatch of CS_CacheScreenSpaceRadiance seen, or its image was not found"), "{line}");
+        assert!(line.contains("probe (VICTORY_AMBIENT_PROBE) step 2 of 7"), "{line}");
         // With the probe, the line says what the frames above it lacked.
         let line = frame_line(0.5, 0.3, Some(seen), [1.0, 0.0, 0.0, 1.0], Some(5));
         assert!(line.ends_with("bounds of the air/frame; probe (VICTORY_AMBIENT_PROBE) step 5 of 7: these frames were recorded without the raising with its gather (the title's own light image stays)"), "{line}");

@@ -123,6 +123,9 @@ fn lowered_with(
 }
 
 const EARLY: Mac = Mac {
+    shadow_sample_trace: false,
+    pppc_trace: super::PppcTrace::Off,
+    gather_store_trace: None,
     early_depth: true,
     lock_helpers: false,
     lock_keys: false,
@@ -141,6 +144,9 @@ const EARLY: Mac = Mac {
     whole_wave_no_lds: false,
     code_table_loads: false,
     cross_page_reads: false,
+    metal_read_feedback: false,
+    metal_bvh_read_feedback_only: false,
+    wave32_mask_joins: false,
     frame_seconds_at: None,
     uniform_strict: false,
     halves_order: false,
@@ -151,7 +157,6 @@ const EARLY: Mac = Mac {
     no_write_marks: false,
     host_read_marks: false,
     read_marks_verify: false,
-    sample_mask_x: false,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -297,6 +302,9 @@ fn the_early_depth_option_reaches_the_translation() {
 // ---- Lock writers (`Mac::lock_helpers`, `Mac::lock_keys`) ----
 
 const WRITERS: Mac = Mac {
+    shadow_sample_trace: false,
+    pppc_trace: super::PppcTrace::Off,
+    gather_store_trace: None,
     early_depth: false,
     lock_helpers: true,
     lock_keys: true,
@@ -315,6 +323,9 @@ const WRITERS: Mac = Mac {
     whole_wave_no_lds: false,
     code_table_loads: false,
     cross_page_reads: false,
+    metal_read_feedback: false,
+    metal_bvh_read_feedback_only: false,
+    wave32_mask_joins: false,
     frame_seconds_at: None,
     uniform_strict: false,
     halves_order: false,
@@ -325,7 +336,6 @@ const WRITERS: Mac = Mac {
     no_write_marks: false,
     host_read_marks: false,
     read_marks_verify: false,
-    sample_mask_x: false,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a

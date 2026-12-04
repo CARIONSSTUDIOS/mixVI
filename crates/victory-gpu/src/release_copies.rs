@@ -256,6 +256,28 @@ mod imp {
             }
         }
 
+        /// The Mac's memory as installed (`hw.memsize`, bytes); `None` off macOS
+        /// or where it cannot be read. A Mac under 32 GB is a small one, and the
+        /// pipeline backend keeps less in memory there
+        /// (`crate::pipeline::small`).
+        pub(crate) fn physical() -> Option<u64> {
+            #[cfg(target_arch = "x86_64")]
+            {
+                use std::sync::OnceLock;
+                static PHYSICAL: OnceLock<Option<u64>> = OnceLock::new();
+                *PHYSICAL.get_or_init(|| {
+                    if !crate::watch::rosetta() {
+                        return None;
+                    }
+                    value::<u64>(&[CTL_HW, HW_MEMSIZE]).filter(|bytes| *bytes > 0)
+                })
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                None
+            }
+        }
+
         #[cfg(target_arch = "x86_64")]
         fn read() -> Option<Memory> {
             use std::sync::OnceLock;

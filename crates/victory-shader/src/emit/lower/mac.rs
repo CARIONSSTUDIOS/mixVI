@@ -122,6 +122,9 @@ use super::*;
 /// default): the translation is what it was without them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Mac {
+    pub shadow_sample_trace: bool,
+    pub pppc_trace: super::super::PppcTrace,
+    pub gather_store_trace: Option<super::super::GatherStoreTrace>,
     /// Pixel programs that ask for the depth test before the shader get
     /// the early depth-stencil flag (`emit::Options::early_depth`; the
     /// module notes).
@@ -221,6 +224,12 @@ pub(crate) struct Mac {
     /// through that page's copy (`lower::pages`,
     /// `emit::Options::cross_page_reads`; VIctory-macOS #595).
     pub cross_page_reads: bool,
+    /// Native Metal page permissions and read feedback.
+    pub metal_read_feedback: bool,
+    /// Report only BVH node reads when Metal read feedback is enabled.
+    pub metal_bvh_read_feedback_only: bool,
+    /// Discard unused scalar inputs at a wave32 mask join.
+    pub wave32_mask_joins: bool,
     /// The dword at this byte of a table's constant buffer, loaded at a
     /// constant offset, is the host's frame time ([`Lower::frame_seconds`],
     /// `emit::Options::frame_seconds_at`).
@@ -266,9 +275,6 @@ pub(crate) struct Mac {
     /// With [`Mac::host_read_marks`]: those are set in the shader too, from
     /// `VIEW_READS_VERIFY` (`emit::Options::read_marks_verify`).
     pub read_marks_verify: bool,
-    /// Pixel shader prologue discards pixels masked out by `USER_SAMPLE_MASK_X`
-    /// (`emit::Options::sample_mask_x`).
-    pub sample_mask_x: bool,
 }
 
 thread_local! {

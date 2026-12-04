@@ -31,6 +31,8 @@ use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_PEN
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put, text};
 use crate::{HleModule, hle_export};
 
+mod read_cache;
+
 /// The factory interface Grand Theft Auto VI asks for.
 const FACTORY: Guid = Guid::new(
     0x6295_9d11,
@@ -142,7 +144,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name });
+    let read_cache = read_cache::ReadCache::for_source(&name, &file);
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name, read_cache });
     put(out, file)
 }
 
@@ -274,6 +277,7 @@ struct File {
     file: std::fs::File,
     /// As the title named it (diagnostics).
     path: String,
+    read_cache: Option<&'static read_cache::ReadCache>,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -558,17 +562,21 @@ impl Lanes {
         let elapsed = since.elapsed();
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
+            let running: usize = self.lanes.values().map(|l| l.running.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
             tracing::debug!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
+                cache_hits = CACHE_HITS.swap(0, Ordering::Relaxed),
+                cache_misses = CACHE_MISSES.swap(0, Ordering::Relaxed),
                 staging_waits = std::mem::take(&mut self.refused),
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 page_destinations = std::mem::take(&mut self.pages),
                 waiting,
+                running,
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
@@ -1115,6 +1123,19 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
 
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
+static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+
+fn read_file(file: &std::fs::File, offset: u64, out: &mut [u8], done: &mut usize) -> Result<(), HRESULT> {
+    while *done < out.len() {
+        match file.seek_read(&mut out[*done..], offset + *done as u64) {
+            Ok(0) => return Err(END_OF_FILE),
+            Ok(n) => *done += n,
+            Err(error) => return Err(from_win32(&error)),
+        }
+    }
+    Ok(())
+}
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
@@ -1126,22 +1147,52 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let source = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let started = std::time::Instant::now();
     let mut done = 0;
-    let result = loop {
-        if done == out.len() {
-            break Ok(());
+    let cached = source.read_cache.is_some_and(|cache| {
+        let hit = cache.range(request.offset, out.len()).is_some_and(|(file, offset)| {
+            read_file(file, offset, out, &mut done).is_ok()
+        });
+        if hit {
+            CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
+        hit
+    });
+    let result = if cached {
+        Ok(())
+    } else {
+        // A partial SSD read may have written a prefix. Retry the entire request.
+        done = 0;
+        read_file(&source.file, request.offset, out, &mut done)
     };
-    READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let elapsed = started.elapsed();
+    READING.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::time::Duration;
+        static THRESHOLD: OnceLock<Option<Duration>> = OnceLock::new();
+        let threshold = *THRESHOLD.get_or_init(|| {
+            let ms = std::env::var("VICTORY_DSTORAGE_TRACE_READ_MS").ok()?.parse::<u64>().ok()?;
+            (ms != 0).then(|| Duration::from_millis(ms))
+        });
+        if threshold.is_some_and(|threshold| elapsed >= threshold) {
+            tracing::info!(path = %source.path, offset = request.offset, bytes = out.len(), read = done, ok = result.is_ok(), cached,
+                elapsed_ms = format_args!("{:.2}", elapsed.as_secs_f64() * 1e3),
+                "dstorage: slow file read");
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    if result.is_ok() && tracing::enabled!(target: "victory_hle::asset_reads", tracing::Level::TRACE) {
+        static TRACE_FILE: OnceLock<Option<String>> = OnceLock::new();
+        let selected = TRACE_FILE.get_or_init(|| std::env::var("VICTORY_DSTORAGE_TRACE_FILE").ok());
+        if selected.as_ref().is_some_and(|name| name.eq_ignore_ascii_case(&source.path)) {
+            tracing::trace!(target: "victory_hle::asset_reads", path = %source.path,
+                offset = request.offset, bytes = done, cached, "completed archive read");
+        }
+    }
     result
 }
 

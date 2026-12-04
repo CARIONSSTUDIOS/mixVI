@@ -1822,6 +1822,18 @@ fn sweep_due(frame: u64) -> bool {
 /// submitted so far ([`DEFERRED_IDS`]), so no submission in flight can find a
 /// torn pair. Returns how many wraps went and their bytes.
 pub(crate) fn evict_idle(frame: u64, m: &super::Metal, idle: u64, pinned: &std::collections::HashSet<super::Handle>) -> (usize, u64) {
+    static KEEP_POOLED: OnceLock<bool> = OnceLock::new();
+    let keep_pooled = *KEEP_POOLED.get_or_init(|| crate::switch::on("VICTORY_METAL_KEEP_POOLED_RESIDENT"));
+    evict_idle_with_pool_guard(frame, m, idle, pinned, keep_pooled)
+}
+
+fn evict_idle_with_pool_guard(
+    frame: u64,
+    m: &super::Metal,
+    idle: u64,
+    pinned: &std::collections::HashSet<super::Handle>,
+    keep_pooled: bool,
+) -> (usize, u64) {
     if idle == 0 || !unname() {
         return (0, 0);
     }
@@ -1902,7 +1914,7 @@ pub(crate) fn evict_idle(frame: u64, m: &super::Metal, idle: u64, pinned: &std::
     // other view of it: the section leaves the residency set only when no wrap
     // or span left still names it, or those views' pairs and recorded addresses
     // would point at memory the GPU cannot reach.
-    let handles: Vec<super::Handle> = {
+    let mut handles: Vec<super::Handle> = {
         let mut still: std::collections::HashSet<super::Handle> = std::collections::HashSet::new();
         {
             let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -1922,8 +1934,25 @@ pub(crate) fn evict_idle(frame: u64, m: &super::Metal, idle: u64, pinned: &std::
         }
         gone.iter().map(|&(handle, ..)| handle).filter(|h| !still.contains(h)).collect()
     };
-    m.residents(&handles, false);
-    super::budget::taken(&handles);
+    if keep_pooled {
+        handles.sort_unstable();
+        handles.dedup();
+        // Pooled physical sections aren't individually registered with the
+        // budget. Removing such a section through the bridge really removes
+        // its entire MTLHeap, including other live sections. Those sections
+        // cannot restore it through budget::touch because they aren't managed.
+        let requested = handles.len();
+        handles.retain(|&handle| super::budget::is_managed(handle));
+        let kept = requested - handles.len();
+        if kept != 0 {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| tracing::info!(kept, "metal prevented individual pooled buffer removal"));
+        }
+    }
+    if !handles.is_empty() {
+        m.residents(&handles, false);
+        super::budget::taken(&handles);
+    }
     EVICTED.fetch_add(gone.len() as u64, Ordering::Relaxed);
     EVICT_BYTES.fetch_add(bytes, Ordering::Relaxed);
     (gone.len(), bytes)
@@ -2736,6 +2765,61 @@ mod tests {
         unwrap(base, LEN);
         // SAFETY: the title memory is no longer wrapped by this test.
         unsafe { VirtualFree(memory.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_cold_pooled_section_does_not_remove_its_heap() {
+        let _held = counting_tests();
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED a_cold_pooled_section_does_not_remove_its_heap: no Metal bridge");
+            return;
+        };
+        if !crate::watch::rosetta() {
+            println!("SKIPPED a_cold_pooled_section_does_not_remove_its_heap: requires Rosetta mach_vm_remap");
+            return;
+        }
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const PAGE: usize = 1 << 16;
+        let cold = crate::alias::MetalPhysicalHeap::new(PAGE).expect("cold pooled section");
+        let active = crate::alias::MetalPhysicalHeap::new(PAGE).expect("active pooled section");
+        let (cold_handle, cold_offset, cold_gpu) = cold.slice(0);
+        let (active_handle, active_offset, active_gpu) = active.slice(0);
+        if super::super::budget::is_managed(cold_handle) {
+            println!("SKIPPED a_cold_pooled_section_does_not_remove_its_heap: dedicated sections configured");
+            return;
+        }
+        // SAFETY: these views belong to this test, and the sections outlive them.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        assert!(unsafe { cold.alias_view(base, 0, PAGE) });
+        assert!(unsafe { active.alias_view(base + PAGE, 0, PAGE) });
+        wrap_slice(base, PAGE, cold_handle, cold_offset, cold_gpu);
+        wrap_slice(base + PAGE, PAGE, active_handle, active_offset, active_gpu);
+        let owned_at = base + 2 * PAGE;
+        wrap(owned_at, PAGE);
+        let owned_handle = translate(owned_at as u64, PAGE as u64).unwrap().handle;
+        assert!(super::super::budget::is_managed(owned_handle));
+        let pinned = WRAPS.read().unwrap().values().filter_map(|w| {
+            (w.handle != cold_handle && w.handle != owned_handle).then_some(w.handle)
+        }).collect();
+        let before = m.residency();
+        assert!(before.staging_used >= (2 * PAGE) as u64, "the test uses the native shared buffer pool");
+        let frame = crate::frame::current().saturating_add(4);
+        assert_eq!(evict_idle_with_pool_guard(frame, m, 2, &pinned, true), (2, (2 * PAGE) as u64));
+        assert!(WRAPS.read().unwrap()[&base].id.is_none(), "the cold page still becomes unnamed");
+        let after = m.residency();
+        assert_eq!(after.heaps, before.heaps, "unnaming one pooled child keeps its allocation resident");
+        assert!(after.evicted_bytes > before.evicted_bytes, "the independently managed buffer still leaves residency");
+        let mut stream = super::super::Stream::default();
+        stream.fill(active_handle, active_offset as u64, 16, 0x67);
+        let serial = m.submit(&mut stream).expect("sibling section write");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        // SAFETY: the GPU has finished writing to the still-mapped section.
+        assert_eq!(unsafe { (base as *const u8).add(PAGE).read() }, 0x67);
+        assert_eq!(m.errors(), 0);
+        unwrap(base, 3 * PAGE);
+        // SAFETY: nothing may access the test views again.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

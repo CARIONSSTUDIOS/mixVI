@@ -150,7 +150,9 @@ Wine's HID bus delegates gamepads to SDL; building it with `--without-sdl` can l
 
 This ports [VIctory-macOS #466](https://github.com/pragyaangaur/VIctory-macOS/pull/466), whose author tested a wired Xbox 360 adapter (045e:028e) on an M1 Max: buttons, D-pad diagonals, sticks, triggers, rumble and game-menu input. cgaspart also reports a successful test with a wireless Xbox controller using SDL-enabled Wine. PlayStation pads need one more step, below. The launcher's existing `VICTORY_PAD_RUMBLE=0` setting still disables rumble in play.
 
-PlayStation pads (Sony, vendor 054C) need one registry value in the game's Wine prefix as well. For a DualShock 4 or DualSense, Wine's HID bus prefers the raw HID device over SDL's (`is_dualshock4_gamepad` and `is_dualsense_gamepad` in `dlls/winebus.sys`), and the raw device is not a gamepad to XInput, so the pad stays invisible even with SDL. Tell the bus to leave the pad to SDL, with no game running:
+Current MIXVI Wine builds route official DualShock 4 models `054C:05C4` and `054C:09CC` and Sony's `054C:0BA0` wireless adapter through SDL's Xbox-compatible mapping when SDL starts and controller mapping is enabled. Run `./setup.sh` to upgrade both parts of the installed WineBus driver. Raw HID stays available as a fallback, and Wine still honors explicit per-device settings.
+
+On older Wine builds, a DualShock 4 or DualSense can be invisible to XInput when Wine selects raw HID. The manual override can route PlayStation pads through SDL. Apply it with the game closed:
 
 ```sh
 WINEPREFIX=<the game's prefix> target/wine-cx/bin/wine reg add \

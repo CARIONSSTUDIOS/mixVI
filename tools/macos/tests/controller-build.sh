@@ -18,7 +18,7 @@ prepare() {
   local prefix="$fixture/target/wine-cx" obj="$fixture/target/crossover/build"
   local src="$fixture/target/crossover/sources/wine"
   mkdir -p "$src/dlls/win32u" "$obj/include" "$prefix/bin" \
-    "$prefix/lib/wine/x86_64-unix" "$prefix/lib/external/D3DMetal.framework" \
+    "$prefix/lib/wine/x86_64-unix" "$prefix/lib/wine/x86_64-windows" "$prefix/lib/external/D3DMetal.framework" \
     "$fixture/target/deps/lib"
   print '/* victory-macos fallback */' > "$src/dlls/win32u/vulkan.c"
   print 'old configuration' > "$obj/Makefile"
@@ -45,7 +45,7 @@ set -eu
 for target in "$@"; do
   case "$target" in
     -j*) ;;
-    server/wineserver|dlls/ntdll/ntdll.so|dlls/winebus.sys/winebus.so)
+    server/wineserver|dlls/ntdll/ntdll.so|dlls/winebus.sys/winebus.so|dlls/winebus.sys/x86_64-windows/winebus.sys)
       mkdir -p "$(dirname "$target")"
       printf 'rebuilt %s\n' "$target" > "$target" ;;
     *) echo "unexpected full build/install: $target" >&2; exit 1 ;;
@@ -68,6 +68,7 @@ run_build upgrade || { cat "$tmp/upgrade/log"; fail "upgrade failed"; }
 prefix="$tmp/upgrade/target/wine-cx"
 [[ -f $prefix/lib/wine/x86_64-unix/winebus.so ]] || fail "existing Wine did not gain the SDL controller bus"
 [[ "$(< "$prefix/lib/wine/x86_64-unix/winebus.so")" == 'rebuilt dlls/winebus.sys/winebus.so' ]] || fail "wrong controller bus installed"
+[[ "$(< "$prefix/lib/wine/x86_64-windows/winebus.sys")" == 'rebuilt dlls/winebus.sys/x86_64-windows/winebus.sys' ]] || fail "existing Wine did not gain the patched Windows controller driver"
 cmp "$prefix/lib/libSDL2-2.0.0.dylib" "$tmp/upgrade/target/deps/lib/libSDL2-2.0.0.dylib"
 [[ "$(< "$prefix/lib/external/D3DMetal.framework/sentinel")" == 'keep D3DMetal' ]] || fail "D3DMetal changed"
 args="$tmp/upgrade/target/crossover/build/configure.args"
@@ -84,5 +85,6 @@ prefix="$tmp/missing-sdl/target/wine-cx"
 [[ -f $prefix/.victory-patches ]] || fail "failed build removed the previous stamp"
 [[ "$(< "$prefix/.victory-patches")" == previous-install ]] || fail "failed build changed the previous stamp"
 [[ ! -e $prefix/lib/wine/x86_64-unix/winebus.so ]] || fail "failed build installed controller bus"
+[[ ! -e $prefix/lib/wine/x86_64-windows/winebus.sys ]] || fail "failed build installed the Windows controller driver"
 [[ "$(< "$prefix/lib/external/D3DMetal.framework/sentinel")" == 'keep D3DMetal' ]] || fail "failed build changed D3DMetal"
 print 'controller build: 2 checks passed'

@@ -150,12 +150,24 @@ pub(crate) fn injection_tile_trace() -> Option<u32> {
 pub(crate) fn ray_miss_trace_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_METAL_SCENE_PATCH_RAY_MISS_TRACE")
+        cfg!(feature = "diagnostics")
+            && (ray_miss_taps().is_some() || crate::switch::on("VICTORY_METAL_SCENE_PATCH_RAY_MISS_TRACE"))
+    })
+}
+
+pub(crate) fn ray_miss_taps() -> Option<u32> {
+    static RESIDUE: OnceLock<Option<u32>> = OnceLock::new();
+    *RESIDUE.get_or_init(|| {
+        if !cfg!(feature = "diagnostics") {
+            return None;
+        }
+        std::env::var("VICTORY_METAL_SCENE_PATCH_RAY_MISS_TAPS")
+            .ok()?.parse::<u32>().ok().filter(|residue| *residue < 32)
     })
 }
 
 fn gather_store_trace_options(hash: &str) -> Option<(usize, victory_shader::emit::GatherStoreTrace)> {
-    use victory_shader::emit::GatherStoreTrace::{First, Inject, InjectTiles, RayMiss, Second};
+    use victory_shader::emit::GatherStoreTrace::{First, Inject, InjectTiles, RayMiss, RayMissTaps, Second};
     let origin = crate::list::metal::gather_store_trace_origin;
     match hash {
         FINAL_GATHER_0 => Some((0, First(origin()?))),
@@ -163,7 +175,7 @@ fn gather_store_trace_options(hash: &str) -> Option<(usize, victory_shader::emit
         INJECT_PROBE_RADIANCE if injection_trace_on() => {
             Some((2, injection_tile_trace().map_or(Inject, InjectTiles)))
         }
-        RESOLVE_PROBE_RAY_MISS if ray_miss_trace_on() => Some((3, RayMiss)),
+        RESOLVE_PROBE_RAY_MISS if ray_miss_trace_on() => Some((3, ray_miss_taps().map_or(RayMiss, RayMissTaps))),
         _ => None,
     }
 }

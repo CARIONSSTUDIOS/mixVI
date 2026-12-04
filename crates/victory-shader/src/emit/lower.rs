@@ -4402,7 +4402,10 @@ impl<'a> Lower<'a> {
             Some(super::GatherStoreTrace::InjectTiles(residue)) => {
                 self.trace_injection_tile(inst, b, i, residue);
             }
-            Some(super::GatherStoreTrace::RayMiss) => self.trace_ray_miss(inst, b, i),
+            Some(super::GatherStoreTrace::RayMiss) => self.trace_ray_miss(inst, b, i, None),
+            Some(super::GatherStoreTrace::RayMissTaps(residue)) => {
+                self.trace_ray_miss(inst, b, i, Some(residue));
+            }
             _ => {}
         }
         match r {
@@ -10564,7 +10567,7 @@ impl<'a> Lower<'a> {
         let record = self.atomic_bin_op(c, &[h, zero, zero, iu, iu, one]);
         let capacity = match self.x.mac.gather_store_trace {
             Some(GatherStoreTrace::InjectTiles(_)) => INJECTION_TILE_TRACE_RECORDS,
-            Some(GatherStoreTrace::RayMiss) => SHADOW_SAMPLE_RECORDS,
+            Some(GatherStoreTrace::RayMiss | GatherStoreTrace::RayMissTaps(_)) => SHADOW_SAMPLE_RECORDS,
             Some(_) => GATHER_STORE_TRACE_RECORDS,
             None => SHADOW_SAMPLE_RECORDS,
         };

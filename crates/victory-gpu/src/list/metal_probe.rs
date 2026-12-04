@@ -574,7 +574,14 @@ pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static
         2 if crate::pipeline::metal::injection_tile_trace().is_some() => {
             ("probe-inject-tiles", victory_shader::emit::INJECTION_TILE_TRACE_RECORDS)
         }
-        3 => (name, victory_shader::emit::SHADOW_SAMPLE_RECORDS),
+        3 => {
+            let name = if crate::pipeline::metal::ray_miss_taps().is_some() {
+                "probe-ray-miss-taps"
+            } else {
+                name
+            };
+            (name, victory_shader::emit::SHADOW_SAMPLE_RECORDS)
+        }
         _ => (name, victory_shader::emit::GATHER_STORE_TRACE_RECORDS),
     };
     let dump = compute_trace_dump(folder, name, frame, capacity)?;
@@ -1327,7 +1334,9 @@ impl Recording {
         let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { return };
         let Some((address, bytes, stride)) = crate::descriptor::host::view_layout(&view) else { return };
         if (gather_buffer_writers_on() || ray_dispatch_trace_on())
-            && matches!((stage, slot, offset), ("gather-1-inputs", 0, 264 | 280) | ("gather-inject-rays", 1, 32 | 40))
+            && matches!((stage, slot, offset),
+                ("gather-1-inputs", 0, 264 | 280) | ("gather-inject-rays", 1, 32 | 40)
+                | ("ray-miss-identity" | "ray-miss-grid", 0, 400))
             && let Some(end) = address.checked_add(bytes)
         {
             GATHER_BUFFER_RANGES.lock().unwrap_or_else(|e| e.into_inner()).insert((address, end), offset);
@@ -1340,6 +1349,7 @@ impl Recording {
             ("gather-1-inputs", 0, 264 | 280) => 256 << 10,
             ("gather-inject-rays", 0, 56) | ("gather-inject-rays", 1, 32 | 40) => 2 << 20,
             ("ray-dispatch-bin-after", 1, 16) | ("ray-dispatch-miss-before", 1, 88) => 4 << 20,
+            ("ray-miss-identity", 0, 64 | 392 | 400) | ("ray-miss-grid", 0, 400) => 2 << 20,
             (stage, 1, _) if stage.starts_with("ray-dispatch-") => 2 << 20,
             (stage, 1, 16) if stage.starts_with("gather-prefilter-") => 256 << 10,
             _ => 128 << 10,
@@ -1382,6 +1392,36 @@ impl Recording {
             }
             (RootType::Descriptor, Root::View(address)) => Some((*address, None)),
             _ => None,
+        }
+    }
+
+    fn probe_ray_grid_writes(&mut self, pipeline: &MetalPipeline) {
+        let frame = crate::frame::current();
+        if !gather_buffer_writers_on() || !trace_scene_gather(frame) || !gather_atlas_frame(frame) {
+            return;
+        }
+        let Some(folder) = post_folder() else { return };
+        let Some((shader, _)) = pipeline.stages.first() else { return };
+        let Some(translated) = shader.translated() else { return };
+        let grids = {
+            let ranges = GATHER_BUFFER_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+            ranges.iter().filter_map(|(&range, &word)| (word == 400).then_some(range))
+                .collect::<Vec<_>>()
+        };
+        for (start, end) in grids {
+            let overlaps = translated.used.iter().filter(|used| used.kind == ResourceType::Uav)
+                .filter_map(|used| self.compute_buffer_binding(used))
+                .any(|(address, bytes)| address < end && start < address.saturating_add(bytes.unwrap_or(1)));
+            if !overlaps {
+                continue;
+            }
+            static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+            let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let len = (end - start).min(2 << 20);
+            let name = format!("ray-miss-grid-write-{}-seq{seq}-frame{frame}.bin", shader.hash);
+            if self.probe_buffer_snapshot(start, len, folder.join(name)) {
+                tracing::info!(frame, %shader.hash, address = start, len, seq, "metal ray miss grid candidate writer");
+            }
         }
     }
 
@@ -1450,8 +1490,20 @@ impl Recording {
         for &word in words {
             self.probe_light_buffer(frame, &label, (1, word));
         }
-        if stage == "miss" && before && ray_miss_trace_on() {
-            self.probe_post_constants(frame, "ray-miss-flags", 1, (1, 144));
+        if stage == "miss" && before {
+            if ray_miss_trace_on() {
+                self.probe_post_constants(frame, "ray-miss-flags", 1, (1, 144));
+            }
+            if crate::pipeline::metal::ray_miss_taps().is_some() {
+                for word in [64, 392, 400] {
+                    self.probe_light_buffer(frame, "ray-miss-identity", (0, word));
+                }
+                if frame.is_multiple_of(32) {
+                    self.probe_gather_atlas_input(frame, "ray-miss-id", "before", (0, 760));
+                }
+            } else if gather_buffer_writers_on() {
+                self.probe_light_buffer(frame, "ray-miss-grid", (0, 400));
+            }
         }
     }
 
@@ -1649,6 +1701,7 @@ impl Recording {
         groups: Option<[u32; 3]>,
     ) {
         self.probe_ray_dispatch_buffers(pipeline, false, groups);
+        self.probe_ray_grid_writes(pipeline);
         self.probe_gather_buffer_stage(pipeline, "after");
         self.probe_packed_clothing_cull_records(pipeline, "after", groups);
         self.probe_scene_light_producer(pipeline, false);

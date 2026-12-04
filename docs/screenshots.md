@@ -57,3 +57,14 @@ The original frames are in `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut
 | `window-086.jpg` | +86 s | The wall beside Lucia is nearly black while her face and the phone reflect bright light. |
 | `window-090.jpg` | +90 s | The waitress lacks facial detail and the tabletop shows harsh highlights. |
 | `window-131.jpg` | +131 s | The prologue title appears while the view is open to the yard. |
+
+### Main storage worker comparison
+
+Original frames are in the following replay directories under `/Volumes/KINGSTON/MIXVI-local-diagnostics/`.
+
+| Capture | Time | What is visible |
+| --- | ---: | --- |
+| `prison-cut-current-archive-set-20261204-145100-525543-pppc-control-interior-lifecycle-storage-10/0/window-131.jpg` | +131 s | The window frame, wall and bunk are already visible. |
+| `prison-cut-current-archive-set-20261204-145416-997582-pppc-control-interior-lifecycle-storage-6/0/window-134.jpg` | +134 s | The prologue title is visible with the yard showing through the missing walls. |
+| `prison-cut-current-archive-set-20261204-145738-826133-pppc-control-interior-lifecycle-storage-8/0/window-143.jpg` | +143 s | The yard is still exposed through the missing walls. |
+| `prison-cut-current-archive-set-20261204-145738-826133-pppc-control-interior-lifecycle-storage-8/0/window-155.jpg` | +155 s | The wall, bunk and window frame are in view. |

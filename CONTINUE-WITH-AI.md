@@ -1390,11 +1390,25 @@ The 170-second replay with the Radicle shaders enabled reached the prologue at +
 
 The diner also reproduced the wrong wardrobe at +75 s, a black wall in the close-up at +86 s, and a featureless waitress at +90 s. The runtime logged 3,216 shader-cache hits and zero misses. Its longest gap between the title's present requests at the cut was 1,438 ms, with 359 ms then spent delivering that request. Twenty-seven successful reads of at least 100 ms overlapped the request gap. That overlap alone does not identify what blocked the title. Peak sampled Metal allocation was 11,410 MiB, system swap reached 4,279 MiB, and the GPU error counter stayed zero. Both freeze guards, 600p scene rendering and 1080p MetalFX stayed enabled. The user rejected this result for late textures and stutter. Use the original visual control and the existing memory settings as the comparison. [Replay images](docs/screenshots.md#prison-request-timing-replay)
 
+### Storage concurrency on `main`
+
+The worker-count comparison reuses one executable, one bridge, one existing range-cache configuration and the original visual control. All runs use the same memory settings, both freeze guards and 600p-to-1080p MetalFX under Rosetta 2. A single bounded replay per worker count measures scene-dependent behavior. The p95 figure below is the median of the reported per-interval p95 present gaps from +125 through +169.9 s.
+
+| DirectStorage workers | Slot 2047 starts requesting | Slot 2047 active | Prison median FPS | Prison present p95 | Longest prison present gap | Peak sampled Metal allocation |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | +113.38 s | +118.96 s | 6.70 | 403 ms | 1,521 ms | 11,813 MiB |
+| 6 | +118.37 s | +137.51 s | 7.68 | 263 ms | 761 ms | 11,506 MiB |
+| 8 | +123.68 s | +144.64 s | 7.12 | 304 ms | 958 ms | 11,804 MiB |
+
+The ten-worker control showed the prison wall and bunks in the first close-up. Lucia's uniform was briefly dark and recovered later. With six workers, the +134 s prologue capture still showed the yard around the missing walls. The wall and bunk were visible by +143 s. The final three references in the six-worker run spent roughly 12–13 s in streaming record state 3. The final acknowledgments arrived at about +137.11 s. In the ten-worker control, all 19 later references were acknowledged within roughly 1.6 s of the first sample of that stage. The narrower worker pool recorded shorter present gaps in the prison window and took longer to finish the interior. Both runs had 3,216 shader-cache hits, zero translation misses and zero GPU errors.
+
+The eight-worker replay also showed the open yard around the missing cell at +134 and +143 s. The wall and bunk were visible at +155 s. Diner median FPS rose from 6.51 in the control to 9.56 with eight workers. In the prison window, the median DirectStorage queue depth was 7 with ten workers, 470 with six and 1,099 with eight. The eight-worker run logged 3,217 shader-cache hits, zero translation misses and zero GPU errors. Keep ten workers for ordinary play. Separate the title's request, worker start, file completion and status publication in subsequent traces. The largest cut gaps still overlap many pending asset requests. [Comparison images](docs/screenshots.md#main-storage-worker-comparison)
+
 ### MacBox GDK
 
 [MacBox GDK PR #53](https://github.com/0xjohnnydev/macbox-gdk/pull/53) fixes a zero acceleration-structure address in the descriptor read by a ray shader. MIXVI already passes the title address under `VICTORY_METAL_BVH_ROOT_VIEWS=1` and maps the extent recorded in the screen-probe tree under `VICTORY_METAL_NAME_BVH_ROOT_PAGES=1`. Both switches were enabled in the comparison profile. The control logged nonzero tree addresses and extents at the diner. The current dark areas therefore need evidence beyond the zero-address case that PR #53 fixes.
 
-[MacBox GDK PR #34](https://github.com/0xjohnnydev/macbox-gdk/pull/34) added native Metal MSAA resolves in [commit `cb5a0930`](https://github.com/0xjohnnydev/macbox-gdk/commit/cb5a0930ca71cd3a53e8059cf5a0df04987a765a). The corresponding MIXVI native command is a stub. Check for calls in the affected scenes before porting the bridge change.
+[MacBox GDK PR #34](https://github.com/0xjohnnydev/macbox-gdk/pull/34) added native Metal MSAA resolves in [commit `cb5a0930`](https://github.com/0xjohnnydev/macbox-gdk/commit/cb5a0930ca71cd3a53e8059cf5a0df04987a765a). The corresponding MIXVI native command is a stub. A local resolve-call probe emitted no calls in the 170-second failed render repeat. Check other affected scenes before porting the bridge change.
 
 ## Private GitHub checkpoint
 

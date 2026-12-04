@@ -44,6 +44,8 @@ Two diner replays found similar depth and base color alongside a threefold diffe
 
 The M4 profile reaches the diner and prison scenes through native Metal under Rosetta 2. The diner cast and props have rendered in recorded replays. Facial detail, the phone, prison geometry, and frame pacing have varied across runs. The opening remains under verification. [Handoff and measurements](CONTINUE-WITH-AI.md) · [Screenshot index](docs/screenshots.md)
 
+On `main`, six and eight DirectStorage workers reduced the worst measured stall around the prison cut, with walls and bunks appearing later in both trials. The ten-worker profile remains the control for the next streaming fix. [Storage comparison](CONTINUE-WITH-AI.md#storage-concurrency-on-main)
+
 ## Run the measured MIXVI profile
 
 Use this checkout's launcher for both steps after setting up Wine and the native Metal bridge. Wine hosts the x86-64 game and runtime under Rosetta 2. MIXVI submits graphics directly to Metal with `VICTORY_GPU=metal` and uses Apple's Metal IR Converter for shaders. The profile renders the Series S scene at 1066×600 and presents it at 1920×1080 with MetalFX. It enables the tested lighting, material streaming and controller settings. The launcher accepts individual environment overrides.

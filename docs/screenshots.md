@@ -88,3 +88,5 @@ Original frames are in `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-cur
 | `window-143.jpg` | +143 s | The room and bunks are visible. Large gaps in the uniform expose the yard beside both shoulders. |
 | `window-172.jpg` | +172 s | The large shoulder openings are still present before the camera turns. |
 | `window-178.jpg` | +178 s | The uniform still has openings after the camera turns toward the bunk. |
+
+The producer readback replay used `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-152150-376573-pppc-control-storage-10/0`. `window-172.jpg` shows continuous shoulders beside the prison window. `window-178.jpg` shows both sleeves after the turn toward the bunk.

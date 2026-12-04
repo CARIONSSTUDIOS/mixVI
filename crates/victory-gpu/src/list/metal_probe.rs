@@ -1518,6 +1518,86 @@ impl Recording {
         }
     }
 
+    fn probe_compute_buffer_bindings(&mut self, pipeline: &MetalPipeline, groups: Option<[u32; 3]>) {
+        static FILTER: OnceLock<(Option<u64>, BTreeSet<String>)> = OnceLock::new();
+        let (extent, shaders) = FILTER.get_or_init(|| {
+            let extent = std::env::var("VICTORY_METAL_TRACE_COMPUTE_BUFFER_BYTES").ok()
+                .and_then(|value| value.parse().ok());
+            let hashes = std::env::var("VICTORY_METAL_TRACE_COMPUTE_BUFFER_SHADERS").unwrap_or_default();
+            let shaders = hashes.split(',').map(str::trim).filter(|hash| !hash.is_empty())
+                .map(str::to_owned).collect();
+            (extent, shaders)
+        });
+        let frame = crate::frame::current();
+        if (extent.is_none() && shaders.is_empty()) || !trace_clothing_geometry(frame) {
+            return;
+        }
+        let Some((shader, _)) = pipeline.stages.first() else { return };
+        let Some(translated) = shader.translated() else { return };
+        let selected = shaders.contains(&shader.hash);
+        if selected {
+            tracing::info!(frame, hash = %shader.hash, ?groups, "metal selected compute buffer dispatch");
+            self.probe_preskin_work(frame, &shader.hash, groups, &translated.used);
+        }
+        for used in translated.used.iter().filter(|used| {
+            used.kind == ResourceType::Uav || (selected && used.kind == ResourceType::Srv)
+        }) {
+            let Some((address, bytes)) = self.compute_buffer_binding(used) else { continue };
+            if selected || bytes.is_some_and(|bytes| Some(bytes) == *extent) {
+                tracing::info!(frame, hash = %shader.hash, ?groups, kind = ?used.kind,
+                    slot = used.slot, word = used.table_offset_dwords, address, ?bytes,
+                    "metal reflected compute buffer binding");
+            }
+        }
+    }
+
+    fn probe_preskin_work(&mut self, frame: u64, hash: &str, groups: Option<[u32; 3]>, used: &[UsedResource]) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PRESKIN_WORK")) {
+            return;
+        }
+        let Some(Root::Table(table)) = self.roots[1].get(1) else { return };
+        let Some(view) = crate::descriptor::view(table + 64 * 4) else { return };
+        let crate::descriptor::View::Constant(address, size) = *view else { return };
+        // The standard skinning variants read their output selector and
+        // vertex count at bytes 52 and 56 of this control buffer.
+        if size < 72 {
+            return;
+        }
+        let mut bytes = [0; 24];
+        if !crate::host::read_into(address.saturating_add(48) as *const u8, &mut bytes) {
+            return;
+        }
+        let words: [u32; 6] = std::array::from_fn(|i| {
+            u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+        });
+        let output_offset = (words[1] & 0x00ff_ffff) << 4;
+        tracing::info!(frame, hash, ?groups, output_offset, ?words, "metal sampled pre-skin work constants");
+
+        static VERTICES: OnceLock<Option<u32>> = OnceLock::new();
+        let vertices = VERTICES.get_or_init(|| std::env::var("VICTORY_METAL_PROBE_PRESKIN_VERTICES")
+            .ok().and_then(|value| value.parse().ok()).filter(|count| (1..=4096).contains(count)));
+        // The packed-vertex skinning variant selects its 12-byte position
+        // stream in the 50 MiB pool with this combination of format bits.
+        if hash != "512416d975ace48b" || *vertices != Some(words[2]) || words[1] & 0x2300_0000 != 0x2100_0000 {
+            return;
+        }
+        let Some(folder) = post_folder() else { return };
+        let Some(binding) = used.iter().find(|binding| binding.kind == ResourceType::Uav
+            && binding.slot == 0 && binding.table_offset_dwords == 200) else { return };
+        let Some((base, Some(size))) = self.compute_buffer_binding(binding) else { return };
+        let bytes = 32 + 12 * u64::from(words[2]);
+        let offset = u64::from(output_offset);
+        if offset + bytes > size {
+            return;
+        }
+        let Some(address) = base.checked_add(offset) else { return };
+        let capture = format!("preskin-producer-frame{frame}-pool{base}-offset{offset}");
+        let captured = self.probe_buffer_snapshot(address, bytes, folder.join(format!("{capture}-output.bin")));
+        self.probe_gpu_compute_constants((1, 64), 0, 72, folder.join(format!("{capture}-constants.bin")));
+        tracing::info!(frame, hash, base, offset, bytes, captured, "metal pre-skin producer output sample");
+    }
+
     fn probe_watched_ray_buffer_writes(&mut self, pipeline: &MetalPipeline) {
         let frame = crate::frame::current();
         if !gather_buffer_writers_on() || !trace_scene_gather(frame) || !gather_atlas_frame(frame) {
@@ -2066,6 +2146,7 @@ impl Recording {
         groups: Option<[u32; 3]>,
     ) {
         self.probe_ray_dispatch_buffers(pipeline, false, groups);
+        self.probe_compute_buffer_bindings(pipeline, groups);
         self.probe_watched_ray_buffer_writes(pipeline);
         self.probe_allocation_buffers(pipeline, false);
         self.probe_geometry_buffers(pipeline, false);

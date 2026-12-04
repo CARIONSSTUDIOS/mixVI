@@ -154,3 +154,5 @@ The corrected warm replay is `prison-cut-current-levels-20261204-174351-839233-p
 ### Flashback memory stall
 
 In `/Volumes/KINGSTON/MIXVI-local-diagnostics/personal-play-20261204-175226`, `freeze-window.jpg` shows the flashback aim prompt during repeated Metal out-of-memory errors. The process sample and game log are in the same directory.
+
+In `prison-cut-current-levels-20261204-185106-053353-pppc-control-storage-10-story-binding-span-trim/0`, `window-620.jpg` and `window-630.jpg` show the bank interior before Metal reported out of memory. `window-680.jpg` shows the 999.9 ms HUD reading immediately before the watcher stopped the test. `robbery-native-material-color.png` shows four native material passes at frame 4444, before final lighting and MetalFX. These are local captures, not repository files.

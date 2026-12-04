@@ -1004,6 +1004,8 @@ pub struct Options {
     pub gather_store_trace: Option<GatherStoreTrace>,
     /// Keep empty PPPC waves present for the depth-range exchange on Metal.
     pub pppc_wave64: bool,
+    /// Resolve scalar copies and restored SGPRs when opening PPPC EXEC skips.
+    pub pppc_scalar_origins: bool,
     /// The dword at this byte of a constant buffer in a descriptor table,
     /// read by a scalar buffer load at a constant offset, is the host's
     /// frame time instead: user data [`USER_FRAME_SECONDS`]

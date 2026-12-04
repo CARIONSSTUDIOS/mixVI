@@ -119,10 +119,105 @@ fn far_jump_to_end(p: &Program, b: usize) -> bool {
         })
 }
 
+/// Resolves scalar `Value` copies (`s_mov_b32` / `s_mov_b64`, SGPR spill
+/// restores from `restored`, and uniform `Phi`s) to a canonical defining
+/// `Value`, so `skip` recognizes a scalar saved before a skipped region and
+/// restored inside it via copies, VGPR spill/restore, or trivial phis.
+fn scalar_origins(p: &Program, restored: &crate::structure::Map<Value, Value>) -> Vec<Value> {
+    enum Def {
+        Copy(Value),
+        Phi(Vec<Value>),
+        Other,
+    }
+    let mut max_v = 0usize;
+    for b in &p.blocks {
+        for phi in &b.phis {
+            max_v = max_v.max(phi.value.0 as usize + 1);
+        }
+        for i in &b.insts {
+            for &(_, v) in &i.writes {
+                max_v = max_v.max(v.0 as usize + 1);
+            }
+        }
+    }
+    for &(_, v) in &p.inputs {
+        max_v = max_v.max(v.0 as usize + 1);
+    }
+    let mut defs: Vec<Def> = (0..max_v).map(|_| Def::Other).collect();
+    for b in &p.blocks {
+        for phi in &b.phis {
+            if !matches!(phi.reg, Reg::V(_)) {
+                defs[phi.value.0 as usize] = Def::Phi(phi.args.clone());
+            }
+        }
+        for i in &b.insts {
+            match i.name() {
+                "s_mov_b32" if i.writes.len() == 1 && i.reads.len() == 1 => {
+                    defs[i.writes[0].1.0 as usize] = Def::Copy(i.reads[0].1);
+                }
+                "s_mov_b64" if i.writes.len() == 2 && i.reads.len() == 2 => {
+                    defs[i.writes[0].1.0 as usize] = Def::Copy(i.reads[0].1);
+                    defs[i.writes[1].1.0 as usize] = Def::Copy(i.reads[1].1);
+                }
+                _ => {}
+            }
+        }
+    }
+    for (&dst, &src) in restored {
+        if (dst.0 as usize) < max_v {
+            defs[dst.0 as usize] = Def::Copy(src);
+        }
+    }
+    // Fixed-point propagation: start each value as its own origin, then replace
+    // copies and phis whose non-self inputs all share one origin.
+    let mut orig: Vec<Value> = (0..max_v).map(|i| Value(i as u32)).collect();
+    for _ in 0..16 {
+        let mut changed = false;
+        for id in 0..max_v {
+            let next = match &defs[id] {
+                Def::Copy(src) => orig.get(src.0 as usize).copied().unwrap_or(*src),
+                Def::Phi(args) => {
+                    let cur = orig[id];
+                    let mut common: Option<Value> = None;
+                    let mut ok = true;
+                    for a in args {
+                        let oa = orig.get(a.0 as usize).copied().unwrap_or(*a);
+                        if oa == cur || oa == Value(id as u32) {
+                            continue;
+                        }
+                        match common {
+                            None => common = Some(oa),
+                            Some(c) if c == oa => {}
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        common.unwrap_or(cur)
+                    } else {
+                        cur
+                    }
+                }
+                Def::Other => orig[id],
+            };
+            if next != orig[id] {
+                orig[id] = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    orig
+}
+
 /// The skip block `b` ends in, if it is one that can be left out (the
 /// module notes): where the code goes on, the region, and the region's join
 /// (none for an early-out).
-fn skip(p: &Program, b: usize) -> Option<(usize, Vec<bool>, Option<usize>)> {
+fn skip(p: &Program, b: usize, origins: &[Value]) -> Option<(usize, Vec<bool>, Option<usize>)> {
     let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
         return None;
     };
@@ -162,8 +257,10 @@ fn skip(p: &Program, b: usize) -> Option<(usize, Vec<bool>, Option<usize>)> {
     if (0..inside.len()).any(|x| inside[x] && side(x)) {
         return None;
     }
-    // The join merges no scalar the region changed.
+    // The join merges no scalar the region changed (following `s_mov` copies
+    // and trivial phis via `origins`).
     let join = &p.blocks[j];
+    let canon = |v: Value| origins.get(v.0 as usize).copied().unwrap_or(v);
     for phi in &join.phis {
         let scalar = match phi.reg {
             Reg::S(c) => c != EXEC && c != EXEC + 1,
@@ -174,8 +271,8 @@ fn skip(p: &Program, b: usize) -> Option<(usize, Vec<bool>, Option<usize>)> {
             continue;
         }
         let args = || join.preds.iter().zip(&phi.args);
-        let before: Vec<Value> = args().filter(|a| *a.0 == b).map(|a| *a.1).collect();
-        if args().any(|(q, a)| inside[*q] && !before.contains(a)) {
+        let before: Vec<Value> = args().filter(|a| *a.0 == b).map(|a| canon(*a.1)).collect();
+        if args().any(|(q, a)| inside[*q] && !before.contains(&canon(*a))) {
             return None;
         }
     }
@@ -185,12 +282,24 @@ fn skip(p: &Program, b: usize) -> Option<(usize, Vec<bool>, Option<usize>)> {
 /// `p` without the skips ([`skip`]) that go round a block of `wanted`, and
 /// those skips; `None` if there is none, or the control flow that is left
 /// would need blocks copied.
+#[cfg(test)]
 pub(crate) fn walked(p: &Program, wanted: &[bool]) -> Option<(Program, Vec<Skip>)> {
+    walked_with_restored(p, wanted, None)
+}
+
+/// Open eligible EXEC skips, optionally resolving scalar copies and
+/// restored SGPR values back to their sources.
+pub(crate) fn walked_with_restored(
+    p: &Program,
+    wanted: &[bool],
+    restored: Option<&crate::structure::Map<Value, Value>>,
+) -> Option<(Program, Vec<Skip>)> {
     let n = p.blocks.len();
+    let origins = restored.map(|map| scalar_origins(p, map)).unwrap_or_default();
     let mut blocks = p.blocks.clone();
     let mut left = Vec::new();
     for b in 0..n {
-        if let Some((next, inside, join)) = skip(p, b)
+        if let Some((next, inside, join)) = skip(p, b, &origins)
             && inside.iter().zip(wanted).any(|(i, w)| *i && *w)
         {
             // (the branch instruction stays until its EXEC has its new name)

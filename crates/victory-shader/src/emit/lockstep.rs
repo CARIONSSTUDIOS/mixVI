@@ -173,7 +173,8 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
     for &b in &wanted {
         around[b] = true;
     }
-    let (q, skips) = ir::walk::walked(input.p, &around)?;
+    let restored = options.pppc_scalar_origins.then_some(&input.st.restored);
+    let (q, skips) = ir::walk::walked_with_restored(input.p, &around, restored)?;
     let n = q.blocks.len();
 
     // Identify outermost opened skips: each must have a join and must not

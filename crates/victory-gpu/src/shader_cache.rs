@@ -614,6 +614,14 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    let key = if options.pppc_scalar_origins {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"pppc scalar origins");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the frame time read in place of a constant dword (the
     // auto-exposure's step, `VICTORY_EXPOSURE_REALTIME`); off, nothing.
     let key = if let Some(byte) = options.frame_seconds_at {
@@ -794,6 +802,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         pppc_trace: victory_shader::emit::PppcTrace::Off,
         gather_store_trace: None,
         pppc_wave64: false,
+        pppc_scalar_origins: false,
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
         frame_seconds_at: None,
         // Only for the BVH builder's pipelines, which ask for it
@@ -827,6 +836,7 @@ pub(crate) fn host_shader_with(
 ) -> (Result<HostShader, String>, bool) {
     static SHADOW_LOCKSTEP: OnceLock<bool> = OnceLock::new();
     static PPPC_WAVE64: OnceLock<bool> = OnceLock::new();
+    static PPPC_SCALAR_ORIGINS: OnceLock<bool> = OnceLock::new();
     let mut options = options;
     if crate::metal::on()
         && *SHADOW_LOCKSTEP.get_or_init(|| crate::switch::on("VICTORY_METAL_SHADOW_LOCKSTEP"))
@@ -839,6 +849,21 @@ pub(crate) fn host_shader_with(
         && &blake3::hash(container).to_hex()[..16] == crate::pipeline::metal::PPPC_CHECKERBOARD
     {
         options.pppc_wave64 = true;
+    }
+    if crate::metal::on()
+        && *PPPC_SCALAR_ORIGINS.get_or_init(|| crate::switch::on("VICTORY_METAL_PPPC_SCALAR_ORIGINS"))
+    {
+        let hash = blake3::hash(container).to_hex();
+        options.pppc_scalar_origins = matches!(
+            &hash[..16],
+            crate::pipeline::metal::PPPC_CHECKERBOARD
+                | "56f3bf2d9388e5a7"
+                | "ce79e9eba7ae0348"
+                | "466ec41d3f9d24c0"
+        );
+        if options.pppc_scalar_origins {
+            tracing::debug!(hash = &hash[..16], "metal PPPC scalar origins enabled");
+        }
     }
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);

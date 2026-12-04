@@ -32,5 +32,17 @@ Game captures are stored on KINGSTON at `/Volumes/KINGSTON/MIXVI-local-diagnosti
 | `prison-garment-mesh-inputs-135038.jpg` | +143 s | The playable reference shows continuous shoulders and uneven window lighting. This shot triggered the same-draw mesh input capture. |
 | `prison-preskin-missing-135520.jpg` | +172 s | Both shoulders show large openings before the camera turns. The sampled upper-back draw received zero positions. |
 | `prison-preskin-missing-after-turn-135520.jpg` | +178 s | The openings persist after a rightward camera turn. The window and bunks are visible. |
+| `diner-entrance-radicle-control-141705.jpg` | +75 s | The entrance is bright behind the two men, and facial detail is dim. |
+| `diner-entrance-radicle-restored-141950.jpg` | +75 s | The doorway remains overexposed and both faces still have heavy shadow. |
+| `diner-phone-radicle-control-141705.jpg` | +84 s | Lucia holds a dark phone screen by the table. |
+| `diner-window-face-radicle-control-141705.jpg` | +86 s | Lucia's face and most of her hoodie are in deep shadow beside the window. |
+| `diner-window-face-radicle-restored-141950.jpg` | +88 s | Lucia's face, hoodie and window trim are clearly lit. The camera pose differs slightly. |
+| `diner-final-closeup-radicle-control-141705.jpg` | +125 s | Lucia looks down near the end of the diner cut. Part of her hoodie appears dark. |
+| `diner-final-closeup-radicle-restored-141950.jpg` | +131 s | Lucia looks down in the same sequence, and her gray hoodie is visible. |
+| `prison-cell-radicle-control-141705.jpg` | +148 s | The wall, bunks and window frame are visible around Lucia. |
+| `prison-open-walls-radicle-restored-141950.jpg` | +148 s | The view exposes more of the yard and parts of the cell are missing. |
+| `diner-phone-side-radicle-repeat-142248.jpg` | +84 s | The repeat shows the phone interface through reflections at an angle. |
+| `diner-phone-icons-radicle-repeat-142248.jpg` | +86 s | Rows of icons are visible on the phone screen. |
+| `diner-window-face-radicle-repeat-142248.jpg` | +88 s | The warmed shader replay shows Lucia's face and gray hoodie beside the window again. |
 
 The entrance captures show different poses and loading times. The replays used the M4's native Metal backend, Rosetta 2, 1066×600 scene rendering and 1920×1080 MetalFX output. The HUD records the instrumented replay at each capture. See the [lighting measurements](../CONTINUE-WITH-AI.md#indirect-light-across-alternating-output-textures) and [scene timing notes](../CONTINUE-WITH-AI.md#scene-transitions-and-individual-frame-timing).

@@ -125,7 +125,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         return None;
     }
     let start = (input.p, input.st, input.io, input.res);
-    open(native, start, options.halves_whole_wave, |(p, st, io, res), local| {
+    open(native, start, options.halves_whole_wave, options.pppc_scalar_origins, |(p, st, io, res), local| {
         let form = EmitInput {
             c: input.c,
             native,
@@ -170,6 +170,7 @@ pub(super) fn open<T>(
     native: &NativeProgram,
     start: Stages<'_>,
     whole_wave: bool,
+    scalar_origins: bool,
     mut lower: impl FnMut(Stages<'_>, bool) -> Result<T, ShaderError>,
 ) -> Option<T> {
     let mut form: Option<Form> = None;
@@ -191,7 +192,8 @@ pub(super) fn open<T>(
             for b in wanted {
                 around[b] = true;
             }
-            let (p, skips) = ir::walk::walked(cur.0, &around)?;
+            let restored = scalar_origins.then_some(&cur.1.restored);
+            let (p, skips) = ir::walk::walked_with_restored(cur.0, &around, restored)?;
             let st = structure::structure(&p).ok()?;
             if !idle(&p, &st, &skips, whole_wave) {
                 return None;
@@ -208,7 +210,7 @@ pub(super) fn open<T>(
     None
 }
 
-/// Whether, in the program `p` that [`ir::walk::walked`] made, a lane
+/// Whether, in the program `p` that [`ir::walk::walked_with_restored`] made, a lane
 /// outside the EXEC a left-out skip tested does nothing in the skip's
 /// region (the module notes, 2).
 ///

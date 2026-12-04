@@ -277,6 +277,8 @@ In two diner frames, the halves of 451 of 452 console waves disagreed on the sha
 
 With `VICTORY_METAL_PPPC_WAVE64=1`, all 752 sampled waves agreed on the full depth range in two live diner frames. Four-row mask steps still reached tiled lighting, and the diner median was 7.97 FPS in this bounded run. The correction is opt-in while the visual defect is investigated. [Whole-wave replay measurements](CONTINUE-WITH-AI.md#pppc-whole-wave-depth-exchange)
 
+An opt-in Radicle shader change (`VICTORY_METAL_PPPC_SCALAR_ORIGINS=1`) produced clearer lighting on Lucia's face and hoodie in the diner. The entrance glare and uneven prison loading remain open. The trial rebuilds up to four shader variants and the standard profile leaves it off. [Radicle replay](CONTINUE-WITH-AI.md#radicle-sun-shadow-replay) · [Screenshots](docs/screenshots.md)
+
 The diner tests matched the shader's material reads to the source stencil plane. Every sampled class-seven dark edge had zero receiver depth on its dark side. On covered geometry, 74 sampled equal-stencil, similar-depth pairs crossed the receiver-facing threshold at their actual checkerboard sample positions. The wider lighting defect remains open. [Stencil and mask measurements](CONTINUE-WITH-AI.md#pppc-binary-mask-inputs)
 
 The following two-frame replay matched all 29,976 receiver-facing calculations to the captured normals and sun constants. All recorded mask stores used the expected checkerboard coordinates. [Receiver-facing measurements](CONTINUE-WITH-AI.md#pppc-receiver-facing-reference)

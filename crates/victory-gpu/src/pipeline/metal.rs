@@ -72,7 +72,7 @@ pub(crate) struct MetalPipeline {
 }
 
 const CHECKERBOARD_SHADOW: &str = "5cf00dc39042edaf";
-const PPPC_CHECKERBOARD: &str = "20b78ee12ecdb57d";
+pub(crate) const PPPC_CHECKERBOARD: &str = "20b78ee12ecdb57d";
 static SHADOW_COMPARISON: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 static SHADOW_SAMPLE_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 static PPPC_BRANCH_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();

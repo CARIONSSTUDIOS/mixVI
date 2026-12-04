@@ -330,6 +330,7 @@ mod memory_tests;
 #[cfg(test)]
 mod mesh_probe_tests;
 mod mesh_size;
+mod pppc;
 mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;
@@ -951,6 +952,8 @@ pub struct Options {
     pub shadow_sample_trace: bool,
     /// Record the PPPC checkerboard depth test, partner decision, and mask stores.
     pub pppc_branch_trace: bool,
+    /// Keep empty PPPC waves present for the depth-range exchange on Metal.
+    pub pppc_wave64: bool,
     /// The dword at this byte of a constant buffer in a descriptor table,
     /// read by a scalar buffer load at a constant offset, is the host's
     /// frame time instead: user data [`USER_FRAME_SECONDS`]
@@ -1176,13 +1179,11 @@ struct Prepared<'a> {
 }
 
 fn prepare(container: &[u8]) -> Result<Prepared<'_>, ShaderError> {
-    prepare_for(container, false)
+    prepare_for(container, Options::default())
 }
 
-/// [`prepare`]; `thread_counts`: a compute program is structured with EXEC
-/// on entry the lanes a dispatch counted in threads launches
-/// ([`Options::thread_counts`]).
-fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, ShaderError> {
+/// [`prepare`] with the requested control-flow options.
+fn prepare_for(container: &[u8], options: Options) -> Result<Prepared<'_>, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
@@ -1202,14 +1203,21 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
         })?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
-    if thread_counts && native.stage == HwStage::Cs {
+    let mut code = native.patched_code();
+    if options.pppc_wave64 {
+        pppc::keep_empty_waves(&native, options, &mut code)?;
+    }
+    let (mut p, mut st) = crate::range::build(&code, native.wave64, native.vgprs)?;
+    if options.thread_counts && native.stage == HwStage::Cs {
         p.thread_counts = true;
         st = structure::structure(&p);
     }
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
+    if options.pppc_wave64 {
+        pppc::verify(&p, &st)?;
+    }
     Ok(Prepared {
         c,
         native,
@@ -1263,7 +1271,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
-    let prep = prepare_for(container, options.thread_counts)?;
+    let prep = prepare_for(container, options)?;
     emit_pruned(
         &EmitInput {
             c: &prep.c,

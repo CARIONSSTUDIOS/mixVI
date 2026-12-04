@@ -4,6 +4,12 @@ MIXVI development and Mac testing use `main` in the existing checkout. The histo
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## MIXVI on M4 (5 December 2026)
+
+Normal play uses the prepared shader and Metal pipeline caches. Use `VICTORY_PREWARM_REBUILD=1` for a cold rebuild. The texture-refusal cleanup and the tiled sun-shadow changes are opt-in. Both the diner and prison rendered during the comparison, with frame gaps over one second still present. [Opening replay and measurements](CONTINUE-WITH-AI.md#opt-in-texture-and-lighting-replay)
+
+MIXVI's Wine upgrade routes official DualShock 4 devices through SDL's Xbox-compatible controller mapping. The patched driver and upgrade passed their build and startup checks. The reported setup still needs an in-game retest. [Controller verification](CONTINUE-WITH-AI.md#dualshock-4-through-winebus)
+
 ## MIXVI on M4 (4 December 2026)
 
 The [collaborator reproduction guide](docs/reproduce-mixvi.md) covers a fresh native Metal setup, the warm Series S profile, the bounded opening test, and the settings and measurements to include when comparing Macs.

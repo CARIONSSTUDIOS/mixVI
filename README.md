@@ -237,6 +237,8 @@ The sample trace found that 15 of 24 detailed taps feeding selected empty probes
 
 The allocation trace matched all 5,210 requests to their grid writes. The updater retained IDs from populated input cells and assigned ID 0 to all 200 empty input cells. [Probe allocation and retained IDs](CONTINUE-WITH-AI.md#probe-allocation-requests-and-retained-ids)
 
+The geometry trace matched all 446 live grid writes. Only 16 of the 172 sampled probes with valid IDs reached the shader's 128-hit cutoff. The lighting issue remains visible, and the material resolve passes that supply the counts are the next point to check. [Probe geometry ID measurements](CONTINUE-WITH-AI.md#probe-geometry-id-selection)
+
 Native Metal captures show that the white diner tabletop has already lost its print in the base-color input to lighting. In a matched close-up, an optional draw-time retry left zero of 210 sampled decal bindings missing, compared with 17 of 200 in the control. The placemats were visible in both runs. The white-tabletop fix remains unverified and the retry stays opt-in. [Tabletop capture and material bindings](CONTINUE-WITH-AI.md#diner-tabletop-material)
 
 A follow-up replay traced several prison lighting bands to the checkerboard shader's screen-space visibility pass. The optional `VICTORY_METAL_SCREEN_SHADOW_LINEAR=1` trial produced fewer sharp steps in the sampled prison view. The captures used different camera angles and bands remained in the diner. Both runs reached the prison at 600p with 1080p MetalFX under Rosetta 2 and reported zero GPU errors.

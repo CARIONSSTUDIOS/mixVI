@@ -56,6 +56,24 @@ impl Lower<'_> {
         self.trace_shadow_words(site, thread, [a, b_word, c, d, e], guard);
     }
 
+    pub(super) fn trace_probe_geometry(&mut self, inst: &Inst, b: usize, i: usize) {
+        use Reg::{S, V};
+        let site = inst.machine.offset;
+        if !matches!(site, 0x01f4 | 0x0224) {
+            return;
+        }
+        // Active item, destination grid cell and word, count, packed ID and cutoff.
+        let fields = [
+            (0x0078, V(0), false), (site, V(0), false), (site, V(1), false),
+            (0x0098, V(2), true), (0x00a0, V(3), true), (0x018c, S(0), true),
+        ];
+        let [Some(item), Some(cell), Some(word), Some(count), Some(packed_id), Some(cutoff)] =
+            fields.map(|(site, reg, written)| self.probe_allocation_value(site, reg, written))
+        else { return };
+        let Ok(guard) = self.guard(b, i) else { return };
+        self.trace_shadow_words(site, item, [cell, word, count, packed_id, cutoff], guard);
+    }
+
     fn probe_allocation_value(&mut self, site: usize, reg: Reg, written: bool) -> Option<V> {
         let op = self.x.p.blocks.iter().flat_map(|block| &block.insts)
             .find(|op| op.machine.offset == site)?;

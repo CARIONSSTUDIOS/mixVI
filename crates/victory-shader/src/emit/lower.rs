@@ -4409,6 +4409,7 @@ impl<'a> Lower<'a> {
             }
             Some(super::GatherStoreTrace::ProbeRequests) => self.trace_probe_requests(inst, b, i),
             Some(super::GatherStoreTrace::ProbeGridUpdate) => self.trace_probe_grid_update(inst, b, i),
+            Some(super::GatherStoreTrace::ProbeGeometry) => self.trace_probe_geometry(inst, b, i),
             _ => {}
         }
         match r {

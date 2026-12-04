@@ -729,6 +729,7 @@ pub enum GatherStoreTrace {
     RayMissTaps(u32),
     ProbeRequests,
     ProbeGridUpdate,
+    ProbeGeometry,
 }
 
 /// The PPPC checkerboard diagnostics to record for a requested dispatch.

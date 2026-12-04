@@ -73,6 +73,12 @@ export VICTORY_METAL_PPPC_SCALAR_ORIGINS=0
 
 Use the base profile first. Add the overrides before warming both runs only when comparing against a log that uses them. Some local tests also read an SSD mirror or a range cache built from completed reads of the same title. Record the drive and cache state in your results. See the [local range-cache recipe](../CONTINUE-WITH-AI.md#ssd-cache-for-observed-archive-reads) if testing that path.
 
+### Reproduce the 16 GB memory failure
+
+Start with the restored profile on the same title build, using ordinary prewarm and a warm pipeline archive. Keep the same story state, input settings and graphics settings in both runs. The recorded memory comparison used windowed mode, `VICTORY_KEYS=menu:Enter:4`, `VICTORY_METAL_TRACE_PRESENT_MS=155`, and the profile defaults for host controllers. For the trial, add only `VICTORY_METAL_TRIM_IDLE_ROOT_SPANS=1`. Watch for `metal retired cold span buffers` and the first `kIOGPUCommandBufferCallbackErrorOutOfMemory`. Stop at that first error and record the preceding frame summary. The launcher may still report zero `gpu_errors` in that summary because the Metal error arrives asynchronously.
+
+On the 16 GB M4, the restored reference reached the prison window. The root-trim trial reclaimed 264 buffers during its run, including 261 root-only buffers, and still hit the first Metal out-of-memory error around +127 s. Its last complete sample showed 11,840 MiB of Metal allocation. The longest present gap after +70 s was 1,411 ms. Treat that run as a reproduced failure. Compare memory and frame pacing through the same prison shot before extending a candidate to the [bank flashback route](../CONTINUE-WITH-AI.md#extended-prologue-test).
+
 ## Check and report the result
 
 - Record the commit from `git rev-parse HEAD` and whether the source contains local edits. Include the Mac chip, unified memory, macOS build, Toolkit version, title build, game drive, cache warm state and any launcher overrides.

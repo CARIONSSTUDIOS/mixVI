@@ -4,8 +4,8 @@
 set -eu
 mode="${1:-all}"
 case "$mode" in
-    all|alias|arena|device|classic) ;;
-    *) printf 'Usage: %s [all|alias|arena|device|classic]\n' "$0" >&2; exit 2 ;;
+    all|alias|arena|device|classic|views) ;;
+    *) printf 'Usage: %s [all|alias|arena|device|classic|views]\n' "$0" >&2; exit 2 ;;
 esac
 if [ "$(sw_vers -productVersion | cut -d. -f1)" -lt 26 ]; then
     printf 'This probe requires macOS 26 or later.\n' >&2
@@ -59,6 +59,23 @@ static bool map_cpu_page(mach_vm_address_t address, NSUInteger bytes, id<MTLBuff
         mach_task_self(), original, false, &current, &maximum, VM_INHERIT_NONE);
     return kr == KERN_SUCCESS && mapped == address
         && (current & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE);
+}
+
+static bool buffer_views(id<MTLBuffer> buffer, NSUInteger offset, const char *name) {
+    const MTLResourceOptions options = (buffer.hazardTrackingMode << MTLResourceHazardTrackingModeShift)
+        | (buffer.storageMode << MTLResourceStorageModeShift);
+    const NSUInteger row = 256;
+    MTLTextureDescriptor *typed = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatR32Uint
+        width:128 resourceOptions:options usage:MTLTextureUsageShaderRead];
+    id<MTLTexture> typedView = [buffer newTextureWithDescriptor:typed offset:offset bytesPerRow:2 * row];
+    MTLTextureDescriptor *linear = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+        width:64 height:2 mipmapped:NO];
+    linear.storageMode = buffer.storageMode;
+    linear.hazardTrackingMode = buffer.hazardTrackingMode;
+    linear.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> linearView = [buffer newTextureWithDescriptor:linear offset:offset bytesPerRow:row];
+    printf("%s: typed texture=%d, linear texture=%d\n", name, typedView != nil, linearView != nil);
+    return typedView && linearView;
 }
 
 int main(int argc, const char *argv[]) {
@@ -128,6 +145,13 @@ int main(int argc, const char *argv[]) {
         if (!arena && ![ready waitUntilSignaledValue:1 timeoutMS:2000]) return 7;
         printf("physical heap bytes=%lu, sparse view allocation bytes=%lu\n",
                first.allocatedSize + second.allocatedSize, sparse.allocatedSize);
+
+        if (argc == 2 && !strcmp(argv[1], "views")) {
+            bool control = buffer_views(canonicalA, 0, "shared placement buffer");
+            buffer_views(sparse, 0, "single mapped sparse page");
+            buffer_views(sparse, tile - 256, "two mapped sparse pages");
+            return control ? 0 : 22;
+        }
 
         if (argc == 2 && (!strcmp(argv[1], "alias") || !strcmp(argv[1], "device"))) {
             const MTL4VisibilityOptions visibility = !strcmp(argv[1], "alias")

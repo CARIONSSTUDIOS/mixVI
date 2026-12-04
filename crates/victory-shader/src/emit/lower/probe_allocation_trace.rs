@@ -1,6 +1,7 @@
 //! Checkpoints for primary probe allocation and the virtual grid update.
 
-use super::{Inst, Lower, Reg, V};
+use super::{Bin, Inst, Lower, Reg, V, pred};
+use crate::emit::ProbeMaterialTrace;
 
 impl Lower<'_> {
     pub(super) fn trace_probe_requests(&mut self, inst: &Inst, b: usize, i: usize) {
@@ -72,6 +73,47 @@ impl Lower<'_> {
         else { return };
         let Ok(guard) = self.guard(b, i) else { return };
         self.trace_shadow_words(site, item, [cell, word, count, packed_id, cutoff], guard);
+    }
+
+    pub(super) fn trace_probe_material(&mut self, material: ProbeMaterialTrace, inst: &Inst, b: usize, i: usize) {
+        use Reg::{S, V};
+        let (gate, mode_read, id_min, count_add, probe) = match material {
+            ProbeMaterialTrace::Standard => (0x34b0, 0x34bc, 0x3524, 0x3544, V(23)),
+            ProbeMaterialTrace::Dirt => (0x39c8, 0x39d4, 0x3a3c, 0x3a5c, V(23)),
+            ProbeMaterialTrace::TwoLayer => (0x49a0, 0x49ac, 0x4a14, 0x4a34, V(8)),
+        };
+        let site = inst.machine.offset;
+        if site != 0x00d0 && site != gate && site != id_min && site != count_add {
+            return;
+        }
+        let field = |lower: &mut Self, at, reg, written| lower.probe_allocation_value(at, reg, written);
+        let Some(thread) = field(self, 0x0034, V(7), true) else { return };
+        let Ok(guard) = self.guard(b, i) else { return };
+        let zero = self.s.m.i32(0);
+        if site == 0x00d0 {
+            // The bin position and packed ray can be matched to the native list.
+            let [Some(position), Some(word), Some(bin), Some(mode)] = [
+                field(self, site, V(0), false), field(self, site, V(1), true),
+                field(self, 0x00c0, V(2), false), field(self, 0x00b8, S(7), false),
+            ] else { return };
+            let stride = self.s.m.i32(32);
+            let early = self.s.m.cmp(self.cur, pred::IULT, thread, stride);
+            let selected = guard.map_or(early, |g| self.s.m.bin(self.cur, Bin::And, g, early));
+            self.trace_shadow_words(site, thread, [position, word, bin, mode, zero], Some(selected));
+            return;
+        }
+        let words = if site == gate {
+            let [Some(candidate), Some(mode)] = [
+                field(self, site, V(12), false), field(self, mode_read, S(7), false),
+            ] else { return };
+            [candidate, mode, zero, zero, zero]
+        } else {
+            let [Some(probe), Some(operand)] = [
+                field(self, site, probe, false), field(self, site, V(1), false),
+            ] else { return };
+            [probe, operand, zero, zero, zero]
+        };
+        self.trace_shadow_words(site, thread, words, guard);
     }
 
     fn probe_allocation_value(&mut self, site: usize, reg: Reg, written: bool) -> Option<V> {

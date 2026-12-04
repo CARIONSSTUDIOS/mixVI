@@ -4410,6 +4410,9 @@ impl<'a> Lower<'a> {
             Some(super::GatherStoreTrace::ProbeRequests) => self.trace_probe_requests(inst, b, i),
             Some(super::GatherStoreTrace::ProbeGridUpdate) => self.trace_probe_grid_update(inst, b, i),
             Some(super::GatherStoreTrace::ProbeGeometry) => self.trace_probe_geometry(inst, b, i),
+            Some(super::GatherStoreTrace::ProbeMaterial(material)) => {
+                self.trace_probe_material(material, inst, b, i);
+            }
             _ => {}
         }
         match r {
@@ -10541,8 +10544,8 @@ impl<'a> Lower<'a> {
     /// lanes of each selected group. One counter orders events within a lane.
     fn trace_shadow_words(&mut self, site: usize, index: V, words: [V; 5], guard: Option<V>) {
         use super::{GATHER_STORE_TRACE_RECORDS, GatherStoreTrace, INJECTION_TILE_TRACE_RECORDS,
-            SHADOW_SAMPLE_HEADER_BYTES, SHADOW_SAMPLE_RECORD_BYTES, SHADOW_SAMPLE_RECORDS,
-            SHADOW_SAMPLE_UAV};
+            PROBE_MATERIAL_TRACE_RECORDS, SHADOW_SAMPLE_HEADER_BYTES, SHADOW_SAMPLE_RECORD_BYTES,
+            SHADOW_SAMPLE_RECORDS, SHADOW_SAMPLE_UAV};
         let Val::I32(x) = self.compute_id("groupId.i32", 94, 0) else { return };
         let Val::I32(y) = self.compute_id("groupId.i32", 94, 1) else { return };
         let c = self.cur;
@@ -10571,6 +10574,7 @@ impl<'a> Lower<'a> {
         let record = self.atomic_bin_op(c, &[h, zero, zero, iu, iu, one]);
         let capacity = match self.x.mac.gather_store_trace {
             Some(GatherStoreTrace::InjectTiles(_)) => INJECTION_TILE_TRACE_RECORDS,
+            Some(GatherStoreTrace::ProbeMaterial(_)) => PROBE_MATERIAL_TRACE_RECORDS,
             Some(GatherStoreTrace::RayMiss | GatherStoreTrace::RayMissTaps(_)) => SHADOW_SAMPLE_RECORDS,
             Some(_) => GATHER_STORE_TRACE_RECORDS,
             None => SHADOW_SAMPLE_RECORDS,

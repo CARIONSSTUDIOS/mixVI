@@ -83,7 +83,7 @@ pub(crate) const CHECK_PROBE_GEOMETRY: &str = "fb351395fc26d2d8";
 static SHADOW_COMPARISON: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 static SHADOW_SAMPLE_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 static PPPC_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
-static GATHER_STORE_TRACE: [OnceLock<Option<MetalPipeline>>; 7] = [const { OnceLock::new() }; 7];
+static GATHER_STORE_TRACE: [OnceLock<Option<MetalPipeline>>; 10] = [const { OnceLock::new() }; 10];
 
 static SHADOW_LINEAR_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 
@@ -183,9 +183,26 @@ pub(crate) fn probe_geometry_trace_on() -> bool {
     })
 }
 
+pub(crate) fn probe_material_trace(hash: &str) -> Option<(usize, victory_shader::emit::ProbeMaterialTrace)> {
+    use victory_shader::emit::ProbeMaterialTrace::{Dirt, Standard, TwoLayer};
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| {
+        cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_METAL_SCENE_PATCH_PROBE_MATERIAL")
+    }) {
+        return None;
+    }
+    match hash {
+        "32738648a576fea0" => Some((7, Standard)),
+        "0ee452e79fc5b98c" => Some((8, Dirt)),
+        "4f9e4161d703f789" => Some((9, TwoLayer)),
+        _ => None,
+    }
+}
+
 fn gather_store_trace_options(hash: &str) -> Option<(usize, victory_shader::emit::GatherStoreTrace)> {
     use victory_shader::emit::GatherStoreTrace::{
-        First, Inject, InjectTiles, ProbeGeometry, ProbeGridUpdate, ProbeRequests, RayMiss, RayMissTaps, Second,
+        First, Inject, InjectTiles, ProbeGeometry, ProbeGridUpdate, ProbeMaterial, ProbeRequests,
+        RayMiss, RayMissTaps, Second,
     };
     let origin = crate::list::metal::gather_store_trace_origin;
     match hash {
@@ -198,7 +215,7 @@ fn gather_store_trace_options(hash: &str) -> Option<(usize, victory_shader::emit
         REGISTER_PROBE_REQUESTS if probe_allocation_trace_on() => Some((4, ProbeRequests)),
         UPDATE_PROBE_GRID if probe_allocation_trace_on() => Some((5, ProbeGridUpdate)),
         CHECK_PROBE_GEOMETRY if probe_geometry_trace_on() => Some((6, ProbeGeometry)),
-        _ => None,
+        _ => probe_material_trace(hash).map(|(index, material)| (index, ProbeMaterial(material))),
     }
 }
 

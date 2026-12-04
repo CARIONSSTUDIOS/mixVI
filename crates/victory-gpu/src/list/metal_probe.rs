@@ -7,7 +7,7 @@ use crate::metal::{SharedBuffer, texture::MetalTexture};
 use crate::pipeline::metal::{
     CHECK_PROBE_GEOMETRY, FINAL_GATHER_0, FINAL_GATHER_1, INJECT_PROBE_RADIANCE, MetalPipeline,
     REGISTER_PROBE_REQUESTS, RESOLVE_PROBE_RAY_MISS, UPDATE_PROBE_GRID, injection_trace_on,
-    probe_allocation_trace_on, probe_geometry_trace_on, ray_miss_trace_on,
+    probe_allocation_trace_on, probe_geometry_trace_on, probe_material_trace, ray_miss_trace_on,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -565,6 +565,16 @@ pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static
     let trace = pipeline.gather_store_pipeline()?;
     let (shader, _) = pipeline.stages.first()?;
     let frame = crate::frame::current();
+    if probe_material_trace(&shader.hash).is_some() {
+        if !trace_scene_gather(frame) || !gather_atlas_frame(frame) {
+            return None;
+        }
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let name = format!("probe-material-{}-seq{seq}", shader.hash);
+        let dump = compute_trace_dump(post_folder()?, &name, frame, victory_shader::emit::PROBE_MATERIAL_TRACE_RECORDS)?;
+        return Some((trace, dump));
+    }
     let (variant, name) = match shader.hash.as_str() {
         INJECT_PROBE_RADIANCE if trace_scene_gather(frame) && gather_atlas_frame(frame) => (2, "probe-inject-samples"),
         RESOLVE_PROBE_RAY_MISS if trace_scene_gather(frame) && gather_atlas_frame(frame) => (3, "probe-ray-miss-samples"),
@@ -591,7 +601,6 @@ pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static
             };
             (name, victory_shader::emit::SHADOW_SAMPLE_RECORDS)
         }
-        6 => (name, 4096),
         _ => (name, victory_shader::emit::GATHER_STORE_TRACE_RECORDS),
     };
     let dump = compute_trace_dump(folder, name, frame, capacity)?;
@@ -1373,6 +1382,7 @@ impl Recording {
             ("ray-miss-identity", 0, 64 | 392 | 400) | ("ray-miss-grid", 0, 400) => 2 << 20,
             ("probe-allocation-registered" | "probe-grid-update-before" | "probe-grid-update-after", _, _) => 768 << 10,
             ("probe-geometry-before" | "probe-geometry-after", 1, 48) => 768 << 10,
+            (stage, 1, 96) if stage.starts_with("probe-material-") => 2 << 20,
             (stage, 1, _) if stage.starts_with("ray-dispatch-") => 2 << 20,
             (stage, 1, 16) if stage.starts_with("gather-prefilter-") => 256 << 10,
             _ => 128 << 10,
@@ -1484,6 +1494,23 @@ impl Recording {
         }
         if !before {
             self.probe_geometry_writers(frame, shader);
+        }
+    }
+
+    pub(super) fn probe_material_resolve_io(&mut self, dump: &TargetDump, before: bool) {
+        let Some(name) = dump.path.file_stem().and_then(|name| name.to_str()) else { return };
+        if !name.starts_with("probe-material-") {
+            return;
+        }
+        let frame = crate::frame::current();
+        let (suffix, bindings): (&str, &[u32]) = if before {
+            ("before", &[0, 56, 72, 88, 96, 136, 152])
+        } else {
+            ("after", &[136, 152])
+        };
+        let stage = format!("{name}-{suffix}");
+        for &word in bindings {
+            self.probe_light_buffer(frame, &stage, (1, word));
         }
     }
 

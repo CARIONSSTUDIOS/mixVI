@@ -717,6 +717,7 @@ pub const SHADOW_SAMPLE_RECORD_BYTES: u32 = 32;
 pub const SHADOW_SAMPLE_HEADER_BYTES: u32 = 16;
 pub const GATHER_STORE_TRACE_RECORDS: u32 = 32_768;
 pub const INJECTION_TILE_TRACE_RECORDS: u32 = 131_072;
+pub const PROBE_MATERIAL_TRACE_RECORDS: u32 = 65_536;
 
 /// Captures for the screen-probe lighting pipeline on Metal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -730,6 +731,15 @@ pub enum GatherStoreTrace {
     ProbeRequests,
     ProbeGridUpdate,
     ProbeGeometry,
+    ProbeMaterial(ProbeMaterialTrace),
+}
+
+/// Material resolver variants selected by the Metal pipeline's shader identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeMaterialTrace {
+    Standard,
+    Dirt,
+    TwoLayer,
 }
 
 /// The PPPC checkerboard diagnostics to record for a requested dispatch.

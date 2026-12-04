@@ -660,6 +660,20 @@ Both runs kept the native Metal, Rosetta 2 and 600p-to-1080p MetalFX profile wit
 
 The x86-64 diagnostic release build, 1,183 workspace tests, the focused Wine shader cache-key test and the asset policy passed. The workspace reported 30 ignored tests.
 
+##### Probe material ray accounting
+
+Set `VICTORY_METAL_SCENE_PATCH_PROBE_MATERIAL=1` with the Gather and producer-series switches and a sparse atlas stride. The standard, standard dirt and standard two-layer variants sample the first group of the binned ray list and trace every lane that reaches the material's ID check or either metadata atomic on selected dispatches. The before and after buffers share the dispatch's sequence number. Enable the probe geometry switch to compare the resolved metadata addresses with the geometry pass. The geometry readback uses the same record capacity as its trace shader.
+
+The first attempt `diner-scene-patches-archive-set-20261204-085929-354023` was stopped after Metal Compiler Service reported an interrupted connection for the three optional variants. Its crash report placed the failure in physical register allocation. Removing values that stayed live across the full material shader let all three variants compile in the repeat.
+
+The bounded 128-second repeat `diner-scene-patches-archive-set-20261204-090136-189370` sampled 11 frames. All 5,930 first-group packed rays matched the native bin positions and words. All 15,784 traced lanes were within their bins and took the expected count branch. All 3,004 increments added one to the probe selected by the native list. All 2,426 ID atomics used an unsigned minimum on their captured operands. The recomputed sums and minima matched both buffers across 297 dispatches, including all 785 count changes and 428 packed-ID changes. Thirty-three captured dispatches bound the same metadata addresses as the geometry pass. Other material variants also contributed to its counts.
+
+Among the modes eligible to increment the count, 11,503 of 15,235 traced lanes had candidate ID zero and another 728 had reserved IDs. All of these lanes were inside their assigned bins. The standard resolver accounted for 10,809 of the zero-ID lanes. It initializes the candidate to zero at `0x28b0`. The next branch at `0x28d0` skips the candidate update when its ten-bit field is all ones. Earlier material code also reads an ID from the record at slot 0 dword 16, byte 52. Trace the live branch and match these inputs, including the packed hit record at slot 1 dword 48, before changing the validity logic.
+
+The repeat kept both freeze guards and the native Metal profile under Rosetta 2 with 600p internal rendering and 1080p MetalFX. The replay stopped on schedule with zero logged GPU errors and failed storage reads. Peak Metal device allocation was 11,803 MiB. The +90-second window showed Lucia's face and hair with a bright outline around her shoulders. The HUD read 4.4 FPS, 226.2 ms and 12.8 GB RAM during this instrumented capture. The local analyzer is `target/mixvi-diagnostics/shadow-study/analyze-probe-material.py`.
+
+The Windows x86-64 diagnostic release build, 1,183 workspace tests, focused Wine shader cache-key test and asset policy passed. The workspace reported 30 ignored tests.
+
 ### Scene transitions and individual frame timing
 
 The opening is ready only when the diner entrance, phone close-up, prison title, and later camera changes each show the scene's characters, props, room and lighting on their first visible frames. Record the visual transition and the frame gaps together. A scene that fills in several seconds later still has a loading defect.

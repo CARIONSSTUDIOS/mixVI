@@ -2404,11 +2404,15 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         }
         r.apply_pending_twin_uses();
         r.probe_before_dispatch(p);
+        if let Some((_, dump)) = &sample_capture {
+            r.probe_material_resolve_io(dump, true);
+        }
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         if alternate.is_some() {
             tracing::info!(frame = crate::frame::current(), ?groups, "metal checkerboard lockstep comparison dispatched");
         }
         if let Some((_, dump)) = sample_capture {
+            r.probe_material_resolve_io(&dump, false);
             if is_shadow_sample {
                 tracing::info!(frame = crate::frame::current(), ?groups, "metal checkerboard sample trace dispatched");
             }
@@ -2837,6 +2841,9 @@ impl Recording {
             self.apply_pending_twin_uses();
             self.probe_before_dispatch(p);
             self.probe_ray_dispatch_indirect(p, records_va, at, stride, max, count_va.zip(counted));
+            if let Some((_, dump)) = &trace_capture {
+                self.probe_material_resolve_io(dump, true);
+            }
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
@@ -2844,6 +2851,7 @@ impl Recording {
             self.probe_sun_indirect(p, records_va, at, stride, max, count_va.zip(counted));
             self.probe_after_dispatch(p, None);
             if let Some((_, dump)) = trace_capture {
+                self.probe_material_resolve_io(&dump, false);
                 if p.pppc_trace_pipeline().is_some() {
                     tracing::info!(frame = crate::frame::current(), mode = ?crate::pipeline::metal::pppc_trace(), "metal PPPC trace dispatched");
                 }

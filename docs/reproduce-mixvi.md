@@ -46,6 +46,10 @@ The game opens in macOS fullscreen through Launch Services. Check the Metal HUD 
 
 The approximate opening reference is the diner dialogue and phone close-up, the prison title, then the first controllable cell view facing the window. Start from the same story state and compare the same shot when a transition loads at a different wall-clock time.
 
+### Optional larger texture cache
+
+On Macs with at least 20 GB and under 32 GB of unified memory, set `VICTORY_METAL_LARGE_TEXTURE_CACHE=1` before running `tools/macos/play-main-mac.sh` to use a 5,120 MiB texture-copy cache and give speculative full-resolution copies 75% of that cache. Leave the switch unset for the standard profile. On other memory sizes the switch has no effect. Explicit `VICTORY_METAL_TEXTURE_CACHE_MB` and `VICTORY_METAL_TEXTURE_FULL_PCT` values take precedence.
+
 ## Repeat a bounded opening test
 
 For an automatic menu entry, launch with `VICTORY_KEYS=menu:Enter:4`, `VICTORY_HOST_PADS=0` and `VICTORY_PAD_REARM=0`. Apply these settings before the first warm launch and keep them for the measured repeat. Begin the timer at `gameinput: GameInputCreate` in the runtime log. Compare +70–103 s in the diner and +125–155 s around the prison cut, and close the test at +165 s. Record the scenes actually reached. End the run at the first Metal out-of-memory error.

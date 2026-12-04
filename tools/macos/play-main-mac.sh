@@ -99,10 +99,15 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
   fi
   d VICTORY_METAL_CACHE "$HOME/Library/Caches/MIXVI/Radicle"
   # Preserve full resolution for textures the frame actually samples; limit
-  # speculative full-chain copies so they leave room for sampled textures and
-  # smaller-mip fallbacks in unified memory. This matches texture.rs on small Macs.
-  if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -lt 34359738368 ]; then
-    d VICTORY_METAL_TEXTURE_FULL_PCT 25
+  # speculative copies to make room for sampled textures and smaller mips.
+  mac_memory_bytes="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
+  if [ "$mac_memory_bytes" -lt 34359738368 ]; then
+    if [ "${VICTORY_METAL_LARGE_TEXTURE_CACHE:-0}" = 1 ] && [ "$mac_memory_bytes" -ge 21474836480 ]; then
+      d VICTORY_METAL_TEXTURE_CACHE_MB 5120
+      d VICTORY_METAL_TEXTURE_FULL_PCT 75
+    else
+      d VICTORY_METAL_TEXTURE_FULL_PCT 25
+    fi
   fi
   # The native Metal path follows the requested 600p -> 1080p MetalFX target.
   d VICTORY_METALFX spatial

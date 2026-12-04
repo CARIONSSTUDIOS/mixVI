@@ -51,4 +51,28 @@ run 1' fixture.exe
 VICTORY_METAL_HUD=0 check 'prewarm unset
 run unset' fixture.exe
 VICTORY_METAL_HUD=1 check 'translate unset' --prebuild "$fixture/shader-pack"
-printf 'metal HUD: 4 checks passed\n'
+
+export VICTORY_METAL_CACHE="$fixture/cache" VICTORY_PREWARM_WINDOW=0 WINEPREFIX="$fixture/prefix"
+export VICTORY_METAL_DLL="$fixture/metal/x86_64-windows/victory_metal.dll"
+export FIXTURE_SHADER_CACHE="$fixture/shaders" FIXTURE_WARM_CALLS="$fixture/warm-calls"
+mkdir -p "$fixture/game" "$fixture/metal/x86_64-windows" "$fixture/metal/x86_64-unix" \
+    "$FIXTURE_SHADER_CACHE/ab" "$VICTORY_METAL_CACHE/metal-cache-v1-fixture"
+touch "$fixture/game/title.exe" "$fixture/game/shaders.rpf" "$fixture/victory.exe" \
+    "$VICTORY_METAL_DLL" "$fixture/metal/x86_64-unix/victory_metal.so"
+printf 'fixture\n' > "$FIXTURE_SHADER_CACHE/ab/entry"
+printf 'fixture\n' > "$VICTORY_METAL_CACHE/metal-cache-v1-fixture/pipelines.metallib"
+cat > "$fixture/bin/prebuild" <<'EOF'
+#!/bin/sh
+printf 'warm\n' >> "$FIXTURE_WARM_CALLS"
+printf 'cache  %s (1 MB)\n' "$FIXTURE_SHADER_CACHE"
+printf '%s\n' '1 of 1 pipelines to make (100%), 1 native Metal states resolved' \
+    'pipelines  1 in the pack, fixture: 1 native Metal pipeline states resolved (complete)'
+EOF
+chmod +x "$fixture/bin/prebuild"
+warm() {
+    sh "$root/tools/macos/prewarm-metal.sh" "$fixture/bin/prebuild" "$fixture/victory.exe" "$fixture/game/title.exe"
+}
+VICTORY_METAL_HUD=0 warm
+VICTORY_METAL_HUD=1 warm
+[ "$(cat "$FIXTURE_WARM_CALLS")" = warm ]
+printf 'metal HUD: 4 launch checks and the prewarm reuse check passed\n'

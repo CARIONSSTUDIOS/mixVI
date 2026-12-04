@@ -79,10 +79,26 @@ Start with the restored profile on the same title build, using ordinary prewarm 
 
 On the 16 GB M4, the restored reference reached the prison window. The root-trim trial reclaimed 264 buffers during its run, including 261 root-only buffers, and still hit the first Metal out-of-memory error around +127 s. Its last complete sample showed 11,840 MiB of Metal allocation. The longest present gap after +70 s was 1,411 ms. Treat that run as a reproduced failure. Compare memory and frame pacing through the same prison shot before extending a candidate to the [bank flashback route](../CONTINUE-WITH-AI.md#extended-prologue-test).
 
+For the headroom comparison, keep `VICTORY_METAL_TRIM_IDLE_ROOT_SPANS=1` in both runs. On this M4, add `VICTORY_METAL_WRAP_BUDGET_MB=11100` to the trial only. This requests earlier residency cleanup while keeping the draw settings fixed. Confirm `working_set_mib=12124` and `budget_mib=11100` in the launch log before comparing this configuration. The trial completed 205 s with no Metal command errors and a peak Metal allocation of 11,128 MiB. It reached 7.11 FPS over +126–152 s, and its longest gap after +70 s was 1,519 ms. The cell wall and bunk appeared by +200 s. The clothing still showed triangular gaps. Initial system swap was about 474 MiB, compared with 1,656 MiB in the root-trim failure. Repeat with comparable starting conditions and check the bank sequence before recommending this target for normal play.
+
+To compare physical-section reuse, start from the standard profile and use the following overrides in both 250-second runs. Set `VICTORY_METAL_ROOT_SECTION_SPANS=0` for the control and `VICTORY_METAL_ROOT_SECTION_SPANS=1` for the trial. Use the launch command above with a separate log for each run.
+
+```sh
+export VICTORY_GAME_MODE=0 VICTORY_HOST_PADS=0 VICTORY_PAD_REARM=0
+export VICTORY_METAL_TRIM_IDLE_ROOT_SPANS=1 VICTORY_METAL_WRAP_BUDGET_MB=11100
+export VICTORY_METAL_TRACE_PRESENT_MS=155 VICTORY_METAL_TRACE_REAP_MS=25
+export VICTORY_METAL_TRACE_SPAN_CREATIONS=1
+export VICTORY_KEYS='menu:Enter:4,174:K:2,181:L:4,188:S:5,195:D:3,201:Enter,207:W:5,218:A:3,224:W:5'
+```
+
+The scripted input attempts to move Lucia once the cell becomes controllable. At low frame rates the earlier inputs can arrive during the cutscene. Use the last captured shot to confirm which scene the run reached.
+
+In one M4 pair, both runs completed 250 s with zero Metal command errors. The trial reached the guard opening the cell door at +248 s while the control still faced the window. The bank flashback remains unverified. Peak sampled Metal allocation changed from 11,670 to 11,543 MiB, the longest post-opening gap from 884 to 954 ms, and diner FPS from 6.76 to 5.93. The +155–187 s window improved from 8.18 to 9.86 FPS. Starting system swap differed by 692 MiB. Keep physical-section reuse opt-in and recheck the same shots before drawing a performance conclusion.
+
 ## Check and report the result
 
 - Record the commit from `git rev-parse HEAD` and whether the source contains local edits. Include the Mac chip, unified memory, macOS build, Toolkit version, title build, game drive, cache warm state and any launcher overrides.
-- Check separately for `native Metal backend enabled`, the 1066×600 scene request with the render-scale patch applied, and `MetalFX spatial enabled` with a 1920×1080 output. The first MetalFX frame can use a 1280×720 input during startup. Compare the shader cache directory between prewarm and play. Report the shader hits and misses plus the number of pipelines resolved and skipped. A previous M4 warmup resolved all 27,146 queued pipelines from 28,164 records. The remaining 1,018 records were skipped. Counts can change with the source and title.
+- Check separately for `native Metal backend enabled`, the 1066×600 scene request with the render-scale patch applied, and `MetalFX spatial enabled` with a 1920×1080 output. The MetalFX HUD reports the size of the texture passed to MetalFX. It can show 1280×720 while the title uses 1066×600 scene buffers. Compare the shader cache directory between prewarm and play. Report the shader hits and misses plus the number of pipelines resolved and skipped. A previous M4 warmup resolved all 27,146 queued pipelines from 28,164 records. The remaining 1,018 records were skipped. Counts can change with the source and title.
 - Count frames over the same elapsed-time window using the `frame` field of `metal frame summary`. To record long gaps, set `VICTORY_METAL_TRACE_PRESENT_MS=155` for both runs. Report the longest present interval, peak `device_mib`, GPU error count and separately sampled process RSS and system swap. `sysctl vm.swapusage` measures system swap. Keep the log on the same type of storage for both runs.
 - Compare the phone, faces, clothing, cell wall and bunk, window exposure, and ceiling lighting at equivalent shots. The opening has reached the cell on M4, with intermittent missing assets and uneven lighting. The bank flashback can still exhaust Metal memory on the 16 GB machine. See the [test history](../CONTINUE-WITH-AI.md) for individual runs.
 - Share sanitized settings and numeric results. Keep game files, shader and archive caches, dumps, screenshots, local saves, full logs, and artwork outside Git.

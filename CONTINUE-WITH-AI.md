@@ -1745,3 +1745,19 @@ The 168-second reference logged zero GPU command errors, 12,134 MiB peak Metal d
 ### Root-buffer cleanup on the restored profile
 
 The windowed warm-cache replay `vimac-rebuilt-memory-20261205-022229` added `VICTORY_METAL_TRIM_IDLE_ROOT_SPANS=1`. It retired 264 buffers, including 261 root-only buffers, and the sum of the rounded retirement reports was 150 MiB. The last complete frame sample at +125.3 s reported 0.79 FPS and 11,840 MiB of Metal allocation. The following 1,411 ms present gap included 1,205 ms of completed GPU time. The runner then stopped on the first Metal out-of-memory callback at about +127 s. The callback reported allocations at the recommended working set. The trial did not reach the bank sequence. Retiring cold root buffers reduces some retained backing but still leaves an out-of-memory path near the prison cut.
+
+### Earlier residency cleanup
+
+Replay `vimac-rebuilt-memory-headroom-20261205-023321` retained root trimming and lowered the soft residency budget from 11,612 to 11,100 MiB on the M4's 12,124 MiB recommended Metal working set. The run completed 205 s with zero Metal command errors and peak device allocation of 11,128 MiB. It averaged 7.03 FPS over +74.1–100.6 s, 7.11 FPS over +126.4–152.1 s, and 5.52 FPS over +157.1–188.6 s. The longest post-70 s present gap was 1,519 ms and two gaps reached 999 ms. The prison window shot at +166 s still showed missing walls and triangular clothing gaps. The wall and bunk were visible by +200 s while the clothing gaps remained. Initial swap was 474 MiB compared with 1,656 MiB in the root-only failure, so the comparison cannot isolate the budget from starting memory pressure. Continue with a longer movement replay and repeat under a comparable starting swap load. The 30 FPS target, stable performance in the 20s, and bank memory stability still need verification.
+
+The [250-second comparison](docs/reproduce-mixvi.md#reproduce-the-16-gb-memory-failure) used that same 11,100 MiB target and toggled only `VICTORY_METAL_ROOT_SECTION_SPANS` between runs. Both replayed the same local build with existing uncommitted experiments in its source. Both completed with zero Metal command errors and no intervals of 999 ms or more after +70 s. The trial logged reuse of a physical section at a preceding mapping boundary. Starting swap was 1,333 MiB in the control and 2,025 MiB in the trial.
+
+| Measurement | Control | Section reuse |
+| --- | ---: | ---: |
+| Peak sampled Metal allocation (MiB) | 11,670 | 11,543 |
+| Longest post-70 s gap (ms) | 884 | 954 |
+| Diner FPS | 6.76 | 5.93 |
+| Prison cut FPS | 6.03 | 7.08 |
+| Later prologue FPS | 8.18 | 9.86 |
+
+At +248 s the control showed Lucia at the window. The trial showed the guard at the doorway and the cell walls. The differing camera progression and memory pressure limit the comparison. Keep the section switch opt-in. Neither run reached the bank. The local runs are `vimac-rebuilt-memory-headroom-motion-20261205-023854` and `vimac-rebuilt-memory-section-motion-20261205-024404`.

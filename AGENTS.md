@@ -1,6 +1,6 @@
 # Notes for AI coding agents
 
-- **What this is:** VIctory (a runtime that runs the Xbox Series build of GTA VI) built as a Windows program, run on Apple Silicon under CrossOver Wine plus Apple's D3DMetal. Rust workspace. The MIXVI working branch is `main`.
+- **What this is:** MIXVI builds on the VIctory runtime for the Xbox Series build of GTA VI. The Windows x86-64 executable runs on Apple Silicon under CrossOver Wine and Rosetta 2. The MIXVI profile uses the native Metal backend. Rust workspace. The MIXVI working branch is `main`.
 - **Start with:** `README.md` (status, how to run), `DEVELOPING.md` (rules, measuring), `WHATS-NEW.md` (latest changes), `docs/macos.md` (every Mac problem and fix), `docs/architecture.md` (VIctory's design).
 - **Code map:**
   - `crates/victory-loader`: maps and patches the game image.

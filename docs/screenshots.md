@@ -68,3 +68,23 @@ Original frames are in the following replay directories under `/Volumes/KINGSTON
 | `prison-cut-current-archive-set-20261204-145416-997582-pppc-control-interior-lifecycle-storage-6/0/window-134.jpg` | +134 s | The prologue title is visible with the yard showing through the missing walls. |
 | `prison-cut-current-archive-set-20261204-145738-826133-pppc-control-interior-lifecycle-storage-8/0/window-143.jpg` | +143 s | The yard is still exposed through the missing walls. |
 | `prison-cut-current-archive-set-20261204-145738-826133-pppc-control-interior-lifecycle-storage-8/0/window-155.jpg` | +155 s | The wall, bunk and window frame are in view. |
+
+### Cached read scheduling replay
+
+Original frames are in `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-151142-827028-pppc-control-interior-lifecycle-storage-10-storage-timing-cache-priority/0`.
+
+| Capture | Time | What is visible |
+| --- | ---: | --- |
+| `window-143.jpg` | +143 s | The prison window and yard are visible while the cell is still open around Lucia. |
+| `window-155.jpg` | +155 s | The yard still fills the view around the window. |
+| `window-163.jpg` | +163 s | The cell wall and bunk surround the window. |
+
+### Prison pre-skin producer replay
+
+Original frames are in `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-151709-851030-pppc-control-storage-10/0`.
+
+| Capture | Time | What is visible |
+| --- | ---: | --- |
+| `window-143.jpg` | +143 s | The room and bunks are visible. Large gaps in the uniform expose the yard beside both shoulders. |
+| `window-172.jpg` | +172 s | The large shoulder openings are still present before the camera turns. |
+| `window-178.jpg` | +178 s | The uniform still has openings after the camera turns toward the bunk. |

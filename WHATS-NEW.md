@@ -1,6 +1,6 @@
-# What's new on `main-mac`
+# What's new in MIXVI
 
-The `main-mac` branch runs VIctory on Apple Silicon. It starts from VIctory for macOS (Wine plus D3DMetal) and adds fixes from the Windows forks that already run the game well. Every change is tested on one MacBook Pro (M4 Pro, 48 GB) with the Xbox Series X profile.
+MIXVI development and Mac testing use `main` in the existing checkout. The historical `main-mac` notes below cover upstream's Wine and D3DMetal tests on a 48 GB M4 Pro with the Xbox Series X profile.
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
@@ -10,7 +10,7 @@ MIXVI renders through native Metal under Rosetta 2, with 1066×600 scene targets
 
 Texture-cache diagnostics now time map access, candidate selection and release. The internal SSD log replay showed a shorter cleanup spike, a 1.38-second frame gap at the cut, and a complete orange uniform in the +148 s shot. The other replay showed shoulder gaps. Both exited on schedule without Metal GPU errors. [Prison comparison](CONTINUE-WITH-AI.md#live-log-destination-and-the-prison-cut)
 
-Skipping below-budget texture scans removed the slow scan entries. The test still delivered worse prison frame pacing than its control, and the change stays in a private trial branch. [Trial results](CONTINUE-WITH-AI.md#trial-that-skips-texture-scans-below-budget)
+Skipping below-budget texture scans removed the slow scan entries. The trial still delivered worse prison frame pacing than its control. The playback profile uses the measured texture-cache path on `main`. [Trial results](CONTINUE-WITH-AI.md#trial-that-skips-texture-scans-below-budget)
 
 Per-draw color samples now pair with the indirect arguments and packed mesh inputs that produced them. During the reproduced shoulder failure, the upper back had 299 zero pre-skin positions in two frames. The adjacent garment piece kept valid positions. [Garment comparison](CONTINUE-WITH-AI.md#prison-hair-shoulders-and-late-interior)
 

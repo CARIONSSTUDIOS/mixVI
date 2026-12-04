@@ -42,6 +42,8 @@ Two diner replays found similar depth and base color alongside a threefold diffe
 
 ## Progress and screenshots
 
+The latest DirectStorage trace found that slow prison asset reads spent a median 560 ms waiting for a worker and 0.2 ms reading. Giving cached requests priority reduced the longest observed prison frame gap from 1.11 s to 0.78 s, while the cell took 18 s longer to finish loading. Playback uses the original scheduler. [Storage replay and measurements](CONTINUE-WITH-AI.md#cached-read-scheduling-trial)
+
 The M4 profile reaches the diner and prison scenes through native Metal under Rosetta 2. The diner cast and props have rendered in recorded replays. Facial detail, the phone, prison geometry, and frame pacing have varied across runs. The opening remains under verification. [Handoff and measurements](CONTINUE-WITH-AI.md) · [Screenshot index](docs/screenshots.md)
 
 On `main`, six and eight DirectStorage workers reduced the worst measured stall around the prison cut, with walls and bunks appearing later in both trials. The ten-worker profile remains the control for the next streaming fix. [Storage comparison](CONTINUE-WITH-AI.md#storage-concurrency-on-main)

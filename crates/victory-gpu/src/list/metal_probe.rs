@@ -289,6 +289,7 @@ struct ScenePatchSeries {
 }
 
 static SCENE_GATHER_ANCHOR: AtomicU64 = AtomicU64::new(0);
+static GATHER_BUFFER_RANGES: Mutex<BTreeMap<(u64, u64), u32>> = Mutex::new(BTreeMap::new());
 
 impl ScenePatchSeries {
     fn contains(&self, frame: u64) -> bool {
@@ -339,6 +340,12 @@ fn scene_gather_on() -> bool {
 
 fn trace_scene_gather(frame: u64) -> bool {
     scene_gather_on() && scene_patch_producers(frame).is_some()
+}
+
+fn gather_buffer_writers_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics")
+        && crate::switch::on("VICTORY_METAL_SCENE_PATCH_GATHER_BUFFER_WRITERS"))
 }
 
 fn scene_gather_stage(pipeline: &crate::pipeline::metal::MetalPipeline) -> Option<(u64, &'static str)> {
@@ -624,6 +631,9 @@ impl Recording {
             .is_some_and(|first| (first..=first.saturating_add(2)).contains(&frame));
         let scene_producers = scene_patch_producers(frame).is_some();
         let gather = scene_producers && trace_scene_gather(frame);
+        if gather && gather_buffer_writers_on() {
+            self.probe_gather_buffer_writers(frame, shader, used);
+        }
         if !skin && !post && !sun && !irradiance && !scene_producers {
             return;
         }
@@ -1272,17 +1282,54 @@ impl Recording {
         let Some(Root::Table(table)) = self.roots[1].get(usize::from(slot)) else { return };
         let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { return };
         let Some((address, bytes, stride)) = crate::descriptor::host::view_layout(&view) else { return };
+        if stage == "gather-1-inputs" && slot == 0 && matches!(offset, 264 | 280)
+            && gather_buffer_writers_on() && let Some(end) = address.checked_add(bytes)
+        {
+            GATHER_BUFFER_RANGES.lock().unwrap_or_else(|e| e.into_inner()).insert((address, end), offset);
+        }
         let cap = match (stage, slot, offset) {
             // Ray indices can point anywhere in the direction table. Keep
             // both complete in the requested frame so the records can be joined.
             ("trace-binned-mixed-bvh-with-far-before", 0, 56) => 2 << 20,
             ("trace-binned-mixed-bvh-with-far-before", 1, 0) => 4 << 20,
+            ("gather-1-inputs", 0, 264 | 280) => 256 << 10,
             _ => 128 << 10,
         };
         let len = bytes.min(cap);
         let path = folder.join(format!("buffer-{stage}-slot{slot}-dword{offset}-frame{frame}.bin"));
         if self.probe_buffer_snapshot(address, len, path) {
             tracing::info!(frame, stage, slot, offset, address, bytes, stride, "metal light probe buffer");
+        }
+    }
+
+    fn probe_gather_buffer_writers(&self, frame: u64, shader: &crate::pipeline::Shader, used: &[UsedResource]) {
+        let ranges = GATHER_BUFFER_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        if ranges.is_empty() {
+            return;
+        }
+        for used in used.iter().filter(|u| u.kind == ResourceType::Uav) {
+            let root = self.roots[1].get(usize::from(used.slot));
+            let (address, bytes) = match (used.root, root) {
+                (RootType::Table, Some(Root::Table(table))) => {
+                    let at = table + u64::from(used.table_offset_dwords) * 4;
+                    let Some(view) = crate::descriptor::view(at) else { continue };
+                    let Some((address, bytes)) = crate::descriptor::host::buffer_range(&view) else { continue };
+                    if bytes == 0 { continue }
+                    (address, Some(bytes))
+                }
+                (RootType::Descriptor, Some(Root::View(address))) => (*address, None),
+                _ => continue,
+            };
+            // A root UAV has no size. Report it only when its base address
+            // lies inside a range already bound to the consumer.
+            let end = address.saturating_add(bytes.unwrap_or(1));
+            for (&(start, stop), &gather_word) in ranges.iter() {
+                if address < stop && start < end {
+                    tracing::info!(frame, hash = %shader.hash, slot = used.slot,
+                        word = used.table_offset_dwords, address, ?bytes, gather_word, gather_address = start,
+                        "metal Final Gather buffer candidate writer");
+                }
+            }
         }
     }
 
@@ -1521,6 +1568,9 @@ impl Recording {
                 self.probe_gather_radiance(frame);
             } else {
                 self.probe_light_buffer(frame, stage, (0, 264));
+                if gather_store_trace_origin().is_some() || gather_buffer_writers_on() {
+                    self.probe_light_buffer(frame, stage, (0, 280));
+                }
             }
         }
         self.probe_packed_clothing_cull_records(pipeline, "before", None);

@@ -539,6 +539,18 @@ The warm comparisons used a temporary diagnostic build which preserved both inpu
 
 After moving the new trace hooks into their own module, the Windows x86-64 diagnostics release build succeeded. The host workspace passed 1,183 tests with 30 ignored, and the repository asset policy passed.
 
+##### Final Gather candidate buffer turnover
+
+The store trace now captures the three probe search loops and each comparison leading to the final choice. Candidate tracing covers the top-left 16×16 pixels inside the existing 32×32 store patch. The staged snapshot of slot 0 dword 280 covers the complete 31,008-byte candidate buffer. The snapshot at dword 264 covers all 144,704 bytes of the coefficient buffer.
+
+The bounded Rosetta 2 replays `diner-scene-patches-archive-set-20261204-064628-413709` and `diner-scene-patches-archive-set-20261204-064906-276181` kept both freeze guards, the warmed shader cache, and 600p-to-1080p MetalFX. The first used origin `(352,326)` and the second shifted to `(368,327)` to cover more measured drops. Across the two replays, all 599,241 candidate loads matched the independently read buffer, and all 743,468 score comparisons chose the expected index. Eight dispatches in the second replay exceeded trace capacity and were excluded.
+
+The shifted patch contained 192 adjacent-frame pairs with near-matching base color and depth, positive prior projection, and no positive current projection. Both frames visited candidates in every pair. The previous winner's raw 12-byte record was absent from the entire next buffer in all 192 pairs, including 21 that reused the previous numerical index. The same exact turnover occurred in all 2,878 control pairs that stayed lit. With an eight-pixel position tolerance, depth within 2%, and each packed normal byte within 12 code values, a similar record was available in the current loop for 7 of 192 drops and 198 of 2,878 controls. Start with producer data and reprojection when comparing probe identity across frames.
+
+Enable `VICTORY_METAL_SCENE_PATCH_GATHER_BUFFER_WRITERS=1` with the producer and Gather frame-series switches to log compute UAVs overlapping the sampled buffer ranges. It also works with the shader store trace disabled. The 110-second replay `diner-scene-patches-archive-set-20261204-065230-626233` completed with zero GPU errors. It logged 90 exact matching bindings each from `CS_ScreenProbes_ActivateProbes` at slot 1 dword 40 and `CS_ScreenProbes_ActivateRays` at slot 1 dword 80 to the candidate buffer. `CS_ScreenProbes_PrefilterRadianceMips` at slot 1 dword 16 matched the coefficient buffer 90 times. Each producer covered both alternating buffer locations. The local shader inspection found two 12-byte store sites in each activation shader and the 56-byte write in the prefilter. Capture bytes before and after those dispatches to isolate which stage supplies the failing records, then pair the writes with the producing pass's depth, normal, or radiance inputs.
+
+All three replays stopped on their timers with zero logged GPU errors. The Windows x86-64 diagnostics build succeeded, the host workspace passed 1,183 tests with 30 ignored, and the repository asset policy passed. The lighting and character defects remained visible in the game-window captures.
+
 ### Scene transitions and individual frame timing
 
 The opening is ready only when the diner entrance, phone close-up, prison title, and later camera changes each show the scene's characters, props, room and lighting on their first visible frames. Record the visual transition and the frame gaps together. A scene that fills in several seconds later still has a loading defect.

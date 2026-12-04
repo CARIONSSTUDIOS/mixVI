@@ -4389,6 +4389,9 @@ impl<'a> Lower<'a> {
                 0x29ac | 0x2a48 | 0x2b0c => self.trace_gather_contribution(origin, inst, b, i),
                 0x2578 | 0x26c8 | 0x2948 => self.trace_gather_base(origin, inst, b, i),
                 0x2588 | 0x2590 | 0x2598 | 0x25a0 | 0x26a0 => self.trace_gather_probe(origin, inst, b, i),
+                0x12c4 | 0x167c | 0x19f4 | 0x145c | 0x154c | 0x1814 | 0x1904 | 0x1b8c | 0x1c7c | 0x1f0c => {
+                    self.trace_gather_selection(origin, inst, b, i);
+                }
                 _ => {}
             }
         }

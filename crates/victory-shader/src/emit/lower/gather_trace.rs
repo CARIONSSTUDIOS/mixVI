@@ -10,24 +10,29 @@ impl Lower<'_> {
             First(origin) | Second(origin) => origin,
         };
         let [r, g, b] = rgb.map(|v| self.as_int(v));
-        let Some(selected) = self.gather_trace_pixels(origin, [x, y]) else { return };
+        let Some(selected) = self.gather_trace_pixels(origin, [x, y], 32) else { return };
         self.trace_shadow_checkpoint_words(inst, [x, y, r, g, b], Some(selected));
         if matches!(trace, Second(_)) && inst.machine.offset == 0x2bcc {
             self.trace_gather_lighting_inputs([x, y], selected);
         }
     }
 
-    fn gather_trace_pixels(&mut self, origin: [u32; 2], [x, y]: [V; 2]) -> Option<V> {
+    fn gather_trace_pixels(&mut self, origin: [u32; 2], [x, y]: [V; 2], width: u32) -> Option<V> {
         let [ox, oy] = origin.map(|v| self.s.m.i32(v));
-        let limit = self.s.m.i32(32);
-        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { return None };
-        let zero = self.s.m.i32(0);
+        let limit = self.s.m.i32(width);
         let c = self.cur;
         let dx = self.s.m.bin(c, Bin::Sub, x, ox);
         let dy = self.s.m.bin(c, Bin::Sub, y, oy);
         let in_x = self.s.m.cmp(c, pred::IULT, dx, limit);
         let in_y = self.s.m.cmp(c, pred::IULT, dy, limit);
         let inside = self.s.m.bin(c, Bin::And, in_x, in_y);
+        // Candidate loops can emit several records per pixel. Keep those
+        // records in the smaller patch and leave room for the output trace.
+        if width < 32 {
+            return Some(inside);
+        }
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { return None };
+        let zero = self.s.m.i32(0);
         let first = self.s.m.cmp(c, pred::EQ, group, zero);
         Some(self.s.m.bin(c, Bin::Or, inside, first))
     }
@@ -55,12 +60,16 @@ impl Lower<'_> {
     }
 
     fn gather_trace_lane(&mut self, origin: [u32; 2], b: usize, i: usize) -> Option<([V; 2], V)> {
+        self.gather_trace_lane_in(origin, b, i, 32)
+    }
+
+    fn gather_trace_lane_in(&mut self, origin: [u32; 2], b: usize, i: usize, width: u32) -> Option<([V; 2], V)> {
         let store = self.x.p.blocks.iter().flat_map(|block| &block.insts)
             .find(|inst| inst.machine.offset == 0x2bcc)?;
         // The final store keeps the scene coordinates assigned before these branches.
         let [x, y] = [store.read(Reg::V(0))?, store.read(Reg::V(1))?];
         let (x, y) = (self.i32_of(x).ok()?, self.i32_of(y).ok()?);
-        let selected = self.gather_trace_pixels(origin, [x, y])?;
+        let selected = self.gather_trace_pixels(origin, [x, y], width)?;
         let guard = self.guard(b, i).ok()?;
         let active = guard.map_or(selected, |guard| self.s.m.bin(self.cur, Bin::And, selected, guard));
         Some(([x, y], active))
@@ -164,7 +173,12 @@ impl Lower<'_> {
             return;
         }
 
-        let Some(index) = inst.read(Reg::V(33)).and_then(|value| self.i32_of(value).ok()) else { return };
+        self.trace_gather_record(inst, [x, y], active, 33);
+    }
+
+    fn trace_gather_record(&mut self, inst: &Inst, [x, y]: [V; 2], active: V, index_reg: u8) {
+        let Some(index) = inst.read(Reg::V(index_reg)).and_then(|value| self.i32_of(value).ok()) else { return };
+        let offset = inst.machine.offset;
         let Fields::Buffer { data: Some(Operand::Vector { reg, dwords }), .. } = inst.fields else { return };
         let zero = self.s.m.i32(0);
         let mut words = [zero; 4];
@@ -177,5 +191,40 @@ impl Lower<'_> {
         if dwords == 4 {
             self.trace_shadow_words(offset | 0x8000_0000, index, [x, y, d, zero, zero], Some(active));
         }
+    }
+
+    pub(super) fn trace_gather_selection(&mut self, origin: [u32; 2], inst: &Inst, b: usize, i: usize) {
+        let Some(([x, y], active)) = self.gather_trace_lane_in(origin, b, i, 16) else { return };
+        let site = inst.machine.offset;
+        match site {
+            0x12c4 | 0x167c | 0x19f4 => {
+                let index = match site { 0x12c4 => 47, 0x167c => 48, _ => 43 };
+                self.trace_gather_record(inst, [x, y], active, index);
+                return;
+            }
+            _ => {}
+        }
+
+        // Each candidate may update either of two winners. Log the comparison
+        // operands as well as the before, candidate, and after indices.
+        let (winner, candidate, scores) = match site {
+            0x145c => (33, 47, Some((0x1454, [48, 38]))),
+            0x154c => (34, 47, Some((0x1540, [49, 50]))),
+            0x1814 => (33, 48, Some((0x180c, [49, 38]))),
+            0x1904 => (34, 48, Some((0x18f8, [50, 51]))),
+            0x1b8c => (33, 43, Some((0x1b84, [44, 38]))),
+            0x1c7c => (34, 43, Some((0x1c70, [45, 46]))),
+            0x1f0c => (33, 34, None),
+            _ => return,
+        };
+        let indices = [inst.read(Reg::V(winner)), inst.read(Reg::V(candidate)), inst.write(Reg::V(winner))]
+            .map(|value| self.i32_of(value?).ok());
+        let [Some(old), Some(next), Some(chosen)] = indices else { return };
+        self.trace_shadow_checkpoint_words(inst, [x, y, old, next, chosen], Some(active));
+
+        let Some((comparison, regs)) = scores else { return };
+        let Some(compare) = self.x.p.blocks[b].insts.iter().find(|inst| inst.machine.offset == comparison) else { return };
+        let [Some(a), Some(b)] = regs.map(|reg| self.i32_of(compare.read(Reg::V(reg))?).ok()) else { return };
+        self.trace_shadow_words(comparison, next, [x, y, a, b, chosen], Some(active));
     }
 }

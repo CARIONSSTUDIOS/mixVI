@@ -110,3 +110,11 @@ In `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-202
 In `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-160316-900913-pppc-control-storage-10-phone-trace/0`, `window-082.jpg` shows the keypad. `window-084.jpg` shows faint detail on the handset after the live app surface was bound.
 
 In `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-160550-138152-pppc-control-storage-10-phone-app-trace/0/post`, `post-composite-output-frame1684-w1066-h600-f90-row4352.bin` and its frame-1692 counterpart show the dark handset. The corresponding `post-emissive-layer-source-94485-frame…` readbacks show the live header and text in both frames.
+
+The handset shader probes save to `post-lighting-surfaces-word1264-frame…` under the following local replay directories. The diagnostic encoding changes the composite, so use its base-color and attachment readbacks to identify the handset and interpret the values.
+
+| Replay directory under `/Volumes/KINGSTON/MIXVI-local-diagnostics/` | Frames | Captured input |
+| --- | --- | --- |
+| `prison-cut-current-archive-set-20261204-161507-686939-pppc-control-storage-10-phone-app-trace-samples/0/post` | 1672, 1680 | App RGB and initial gain |
+| `prison-cut-current-archive-set-20261204-161928-007911-pppc-control-storage-10-phone-app-trace-vertex-tint/0/post` | 1660, 1668 | Vertex tint and initial gain |
+| `prison-cut-current-archive-set-20261204-162321-622372-pppc-control-storage-10-phone-app-trace-facing/0/post` | 1666, 1674 | View-angle ratio and initial gain |

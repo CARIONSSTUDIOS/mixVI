@@ -125,6 +125,7 @@ pub(crate) struct Mac {
     pub shadow_sample_trace: bool,
     pub pppc_trace: super::super::PppcTrace,
     pub gather_store_trace: Option<super::super::GatherStoreTrace>,
+    pub phone_emissive_probe: super::super::PhoneEmissiveProbe,
     /// Pixel programs that ask for the depth test before the shader get
     /// the early depth-stencil flag (`emit::Options::early_depth`; the
     /// module notes).

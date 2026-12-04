@@ -763,6 +763,16 @@ pub enum PppcTrace {
     Mask,
 }
 
+/// Which handset emissive inputs replace the diagnostic render target.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PhoneEmissiveProbe {
+    #[default]
+    Off,
+    Sample,
+    VertexTint,
+    Facing,
+}
+
 /// `RootType::Other` code of a user-data dword the host fills at a dispatch
 /// whose counts are threads, not groups (the console's `DispatchX` with its
 /// thread-dimensions flag, 0x20): the dispatch's thread count in dimension
@@ -1002,6 +1012,8 @@ pub struct Options {
     pub pppc_trace: PppcTrace,
     /// Record screen-probe lighting inputs and outputs on Metal.
     pub gather_store_trace: Option<GatherStoreTrace>,
+    /// Export the selected handset inputs and emissive gain to its diagnostic MRT.
+    pub phone_emissive_probe: PhoneEmissiveProbe,
     /// Keep empty PPPC waves present for the depth-range exchange on Metal.
     pub pppc_wave64: bool,
     /// Resolve scalar copies and restored SGPRs when opening PPPC EXEC skips.
@@ -1662,6 +1674,7 @@ fn emit_form_with(
             shadow_sample_trace: options.shadow_sample_trace,
             pppc_trace: options.pppc_trace,
             gather_store_trace: options.gather_store_trace,
+            phone_emissive_probe: options.phone_emissive_probe,
             frame_seconds_at: options.frame_seconds_at,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,

@@ -33,6 +33,7 @@ mod fast_math;
 mod gather_trace;
 mod ray_miss_trace;
 mod probe_allocation_trace;
+mod phone_emissive_probe;
 mod inject_trace;
 mod halves;
 mod host16;
@@ -426,6 +427,7 @@ struct Lower<'a> {
     descriptors: Map<(Site, bool), &'a Source>,
     scalar: Map<Site, Address>,
     exports: Map<Site, &'a Export>,
+    phone_emissive_capture: phone_emissive_probe::Capture,
     interps: Map<Site, &'a Interp>,
     /// The lists of `x.res.waterfall` as sets: they are tested for every
     /// VALU instruction, and a bindless shader has hundreds of compares.
@@ -1101,6 +1103,7 @@ impl<'a> Lower<'a> {
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
+            phone_emissive_capture: Default::default(),
             interps: x.io.interps.iter().map(|(s, i)| (*s, i)).collect(),
             waterfall_compares: x.res.waterfall.compares.iter().copied().collect(),
             waterfall_reads: x.res.waterfall.reads.iter().copied().collect(),
@@ -4373,6 +4376,9 @@ impl<'a> Lower<'a> {
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
+        if r.is_ok() {
+            self.probe_phone_inputs(inst);
+        }
         if self.x.mac.shadow_sample_trace {
             self.trace_shadow_checkpoint(inst, b, i);
         }
@@ -11113,7 +11119,13 @@ impl<'a> Lower<'a> {
         // compiler crashes on (found by Ahmet-Dedeler, Marvisak/VIctory#1128).
         // Compilers emit an element's stores together; hosts expect that.
         let mut ready = Vec::with_capacity(stores.len());
+        let phone = self.phone_probe_export(e.target)?;
         for (id, col, value, half) in stores {
+            if let Some(channels) = phone {
+                elements(self, primitive)[id].usage |= 1 << col;
+                ready.push((id, col, ".f32", channels[usize::from(col)]));
+                continue;
+            }
             let mut x = self.i32_of(value)?;
             if let Some(high) = half {
                 // An f16 half, declared a 32-bit float on the host.

@@ -537,6 +537,20 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    let phone_tag: &[u8] = match options.phone_emissive_probe {
+        victory_shader::emit::PhoneEmissiveProbe::Off => b"",
+        victory_shader::emit::PhoneEmissiveProbe::Sample => b"phone emissive sample and gain to MRT5",
+        victory_shader::emit::PhoneEmissiveProbe::VertexTint => b"phone emissive vertex tint and gain to MRT5",
+        victory_shader::emit::PhoneEmissiveProbe::Facing => b"phone emissive facing ratio and gain to MRT5",
+    };
+    let key = if !phone_tag.is_empty() {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(phone_tag);
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let pppc_tag: &[u8] = match options.pppc_trace {
         victory_shader::emit::PppcTrace::Off => b"",
         victory_shader::emit::PppcTrace::Resampling => b"pppc branch trace",
@@ -801,6 +815,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         shadow_sample_trace: false,
         pppc_trace: victory_shader::emit::PppcTrace::Off,
         gather_store_trace: None,
+        phone_emissive_probe: victory_shader::emit::PhoneEmissiveProbe::Off,
         pppc_wave64: false,
         pppc_scalar_origins: false,
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
@@ -828,6 +843,35 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
     host_shader_with(container, runtime_options())
 }
 
+fn phone_emissive_probe() -> victory_shader::emit::PhoneEmissiveProbe {
+    use victory_shader::emit::PhoneEmissiveProbe;
+    static MODE: OnceLock<PhoneEmissiveProbe> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if !cfg!(feature = "diagnostics") || !crate::metal::on() {
+            return PhoneEmissiveProbe::Off;
+        }
+        match std::env::var("VICTORY_METAL_PROBE_PHONE_EMISSIVE").as_deref() {
+            Ok("sample") => PhoneEmissiveProbe::Sample,
+            Ok("vertex-tint") => PhoneEmissiveProbe::VertexTint,
+            Ok("facing") => PhoneEmissiveProbe::Facing,
+            _ => PhoneEmissiveProbe::Off,
+        }
+    })
+}
+
+pub(crate) fn phone_emissive_probe_for(hash: &str) -> victory_shader::emit::PhoneEmissiveProbe {
+    use victory_shader::emit::PhoneEmissiveProbe;
+    if hash != "909d7b7af414d9e0" {
+        return PhoneEmissiveProbe::Off;
+    }
+    let probe = phone_emissive_probe();
+    if probe != PhoneEmissiveProbe::Off {
+        static NOTE: OnceLock<()> = OnceLock::new();
+        NOTE.get_or_init(|| tracing::info!(hash, ?probe, "metal handset shader exports emissive inputs to MRT5"));
+    }
+    probe
+}
+
 /// [`host_shader`] made from `options` instead of this run's (cached under
 /// their own key): the BVH builder's own forms (`crate::pipeline::builder`).
 pub(crate) fn host_shader_with(
@@ -838,6 +882,12 @@ pub(crate) fn host_shader_with(
     static PPPC_WAVE64: OnceLock<bool> = OnceLock::new();
     static PPPC_SCALAR_ORIGINS: OnceLock<bool> = OnceLock::new();
     let mut options = options;
+    if phone_emissive_probe() != victory_shader::emit::PhoneEmissiveProbe::Off {
+        let probe = phone_emissive_probe_for(&blake3::hash(container).to_hex()[..16]);
+        if probe != victory_shader::emit::PhoneEmissiveProbe::Off {
+            options.phone_emissive_probe = probe;
+        }
+    }
     if crate::metal::on()
         && *SHADOW_LOCKSTEP.get_or_init(|| crate::switch::on("VICTORY_METAL_SHADOW_LOCKSTEP"))
         && &blake3::hash(container).to_hex()[..16] == "5cf00dc39042edaf"
@@ -1470,6 +1520,17 @@ mod tests {
         assert_ne!(translation_build(off), translation_build(on(0x3a4)));
         assert_ne!(translation_build(on(0x3a4)), translation_build(on(0x3a8)));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { frame_seconds_at: None, ..off }));
+    }
+
+    #[test]
+    fn phone_emissive_probes_have_distinct_cache_keys() {
+        use victory_shader::emit::PhoneEmissiveProbe;
+        let ordinary = victory_shader::emit::Options::default();
+        let probe = |phone_emissive_probe| victory_shader::emit::Options { phone_emissive_probe, ..ordinary };
+        let keys = [PhoneEmissiveProbe::Off, PhoneEmissiveProbe::Sample,
+            PhoneEmissiveProbe::VertexTint, PhoneEmissiveProbe::Facing]
+            .map(|mode| translation_build(probe(mode)));
+        assert_eq!(keys.into_iter().collect::<std::collections::BTreeSet<_>>().len(), keys.len());
     }
 
     #[test]

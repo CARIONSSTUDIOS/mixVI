@@ -21,6 +21,7 @@ const ORDER: Mac = Mac {
     shadow_sample_trace: false,
     pppc_trace: super::PppcTrace::Off,
     gather_store_trace: None,
+    phone_emissive_probe: super::PhoneEmissiveProbe::Off,
     early_depth: false,
     lock_helpers: false,
     lock_keys: false,

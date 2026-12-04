@@ -601,7 +601,8 @@ pub(crate) fn translate_linked(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let options = crate::shader_cache::runtime_options();
+    let mut options = crate::shader_cache::runtime_options();
+    options.phone_emissive_probe = ps.map(|shader| crate::shader_cache::phone_emissive_probe_for(&shader.hash)).unwrap_or_default();
     let (translated, from_cache) = crate::shader_cache::host_linked(
         &ms.full_hash,
         ps.map(|p| &p.full_hash),

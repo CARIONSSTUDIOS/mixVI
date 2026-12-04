@@ -8,6 +8,7 @@ pub(super) struct Capture {
     gain: Option<V>,
     before_facing: [Option<V>; 3],
     late_first: [Option<V>; 3],
+    instance_row: Option<V>,
 }
 
 impl Lower<'_> {
@@ -98,7 +99,10 @@ impl Lower<'_> {
     fn probe_phone_late_inputs(&mut self, inst: &Inst, name: &str) {
         // Split the per-instance intensity and the two red-channel terms.
         let (channel, value) = match (inst.machine.offset, name) {
-            (0xd4, "buffer_load_dword") => (0, inst.write(Reg::V(5))),
+            (0xd4, "buffer_load_dword") => {
+                self.phone_emissive_capture.instance_row = inst.read(Reg::V(6)).and_then(|v| self.i32_of(v).ok());
+                (0, inst.write(Reg::V(5)))
+            }
             (0xd58, "v_mul_legacy_f32") => (1, inst.read(Reg::V(32))),
             (0xe30, "v_mul_legacy_f32") => (2, inst.read(Reg::V(44))),
             _ => return,
@@ -124,10 +128,7 @@ impl Lower<'_> {
         let mut inside = self.s.m.bool(true);
         // Match the 32 by 32 readback patch at the native 1066 by 600 resolution.
         for (axis, start) in [(0, 648.0f32), (1, 258.0f32)] {
-            let Val::I32(position) = self.input(Input::Position(axis)) else {
-                return Err("handset probe needs the pixel position");
-            };
-            let position = self.as_float(position);
+            let position = self.phone_probe_position(axis)?;
             let begin = self.s.m.f32(start.to_bits());
             let end = self.s.m.f32((start + 32.0).to_bits());
             let at_or_after = self.s.m.cmp(c, pred::OGE, position, begin);
@@ -138,9 +139,47 @@ impl Lower<'_> {
         Ok(inside)
     }
 
+    fn phone_probe_position(&mut self, axis: u8) -> Result<V, Why> {
+        let Val::I32(position) = self.input(Input::Position(axis)) else {
+            return Err("handset probe needs the pixel position");
+        };
+        Ok(self.as_float(position))
+    }
+
+    fn phone_probe_instance_words(&mut self, gain: V, channels: &mut [V; 4]) -> Result<(), Why> {
+        let row = self.phone_emissive_capture.instance_row.ok_or("handset instance row was not lowered")?;
+        let c = self.cur;
+        let x = self.phone_probe_position(0)?;
+        let gain = self.as_int(gain);
+        let [before_649, before_650, before_651, before_652] = [649.0f32, 650.0, 651.0, 652.0].map(|edge| {
+            let edge = self.s.m.f32(edge.to_bits());
+            self.s.m.cmp(c, pred::OLT, x, edge)
+        });
+        // The first four columns carry the exact instance index and gain bits.
+        // Each column stores one 16-bit half as four nibbles, low to high.
+        let word = self.s.m.select(c, before_650, row, gain);
+        let low = self.s.m.select(c, before_650, before_649, before_651);
+        let zero = self.s.m.i32(0);
+        let sixteen = self.s.m.i32(16);
+        let shift = self.s.m.select(c, low, zero, sixteen);
+        let half = self.s.m.bin(c, Bin::LShr, word, shift);
+        let mask = self.s.m.i32(15);
+        let scale = self.s.m.f32((1.0f32 / 15.0).to_bits());
+        for (channel, shift) in channels.iter_mut().zip([0, 4, 8, 12]) {
+            let shift = self.s.m.i32(shift);
+            let bits = self.s.m.bin(c, Bin::LShr, half, shift);
+            let nibble = self.s.m.bin(c, Bin::And, bits, mask);
+            let digit = self.s.m.cast(c, Cast::UiToFp, nibble, self.s.t.f32);
+            let encoded = self.s.m.bin(c, Bin::Mul, digit, scale);
+            *channel = self.s.m.select(c, before_652, encoded, *channel);
+        }
+        Ok(())
+    }
+
     pub(super) fn phone_probe_export(&mut self, export: &Export) -> Result<Option<[V; 4]>, Why> {
-        let late = self.x.mac.phone_emissive_probe.writes_base_color();
-        if !self.s.pixel || self.x.mac.phone_emissive_probe == PhoneEmissiveProbe::Off
+        let mode = self.x.mac.phone_emissive_probe;
+        let late = mode.writes_base_color();
+        if !self.s.pixel || mode == PhoneEmissiveProbe::Off
             || export.target != Target::Color(if late { 0 } else { 5 })
         {
             return Ok(None);
@@ -150,14 +189,17 @@ impl Lower<'_> {
         };
         let gain = self.phone_emissive_capture.gain.ok_or("handset gain site was not lowered")?;
         if late {
-            let [red, green, blue, luminance] = [red, green, blue, gain].map(|v| self.encode_phone_term(v));
+            let [encoded_red, green, blue, luminance] = [red, green, blue, gain].map(|v| self.encode_phone_term(v));
             // Reserve low alpha for ordinary base-color data in the readback.
             let scale = self.s.m.f32(0.75f32.to_bits());
             let bias = self.s.m.f32(0.25f32.to_bits());
             let scaled = self.s.m.bin(self.cur, Bin::Mul, luminance, scale);
             let marked = self.s.m.bin(self.cur, Bin::Add, scaled, bias);
             let inside = self.phone_probe_patch()?;
-            let mut channels = [red, green, blue, marked];
+            let mut channels = [encoded_red, green, blue, marked];
+            if mode == PhoneEmissiveProbe::LateInputs {
+                self.phone_probe_instance_words(red, &mut channels)?;
+            }
             for (channel, original) in channels.iter_mut().zip(export.values) {
                 if let Some(original) = original {
                     let original = self.float_of(original)?;

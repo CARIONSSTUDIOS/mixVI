@@ -1972,6 +1972,69 @@ impl Recording {
         true
     }
 
+    fn probe_phone_instance_buffer(&mut self, frame: u64, source: u32, folder: &std::path::Path) {
+        const STRIDE: u64 = 128;
+        const LIMIT: u64 = 4 * 1024 * 1024;
+        let Some(&Root::Table(table)) = self.roots[0].get(1) else { return };
+        let Some(descriptor) = table.checked_add(24 * 4) else { return };
+        let Some(view) = crate::descriptor::view(descriptor) else { return };
+        let Some((address, bytes, STRIDE)) = crate::descriptor::host::view_layout(&view) else { return };
+        let capture = bytes.min(LIMIT) / STRIDE * STRIDE;
+        if capture == 0 {
+            return;
+        }
+        // The exact row index is in the pixel marker, which arrives after the draw.
+        let mut data = vec![0; capture as usize];
+        let read_title = crate::host::read_into(address as *const u8, &mut data);
+        let palette = (read_title && bytes == STRIDE).then(|| {
+            // The low 16 bits at byte 116 select the palette for this draw.
+            u32::from(u16::from_le_bytes([data[116], data[117]]))
+        });
+        let saved_title = read_title
+            && std::fs::write(folder.join(format!("phone-instance-title-{source}-frame{frame}.bin")), data).is_ok();
+        let cpu_len = if saved_title { capture } else { 0 };
+        let native = self.probe_heap_buffer_entry(descriptor);
+        let place = self.translate_cached(address, capture);
+        let copied_gpu = place.map_or(0, |p| (p.left as u64).min(capture) / STRIDE * STRIDE);
+        let gpu_address = place.map(|p| p.gpu);
+        let gpu_len = if self.probe_buffer_snapshot(
+            address, copied_gpu, folder.join(format!("phone-instance-metal-{source}-frame{frame}.bin")),
+        ) { copied_gpu } else { 0 };
+        tracing::info!(frame, source, address, bytes, cpu_len, gpu_len, ?gpu_address, ?native,
+            "metal handset instance buffer readback");
+        if let Some(palette) = palette.filter(|&palette| palette < 384) {
+            self.probe_phone_palette(frame, source, palette, folder);
+        }
+    }
+
+    fn probe_phone_palette(&mut self, frame: u64, source: u32, palette: u32, folder: &std::path::Path) {
+        let Some(&Root::Table(table)) = self.roots[0].first() else { return };
+        let Some(descriptor) = table.checked_add(520 * 4) else { return };
+        let Some(view) = crate::descriptor::view(descriptor) else { return };
+        let Some((base, bytes, 16)) = crate::descriptor::host::view_layout(&view) else { return };
+        let offset = u64::from(palette) * 16;
+        let Some(address) = base.checked_add(offset).filter(|_| offset + 16 <= bytes) else { return };
+        let mut data = [0; 16];
+        let saved_title = crate::host::read_into(address as *const u8, &mut data)
+            && std::fs::write(folder.join(format!("phone-palette-title-{source}-frame{frame}.bin")), data).is_ok();
+        let native = self.probe_heap_buffer_entry(descriptor);
+        let gpu_address = self.translate_cached(address, 16).map(|p| p.gpu);
+        let saved_metal = self.probe_buffer_snapshot(
+            address, 16, folder.join(format!("phone-palette-metal-{source}-frame{frame}.bin")),
+        );
+        tracing::info!(frame, source, palette, address, offset, saved_title, saved_metal, ?gpu_address, ?native,
+            "metal handset palette readback");
+    }
+
+    fn probe_heap_buffer_entry(&self, descriptor: u64) -> Option<(u32, crate::descriptor::metal::Entry)> {
+        let (start, end, step, heap) = self.heap_spans[0]?;
+        if !(start..end).contains(&descriptor) || step == 0 {
+            return None;
+        }
+        let index = ((descriptor - start) / step) as u32;
+        heap.probe_entry(index).map(|(_, entry)| (index, entry))
+    }
+
     fn probe_gpu_scene_constant(&mut self, byte_offset: u32, path: PathBuf) {
         self.probe_gpu_compute_constants((0, 1032), byte_offset, 4, path);
     }
@@ -3780,7 +3843,8 @@ impl Recording {
             }
             drop(sources);
             self.end_pass();
-            if crate::shader_cache::phone_emissive_probe_for(&shader.hash).writes_base_color()
+            let phone_probe = crate::shader_cache::phone_emissive_probe_for(&shader.hash);
+            if phone_probe.writes_base_color()
                 && let Some((_, _, _, _, format)) = self.colors.first().and_then(Option::as_ref)
                     .and_then(|target| super::attachment(target, false))
             {
@@ -3794,6 +3858,11 @@ impl Recording {
             self.probe_material_binding(frame, stage, &material, layout, heap, index);
             self.probe_post_constants(frame, &format!("{stage}-uv-{index}"), 0, (2, 0));
             if let Some(folder) = post_folder() {
+                if phone_probe == victory_shader::emit::PhoneEmissiveProbe::LateInputs
+                    && (texture.width, texture.height) == (736, 1280)
+                {
+                    self.probe_phone_instance_buffer(frame, index, folder);
+                }
                 // The display sample uses a scene blend factor and the
                 // packed export uses a separate brightness scale.
                 for (word, offset, bytes, name) in [

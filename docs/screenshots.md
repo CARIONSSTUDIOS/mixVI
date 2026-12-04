@@ -130,3 +130,7 @@ In `prison-cut-current-archive-set-20261204-164606-644805-pppc-control-storage-1
 The matching dim `late-inputs` replay is `prison-cut-current-archive-set-20261204-165021-183162-pppc-control-storage-10-phone-app-trace-late-inputs-patch-series/0`. Frame 1643 and frame 1651 in the same two patch files pair the per-instance brightness and the two red multipliers with the original packed output. `post/post-emissive-layer-source-95210-frame…` contains the live app samples.
 
 Frame 1670 in `prison-cut-current-archive-set-20261204-165222-104648-pppc-control-storage-10-phone-app-trace-late-inputs-patch-series/0/post` repeats the dim comparison. The live app readback is `post-emissive-layer-source-68546-frame1670-w736-h1280-f71-row3072.bin` in that folder.
+
+Frame 1626 in `prison-cut-current-archive-set-20261204-165941-041349-pppc-control-storage-10-phone-app-trace-late-inputs/0/post` has the exact row and brightness encoded in lighting surface 584. `phone-instance-title-36410-frame1626.bin` and `phone-instance-metal-36410-frame1626.bin` contain the matching 128-byte records. The original dim output is in lighting surface 1264.
+
+In `prison-cut-current-archive-set-20261204-170650-579849-pppc-control-storage-10-phone-app-trace-late-inputs/0`, `window-082.jpg` shows the dark handset beside the printed table, with the small diagnostic square. The local `post/phone-palette-{title,metal}-66513-frame…` files for frames 1651 and 1659 hold the matching 16-byte palette records, alongside the instance and live-app readbacks.

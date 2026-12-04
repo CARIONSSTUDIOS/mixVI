@@ -738,15 +738,26 @@ impl Recording {
         } else {
             return;
         };
-        static CAPTURED: Mutex<BTreeSet<&str>> = Mutex::new(BTreeSet::new());
-        if post_folder().is_none() || !CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).insert(stage) {
+        let pppc_tiles = stage == "sun-cascade-checkerboard-pppc"
+            && crate::switch::on("VICTORY_METAL_TRACE_SUN_TILES")
+            && post_image_stage_on(stage);
+        // An indirect cascade can have zero work. Capture the PPPC tile trace
+        // once for each explicit request so the first frame cannot use up both.
+        let per_request = pppc_tiles
+            && settings().is_some_and(|(at, _)| matches!(at, ProbeAt::Requested { twice: true, .. }));
+        if per_request && settings().and_then(|(at, _)| at.frame()) != Some(frame) {
+            return;
+        }
+        static CAPTURED: Mutex<BTreeSet<(&str, u64)>> = Mutex::new(BTreeSet::new());
+        let key = (stage, if per_request { frame } else { 0 });
+        if post_folder().is_none() || !CAPTURED.lock().unwrap_or_else(|e| e.into_inner()).insert(key) {
             return;
         }
         tracing::info!(frame, stage, hash, handle = texture.handle, format = texture.format,
             usage = texture.usage, "metal sun mask probe before cascade write");
         self.probe_post_image(frame, stage, "before-cascade", texture.clone(), 0);
-        let filtered = if stage == "sun-cascade-checkerboard"
-            && crate::switch::on("VICTORY_METAL_TRACE_SUN_TILES")
+        let filtered = if pppc_tiles
+            || (stage == "sun-cascade-checkerboard" && crate::switch::on("VICTORY_METAL_TRACE_SUN_TILES"))
         {
             self.probe_sun_tiles(frame, stage)
         } else {
@@ -759,7 +770,13 @@ impl Recording {
         let folder = post_folder()?;
         // A five-bit selector picks an eight-byte offset record. The dispatch
         // adds its group index to that offset to fetch a packed 16x16 tile.
-        for (slot, word, limit) in [(1, 48, 4), (1, 8, 32 * 8), (0, 480, 128 << 10)] {
+        let tile_inputs = [(1, 48, 4), (1, 8, 32 * 8), (0, 480, 128 << 10)];
+        let pppc_inputs: &[(usize, u64, u64)] = if stage == "sun-cascade-checkerboard-pppc" {
+            &[(1, 32, 128), (1, 56, 1024), (1, 72, 1024), (0, 80, 1536)]
+        } else {
+            &[]
+        };
+        for &(slot, word, limit) in tile_inputs.iter().chain(pppc_inputs) {
             let Some(&Root::Table(table)) = self.roots[1].get(slot) else { continue };
             let Some(view) = crate::descriptor::view(table + word * 4) else { continue };
             let range = match *view {
@@ -774,6 +791,33 @@ impl Recording {
         }
         let &Root::Table(table) = self.roots[1].first()? else { return None };
         let (start, end, step, heap) = self.heap_spans[0]?;
+        if stage == "sun-cascade-checkerboard-pppc" {
+            // Capture the receiver inputs, including the packed input to the mask write
+            // and the depth plane reduced across both pixels of the checkerboard pair.
+            for word in [272, 296, 336, 344, 416] {
+                let Some(address) = table.checked_add(u64::from(word) * 4) else { continue };
+                if !(start..end).contains(&address) {
+                    continue;
+                }
+                let Some(texture) = heap.tex_at(((address - start) / step) as u32) else { continue };
+                let level = self.probe_srv_record(1, (0, word)).and_then(|(_, desc)| desc).map_or(0, |d| d[4]);
+                tracing::info!(frame, stage, word, level, extent = ?shape(&texture), format = texture.format,
+                    handle = texture.handle, "metal cascade receiver input");
+                if level >= texture.mips {
+                    continue;
+                }
+                let name = format!("receiver-word{word}");
+                if texture.format == mtl::DEPTH32_FLOAT_STENCIL8 {
+                    if let Some(view) = texture.view((texture.format, texture.kind, level, 1, 0, 1, 0)) {
+                        let size = ((texture.width >> level).max(1), (texture.height >> level).max(1));
+                        let path = format!("post-{stage}-{name}-frame{frame}");
+                        self.probe_depth_view(texture, view.handle, size, folder, &path, false);
+                    }
+                } else {
+                    self.probe_post_image(frame, stage, &name, texture, level);
+                }
+            }
+        }
         let address = table.checked_add(504 * 4)?;
         if !(start..end).contains(&address) { return None; }
         let filtered = heap.tex_at(((address - start) / step) as u32)?;
@@ -2171,23 +2215,18 @@ impl Recording {
         level: u32,
     ) {
         use crate::metal::texture::kind;
-        // Reserve the bounded readback budget for the stages requested by the caller.
-        static STAGES: OnceLock<Vec<String>> = OnceLock::new();
-        let stages = STAGES.get_or_init(|| {
-            std::env::var("VICTORY_METAL_PROBE_IMAGE_STAGES").unwrap_or_default()
-                .split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
-        });
-        if !stages.is_empty() && !stages.iter().any(|s| s == stage) {
+        if !post_image_stage_on(stage) {
             return;
         }
         if texture.samples != 1 || !matches!(texture.kind, kind::ONE | kind::TWO) {
             return;
         }
+        let sun_checkerboard = matches!(stage, "sun-cascade-checkerboard" | "sun-cascade-checkerboard-pppc");
         let (element, block) = match texture.format {
             mtl::R8_UINT | mtl::R8_UNORM if stage.starts_with("packed-shadow-detail") => (1, 1),
             mtl::R16_UNORM if stage == "packed-shadow-detail-checkerboard-visibility" => (2, 1),
-            mtl::R8_UNORM | mtl::R8_UINT if stage == "sun-cascade-checkerboard" => (1, 1),
-            mtl::R16_UNORM if stage == "sun-cascade-checkerboard" => (2, 1),
+            mtl::R8_UNORM | mtl::R8_UINT if sun_checkerboard => (1, 1),
+            mtl::R16_UNORM if sun_checkerboard => (2, 1),
             mtl::R8_UINT | mtl::R8_UNORM if stage == "lighting-surfaces" => (1, 1),
             mtl::RG8_UNORM | mtl::R16_UNORM if stage == "lighting-surfaces" => (2, 1),
             mtl::RGBA8_SNORM | mtl::RGBA8_UINT | mtl::RG16_UNORM | mtl::RGB10A2_UINT if stage == "lighting-surfaces" => (4, 1),
@@ -2918,6 +2957,16 @@ impl Recording {
             saved: AtomicBool::new(false), _texture: Some(texture),
         });
     }
+}
+
+fn post_image_stage_on(stage: &str) -> bool {
+    // Reserve the bounded readback budget for the stages requested by the caller.
+    static STAGES: OnceLock<Vec<String>> = OnceLock::new();
+    let stages = STAGES.get_or_init(|| {
+        std::env::var("VICTORY_METAL_PROBE_IMAGE_STAGES").unwrap_or_default()
+            .split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+    });
+    stages.is_empty() || stages.iter().any(|s| s == stage)
 }
 
 fn head_geometry(stage: &str) -> bool {

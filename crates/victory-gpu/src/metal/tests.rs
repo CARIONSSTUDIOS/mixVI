@@ -362,6 +362,78 @@ fn wave64_tile_origin_reaches_both_halves() {
     }
 }
 
+/// A masked DPP8 reduction behind a divergent branch must combine both SIMD
+/// groups of each console wave without mixing the two waves in an 8×16 group.
+#[test]
+fn wave64_checkerboard_depth_extrema_reach_both_halves() {
+    use victory_shader::emit::{self, Options, root::{Visibility, with_root_signature}};
+    use victory_shader::Container;
+
+    let Some(m) = bridge("wave64_checkerboard_depth_extrema_reach_both_halves") else { return };
+    let words = [
+        0xbe840300, 0xbe850380, 0xf4080202, 0xfa000000, // output descriptor
+        0xd7460010, 0x04010701, 0x3a3220a0, 0x7e320d19, // value = float(flat thread id ^ 32)
+        0x36062081, 0xd4c2006a, 0x02020681, 0xbe8c246a, // select odd lanes
+        0xbf880031, // branch around the reductions and stores when EXEC is empty
+        // Minimum with +infinity for inactive lanes, then restore EXEC.
+        0xbe8025c1, 0x7e0402ff, 0x7f800000, 0xd5010002,
+        0x00023302, 0x1e0404e9, 0xde54c102, 0x1e0404e9,
+        0x93601202, 0x1e0404e9, 0x00092402, 0x1e0404fa,
+        0xff094002, 0xd7780003, 0x02010102, 0x1e040503,
+        0xd7600002, 0x02014102, 0x1e040402, 0xd7600002,
+        0x02010102, 0xbefe0400,
+        // Maximum with -infinity for inactive lanes.
+        0xbe8025c1, 0x7e0402ff,
+        0xff800000, 0xd5010002, 0x00023302, 0x200404e9,
+        0xde54c102, 0x200404e9, 0x93601202, 0x200404e9,
+        0x00092402, 0x200404fa, 0xff094002, 0xd7780003,
+        0x02010102, 0x20040503, 0xd7600003, 0x02014102,
+        0x20040403, 0xd7600003, 0x02010102, 0xbefe0400,
+        0x7e040202, 0x7e060203, 0x34202083, 0xe0741000, // store both extrema in the active lanes
+        0x80020210, 0xbefe040c, 0xbf810000,
+    ];
+    let native = lane_fixture_program(&words, true, [8, 16, 1]);
+    let p = victory_shader::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let st = victory_shader::structure::structure(&p).unwrap();
+    let res = victory_shader::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = victory_shader::io::raise(&p, &native).unwrap();
+    let heap = Memory::new(1 << 16);
+    let data = Memory::new(1 << 16);
+    let wh = m.wrap(heap.at, heap.len).unwrap();
+    let wd = m.wrap(data.at, data.len).unwrap();
+    // SAFETY: both wraps live until the command writing these 1024 bytes finishes.
+    unsafe { heap.at.cast::<Entry>().write(Entry { gpu: wd.gpu, view: 0, metadata: 1024 }) };
+    let options = Options {
+        host_wave32: true, halves_local: true, halves_exchange: true, halves_walk: true,
+        halves_whole_wave: true, halves_whole_wave_no_lds: true, ..Options::default()
+    };
+    let shader = emit::emit_with(&Container { parts: Vec::new() }, &native, &p, &st, &io, &res, options)
+        .expect("translate the checkerboard extrema");
+    let layout = crate::pipeline::layout::layout(&[(&shader, Visibility::All)], true, true);
+    let container = with_root_signature(&shader.dxil, &layout.root.serialize()).unwrap();
+    let pipeline = m.compute_pipeline(&container).expect("convert the checkerboard extrema");
+    assert_eq!(pipeline.threads, [8, 16, 1]);
+    data.words()[..256].fill(0xdeadbeef);
+    let mut stream = Stream::default();
+    stream.dispatch(pipeline.handle, pipeline.threads, (wh.handle, 0), &[0; 16], [1, 1, 1]);
+    let serial = m.submit(&mut stream).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), 0);
+    for (lane, pair) in data.words()[..256].chunks_exact(2).enumerate() {
+        let wave = (lane & !63) as f32;
+        let expected = if lane % 2 == 1 {
+            [(wave + 1.0).to_bits(), (wave + 63.0).to_bits()]
+        } else {
+            [0xdeadbeef; 2]
+        };
+        assert_eq!(pair, expected, "flat thread {lane}");
+    }
+    m.release(pipeline.handle);
+    for h in [wh.handle, wd.handle] {
+        m.release(h);
+    }
+}
+
 #[cfg(victory_dxc_metal)]
 #[test]
 fn the_binding_contract_runs_on_metal_through_the_converter() {

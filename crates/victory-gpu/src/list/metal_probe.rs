@@ -18,6 +18,11 @@ const SKIN_ATLAS: (u8, u32) = (0, 968);
 const ATLAS_SHAPES: [[u32; 3]; 2] = [[6384, 75, 1], [7680, 90, 1]];
 const TILE_LIST_SHAPES: [[u32; 3]; 2] = [[134, 75, 13], [160, 90, 13]];
 const SCREEN_PROBE_RESOLVE: &str = "34fb51b8a0312e82";
+const ACTIVATE_PROBES: &str = "b538852f58c99307";
+const ACTIVATE_RAYS: &str = "39f0e9aeb156a61c";
+const INJECT_PROBE_RADIANCE: &str = "6bb493a39685ddcc";
+const FILTER_PROBE_RADIANCE: &str = "8cb27ccf2d50c606";
+const PREFILTER_PROBE_RADIANCE: &str = "17e736204a05a105";
 
 fn shape(texture: &MetalTexture) -> [u32; 3] {
     [texture.width, texture.height, texture.depth_or_layers]
@@ -81,7 +86,7 @@ fn screen_probe_stage(pipeline: &crate::pipeline::metal::MetalPipeline) -> Optio
     }
     let (shader, _) = pipeline.stages.first()?;
     let stage = match shader.hash.as_str() {
-        "39f0e9aeb156a61c" => "activate-rays",
+        ACTIVATE_RAYS => "activate-rays",
         "aff1236477734c5c" => "evaluate-ray-requests",
         "cb6adcc6da2613ff" => "evaluate-binned-ray-requests",
         "66d8f8f6a74feddb" => "generate-ray-bins",
@@ -98,9 +103,9 @@ fn screen_probe_stage(pipeline: &crate::pipeline::metal::MetalPipeline) -> Optio
         "a953d5b93efe8424" => "trace-fallback",
         "342bb35d9dcadea5" => "resolve-voxel-rays",
         "75aa1158d1443760" => "resolve-probe-gbuffer",
-        "6bb493a39685ddcc" => "inject-probe-radiance",
-        "8cb27ccf2d50c606" => "filter-probe-radiance",
-        "17e736204a05a105" => "prefilter-probe-radiance",
+        INJECT_PROBE_RADIANCE => "inject-probe-radiance",
+        FILTER_PROBE_RADIANCE => "filter-probe-radiance",
+        PREFILTER_PROBE_RADIANCE => "prefilter-probe-radiance",
         _ => return None,
     };
     Some((frame, stage))
@@ -346,6 +351,21 @@ fn gather_buffer_writers_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| cfg!(feature = "diagnostics")
         && crate::switch::on("VICTORY_METAL_SCENE_PATCH_GATHER_BUFFER_WRITERS"))
+}
+
+fn gather_buffer_stages_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics")
+        && crate::switch::on("VICTORY_METAL_SCENE_PATCH_GATHER_BUFFER_STAGES"))
+}
+
+fn gather_atlas_frame(frame: u64) -> bool {
+    static STRIDE: OnceLock<u64> = OnceLock::new();
+    let stride = *STRIDE.get_or_init(|| {
+        std::env::var("VICTORY_METAL_SCENE_PATCH_GATHER_ATLAS_STRIDE").ok()
+            .and_then(|value| value.parse().ok()).filter(|stride| *stride > 0).unwrap_or(1)
+    });
+    frame.is_multiple_of(stride)
 }
 
 fn scene_gather_stage(pipeline: &crate::pipeline::metal::MetalPipeline) -> Option<(u64, &'static str)> {
@@ -1293,6 +1313,7 @@ impl Recording {
             ("trace-binned-mixed-bvh-with-far-before", 0, 56) => 2 << 20,
             ("trace-binned-mixed-bvh-with-far-before", 1, 0) => 4 << 20,
             ("gather-1-inputs", 0, 264 | 280) => 256 << 10,
+            (stage, 1, 16) if stage.starts_with("gather-prefilter-") => 256 << 10,
             _ => 128 << 10,
         };
         let len = bytes.min(cap);
@@ -1526,6 +1547,7 @@ impl Recording {
         pipeline: &crate::pipeline::metal::MetalPipeline,
         groups: Option<[u32; 3]>,
     ) {
+        self.probe_gather_buffer_stage(pipeline, "after");
         self.probe_packed_clothing_cull_records(pipeline, "after", groups);
         self.probe_scene_light_producer(pipeline, false);
         if let Some(groups) = groups
@@ -1557,6 +1579,7 @@ impl Recording {
     }
 
     pub(super) fn probe_before_dispatch(&mut self, pipeline: &crate::pipeline::metal::MetalPipeline) {
+        self.probe_gather_buffer_stage(pipeline, "before");
         self.probe_scene_light_producer(pipeline, true);
         if let Some((frame, stage)) = scene_gather_stage(pipeline) {
             self.probe_light_buffer(frame, stage, (1, 0));
@@ -1568,7 +1591,7 @@ impl Recording {
                 self.probe_gather_radiance(frame);
             } else {
                 self.probe_light_buffer(frame, stage, (0, 264));
-                if gather_store_trace_origin().is_some() || gather_buffer_writers_on() {
+                if gather_store_trace_origin().is_some() || gather_buffer_writers_on() || gather_buffer_stages_on() {
                     self.probe_light_buffer(frame, stage, (0, 280));
                 }
             }
@@ -1577,6 +1600,56 @@ impl Recording {
         if let Some((frame, stage)) = screen_probe_stage(pipeline) {
             self.probe_screen_ray_io(frame, stage, "before");
         }
+    }
+
+    fn probe_gather_buffer_stage(&mut self, pipeline: &MetalPipeline, phase: &str) {
+        if !gather_buffer_stages_on() {
+            return;
+        }
+        let Some((shader, _)) = pipeline.stages.first() else { return };
+        let frame = crate::frame::current();
+        if !trace_scene_gather(frame) {
+            return;
+        }
+        let atlas = gather_atlas_frame(frame);
+        if atlas {
+            match (shader.hash.as_str(), phase) {
+                (INJECT_PROBE_RADIANCE, "after") => self.probe_screen_ray_io(frame, "inject-probe-radiance", phase),
+                (FILTER_PROBE_RADIANCE, "before") => {
+                    self.probe_gather_atlas_input(frame, "filter-probe-radiance", "before-dword64", (1, 64));
+                }
+                (FILTER_PROBE_RADIANCE, "after") => self.probe_screen_ray_io(frame, "filter-probe-radiance", phase),
+                _ => {}
+            }
+        }
+        let (stage, output) = match shader.hash.as_str() {
+            ACTIVATE_PROBES => ("activate-probes", 40),
+            ACTIVATE_RAYS => ("activate-rays", 80),
+            PREFILTER_PROBE_RADIANCE => ("prefilter", 16),
+            _ => return,
+        };
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let label = format!("gather-{stage}-{phase}-{seq}");
+        self.probe_light_buffer(frame, &label, (1, output));
+        if stage == "prefilter" && phase == "before" {
+            self.probe_light_buffer(frame, &label, (0, 280));
+            if atlas {
+                self.probe_gather_atlas_input(frame, "probe-prefilter-atlas", &label, (1, 8));
+            }
+        }
+    }
+
+    fn probe_gather_atlas_input(&mut self, frame: u64, stage: &str, label: &str, binding: (u8, u32)) {
+        let Some((resource, desc)) = self.probe_srv_record(1, binding) else { return };
+        let (format, level) = desc.map_or((0, 0), |desc| (desc[0], desc[4]));
+        let Some(texture) = crate::metal::texture::texture_as(resource, format) else { return };
+        if level >= texture.mips {
+            return;
+        }
+        tracing::info!(frame, stage, label, level, format = texture.format, w = texture.width, h = texture.height,
+            handle = texture.handle, memory = texture.memory, "metal screen probe atlas input");
+        self.probe_post_image(frame, stage, label, texture, level);
     }
 
     fn probe_scene_light_producer(&mut self, pipeline: &crate::pipeline::metal::MetalPipeline, before: bool) {

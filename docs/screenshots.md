@@ -124,3 +124,5 @@ The `late-terms` diagnostic records its encoded values under `post-lighting-surf
 Frames 1626 and 1634 in `prison-cut-current-archive-set-20261204-163734-160859-pppc-control-storage-10-phone-app-trace-late-terms/0/post` repeat the bright-emissive measurement with a separate playback of the same camera shot.
 
 The local `instrumented-native-contact.png` in `prison-cut-current-archive-set-20261204-163949-892847-pppc-control-storage-10-phone-app-trace-late-terms/0` pairs frames 1645 and 1653. The first image shows the close-up, and the second shows the camera on Lucia. Only frame 1645 is part of the emissive comparison.
+
+In `prison-cut-current-archive-set-20261204-164606-644805-pppc-control-storage-10-phone-app-trace-late-terms-patch-series/0`, `window-085.jpg` shows a dark phone with the small diagnostic square. The `post/scene-patch-base-color-frame…` and `post/scene-patch-emissive-frame…` files contain the paired 32×32 reads across the cut. The full app source samples in frames 1636 and 1644 contain visible app colors.

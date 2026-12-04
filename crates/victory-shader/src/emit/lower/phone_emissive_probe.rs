@@ -112,10 +112,29 @@ impl Lower<'_> {
         self.s.m.bin(c, Bin::Mul, shifted, scale)
     }
 
-    pub(super) fn phone_probe_export(&mut self, target: Target) -> Result<Option<[V; 4]>, Why> {
+    fn phone_probe_patch(&mut self) -> Result<V, Why> {
+        let c = self.cur;
+        let mut inside = self.s.m.bool(true);
+        // Match the 32 by 32 readback patch at the native 1066 by 600 resolution.
+        for (axis, start) in [(0, 648.0f32), (1, 258.0f32)] {
+            let Val::I32(position) = self.input(Input::Position(axis)) else {
+                return Err("handset probe needs the pixel position");
+            };
+            let position = self.as_float(position);
+            let begin = self.s.m.f32(start.to_bits());
+            let end = self.s.m.f32((start + 32.0).to_bits());
+            let at_or_after = self.s.m.cmp(c, pred::OGE, position, begin);
+            let before = self.s.m.cmp(c, pred::OLT, position, end);
+            let in_axis = self.s.m.bin(c, Bin::And, at_or_after, before);
+            inside = self.s.m.bin(c, Bin::And, inside, in_axis);
+        }
+        Ok(inside)
+    }
+
+    pub(super) fn phone_probe_export(&mut self, export: &Export) -> Result<Option<[V; 4]>, Why> {
         let late = self.x.mac.phone_emissive_probe == PhoneEmissiveProbe::LateTerms;
         if !self.s.pixel || self.x.mac.phone_emissive_probe == PhoneEmissiveProbe::Off
-            || target != Target::Color(if late { 0 } else { 5 })
+            || export.target != Target::Color(if late { 0 } else { 5 })
         {
             return Ok(None);
         }
@@ -130,7 +149,15 @@ impl Lower<'_> {
             let bias = self.s.m.f32(0.25f32.to_bits());
             let scaled = self.s.m.bin(self.cur, Bin::Mul, luminance, scale);
             let marked = self.s.m.bin(self.cur, Bin::Add, scaled, bias);
-            return Ok(Some([red, green, blue, marked]));
+            let inside = self.phone_probe_patch()?;
+            let mut channels = [red, green, blue, marked];
+            for (channel, original) in channels.iter_mut().zip(export.values) {
+                if let Some(original) = original {
+                    let original = self.float_of(original)?;
+                    *channel = self.s.m.select(self.cur, inside, *channel, original);
+                }
+            }
+            return Ok(Some(channels));
         }
         Ok(Some([red, green, blue, gain]))
     }

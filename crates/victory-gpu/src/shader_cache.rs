@@ -542,7 +542,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         victory_shader::emit::PhoneEmissiveProbe::Sample => b"phone emissive sample and gain to MRT5",
         victory_shader::emit::PhoneEmissiveProbe::VertexTint => b"phone emissive vertex tint and gain to MRT5",
         victory_shader::emit::PhoneEmissiveProbe::Facing => b"phone emissive facing ratio and gain to MRT5",
-        victory_shader::emit::PhoneEmissiveProbe::LateTerms => b"phone late emissive factors and luminance to MRT0",
+        victory_shader::emit::PhoneEmissiveProbe::LateTerms => b"phone late emissive factors and luminance to MRT0 in a 32-pixel patch",
     };
     let key = if !phone_tag.is_empty() {
         let mut h = blake3::Hasher::new();

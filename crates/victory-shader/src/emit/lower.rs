@@ -11119,7 +11119,7 @@ impl<'a> Lower<'a> {
         // compiler crashes on (found by Ahmet-Dedeler, Marvisak/VIctory#1128).
         // Compilers emit an element's stores together; hosts expect that.
         let mut ready = Vec::with_capacity(stores.len());
-        let phone = self.phone_probe_export(e.target)?;
+        let phone = self.phone_probe_export(&e)?;
         for (id, col, value, half) in stores {
             if let Some(channels) = phone {
                 elements(self, primitive)[id].usage |= 1 << col;

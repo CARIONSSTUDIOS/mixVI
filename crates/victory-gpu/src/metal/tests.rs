@@ -881,13 +881,15 @@ const PAGES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-pages.dxil"
 /// table named when it was made, and writes each plus one into a wrap made
 /// after it; reads of memory never wrapped, of a wrap no buffer covers, and
 /// of a wrap gone, miss (and read the null view, which must not fault),
-/// and writes there are dropped.
+/// and writes there are dropped. A retained BVH page stays readable after
+/// its neighboring window expires and becomes unreadable at its own expiry.
 #[cfg(victory_dxc_metal)]
 #[test]
 fn title_memory_is_read_and_written_through_the_page_table() {
     use victory_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
     let name = "title_memory_is_read_and_written_through_the_page_table";
     let Some(m) = bridge(name) else { return };
+    let _pages = pages::pages_held();
     let layout = RootLayout {
         params: vec![
             Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All },
@@ -906,11 +908,12 @@ fn title_memory_is_read_and_written_through_the_page_table() {
         Err(e) => panic!("pipeline: {e}"),
     };
     let (read, written, never) = (Memory::new(1 << 20), Memory::new(1 << 16), Memory::new(1 << 16));
-    let uncovered = Memory::new(1 << 16);
+    let uncovered = Memory::new(2 << 16);
     for (k, w) in read.words().iter_mut().enumerate() {
         *w = 1000 + k as u32;
     }
     uncovered.words().fill(77);
+    uncovered.words()[0x4000..].fill(91);
     // Title buffers over `read` and `written`; none over `uncovered`.
     for m in [&read, &written] {
         pages::name_buffer(m.at as u64, m.len as u64);
@@ -951,6 +954,26 @@ fn title_memory_is_read_and_written_through_the_page_table() {
     run(from, written.at as u64 + 0x200);
     let out = &written.words()[0x80..0xc0];
     assert!(out.iter().all(|&w| w == 0xdead), "a wrap gone misses: {:x?}", &out[..8]);
+    // Put an ordinary window and a retained BVH window in the same wrap.
+    // The shader reads across the boundary in one dispatch.
+    let from = uncovered.at as u64 + 0x1_0000 - 0x80;
+    let to = written.at as u64 + 0x400;
+    pages::name_holding(uncovered.at as u64, 1);
+    assert_eq!(
+        pages::repair_sampled_bvh_page(uncovered.at as u64 + 0x1_0000),
+        pages::SampledBvhPage::Published,
+    );
+    run(from, to);
+    assert_eq!(&written.words()[0x100..0x120], &[78; 32]);
+    assert_eq!(&written.words()[0x120..0x140], &[92; 32]);
+    let frame = crate::frame::current();
+    pages::age(frame + 36, 32);
+    run(from, to);
+    assert_eq!(&written.words()[0x100..0x120], &[0xdead; 32]);
+    assert_eq!(&written.words()[0x120..0x140], &[92; 32]);
+    pages::age(frame + 96, 32);
+    run(from, to);
+    assert_eq!(&written.words()[0x100..0x140], &[0xdead; 64]);
     memory::unwrap(written.at as usize, 0);
     memory::unwrap(uncovered.at as usize, 0);
     for m in [&read, &written] {

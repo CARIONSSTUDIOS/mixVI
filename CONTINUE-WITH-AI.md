@@ -764,6 +764,12 @@ The 11:00 retention trial `diner-scene-patches-archive-set-20261204-110043-11571
 
 The focused Wine/Metal test published exactly one previously uncovered page, extended a window that was already mapped, and left neighboring pages alone. Both tested windows survived frame 36 with a 32-frame ordinary age limit and expired at frame 96. The workspace passed 1,183 tests with 30 ignored, and the asset policy passed.
 
+Two 135-second replays at an ordinary age limit of 16 frames tested retention off (`diner-scene-patches-archive-set-20261204-110551-395216`) and on (`diner-scene-patches-archive-set-20261204-110816-976918`). Both kept the freeze guards, Rosetta 2 and 600p-to-1080p MetalFX. Both reported zero GPU errors or failed storage reads. All 6,531 control triangle reads and 3,528 trial reads found their page mapped. The retention code took no action in either replay, so differences in the images and frame timings cannot validate the option.
+
+At +89.01 seconds in frames 1575 and 1631, 996 pixels matched in base color and depth, with identical emissive data at all those pixels. Their median tiled-lighting luminance was 0.9613 and 0.3203, before the final composite and MetalFX. The input at dword 400 was zero in both samples, while dword 456 went from 3.4064 to 1.4483 and dword 1008 from 1.9025 to 0.6019. The sunlight mask changed at 225 matched pixels. In a second pair at +88.52 and +88.51 seconds, the two Final Gather outputs at frame 1572 and frame 1628 already differed. Across 912 matched pixels, median packed luminance was 2.7375 and 0.7556 after Gather. It reached the temporal resolve input byte for byte in both replays, and the resolved output reached lighting dword 1008 byte for byte. This shows that variation in the indirect input can occur even in the sampled replays with mapped BVH pages.
+
+The Wine/Metal page-table shader test now reads across the boundary between an ordinary page and a retained page. Both were readable at first. After 36 frames with a 32-frame age limit, the GPU missed the ordinary page and still read all 32 expected dwords from the retained page. Both returned the missing-read sentinel at frame 96.
+
 ### Scene transitions and individual frame timing
 
 The opening is ready only when the diner entrance, phone close-up, prison title, and later camera changes each show the scene's characters, props, room and lighting on their first visible frames. Record the visual transition and the frame gaps together. A scene that fills in several seconds later still has a loading defect.

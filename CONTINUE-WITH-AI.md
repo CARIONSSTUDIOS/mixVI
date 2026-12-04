@@ -1540,6 +1540,12 @@ The prison room was still missing at +155 s and was visible at +163 s. Median di
 
 [MacBox GDK PR #34](https://github.com/0xjohnnydev/macbox-gdk/pull/34) added native Metal MSAA resolves in [commit `cb5a0930`](https://github.com/0xjohnnydev/macbox-gdk/commit/cb5a0930ca71cd3a53e8059cf5a0df04987a765a). The corresponding MIXVI native command is a stub. A local resolve-call probe emitted no calls in the 170-second failed render repeat. Check other affected scenes before porting the bridge change.
 
+### Manual play stalled at the flashback aim prompt
+
+The manual session `personal-play-20261204-175226` used Rosetta 2, 1066×600 scene rendering, 1920×1080 spatial MetalFX, the original ray settings and a warmed shader cache. The last cache report before the stall gave 3,217 hits and zero misses. Metal first reported insufficient memory about 422.5 seconds after GameInput initialized, at roughly 12.2 GiB allocated against its 11.8 GiB recommended working set. Frame rate dropped as low as 0.05 FPS. Peak reported Metal allocation reached 12,813 MiB, and the final logged frame summary counted 81 GPU errors, including repeated out-of-memory errors. The process sample recorded a 13.9 GB peak physical footprint. These readings establish memory pressure at the stall. They leave its allocation lifetime and the possibility of a leak open.
+
+The local capture `freeze-window.jpg` shows the flashback aim prompt. The original game log and `freeze.sample` are in the same KINGSTON directory. After closing the stalled instance, the manual restart used the same visual settings and cache with DualSense enabled. It opened the game window and completed its first MetalFX frame. The restart did not verify the flashback. [Capture index](docs/screenshots.md#flashback-memory-stall)
+
 ## Private GitHub checkpoint
 
 Use `main` in private MIXVI when continuing on another machine. The first ViMac checkpoint is `c0d5cf1`. Historical `Local-development-commit` trailers map older checkpoints to their original source commits. Keep the title files, shader caches, captures, and run logs outside the checkout.

@@ -150,3 +150,7 @@ The writable sun-mask replay is `prison-cut-current-levels-20261204-173426-17206
 The cold-cache shadow trial is `prison-cut-current-levels-20261204-173938-680179-pppc-control-storage-10-ceiling-sun-0-shadow-args-1/0`. At `window-095.jpg`, the diner dialogue appears over black while shader translation is still in progress.
 
 The corrected warm replay is `prison-cut-current-levels-20261204-174351-839233-pppc-control-storage-10-ceiling-sun-0-shadow-args-1/0`. `window-088.jpg` shows Lucia and the fluorescent fixture. The contacts in `ceiling-native.png` show native frames 1700 and 1703, with the lamp visible and uneven lighting still present.
+
+### Flashback memory stall
+
+In `/Volumes/KINGSTON/MIXVI-local-diagnostics/personal-play-20261204-175226`, `freeze-window.jpg` shows the flashback aim prompt during repeated Metal out-of-memory errors. The process sample and game log are in the same directory.

@@ -336,6 +336,24 @@ static TARGETS_FORGOTTEN: AtomicU64 = AtomicU64::new(0);
 static ALIAS_EVICTS: AtomicU64 = AtomicU64::new(0);
 static TARGETS_IDLE_EVICTED: AtomicU64 = AtomicU64::new(0);
 
+/// Caller holds `TEXTURES.write()` so insertion cannot publish a replacement
+/// for any of these keys between the two removals.
+fn unlink_texture_addresses(removed: &[(usize, TexKey)]) {
+    if removed.is_empty() {
+        return;
+    }
+    let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(index) = by.as_mut() else { return };
+    for (address, key) in removed {
+        if let Some(entries) = index.get_mut(address) {
+            entries.retain(|entry| entry != key);
+            if entries.is_empty() {
+                index.remove(address);
+            }
+        }
+    }
+}
+
 /// Whether overlapping placed render targets alias via `makeAliasable` in
 /// `alias_rt_heaps` (`VICTORY_METAL_RT_ALIAS`, default on).
 fn rt_alias_on() -> bool {
@@ -1272,10 +1290,10 @@ pub(crate) fn evict_unused(frame: u64) {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_unused = unused_b;
         let mut evicted = Vec::new();
-        let mut by_remove: Vec<(usize, TexKey)> = Vec::new();
         {
             let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
             if let Some(m) = map.as_mut() {
+                let mut removed = Vec::new();
                 for (_, k, mem, sz) in cands {
                     if rem_unused <= unused_low && live_b + rem_unused <= total_high {
                         break;
@@ -1288,23 +1306,11 @@ pub(crate) fn evict_unused(frame: u64) {
                     if ok && let Some(t) = m.remove(&k) {
                         unreserve(&t);
                         rem_unused = rem_unused.saturating_sub(sz);
-                        by_remove.push((mem, k));
+                        removed.push((mem, k));
                         evicted.push(t);
                     }
                 }
-            }
-        }
-        if !by_remove.is_empty() {
-            let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(bm) = by.as_mut() {
-                for (mem, k) in by_remove {
-                    if let Some(v) = bm.get_mut(&mem) {
-                        v.retain(|x| *x != k);
-                        if v.is_empty() {
-                            bm.remove(&mem);
-                        }
-                    }
-                }
+                unlink_texture_addresses(&removed);
             }
         }
         drop(evicted);
@@ -2082,37 +2088,24 @@ fn forget_copies_batch(batch: &[Arc<MetalTexture>], demote: bool) {
         forget_indexed_copies(batch, &ptrs);
         return;
     }
-    let mut gone: Vec<(TexKey, usize)> = Vec::new();
-    {
-        let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(map) = map.as_mut() {
-            let keys: Vec<TexKey> = map
-                .iter()
-                .filter(|(_, v)| ptrs.contains(&(Arc::as_ptr(v) as usize)))
-                .map(|(&k, _)| k)
-                .collect();
-            for k in keys {
-                if let Some(old) = map.remove(&k) {
-                    gone.push((k, old.memory));
-                    unreserve(&old);
-                }
-            }
+    forget_scanned_copies(&ptrs);
+}
+
+fn forget_scanned_copies(ptrs: &std::collections::HashSet<usize>) {
+    let mut textures = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = textures.as_mut() else { return };
+    let keys: Vec<_> = map
+        .iter()
+        .filter_map(|(&key, t)| ptrs.contains(&(Arc::as_ptr(t) as usize)).then_some(key))
+        .collect();
+    let mut removed = Vec::new();
+    for key in keys {
+        if let Some(old) = map.remove(&key) {
+            removed.push((old.memory, key));
+            unreserve(&old);
         }
     }
-    if gone.is_empty() {
-        return;
-    }
-    let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(bm) = by.as_mut() {
-        for (k, mem) in &gone {
-            if let Some(v) = bm.get_mut(mem) {
-                v.retain(|x| x != k);
-                if v.is_empty() {
-                    bm.remove(mem);
-                }
-            }
-        }
-    }
+    unlink_texture_addresses(&removed);
 }
 
 fn forget_indexed_copies(batch: &[Arc<MetalTexture>], ptrs: &std::collections::HashSet<usize>) {
@@ -4549,9 +4542,9 @@ mod tests {
     }
 
     #[test]
-    fn indexed_copy_cull_preserves_a_replacement_at_the_same_address() {
+    fn copy_cull_preserves_a_replacement_at_the_same_address() {
         if super::super::metal().is_none() {
-            println!("SKIPPED indexed_copy_cull_preserves_a_replacement_at_the_same_address: no Metal bridge");
+            println!("SKIPPED copy_cull_preserves_a_replacement_at_the_same_address: no Metal bridge");
             return;
         }
         let resource = crate::resource::test_texture(64, 64, 28, 1);
@@ -4572,15 +4565,21 @@ mod tests {
         forget_indexed_copies(std::slice::from_ref(&discard), &ptrs);
         assert!(cached(other, &desc).is_none(), "the indexed fast path removes a live copy");
         drop(discard);
-        let discard = texture_of(other, &desc).expect("other copy after indexed removal");
-        let batch = [retired, discard];
-        let ptrs = batch.iter().map(|t| Arc::as_ptr(t) as usize).collect();
-        forget_indexed_copies(&batch, &ptrs);
-        assert!(cached(other, &desc).is_none());
-        assert!(cached(address, &desc).is_some_and(|t| Arc::ptr_eq(&t, &replacement)));
+        for indexed in [false, true] {
+            let discard = texture_of(other, &desc).expect("other copy after removal");
+            let batch = [retired.clone(), discard];
+            let ptrs = batch.iter().map(|t| Arc::as_ptr(t) as usize).collect();
+            if indexed {
+                forget_indexed_copies(&batch, &ptrs);
+            } else {
+                forget_scanned_copies(&ptrs);
+            }
+            assert!(cached(other, &desc).is_none());
+            assert!(cached(address, &desc).is_some_and(|t| Arc::ptr_eq(&t, &replacement)));
+        }
         forget_at(address as u64);
         assert!(cached(address, &desc).is_none(), "the replacement address remains indexed");
-        drop(batch);
+        drop(retired);
         drop(replacement);
         // SAFETY: the test owns these pages and no GPU command reads them.
         unsafe { VirtualFree(address as *mut _, 0, MEM_RELEASE) };

@@ -1570,6 +1570,12 @@ impl Recording {
 
     pub(super) fn probe_material_resolve_io(&mut self, dump: &TargetDump, before: bool) {
         let Some(name) = dump.path.file_stem().and_then(|name| name.to_str()) else { return };
+        if name.starts_with("indirect-temporal-history-") {
+            if before && let Some(folder) = post_folder() {
+                self.probe_gpu_scene_constant(0x274, folder.join(format!("blend-{name}.bin")));
+            }
+            return;
+        }
         if name.starts_with("reflection-budget-decisions-") {
             if let Some((trace, _)) = name.rsplit_once("-frame") {
                 self.probe_reflection_budget_surface(trace, before);
@@ -1620,14 +1626,8 @@ impl Recording {
             self.probe_post_constants(frame, trace, 1, (0, 1032));
             // The game's mapped constants can advance after recording. Copy
             // the phase in the Metal stream at the dispatch's position.
-            if let Some(folder) = post_folder()
-                && let Some(&Root::Table(constants)) = self.roots[1].first()
-                && let Some(view) = crate::descriptor::view(constants + 1032 * 4)
-                && let crate::descriptor::View::Constant(address, size) = *view
-                && size >= 0x184
-                && let Some(address) = address.checked_add(0x180)
-            {
-                self.probe_buffer_snapshot(address, 4, folder.join(format!("phase-{trace}-frame{frame}.bin")));
+            if let Some(folder) = post_folder() {
+                self.probe_gpu_scene_constant(0x180, folder.join(format!("phase-{trace}-frame{frame}.bin")));
             }
         }
         tracing::info!(frame, trace, phase, ?origin, w, h, handle = texture.handle,
@@ -1834,6 +1834,19 @@ impl Recording {
         self.current.target_dumps.push(TargetDump { buffer, len: len as usize, path,
             saved: AtomicBool::new(false), _texture: None });
         true
+    }
+
+    fn probe_gpu_scene_constant(&mut self, byte_offset: u32, path: PathBuf) {
+        const DWORD_BYTES: u32 = 4;
+        let Some(&Root::Table(table)) = self.roots[1].first() else { return };
+        let Some(view) = crate::descriptor::view(table + 1032 * 4) else { return };
+        let crate::descriptor::View::Constant(address, size) = *view else { return };
+        if byte_offset.checked_add(DWORD_BYTES).is_none_or(|end| end > size) {
+            return;
+        }
+        if let Some(address) = address.checked_add(u64::from(byte_offset)) {
+            self.probe_buffer_snapshot(address, u64::from(DWORD_BYTES), path);
+        }
     }
 
     fn probe_srv_record(

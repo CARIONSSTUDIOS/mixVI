@@ -10,5 +10,6 @@ Game captures are stored on KINGSTON at `/Volumes/KINGSTON/MIXVI-local-diagnosti
 | `diner-phone-gpu-phase-121808.jpg` | +93 s | The phone is black at the same line of dialogue in the GPU phase replay. The glass, menus and hands remain visible. |
 | `diner-entrance-temporal-history-122738.jpg` | +84 s | The title and both shirts are visible. The left diner's face remains dark. |
 | `diner-lucia-temporal-history-122738.jpg` | +93 s | Lucia's face, curls and hoodie are visible. The wall and window frame have grainy shadows. |
+| `diner-lucia-gpu-blend-123736.jpg` | +93 s | Lucia's face and curls are visible while she orders coffee. A sharply uneven band of shadow remains beside the window. |
 
 The entrance captures show different poses and loading times. The replays used the M4's native Metal backend, Rosetta 2, 1066×600 scene rendering and 1920×1080 MetalFX output. The HUD records the instrumented replay at each capture. See the [lighting measurements](../CONTINUE-WITH-AI.md#indirect-light-across-alternating-output-textures) and [scene timing notes](../CONTINUE-WITH-AI.md#scene-transitions-and-individual-frame-timing).

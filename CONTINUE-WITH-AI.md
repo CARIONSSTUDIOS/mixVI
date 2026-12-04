@@ -1412,6 +1412,17 @@ In the 170-second control with the timing trace, scheduler wait was the largest 
 
 One bounded comparison used `VICTORY_DSTORAGE_OPTIONS=1` to honor the game's explicit Submit option. The interior reached state 4 at +113.20 s, ahead of the +118.96 s control. The longest prison present gap rose from 1,521 ms to 2,192 ms. The prison median fell from 6.70 to 3.97 FPS, and Lucia's uniform appeared torn in the playable room. Keep the existing default.
 
+### Cached read scheduling trial
+
+One 170-second replay let the last available worker prefer a queue head already covered by the DirectStorage range cache or backed by memory. The worker kept the existing priority classes, FIFO starts within each queue, and ordered status publication. Both replays used ten workers, the timing trace, the existing archive cache and the original visual control. The policy advanced 7,520 read starts.
+
+| Scheduling | Prison median FPS | Prison present p95 | Longest prison present gap | Prison interior active | Peak sampled Metal allocation |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Timing control | 5.90 | 367 ms | 1,110 ms | +143.30 s | 11,464 MiB |
+| Prefer available cached reads | 8.47 | 233 ms | 782 ms | +161.03 s | 11,597 MiB |
+
+The prison room was still missing at +155 s and was visible at +163 s. Median diner FPS fell from 9.00 to 6.47. The trial logged 3,215 shader-cache hits, zero misses, and zero GPU errors. All 21 DirectStorage tests passed under Wine with the trial. The room delay makes the policy unsuitable for play, so the trial code was removed. Use the request timing to correlate a specific awaited completion before trying another scheduling policy.
+
 ### MacBox GDK
 
 [MacBox GDK PR #53](https://github.com/0xjohnnydev/macbox-gdk/pull/53) fixes a zero acceleration-structure address in the descriptor read by a ray shader. MIXVI already passes the title address under `VICTORY_METAL_BVH_ROOT_VIEWS=1` and maps the extent recorded in the screen-probe tree under `VICTORY_METAL_NAME_BVH_ROOT_PAGES=1`. Both switches were enabled in the comparison profile. The control logged nonzero tree addresses and extents at the diner. The current dark areas therefore need evidence beyond the zero-address case that PR #53 fixes.

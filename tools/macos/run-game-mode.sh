@@ -10,7 +10,11 @@ wine_root="$(cd "$(dirname "$wine")/.." && pwd -P)"
 contents="$app/Contents"
 host="$contents/MacOS/wine"
 stamp="${app}.stamp"
-fingerprint=$(shasum -a 256 "$wine" "$0" | awk '{print $1}')
+icon="$HOME/Library/Application Support/MIXVI/launcher.icns"
+fingerprint=$(
+    shasum -a 256 "$wine" "$0"
+    if [ -f "$icon" ]; then shasum -a 256 "$icon"; fi
+)
 if [ "$(cat "$stamp" 2>/dev/null || true)" != "$fingerprint" ] || ! codesign --verify "$app" 2>/dev/null; then
     mkdir -p "$contents/MacOS"
     install -m 755 "$wine" "$host"
@@ -31,10 +35,19 @@ if [ "$(cat "$stamp" 2>/dev/null || true)" != "$fingerprint" ] || ! codesign --v
 </dict>
 </plist>
 PLIST
+    if [ -f "$icon" ]; then
+        mkdir -p "$contents/Resources"
+        install -m 644 "$icon" "$contents/Resources/MIXVI.icns"
+        /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string MIXVI.icns' "$contents/Info.plist"
+    elif [ -f "$contents/Resources/MIXVI.icns" ]; then
+        unlink "$contents/Resources/MIXVI.icns"
+    fi
     plutil -lint -s "$contents/Info.plist"
     codesign --force --sign - "$app"
+    touch "$app"
     printf '%s\n' "$fingerprint" > "$stamp"
 fi
+[ "$#" -gt 0 ] || exit 0
 
 # Wine resolves its support files from its original installation.
 export WINEDLLPATH="${WINEDLLPATH:+$WINEDLLPATH:}$wine_root/lib/wine"

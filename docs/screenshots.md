@@ -98,3 +98,15 @@ The compute boundary replay used `/Volumes/KINGSTON/MIXVI-local-diagnostics/pris
 The first replay applying the boundary to each skinning batch used `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-154259-240097-pppc-control-storage-10/0`. `window-172.jpg` and `window-178.jpg` show the full uniform beside the window and after the turn toward the bunk.
 
 The follow-up preserved the guest barrier and disabled the producer tracing. Its captures are in `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-154717-912471-pppc-control-storage-10/0`. `window-168.jpg` and `window-170.jpg` show the uniform before the first capture request. `window-178.jpg` and `window-186.jpg` show both shoulders from different camera angles.
+
+The 208-second replay with no GPU readbacks used `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-155219-440878-pppc-control-storage-10/0`. `window-172.jpg` and `window-178.jpg` show the uniform at the cell window and after the turn. `window-194.jpg` and `window-205.jpg` show it as Lucia faces the guard. `window-084.jpg` shows heavy shading around Lucia's eyes in the diner.
+
+### Diner phone close-up on main
+
+In `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-155613-950288-pppc-control-storage-10-phone-app/0`, `window-082.jpg` and `window-083.jpg` show a black handset. The material-based texture trigger did not fire during the shot.
+
+In `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-155846-544711-pppc-control-storage-10-phone-camera/0`, `trigger-1.jpg` shows the dark display. The paired native composite is `post/post-composite-output-frame1666-w1066-h600-f90-row4352.bin`. The draw's source texture was also black.
+
+In `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-160316-900913-pppc-control-storage-10-phone-trace/0`, `window-082.jpg` shows the keypad. `window-084.jpg` shows faint detail on the handset after the live app surface was bound.
+
+In `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-160550-138152-pppc-control-storage-10-phone-app-trace/0/post`, `post-composite-output-frame1684-w1066-h600-f90-row4352.bin` and its frame-1692 counterpart show the dark handset. The corresponding `post-emissive-layer-source-94485-frame…` readbacks show the live header and text in both frames.

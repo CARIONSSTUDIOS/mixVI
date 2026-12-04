@@ -46,7 +46,9 @@ The latest DirectStorage trace found that slow prison asset reads spent a median
 
 The M4 profile reaches the diner and prison scenes through native Metal under Rosetta 2. The diner cast and props have rendered in recorded replays. Facial detail, the phone, prison geometry, and frame pacing have varied across runs. The opening remains under verification. [Handoff and measurements](CONTINUE-WITH-AI.md) · [Screenshot index](docs/screenshots.md)
 
-In captured frames with missing shoulders, the upper-back draw received 299 zeroed positions. An opt-in Metal encoder boundary after the skinning batch kept all 299 positions valid in both captured draws during a 190-second replay. The uniform stayed visible through the camera turn. The switch is off by default while frame pacing and more scenes are verified. [Prison garment captures](CONTINUE-WITH-AI.md#prison-hair-shoulders-and-late-interior)
+In captured frames with missing shoulders, the upper-back draw received 299 zeroed positions. An opt-in Metal encoder boundary after the skinning batch kept all 299 positions valid in both captured draws during a 190-second replay. The uniform also stayed visible up to the prison guard in a 208-second replay without GPU readbacks. The switch is off by default while frame pacing and more scenes are verified. [Prison garment captures](CONTINUE-WITH-AI.md#prison-hair-shoulders-and-late-interior)
+
+The diner phone can bind an already-black texture. Separate captures show a populated live app texture and a nearly black emissive output from the handset material. Both cases occur before MetalFX. [Phone source and emissive comparisons](CONTINUE-WITH-AI.md#diner-phone-material)
 
 On `main`, six and eight DirectStorage workers reduced the worst measured stall around the prison cut, with walls and bunks appearing later in both trials. The ten-worker profile remains the control for the next streaming fix. [Storage comparison](CONTINUE-WITH-AI.md#storage-concurrency-on-main)
 

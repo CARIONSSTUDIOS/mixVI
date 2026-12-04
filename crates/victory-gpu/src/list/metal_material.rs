@@ -3,6 +3,8 @@
 use super::{Recording, Root, This};
 use crate::descriptor::View;
 use crate::metal::pages::{self, PAGE_SHIFT};
+use std::collections::BTreeSet;
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -268,8 +270,34 @@ impl Recording {
         Some(added)
     }
 
+    fn trace_phone_display_binding(&self, layout: MaterialLayout) {
+        let Some(material) = self.material_textures(layout) else { return };
+        let Some(word) = layout.words.iter().position(|&word| word == 6) else { return };
+        let index = material.indices[word];
+        let Some((_, _, _, heap)) = self.heap_spans[0] else { return };
+        let texture = heap.tex_at(index);
+        let resource = texture.as_ref().map(|texture| texture.resource_id);
+        let frame = crate::frame::current();
+        static SEEN: Mutex<(u64, BTreeSet<(u32, Option<u64>)>)> = Mutex::new((0, BTreeSet::new()));
+        let mut seen = SEEN.lock().unwrap_or_else(|error| error.into_inner());
+        if seen.0 != frame {
+            seen.0 = frame;
+            seen.1.clear();
+        }
+        if seen.1.insert((index, resource)) {
+            let binding = texture.as_ref().map(|texture| {
+                (texture.width, texture.height, texture.handle, texture.memory, texture.format)
+            });
+            tracing::info!(frame, index, ?resource, ?binding, material_offset = material.offset,
+                "metal phone display material binding");
+        }
+    }
+
     pub(super) fn prepare_material_textures(&mut self, hash: &str) {
         let Some(layout) = material_layout(hash) else { return };
+        if layout.kind == "emissive-layer" && crate::metal::texture::phone_display_trace_on() {
+            self.trace_phone_display_binding(layout);
+        }
         static CHARACTER: OnceLock<bool> = OnceLock::new();
         static ADDITIONAL_CHARACTER: OnceLock<bool> = OnceLock::new();
         static ALPHA: OnceLock<bool> = OnceLock::new();

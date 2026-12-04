@@ -2922,11 +2922,26 @@ impl MetalTexture {
 /// Marks `t` as GPU-written when an unordered-access view is created for it.
 pub(crate) fn note_unordered(t: &MetalTexture) {
     t.gpu_written.store(true, Ordering::Relaxed);
+    trace_phone_surface(t, "unordered-view");
 }
 
 /// Marks `t` as GPU-written when a render pass targets it.
 pub(crate) fn note_target(t: &MetalTexture) {
     t.gpu_written.store(true, Ordering::Relaxed);
+    trace_phone_surface(t, "render-target");
+}
+
+pub(crate) fn phone_display_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    cfg!(feature = "diagnostics") && *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PHONE_DISPLAY"))
+}
+
+fn trace_phone_surface(t: &MetalTexture, event: &'static str) {
+    if (t.width, t.height) == (736, 1280) && phone_display_trace_on() {
+        tracing::info!(frame = crate::frame::current(), event, handle = t.handle,
+            memory = t.memory, resource = t.resource_id, target = t.target,
+            format = t.format, "metal phone app surface use");
+    }
 }
 
 /// Standard pooled staging chunk size and maximum chunks retained in the free
@@ -3675,6 +3690,7 @@ impl MetalTexture {
         self.written.store(crate::frame::current(), Ordering::Relaxed);
         self.gpu_written.store(true, Ordering::Relaxed);
         self.tried.store(true, Ordering::Relaxed);
+        trace_phone_surface(self, "gpu-copy-destination");
     }
 
     /// Records into `stream` the upload of what the title wrote into the
@@ -4062,6 +4078,7 @@ impl MetalTexture {
         self.false_dirty_streak.store(0, Ordering::Relaxed);
         self.next_dirty_check.store(0, Ordering::Relaxed);
         let block_h = if format::compressed(self.format) { 4u32 } else { 1u32 };
+        trace_phone_surface(self, "cpu-upload-plan");
         // SSD-backed unscrambled texture cache fast path (`VICTORY_METAL_TEXCACHE`):
         // on first upload of full subresources, compute a cheap sample hash (<1 us)
         // and check the clean-page mmapped on-disk cache before copying tiled memory

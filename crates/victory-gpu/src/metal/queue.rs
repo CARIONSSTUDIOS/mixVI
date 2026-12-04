@@ -896,6 +896,12 @@ fn workers() {
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {
+                                for (index, segment) in owed.segments.iter().enumerate() {
+                                    if segment.preskin_trace_id != 0 {
+                                        tracing::info!(seq, serial, index, segment = segment.preskin_trace_id,
+                                            barriers = ?segment.stream.barrier_words(), "metal submitted pre-skin trace segment");
+                                    }
+                                }
                                 if sync() {
                                     m.wait(serial, Duration::from_secs(2));
                                 }

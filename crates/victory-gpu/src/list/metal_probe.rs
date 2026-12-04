@@ -890,7 +890,7 @@ impl Recording {
         }
     }
 
-    fn probe_packed_clothing_cull_writes(&self, frame: u64, shader: &crate::pipeline::Shader) {
+    fn probe_packed_clothing_cull_writes(&mut self, frame: u64, shader: &crate::pipeline::Shader) {
         if !packed_clothing_culler(&shader.hash) {
             return;
         }
@@ -900,6 +900,7 @@ impl Recording {
         {
             return;
         }
+        let trace = self.preskin_trace_position();
         let Some(Root::Table(table)) = self.roots[1].first() else { return };
         let range = |dword: u64| {
             let view = crate::descriptor::view(table.checked_add(dword * 4)?)?;
@@ -910,7 +911,7 @@ impl Recording {
             _ => None,
         };
         tracing::info!(frame, hash = %shader.hash, bounds = ?range(0), culling = ?range(8),
-            group_list = ?range(24), arguments = ?range(32), ?constants,
+            group_list = ?range(24), arguments = ?range(32), ?constants, ?trace,
             "metal pre-skinned mesh culling bindings");
     }
 
@@ -1518,6 +1519,17 @@ impl Recording {
         }
     }
 
+    fn preskin_trace_position(&mut self) -> Option<(u64, usize)> {
+        if !preskin_handoff_trace_on() {
+            return None;
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        if self.current.preskin_trace_id == 0 {
+            self.current.preskin_trace_id = NEXT.fetch_add(1, Ordering::Relaxed);
+        }
+        Some((self.current.preskin_trace_id, self.current.stream.words().len()))
+    }
+
     fn probe_compute_buffer_bindings(&mut self, pipeline: &MetalPipeline, groups: Option<[u32; 3]>) {
         static FILTER: OnceLock<(Option<u64>, BTreeSet<String>)> = OnceLock::new();
         let (extent, shaders) = FILTER.get_or_init(|| {
@@ -1539,13 +1551,16 @@ impl Recording {
             tracing::info!(frame, hash = %shader.hash, ?groups, "metal selected compute buffer dispatch");
             self.probe_preskin_work(frame, &shader.hash, groups, &translated.used);
         }
+        let handoff = preskin_handoff_trace_on();
         for used in translated.used.iter().filter(|used| {
-            used.kind == ResourceType::Uav || (selected && used.kind == ResourceType::Srv)
+            used.kind == ResourceType::Uav || ((selected || handoff) && used.kind == ResourceType::Srv)
         }) {
             let Some((address, bytes)) = self.compute_buffer_binding(used) else { continue };
-            if selected || bytes.is_some_and(|bytes| Some(bytes) == *extent) {
+            let matches_extent = bytes.is_some_and(|bytes| Some(bytes) == *extent);
+            if selected || matches_extent {
+                let trace = if matches_extent { self.preskin_trace_position() } else { None };
                 tracing::info!(frame, hash = %shader.hash, ?groups, kind = ?used.kind,
-                    slot = used.slot, word = used.table_offset_dwords, address, ?bytes,
+                    slot = used.slot, word = used.table_offset_dwords, address, ?bytes, ?trace,
                     "metal reflected compute buffer binding");
             }
         }
@@ -2692,6 +2707,10 @@ impl Recording {
             return;
         }
         let (frame, stage) = (mark.frame, row_stage.as_deref().unwrap_or(mark.stage));
+        if let Some((segment, words)) = self.preskin_trace_position() {
+            tracing::info!(frame, stage, segment, words, records_address, stride, max,
+                "metal pre-skin indirect draw binding");
+        }
         self.end_pass();
         self.probe_indirect_arguments(frame, stage, records_address, records, stride, max, count);
         static CLAMPED: OnceLock<bool> = OnceLock::new();
@@ -3299,11 +3318,12 @@ impl Recording {
         let offset = u64::from(word & 0x00ff_ffff) << 4;
         let stride = if word & (1 << 29) != 0 { 12 } else if word & (1 << 28) != 0 { 4 } else { 8 };
         let source = self.probe_graphics_buffer_range(0, dword);
+        let trace = self.preskin_trace_position();
         let draw_bytes = draw_bytes.min(128);
         let path = folder.join(format!("packed-{stage}-skin-draw-frame{frame}-n{draw_bytes}.bin"));
         let header_captured = self.probe_buffer_snapshot(draw, draw_bytes, path);
         tracing::info!(frame, stage, word = format_args!("{word:#010x}"), dword, offset, stride,
-            ?source, header_captured, "metal probed the packed clothing skin source");
+            ?source, header_captured, ?trace, "metal probed the packed clothing skin source");
         let Some((base, view_bytes)) = source else { return };
         let bytes = 32 + stride * vertices;
         if offset + bytes > view_bytes {
@@ -4474,6 +4494,11 @@ fn character_row_input_size(bytes: u64) -> bool {
 fn clothing_geometry_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_CLOTHING_GEOMETRY"))
+}
+
+fn preskin_handoff_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    cfg!(feature = "diagnostics") && *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PRESKIN_HANDOFF"))
 }
 
 fn packed_shadow_detail_on() -> bool {

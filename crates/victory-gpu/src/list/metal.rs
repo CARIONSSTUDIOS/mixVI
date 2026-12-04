@@ -164,6 +164,8 @@ pub(crate) fn twin_submitted(first: u8, late: Option<u8>, last: Option<u8>, newe
 #[derive(Default)]
 pub(crate) struct Segment {
     pub(crate) stream: Stream,
+    /// Identifies a recorded segment in the opt-in pre-skin handoff trace.
+    pub(crate) preskin_trace_id: u64,
     /// The waits at its start.
     pub(crate) waits: Vec<ValueWait>,
     /// Bottom-of-pipe writes and query values, stored once the GPU has run it.

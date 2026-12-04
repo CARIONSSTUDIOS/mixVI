@@ -648,6 +648,25 @@ impl Stream {
         self.commands == 0
     }
 
+    /// Command offsets and modes of the explicit barriers in a traced segment.
+    pub(crate) fn barrier_words(&self) -> Vec<(usize, u64)> {
+        let mut barriers = Vec::new();
+        let mut word = 0;
+        while word < self.words.len() {
+            let header = self.words[word];
+            let count = ((header >> 16) & 0xffff) as usize;
+            if count == 0 || count > self.words.len() - word {
+                break;
+            }
+            if header & 0xffff == Kind::Barrier as u64 {
+                let mode = if count > 1 { self.words[word + 1] } else { 0 };
+                barriers.push((word, mode));
+            }
+            word += count;
+        }
+        barriers
+    }
+
     /// The last command's operands `handle` and `offset` (a buffer and an
     /// offset in it) hold where title address `va` (`len` bytes) is.
     pub(crate) fn fix_place(&mut self, handle: usize, offset: usize, va: u64, len: u64) {

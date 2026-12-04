@@ -1797,21 +1797,26 @@ static PRESENTS: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
 /// Page-table ids removed from unmapped wraps whose GPU work has not yet
 /// completed: freed once their submission token has finished on the GPU so no
 /// in-flight shader can read a reused pair slot.
-static DEFERRED_IDS: Mutex<VecDeque<(u64, Vec<u32>)>> = Mutex::new(VecDeque::new());
+static DEFERRED_IDS: Mutex<VecDeque<(u64, Vec<u32>, Vec<u64>)>> = Mutex::new(VecDeque::new());
 
 fn drain_deferred_ids() {
     super::queue::advance_finished_tokens();
-    let mut ready = Vec::new();
+    let mut ready_ids = Vec::new();
+    let mut ready_wraps = Vec::new();
     {
         let mut q = DEFERRED_IDS.lock().unwrap_or_else(|e| e.into_inner());
-        while q.front().is_some_and(|(token, _)| super::queue::token_finished(*token)) {
-            if let Some((_, ids)) = q.pop_front() {
-                ready.extend(ids);
+        while q.front().is_some_and(|(token, _, _)| super::queue::token_finished(*token)) {
+            if let Some((_, ids, wrap_ids)) = q.pop_front() {
+                ready_ids.extend(ids);
+                ready_wraps.extend(wrap_ids);
             }
         }
     }
-    if !ready.is_empty() {
-        super::pages::free_ids(&ready);
+    if !ready_ids.is_empty() {
+        super::pages::free_ids(&ready_ids);
+    }
+    for wrap_id in ready_wraps {
+        crate::descriptor::metal::forget_uses(wrap_id);
     }
 }
 
@@ -2065,7 +2070,7 @@ fn evict_idle_with_pool_guard(
     if super::queue::token_finished(token) {
         super::pages::free_ids(&ids);
     } else if !ids.is_empty() {
-        DEFERRED_IDS.lock().unwrap_or_else(|e| e.into_inner()).push_back((token, ids));
+        DEFERRED_IDS.lock().unwrap_or_else(|e| e.into_inner()).push_back((token, ids, Vec::new()));
     }
     if protected != 0 {
         tracing::debug!(
@@ -2566,6 +2571,7 @@ struct Removed {
     ids: Vec<u32>,
     views: Vec<Handle>,
     linear_wrap_ids: Vec<u64>,
+    wrap_ids: Vec<u64>,
 }
 
 impl Removed {
@@ -2596,6 +2602,9 @@ fn finish_removed(removed: Removed) {
         wait_for_gpu();
     }
     super::pages::free_ids(&removed.ids);
+    for wrap_id in removed.wrap_ids {
+        crate::descriptor::metal::forget_uses(wrap_id);
+    }
     for v in removed.views {
         bury_view(v);
     }
@@ -2680,15 +2689,24 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
         let token = super::queue::pending_token();
         if super::queue::token_finished(token) {
             super::pages::free_ids(&removed.ids);
+            for wrap_id in removed.wrap_ids {
+                crate::descriptor::metal::forget_uses(wrap_id);
+            }
             None
         } else {
-            if !removed.ids.is_empty() {
-                DEFERRED_IDS.lock().unwrap_or_else(|e| e.into_inner()).push_back((token, removed.ids));
+            if !removed.ids.is_empty() || !removed.wrap_ids.is_empty() {
+                DEFERRED_IDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back((token, removed.ids, removed.wrap_ids));
             }
             Some(token)
         }
     } else {
         super::pages::free_ids(&removed.ids);
+        for wrap_id in removed.wrap_ids {
+            crate::descriptor::metal::forget_uses(wrap_id);
+        }
         None
     };
     for v in removed.views {
@@ -2718,7 +2736,8 @@ fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed 
                 {
                     removed.ids.push(id);
                 }
-                removed.views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
+                removed.views.extend(crate::descriptor::metal::take_wrap_views(w.wrap_id));
+                removed.wrap_ids.push(w.wrap_id);
                 if super::texture::has_linear_zero_copy() {
                     removed.linear_wrap_ids.push(w.wrap_id);
                 }
@@ -2746,7 +2765,8 @@ fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed 
                 }
                 exposed = was_exposed;
             }
-            let views = crate::descriptor::metal::wrap_gone(w.wrap_id);
+            let views = crate::descriptor::metal::take_wrap_views(w.wrap_id);
+            removed.wrap_ids.push(w.wrap_id);
             if super::texture::has_linear_zero_copy() {
                 removed.linear_wrap_ids.push(w.wrap_id);
             }

@@ -841,15 +841,16 @@ impl MetalHeap {
         }
         self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(0, Ordering::Relaxed);
+        if let Some(strides) = &self.strides {
+            // SAFETY: the stride table holds a dword per slot; clear before `entries`
+            // so `buffer_guard` sees `stride == 0` before the entry becomes null.
+            unsafe { (&*strides.at.cast::<AtomicU32>().add(idx_u)).store(0, Ordering::Release) };
+        }
         // SAFETY: inside our entries.
         unsafe { write_entry(self.entries.add(idx_u), unwritten(self.sampler)) };
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write([0; 4]) };
-        }
-        if let Some(strides) = &self.strides {
-            // SAFETY: the stride table holds a dword per slot.
-            unsafe { strides.at.cast::<u32>().add(idx_u).write(0) };
         }
         self.keys[idx_u].store(0, Ordering::Release);
         (old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth))
@@ -968,8 +969,9 @@ impl MetalHeap {
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write(words) };
         }
         if let Some(strides) = &self.strides {
-            // SAFETY: the stride table holds a dword per slot.
-            unsafe { strides.at.cast::<u32>().add(idx_u).write(stride_val) };
+            // SAFETY: the stride table holds a dword per slot; publish after `entries`
+            // and `addresses` so `buffer_guard` never observes a non-zero stride early.
+            unsafe { (&*strides.at.cast::<AtomicU32>().add(idx_u)).store(stride_val, Ordering::Release) };
         }
         if meta.missed_va != 0 {
             let heap_addr = self as *const MetalHeap as usize;
@@ -1487,7 +1489,7 @@ pub(crate) fn forgotten() -> u64 {
 /// Wrap instance `wrap_id` is gone: every slot still made from it is null
 /// until made again (a typed view's texture buffer and the wrap's GPU
 /// addresses are gone).
-fn forget_uses(wrap_id: u64) {
+pub(crate) fn forget_uses(wrap_id: u64) {
     let Some(list) = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|u| u.remove(&wrap_id)) else {
         return;
     };
@@ -1503,16 +1505,32 @@ fn forget_uses(wrap_id: u64) {
         let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
         let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.count as usize);
         let mut added = Vec::new();
-        for slot in first..last {
-            if h.slot_wraps[slot].load(Ordering::Relaxed) & WRAP_MASK == wrap_id {
-                h.slot_wraps[slot].store(0, Ordering::Relaxed);
-                h.keys[slot].store(FORGOTTEN_KEY, Ordering::Release);
-                let null_view = h.slot_nulls[slot].load(Ordering::Relaxed);
-                let view = if null_view != 0 { null_view } else { default_stand };
-                // SAFETY: inside its entries.
-                unsafe { write_entry(h.entries.add(slot), Entry { view, ..Entry::default() }) };
-                added.push(slot as u32);
+        let mut slot = first;
+        while slot < last {
+            let stripe_idx = (slot >> 8) & (SLOT_LOCKS - 1);
+            let stripe_end = ((slot & !255) + 256).min(last);
+            let _stripe = h.slot_locks[stripe_idx].lock().unwrap_or_else(|e| e.into_inner());
+            for idx in slot..stripe_end {
+                if h.slot_wraps[idx].load(Ordering::Relaxed) & WRAP_MASK == wrap_id {
+                    if let Some(strides) = &h.strides {
+                        // SAFETY: inside `strides`; clear before `entries` so
+                        // `buffer_guard` never sees a live stride with a null entry.
+                        unsafe { (&*strides.at.cast::<AtomicU32>().add(idx)).store(0, Ordering::Release) };
+                    }
+                    h.slot_wraps[idx].store(0, Ordering::Relaxed);
+                    h.keys[idx].store(FORGOTTEN_KEY, Ordering::Release);
+                    let null_view = h.slot_nulls[idx].load(Ordering::Relaxed);
+                    let view = if null_view != 0 { null_view } else { default_stand };
+                    // SAFETY: inside its entries.
+                    unsafe { write_entry(h.entries.add(idx), Entry { view, ..Entry::default() }) };
+                    if let Some((_, addresses, _)) = &h.memory {
+                        // SAFETY: the view addresses hold 16 bytes per slot.
+                        unsafe { addresses.at.cast::<[u32; 4]>().add(idx).write([0; 4]) };
+                    }
+                    added.push(idx as u32);
+                }
             }
+            slot = stripe_end;
         }
         if !added.is_empty() {
             FORGOTTEN.fetch_add(added.len() as u64, Ordering::Relaxed);
@@ -2503,8 +2521,7 @@ fn typed_view(
 /// Wrap instance `wrap_id` is released (`crate::metal::memory`): the slots
 /// made from it are made null, and its typed views are removed in O(1) and
 /// returned to be buried once in-flight GPU work finishes.
-pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
-    forget_uses(wrap_id);
+pub(crate) fn take_wrap_views(wrap_id: u64) -> Vec<Handle> {
     let mut views = Vec::new();
     if let Some(removed) = typed_shard(wrap_id)
         .write()
@@ -2528,6 +2545,11 @@ pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
         }
     }
     views
+}
+
+pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
+    forget_uses(wrap_id);
+    take_wrap_views(wrap_id)
 }
 
 /// A buffer entry for `size` bytes of title memory at `address`: its GPU

@@ -64,7 +64,7 @@ On `main`, six and eight DirectStorage workers reduced the worst measured stall 
 
 ## Run the measured MIXVI profile
 
-Follow the [MIXVI reproduction guide](docs/reproduce-mixvi.md) to build the native Metal bridge and set up your local title files. Use the private MIXVI checkout on `main`. The first launch of a new build and profile rebuilds shaders and Metal pipelines from an empty cache. The preparation window follows that work before gameplay starts. Wine hosts the x86-64 game and runtime under Rosetta 2. The Series S profile renders at 1066×600 and presents at 1920×1080 with spatial MetalFX.
+Follow the [MIXVI reproduction guide](docs/reproduce-mixvi.md) to build the native Metal bridge and set up your local title files. Use the private MIXVI checkout on `main`. The preparation window follows shader and pipeline prewarm before gameplay starts. The launcher uses existing cache entries during normal play. Set `VICTORY_PREWARM_REBUILD=1` to prepare a fresh cache. Wine hosts the x86-64 game and runtime under Rosetta 2. The Series S profile renders at 1066×600 and presents at 1920×1080 with spatial MetalFX.
 
 The guide includes the M4 opening test windows, the optional storage and memory settings, and the logs to check when results differ between machines.
 

@@ -41,11 +41,11 @@ exec "$wine" "$@"
 EOF
 chmod +x "$fixture/bin/cargo" "$fixture/wine/bin/wine"
 touch "$fixture/converter" "$fixture/shader-pack"
-unset MTL_HUD_ENABLED VICTORY_METAL_HUD VICTORY_METAL_FPS_OVERLAY VICTORY_GAME_MODE
+unset MTL_HUD_ENABLED VICTORY_METAL_HUD VICTORY_METAL_FPS_OVERLAY VICTORY_GAME_MODE VICTORY_PREWARM_REBUILD
 export PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export WINE="$fixture/wine/bin/wine" VICTORY_METAL_DLL=fixture
 export VICTORY_MSC_LIB="$fixture/converter" VICTORY_MIXVI_PROFILE=1
-export VICTORY_GPU=metal VICTORY_PREWARM=1 VICTORY_PREWARM_REBUILD=0
+export VICTORY_GPU=metal VICTORY_PREWARM=1
 export VICTORY_HELPER_DXC=fixture
 
 check() {

@@ -18,7 +18,7 @@
   - Develop and publish MIXVI changes on `main` from this checkout.
   - Merge verified PR fixes directly. Put other safe PR changes behind an opt-in `VICTORY_*` switch. Reject harmful changes only. See [the review rules](DEVELOPING.md#pull-requests).
   - After merging a collaborator fix, immediately apply it to the local MIXVI app in this checkout. Rebuild the affected components, refresh any invalidated shader or pipeline cache, and verify the normal launcher before reporting the update.
-  - Rebuild every shader from the pack and the native Metal pipeline archive before the first gameplay check of a rendering or texture-loading fix.
+  - Use the standard prepared caches for normal gameplay. Use `VICTORY_PREWARM_REBUILD=1` when a comparison calls for a fresh translation and pipeline rebuild.
   - One fix per commit, with its source at the start of the message (`from <fork> <hash>:` or `mac:`).
   - New behaviour behind a `VICTORY_*` switch, off until measured.
   - Mac-only code kept apart, so fixes from the Windows forks still apply.

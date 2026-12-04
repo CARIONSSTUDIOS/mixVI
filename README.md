@@ -28,6 +28,8 @@ An opt-in Metal cache fix protects compiled pipelines when the original 32 archi
 
 A bounded timing replay reached the prison title with the cell wall and bunk visible. An earlier replay showed the yard through the missing wall at the same title. The cleaner timing run still had individual frame gaps up to 1.30 seconds and the phone went dark. An indexed texture cleanup experiment left the launcher defaults in place after a slower diner replay. A separate native release trial also produced more long frame gaps and logged one recovered GPU hang. The main branch retains the original release path. [Scene timing and cleanup measurements](CONTINUE-WITH-AI.md#scene-transitions-and-individual-frame-timing)
 
+The latest diner comparison traced a lighting dropout to the primary ray pass. Both acceleration structures had valid, mapped roots and every eligible triangle result reached the binning pass. Adding explicit root registration left the affected grid cell at 26 geometry hits against a cutoff of 128. The replay still showed uneven diner lighting. [Primary probe comparison](CONTINUE-WITH-AI.md#primary-probe-ray-coverage)
+
 ## Run the measured MIXVI profile
 
 Use this checkout's launcher for both steps after setting up Wine and the native Metal bridge. Wine hosts the x86-64 game and runtime under Rosetta 2. MIXVI submits graphics directly to Metal with `VICTORY_GPU=metal` and uses Apple's Metal IR Converter for shaders. The profile renders the Series S scene at 1066×600 and presents it at 1920×1080 with MetalFX. It enables the tested lighting, material streaming and controller settings. The launcher accepts individual environment overrides.

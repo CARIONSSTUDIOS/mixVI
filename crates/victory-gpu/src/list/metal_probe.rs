@@ -28,6 +28,7 @@ const FILTER_PROBE_RADIANCE: &str = "8cb27ccf2d50c606";
 const PREFILTER_PROBE_RADIANCE: &str = "17e736204a05a105";
 const EVALUATE_BINNED_RAYS: &str = "cb6adcc6da2613ff";
 const GENERATE_SHADER_BINS: &str = "ffdb43445541c981";
+const GENERATE_PRIMARY_SHADER_BINS: &str = "0b66319d2ec8ee68";
 const TRACE_MIXED_PROBE_RAYS: &str = "f22a76fcb967ee59";
 const DUMMY_RAY_RESOLVE: &str = "a9c43aa1a29e7b32";
 
@@ -1604,10 +1605,25 @@ impl Recording {
 
     fn ray_dispatch_stage(&self, pipeline: &MetalPipeline) -> Option<(u64, &'static str)> {
         let frame = crate::frame::current();
-        if !ray_dispatch_trace_on() || !trace_scene_gather(frame) || !gather_atlas_frame(frame) {
+        static PRIMARY: OnceLock<bool> = OnceLock::new();
+        let primary = *PRIMARY.get_or_init(|| cfg!(feature = "diagnostics")
+            && crate::switch::on("VICTORY_METAL_SCENE_PATCH_PRIMARY_COVERAGE"));
+        let screen = ray_dispatch_trace_on();
+        if !(primary || screen) || !trace_scene_gather(frame) || !gather_atlas_frame(frame) {
             return None;
         }
         let (shader, _) = pipeline.stages.first()?;
+        if primary {
+            if !super::bvh::primary_probe_roots(&shader.hash).is_empty() {
+                return Some((frame, "primary-vbuffer"));
+            }
+            if shader.hash == GENERATE_PRIMARY_SHADER_BINS {
+                return Some((frame, "primary-bins"));
+            }
+        }
+        if !screen {
+            return None;
+        }
         let stage = match shader.hash.as_str() {
             EVALUATE_BINNED_RAYS => "evaluate",
             TRACE_MIXED_PROBE_RAYS => "traverse",
@@ -1653,6 +1669,9 @@ impl Recording {
         if let Some(groups) = groups {
             tracing::info!(frame, stage, hash = %pipeline.stages[0].0.hash, ?groups, "metal ray resolve direct groups");
         }
+        if stage == "primary-vbuffer" && before {
+            self.probe_primary_bvh_roots(frame, &pipeline.stages[0].0.hash);
+        }
         let words: &[u32] = match (stage, before) {
             ("evaluate", false) => &[80, 88, 96, 104, 112],
             ("traverse", false) => &[64, 72, 80, 88, 96],
@@ -1660,10 +1679,20 @@ impl Recording {
             ("bin", false) => &[16, 24],
             ("miss", true) => &[48, 80, 88, 104, 112],
             ("miss", false) => &[104, 112],
+            // Match the active list and the three-word hit records at the
+            // VBuffer write, bin read, and packed bin output.
+            ("primary-vbuffer", true) => &[0],
+            ("primary-vbuffer", false) => &[56],
+            ("primary-bins", true) => &[0, 16, 32],
+            ("primary-bins", false) => &[40, 48],
             _ => return,
         };
         let side = if before { "before" } else { "after" };
-        let label = format!("ray-dispatch-{stage}-{side}");
+        let label = if stage.starts_with("primary-") {
+            format!("ray-dispatch-{stage}-{}-{side}", pipeline.stages[0].0.hash)
+        } else {
+            format!("ray-dispatch-{stage}-{side}")
+        };
         for &word in words {
             self.probe_light_buffer(frame, &label, (1, word));
         }
@@ -1681,6 +1710,33 @@ impl Recording {
             } else if gather_buffer_writers_on() {
                 self.probe_light_buffer(frame, "ray-miss-grid", (0, 400));
             }
+        }
+    }
+
+    fn probe_primary_bvh_roots(&self, frame: u64, hash: &str) {
+        let Some(Root::Table(table)) = self.roots[1].get(1) else { return };
+        let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
+        for &offset in super::bvh::primary_probe_roots(hash) {
+            let at = table + u64::from(offset) * 4;
+            if !(start..end).contains(&at) {
+                continue;
+            }
+            let mirrored = heap.probe_view_address(((at - start) / step) as u32);
+            let address = crate::descriptor::view(at)
+                .and_then(|view| crate::descriptor::metal::bvh_view_address(&view))
+                .map(|address| address & !0xff);
+            let mut header = [0; 52];
+            let bytes = address
+                .filter(|&address| {
+                    address != 0 && crate::host::read_into(address as *const u8, &mut header)
+                })
+                .and_then(|_| super::bvh::tree_size(&header));
+            let named = address.map(|address| crate::metal::pages::probe_named_pages(address, 16));
+            let tail_named = address.zip(bytes)
+                .and_then(|(address, bytes)| address.checked_add(bytes - 1))
+                .map(|tail| crate::metal::pages::probe_named_pages(tail, 1) != 0);
+            tracing::info!(frame, %hash, offset, ?address, ?mirrored, ?bytes, ?named, ?tail_named,
+                "metal primary probe BVH root");
         }
     }
 

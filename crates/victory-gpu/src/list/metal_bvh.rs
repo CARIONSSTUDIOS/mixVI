@@ -8,7 +8,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const SCREEN_PROBE_TRACE: &str = "f22a76fcb967ee59";
 pub(super) const SCREEN_PROBE_ROOTS: [u32; 3] = [8, 24, 48];
 
-fn tree_size(header: &[u8; 52]) -> Option<u64> {
+// Table 1 holds the near TLAS at dword 32 and the optional far TLAS at dword 48.
+pub(super) fn primary_probe_roots(hash: &str) -> &'static [u32] {
+    match hash {
+        "aeb93e0888250bd3" => &[32],
+        "3592426e3e9142d8" => &[32, 48],
+        _ => &[],
+    }
+}
+
+pub(super) fn tree_size(header: &[u8; 52]) -> Option<u64> {
     let word = |at| u32::from_le_bytes(header[at..at + 4].try_into().expect("one header word"));
     if word(0) != 6 {
         return None;

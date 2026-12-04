@@ -700,6 +700,16 @@ Both runs kept both freeze guards, Rosetta 2, 600p internal rendering and 1080p 
 
 The Windows x86-64 diagnostic release build, 1,183 workspace tests, focused Wine shader cache-key test and asset policy passed. The workspace reported 30 ignored tests.
 
+##### Primary probe ray coverage
+
+The dense diner capture records 256 primary ray results for each rejected probe in frame 1592. The raw records contain three words per ray and are indexed by the probe slot. All 69 sampled material reads matched the raw word at their recorded ray and probe slot. Of the 256 results in each slot, only 23 for slot 24 and 38 for slot 4 had a triangle index and the validity bit required by the binning pass. The geometry pass counted 11 and 26 hits for ID 331, below its cutoff of 128. The other six active probes requesting that ID had between 18 and 33 candidate triangles. The lone grid cell that carried ID 331 used probe slot 49, which was outside the active list in this frame. Its retained grid ID cannot serve as an active control.
+
+The primary near tracer uses compute table 1 dword 32 for its root. The mixed near and far tracer also reads dword 48. `VICTORY_METAL_SCENE_PATCH_PRIMARY_COVERAGE=1` captures the actual indirect arguments, active list, pages visible to the tracer, VBuffer output and bin input and output. Use it with the producer and Gather switches and a sparse atlas stride. The ray snapshots are bounded to 2 MiB per binding.
+
+The 128-second control `diner-scene-patches-archive-set-20261204-093950-476051` and explicit-registration replay `diner-scene-patches-archive-set-20261204-094223-546366` each captured 20 matching traversal, binning and geometry dispatches. Each pass used the same active list. The binning pass received the exact hit table the tracer wrote. In both runs the computed near and far root addresses matched their native descriptors and all pages in each validated extent were mapped at every sample. Across 2,215 complete active probe rows, all 567,040 ray records contained data. For every row, the directions of the 118,977 eligible triangle results exactly matched the packed bin entries.
+
+Grid cell 16880 carried geometry material ID 363 at +68.26 s in the control and +67.78 s with explicit registration. It had 38 and 37 eligible triangle results, with 27 and 26 geometry hits against the 128-hit cutoff. The comparison found the same shortfall before binning. Both runs used native Metal, 600p internal rendering and 1080p MetalFX, and a process sample confirmed Rosetta 2 during the second run. Both stopped on the timer with zero logged GPU errors and failed storage reads. Peak Metal allocation was 11,656 and 11,546 MiB. The extra registration stayed out of the playback source. The replay patch, raw files and analyzer are local under `target/mixvi-diagnostics`. Continue by tracing how the primary tracer selects miss or triangle for the same grid cell and ray direction, including the geometry it visits below the root.
+
 ### Scene transitions and individual frame timing
 
 The opening is ready only when the diner entrance, phone close-up, prison title, and later camera changes each show the scene's characters, props, room and lighting on their first visible frames. Record the visual transition and the frame gaps together. A scene that fills in several seconds later still has a loading defect.

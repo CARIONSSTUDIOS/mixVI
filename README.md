@@ -38,7 +38,7 @@ An independent CPU calculation matched all 3,185 sampled Metal triangle tests an
 
 The diner trace found failed triangle reads on pages that still had live unified-memory buffers. One page aged out twice, 36 frames apart. A diagnostics-only option can keep a confirmed single-page mapping alive for 96 frames. [Page ownership and retention results](CONTINUE-WITH-AI.md#primary-bvh-leaf-page-publication)
 
-Two diner replays found similar depth and base color alongside a threefold difference in tiled lighting. Readbacks from both temporal resolves showed that most of the sampled drops already had dim current-frame light coming in from Final Gather or spatial filtering. Whole-wave ordering on the second resolve still showed lighting drops and missing detail on a diner entrant. [Indirect-light capture results](CONTINUE-WITH-AI.md#indirect-light-across-alternating-output-textures)
+Two diner replays found similar depth and base color alongside a threefold difference in tiled lighting. A follow-up verified that Final Gather and spatial-filter outputs reached both temporal resolves byte for byte at all sampled pixels. Final Gather sometimes wrote dim reflected light, and the standard spatial filter sometimes darkened its result despite populated nearby input. [Indirect-light capture results](CONTINUE-WITH-AI.md#indirect-light-across-alternating-output-textures)
 
 ## Run the measured MIXVI profile
 

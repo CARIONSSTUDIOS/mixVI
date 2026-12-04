@@ -24,6 +24,8 @@ const TILE_LIST_SHAPES: [[u32; 3]; 2] = [[134, 75, 13], [160, 90, 13]];
 const SCREEN_PROBE_RESOLVE: &str = "34fb51b8a0312e82";
 const INDIRECT_FRAME_STATISTICS: &str = "71883e40620a567a";
 const INDIRECT_BILATERAL_BLUR: &str = "dce085c07b9414b6";
+const INDIRECT_SPATIAL_FILTER_STD: &str = "63381c3250b287fa";
+const INDIRECT_SPATIAL_FILTER: &str = "ff6fdf23ce0b9048";
 const ACTIVATE_PROBES: &str = "b538852f58c99307";
 const ACTIVATE_RAYS: &str = "39f0e9aeb156a61c";
 const FILTER_PROBE_RADIANCE: &str = "8cb27ccf2d50c606";
@@ -2075,11 +2077,38 @@ impl Recording {
             self.probe_indirect_blur_inputs(frame, series.origin);
         }
         static TRACE_RESOLVE_INPUTS: OnceLock<bool> = OnceLock::new();
-        if before && matches!(shader.hash.as_str(), SCREEN_PROBE_RESOLVE | INDIRECT_FRAME_STATISTICS)
-            && *TRACE_RESOLVE_INPUTS.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_RESOLVE_INPUTS"))
-        {
+        let resolve_inputs = before && matches!(shader.hash.as_str(), SCREEN_PROBE_RESOLVE | INDIRECT_FRAME_STATISTICS)
+            && *TRACE_RESOLVE_INPUTS.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_RESOLVE_INPUTS"));
+        if resolve_inputs {
             self.probe_indirect_resolve_inputs(frame, series.origin, shader.hash.as_str());
         }
+        static TRACE_RADIANCE: OnceLock<bool> = OnceLock::new();
+        let radiance: &[(u32, &str)] = if *TRACE_RADIANCE.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_RADIANCE_WRITES")) {
+            if before && !resolve_inputs {
+                match shader.hash.as_str() {
+                    SCREEN_PROBE_RESOLVE => self.probe_indirect_inputs(frame, "indirect-resolve1-input", series.origin, &[(1, 88)]),
+                    INDIRECT_FRAME_STATISTICS => self.probe_indirect_inputs(frame, "indirect-resolve2-input", series.origin, &[(1, 104)]),
+                    INDIRECT_SPATIAL_FILTER_STD => self.probe_indirect_inputs(frame, "indirect-spatial-std-input", series.origin, &[(1, 64)]),
+                    INDIRECT_SPATIAL_FILTER => self.probe_indirect_inputs(frame, "indirect-spatial-input", series.origin, &[(1, 64)]),
+                    _ => {}
+                }
+            }
+            match (shader.hash.as_str(), before) {
+                (FINAL_GATHER_0, true) => &[(96, "radiance-gather-0-before")],
+                (FINAL_GATHER_0, false) => &[(96, "radiance-gather-0-after")],
+                (FINAL_GATHER_1, true) => &[(96, "radiance-gather-1-before")],
+                (FINAL_GATHER_1, false) => &[(96, "radiance-gather-1-after")],
+                (SCREEN_PROBE_RESOLVE, true) => &[(192, "radiance-resolve-before")],
+                (SCREEN_PROBE_RESOLVE, false) => &[(192, "radiance-resolve-after")],
+                (INDIRECT_SPATIAL_FILTER_STD, true) => &[(72, "radiance-spatial-std-before")],
+                (INDIRECT_SPATIAL_FILTER_STD, false) => &[(72, "radiance-spatial-std-after")],
+                (INDIRECT_SPATIAL_FILTER, true) => &[(72, "radiance-spatial-before")],
+                (INDIRECT_SPATIAL_FILTER, false) => &[(72, "radiance-spatial-after")],
+                _ => &[],
+            }
+        } else {
+            &[]
+        };
         static TRACE_456: OnceLock<bool> = OnceLock::new();
         let extra: &[(u32, &str)] = if *TRACE_456.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_INDIRECT_456")) {
             // Each pair can point at the same backing. Keep both bindings
@@ -2113,14 +2142,14 @@ impl Recording {
             (true, FINAL_GATHER_1, false) => &[(112, "gather-1")],
             _ => &[],
         };
-        if bindings.is_empty() && extra.is_empty() {
+        if bindings.is_empty() && extra.is_empty() && radiance.is_empty() {
             return;
         }
         let Some(&Root::Table(table)) = self.roots[1].get(1) else { return };
         let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let mut captured = None;
-        for &(word, stage) in extra.iter().chain(bindings) {
+        for &(word, stage) in radiance.iter().chain(extra).chain(bindings) {
             let at = table + u64::from(word) * 4;
             if !(start..end).contains(&at) {
                 continue;
@@ -2132,7 +2161,12 @@ impl Recording {
                 }
                 captured = Some(texture.handle);
             }
-            if !matches!(texture.format, mtl::RGBA16_FLOAT | mtl::R32_UINT | mtl::RGB9E5_FLOAT) {
+            let supported = if stage.starts_with("radiance-") {
+                texture.format == mtl::RG11B10_FLOAT
+            } else {
+                matches!(texture.format, mtl::RGBA16_FLOAT | mtl::R32_UINT | mtl::RGB9E5_FLOAT)
+            };
+            if !supported {
                 continue;
             }
             let [w, h, _] = shape(&texture);
@@ -2173,7 +2207,11 @@ impl Recording {
     fn probe_indirect_inputs(&mut self, frame: u64, stage: &str, origin: [u32; 2], bindings: &[(u8, u32)]) {
         use crate::metal::texture::kind;
         let Some(folder) = post_folder() else { return };
-        let message = if stage == "indirect-blur-input" { "metal indirect blur input" } else { "metal indirect resolve input" };
+        let message = match stage {
+            "indirect-blur-input" => "metal indirect blur input",
+            "indirect-spatial-std-input" | "indirect-spatial-input" => "metal indirect spatial input",
+            _ => "metal indirect resolve input",
+        };
         for &(slot, word) in bindings {
             let Some((resource, desc)) = self.probe_srv_record(1, (slot, word)) else { continue };
             let (format, level) = desc.map_or((0, 0), |d| (d[0], d[4]));

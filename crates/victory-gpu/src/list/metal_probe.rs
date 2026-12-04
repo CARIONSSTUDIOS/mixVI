@@ -791,7 +791,14 @@ impl Recording {
         } else {
             &[]
         };
-        for &(slot, word, limit) in tile_inputs.iter().chain(pppc_inputs) {
+        let mask_trace = stage == "sun-cascade-checkerboard-pppc"
+            && crate::pipeline::metal::pppc_trace() == victory_shader::emit::PppcTrace::Mask;
+        let facing_inputs: &[(usize, u64, u64)] = if mask_trace {
+            &[(1, 0, 0x120), (0, 40, 128 << 10)]
+        } else {
+            &[]
+        };
+        for &(slot, word, limit) in tile_inputs.iter().chain(pppc_inputs).chain(facing_inputs) {
             let Some(&Root::Table(table)) = self.roots[1].get(slot) else { continue };
             let Some(view) = crate::descriptor::view(table + word * 4) else { continue };
             let range = match *view {
@@ -807,10 +814,9 @@ impl Recording {
         let &Root::Table(table) = self.roots[1].first()? else { return None };
         let (start, end, step, heap) = self.heap_spans[0]?;
         if stage == "sun-cascade-checkerboard-pppc" {
-            // Capture the receiver inputs, including the packed input to the mask write
-            // and the depth plane reduced across both pixels of the checkerboard pair.
-            let material: &[u32] = if crate::pipeline::metal::pppc_trace() == victory_shader::emit::PppcTrace::Mask {
-                &[200, 240]
+            // Capture the material and both packed normal inputs for the facing test.
+            let material: &[u32] = if mask_trace {
+                &[200, 240, 288, 464]
             } else {
                 &[]
             };

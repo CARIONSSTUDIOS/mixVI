@@ -782,6 +782,20 @@ In frames 1514 and 1608, 88 retained four-row pairs had equal stencil values and
 
 The writer replay ran with the same Rosetta 2, MetalFX and freeze-guard settings. Its diner median was 9.41 FPS, its longest observed present gap was 522 ms and peak Metal allocation was 11,352 MiB. It stopped with zero logged GPU errors and zero storage read failures. The final workspace suite passed 1,183 tests with 30 ignored. The source asset policy passed.
 
+#### PPPC receiver-facing reference
+
+The mask diagnostic also captures the facing-test light vector at byte `0x110` in compute table 1 dword 0. It saves the alternate material bitmap from table 0 dword 40 and the alternate normal and surface textures from dwords 288 and 464. The usual packed normal is in the green, blue and alpha bytes of table 0 dword 416. Those bytes form two 12-bit coordinates for an octahedrally packed normal. Decode and normalize it at the coordinate from the first mask store. In the base-normal branch the facing value is `0.01 - dot(normal, light)`.
+
+The 108-second run `diner-pppc-facing-levels-0-20261204-041143-226931` captured frames 1560 and 1612. The light direction in each frame matched the direction independently recovered from the archived facing values. All 29,976 live facing values agreed with the base-normal calculation to within `0.0002`, and all signs matched. Across those two frames and four earlier stencil captures, all 238,592 mask stores landed at the console coordinates calculated from the tile list, lane index and checkerboard phase. Both checkerboard phases were observed. Lighting table 0 dword 432 matched the source stencil bytes across each entire frame. The separate filtered mask output had different contents.
+
+The replay held the established Rosetta 2 and direct Metal path, the 1066×600 scene, 1080p MetalFX and both freeze guards. It stopped with zero GPU errors and failed storage reads. The diner median was 8.22 FPS, the longest logged diner present gap was 595 ms and peak Metal allocation was 11,510 MiB. The data verify the sampled facing math and coordinates. The broader lighting and frame-pacing defects remain open.
+
+#### Diner frame cadence without readbacks
+
+`diner-frame-profile-levels-0-20261204-041554-864538` attached the macOS process sampler around +74 s and +91 s. The sampler confirmed x86-64 translation and observed the Metal submit and completion threads. Its stacks contained few symbolized Metal samples, and the replay slowed to a 1.97 FPS diner median with gaps up to 3.58 s. Use the unsampled control for frame pacing.
+
+`diner-frame-control-levels-0-20261204-041912-476331` used the same cache, 600p-to-1080p profile and freeze guards. It recorded 9.99 FPS median in the diner, a 444 ms maximum diner present gap and 11,463 MiB peak Metal allocation. Both runs recorded zero GPU errors and failed storage reads. For 65 paired slow-present records from frame 1470 onward, the median gap was 205 ms. The median time between title present requests was 183 ms, request to present was 26 ms, drawable wait was 0.24 ms and Metal encoding was 41 ms. These figures describe different parts of the pipeline and can overlap. The control commonly opened 165–195 compute encoders per frame and logged about 500 compute barriers per frame. The count identifies work to investigate without changing the title's graphics settings.
+
 ### Directional shadow pipeline recovery
 
 - The remaining queued failure was `CS_RTShadowTrace32TemporalHQ_OneOver8RPP_Tiled` (container `7ec122fc9eedf367`). The one-wave compute group is 8×4. Its incoming lane mask depended on a nested join through a branch where no lane could enter. With `VICTORY_METAL_WAVE32_MASK_JOINS=1` the recompiler now checks that before translating the incoming mask. A reachable edge carrying an untracked live scalar still raises a translation error. The option uses a revised shader cache key.

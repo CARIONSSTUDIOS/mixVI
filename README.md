@@ -209,6 +209,8 @@ Consecutive native diner readbacks show that a printed tabletop can wash out at 
 
 A later replay caught two indirect-light inputs dropping near zero and returning on the next frame. Across the initial drop, the tabletop's final RGB multiplier, sunlight mask and local-light membership stayed the same. [Lighting-input measurements](CONTINUE-WITH-AI.md#lighting-scale-and-local-light-inputs)
 
+A follow-up matched 331 frames from the native compute passes to tiled lighting. On two adjacent-frame drops, diffuse light was already near zero in the Final Gather output. The temporal resolve passed that loss through to tiled lighting. The diagnostic is opt-in and the cause of the Final Gather drop remains open. [Producer and consumer captures](CONTINUE-WITH-AI.md#indirect-light-producer-and-consumer-captures)
+
 Native Metal captures show that the white diner tabletop has already lost its print in the base-color input to lighting. In a matched close-up, an optional draw-time retry left zero of 210 sampled decal bindings missing, compared with 17 of 200 in the control. The placemats were visible in both runs. The white-tabletop fix remains unverified and the retry stays opt-in. [Tabletop capture and material bindings](CONTINUE-WITH-AI.md#diner-tabletop-material)
 
 A follow-up replay traced several prison lighting bands to the checkerboard shader's screen-space visibility pass. The optional `VICTORY_METAL_SCREEN_SHADOW_LINEAR=1` trial produced fewer sharp steps in the sampled prison view. The captures used different camera angles and bands remained in the diner. Both runs reached the prison at 600p with 1080p MetalFX under Rosetta 2 and reported zero GPU errors.

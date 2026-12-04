@@ -304,6 +304,14 @@ fn scene_patch_series() -> Option<&'static ScenePatchSeries> {
     }).as_ref()
 }
 
+fn scene_patch_producers(frame: u64) -> Option<&'static ScenePatchSeries> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_PRODUCERS")) {
+        return None;
+    }
+    scene_patch_series().filter(|s| (s.first..=s.last).contains(&frame))
+}
+
 pub(super) struct PostDraw {
     sample: Option<DrawSample>,
     frame: u64,
@@ -539,7 +547,8 @@ impl Recording {
         let sun = trace_sun(frame);
         let irradiance = irradiance_probe_on() && settings().and_then(|(at, _)| at.frame())
             .is_some_and(|first| (first..=first.saturating_add(2)).contains(&frame));
-        if !skin && !post && !sun && !irradiance {
+        let scene_producers = scene_patch_producers(frame).is_some();
+        if !skin && !post && !sun && !irradiance && !scene_producers {
             return;
         }
         let Some((start, end, step, heap)) = self.heap_spans[0] else {
@@ -562,6 +571,10 @@ impl Recording {
             let Some(texture) = heap.tex_at(((at - start) / step) as u32) else {
                 continue;
             };
+            if scene_producers && packed_light_target(&texture) {
+                tracing::info!(frame, hash = %shader.hash, slot = u.slot, word = u.table_offset_dwords,
+                    handle = texture.handle, memory = texture.memory, "metal scene patch packed-light writer");
+            }
             let actual = shape(&texture);
             if skin && is_sun_mask(&texture) && trace_sun_writers(frame) {
                 self.probe_sun_binding(frame, "compute", &shader.hash, u.slot, u.table_offset_dwords, &texture);
@@ -1383,6 +1396,7 @@ impl Recording {
         groups: Option<[u32; 3]>,
     ) {
         self.probe_packed_clothing_cull_records(pipeline, "after", groups);
+        self.probe_scene_light_producer(pipeline, false);
         if let Some((frame, stage)) = screen_probe_stage(pipeline) {
             if let Some(groups) = groups {
                 tracing::info!(frame, stage, ?groups, "metal screen probe dispatch groups");
@@ -1407,9 +1421,46 @@ impl Recording {
     }
 
     pub(super) fn probe_before_dispatch(&mut self, pipeline: &crate::pipeline::metal::MetalPipeline) {
+        self.probe_scene_light_producer(pipeline, true);
         self.probe_packed_clothing_cull_records(pipeline, "before", None);
         if let Some((frame, stage)) = screen_probe_stage(pipeline) {
             self.probe_screen_ray_io(frame, stage, "before");
+        }
+    }
+
+    fn probe_scene_light_producer(&mut self, pipeline: &crate::pipeline::metal::MetalPipeline, before: bool) {
+        let frame = crate::frame::current();
+        let Some(series) = scene_patch_producers(frame) else { return };
+        let Some((shader, _)) = pipeline.stages.first() else { return };
+        let bindings: &[(u32, &str)] = match (shader.hash.as_str(), before) {
+            (SCREEN_PROBE_RESOLVE, true) => &[(120, "resolve-input-120")],
+            (SCREEN_PROBE_RESOLVE, false) => &[(160, "resolve-160"), (168, "resolve-168"), (176, "resolve-176")],
+            (FINAL_GATHER_0, false) => &[(112, "gather-0")],
+            (FINAL_GATHER_1, false) => &[(112, "gather-1")],
+            _ => return,
+        };
+        let Some(&Root::Table(table)) = self.roots[1].get(1) else { return };
+        let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        for &(word, stage) in bindings {
+            let at = table + u64::from(word) * 4;
+            if !(start..end).contains(&at) {
+                continue;
+            }
+            let Some(texture) = heap.tex_at(((at - start) / step) as u32) else { continue };
+            if !matches!(texture.format, mtl::RGBA16_FLOAT | mtl::R32_UINT | mtl::RGB9E5_FLOAT) {
+                continue;
+            }
+            let [w, h, _] = shape(&texture);
+            let origin = match [w, h] {
+                [1066, 600] | [1280, 720] => series.origin,
+                [533, 300] | [640, 360] => [series.origin[0] / 2, series.origin[1] / 2],
+                _ => continue,
+            };
+            let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            tracing::info!(frame, word, stage, sequence, ?origin, w, h,
+                handle = texture.handle, memory = texture.memory, "metal scene patch indirect-light producer");
+            self.probe_scene_patch(frame, &format!("{stage}-{sequence}"), texture, 0, origin);
         }
     }
 
@@ -2275,6 +2326,10 @@ impl Recording {
                     && input.format == format
                     && let Some((_, desc)) = self.probe_srv_record(0, (0, word))
                 {
+                    if matches!(word, 400 | 456 | 1008) && scene_patch_producers(frame).is_some() {
+                        tracing::info!(frame, word, handle = input.handle, memory = input.memory,
+                            "metal scene patch indirect-light consumer");
+                    }
                     self.probe_scene_patch(frame, label, input, desc.map_or(0, |d| d[4]), origin);
                 }
             }

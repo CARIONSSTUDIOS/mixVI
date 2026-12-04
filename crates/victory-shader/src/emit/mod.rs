@@ -715,7 +715,7 @@ pub const SHADOW_SAMPLE_UAV: u8 = 253;
 pub const SHADOW_SAMPLE_RECORDS: u32 = 262_144;
 pub const SHADOW_SAMPLE_RECORD_BYTES: u32 = 32;
 pub const SHADOW_SAMPLE_HEADER_BYTES: u32 = 16;
-pub const GATHER_STORE_TRACE_RECORDS: u32 = 2_048;
+pub const GATHER_STORE_TRACE_RECORDS: u32 = 6_144;
 
 /// Diffuse stores from one Final Gather variant within a 32×32 scene patch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

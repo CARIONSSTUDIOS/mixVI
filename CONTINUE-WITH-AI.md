@@ -501,7 +501,7 @@ The 104-second `diner-scene-patches-archive-set-20261204-054348-502216` replay c
 
 ##### Final Gather shader store trace
 
-Add `VICTORY_METAL_SCENE_PATCH_GATHER_STORES=1` to the existing Gather frame-series switches. The two traced compute variants keep separate cache keys by shader variant and patch origin. The store trace records the instruction site, pixel coordinates and the first three data words. It also records a dispatch marker and samples the first group independently of the requested patch. Each variant uses a bounded shared buffer with room for 2,048 records. The switch requires a diagnostics build.
+Add `VICTORY_METAL_SCENE_PATCH_GATHER_STORES=1` to the existing Gather frame-series switches. The two traced compute variants keep separate cache keys by shader variant and patch origin. The store trace records the instruction site, pixel coordinates and the first three data words. It also records a dispatch marker and samples the first group independently of the requested patch. Each variant uses a bounded shared buffer with room for 6,144 records. The switch requires a diagnostics build.
 
 The first trace build opened a fresh shader-cache directory and hit a title startup page fault. A retry exposed a separate trace compiler panic when the probe asked the wave32 Gather shader for a relabelled wave64 thread ID. The trace now uses the lane index and falls back to the original pipeline if the diagnostic variant fails to build.
 
@@ -511,7 +511,13 @@ The dispatch-marker replay `diner-scene-patches-archive-set-20261204-055905-3785
 
 The 104-second `diner-scene-patches-archive-set-20261204-060303-377156` replay captured 360 dispatches. The two output bindings shared the same Metal handle and title address. All 184,320 recorded pixel data words in the patch matched the after-dispatch texture bytes. The trace accounted for all 182,200 changed texels. All 4,185 positive-depth drops to zero came from the normal packed lighting stores at `0x1eec` and `0x2bcc`. None of those drops ran the explicit depth or rejection clear. At frame 1611 the second Gather wrote zero light throughout the 32×32 patch and wrote nonzero light in two sampled lanes elsewhere in the same dispatch. The run preserved both freeze guards and reported zero Metal errors under the same Rosetta 2 and MetalFX setup.
 
-For the second Gather, trace the three floating-point inputs at `0x2b3c` before RGB9E5 packing and the view constants read at `0x2b10` from slot 0 dword 184. Compare the affected pixels with the lit lanes in the same dispatch. The trace establishes which calculation wrote the loss and the inputs to that calculation still need to be isolated.
+##### Final Gather lighting accumulation
+
+The 145-second replay `diner-scene-patches-archive-set-20261204-061433-888801` used `VICTORY_KEYS=menu:Enter:3` after the earlier timed presses missed the account picker. `VICTORY_METAL_SCENE_PATCH_SERIES=gather:4,360,352,326` samples frames 4–360 after the first Final Gather dispatch. This run anchored at frame 1609. Absolute frame ranges remain available in the original form.
+
+The second Gather's trace now joins the accumulated RGB, material factors, weighted RGB and scaled RGB with the actual packed store. The capture checked the view scale against the GPU buffer at slot 0 dword 184, byte 4. All 166,784 complete pixel traces matched the corresponding packed output. Of 5,534 positive-depth drops to zero, 4,245 had exactly zero accumulated RGB and 1,289 had positive scaled values below half the smallest RGB9E5 step. Both multiplications matched their inputs for all 5,534 drops. Among 1,546 samples with stable depth and base color across neighboring frames, 1,475 already had zero accumulated RGB. The replay preserved both freeze guards and 1080p MetalFX under Rosetta 2 with zero Metal errors.
+
+Compare the accumulator before and after the additions at `0x29a4`–`0x29ac` and `0x2b04`–`0x2b0c`. The first term uses a float triplet from slot 0 dword 224, byte `0x7e0`, and a per-pixel weight. The later term depends on the slot 0 dword 736 BC6H sample at `0x2a48`. Take the contribution and weight from each path on both lit and dark lanes. These measurements put the loss upstream of material weighting and output packing in the sampled pixels.
 
 The warm comparisons used a temporary diagnostic build which preserved both inputs to the verified `0f4492b6aa8c2022` cache fingerprint for the regular shaders. The trace variants still received separate keys. The benchmark override was removed from the source after building. For a normal build, warm the resulting fingerprint using the existing prebuild workflow. All game captures stay outside Git.
 

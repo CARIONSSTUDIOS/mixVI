@@ -10527,6 +10527,31 @@ impl<'a> Lower<'a> {
         let first = self.s.m.cmp(c, pred::EQ, group, zero);
         let selected = self.s.m.bin(c, Bin::Or, inside, first);
         self.trace_shadow_checkpoint_words(inst, [x, y, r, g, b], Some(selected));
+        if matches!(trace, Second(_)) && inst.machine.offset == 0x2bcc {
+            self.trace_gather_lighting_inputs([x, y], selected);
+        }
+    }
+
+    fn trace_gather_lighting_inputs(&mut self, [x, y]: [V; 2], selected: V) {
+        // These values dominate the packed store. Read their SSA values here
+        // so the coordinates and light samples come from the same active lane.
+        let checkpoints = [
+            (0x2b18, [(0x2b18, 21), (0x2b1c, 39), (0x2b20, 40)]), // accumulated light
+            (0x2b1c, [(0x2b18, 16), (0x2b1c, 17), (0x2b20, 18)]), // material factors
+            (0x2b2c, [(0x2b2c, 3), (0x2b30, 12), (0x2b34, 13)]), // weighted light
+            (0x2b3c, [(0x2b3c, 15), (0x2b48, 16), (0x2b54, 17)]), // scaled light before packing
+        ];
+        let tag = self.s.m.i32(u32::MAX);
+        for (site, operands) in checkpoints {
+            let words = operands.map(|(offset, reg)| {
+                let value = self.x.p.blocks.iter().flat_map(|block| &block.insts)
+                    .find(|inst| inst.machine.offset == offset)?.read(Reg::V(reg))?;
+                self.i32_of(value).ok()
+            });
+            if let [Some(r), Some(g), Some(b)] = words {
+                self.trace_shadow_words(site, tag, [x, y, r, g, b], Some(selected));
+            }
+        }
     }
 
     /// One group per grid cell keeps the capture small while retaining all

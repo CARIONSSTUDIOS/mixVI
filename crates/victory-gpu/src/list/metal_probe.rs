@@ -285,6 +285,21 @@ struct ScenePatchSeries {
     first: u64,
     last: u64,
     origin: [u32; 2],
+    gather_relative: bool,
+}
+
+static SCENE_GATHER_ANCHOR: AtomicU64 = AtomicU64::new(0);
+
+impl ScenePatchSeries {
+    fn contains(&self, frame: u64) -> bool {
+        let frame = if self.gather_relative {
+            let anchor = SCENE_GATHER_ANCHOR.load(Ordering::Acquire);
+            (anchor > 0).then_some(anchor).and_then(|anchor| frame.checked_sub(anchor))
+        } else {
+            Some(frame)
+        };
+        frame.is_some_and(|frame| (self.first..=self.last).contains(&frame))
+    }
 }
 
 fn scene_patch_series() -> Option<&'static ScenePatchSeries> {
@@ -295,26 +310,35 @@ fn scene_patch_series() -> Option<&'static ScenePatchSeries> {
         }
         let value = std::env::var("VICTORY_METAL_SCENE_PATCH_SERIES").ok()?;
         let mut parts = value.split(',').map(str::trim);
-        let first: u64 = parts.next()?.parse().ok()?;
+        let start = parts.next()?;
+        let gather_relative = start.starts_with("gather:");
+        let first: u64 = start.strip_prefix("gather:").unwrap_or(start).parse().ok()?;
         let last: u64 = parts.next()?.parse().ok()?;
         let origin = [parts.next()?.parse().ok()?, parts.next()?.parse().ok()?];
-        (parts.next().is_none() && first > 0 && last.checked_sub(first)? < 512)
-            .then_some(ScenePatchSeries { first, last, origin })
+        (parts.next().is_none() && (gather_relative || first > 0) && last.checked_sub(first)? < 512)
+            .then_some(ScenePatchSeries { first, last, origin, gather_relative })
     }).as_ref()
 }
 
-fn scene_patch_producers(frame: u64) -> Option<&'static ScenePatchSeries> {
+fn scene_patch_producers_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_PRODUCERS")) {
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_PRODUCERS"))
+}
+
+fn scene_patch_producers(frame: u64) -> Option<&'static ScenePatchSeries> {
+    if !scene_patch_producers_on() {
         return None;
     }
-    scene_patch_series().filter(|s| (s.first..=s.last).contains(&frame))
+    scene_patch_series().filter(|s| s.contains(frame))
+}
+
+fn scene_gather_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_GATHER"))
 }
 
 fn trace_scene_gather(frame: u64) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_GATHER"))
-        && scene_patch_producers(frame).is_some()
+    scene_gather_on() && scene_patch_producers(frame).is_some()
 }
 
 fn scene_gather_stage(pipeline: &crate::pipeline::metal::MetalPipeline) -> Option<(u64, &'static str)> {
@@ -336,7 +360,7 @@ pub(crate) fn gather_store_trace_origin() -> Option<[u32; 2]> {
         return None;
     }
     let series = scene_patch_series()?;
-    trace_scene_gather(series.first).then_some(series.origin)
+    (scene_gather_on() && scene_patch_producers_on()).then_some(series.origin)
 }
 
 pub(super) struct PostDraw {
@@ -573,6 +597,12 @@ impl Recording {
         self.sun_probe = None;
         self.hdr_compute_probe = None;
         let frame = crate::frame::current();
+        if frame > 0 && matches!(shader.hash.as_str(), FINAL_GATHER_0 | FINAL_GATHER_1)
+            && scene_patch_series().is_some_and(|series| series.gather_relative)
+            && SCENE_GATHER_ANCHOR.compare_exchange(0, frame, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        {
+            tracing::info!(frame, "metal scene patch anchored on first Final Gather");
+        }
         self.probe_packed_clothing_cull_writes(frame, shader);
         let directional = directional_probe_on() && directional_shadow(&shader.hash);
         if directional {
@@ -1564,13 +1594,21 @@ impl Recording {
     fn probe_gather_scene_inputs(&mut self, frame: u64, stage: &str) {
         let Some(series) = scene_patch_series() else { return };
         if let Some(folder) = post_folder()
-            && let Some(Root::Table(table)) = self.roots[1].first()
-            && let Some(view) = crate::descriptor::view(table + 984 * 4)
-            && let crate::descriptor::View::Constant(address, size) = *view
-            && size >= 0x9e0
-            && let Some(start) = address.checked_add(0x9d8)
+            && let Some(&Root::Table(table)) = self.roots[1].first()
         {
-            self.probe_buffer_snapshot(start, 8, folder.join(format!("gather-tile-flags-{stage}-frame{frame}.bin")));
+            for (word, offset, len, name) in [(984, 0x9d8, 8, "tile-flags"), (184, 4, 4, "light-scale")] {
+                let Some(view) = crate::descriptor::view(table + word * 4) else { continue };
+                let range = match *view {
+                    crate::descriptor::View::Constant(address, size) => Some((address, u64::from(size))),
+                    _ => crate::descriptor::host::buffer_range(&view),
+                };
+                if let Some((address, size)) = range
+                    && offset + len <= size
+                    && let Some(start) = address.checked_add(offset)
+                {
+                    self.probe_buffer_snapshot(start, len, folder.join(format!("gather-{name}-{stage}-frame{frame}.bin")));
+                }
+            }
         }
         for (slot, word) in [(0, 448), (0, 736), (0, 800), (1, 40)] {
             let Some((resource, desc)) = self.probe_srv_record(1, (slot, word)) else { continue };
@@ -1926,7 +1964,7 @@ impl Recording {
             .iter()
             .find(|(_, stage)| *stage == Visibility::Pixel)?;
         let frame = crate::frame::current();
-        if let Some(series) = scene_patch_series().filter(|s| (s.first..=s.last).contains(&frame))
+        if let Some(series) = scene_patch_series().filter(|series| series.contains(frame))
             && let Some(mark) = self.begin_scene_patch(frame, series.origin, &shader.hash)
         {
             return Some(mark);

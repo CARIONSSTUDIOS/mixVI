@@ -558,7 +558,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         };
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"Final Gather diffuse and alternate stores");
+        h.update(b"Final Gather lighting inputs and stores");
         h.update(&[variant]);
         for v in origin {
             h.update(&v.to_le_bytes());

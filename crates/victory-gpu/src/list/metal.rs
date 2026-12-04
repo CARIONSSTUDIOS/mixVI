@@ -2835,6 +2835,7 @@ impl Recording {
             }
             self.apply_pending_twin_uses();
             self.probe_before_dispatch(p);
+            self.probe_ray_dispatch_indirect(p, records_va, at, stride, max, count_va.zip(counted));
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);

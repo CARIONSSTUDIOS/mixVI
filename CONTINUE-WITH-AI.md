@@ -582,6 +582,18 @@ Enable `VICTORY_METAL_SCENE_PATCH_GATHER_BUFFER_WRITERS=1` with the injection tr
 
 Both replays stopped on schedule under Rosetta 2 with 600p internal rendering, 1080p MetalFX and both freeze guards. No Metal GPU errors were logged. The Windows x86-64 diagnostics release build succeeded and the host workspace passed 1,183 tests with 30 ignored. The asset policy passed.
 
+##### Ray binning and resolve dispatches
+
+Enable `VICTORY_METAL_SCENE_PATCH_RAY_DISPATCH=1` with the Gather series, injection trace and buffer-stage switches. The atlas stride also controls these snapshots. The diagnostic records compute dispatch arguments and captures the evaluator, traversal, binning and ray-miss buffers in command order. Material dispatches are identified by overlap with the ray-color binding captured at injection, so the first selected frame can miss those labels. The readbacks add work to the measured frames.
+
+The 150-second replay `diner-scene-patches-archive-set-20261204-073625-900515` captured 16 frames. All 5,292,032 traversal IDs matched the binning inputs. The traversal and binning counters both matched the valid IDs in every frame, with 334 different reported bins. All 48 dummy dispatch records had zero groups. The screen-probe ray-miss shader dispatched work in each of the 15 frames where it was then classified as a material writer.
+
+The 150-second repeat `diner-scene-patches-archive-set-20261204-074154-651134` identified the ray-miss shader by hash. In all 17 captured frames, each of the 938,529 packed mapping entries pointed to a unique ray with the expected bin ID. All 753,191 fallback rays were present in the ray-miss input mapping, and each indirect launch had exactly the required number of 32-lane groups. The shader changed 557,759 packed colors, all in the fallback bin. Of the fallback rays, 281,860 had zero output color and a changed distance. Both output buffers reached radiance injection byte for byte.
+
+Of 146 sampled Gather pixel drops, 28 selected an entirely empty injection tile. Two selected a probe whose entire ray-color block was zero. Those two pixels used the same frame and probe block, and the block still had color before the ray-miss pass. The other 26 pixels selected empty tiles with some color in the ray block. In all 26, the injection shader recorded shared ray entries, and the direct color loads for the traced local texel were zero. Its normalization weight was positive in 17 cases and zero in nine. Trace how injection selects and weights directions across the tile before changing the fallback output. The other 118 drops selected populated tiles.
+
+Both runs rendered the diner under Rosetta 2, with 1066×600 internal rendering, 1080p MetalFX, ordered completions and the submit recheck. They stopped on schedule with zero logged Metal GPU errors. The second run showed the waitress, Lucia and the diner interior in the +84-second window capture, with uneven shadows still visible. The Windows x86-64 diagnostics release build succeeded, the workspace passed 1,183 tests with 30 ignored, and the asset policy passed. Readbacks and analysis scripts are local under `target/mixvi-diagnostics`.
+
 ### Scene transitions and individual frame timing
 
 The opening is ready only when the diner entrance, phone close-up, prison title, and later camera changes each show the scene's characters, props, room and lighting on their first visible frames. Record the visual transition and the frame gaps together. A scene that fills in several seconds later still has a loading defect.

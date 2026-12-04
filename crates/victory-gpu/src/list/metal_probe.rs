@@ -22,6 +22,11 @@ const ACTIVATE_PROBES: &str = "b538852f58c99307";
 const ACTIVATE_RAYS: &str = "39f0e9aeb156a61c";
 const FILTER_PROBE_RADIANCE: &str = "8cb27ccf2d50c606";
 const PREFILTER_PROBE_RADIANCE: &str = "17e736204a05a105";
+const EVALUATE_BINNED_RAYS: &str = "cb6adcc6da2613ff";
+const GENERATE_SHADER_BINS: &str = "ffdb43445541c981";
+const TRACE_MIXED_PROBE_RAYS: &str = "f22a76fcb967ee59";
+const DUMMY_RAY_RESOLVE: &str = "a9c43aa1a29e7b32";
+const RESOLVE_PROBE_RAY_MISS: &str = "b48d48f8304e5bd3";
 
 fn shape(texture: &MetalTexture) -> [u32; 3] {
     [texture.width, texture.height, texture.depth_or_layers]
@@ -365,6 +370,11 @@ fn gather_atlas_frame(frame: u64) -> bool {
             .and_then(|value| value.parse().ok()).filter(|stride| *stride > 0).unwrap_or(1)
     });
     frame.is_multiple_of(stride)
+}
+
+fn ray_dispatch_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_METAL_SCENE_PATCH_RAY_DISPATCH"))
 }
 
 fn scene_gather_stage(pipeline: &crate::pipeline::metal::MetalPipeline) -> Option<(u64, &'static str)> {
@@ -1307,7 +1317,7 @@ impl Recording {
         let Some(Root::Table(table)) = self.roots[1].get(usize::from(slot)) else { return };
         let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { return };
         let Some((address, bytes, stride)) = crate::descriptor::host::view_layout(&view) else { return };
-        if gather_buffer_writers_on()
+        if (gather_buffer_writers_on() || ray_dispatch_trace_on())
             && matches!((stage, slot, offset), ("gather-1-inputs", 0, 264 | 280) | ("gather-inject-rays", 1, 32 | 40))
             && let Some(end) = address.checked_add(bytes)
         {
@@ -1320,6 +1330,8 @@ impl Recording {
             ("trace-binned-mixed-bvh-with-far-before", 1, 0) => 4 << 20,
             ("gather-1-inputs", 0, 264 | 280) => 256 << 10,
             ("gather-inject-rays", 1, 32 | 40) => 2 << 20,
+            ("ray-dispatch-bin-after", 1, 16) | ("ray-dispatch-miss-before", 1, 88) => 4 << 20,
+            (stage, 1, _) if stage.starts_with("ray-dispatch-") => 2 << 20,
             (stage, 1, 16) if stage.starts_with("gather-prefilter-") => 256 << 10,
             _ => 128 << 10,
         };
@@ -1336,18 +1348,7 @@ impl Recording {
             return;
         }
         for used in used.iter().filter(|u| u.kind == ResourceType::Uav) {
-            let root = self.roots[1].get(usize::from(used.slot));
-            let (address, bytes) = match (used.root, root) {
-                (RootType::Table, Some(Root::Table(table))) => {
-                    let at = table + u64::from(used.table_offset_dwords) * 4;
-                    let Some(view) = crate::descriptor::view(at) else { continue };
-                    let Some((address, bytes)) = crate::descriptor::host::buffer_range(&view) else { continue };
-                    if bytes == 0 { continue }
-                    (address, Some(bytes))
-                }
-                (RootType::Descriptor, Some(Root::View(address))) => (*address, None),
-                _ => continue,
-            };
+            let Some((address, bytes)) = self.compute_buffer_binding(used) else { continue };
             // A root UAV has no size. Report it only when its base address
             // lies inside a range already bound to the consumer.
             let end = address.saturating_add(bytes.unwrap_or(1));
@@ -1358,6 +1359,87 @@ impl Recording {
                         "metal Final Gather buffer candidate writer");
                 }
             }
+        }
+    }
+
+    fn compute_buffer_binding(&self, used: &UsedResource) -> Option<(u64, Option<u64>)> {
+        let root = self.roots[1].get(usize::from(used.slot))?;
+        match (used.root, root) {
+            (RootType::Table, Root::Table(table)) => {
+                let at = table + u64::from(used.table_offset_dwords) * 4;
+                let view = crate::descriptor::view(at)?;
+                let (address, bytes) = crate::descriptor::host::buffer_range(&view)?;
+                (bytes != 0).then_some((address, Some(bytes)))
+            }
+            (RootType::Descriptor, Root::View(address)) => Some((*address, None)),
+            _ => None,
+        }
+    }
+
+    fn ray_dispatch_stage(&self, pipeline: &MetalPipeline) -> Option<(u64, &'static str)> {
+        let frame = crate::frame::current();
+        if !ray_dispatch_trace_on() || !trace_scene_gather(frame) || !gather_atlas_frame(frame) {
+            return None;
+        }
+        let (shader, _) = pipeline.stages.first()?;
+        let stage = match shader.hash.as_str() {
+            EVALUATE_BINNED_RAYS => "evaluate",
+            TRACE_MIXED_PROBE_RAYS => "traverse",
+            GENERATE_SHADER_BINS => "bin",
+            DUMMY_RAY_RESOLVE => "dummy",
+            RESOLVE_PROBE_RAY_MISS => "miss",
+            _ => {
+                let used = &shader.translated()?.used;
+                let ranges = GATHER_BUFFER_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+                let color = used.iter().filter(|u| u.kind == ResourceType::Uav)
+                    .filter_map(|u| self.compute_buffer_binding(u))
+                    .any(|(address, bytes)| ranges.iter().any(|(&(start, stop), &word)| {
+                        word == 32 && address < stop && start < address.saturating_add(bytes.unwrap_or(1))
+                    }));
+                if !color { return None }
+                "material"
+            }
+        };
+        Some((frame, stage))
+    }
+
+    pub(super) fn probe_ray_dispatch_indirect(
+        &mut self,
+        pipeline: &MetalPipeline,
+        records_address: u64,
+        records: (u64, u64),
+        stride: u32,
+        max: u32,
+        count: Option<(u64, (u64, u64))>,
+    ) {
+        let Some((frame, stage)) = self.ray_dispatch_stage(pipeline) else { return };
+        let hash = &pipeline.stages[0].0.hash;
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let label = format!("ray-dispatch-{stage}-{hash}-{seq}");
+        tracing::info!(frame, stage, %hash, seq, records_address, stride, max,
+            count = ?count.map(|(va, _)| va), "metal ray resolve indirect binding");
+        self.probe_indirect_arguments(frame, &label, records_address, records, stride, max, count);
+    }
+
+    fn probe_ray_dispatch_buffers(&mut self, pipeline: &MetalPipeline, before: bool, groups: Option<[u32; 3]>) {
+        let Some((frame, stage)) = self.ray_dispatch_stage(pipeline) else { return };
+        if let Some(groups) = groups {
+            tracing::info!(frame, stage, hash = %pipeline.stages[0].0.hash, ?groups, "metal ray resolve direct groups");
+        }
+        let words: &[u32] = match (stage, before) {
+            ("evaluate", false) => &[80, 88, 96, 104, 112],
+            ("traverse", false) => &[64, 72, 80, 88, 96],
+            ("bin", true) => &[0, 8, 24],
+            ("bin", false) => &[16, 24],
+            ("miss", true) => &[48, 80, 88, 104, 112],
+            ("miss", false) => &[104, 112],
+            _ => return,
+        };
+        let side = if before { "before" } else { "after" };
+        let label = format!("ray-dispatch-{stage}-{side}");
+        for &word in words {
+            self.probe_light_buffer(frame, &label, (1, word));
         }
     }
 
@@ -1554,6 +1636,7 @@ impl Recording {
         pipeline: &crate::pipeline::metal::MetalPipeline,
         groups: Option<[u32; 3]>,
     ) {
+        self.probe_ray_dispatch_buffers(pipeline, false, groups);
         self.probe_gather_buffer_stage(pipeline, "after");
         self.probe_packed_clothing_cull_records(pipeline, "after", groups);
         self.probe_scene_light_producer(pipeline, false);
@@ -1586,6 +1669,7 @@ impl Recording {
     }
 
     pub(super) fn probe_before_dispatch(&mut self, pipeline: &crate::pipeline::metal::MetalPipeline) {
+        self.probe_ray_dispatch_buffers(pipeline, true, None);
         self.probe_gather_buffer_stage(pipeline, "before");
         self.probe_scene_light_producer(pipeline, true);
         if let Some((frame, stage)) = scene_gather_stage(pipeline) {

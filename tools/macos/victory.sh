@@ -66,4 +66,7 @@ if [ "${1:-}" = run ] && [ "${VICTORY_METAL_HUD:-0}" = 1 ]; then
     # Keep a single overlay. This presentation setting applies after prewarm.
     export VICTORY_METAL_FPS_OVERLAY=0
 fi
+if [ "${1:-}" = run ] && [ "${VICTORY_GPU:-}" = metal ] && [ "${VICTORY_GAME_MODE:-1}" = 1 ]; then
+    exec /bin/bash tools/macos/run-game-mode.sh "$WINE" "$target_dir/MIXVI.app" "$exe" "$@"
+fi
 exec "$WINE" "$exe" "$@"

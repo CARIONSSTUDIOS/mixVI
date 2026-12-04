@@ -26,9 +26,14 @@ EOF
 cat > "$fixture/tools/macos/prewarm-metal.sh" <<'EOF'
 printf 'prewarm %s %s\n' "${MTL_HUD_ENABLED-unset}" "${VICTORY_METAL_FPS_OVERLAY-unset}"
 EOF
+cat > "$fixture/tools/macos/run-game-mode.sh" <<'EOF'
+printf 'fullscreen launch\n'
+wine="$1"; shift 2
+exec "$wine" "$@"
+EOF
 chmod +x "$fixture/bin/cargo" "$fixture/wine/bin/wine"
 touch "$fixture/converter" "$fixture/shader-pack"
-unset MTL_HUD_ENABLED VICTORY_METAL_HUD VICTORY_METAL_FPS_OVERLAY
+unset MTL_HUD_ENABLED VICTORY_METAL_HUD VICTORY_METAL_FPS_OVERLAY VICTORY_GAME_MODE
 export PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export WINE="$fixture/wine/bin/wine" VICTORY_METAL_DLL=fixture
 export VICTORY_MSC_LIB="$fixture/converter" VICTORY_MIXVI_PROFILE=1
@@ -44,13 +49,18 @@ check() {
     fi
 }
 
-check 'prewarm unset 1
+VICTORY_GAME_MODE=0 check 'prewarm unset 1
 run unset 1' fixture.exe
-VICTORY_METAL_HUD=1 check 'prewarm unset 1
+VICTORY_METAL_HUD=1 VICTORY_GAME_MODE=0 check 'prewarm unset 1
 run 1 0' fixture.exe
-VICTORY_METAL_HUD=0 check 'prewarm unset 1
+VICTORY_METAL_HUD=0 VICTORY_GAME_MODE=0 check 'prewarm unset 1
 run unset 1' fixture.exe
 VICTORY_METAL_HUD=1 check 'translate unset 1' --prebuild "$fixture/shader-pack"
+unset VICTORY_GAME_MODE
+VICTORY_METAL_HUD=1 check 'prewarm unset 1
+fullscreen launch
+run 1 0' fixture.exe
+VICTORY_GAME_MODE=1 check 'translate unset 1' --prebuild "$fixture/shader-pack"
 
 export VICTORY_METAL_CACHE="$fixture/cache" VICTORY_PREWARM_WINDOW=0 WINEPREFIX="$fixture/prefix"
 export VICTORY_METAL_DLL="$fixture/metal/x86_64-windows/victory_metal.dll"
@@ -73,6 +83,6 @@ warm() {
     sh "$root/tools/macos/prewarm-metal.sh" "$fixture/bin/prebuild" "$fixture/victory.exe" "$fixture/game/title.exe"
 }
 VICTORY_METAL_HUD=0 warm
-VICTORY_METAL_HUD=1 warm
+VICTORY_METAL_HUD=1 VICTORY_GAME_MODE=1 warm
 [ "$(cat "$FIXTURE_WARM_CALLS")" = warm ]
-printf 'metal HUD: 4 launch checks and the prewarm reuse check passed\n'
+printf 'Metal HUD and Game Mode: 6 launch checks and the prewarm reuse check passed\n'

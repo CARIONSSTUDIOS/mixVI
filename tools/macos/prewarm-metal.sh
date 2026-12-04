@@ -95,7 +95,7 @@ config_path=$(posix_path "${VICTORY_CONFIG:-victory.toml}")
 config_id=
 [ ! -f "$config_path" ] || config_id=$(shasum -a 256 "$config_path")
 profile=$(
-    env | LC_ALL=C sort | sed -n '/^VICTORY_PREWARM_WINDOW=/d; /^VICTORY_METAL_HUD=/d; /^VICTORY_/p'
+    env | LC_ALL=C sort | sed -n '/^VICTORY_PREWARM_WINDOW=/d; /^VICTORY_METAL_HUD=/d; /^VICTORY_GAME_MODE=/d; /^VICTORY_/p'
 )
 fingerprint=$(
     printf '%s\n' "$WINEPREFIX" "$wine_id" "$binary_id" "$config_id" "$pack_path" "$pack_version" \

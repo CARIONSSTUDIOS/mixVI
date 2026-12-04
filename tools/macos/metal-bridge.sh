@@ -26,7 +26,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/victory_metal.so -o "$so_tmp" \
-    -x objective-c - -framework Metal -weak_framework MetalFX -framework QuartzCore -framework Foundation <<'OBJC'
+    -x objective-c - -framework Metal -weak_framework MetalFX -framework QuartzCore -framework AppKit -framework Foundation <<'OBJC'
 // The unix side of VIctory's Metal backend. Wine calls these entries from
 // victory.exe through ntdll's __wine_unix_call with one argument pointer, on
 // the calling thread's unix stack (1 MiB). Every argument struct holds only
@@ -37,6 +37,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 // 64-bit word, released by the release entry. Both halves share one address
 // space, so the PE side's memory (command streams, argument bytes, uploads)
 // is read here in place.
+#import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/QuartzCore.h>
@@ -975,6 +976,18 @@ static NTSTATUS make_layer(void *p)
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
             });
+            const char *game_mode = getenv("VICTORY_GAME_MODE");
+            if (game_mode && strcmp(game_mode, "1") == 0) {
+                // AppKit enters a native fullscreen Space after Wine finishes
+                // attaching the view. macOS manages Game Mode for this Space.
+                NSView *view = (__bridge NSView *)metal_view;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    NSWindow *window = view.window;
+                    if (window && !(window.styleMask & NSWindowStyleMaskFullScreen)) {
+                        [window toggleFullScreen:nil];
+                    }
+                });
+            }
         }
         CGSize size = fit_layer();
         a->width = size.width;

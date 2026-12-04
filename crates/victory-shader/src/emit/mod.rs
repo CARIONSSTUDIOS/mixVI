@@ -735,6 +735,7 @@ pub enum GatherStoreTrace {
     ProbeMaterial(ProbeMaterialTrace),
     PrimaryTraversal(u32),
     PrimaryAuxiliary(u32),
+    PrimaryWinding(u32),
 }
 
 /// Material resolver variants selected by the Metal pipeline's shader identity.

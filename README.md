@@ -34,6 +34,8 @@ The follow-up captured 57 in-range intersections on diner rays that ended as mis
 
 A later replay followed 74 rays whose material hit was displaced by a closer back-facing intersection. Each final ray retained the closer distance and carried no usable triangle ID. [Distance and material measurements](CONTINUE-WITH-AI.md#primary-material-choice-and-the-final-triangle-id)
 
+An independent CPU calculation matched all 3,185 sampled Metal triangle tests and confirmed the facing of all 129 closer intersections that displaced lighting hits in a later diner replay. The remaining question is how the lighting probes are placed relative to the blocking geometry. [Triangle winding verification](CONTINUE-WITH-AI.md#primary-probe-triangle-winding)
+
 ## Run the measured MIXVI profile
 
 Use this checkout's launcher for both steps after setting up Wine and the native Metal bridge. Wine hosts the x86-64 game and runtime under Rosetta 2. MIXVI submits graphics directly to Metal with `VICTORY_GPU=metal` and uses Apple's Metal IR Converter for shaders. The profile renders the Series S scene at 1066×600 and presents it at 1920×1080 with MetalFX. It enables the tested lighting, material streaming and controller settings. The launcher accepts individual environment overrides.

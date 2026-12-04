@@ -88,7 +88,7 @@ impl Lower<'_> {
         self.trace_shadow_words(site + 1, index, [r2, r3, h0, h1, extent], Some(selected));
     }
 
-    fn primary_probe_walk(&mut self, cell: u32, auxiliary: bool) -> Option<(V, V)> {
+    pub(super) fn primary_probe_walk(&mut self, cell: u32, auxiliary: bool) -> Option<(V, V)> {
         let (radius, neighbor_mask) = if auxiliary { (2, 15) } else { (1, 31) };
         let (index, direction, active_cell, selected) = self.primary_probe_ray(cell, radius)?;
         Some((index, self.sample_primary_probe_ray(cell, direction, active_cell, selected, neighbor_mask)))
@@ -109,7 +109,7 @@ impl Lower<'_> {
         self.s.m.bin(c, Bin::And, selected, sample)
     }
 
-    fn trace_primary_triangle_gate(&mut self, cell: u32, inst: &Inst, b: usize, i: usize, auxiliary: bool) {
+    pub(super) fn trace_primary_triangle_gate(&mut self, cell: u32, inst: &Inst, b: usize, i: usize, auxiliary: bool) {
         use Reg::V;
         let site = inst.machine.offset;
         let fields = match site {

@@ -16,7 +16,7 @@ impl Lower<'_> {
             | GatherStoreTrace::RayMissTaps(_) | GatherStoreTrace::ProbeRequests
             | GatherStoreTrace::ProbeGridUpdate | GatherStoreTrace::ProbeGeometry
             | GatherStoreTrace::ProbeMaterial(_) | GatherStoreTrace::PrimaryTraversal(_)
-            | GatherStoreTrace::PrimaryAuxiliary(_) => return,
+            | GatherStoreTrace::PrimaryAuxiliary(_) | GatherStoreTrace::PrimaryWinding(_) => return,
         };
         let [r, g, b] = rgb.map(|v| self.as_int(v));
         let Some(selected) = self.gather_trace_pixels(origin, [x, y], 32) else { return };

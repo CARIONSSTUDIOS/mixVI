@@ -185,14 +185,15 @@ pub(crate) fn probe_geometry_trace_on() -> bool {
 }
 
 fn primary_traversal_trace() -> Option<victory_shader::emit::GatherStoreTrace> {
-    use victory_shader::emit::GatherStoreTrace::{PrimaryAuxiliary, PrimaryTraversal};
+    use victory_shader::emit::GatherStoreTrace::{PrimaryAuxiliary, PrimaryTraversal, PrimaryWinding};
     static TRACE: OnceLock<Option<victory_shader::emit::GatherStoreTrace>> = OnceLock::new();
     *TRACE.get_or_init(|| {
         if !cfg!(feature = "diagnostics") {
             return None;
         }
         let cell = |name| std::env::var(name).ok()?.parse::<u32>().ok();
-        cell("VICTORY_METAL_SCENE_PATCH_PRIMARY_AUXILIARY").map(PrimaryAuxiliary)
+        cell("VICTORY_METAL_SCENE_PATCH_PRIMARY_WINDING").map(PrimaryWinding)
+            .or_else(|| cell("VICTORY_METAL_SCENE_PATCH_PRIMARY_AUXILIARY").map(PrimaryAuxiliary))
             .or_else(|| cell("VICTORY_METAL_SCENE_PATCH_PRIMARY_TRAVERSAL").map(PrimaryTraversal))
     })
 }

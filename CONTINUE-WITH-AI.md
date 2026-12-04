@@ -730,6 +730,14 @@ The wider sampled replay `diner-scene-patches-archive-set-20261204-101824-101282
 
 The 125-second wide replay used both freeze guards, 1066×600 rendering and 1080p MetalFX under Rosetta 2, verified by process sampling. It logged zero GPU errors and failed storage reads. Peak Metal device allocation was 11,719 MiB. The instrumented diner median was 3.38 FPS. Compare the nearer triangle's vertices and the instance-transformed ray before deciding whether its winding or the probe's placement needs correction. AMD's reference computes the signed determinant from the ray and triangle edges and applies the winding flag separately. [AMD triangle intersection reference](https://github.com/GPUOpen-Drivers/gpurt/blob/dev/src/shaders/IntersectCommon.hlsl#L494)
 
+###### Primary probe triangle winding
+
+`VICTORY_METAL_SCENE_PATCH_PRIMARY_WINDING=17936` adds a sampled trace at the first native triangle intersection. It records the packed leaf, transformed ray, raw intersection outputs and the facing code after the instance winding flag. The local decoder `target/mixvi-diagnostics/shadow-study/analyze-primary-winding.py` independently reconstructs the vertices and calculates ray intersections in double precision.
+
+In the 10:25 diner replay `diner-scene-patches-archive-set-20261204-102535-055148`, all 3,185 sampled type 0 and type 1 triangle tests agreed on hit or miss. All 1,215 hits agreed on distance, determinant sign and barycentric coordinates. The CPU reference matched all 1,128 material-facing codes. All 129 nearer intersections that displaced accepted lighting hits were independently classified as back-facing, and every corresponding final record kept the shorter distance and triangle index 1023. This verifies the sampled intersection math. The position of the affected probes relative to their blocking geometry still needs to be verified. The trace leaves the rendering behavior unchanged.
+
+The replay reached its 125-second cutoff with both freeze guards enabled and zero logged GPU errors or failed storage reads. Process sampling confirmed Rosetta 2. The renderer used 1066×600 internally, and spatial MetalFX output was 1920×1080. Peak Metal device allocation was 11,481 MiB and the instrumented diner median was 2.37 FPS. Raw captures remain on KINGSTON.
+
 ### Scene transitions and individual frame timing
 
 The opening is ready only when the diner entrance, phone close-up, prison title, and later camera changes each show the scene's characters, props, room and lighting on their first visible frames. Record the visual transition and the frame gaps together. A scene that fills in several seconds later still has a loading defect.

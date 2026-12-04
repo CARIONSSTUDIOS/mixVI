@@ -254,20 +254,60 @@ impl Lower<'_> {
             let x = self.s.m.select(c, is_box, boxes[k], none);
             self.s.m.select(c, is_tri, tri[k], x)
         });
-        if let Some(crate::emit::GatherStoreTrace::PrimaryTraversal(cell)) = self.x.mac.gather_store_trace
-            && let (Nodes::Raw(address), Some(head)) = (nodes, head)
-        {
-            let i64t = self.s.m.int(64);
-            let shift = self.s.m.int_const(i64t, 32);
-            let high = self.s.m.bin(c, Bin::LShr, *address, shift);
-            let high = self.s.m.cast(c, Cast::Trunc, high, self.s.t.i32);
-            let eight = self.s.m.i32(8);
-            let miss = self.s.m.select(c, head.miss, eight, zero);
-            let kind = self.s.m.bin(c, Bin::Or, ty, miss);
-            let extent = self.as_int(ray.extent);
-            self.trace_primary_probe_node(cell, site, [head.lo, high, kind], result, [w[0], w[1], extent]);
+        use crate::emit::GatherStoreTrace::{PrimaryTraversal, PrimaryWinding};
+        if let (Nodes::Raw(address), Some(head)) = (nodes, head) {
+            match self.x.mac.gather_store_trace {
+                Some(PrimaryTraversal(cell)) => {
+                    let location = self.bvh_trace_location(*address, head, ty);
+                    let extent = self.as_int(ray.extent);
+                    self.trace_primary_probe_node(cell, site, location, result, [w[0], w[1], extent]);
+                }
+                // The auxiliary distance handler at 0x160c consumes this first
+                // intersection. Capture triangle leaves in that walk only.
+                Some(PrimaryWinding(cell)) if site == 0x10c8 => {
+                    if let Some((index, selected)) = self.primary_probe_walk(cell, true) {
+                        let location = self.bvh_trace_location(*address, head, ty);
+                        let selected = self.s.m.bin(self.cur, Bin::And, selected, is_tri);
+                        self.trace_primary_winding(site, index, selected, location, ray, result, &w);
+                    }
+                }
+                _ => {}
+            }
         }
         Ok(result)
+    }
+
+    fn bvh_trace_location(&mut self, address: V, head: Lookup, ty: V) -> [V; 3] {
+        let c = self.cur;
+        let i64t = self.s.m.int(64);
+        let shift = self.s.m.int_const(i64t, 32);
+        let high = self.s.m.bin(c, Bin::LShr, address, shift);
+        let high = self.s.m.cast(c, Cast::Trunc, high, self.s.t.i32);
+        let zero = self.s.m.i32(0);
+        let eight = self.s.m.i32(8);
+        let miss = self.s.m.select(c, head.miss, eight, zero);
+        let kind = self.s.m.bin(c, Bin::Or, ty, miss);
+        [head.lo, high, kind]
+    }
+
+    fn trace_primary_winding(
+        &mut self, site: usize, index: V, selected: V, [lo, hi, kind]: [V; 3],
+        ray: &Ray, [t_num, t_denom, bary_i, bary_j]: [V; 4], words: &[V],
+    ) {
+        let [ox, oy, oz] = ray.origin.map(|f| self.as_int(f));
+        let [dx, dy, dz] = ray.dir.map(|f| self.as_int(f));
+        let extent = self.as_int(ray.extent);
+        let records = [
+            [lo, hi, kind, t_num, t_denom],
+            [ox, oy, oz, dx, dy],
+            [dz, extent, bary_i, bary_j, words[15]],
+            words[0..5].try_into().expect("triangle vertices"),
+            words[5..10].try_into().expect("triangle vertices"),
+            words[10..15].try_into().expect("triangle vertices"),
+        ];
+        for (part, record) in records.into_iter().enumerate() {
+            self.trace_shadow_words(site + part, index, record, Some(selected));
+        }
     }
 
     /// `n` dwords of the node from dword `from`, and in title memory the

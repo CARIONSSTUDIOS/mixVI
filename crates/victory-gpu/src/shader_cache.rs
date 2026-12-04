@@ -542,6 +542,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         victory_shader::emit::PhoneEmissiveProbe::Sample => b"phone emissive sample and gain to MRT5",
         victory_shader::emit::PhoneEmissiveProbe::VertexTint => b"phone emissive vertex tint and gain to MRT5",
         victory_shader::emit::PhoneEmissiveProbe::Facing => b"phone emissive facing ratio and gain to MRT5",
+        victory_shader::emit::PhoneEmissiveProbe::LateTerms => b"phone late emissive factors and luminance to MRT0",
     };
     let key = if !phone_tag.is_empty() {
         let mut h = blake3::Hasher::new();
@@ -854,6 +855,7 @@ fn phone_emissive_probe() -> victory_shader::emit::PhoneEmissiveProbe {
             Ok("sample") => PhoneEmissiveProbe::Sample,
             Ok("vertex-tint") => PhoneEmissiveProbe::VertexTint,
             Ok("facing") => PhoneEmissiveProbe::Facing,
+            Ok("late-terms") => PhoneEmissiveProbe::LateTerms,
             _ => PhoneEmissiveProbe::Off,
         }
     })
@@ -867,7 +869,7 @@ pub(crate) fn phone_emissive_probe_for(hash: &str) -> victory_shader::emit::Phon
     let probe = phone_emissive_probe();
     if probe != PhoneEmissiveProbe::Off {
         static NOTE: OnceLock<()> = OnceLock::new();
-        NOTE.get_or_init(|| tracing::info!(hash, ?probe, "metal handset shader exports emissive inputs to MRT5"));
+        NOTE.get_or_init(|| tracing::info!(hash, ?probe, "metal handset shader exports emissive diagnostics"));
     }
     probe
 }
@@ -1527,9 +1529,13 @@ mod tests {
         use victory_shader::emit::PhoneEmissiveProbe;
         let ordinary = victory_shader::emit::Options::default();
         let probe = |phone_emissive_probe| victory_shader::emit::Options { phone_emissive_probe, ..ordinary };
-        let keys = [PhoneEmissiveProbe::Off, PhoneEmissiveProbe::Sample,
-            PhoneEmissiveProbe::VertexTint, PhoneEmissiveProbe::Facing]
-            .map(|mode| translation_build(probe(mode)));
+        let keys = [
+            PhoneEmissiveProbe::Off,
+            PhoneEmissiveProbe::Sample,
+            PhoneEmissiveProbe::VertexTint,
+            PhoneEmissiveProbe::Facing,
+            PhoneEmissiveProbe::LateTerms,
+        ].map(|mode| translation_build(probe(mode)));
         assert_eq!(keys.into_iter().collect::<std::collections::BTreeSet<_>>().len(), keys.len());
     }
 

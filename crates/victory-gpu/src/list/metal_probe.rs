@@ -3780,6 +3780,13 @@ impl Recording {
             }
             drop(sources);
             self.end_pass();
+            if crate::shader_cache::phone_emissive_probe_for(&shader.hash)
+                == victory_shader::emit::PhoneEmissiveProbe::LateTerms
+                && let Some((_, _, _, _, format)) = self.colors.first().and_then(Option::as_ref)
+                    .and_then(|target| super::attachment(target, false))
+            {
+                tracing::info!(frame, format, "metal handset probe base-color target format");
+            }
             let view = heap.probe_entry(index).and_then(|(_, entry)| texture.probe_view_key(entry.view));
             tracing::info!(frame, index, material_offset = material.offset, handle = texture.handle,
                 memory = texture.memory, resource_id = texture.resource_id, ?view,

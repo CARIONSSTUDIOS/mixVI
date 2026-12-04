@@ -771,6 +771,7 @@ pub enum PhoneEmissiveProbe {
     Sample,
     VertexTint,
     Facing,
+    LateTerms,
 }
 
 /// `RootType::Other` code of a user-data dword the host fills at a dispatch

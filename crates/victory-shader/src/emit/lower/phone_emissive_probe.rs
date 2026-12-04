@@ -7,13 +7,14 @@ pub(super) struct Capture {
     rgb: [Option<V>; 3],
     gain: Option<V>,
     before_facing: [Option<V>; 3],
+    late_first: [Option<V>; 3],
 }
 
 impl Lower<'_> {
     pub(super) fn probe_phone_inputs(&mut self, inst: &Inst) {
-        let name = inst.name();
         let phone_probe = self.x.mac.phone_emissive_probe;
         if self.s.pixel && phone_probe != PhoneEmissiveProbe::Off {
+            let name = inst.name();
             match (phone_probe, inst.machine.offset, name) {
                 (PhoneEmissiveProbe::Sample, 0x888, "image_sample") => {
                     // The three display texture channels before any material multipliers.
@@ -36,6 +37,7 @@ impl Lower<'_> {
                         self.phone_emissive_capture.gain = inst.read(Reg::V(21)).and_then(|value| self.float_of(value).ok());
                     }
                 }
+                (PhoneEmissiveProbe::LateTerms, _, _) => self.probe_phone_late_terms(inst, name),
                 (_, 0x8e4, "v_mul_legacy_f32") => {
                     self.phone_emissive_capture.gain = inst.read(Reg::V(21)).and_then(|value| self.float_of(value).ok());
                 }
@@ -71,9 +73,49 @@ impl Lower<'_> {
         }
     }
 
-    pub(super) fn phone_probe_export(&self, target: Target) -> Result<Option<[V; 4]>, Why> {
+    fn probe_phone_late_terms(&mut self, inst: &Inst, name: &str) {
+        // The emissive RGB reaches the luminance calculation before export scaling.
+        if inst.machine.offset == 0x1224 && name == "v_fmac_f32" {
+            self.phone_emissive_capture.gain = inst.write(Reg::V(32)).and_then(|v| self.float_of(v).ok());
+            return;
+        }
+        if name != "v_mul_legacy_f32" {
+            return;
+        }
+        let (channel, register, first) = match inst.machine.offset {
+            0xd58 => (0, 32, true),
+            0xd5c => (1, 31, true),
+            0xd30 => (2, 30, true),
+            0xe30 => (0, 44, false),
+            0xe40 => (1, 45, false),
+            0xe14 => (2, 46, false),
+            _ => return,
+        };
+        let Some(term) = inst.read(Reg::V(register)).and_then(|v| self.float_of(v).ok()) else { return };
+        if first {
+            self.phone_emissive_capture.late_first[channel] = Some(term);
+        } else if let Some(first) = self.phone_emissive_capture.late_first[channel] {
+            self.phone_emissive_capture.rgb[channel] = Some(self.s.m.bin(self.cur, Bin::Mul, first, term));
+        }
+    }
+
+    fn encode_phone_term(&mut self, value: V) -> V {
+        // Log scale keeps both a near-zero mask and pre-exposure HDR readable in RGBA8.
+        let c = self.cur;
+        let floor = self.s.m.f32((1.0f32 / 1_048_576.0).to_bits());
+        let above = self.s.m.cmp(c, pred::OGT, value, floor);
+        let positive = self.s.m.select(c, above, value, floor);
+        let log = self.unary(23, positive);
+        let bias = self.s.m.f32(20.0f32.to_bits());
+        let scale = self.s.m.f32((1.0f32 / 36.0).to_bits());
+        let shifted = self.s.m.bin(c, Bin::Add, log, bias);
+        self.s.m.bin(c, Bin::Mul, shifted, scale)
+    }
+
+    pub(super) fn phone_probe_export(&mut self, target: Target) -> Result<Option<[V; 4]>, Why> {
+        let late = self.x.mac.phone_emissive_probe == PhoneEmissiveProbe::LateTerms;
         if !self.s.pixel || self.x.mac.phone_emissive_probe == PhoneEmissiveProbe::Off
-            || target != Target::Color(5)
+            || target != Target::Color(if late { 0 } else { 5 })
         {
             return Ok(None);
         }
@@ -81,6 +123,15 @@ impl Lower<'_> {
             return Err("handset probe color was not lowered");
         };
         let gain = self.phone_emissive_capture.gain.ok_or("handset gain site was not lowered")?;
+        if late {
+            let [red, green, blue, luminance] = [red, green, blue, gain].map(|v| self.encode_phone_term(v));
+            // Reserve low alpha for ordinary base-color data in the readback.
+            let scale = self.s.m.f32(0.75f32.to_bits());
+            let bias = self.s.m.f32(0.25f32.to_bits());
+            let scaled = self.s.m.bin(self.cur, Bin::Mul, luminance, scale);
+            let marked = self.s.m.bin(self.cur, Bin::Add, scaled, bias);
+            return Ok(Some([red, green, blue, marked]));
+        }
         Ok(Some([red, green, blue, gain]))
     }
 }

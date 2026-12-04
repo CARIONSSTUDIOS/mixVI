@@ -118,3 +118,9 @@ The handset shader probes save to `post-lighting-surfaces-word1264-frame…` und
 | `prison-cut-current-archive-set-20261204-161507-686939-pppc-control-storage-10-phone-app-trace-samples/0/post` | 1672, 1680 | App RGB and initial gain |
 | `prison-cut-current-archive-set-20261204-161928-007911-pppc-control-storage-10-phone-app-trace-vertex-tint/0/post` | 1660, 1668 | Vertex tint and initial gain |
 | `prison-cut-current-archive-set-20261204-162321-622372-pppc-control-storage-10-phone-app-trace-facing/0/post` | 1666, 1674 | View-angle ratio and initial gain |
+
+The `late-terms` diagnostic records its encoded values under `post-lighting-surfaces-word584-frame…` and preserves the handset's actual packed emissive values under `post-lighting-surfaces-word1264-frame…` in the same folder. The altered base color affects the composite. Frames 1617 and 1625 in `prison-cut-current-archive-set-20261204-163510-640049-pppc-control-storage-10-phone-app-trace-late-terms/0/post` are bright-emissive controls with the live app bound.
+
+Frames 1626 and 1634 in `prison-cut-current-archive-set-20261204-163734-160859-pppc-control-storage-10-phone-app-trace-late-terms/0/post` repeat the bright-emissive measurement with a separate playback of the same camera shot.
+
+The local `instrumented-native-contact.png` in `prison-cut-current-archive-set-20261204-163949-892847-pppc-control-storage-10-phone-app-trace-late-terms/0` pairs frames 1645 and 1653. The first image shows the close-up, and the second shows the camera on Lucia. Only frame 1645 is part of the emissive comparison.

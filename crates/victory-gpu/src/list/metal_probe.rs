@@ -48,6 +48,11 @@ fn trace_hdr(frame: u64) -> bool {
     hdr_probe_on() && settings().is_some_and(|(at, _)| at.frame() == Some(frame))
 }
 
+fn taa_guides_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_METAL_TRACE_TAA_GUIDES"))
+}
+
 fn sun_probe_on() -> bool {
     static TRACE: OnceLock<bool> = OnceLock::new();
     *TRACE.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_SUN"))
@@ -1144,6 +1149,10 @@ impl Recording {
             return;
         }
         self.probe_post_image(frame, stage, "before", texture.clone(), 0);
+        let taa_guides = stage == "taa-resolve" && taa_guides_on();
+        if taa_guides {
+            self.probe_post_constants(frame, "taa-guides", 1, (1, 168));
+        }
         if matches!(stage, "final-gather-0" | "final-gather-1") {
             for binding in [(1, 0), (1, 8)] {
                 self.probe_light_buffer(frame, stage, binding);
@@ -1175,13 +1184,15 @@ impl Recording {
                 };
                 let (format, level) = desc.map_or((0, 0), |d| (d[0], d[4]));
                 let Some(input) = crate::metal::texture::texture_as(resource, format) else { continue };
-                if level >= input.mips || (stage == "taa-resolve" && !is_hdr_scene_target(&input)) {
+                let taa_guide = taa_guides && matches!(binding, (1, 32 | 40 | 72 | 80 | 88 | 104));
+                if level >= input.mips || (stage == "taa-resolve" && !is_hdr_scene_target(&input) && !taa_guide) {
                     continue;
                 }
-                tracing::info!(frame, stage, slot = u.slot, offset = u.table_offset_dwords,
+                let readback_stage = if taa_guide { "taa-guides" } else { stage };
+                tracing::info!(frame, stage = readback_stage, slot = u.slot, offset = u.table_offset_dwords,
                     handle = input.handle, format = input.format, ?desc, "metal HDR scene compute input");
                 let name = format!("input-{}-{}", u.slot, u.table_offset_dwords);
-                if crate::metal::format::has_depth(input.format) && light_resolve_probe_on() {
+                if crate::metal::format::has_depth(input.format) && (taa_guide || light_resolve_probe_on()) {
                     if input.kind != crate::metal::texture::kind::TWO
                         || input.depth_or_layers != 1
                         || input.samples != 1
@@ -1200,13 +1211,13 @@ impl Recording {
                     if let Some(view) = input.view((format, input.kind, level, 1, 0, 1, 0)) {
                         let size = ((input.width >> level).max(1), (input.height >> level).max(1));
                         let Some(folder) = post_folder() else { continue };
-                        let name = format!("post-{stage}-{name}-{plane}-frame{frame}");
+                        let name = format!("post-{readback_stage}-{name}-{plane}-frame{frame}");
                         // Match the dispatch's SRV read if an earlier UAV left the twin newer.
                         self.use_depth_twin(&input, crate::metal::texture::DEPTH, false);
                         self.probe_depth_view(input, view.handle, size, folder, &name, stencil);
                     }
                 } else {
-                    self.probe_post_image(frame, stage, &name, input, level);
+                    self.probe_post_image(frame, readback_stage, &name, input, level);
                 }
             }
         }
@@ -2059,7 +2070,30 @@ impl Recording {
                 tracing::info!(frame = mark.frame, stage = mark.stage, ?groups, "metal light dispatch groups");
             }
             self.probe_post_image(mark.frame, mark.stage, "after", mark.target, mark.level);
+            if mark.stage == "taa-resolve" && taa_guides_on() {
+                self.probe_taa_history_output(mark.frame);
+            }
         }
+    }
+
+    fn probe_taa_history_output(&mut self, frame: u64) {
+        // The shader's dword 136 output becomes its dword 112 input on the
+        // next frame. Its fourth channel is separate from the composite target.
+        let Some(&Root::Table(table)) = self.roots[1].get(1) else { return };
+        let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
+        let address = table + 136 * 4;
+        if !(start..end).contains(&address) {
+            return;
+        }
+        let index = ((address - start) / step) as u32;
+        let Some(texture) = heap.tex_at(index) else { return };
+        let Some((_, entry)) = heap.probe_entry(index) else { return };
+        let Some((_, _, level, _, slice, _, _)) = texture.probe_view_key(entry.view) else { return };
+        if slice != 0 || level >= texture.mips || !is_hdr_scene_target(&texture) {
+            return;
+        }
+        tracing::info!(frame, level, handle = texture.handle, memory = texture.memory, "metal TAA history output");
+        self.probe_post_image(frame, "taa-guides", "history-output-1-136", texture, level);
     }
 
     pub(super) fn probe_before_dispatch(&mut self, pipeline: &crate::pipeline::metal::MetalPipeline) {
@@ -3463,6 +3497,9 @@ impl Recording {
             mtl::R8_UINT | mtl::R8_UNORM if stage == "lighting-surfaces" => (1, 1),
             mtl::RG8_UNORM | mtl::R16_UNORM if stage == "lighting-surfaces" => (2, 1),
             mtl::RGBA8_SNORM | mtl::RGBA8_UINT | mtl::RG16_UNORM | mtl::RGB10A2_UINT if stage == "lighting-surfaces" => (4, 1),
+            mtl::R8_UINT | mtl::R8_UNORM if stage == "taa-guides" => (1, 1),
+            mtl::R16_UINT | mtl::R16_UNORM if stage == "taa-guides" => (2, 1),
+            mtl::RG16_UNORM | mtl::RG16_SNORM | mtl::RG16_UINT | mtl::RG16_SINT if stage == "taa-guides" => (4, 1),
             mtl::R16_FLOAT | mtl::BGR5A1_UNORM => (2, 1),
             mtl::R32_FLOAT
             | mtl::R32_UINT

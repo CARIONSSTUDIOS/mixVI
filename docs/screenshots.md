@@ -11,5 +11,7 @@ Game captures are stored on KINGSTON at `/Volumes/KINGSTON/MIXVI-local-diagnosti
 | `diner-entrance-temporal-history-122738.jpg` | +84 s | The title and both shirts are visible. The left diner's face remains dark. |
 | `diner-lucia-temporal-history-122738.jpg` | +93 s | Lucia's face, curls and hoodie are visible. The wall and window frame have grainy shadows. |
 | `diner-lucia-gpu-blend-123736.jpg` | +93 s | Lucia's face and curls are visible while she orders coffee. A sharply uneven band of shadow remains beside the window. |
+| `diner-lucia-window-capture-124747.jpg` | +88 s | The camera is back on Lucia and the window. The lit column and shadowed wall are visible together. This image triggered the adjacent native captures. |
+| `diner-lucia-taa-guides-125306.jpg` | +87 s | Lucia looks down at her phone by the window. This image triggered the capture of the motion and depth guides and the following frame's history read. |
 
 The entrance captures show different poses and loading times. The replays used the M4's native Metal backend, Rosetta 2, 1066×600 scene rendering and 1920×1080 MetalFX output. The HUD records the instrumented replay at each capture. See the [lighting measurements](../CONTINUE-WITH-AI.md#indirect-light-across-alternating-output-textures) and [scene timing notes](../CONTINUE-WITH-AI.md#scene-transitions-and-individual-frame-timing).

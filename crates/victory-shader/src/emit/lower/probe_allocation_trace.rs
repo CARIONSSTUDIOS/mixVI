@@ -4,7 +4,7 @@ use super::{Bin, Inst, Lower, Reg, V, pred};
 use crate::emit::ProbeMaterialTrace;
 
 impl Lower<'_> {
-    fn primary_probe_ray(&mut self, cell: u32) -> Option<(V, V, V, V)> {
+    fn primary_probe_ray(&mut self, cell: u32, radius: u32) -> Option<(V, V, V, V)> {
         use Reg::{S, V};
         let [Some(x), Some(y), Some(width), Some(slot), Some(active_cell)] = [
             (0x019c, V(0)), (0x01b8, V(1)), (0x0088, S(61)),
@@ -20,11 +20,11 @@ impl Lower<'_> {
         let cascade = self.s.m.bin(c, Bin::And, active_cell, cascade_mask);
         let expected = self.s.m.i32(cell & !0x7fff);
         let mut selected = self.s.m.cmp(c, pred::EQ, cascade, expected);
-        // Include immediate neighbors without crossing a grid edge or cascade.
+        // Include neighbors without crossing a grid edge or cascade.
         for shift in [0, 5, 10] {
             let axis = cell >> shift & 31;
-            let low = axis.saturating_sub(1);
-            let high = (axis + 1).min(31);
+            let low = axis.saturating_sub(radius);
+            let high = (axis + radius).min(31);
             let shift = self.s.m.i32(shift);
             let coordinate = self.s.m.bin(c, Bin::LShr, active_cell, shift);
             let mask = self.s.m.i32(31);
@@ -38,17 +38,29 @@ impl Lower<'_> {
         Some((index, direction, active_cell, selected))
     }
 
-    pub(super) fn trace_primary_probe_ray(&mut self, cell: u32, inst: &Inst, b: usize, i: usize) {
+    pub(super) fn trace_primary_probe_ray(&mut self, cell: u32, inst: &Inst, b: usize, i: usize, auxiliary: bool) {
         use Reg::V;
         let site = inst.machine.offset;
-        if matches!(site, 0x142c | 0x1488 | 0x1544 | 0x400c | 0x4068 | 0x4124) {
-            self.trace_primary_triangle_gate(cell, inst, b, i);
+        let trace_gate = if auxiliary {
+            matches!(site, 0x1544 | 0x160c | 0x17cc | 0x17f8 | 0x19dc | 0x1a64 | 0x8cac)
+        } else {
+            matches!(site, 0x142c | 0x1488 | 0x1544 | 0x17cc | 0x17f8 | 0x1988 | 0x1a64
+                | 0x400c | 0x4068 | 0x4124 | 0x43ac | 0x43d8 | 0x8cac)
+        };
+        if trace_gate {
+            self.trace_primary_triangle_gate(cell, inst, b, i, auxiliary);
             return;
         }
         if !matches!(site, 0x074c | 0x8d00) {
             return;
         }
-        let Some((index, _, active_cell, selected)) = self.primary_probe_ray(cell) else { return };
+        let radius = if auxiliary { 2 } else { 1 };
+        let Some((index, direction, active_cell, selected)) = self.primary_probe_ray(cell, radius) else { return };
+        let selected = if auxiliary {
+            self.sample_primary_probe_ray(cell, direction, active_cell, selected, 15)
+        } else {
+            selected
+        };
         let Ok(guard) = self.guard(b, i) else { return };
         let selected = guard.map_or(selected, |g| self.s.m.bin(self.cur, Bin::And, selected, g));
         if site == 0x074c {
@@ -70,30 +82,34 @@ impl Lower<'_> {
     pub(super) fn trace_primary_probe_node(
         &mut self, cell: u32, site: usize, [lo, hi, kind]: [V; 3], [r0, r1, r2, r3]: [V; 4], head: [V; 3],
     ) {
-        let Some((index, selected)) = self.primary_probe_walk(cell) else { return };
+        let Some((index, selected)) = self.primary_probe_walk(cell, false) else { return };
         self.trace_shadow_words(site, index, [lo, hi, kind, r0, r1], Some(selected));
         let [h0, h1, extent] = head;
         self.trace_shadow_words(site + 1, index, [r2, r3, h0, h1, extent], Some(selected));
     }
 
-    fn primary_probe_walk(&mut self, cell: u32) -> Option<(V, V)> {
-        let (index, direction, active_cell, selected) = self.primary_probe_ray(cell)?;
-        // Keep every ray's inputs and result. Sample one walk in eight in the
-        // requested cell and one in 32 in each neighbor.
+    fn primary_probe_walk(&mut self, cell: u32, auxiliary: bool) -> Option<(V, V)> {
+        let (radius, neighbor_mask) = if auxiliary { (2, 15) } else { (1, 31) };
+        let (index, direction, active_cell, selected) = self.primary_probe_ray(cell, radius)?;
+        Some((index, self.sample_primary_probe_ray(cell, direction, active_cell, selected, neighbor_mask)))
+    }
+
+    fn sample_primary_probe_ray(&mut self, cell: u32, direction: V, active_cell: V, selected: V, neighbor_mask: u32) -> V {
+        // Sample one walk in eight in the requested cell and one in 16 or
+        // 32 in each neighbor, depending on how much state we capture.
         let three = self.s.m.i32(3);
         let c = self.cur;
         let center = self.s.m.i32(cell);
         let center = self.s.m.cmp(c, pred::EQ, active_cell, center);
         let seven = self.s.m.i32(7);
-        let thirty_one = self.s.m.i32(31);
-        let mask = self.s.m.select(c, center, seven, thirty_one);
+        let neighbor = self.s.m.i32(neighbor_mask);
+        let mask = self.s.m.select(c, center, seven, neighbor);
         let residue = self.s.m.bin(c, Bin::And, direction, mask);
         let sample = self.s.m.cmp(c, pred::EQ, residue, three);
-        let selected = self.s.m.bin(c, Bin::And, selected, sample);
-        Some((index, selected))
+        self.s.m.bin(c, Bin::And, selected, sample)
     }
 
-    fn trace_primary_triangle_gate(&mut self, cell: u32, inst: &Inst, b: usize, i: usize) {
+    fn trace_primary_triangle_gate(&mut self, cell: u32, inst: &Inst, b: usize, i: usize, auxiliary: bool) {
         use Reg::V;
         let site = inst.machine.offset;
         let fields = match site {
@@ -107,9 +123,27 @@ impl Lower<'_> {
             // Material index and the flags consumed by the next checks.
             0x1544 => [(site, 57, false), (site, 55, true), (0x1424, 42, false), (0x1484, 53, true), (0x148c, 56, false)],
             0x4124 => [(site, 67, false), (site, 64, true), (0x4004, 53, false), (0x4064, 63, true), (0x406c, 66, false)],
+            // Candidate distance, old and new auxiliary limits, and the face
+            // code used when the material path chose the limit candidate.
+            0x160c => [(0x1424, 42, false), (site, 24, false), (0x15f8, 55, true), (site, 55, true), (0x1484, 53, true)],
+            // Material decision, candidate distance, prior distance, and the
+            // previous and candidate geometry references being selected.
+            0x17cc => [(site, 60, false), (0x1424, 42, false), (0x17e4, 20, false), (0x17d8, 21, false), (0x17d8, 27, false)],
+            0x43ac => [(site, 70, false), (0x4004, 53, false), (0x43c4, 36, false), (0x43b8, 30, false), (0x43b8, 34, false)],
+            // Chosen geometry, distance, companion triangle and the same
+            // candidate reference and distance for the direct and material paths.
+            0x17f8 => [(site, 21, true), (0x17ec, 20, true), (0x17f4, 22, true), (0x1488, 27, false), (0x1424, 42, false)],
+            0x43d8 => [(site, 30, true), (0x43cc, 36, true), (0x43d4, 20, true), (0x4068, 34, false), (0x4004, 53, false)],
+            // First walk's nearest distances and intermediate geometry
+            // before reading the packed primitive ID.
+            0x1988 => [(0x1974, 20, false), (0x195c, 23, false), (0x19ac, 21, false), (0x196c, 22, false), (0x1978, 11, true)],
+            0x19dc => [(site, 20, false), (site, 23, false), (0x19a4, 24, false), (0x19bc, 44, false), (0x19ac, 21, false)],
+            0x1a64 => [(site, 21, true), (0x1a60, 30, true), (0x19dc, 20, false), (0x19f8, 28, false), (0x19b4, 22, false)],
+            // Inputs to the final triangle and validity packing.
+            0x8cac => [(site, 21, false), (0x8c20, 20, false), (0x8bfc, 11, false), (0x8c04, 22, false), (0x8c30, 15, false)],
             _ => return,
         };
-        let Some((index, selected)) = self.primary_probe_walk(cell) else { return };
+        let Some((index, selected)) = self.primary_probe_walk(cell, auxiliary) else { return };
         let [Some(a), Some(b_word), Some(c), Some(d), Some(e)] = fields.map(|(site, reg, written)| {
             self.probe_allocation_value(site, V(reg), written)
         }) else { return };

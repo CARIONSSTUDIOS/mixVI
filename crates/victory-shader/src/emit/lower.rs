@@ -4414,7 +4414,10 @@ impl<'a> Lower<'a> {
                 self.trace_probe_material(material, inst, b, i);
             }
             Some(super::GatherStoreTrace::PrimaryTraversal(cell)) => {
-                self.trace_primary_probe_ray(cell, inst, b, i);
+                self.trace_primary_probe_ray(cell, inst, b, i, false);
+            }
+            Some(super::GatherStoreTrace::PrimaryAuxiliary(cell)) => {
+                self.trace_primary_probe_ray(cell, inst, b, i, true);
             }
             _ => {}
         }
@@ -10585,7 +10588,7 @@ impl<'a> Lower<'a> {
         let capacity = match self.x.mac.gather_store_trace {
             Some(GatherStoreTrace::InjectTiles(_)) => INJECTION_TILE_TRACE_RECORDS,
             Some(GatherStoreTrace::ProbeMaterial(_)) => PROBE_MATERIAL_TRACE_RECORDS,
-            Some(GatherStoreTrace::PrimaryTraversal(_)) => PRIMARY_TRAVERSAL_TRACE_RECORDS,
+            Some(GatherStoreTrace::PrimaryTraversal(_) | GatherStoreTrace::PrimaryAuxiliary(_)) => PRIMARY_TRAVERSAL_TRACE_RECORDS,
             Some(GatherStoreTrace::RayMiss | GatherStoreTrace::RayMissTaps(_)) => SHADOW_SAMPLE_RECORDS,
             Some(_) => GATHER_STORE_TRACE_RECORDS,
             None => SHADOW_SAMPLE_RECORDS,

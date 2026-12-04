@@ -184,14 +184,16 @@ pub(crate) fn probe_geometry_trace_on() -> bool {
     })
 }
 
-pub(crate) fn primary_traversal_cell() -> Option<u32> {
-    static CELL: OnceLock<Option<u32>> = OnceLock::new();
-    *CELL.get_or_init(|| {
+fn primary_traversal_trace() -> Option<victory_shader::emit::GatherStoreTrace> {
+    use victory_shader::emit::GatherStoreTrace::{PrimaryAuxiliary, PrimaryTraversal};
+    static TRACE: OnceLock<Option<victory_shader::emit::GatherStoreTrace>> = OnceLock::new();
+    *TRACE.get_or_init(|| {
         if !cfg!(feature = "diagnostics") {
             return None;
         }
-        std::env::var("VICTORY_METAL_SCENE_PATCH_PRIMARY_TRAVERSAL")
-            .ok()?.parse::<u32>().ok()
+        let cell = |name| std::env::var(name).ok()?.parse::<u32>().ok();
+        cell("VICTORY_METAL_SCENE_PATCH_PRIMARY_AUXILIARY").map(PrimaryAuxiliary)
+            .or_else(|| cell("VICTORY_METAL_SCENE_PATCH_PRIMARY_TRAVERSAL").map(PrimaryTraversal))
     })
 }
 
@@ -216,7 +218,7 @@ pub(crate) fn probe_material_trace(hash: &str) -> Option<(usize, victory_shader:
 
 fn gather_store_trace_options(hash: &str) -> Option<(usize, victory_shader::emit::GatherStoreTrace)> {
     use victory_shader::emit::GatherStoreTrace::{
-        First, Inject, InjectTiles, PrimaryTraversal, ProbeGeometry, ProbeGridUpdate, ProbeMaterial, ProbeRequests,
+        First, Inject, InjectTiles, ProbeGeometry, ProbeGridUpdate, ProbeMaterial, ProbeRequests,
         RayMiss, RayMissTaps, Second,
     };
     let origin = crate::list::metal::gather_store_trace_origin;
@@ -230,7 +232,7 @@ fn gather_store_trace_options(hash: &str) -> Option<(usize, victory_shader::emit
         REGISTER_PROBE_REQUESTS if probe_allocation_trace_on() => Some((4, ProbeRequests)),
         UPDATE_PROBE_GRID if probe_allocation_trace_on() => Some((5, ProbeGridUpdate)),
         CHECK_PROBE_GEOMETRY if probe_geometry_trace_on() => Some((6, ProbeGeometry)),
-        PRIMARY_PROBE_WITH_FAR => Some((10, PrimaryTraversal(primary_traversal_cell()?))),
+        PRIMARY_PROBE_WITH_FAR => Some((10, primary_traversal_trace()?)),
         _ => probe_material_trace(hash).map(|(index, material)| (index, ProbeMaterial(material))),
     }
 }

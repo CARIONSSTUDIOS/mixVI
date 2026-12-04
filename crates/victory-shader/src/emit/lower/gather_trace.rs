@@ -1,4 +1,4 @@
-//! Final Gather diagnostics for the native Metal compute trace.
+//! Indirect lighting diagnostics for the native Metal compute trace.
 
 use super::super::GatherStoreTrace;
 use super::{Bin, Fields, Inst, Lower, Operand, Reg, V, Val, pred};
@@ -25,7 +25,7 @@ impl Lower<'_> {
             | GatherStoreTrace::ProbeGridUpdate | GatherStoreTrace::ProbeGeometry
             | GatherStoreTrace::ProbeMaterial(_) | GatherStoreTrace::PrimaryTraversal(_)
             | GatherStoreTrace::PrimaryAuxiliary(_) | GatherStoreTrace::PrimaryWinding(_)
-            | GatherStoreTrace::ReflectionBudget(_) => return,
+            | GatherStoreTrace::ReflectionBudget(_) | GatherStoreTrace::TemporalHistory(_) => return,
         };
         let [r, g, b] = rgb.map(|v| self.as_int(v));
         let Some(selected) = self.gather_trace_pixels(origin, [x, y], 32) else { return };
@@ -102,6 +102,64 @@ impl Lower<'_> {
         let active = Some(guard.map_or(selected, |guard| self.s.m.bin(self.cur, Bin::And, selected, guard)));
         let zero = self.s.m.i32(0);
         self.trace_shadow_checkpoint_words(inst, [x, y, value, zero, zero], active);
+    }
+
+    pub(super) fn trace_temporal_history(&mut self, origin: [u32; 2], inst: &Inst, block: usize, index: usize) {
+        let site = inst.machine.offset;
+        let read = |reg| inst.read(Reg::V(reg));
+        let write = |reg| inst.write(Reg::V(reg));
+        let program = self.x.p;
+        let at = |site| program.blocks.iter().flat_map(|block| &block.insts).find(|inst| inst.machine.offset == site);
+        let read_at = |site, reg| at(site)?.read(Reg::V(reg));
+        let write_at = |site, reg| at(site)?.write(Reg::V(reg));
+        let fields = match site {
+            // Current radiance load and its address.
+            0x034c => [read(14), read(13), None],
+            0x0390 => [read(15), read(16), None],
+            // Reprojected address and its signed validity coordinates.
+            0x1834 => [read(19), read(20), read_at(0x183c, 29)],
+            0x1894 => [write(29), read(19), read(20)],
+            0x18dc => [write(23), read(19), read(20)],
+            0x19a4 => [write(25), read_at(0x199c, 0), read_at(0x1994, 23)],
+            0x19b4 => [write(32), read(25), read_at(0x19bc, 28)],
+            0x19d0 => [write(33), write(34), write(35)],
+            // Record the eligibility before the branch changes EXEC.
+            0x1b50 => [read_at(0x1b54, 32), write_at(0x1b4c, 1), None],
+            // A setting can bypass blending even with eligible history.
+            0x1b90 => [inst.write(Reg::S(4)), None, None],
+            0x1c84 => [write(7), read(21), write_at(0x1c3c, 1)],
+            0x1d70 => [write_at(0x1d6c, 15), write(13), write_at(0x1d68, 14)],
+            0x1e28 => [write_at(0x1e20, 10), write_at(0x1e24, 11), write(12)],
+            0x1ee4 => [read(10), read(11), read(13)],
+            _ => return,
+        };
+        let x = write_at(0x0114, 2);
+        let y = write_at(0x011c, 3);
+        let [Some(x), Some(y)] = [x, y].map(|value| self.i32_of(value?).ok()) else { return };
+        let Some(selected) = self.gather_trace_pixels(origin.map(|n| n & !1), [x, y], 16) else { return };
+        let Ok(guard) = self.guard(block, index) else { return };
+        let active = Some(guard.map_or(selected, |guard| self.s.m.bin(self.cur, Bin::And, selected, guard)));
+        let zero = self.s.m.i32(0);
+        let [a, b, c] = fields.map(|value| self.i32_of(value?).ok());
+        let (b, c) = match site {
+            0x1b90 => (Some(zero), Some(zero)),
+            0x034c | 0x0390 | 0x1b50 => (b, Some(zero)),
+            _ => (b, c),
+        };
+        if let (Some(a), Some(b), Some(c)) = (a, b, c) {
+            self.trace_shadow_words(site, zero, [x, y, a, b, c], active);
+        }
+
+        let details = match site {
+            0x034c | 0x0390 => [15, 16, 17].map(write),
+            0x1834 => [25, 26, 27].map(write),
+            0x19b4 => [read_at(0x19ac, 1), read_at(0x19ac, 33), read_at(0x1974, 29)],
+            _ => return,
+        };
+        if let [Some(a), Some(b), Some(c)] = details.map(|value| self.i32_of(value?).ok()) {
+            let tag = self.s.m.i32(1);
+            self.trace_shadow_words(site, tag, [x, y, a, b, c], active);
+        }
     }
 
     fn gather_trace_pixels(&mut self, origin: [u32; 2], [x, y]: [V; 2], width: u32) -> Option<V> {

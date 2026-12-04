@@ -5,9 +5,10 @@ use super::{Recording, Root, This};
 use crate::metal::format::mtl;
 use crate::metal::{SharedBuffer, texture::MetalTexture};
 use crate::pipeline::metal::{
-    CHECK_PROBE_GEOMETRY, FINAL_GATHER_0, FINAL_GATHER_1, INDIRECT_SPATIAL_FILTER_STD, INJECT_PROBE_RADIANCE, MetalPipeline, PRIMARY_PROBE_WITH_FAR,
-    REFLECTION_RAY_BUDGET, REGISTER_PROBE_REQUESTS, RESOLVE_PROBE_RAY_MISS, UPDATE_PROBE_GRID, injection_trace_on,
-    probe_allocation_trace_on, probe_geometry_trace_on, probe_material_trace, ray_miss_trace_on,
+    CHECK_PROBE_GEOMETRY, FINAL_GATHER_0, FINAL_GATHER_1, INDIRECT_FRAME_STATISTICS, INDIRECT_SPATIAL_FILTER_STD,
+    INJECT_PROBE_RADIANCE, MetalPipeline, PRIMARY_PROBE_WITH_FAR, REFLECTION_RAY_BUDGET, REGISTER_PROBE_REQUESTS,
+    RESOLVE_PROBE_RAY_MISS, UPDATE_PROBE_GRID, injection_trace_on, probe_allocation_trace_on, probe_geometry_trace_on,
+    probe_material_trace, ray_miss_trace_on,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -22,7 +23,6 @@ const SKIN_ATLAS: (u8, u32) = (0, 968);
 const ATLAS_SHAPES: [[u32; 3]; 2] = [[6384, 75, 1], [7680, 90, 1]];
 const TILE_LIST_SHAPES: [[u32; 3]; 2] = [[134, 75, 13], [160, 90, 13]];
 const SCREEN_PROBE_RESOLVE: &str = "34fb51b8a0312e82";
-const INDIRECT_FRAME_STATISTICS: &str = "71883e40620a567a";
 const INDIRECT_BILATERAL_BLUR: &str = "dce085c07b9414b6";
 const INDIRECT_SPATIAL_FILTER: &str = "ff6fdf23ce0b9048";
 const ACTIVATE_PROBES: &str = "b538852f58c99307";
@@ -410,6 +410,11 @@ fn scene_gather_stage(pipeline: &crate::pipeline::metal::MetalPipeline) -> Optio
 
 pub(crate) fn gather_store_trace_origin(shader: &str) -> Option<[u32; 2]> {
     let series = scene_patch_series()?;
+    if shader == INDIRECT_FRAME_STATISTICS {
+        static HISTORY: OnceLock<bool> = OnceLock::new();
+        return (*HISTORY.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_TEMPORAL_HISTORY"))
+            && scene_patch_producers_on()).then_some(series.origin);
+    }
     if shader == REFLECTION_RAY_BUDGET {
         static BUDGET: OnceLock<bool> = OnceLock::new();
         return (*BUDGET.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_REFLECTION_BUDGET"))
@@ -591,12 +596,17 @@ pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static
     let trace = pipeline.gather_store_pipeline()?;
     let (shader, _) = pipeline.stages.first()?;
     let frame = crate::frame::current();
-    if shader.hash == REFLECTION_RAY_BUDGET {
+    let sequenced = match shader.hash.as_str() {
+        REFLECTION_RAY_BUDGET => Some(("reflection-budget-decisions", victory_shader::emit::REFLECTION_BUDGET_TRACE_RECORDS)),
+        INDIRECT_FRAME_STATISTICS => Some(("indirect-temporal-history", victory_shader::emit::TEMPORAL_HISTORY_TRACE_RECORDS)),
+        _ => None,
+    };
+    if let Some((prefix, capacity)) = sequenced {
         scene_patch_producers(frame)?;
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
         let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let name = format!("reflection-budget-decisions-seq{seq}");
-        let dump = compute_trace_dump(post_folder()?, &name, frame, victory_shader::emit::REFLECTION_BUDGET_TRACE_RECORDS)?;
+        let name = format!("{prefix}-seq{seq}");
+        let dump = compute_trace_dump(post_folder()?, &name, frame, capacity)?;
         return Some((trace, dump));
     }
     if let Some((_, mode)) = probe_material_trace(&shader.hash) {
@@ -2269,6 +2279,9 @@ impl Recording {
         }
         self.probe_post_constants(frame, stage, 1, constants);
         self.probe_indirect_inputs(frame, stage, origin, bindings);
+        if hash == INDIRECT_FRAME_STATISTICS && gather_store_trace_origin(hash).is_some() {
+            self.probe_indirect_inputs(frame, stage, origin, &[(1, 40)]);
+        }
     }
 
     fn probe_indirect_inputs(&mut self, frame: u64, stage: &str, origin: [u32; 2], bindings: &[(u8, u32)]) {

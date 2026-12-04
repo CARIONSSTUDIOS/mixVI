@@ -77,6 +77,7 @@ pub(crate) const FINAL_GATHER_0: &str = "2dc364df5d3278b8";
 pub(crate) const FINAL_GATHER_1: &str = "940c2635dc1312f4";
 pub(crate) const INDIRECT_SPATIAL_FILTER_STD: &str = "63381c3250b287fa";
 pub(crate) const REFLECTION_RAY_BUDGET: &str = "03e3e26783a5799b";
+pub(crate) const INDIRECT_FRAME_STATISTICS: &str = "71883e40620a567a";
 pub(crate) const INJECT_PROBE_RADIANCE: &str = "6bb493a39685ddcc";
 pub(crate) const RESOLVE_PROBE_RAY_MISS: &str = "b48d48f8304e5bd3";
 pub(crate) const REGISTER_PROBE_REQUESTS: &str = "14264103296aa43a";
@@ -86,7 +87,7 @@ pub(crate) const PRIMARY_PROBE_WITH_FAR: &str = "3592426e3e9142d8";
 static SHADOW_COMPARISON: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 static SHADOW_SAMPLE_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 static PPPC_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
-static GATHER_STORE_TRACE: [OnceLock<Option<MetalPipeline>>; 13] = [const { OnceLock::new() }; 13];
+static GATHER_STORE_TRACE: [OnceLock<Option<MetalPipeline>>; 14] = [const { OnceLock::new() }; 14];
 
 static SHADOW_LINEAR_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 
@@ -222,7 +223,7 @@ pub(crate) fn probe_material_trace(hash: &str) -> Option<(usize, victory_shader:
 fn gather_store_trace_options(hash: &str) -> Option<(usize, victory_shader::emit::GatherStoreTrace)> {
     use victory_shader::emit::GatherStoreTrace::{
         First, Inject, InjectTiles, ProbeGeometry, ProbeGridUpdate, ProbeMaterial, ProbeRequests,
-        RayMiss, RayMissTaps, ReflectionBudget, Second, SpatialFilter,
+        RayMiss, RayMissTaps, ReflectionBudget, Second, SpatialFilter, TemporalHistory,
     };
     let origin = crate::list::metal::gather_store_trace_origin;
     match hash {
@@ -230,6 +231,7 @@ fn gather_store_trace_options(hash: &str) -> Option<(usize, victory_shader::emit
         FINAL_GATHER_1 => Some((1, Second(origin(hash)?))),
         INDIRECT_SPATIAL_FILTER_STD => Some((11, SpatialFilter(origin(hash)?))),
         REFLECTION_RAY_BUDGET => Some((12, ReflectionBudget(origin(hash)?))),
+        INDIRECT_FRAME_STATISTICS => Some((13, TemporalHistory(origin(hash)?))),
         INJECT_PROBE_RADIANCE if injection_trace_on() => {
             Some((2, injection_tile_trace().map_or(Inject, InjectTiles)))
         }

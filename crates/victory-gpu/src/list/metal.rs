@@ -2360,8 +2360,10 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             return;
         };
         let alternate = p.shadow_comparison().filter(|_| probe::compare_checkerboard_this_frame());
-        let sample_capture = p.shadow_sample_pipeline(probe::compare_checkerboard_this_frame)
+        let shadow_sample = p.shadow_sample_pipeline(probe::compare_checkerboard_this_frame)
             .and_then(|pipeline| probe::checkerboard_sample_capture().map(|dump| (pipeline, dump)));
+        let is_shadow_sample = shadow_sample.is_some();
+        let sample_capture = shadow_sample.or_else(|| probe::gather_store_capture(p));
         let p = sample_capture.as_ref().map(|(pipeline, _)| *pipeline).or(alternate).unwrap_or(p);
         r.flush_pending_clears();
         r.end_pass();
@@ -2407,7 +2409,9 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             tracing::info!(frame = crate::frame::current(), ?groups, "metal checkerboard lockstep comparison dispatched");
         }
         if let Some((_, dump)) = sample_capture {
-            tracing::info!(frame = crate::frame::current(), ?groups, "metal checkerboard sample trace dispatched");
+            if is_shadow_sample {
+                tracing::info!(frame = crate::frame::current(), ?groups, "metal checkerboard sample trace dispatched");
+            }
             r.current.stream.barrier();
             r.current.target_dumps.push(dump);
         }

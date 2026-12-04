@@ -4,7 +4,7 @@
 use super::{Recording, Root, This};
 use crate::metal::format::mtl;
 use crate::metal::{SharedBuffer, texture::MetalTexture};
-use crate::pipeline::metal::{FINAL_GATHER_0, FINAL_GATHER_1, MetalPipeline};
+use crate::pipeline::metal::{FINAL_GATHER_0, FINAL_GATHER_1, INJECT_PROBE_RADIANCE, MetalPipeline, injection_trace_on};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,7 +20,6 @@ const TILE_LIST_SHAPES: [[u32; 3]; 2] = [[134, 75, 13], [160, 90, 13]];
 const SCREEN_PROBE_RESOLVE: &str = "34fb51b8a0312e82";
 const ACTIVATE_PROBES: &str = "b538852f58c99307";
 const ACTIVATE_RAYS: &str = "39f0e9aeb156a61c";
-const INJECT_PROBE_RADIANCE: &str = "6bb493a39685ddcc";
 const FILTER_PROBE_RADIANCE: &str = "8cb27ccf2d50c606";
 const PREFILTER_PROBE_RADIANCE: &str = "17e736204a05a105";
 
@@ -544,15 +543,21 @@ pub(super) fn pppc_trace_capture() -> Option<TargetDump> {
 }
 
 pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static MetalPipeline, TargetDump)> {
-    static CAPTURED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static CAPTURED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
     let trace = pipeline.gather_store_pipeline()?;
-    let (frame, stage) = scene_gather_stage(pipeline)?;
-    let variant = usize::from(stage == "gather-1-inputs");
+    let (shader, _) = pipeline.stages.first()?;
+    let frame = crate::frame::current();
+    let (variant, name) = match shader.hash.as_str() {
+        INJECT_PROBE_RADIANCE if trace_scene_gather(frame) && gather_atlas_frame(frame) => (2, "probe-inject-samples"),
+        FINAL_GATHER_0 if trace_scene_gather(frame) => (0, "gather-stores-0"),
+        FINAL_GATHER_1 if trace_scene_gather(frame) => (1, "gather-stores-1"),
+        _ => return None,
+    };
     let folder = post_folder()?;
     if CAPTURED[variant].fetch_max(frame, Ordering::AcqRel) >= frame {
         return None;
     }
-    let dump = compute_trace_dump(folder, &format!("gather-stores-{variant}"), frame,
+    let dump = compute_trace_dump(folder, name, frame,
         victory_shader::emit::GATHER_STORE_TRACE_RECORDS)?;
     Some((trace, dump))
 }
@@ -1302,8 +1307,9 @@ impl Recording {
         let Some(Root::Table(table)) = self.roots[1].get(usize::from(slot)) else { return };
         let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { return };
         let Some((address, bytes, stride)) = crate::descriptor::host::view_layout(&view) else { return };
-        if stage == "gather-1-inputs" && slot == 0 && matches!(offset, 264 | 280)
-            && gather_buffer_writers_on() && let Some(end) = address.checked_add(bytes)
+        if gather_buffer_writers_on()
+            && matches!((stage, slot, offset), ("gather-1-inputs", 0, 264 | 280) | ("gather-inject-rays", 1, 32 | 40))
+            && let Some(end) = address.checked_add(bytes)
         {
             GATHER_BUFFER_RANGES.lock().unwrap_or_else(|e| e.into_inner()).insert((address, end), offset);
         }
@@ -1313,6 +1319,7 @@ impl Recording {
             ("trace-binned-mixed-bvh-with-far-before", 0, 56) => 2 << 20,
             ("trace-binned-mixed-bvh-with-far-before", 1, 0) => 4 << 20,
             ("gather-1-inputs", 0, 264 | 280) => 256 << 10,
+            ("gather-inject-rays", 1, 32 | 40) => 2 << 20,
             (stage, 1, 16) if stage.starts_with("gather-prefilter-") => 256 << 10,
             _ => 128 << 10,
         };
@@ -1614,6 +1621,12 @@ impl Recording {
         let atlas = gather_atlas_frame(frame);
         if atlas {
             match (shader.hash.as_str(), phase) {
+                (INJECT_PROBE_RADIANCE, "before") if injection_trace_on() => {
+                    for word in [8, 32, 40, 48, 56, 72] {
+                        self.probe_light_buffer(frame, "gather-inject-rays", (1, word));
+                    }
+                    self.probe_post_constants(frame, "gather-inject-rays", 1, (1, 144));
+                }
                 (INJECT_PROBE_RADIANCE, "after") => self.probe_screen_ray_io(frame, "inject-probe-radiance", phase),
                 (FILTER_PROBE_RADIANCE, "before") => {
                     self.probe_gather_atlas_input(frame, "filter-probe-radiance", "before-dword64", (1, 64));

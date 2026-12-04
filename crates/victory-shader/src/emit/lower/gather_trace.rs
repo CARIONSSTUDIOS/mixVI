@@ -8,6 +8,10 @@ impl Lower<'_> {
         use GatherStoreTrace::{First, Second};
         let origin = match trace {
             First(origin) | Second(origin) => origin,
+            GatherStoreTrace::Inject => {
+                self.trace_injection_store(inst, [x, y], rgb);
+                return;
+            }
         };
         let [r, g, b] = rgb.map(|v| self.as_int(v));
         let Some(selected) = self.gather_trace_pixels(origin, [x, y], 32) else { return };

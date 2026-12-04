@@ -31,6 +31,7 @@ mod f64_cvt;
 mod f64_sum;
 mod fast_math;
 mod gather_trace;
+mod inject_trace;
 mod halves;
 mod host16;
 mod known;
@@ -4394,6 +4395,9 @@ impl<'a> Lower<'a> {
                 }
                 _ => {}
             }
+        }
+        if self.x.mac.gather_store_trace == Some(super::GatherStoreTrace::Inject) {
+            self.trace_injection_input(inst, b, i);
         }
         match r {
             Ok(()) => Ok(()),

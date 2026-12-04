@@ -555,10 +555,15 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         let (variant, origin) = match trace {
             First(origin) => (0, origin),
             Second(origin) => (1, origin),
+            victory_shader::emit::GatherStoreTrace::Inject => (2, [0; 2]),
         };
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"Final Gather probe and candidate selection trace");
+        if matches!(trace, victory_shader::emit::GatherStoreTrace::Inject) {
+            h.update(b"Radiance injection ray and normalization trace");
+        } else {
+            h.update(b"Final Gather probe and candidate selection trace");
+        }
         h.update(&[variant]);
         for v in origin {
             h.update(&v.to_le_bytes());

@@ -569,6 +569,18 @@ Follow the empty-tile path in `CS_ScreenProbes_Inject`. Start with the per-texel
 
 The four bounded runs finished with zero logged Metal GPU errors. The Windows x86-64 diagnostics release build succeeded, the host workspace passed 1,183 tests with 30 ignored, and the asset policy passed.
 
+##### Radiance injection ray inputs
+
+Set `VICTORY_METAL_SCENE_PATCH_INJECT_TRACE=1` with the Gather series and buffer-stage switches. On sampled atlas frames the diagnostic shader records local texel `(0,0)` per probe, including the ray loads, the normalization inputs and the atlas store. It handles direct dispatch and indirect dispatch with a single record. The buffer-stage switch also records the matching GPU input ranges. Set the atlas stride to spread the diagnostics across the cut.
+
+The 145-second replay `diner-scene-patches-archive-set-20261204-071938-952361` captured 33 complete injection and atlas pairs. All 33,993 sampled packed stores matched the atlas word for word. In 849 of 850 entirely empty tiles the representative texel's accumulated RGB was zero. Its normalization weight was zero in 583 and positive in 267. The representative ray-color loads at slot 1 dword 32 were all zero in those 850 probes. Where the readback covered all 128 entries, 427 of 758 probes had no nonzero RGB mantissas in their entire ray-color block. All 43,815 sampled reads at slot 1 dword 40 matched after converting the buffer's half-precision distance to single precision. Empty tiles can still have recorded ray distances or radiance in directions the sampled texel does not use.
+
+The 145-second repeat `diner-scene-patches-archive-set-20261204-072317-637360` captured 34 complete pairs with full ray-color and distance buffers. All 43,069 sampled RGB triples before packing matched their decoded atlas texels within the RGB9E5 quantization step. The same 43,069 packed stores matched the exact atlas words. All 56,430 sampled ray-color reads and 56,430 sampled half-distance reads matched the captured buffers. The 1,958 entirely empty tiles each had entries in shared memory. In 1,341 of them the entire 128-entry input block had zero RGB mantissas. All 13 sampled Gather drops with an empty injection tile also had no RGB anywhere in their 128-entry block. One Gather trace exceeded capacity and was excluded from pixel comparisons.
+
+Enable `VICTORY_METAL_SCENE_PATCH_GATHER_BUFFER_WRITERS=1` with the injection trace to report compute bindings that overlap the ray-color and distance buffers. The repeat found 116 shader hashes bound to the ray-color range at slot 1 dword 32. They include the shader-binning request evaluator, material `CS_RaytracingResolve` shaders, and `CS_DummyResolve`. The local shader inspection found the color and distance stores in the standard material resolve and dummy resolve. A matching binding alone does not establish which rays a dispatch wrote. Compare the actual material-bin counts, indirect records and result indices in the same frames to determine which pass handled the empty probes.
+
+Both replays stopped on schedule under Rosetta 2 with 600p internal rendering, 1080p MetalFX and both freeze guards. No Metal GPU errors were logged. The Windows x86-64 diagnostics release build succeeded and the host workspace passed 1,183 tests with 30 ignored. The asset policy passed.
+
 ### Scene transitions and individual frame timing
 
 The opening is ready only when the diner entrance, phone close-up, prison title, and later camera changes each show the scene's characters, props, room and lighting on their first visible frames. Record the visual transition and the frame gaps together. A scene that fills in several seconds later still has a loading defect.

@@ -2695,35 +2695,38 @@ mod tests {
             return;
         }
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
-        // SAFETY: three contiguous 64 KiB pages we wrap separately.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        // Use ranges larger than the small-span coalescing limit so the two
+        // requests cannot legitimately resolve to a single pre-expanded view.
+        const PART: usize = 1 << 20;
+        // SAFETY: the test owns this committed reservation until both spans are gone.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PART, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(base, 0);
         for k in 0..3 {
-            wrap(base + (k << 16), 1 << 16);
+            wrap(base + k * PART, PART);
         }
-        let short = translate(base as u64, 2 << 16).expect("2-page span");
-        let long = translate(base as u64, 3 << 16).expect("3-page span");
+        let short = translate(base as u64, (2 * PART) as u64).expect("2 MiB span");
+        let long = translate(base as u64, (3 * PART) as u64).expect("3 MiB span");
         assert_ne!(short.handle, long.handle, "longer range made a second span");
         // Each span of its own is another Metal buffer over these pages, so the
         // budget counts it and knows the range it covers
         // (`VICTORY_METAL_WRAP_BUDGET_MB`, `crate::metal_residency`).
         let candidates = super::super::budget::candidates(&|_| false);
         let of = |handle: u64| candidates.iter().find(|c| c.handle == handle).copied();
-        for (place, len) in [(short, 2u64), (long, 3)] {
+        for (place, len) in [(short, 2 * PART), (long, 3 * PART)] {
             let c = of(place.handle).expect("the span is a backing");
-            assert_eq!(c.bytes, len << 16);
-            assert_eq!(c.span, (base as u64, base as u64 + (len << 16)));
+            assert_eq!(c.bytes, len as u64);
+            assert_eq!(c.span, (base as u64, (base + len) as u64));
         }
         {
             let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
-            assert!(spans.contains_key(&(base, 2 << 16)), "shorter span stays tracked");
-            assert!(spans.contains_key(&(base, 3 << 16)), "longer span is tracked");
+            assert!(spans.contains_key(&(base, 2 * PART)), "shorter span stays tracked");
+            assert!(spans.contains_key(&(base, 3 * PART)), "longer span is tracked");
         }
-        unwrap(base, 3 << 16);
+        unwrap(base, 3 * PART);
         {
             let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
-            assert!(!spans.contains_key(&(base, 2 << 16)), "shorter span removed on unwrap");
-            assert!(!spans.contains_key(&(base, 3 << 16)), "longer span removed on unwrap");
+            assert!(!spans.contains_key(&(base, 2 * PART)), "shorter span removed on unwrap");
+            assert!(!spans.contains_key(&(base, 3 * PART)), "longer span removed on unwrap");
         }
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };

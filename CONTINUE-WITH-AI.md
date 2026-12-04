@@ -8,7 +8,7 @@ Updated: 2026-12-04
 - Radicle Explorer: <https://radicle.network/nodes/iris.radicle.network/rad%3Az2eMdsThVmw85DvnRgcYn5fjEAfhR>
 - Fetch URL: `https://iris.radicle.network/rad:z2eMdsThVmw85DvnRgcYn5fjEAfhR.git`
 - Source branch `vimac-res-fix`. Local work starts at `3d4e40c`. The latest inspected upstream revision is `9ed3f3c`.
-- Active local and private GitHub branch: `main` in `project-owner/MIXVI`. Develop and test in the regular checkout.
+- Active local and private GitHub branch: `main` in the private MIXVI repository. Develop and test in the regular checkout.
 - The repository's `radicle` Git remote is read/fetch access through the public Iris node. Do not push to the original project: its delegate owns that repository.
 - `e4acff7f` brings both prior histories into `main` while selecting the verified MIXVI source tree.
 - Radicle CLI 1.10.3 is installed. A local Radicle profile/identity has not been created. Publishing a new Radicle fork will require the user to initialize their own identity with `rad auth` and choose/store its passphrase themselves.
@@ -950,7 +950,7 @@ The texture cull reports its remade texture releases, idle render targets, stagi
 
 In the `present-cull-20261204-011949-822083` control, only the selected interior was sampled. The phone showed its red app header and readable text at +84 s, and the cell wall and bunk were visible at the +132 s prologue title. The interior reached state 4 at +125.78 s. The longest full-mip upgrade took 120.22 ms of a 140.06 ms cull at +91.6 s. A separate 1,083.46 ms gap at the prison cut followed an 899.72 ms gap between the title's present requests. The 214-second run logged zero GPU errors and zero failed storage reads. Metal allocation peaked at 11,630 MiB and sampled process RSS at 7.76 GiB.
 
-The full-mip batch trial groups the selected copy retirements into one descriptor and cache pass under `VICTORY_METAL_BATCH_LOW_MIP_UPGRADES=1`. It preserves the selection order, room calculation, and cap of eight upgrades per sweep. The Wine and native Metal fixture verified that an oversize texture kept its smaller mips under pressure and regained its full chain once there was room. The trial is isolated from the normal launch.
+The full-mip batch trial (`codex/metal-low-mip-batch-trial`) groups the selected copy retirements into one descriptor and cache pass under `VICTORY_METAL_BATCH_LOW_MIP_UPGRADES=1`. It preserves the selection order, room calculation, and cap of eight upgrades per sweep. The Wine and native Metal fixture verified that an oversize texture kept its smaller mips under pressure and regained its full chain once there was room. The trial is isolated from the normal launch.
 
 In the matched 214-second `present-cull-batched-20261204-012402-764839` replay, the count of full-mip upgrade phases taking at least 25 ms fell from 13 to zero over +66–214 s. Peak cull time fell from 152.81 to 91.77 ms and the cumulative upgrade counts at the last reports were 146 and 150. Across the same window the number of present gaps of at least 155 ms rose from 264 to 280. Median prison FPS fell from 8.62 to 6.95, and the largest observed gap was 813.58 ms. The app text was visible at +84 s in both replays. The trial showed the yard through the missing cell wall at +132 and +138 s. The interior reached state 4 at +143.85 s and the wall and bunk were visible at +147 s. Both runs used the same saved native bridge, 600p internal, 1080p MetalFX and both freeze guards. The trial recorded zero GPU errors and zero failed storage reads, with 11,468 MiB peak Metal allocation and 8.50 GiB sampled process RSS.
 
@@ -980,7 +980,7 @@ The workspace passed 1,183 tests with 30 ignored. The Wine/Metal speculative-pre
 | Trial on, `prison-cut-current-archive-set-20261204-132918-367358` | 0 | 2,510.29 ms | 3.46 | 12,172 MiB | +127.41 s |
 | Trial off, `prison-cut-current-archive-set-20261204-133155-375449` | 8 | 862.35 ms | 5.15 | 12,188 MiB | +121.57 s |
 
-The longest cull reached 627.97 ms with the trial and 428.51 ms in the control. The slowest control scan took 185.42 ms near shutdown. Slow frame gaps persisted with the scan skipped, so the measured results favor the control for playback. The Wine/Metal pressure-reclamation test passed with the trial enabled. The experiment is saved separately. Private trial branch
+The longest cull reached 627.97 ms with the trial and 428.51 ms in the control. The slowest control scan took 185.42 ms near shutdown. Slow frame gaps persisted with the scan skipped, so the measured results favor the control for playback. The Wine/Metal pressure-reclamation test passed with the trial enabled. The experiment is saved separately. See `codex/metal-cull-skip-with-room-trial`.
 
 ### CPU and archive reads at the prison cut
 
@@ -1024,7 +1024,7 @@ Diner median FPS was 7.55 and 9.68 in control and collection order. Prison media
 
 ### Retired Metal resource batches
 
-Reaping can delay the submit thread after a completed batch is ready to release. The batch-release trial is saved on a separate private branch. The legacy bridge crosses the Windows-to-native boundary for each retired object and checks all heap pools every 64 heap-backed releases. With `VICTORY_METAL_BATCH_RELEASE=1`, the runtime passes the already retired handles in one bridge call. The bridge releases them synchronously, drains autorelease pools in chunks, and prunes at most once for the batch. The completion check, pins and deferred-memory order are the same as before. The batch clears the Rust allocation keys while it still owns the handles, before the native objects can be released and the addresses reused. Copy bytes are deducted from the deferred-release total after the bridge returns. ABI 24 adds the batch call. The runtime retries with the existing ABI 23 on the saved bridge, and the new bridge still accepts callers using ABI 23.
+Reaping can delay the submit thread after a completed batch is ready to release. The batch-release trial is saved on `codex/metal-release-batch-trial`. The legacy bridge crosses the Windows-to-native boundary for each retired object and checks all heap pools every 64 heap-backed releases. With `VICTORY_METAL_BATCH_RELEASE=1`, the runtime passes the already retired handles in one bridge call. The bridge releases them synchronously, drains autorelease pools in chunks, and prunes at most once for the batch. The completion check, pins and deferred-memory order are the same as before. The batch clears the Rust allocation keys while it still owns the handles, before the native objects can be released and the addresses reused. Copy bytes are deducted from the deferred-release total after the bridge returns. ABI 24 adds the batch call. The runtime retries with the existing ABI 23 on the saved bridge, and the new bridge still accepts callers using ABI 23.
 
 The Wine/Metal batch test released 72 standalone buffers and verified that all 72 left residency without a GPU error. The existing wrapped-memory GPU test also passed with the experiment requested and the archived ABI-23 bridge. A fresh source-only bridge build and the x86-64 diagnostics release build passed. The comparison uses the same executable and new bridge with the batch switch off then on. Keep the archived bridge and binaries for restoring the preferred opening.
 
@@ -1548,4 +1548,4 @@ The local capture `freeze-window.jpg` shows the flashback aim prompt. The origin
 
 ## Private GitHub checkpoint
 
-Use `main` in private MIXVI when continuing on another machine. The first ViMac checkpoint is `c0d5cf1`. Historical `Local-development-commit` trailers map older checkpoints to their original source commits. Keep the title files, shader caches, captures, and run logs outside the checkout.
+Use `main` in the private MIXVI repository when continuing on another machine. The first ViMac checkpoint is `c0d5cf1`. Historical `Local-development-commit` trailers map older checkpoints to their original source commits. Keep the title files, shader caches, captures, and run logs outside the checkout.

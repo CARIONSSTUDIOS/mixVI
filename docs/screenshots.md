@@ -20,5 +20,7 @@ Game captures are stored on KINGSTON at `/Volumes/KINGSTON/MIXVI-local-diagnosti
 | `prison-shoulder-gaps-cull-trace-131802.jpg` | +148 s | The wall, wired window, bunk and ponytail are visible. Both outer shoulders of the red uniform have large gaps. |
 | `prison-cut-glare-ssd-log-132102.jpg` | +134 s | Glare washes out nearly the entire window and yard during the cut. |
 | `prison-uniform-ssd-log-132102.jpg` | +148 s | The window, wall, ponytail and orange uniform are visible. The shoulders are continuous in this pose. |
+| `prison-downstream-shoulder-gaps-132532.jpg` | +148 s | The room and window are visible while large gaps expose the background through both shoulders. |
+| `prison-shoulder-gaps-interactive-132532.jpg` | +157 s | The movement tutorial is visible and the shoulder gaps persist in direct sunlight. |
 
 The entrance captures show different poses and loading times. The replays used the M4's native Metal backend, Rosetta 2, 1066×600 scene rendering and 1920×1080 MetalFX output. The HUD records the instrumented replay at each capture. See the [lighting measurements](../CONTINUE-WITH-AI.md#indirect-light-across-alternating-output-textures) and [scene timing notes](../CONTINUE-WITH-AI.md#scene-transitions-and-individual-frame-timing).

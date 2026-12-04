@@ -30,5 +30,7 @@ Game captures are stored on KINGSTON at `/Volumes/KINGSTON/MIXVI-local-diagnosti
 | `prison-gap-watch-ssd-134032.jpg` | +160 s | The tutorial, both shoulders, bunk and window are visible in the SSD-log repeat. |
 | `prison-gap-watch-kingston-134404.jpg` | +169 s | Both shoulders are intact in the KINGSTON-log repeat. The HUD shows 1.2 FPS and lighting remains uneven around the bunk. |
 | `prison-garment-mesh-inputs-135038.jpg` | +143 s | The playable reference shows continuous shoulders and uneven window lighting. This shot triggered the same-draw mesh input capture. |
+| `prison-preskin-missing-135520.jpg` | +172 s | Both shoulders show large openings before the camera turns. The sampled upper-back draw received zero positions. |
+| `prison-preskin-missing-after-turn-135520.jpg` | +178 s | The openings persist after a rightward camera turn. The window and bunks are visible. |
 
 The entrance captures show different poses and loading times. The replays used the M4's native Metal backend, Rosetta 2, 1066×600 scene rendering and 1920×1080 MetalFX output. The HUD records the instrumented replay at each capture. See the [lighting measurements](../CONTINUE-WITH-AI.md#indirect-light-across-alternating-output-textures) and [scene timing notes](../CONTINUE-WITH-AI.md#scene-transitions-and-individual-frame-timing).

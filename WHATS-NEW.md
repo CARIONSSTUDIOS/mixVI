@@ -12,7 +12,7 @@ Texture-cache diagnostics now time map access, candidate selection and release. 
 
 Skipping below-budget texture scans removed the slow scan entries. The test still delivered worse prison frame pacing than its control, and the change stays in a private trial branch. [Trial results](CONTINUE-WITH-AI.md#trial-that-skips-texture-scans-below-budget)
 
-Per-draw color samples now pair with the indirect arguments and packed mesh inputs that produced them. In the intact playable reference, every sampled pixel written by Lucia's two main uniform draws was inside the projected triangles. [Garment comparison](CONTINUE-WITH-AI.md#prison-hair-shoulders-and-late-interior)
+Per-draw color samples now pair with the indirect arguments and packed mesh inputs that produced them. During the reproduced shoulder failure, the upper back had 299 zero pre-skin positions in two frames. The adjacent garment piece kept valid positions. [Garment comparison](CONTINUE-WITH-AI.md#prison-hair-shoulders-and-late-interior)
 
 ## Where it stands (30 November 2026)
 

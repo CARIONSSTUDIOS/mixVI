@@ -43,7 +43,7 @@ Review licenses and provenance before carrying code over. Keep the README clear 
 Use a warm native Metal pipeline archive and the user's external Xbox executable. This profile runs the title lighting, uses the verified material refreshes, and keeps the disk texture cache off for comparisons. The launcher handles Rosetta and the 600p-to-1080p output. The two experimental switches at the end select the texture-read and memory comparisons.
 
 ```sh
-export GAME_EXE="/Volumes/KINGSTON/GTAXbox.v1.0.2.1/game_scarlett_master.exe"
+export GAME_EXE="/Volumes/YourDrive/YourGameFolder/game_scarlett_master.exe"
 export VICTORY_GPU=metal VICTORY_AMBIENT=0 VICTORY_ALPHA_LIGHT=1 VICTORY_RAY_SKIP=0
 export VICTORY_BVH_BUILDER=1 VICTORY_BVH_MISS=0 VICTORY_METAL_WAVE32_MASK_JOINS=1
 export VICTORY_HOST_PADS=0 VICTORY_PAD_REARM=0 VICTORY_EXPOSURE_REALTIME=1
@@ -1323,11 +1323,13 @@ The shader scan took 311.1 seconds, with 1,300 hits, 24,394 new translations and
 
 ### Prebuild and replay with the same shader cache
 
+For a fresh checkout, follow the [collaborator reproduction guide](docs/reproduce-mixvi.md). Use its local path configuration and matched launch profile before using the historical replay settings below.
+
 Use one shell for the prebuild and the replay. The two commands below use the same checkout, Wine prefix, converter and shader translation flags. The following environment reproduces the rendering and resource settings of the bounded diner test. The replay harness additionally requests readbacks and stops on its timer.
 
 ```sh
 export VICTORY_MIXVI_PROFILE=1
-game_dir=/Volumes/KINGSTON/GTAXbox.v1.0.2.1
+game_dir="/Volumes/YourDrive/YourGameFolder"
 tools/macos/play-main-mac.sh --prebuild "$game_dir/shaders.rpf" --jobs 6
 tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console series-s
 ```
@@ -1633,6 +1635,12 @@ The last frame summary arrived at +627.3 seconds. The replay stayed at the priso
 An opt-in trial rounded the requested endpoints of large no-copy Metal buffer views to 256 KiB boundaries inside the already mapped range. A Wine/Metal test verified GPU writes across two backing ranges, reuse of a covered request, and invalidation and recreation after a constituent unmap. In the two 195-second replays, the first 55 descriptor allocations used 825 MiB in the control and 529 MiB with trimming. Peak Metal allocation fell from 11,347 to 10,956 MiB and the longest logged post-startup present gap from 2,104 to 1,421 ms. Both runs reported zero GPU command errors. Starting swap rose from 2,566 MiB in the control to 2,923 MiB in the trial. Scenes advanced at different rates.
 
 The trimmed run showed open sections in the prison cell wall and Lucia's uniform at the same window angle where those sections rendered in the control. Compare `window-143.jpg` in the control with `window-148.jpg` in the trial for the prologue title and window, and `window-180.jpg` with `window-168.jpg` for the rear camera angle. The two external run folders start with `prison-cut-current-levels-20261204-230355-966146` and `prison-cut-current-levels-20261204-230722-170097`. The trial code was removed. The replay does not distinguish a buffer-view coherence problem from data availability or changed timing. Bank stability still needs a run through the flashback interaction.
+
+#### Background resource release trial
+
+The 165-second CLI control logged nine gaps of at least 999 ms after +70 s, with a maximum of 1,388 ms. It averaged 3.69 FPS from +74.7 to +101.0 s and 3.39 FPS from +128.1 to +153.8 s. Peak sampled device allocation was 11,419 MiB and peak system swap was 3,827 MiB. There were zero Metal command errors. Both launches used Rosetta 2 and native MetalFX through the CLI after macOS prompted for Documents access on the signed bundle.
+
+The background release trial was stopped before the diner. The residency sweep can collect raw Metal handles into a candidate list and use them after the release worker has freed the same object. The worker was removed and the synchronous release path rebuilt. Any later design needs to keep those allocations alive through the residency operation. The control quantifies the opening stalls. The truncated run provides no performance comparison for the worker.
 
 ## Private GitHub checkpoint
 

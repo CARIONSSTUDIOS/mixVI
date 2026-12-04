@@ -7,7 +7,7 @@ Updated: 2026-12-04
 - Primary working source: public ViMac project on Radicle, `rad:z2eMdsThVmw85DvnRgcYn5fjEAfhR`.
 - Radicle Explorer: <https://radicle.network/nodes/iris.radicle.network/rad%3Az2eMdsThVmw85DvnRgcYn5fjEAfhR>
 - Fetch URL: `https://iris.radicle.network/rad:z2eMdsThVmw85DvnRgcYn5fjEAfhR.git`
-- Source branch `vimac-res-fix`. Local work starts at `3d4e40c`. The latest inspected upstream revision is `9ed3f3c`.
+- Source branch `vimac-res-fix`. Local work starts at `3d4e40c`. The public branch still advertised `ad77f975` at the latest check.
 - Active local and private GitHub branch: `main` in the private MIXVI repository. Develop and test in the regular checkout.
 - The repository's `radicle` Git remote is read/fetch access through the public Iris node. Do not push to the original project: its delegate owns that repository.
 - `e4acff7f` brings both prior histories into `main` while selecting the verified MIXVI source tree.
@@ -1618,8 +1618,12 @@ In the first same-build comparison, the initial trial lowered peak device alloca
 
 A follow-up waited until the device's allocation came within 256 MiB of its recommended working set. The 610-second replay peaked at 11,730 MiB and never reached that threshold. It retired zero root views and stayed in the prison through the timer. The longest present gap was 4,962 ms. Wrap residency accounted for 2,010 ms of that frame. The follow-up was removed and the measured switch remains opt-in. The 20 FPS target and the bank memory failure still need live verification. Local replay tag ends in `221633-120800-pppc-control-storage-10-story-baseline-low-mip-pool-on-slow-read-cache-span-creations-root-trim-on`.
 
+Two subsequent 165-second runs tested limiting the residency sweep's wrap scan to handles that were still eviction candidates. Both used the measured root-view cleanup. The longest measured scan dropped from 30.88 to 20.71 ms. The largest logged gameplay gap increased from 632 to 1,012 ms, and the diner and prison ran slower in the trial. Both runs recorded zero GPU errors. The scan experiment was removed. Local tags end in `222826-053041-pppc-control-storage-10-story-baseline-low-mip-pool-on-slow-read-cache-span-creations-budget-wrap-scan-off-root-trim-on` and `223115-742027-pppc-control-storage-10-story-baseline-low-mip-pool-on-slow-read-cache-span-creations-budget-wrap-scan-on-root-trim-on`.
+
 ## Private GitHub checkpoint
 
 Use `main` in the private MIXVI repository when continuing on another machine. The first ViMac checkpoint is `c0d5cf1`. Historical `Local-development-commit` trailers map older checkpoints to their original source commits. Keep the title files, shader caches, captures, and run logs outside the checkout. Check incoming pull requests in the private MIXVI origin while working. Merge on `main` only when the change addresses a project issue and the relevant tests do not show a regression.
 
 The collaborator's `84a9167c` is integrated as `608c8101`. The `VICTORY_METAL_HUD=1` launcher switch enables Apple's overlay for game launches. The four launch fixture checks and the warmed-cache receipt reuse check pass through `sh tools/macos/tests/metal-hud.sh`. The other collaborator changes are available on `origin/froziiik` for individual testing.
+
+[MacBox PR 62](https://github.com/0xjohnnydev/macbox-gdk/pull/62) orders descriptor updates after the uploads of the textures they reference. MIXVI also writes descriptor entries in shared memory before `upload_viewed()` queues GPU uploads. The PR's patch conflicts with MIXVI's descriptor, upload, and submit code. A local port needs to preserve descriptor stripe ordering, old texture lifetimes, and the ordering of the auxiliary address and stride tables. Its reported M5 Pro result still needs an M4 comparison.

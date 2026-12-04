@@ -12,7 +12,7 @@ The M4 profile now publishes the game's near and far acceleration-structure addr
 
 The current M4 target is **at least 20 FPS in gameplay**, with lower memory pressure and no change to graphics quality. The bounded tests have not met that target. Visual tuning will resume after memory and frame pacing are stable.
 
-The opt-in `VICTORY_METAL_LOW_MIP_POOL=1` trial reduced peak Metal allocation by 443 MiB in one diner-to-prison replay pair on M4. The largest logged frame gap after the first 70 seconds fell from 1,123 to 748 ms. The bank flashback still needs a longer replay. [Measurements](CONTINUE-WITH-AI.md#reduced-mip-texture-heap-comparison)
+The opt-in `VICTORY_METAL_LOW_MIP_POOL=1` trial reduced peak Metal allocation by 443 MiB in one diner-to-prison replay pair on M4. A longer replay still hit Metal out of memory at the bank, and the diner frame-rate gain varied between runs. [Measurements](CONTINUE-WITH-AI.md#reduced-mip-texture-heap-comparison)
 
 The 16 GB M4 still runs out of Metal memory in the bank flashback. With the same Series S scene settings and a warm cache, controlled runs dropped below 1 FPS and one reached a 7.3-second frame time before the watchdog stopped it. A native frame capture showed missing ceiling depth and base color before the lighting and upscaling passes. [Flashback measurements and local capture index](CONTINUE-WITH-AI.md#manual-play-stalled-at-the-flashback-aim-prompt)
 

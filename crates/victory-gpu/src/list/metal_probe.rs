@@ -312,6 +312,21 @@ fn scene_patch_producers(frame: u64) -> Option<&'static ScenePatchSeries> {
     scene_patch_series().filter(|s| (s.first..=s.last).contains(&frame))
 }
 
+fn scene_gather_stage(pipeline: &crate::pipeline::metal::MetalPipeline) -> Option<(u64, &'static str)> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_GATHER")) {
+        return None;
+    }
+    let frame = crate::frame::current();
+    scene_patch_producers(frame)?;
+    let (shader, _) = pipeline.stages.first()?;
+    match shader.hash.as_str() {
+        FINAL_GATHER_0 => Some((frame, "gather-0-inputs")),
+        FINAL_GATHER_1 => Some((frame, "gather-1-inputs")),
+        _ => None,
+    }
+}
+
 pub(super) struct PostDraw {
     sample: Option<DrawSample>,
     frame: u64,
@@ -1352,7 +1367,8 @@ impl Recording {
                 .filter(|p| p.stage.starts_with("packed-shadow-detail")
                     || matches!(p.stage, "shadow-atlas-raytrace" | "directional-shadow" | "screen-probe-diffuse" | "final-gather-0" | "final-gather-1"))
                 .map(|p| (p.frame, p.stage)))
-            .or_else(|| screen_probe_stage(pipeline));
+            .or_else(|| screen_probe_stage(pipeline))
+            .or_else(|| scene_gather_stage(pipeline));
         let Some((frame, stage)) = capture else { return };
         self.probe_indirect_arguments(frame, stage, records_address, records, stride, max, count);
     }
@@ -1397,6 +1413,11 @@ impl Recording {
     ) {
         self.probe_packed_clothing_cull_records(pipeline, "after", groups);
         self.probe_scene_light_producer(pipeline, false);
+        if let Some(groups) = groups
+            && let Some((frame, stage)) = scene_gather_stage(pipeline)
+        {
+            tracing::info!(frame, stage, ?groups, "metal Final Gather direct dispatch groups");
+        }
         if let Some((frame, stage)) = screen_probe_stage(pipeline) {
             if let Some(groups) = groups {
                 tracing::info!(frame, stage, ?groups, "metal screen probe dispatch groups");
@@ -1422,6 +1443,15 @@ impl Recording {
 
     pub(super) fn probe_before_dispatch(&mut self, pipeline: &crate::pipeline::metal::MetalPipeline) {
         self.probe_scene_light_producer(pipeline, true);
+        if let Some((frame, stage)) = scene_gather_stage(pipeline) {
+            self.probe_light_buffer(frame, stage, (1, 0));
+            self.probe_light_buffer(frame, stage, (1, 8));
+            self.probe_post_constants(frame, stage, 1, (1, 144));
+            self.probe_gather_depth_patch(frame, stage);
+            if stage == "gather-0-inputs" {
+                self.probe_gather_radiance(frame);
+            }
+        }
         self.probe_packed_clothing_cull_records(pipeline, "before", None);
         if let Some((frame, stage)) = screen_probe_stage(pipeline) {
             self.probe_screen_ray_io(frame, stage, "before");
@@ -1435,6 +1465,8 @@ impl Recording {
         let bindings: &[(u32, &str)] = match (shader.hash.as_str(), before) {
             (SCREEN_PROBE_RESOLVE, true) => &[(120, "resolve-input-120")],
             (SCREEN_PROBE_RESOLVE, false) => &[(160, "resolve-160"), (168, "resolve-168"), (176, "resolve-176")],
+            (FINAL_GATHER_0, true) if scene_gather_stage(pipeline).is_some() => &[(112, "gather-before-0")],
+            (FINAL_GATHER_1, true) if scene_gather_stage(pipeline).is_some() => &[(112, "gather-before-1")],
             (FINAL_GATHER_0, false) => &[(112, "gather-0")],
             (FINAL_GATHER_1, false) => &[(112, "gather-1")],
             _ => return,
@@ -1462,6 +1494,60 @@ impl Recording {
                 handle = texture.handle, memory = texture.memory, "metal scene patch indirect-light producer");
             self.probe_scene_patch(frame, &format!("{stage}-{sequence}"), texture, 0, origin);
         }
+    }
+
+    fn probe_gather_depth_patch(&mut self, frame: u64, stage: &str) {
+        let Some(series) = scene_patch_series() else { return };
+        let Some(folder) = post_folder() else { return };
+        let Some((resource, desc)) = self.probe_srv_record(1, (0, 688)) else { return };
+        let (format, level) = desc.map_or((0, 0), |d| (d[0], d[4]));
+        let Some(texture) = crate::metal::texture::texture_as(resource, format) else { return };
+        if texture.kind != crate::metal::texture::kind::TWO || texture.samples != 1 || level >= texture.mips {
+            return;
+        }
+        let [w, h] = [texture.width, texture.height].map(|n| (n >> level).max(1));
+        let name = format!("{stage}-depth");
+        tracing::info!(frame, stage, level, w, h, format = texture.format, handle = texture.handle,
+            memory = texture.memory, "metal Final Gather depth input");
+        match texture.format {
+            mtl::R32_FLOAT => self.probe_scene_patch(frame, &name, texture, level, series.origin),
+            mtl::DEPTH32_FLOAT | mtl::DEPTH32_FLOAT_STENCIL8 => {
+                let Some(view) = texture.view((texture.format, texture.kind, level, 1, 0, 1, 0)) else { return };
+                let name = format!("scene-patch-{name}-frame{frame}");
+                self.probe_depth_view_region(texture, view.handle, (w, h), folder, &name, false, Some(series.origin));
+            }
+            _ => {}
+        }
+    }
+
+    // Evenly spaced atlas rows keep the captured footprint small across a frame series.
+    fn probe_gather_radiance(&mut self, frame: u64) {
+        use crate::metal::texture::kind;
+        let Some(folder) = post_folder() else { return };
+        let Some((resource, desc)) = self.probe_srv_record(1, (0, 632)) else { return };
+        let (format, level) = desc.map_or((0, 0), |d| (d[0], d[4]));
+        let Some(texture) = crate::metal::texture::texture_as(resource, format) else { return };
+        if texture.kind != kind::TWO || texture.samples != 1 || level >= texture.mips
+            || !matches!(texture.format, mtl::R32_UINT | mtl::RGB9E5_FLOAT)
+        {
+            return;
+        }
+        let [width, height] = [texture.width, texture.height].map(|n| (n >> level).max(1));
+        let row = (u64::from(width) * 4).next_multiple_of(256);
+        let rows = height.min(16);
+        let len = (row * u64::from(rows)) as usize;
+        let Some(buffer) = crate::metal::metal().and_then(|m| m.new_buffer(len)) else { return };
+        self.current.stream.barrier();
+        for sample in 0..rows {
+            let y = (2 * sample + 1) * height / (2 * rows);
+            self.current.stream.download(texture.handle, level, 0, [0, y, 0], [width, 1, 1],
+                buffer.handle, u64::from(sample) * row, row, row);
+        }
+        self.current.stream.barrier();
+        tracing::info!(frame, level, width, height, handle = texture.handle, memory = texture.memory,
+            "metal Final Gather radiance sample");
+        let path = folder.join(format!("gather-radiance-frame{frame}-w{width}-h{height}-n{rows}-row{row}.bin"));
+        self.current.target_dumps.push(TargetDump { buffer, len, path, saved: AtomicBool::new(false), _texture: Some(texture) });
     }
 
     fn probe_screen_ray_io(&mut self, frame: u64, stage: &str, phase: &str) {
@@ -3219,11 +3305,25 @@ impl Recording {
         name: &str,
         stencil: bool,
     ) {
+        self.probe_depth_view_region(texture, view, (w, h), folder, name, stencil, None);
+    }
+
+    fn probe_depth_view_region(
+        &mut self,
+        texture: Arc<MetalTexture>,
+        view: crate::metal::Handle,
+        (w, h): (u32, u32),
+        folder: &std::path::Path,
+        name: &str,
+        stencil: bool,
+        patch_origin: Option<[u32; 2]>,
+    ) {
         use crate::metal::{TextureArgs, texture::kind};
         let (format, bytes, mode) = if stencil { (mtl::R8_UINT, 1, 5) } else { (mtl::R32_UINT, 4, 3) };
-        let row = (u64::from(w) * bytes).next_multiple_of(256);
-        let len = row * u64::from(h);
-        if len > 8 << 20 {
+        let ([x, y], [width, height]) = patch_origin.map_or(([0; 2], [w, h]), |origin| (origin, [32; 2]));
+        let row = (u64::from(width) * bytes).next_multiple_of(256);
+        let len = row * u64::from(height);
+        if x.saturating_add(width) > w || y.saturating_add(height) > h || len > 8 << 20 {
             return;
         }
         let Some(metal) = crate::metal::metal() else { return };
@@ -3236,11 +3336,11 @@ impl Recording {
         self.current.stream.barrier();
         self.current.stream.sync_depth(mode, view, mirror.handle, w, h);
         self.current.stream.barrier();
-        self.current.stream.download(mirror.handle, 0, 0, [0; 3], [w, h, 1], buffer.handle, 0, row, len);
+        self.current.stream.download(mirror.handle, 0, 0, [x, y, 0], [width, height, 1], buffer.handle, 0, row, len);
         self.current.stream.barrier();
         self.current.target_dumps.push(TargetDump {
             buffer, len: len as usize,
-            path: folder.join(format!("{name}-w{w}-h{h}-f{format}-row{row}.bin")),
+            path: folder.join(format!("{name}-w{width}-h{height}-f{format}-row{row}.bin")),
             saved: AtomicBool::new(false), _texture: Some(texture),
         });
     }

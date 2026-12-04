@@ -479,6 +479,18 @@ The 104-second replay `diner-scene-patches-archive-set-20261204-052046-612426` c
 
 The replay kept Rosetta 2, both freeze guards, warmed shaders, and the opt-in SSD archive cache. It sampled 1066×600 scene textures and logged the 1280×720 input to 1920×1080 spatial MetalFX. It reached frame 1917 without a reported GPU error. Probe captures and analysis logs remain in the ignored diagnostics directory.
 
+##### Final Gather tile coverage
+
+Add `VICTORY_METAL_SCENE_PATCH_GATHER=1` to capture each Gather's indirect record, tile list, input depth and output patch before and after dispatch. The first Gather also samples 16 rows from the slot 0 dword 632 radiance atlas. The 104-second replay `diner-scene-patches-archive-set-20261204-052755-678250` recorded 232 complete pairs with zero Metal errors. Each pair covered all 2,546 scene tiles exactly once. All 232,736 changed pixels across the two dispatches were inside their assigned tiles.
+
+At frame 1635, the second Gather received all six tabletop tiles. It changed all 957 previously lit pixels in the patch to zero. The other 67 pixels were already zero. The later tiled-lighting depth was positive in the entire patch. Earlier frames with the same six tiles assigned to the second Gather produced nonzero indirect light. The mean measured radiance atlas luminance fell from 2.21 to 2.00 across frames 1634–1635, and more than 12,000 sampled atlas texels still contained radiance in the affected frame. That sample measures atlas population across the frame. The rays that fed those particular tabletop pixels have yet to be matched to their atlas coordinates.
+
+Both Gather variants branch on an exact zero read from slot 0 dword 688. They can clear dword 112 at this early branch. Other branches compute and store diffuse lighting later. The first lighting calculation uses other sources before the slot 0 dword 632 radiance reads.
+
+A second 104-second replay, `diner-scene-patches-archive-set-20261204-053257-340296`, added readbacks of the actual Gather depth texture immediately before each dispatch. Across 628 matched dispatches, 8,002 pixels became zero while their input depth was positive. At frame 1614 all 956 pixels cleared by the first Gather had depth from 0.02437 to 0.02476 within the patch. Zero-depth clears also occurred elsewhere in the run. The depth readbacks use the existing native depth conversion with a 32×32 download. This replay used the same Rosetta 2 and MetalFX profile and both freeze guards, and reported zero Metal errors.
+
+The second shader has a separate clear at instruction `0x3690`. The preceding lane mask can reject pixels after loading slot 0 dword 448 at `pixel >> 4`, with the tested `0x2c` constant selecting the diffuse or alternate output. Capture that small tile texture and its producer at the same frames. If a cleared pixel has an accepted tile, distinguish the zero written by the lighting calculation from the explicit late clear. The current probes do not change lighting and all readbacks stay outside Git.
+
 ### Scene transitions and individual frame timing
 
 The opening is ready only when the diner entrance, phone close-up, prison title, and later camera changes each show the scene's characters, props, room and lighting on their first visible frames. Record the visual transition and the frame gaps together. A scene that fills in several seconds later still has a loading defect.

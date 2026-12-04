@@ -1271,7 +1271,7 @@ impl Recording {
         let Some(folder) = post_folder() else { return };
         let Some(Root::Table(table)) = self.roots[1].get(usize::from(slot)) else { return };
         let Some(view) = crate::descriptor::view(table + u64::from(offset) * 4) else { return };
-        let Some((address, bytes)) = crate::descriptor::host::buffer_range(&view) else { return };
+        let Some((address, bytes, stride)) = crate::descriptor::host::view_layout(&view) else { return };
         let cap = match (stage, slot, offset) {
             // Ray indices can point anywhere in the direction table. Keep
             // both complete in the requested frame so the records can be joined.
@@ -1282,7 +1282,7 @@ impl Recording {
         let len = bytes.min(cap);
         let path = folder.join(format!("buffer-{stage}-slot{slot}-dword{offset}-frame{frame}.bin"));
         if self.probe_buffer_snapshot(address, len, path) {
-            tracing::info!(frame, stage, slot, offset, address, bytes, "metal light probe buffer");
+            tracing::info!(frame, stage, slot, offset, address, bytes, stride, "metal light probe buffer");
         }
     }
 
@@ -1519,6 +1519,8 @@ impl Recording {
             self.probe_gather_scene_inputs(frame, stage);
             if stage == "gather-0-inputs" {
                 self.probe_gather_radiance(frame);
+            } else {
+                self.probe_light_buffer(frame, stage, (0, 264));
             }
         }
         self.probe_packed_clothing_cull_records(pipeline, "before", None);
@@ -1596,7 +1598,12 @@ impl Recording {
         if let Some(folder) = post_folder()
             && let Some(&Root::Table(table)) = self.roots[1].first()
         {
-            for (word, offset, len, name) in [(984, 0x9d8, 8, "tile-flags"), (184, 4, 4, "light-scale")] {
+            for (word, offset, len, name) in [
+                (984, 0x9d8, 8, "tile-flags"),
+                (184, 4, 4, "light-scale"),
+                (184, 0, 4, "radiance-scale"),
+                (224, 0x7e0, 12, "lighting-constant"),
+            ] {
                 let Some(view) = crate::descriptor::view(table + word * 4) else { continue };
                 let range = match *view {
                     crate::descriptor::View::Constant(address, size) => Some((address, u64::from(size))),

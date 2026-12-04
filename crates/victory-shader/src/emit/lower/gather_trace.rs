@@ -1,0 +1,181 @@
+//! Final Gather diagnostics for the native Metal compute trace.
+
+use super::super::GatherStoreTrace;
+use super::{Bin, Fields, Inst, Lower, Operand, Reg, V, Val, pred};
+
+impl Lower<'_> {
+    pub(super) fn trace_gather_store(&mut self, trace: GatherStoreTrace, inst: &Inst, [x, y]: [V; 2], rgb: [V; 3]) {
+        use GatherStoreTrace::{First, Second};
+        let origin = match trace {
+            First(origin) | Second(origin) => origin,
+        };
+        let [r, g, b] = rgb.map(|v| self.as_int(v));
+        let Some(selected) = self.gather_trace_pixels(origin, [x, y]) else { return };
+        self.trace_shadow_checkpoint_words(inst, [x, y, r, g, b], Some(selected));
+        if matches!(trace, Second(_)) && inst.machine.offset == 0x2bcc {
+            self.trace_gather_lighting_inputs([x, y], selected);
+        }
+    }
+
+    fn gather_trace_pixels(&mut self, origin: [u32; 2], [x, y]: [V; 2]) -> Option<V> {
+        let [ox, oy] = origin.map(|v| self.s.m.i32(v));
+        let limit = self.s.m.i32(32);
+        let Val::I32(group) = self.compute_id("groupId.i32", 94, 0) else { return None };
+        let zero = self.s.m.i32(0);
+        let c = self.cur;
+        let dx = self.s.m.bin(c, Bin::Sub, x, ox);
+        let dy = self.s.m.bin(c, Bin::Sub, y, oy);
+        let in_x = self.s.m.cmp(c, pred::IULT, dx, limit);
+        let in_y = self.s.m.cmp(c, pred::IULT, dy, limit);
+        let inside = self.s.m.bin(c, Bin::And, in_x, in_y);
+        let first = self.s.m.cmp(c, pred::EQ, group, zero);
+        Some(self.s.m.bin(c, Bin::Or, inside, first))
+    }
+
+    fn trace_gather_lighting_inputs(&mut self, [x, y]: [V; 2], selected: V) {
+        // These values dominate the packed store. Read their SSA values here
+        // so the coordinates and light samples come from the same active lane.
+        let checkpoints = [
+            (0x2b18, [(0x2b18, 21), (0x2b1c, 39), (0x2b20, 40)]), // accumulated light
+            (0x2b1c, [(0x2b18, 16), (0x2b1c, 17), (0x2b20, 18)]), // material factors
+            (0x2b2c, [(0x2b2c, 3), (0x2b30, 12), (0x2b34, 13)]), // weighted light
+            (0x2b3c, [(0x2b3c, 15), (0x2b48, 16), (0x2b54, 17)]), // scaled light before packing
+        ];
+        let tag = self.s.m.i32(u32::MAX);
+        for (site, operands) in checkpoints {
+            let words = operands.map(|(offset, reg)| {
+                let value = self.x.p.blocks.iter().flat_map(|block| &block.insts)
+                    .find(|inst| inst.machine.offset == offset)?.read(Reg::V(reg))?;
+                self.i32_of(value).ok()
+            });
+            if let [Some(r), Some(g), Some(b)] = words {
+                self.trace_shadow_words(site, tag, [x, y, r, g, b], Some(selected));
+            }
+        }
+    }
+
+    fn gather_trace_lane(&mut self, origin: [u32; 2], b: usize, i: usize) -> Option<([V; 2], V)> {
+        let store = self.x.p.blocks.iter().flat_map(|block| &block.insts)
+            .find(|inst| inst.machine.offset == 0x2bcc)?;
+        // The final store keeps the scene coordinates assigned before these branches.
+        let [x, y] = [store.read(Reg::V(0))?, store.read(Reg::V(1))?];
+        let (x, y) = (self.i32_of(x).ok()?, self.i32_of(y).ok()?);
+        let selected = self.gather_trace_pixels(origin, [x, y])?;
+        let guard = self.guard(b, i).ok()?;
+        let active = guard.map_or(selected, |guard| self.s.m.bin(self.cur, Bin::And, selected, guard));
+        Some(([x, y], active))
+    }
+
+    pub(super) fn trace_gather_base(&mut self, origin: [u32; 2], inst: &Inst, b: usize, i: usize) {
+        let offset = inst.machine.offset;
+        let Some(([x, y], active)) = self.gather_trace_lane(origin, b, i) else { return };
+        let program = self.x.p;
+        let find = |offset| program.blocks[b].insts.iter().find(|inst| inst.machine.offset == offset);
+        let sites = [offset - 8, offset - 4, offset];
+        let inputs = match offset {
+            0x2578 => [39, 40, 41],
+            0x26c8 => [21, 39, 40],
+            0x2948 => [22, 20, 19],
+            _ => return,
+        };
+        let Some(scale) = find(sites[0]).and_then(|op| op.read(Reg::S(2)))
+            .and_then(|value| self.i32_of(value).ok()) else { return };
+        for (site, regs, after) in [(sites[0], inputs, false), (sites[2], [21, 39, 40], true)] {
+            let words = std::array::from_fn(|channel| {
+                let op = find(sites[channel])?;
+                let reg = Reg::V(regs[channel]);
+                let value = if after { op.write(reg) } else { op.read(reg) }?;
+                self.i32_of(value).ok()
+            });
+            if let [Some(r), Some(g), Some(b)] = words {
+                self.trace_shadow_words(site, scale, [x, y, r, g, b], Some(active));
+            }
+        }
+    }
+
+    pub(super) fn trace_gather_contribution(&mut self, origin: [u32; 2], inst: &Inst, b: usize, i: usize) {
+        let offset = inst.machine.offset;
+        let program = self.x.p;
+        let find = |offset| program.blocks.iter().flat_map(|block| &block.insts)
+            .find(|inst| inst.machine.offset == offset);
+        let Some(([x, y], active)) = self.gather_trace_lane(origin, b, i) else { return };
+        if offset == 0x2a48 {
+            let sample = [41, 42, 43].map(|reg| self.i32_of(inst.write(Reg::V(reg))?).ok());
+            if let [Some(r), Some(g), Some(b)] = sample {
+                self.trace_shadow_checkpoint_words(inst, [x, y, r, g, b], Some(active));
+            }
+            return;
+        }
+
+        let (term, weight) = if offset == 0x29ac {
+            ([Reg::S(16), Reg::S(17), Reg::S(18)], Reg::V(22))
+        } else {
+            ([Reg::V(19), Reg::V(22), Reg::V(3)], Reg::V(20))
+        };
+        let sites = [offset - 8, offset - 4, offset];
+        let rgb = [Reg::V(21), Reg::V(39), Reg::V(40)];
+        let first = find(sites[0]);
+        let Some(weight) = first.and_then(|inst| inst.read(weight)).and_then(|value| self.i32_of(value).ok()) else { return };
+        let tag = self.s.m.i32(u32::MAX);
+        for (site, regs, after, tag) in [(sites[0], rgb, false, tag), (sites[1], term, false, weight), (sites[2], rgb, true, tag)] {
+            let words = std::array::from_fn(|channel| {
+                let inst = find(sites[channel])?;
+                let value = if after { inst.write(regs[channel]) } else { inst.read(regs[channel]) }?;
+                self.i32_of(value).ok()
+            });
+            if let [Some(r), Some(g), Some(b)] = words {
+                self.trace_shadow_words(site, tag, [x, y, r, g, b], Some(active));
+            }
+        }
+    }
+
+    pub(super) fn trace_gather_probe(&mut self, origin: [u32; 2], inst: &Inst, b: usize, i: usize) {
+        let Some(([x, y], active)) = self.gather_trace_lane(origin, b, i) else { return };
+        let offset = inst.machine.offset;
+        if offset == 0x26a0 {
+            let program = self.x.p;
+            let operands = [(0x2698, 21), (0x269c, 39), (0x26a0, 40)];
+            let words = operands.map(|(offset, reg)| {
+                let value = program.blocks[b].insts.iter().find(|op| op.machine.offset == offset)?
+                    .read(Reg::V(reg))?;
+                self.i32_of(value).ok()
+            });
+            if let [Some(r), Some(g), Some(b)] = words {
+                self.trace_shadow_checkpoint_words(inst, [x, y, r, g, b], Some(active));
+            }
+            // Preserve each basis value from its first use, before the
+            // projection reuses its registers for the accumulated RGB.
+            let basis = [
+                [(0x25b4, 47), (0x25cc, 44), (0x25d4, 21)],
+                [(0x25f8, 39), (0x2618, 42), (0x263c, 45)],
+                [(0x2630, 41), (0x265c, 40), (0x2680, 43)],
+            ];
+            let tag = self.s.m.i32(u32::MAX);
+            for (group, operands) in basis.into_iter().enumerate() {
+                let words = operands.map(|(offset, reg)| {
+                    let value = program.blocks[b].insts.iter().find(|op| op.machine.offset == offset)?
+                        .read(Reg::V(reg))?;
+                    self.i32_of(value).ok()
+                });
+                if let [Some(a), Some(b), Some(c)] = words {
+                    self.trace_shadow_words(offset + 1 + group, tag, [x, y, a, b, c], Some(active));
+                }
+            }
+            return;
+        }
+
+        let Some(index) = inst.read(Reg::V(33)).and_then(|value| self.i32_of(value).ok()) else { return };
+        let Fields::Buffer { data: Some(Operand::Vector { reg, dwords }), .. } = inst.fields else { return };
+        let zero = self.s.m.i32(0);
+        let mut words = [zero; 4];
+        for (r, slot) in (reg..).zip(words.iter_mut()).take(usize::from(dwords)) {
+            let Some(word) = inst.write(Reg::V(r)).and_then(|value| self.i32_of(value).ok()) else { return };
+            *slot = word;
+        }
+        let [a, b, c, d] = words;
+        self.trace_shadow_words(offset, index, [x, y, a, b, c], Some(active));
+        if dwords == 4 {
+            self.trace_shadow_words(offset | 0x8000_0000, index, [x, y, d, zero, zero], Some(active));
+        }
+    }
+}

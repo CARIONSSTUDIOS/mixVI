@@ -501,7 +501,7 @@ The 104-second `diner-scene-patches-archive-set-20261204-054348-502216` replay c
 
 ##### Final Gather shader store trace
 
-Add `VICTORY_METAL_SCENE_PATCH_GATHER_STORES=1` to the existing Gather frame-series switches. The two traced compute variants keep separate cache keys by shader variant and patch origin. The store trace records the instruction site, pixel coordinates and the first three data words. It also records a dispatch marker and samples the first group independently of the requested patch. Each variant uses a bounded shared buffer with room for 6,144 records. The switch requires a diagnostics build.
+Add `VICTORY_METAL_SCENE_PATCH_GATHER_STORES=1` to the existing Gather frame-series switches. The two traced compute variants keep separate cache keys by shader variant and patch origin. The store trace records the instruction site, pixel coordinates and the first three data words. It also records a dispatch marker and samples the first group independently of the requested patch. Each variant uses a bounded shared buffer with room for 32,768 records. The switch requires a diagnostics build.
 
 The first trace build opened a fresh shader-cache directory and hit a title startup page fault. A retry exposed a separate trace compiler panic when the probe asked the wave32 Gather shader for a relabelled wave64 thread ID. The trace now uses the lane index and falls back to the original pipeline if the diagnostic variant fails to build.
 
@@ -517,9 +517,27 @@ The 145-second replay `diner-scene-patches-archive-set-20261204-061433-888801` u
 
 The second Gather's trace now joins the accumulated RGB, material factors, weighted RGB and scaled RGB with the actual packed store. The capture checked the view scale against the GPU buffer at slot 0 dword 184, byte 4. All 166,784 complete pixel traces matched the corresponding packed output. Of 5,534 positive-depth drops to zero, 4,245 had exactly zero accumulated RGB and 1,289 had positive scaled values below half the smallest RGB9E5 step. Both multiplications matched their inputs for all 5,534 drops. Among 1,546 samples with stable depth and base color across neighboring frames, 1,475 already had zero accumulated RGB. The replay preserved both freeze guards and 1080p MetalFX under Rosetta 2 with zero Metal errors.
 
-Compare the accumulator before and after the additions at `0x29a4`–`0x29ac` and `0x2b04`–`0x2b0c`. The first term uses a float triplet from slot 0 dword 224, byte `0x7e0`, and a per-pixel weight. The later term depends on the slot 0 dword 736 BC6H sample at `0x2a48`. Take the contribution and weight from each path on both lit and dark lanes. These measurements put the loss upstream of material weighting and output packing in the sampled pixels.
+##### Final Gather contribution paths
+
+The 145-second replay `diner-scene-patches-archive-set-20261204-062105-732715` traced both additions at `0x29a4`–`0x29ac` and `0x2b04`–`0x2b0c`. It recorded 195,808 matching positive-depth pixels across 357 second-Gather dispatches. Both paths ran for all matched pixels and produced zero additions, including 185,064 lit pixels and 9,395 drops to zero. The triplet at slot 0 dword 224, byte `0x7e0`, was zero in all GPU captures. Every measured BC6H sample at slot 0 dword 736 was populated. The later arithmetic still produced a zero contribution from that sample on both lit and dark lanes. The lost light was already missing before either addition.
+
+The prior paths at `0x2570`–`0x2578` and `0x26c0`–`0x26c8` multiply the base RGB by slot 0 dword 184 at byte zero. A third path adds another scaled contribution at `0x2940`–`0x2948`. The diagnostics now capture the input, scale and output of each of those paths in the active lanes.
+
+##### Final Gather probe selection and projection
+
+The 145-second replay `diner-scene-patches-archive-set-20261204-062532-520083` captured 5,125 drops in the two base RGB paths. The GPU scale agreed with its buffer and multiplication for all 5,125. The input to the multiplier was zero in 2,033 of 2,219 drops on `0x2570` and in 2,888 of 2,906 on `0x26c0`. Both paths get coefficients from slot 0 dword 264. The first combines multiple probe records while the second projects one selected record. The replay reported zero Metal errors.
+
+The 145-second replay `diner-scene-patches-archive-set-20261204-062943-564261` captured the second path's probe index, all 56 record bytes and the signed RGB before the clamp. Of 1,764 drops to zero, 306 used zero coefficients, 1,116 used populated coefficients and produced no positive pre-clamp RGB, and 342 retained positive pre-clamp RGB. All 1,762 dropped samples covered by the independent buffer copy matched the shader's coefficient words. There were 246 stable-geometry pixel pairs where the prior frame was lit on the same path. All 246 used different coefficients. The numerical index also changed in 230 pairs. The runtime alternated between two buffer addresses, so an equal index alone does not establish equal probe identity. This replay reported zero Metal errors.
+
+The single-probe output uses a 56-byte record with 27 half-precision coefficients. The live trace retains the nine projection basis values from their first uses. The 145-second replay `diner-scene-patches-archive-set-20261204-063345-644849` compared the traced RGB against an offline CPU evaluation of the three ordered FMA chains. All 46,000 samples matched exactly, including 2,414 drops and 829 drops on stable geometry. The run preserved both freeze guards and reported zero Metal errors under Rosetta 2 and 1080p MetalFX.
+
+Across 351 adjacent-frame pairs with stable geometry and different projection signs, swapping the previous coefficients into the current calculation restored positive light in 273 pairs. Swapping the previous basis alone restored it in 158. Coefficient changes alone explain 173 of the sign changes, and basis changes alone explain 58. Either swap restored positive light in 100 pairs. Both single swaps stayed dark in the remaining 20. These are offline comparisons of existing inputs. The game replay used its own original inputs.
+
+The last probe index decision is at `0x1f0c`. Follow the candidate records from slot 0 dword 280 at `0x12c4`, `0x167c` and `0x19f4`, along with their scores and the surface inputs that build the basis. Join candidates by their data across buffer swaps so reused numerical indices do not obscure the comparison.
 
 The warm comparisons used a temporary diagnostic build which preserved both inputs to the verified `0f4492b6aa8c2022` cache fingerprint for the regular shaders. The trace variants still received separate keys. The benchmark override was removed from the source after building. For a normal build, warm the resulting fingerprint using the existing prebuild workflow. All game captures stay outside Git.
+
+After moving the new trace hooks into their own module, the Windows x86-64 diagnostics release build succeeded. The host workspace passed 1,183 tests with 30 ignored, and the repository asset policy passed.
 
 ### Scene transitions and individual frame timing
 

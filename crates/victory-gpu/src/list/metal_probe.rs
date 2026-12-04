@@ -22,6 +22,7 @@ const SKIN_ATLAS: (u8, u32) = (0, 968);
 const ATLAS_SHAPES: [[u32; 3]; 2] = [[6384, 75, 1], [7680, 90, 1]];
 const TILE_LIST_SHAPES: [[u32; 3]; 2] = [[134, 75, 13], [160, 90, 13]];
 const SCREEN_PROBE_RESOLVE: &str = "34fb51b8a0312e82";
+const INDIRECT_BILATERAL_BLUR: &str = "dce085c07b9414b6";
 const ACTIVATE_PROBES: &str = "b538852f58c99307";
 const ACTIVATE_RAYS: &str = "39f0e9aeb156a61c";
 const FILTER_PROBE_RADIANCE: &str = "8cb27ccf2d50c606";
@@ -2066,6 +2067,12 @@ impl Recording {
         let frame = crate::frame::current();
         let Some(series) = scene_patch_producers(frame) else { return };
         let Some((shader, _)) = pipeline.stages.first() else { return };
+        static TRACE_BLUR_INPUTS: OnceLock<bool> = OnceLock::new();
+        if before && shader.hash == INDIRECT_BILATERAL_BLUR
+            && *TRACE_BLUR_INPUTS.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_BLUR_INPUTS"))
+        {
+            self.probe_indirect_blur_inputs(frame, series.origin);
+        }
         static TRACE_456: OnceLock<bool> = OnceLock::new();
         let extra: &[(u32, &str)] = if *TRACE_456.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_INDIRECT_456")) {
             // Each pair can point at the same backing. Keep both bindings
@@ -2077,8 +2084,8 @@ impl Recording {
                 ("71883e40620a567a", false) => &[(128, "indirect-456-71883e40-after"), (144, "indirect-456-71883e40-after")],
                 ("6fad2980c2774c90", true) => &[(40, "indirect-456-6fad2980-before"), (48, "indirect-456-6fad2980-before")],
                 ("6fad2980c2774c90", false) => &[(40, "indirect-456-6fad2980-after"), (48, "indirect-456-6fad2980-after")],
-                ("dce085c07b9414b6", true) => &[(40, "indirect-456-dce085c0-before"), (48, "indirect-456-dce085c0-before")],
-                ("dce085c07b9414b6", false) => &[(40, "indirect-456-dce085c0-after"), (48, "indirect-456-dce085c0-after")],
+                (INDIRECT_BILATERAL_BLUR, true) => &[(40, "indirect-456-dce085c0-before"), (48, "indirect-456-dce085c0-before")],
+                (INDIRECT_BILATERAL_BLUR, false) => &[(40, "indirect-456-dce085c0-after"), (48, "indirect-456-dce085c0-after")],
                 _ => &[],
             }
         } else {
@@ -2127,6 +2134,43 @@ impl Recording {
             tracing::info!(frame, word, stage, sequence, ?origin, w, h,
                 handle = texture.handle, memory = texture.memory, "metal scene patch indirect-light producer");
             self.probe_scene_patch(frame, &format!("{stage}-{sequence}"), texture, 0, origin);
+        }
+    }
+
+    fn probe_indirect_blur_inputs(&mut self, frame: u64, origin: [u32; 2]) {
+        use crate::metal::texture::kind;
+        let stage = "indirect-blur-input";
+        let Some(folder) = post_folder() else { return };
+        self.probe_light_buffer(frame, stage, (1, 0));
+        self.probe_light_buffer(frame, stage, (0, 176));
+        self.probe_post_constants(frame, stage, 1, (0, 1032));
+        self.probe_post_constants(frame, "indirect-blur-global", 1, (0, 224));
+        for (slot, word) in [(0, 688), (1, 8), (1, 16), (1, 24), (1, 32)] {
+            let Some((resource, desc)) = self.probe_srv_record(1, (slot, word)) else { continue };
+            let (format, level) = desc.map_or((0, 0), |d| (d[0], d[4]));
+            let Some(texture) = crate::metal::texture::texture_as(resource, format) else { continue };
+            if texture.kind != kind::TWO || texture.samples != 1 || level >= texture.mips {
+                continue;
+            }
+            let [w, h] = [texture.width, texture.height].map(|n| (n >> level).max(1));
+            let view_format = crate::metal::format::pixel(crate::resource::pc_format(format));
+            tracing::info!(frame, word, level, w, h, format = texture.format, handle = texture.handle,
+                memory = texture.memory, slot, view_format, ?desc, "metal indirect blur input");
+            let name = format!("{stage}-d{word}");
+            if [w, h] == [1, 1] {
+                self.probe_post_image(frame, stage, &format!("d{word}"), texture, level);
+                continue;
+            }
+            let Some(at) = scene_patch_origin([w, h], origin) else { continue };
+            if texture.format == mtl::DEPTH32_FLOAT_STENCIL8 && view_format == mtl::X32_STENCIL8 {
+                let Some(view) = texture.view((view_format, kind::TWO, level, 1, 0, 1, 0)) else { continue };
+                let name = format!("scene-patch-{name}-stencil-frame{frame}");
+                self.probe_depth_view_region(texture, view.handle, (w, h), folder, &name, true, Some(at));
+            } else if !crate::metal::format::has_depth(texture.format)
+                && let Some((1..=8, 1)) = crate::resource::element(texture.console_format)
+            {
+                self.probe_scene_patch(frame, &name, texture, level, at);
+            }
         }
     }
 

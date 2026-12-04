@@ -1620,6 +1620,12 @@ A follow-up waited until the device's allocation came within 256 MiB of its reco
 
 Two subsequent 165-second runs tested limiting the residency sweep's wrap scan to handles that were still eviction candidates. Both used the measured root-view cleanup. The longest measured scan dropped from 30.88 to 20.71 ms. The largest logged gameplay gap increased from 632 to 1,012 ms, and the diner and prison ran slower in the trial. Both runs recorded zero GPU errors. The scan experiment was removed. Local tags end in `222826-053041-pppc-control-storage-10-story-baseline-low-mip-pool-on-slow-read-cache-span-creations-budget-wrap-scan-off-root-trim-on` and `223115-742027-pppc-control-storage-10-story-baseline-low-mip-pool-on-slow-read-cache-span-creations-budget-wrap-scan-on-root-trim-on`.
 
+### Direct Metal span allocation sites
+
+`VICTORY_METAL_TRACE_SPAN_CREATIONS=1` now reports cumulative requested and allocated bytes and the largest creation at each source location. The bytes count new native contiguous Metal buffer views over unified memory. They can include repeated allocations across frames and cannot be added to the peak working set. `VICTORY_METAL_TRACE_REAP_MS` also times the individual phases of the residency sweep.
+
+In the opening replay starting at `224712-410702`, descriptor buffer views accounted for 2,625 creations by about +418 seconds. They requested 1,014 MiB and allocated 1,929 MiB cumulatively. The texture and copy-list call sites together accounted for another 94 MiB. The longest measured release of retired objects took 520 ms, while the whole wrap-residency sweep took up to 666 ms. The replay used Rosetta 2 and native Metal at 1066×600 with MetalFX output at 1920×1080. These diagnostics leave the normal launcher settings untouched.
+
 ## Private GitHub checkpoint
 
 Use `main` in the private MIXVI repository when continuing on another machine. The first ViMac checkpoint is `c0d5cf1`. Historical `Local-development-commit` trailers map older checkpoints to their original source commits. Keep the title files, shader caches, captures, and run logs outside the checkout. Check incoming pull requests in the private MIXVI origin while working. Merge on `main` only when the change addresses a project issue and the relevant tests do not show a regression.

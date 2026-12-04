@@ -555,6 +555,7 @@ impl Recording {
         self.pass_vb_valid = 0;
     }
 
+    #[track_caller]
     fn translate_cached(&mut self, va: u64, len: u64) -> Option<crate::metal::memory::Place> {
         let caches = self.caches.get_or_insert_with(RecordingCaches::new);
         let stamp = caches.stamp;

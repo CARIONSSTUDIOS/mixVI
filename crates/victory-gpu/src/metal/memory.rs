@@ -156,6 +156,7 @@ fn find(map: &BTreeMap<usize, Wrap>, va: usize) -> Option<Place> {
 /// command submitted again (`stream::Stream::resolved`): its buffer, the
 /// offset in it, the GPU address, and its page-table id; memory no wrap
 /// holds, our scratch. Pins the wrap if called inside [`collecting`].
+#[track_caller]
 pub(crate) fn resolve(va: u64, len: u64) -> (super::Handle, u64, u64, u64, Option<u32>) {
     match translate(va, len) {
         Some(p) => (p.handle, p.offset, p.wrap_offset, p.gpu, p.id),
@@ -545,6 +546,30 @@ static DIRECT_SPANS: SpanCreations = SpanCreations::new();
 static RACED_SPAN_CREATIONS: SpanCreations = SpanCreations::new();
 static AVOIDED_SPAN_CREATIONS: SpanCreations = SpanCreations::new();
 
+#[derive(Default)]
+struct DirectSpanSizes {
+    count: u64,
+    requested: u64,
+    allocated: u64,
+    largest: u64,
+}
+
+static DIRECT_SPAN_SITES: Mutex<BTreeMap<&'static std::panic::Location<'static>, DirectSpanSizes>> = Mutex::new(BTreeMap::new());
+
+#[track_caller]
+fn note_direct_span(requested: usize, allocated: usize) {
+    if !trace_span_creations() {
+        return;
+    }
+    DIRECT_SPANS.note_created(allocated);
+    let mut sites = DIRECT_SPAN_SITES.lock().unwrap_or_else(|e| e.into_inner());
+    let sizes = sites.entry(std::panic::Location::caller()).or_default();
+    sizes.count += 1;
+    sizes.requested += requested as u64;
+    sizes.allocated += allocated as u64;
+    sizes.largest = sizes.largest.max(allocated as u64);
+}
+
 #[derive(Clone, Copy, Default)]
 struct CachedWrap {
     start: u64,
@@ -628,6 +653,7 @@ impl Drop for WrapCacheGuard {
 /// (else counted in [`crossings`], and the place in the first wrap given).
 /// When called inside [`collecting`], pins the returned wrap while holding
 /// `WRAPS`' read lock so a concurrent `unwrap` cannot bury it first.
+#[track_caller]
 pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
     translate_checked(va, len).map(|(p, _)| p)
 }
@@ -647,6 +673,7 @@ pub(crate) fn touch_shader_page(va: u64) -> Option<u32> {
 /// Like [`translate`], also reporting whether the returned `Place` is a single
 /// contiguous wrap (safe to range-cache for smaller sub-ranges while
 /// `move_epoch` is unchanged) rather than a multi-wrap span.
+#[track_caller]
 pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     if va == 0 {
         MISSES.fetch_add(1, Ordering::Relaxed);
@@ -762,6 +789,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
 /// A span holding `[va, va + len)`: one made already, else one made now
 /// over the run of adjacent wraps from the one holding `va` (`None` where a
 /// gap breaks the run, or Metal refuses it). Under `WRAPS`' lock (`map`).
+#[track_caller]
 fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
     let end = va.checked_add(len)?;
     let find_span = |spans: &BTreeMap<(usize, usize), Wrap>| -> Option<Place> {
@@ -948,7 +976,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
             SPAN_MAX.fetch_max(run_len as u64, Ordering::Relaxed);
             if wrap.owned {
                 super::budget::register_span(wrap.handle, run_len as u64, run_start as u64);
-                DIRECT_SPANS.note_created(run_len);
+                note_direct_span(len, run_len);
             }
             spans.insert((run_start, run_len), wrap);
             None
@@ -2135,6 +2163,17 @@ fn log_memory_breakdown() {
             direct_count, direct_mib, raced_count, raced_mib, avoided_count, avoided_mib,
             "metal span creations"
         );
+        let sites = DIRECT_SPAN_SITES.lock().unwrap_or_else(|e| e.into_inner());
+        for (site, sizes) in sites.iter() {
+            tracing::info!(
+                source = %site,
+                count = sizes.count,
+                requested_bytes = sizes.requested,
+                allocated_bytes = sizes.allocated,
+                largest_bytes = sizes.largest,
+                "metal direct span allocation site"
+            );
+        }
     }
 }
 
@@ -2184,7 +2223,7 @@ fn sweep(frame: u64, m: &super::Metal) {
     if settings.is_none() && !freed {
         return;
     }
-    let set = m.residency();
+    let set = trace_reap(frame, "initial residency snapshot", || m.residency());
     // Only run the expensive full-table `evict_idle` + residency scan when we
     // are actually approaching the device memory budget, the allocation cap,
     // or saw a residency refusal. Running `evict_idle` unconditionally every 2s
@@ -2215,7 +2254,7 @@ fn sweep(frame: u64, m: &super::Metal) {
         // reach. Windows used to be 4 MiB and kept for the run, which put all
         // 12.7 GB of the title's memory in the tables within seconds and left
         // the sweep below nothing to take out.
-        super::pages::age(frame, settings.idle);
+        trace_reap(frame, "page-table aging", || super::pages::age(frame, settings.idle));
     }
     let mut pinned: std::collections::HashSet<super::Handle> = {
         let state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2232,7 +2271,7 @@ fn sweep(frame: u64, m: &super::Metal) {
         // name it again, and the table says a shader can read it at any
         // moment.
         let idle = settings.idle.max(super::budget::MIN_AGE);
-        let (unnamed, bytes) = evict_idle(frame, m, idle, &pinned);
+        let (unnamed, bytes) = trace_reap(frame, "idle wrap eviction", || evict_idle(frame, m, idle, &pinned));
         if unnamed != 0 {
             tracing::debug!(
                 wraps = unnamed,
@@ -2246,7 +2285,9 @@ fn sweep(frame: u64, m: &super::Metal) {
         let trim_nonresident = *TRIM_SPANS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRIM_IDLE_SPANS"));
         let trim_roots = *TRIM_ROOT_SPANS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRIM_IDLE_ROOT_SPANS"));
         if trim_nonresident || trim_roots {
-            let (retired, bytes, roots) = trim_idle_spans(frame, idle, trim_nonresident, trim_roots);
+            let (retired, bytes, roots) = trace_reap(frame, "idle span retirement", || {
+                trim_idle_spans(frame, idle, trim_nonresident, trim_roots)
+            });
             if retired != 0 {
                 tracing::info!(retired, mib = bytes >> 20, roots, "metal retired cold span buffers");
             }
@@ -2274,7 +2315,7 @@ fn sweep(frame: u64, m: &super::Metal) {
     }
     candidates.retain(|c| !named.contains(&c.handle));
     LAST_CANDIDATES.store(candidates.len() as u64, Ordering::Relaxed);
-    let set = m.residency();
+    let set = trace_reap(frame, "residency snapshot after maintenance", || m.residency());
     if let Some(settings) = settings {
         // The budget is the device's own count, not the set's: what the
         // device has allocated, of which the wraps are only the part this
@@ -2318,7 +2359,7 @@ fn sweep(frame: u64, m: &super::Metal) {
     if chosen.is_empty() {
         return;
     }
-    m.residents(&chosen, false);
+    trace_reap(frame, "budget eviction commit", || m.residents(&chosen, false));
     let (count, bytes) = super::budget::taken(&chosen);
     if count != 0 {
         tracing::debug!(

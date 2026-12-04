@@ -2739,6 +2739,8 @@ fn make_with_mip_policy(
         super::TEX_FLAG_ALIAS_POOL
     } else if target {
         super::TEX_FLAG_RT_POOL
+    } else if first_mip != 0 && low_mip_pool() {
+        super::bridge::TEX_FLAG_LOW_MIP_POOL
     } else {
         0
     };
@@ -2756,7 +2758,8 @@ fn make_with_mip_policy(
         storage: 2,
         // Pool selection: dedicated allocation for evictable sampled copies,
         // `alias_rt_heaps` for overlapping transient targets, `rt_heaps` for
-        // all other targets (including UAV-only targets), `tex_heaps` for copies.
+        // all other targets (including UAV-only targets), and sampled-copy
+        // heaps that can group reduced-mip copies by their expected lifetime.
         exclusive: pool_flags,
         ..Default::default()
     });
@@ -2835,6 +2838,17 @@ fn make_with_mip_policy(
         false_dirty_streak: AtomicU8::new(0),
         next_dirty_check: AtomicU64::new(0),
         linear_parent: 0,
+    })
+}
+
+fn low_mip_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = crate::switch::on("VICTORY_METAL_LOW_MIP_POOL");
+        if enabled {
+            tracing::info!("metal textures: reduced-mip sampled copies use separate heaps");
+        }
+        enabled
     })
 }
 
@@ -4475,6 +4489,57 @@ impl MetalTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_mip_heap_retires_without_disturbing_a_full_copy() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED low_mip_heap_retires_without_disturbing_a_full_copy: no Metal bridge");
+            return;
+        };
+        const SIDE: u32 = 64;
+        const ROW: u64 = SIDE as u64 * 4;
+        const BYTES: u64 = ROW * SIDE as u64;
+        let make = |pool| m.texture(TextureArgs {
+            kind: kind::TWO, format: mtl::RGBA8_UNORM, width: SIDE.into(), height: SIDE.into(),
+            usage: 1, storage: 2, exclusive: pool, ..Default::default()
+        }).expect("private sampled texture");
+        let full = make(0);
+        let before = m.residency();
+        let low = make(super::super::bridge::TEX_FLAG_LOW_MIP_POOL);
+        let after = m.residency();
+        assert_eq!(after.heaps, before.heaps + 1, "the copies use separate heaps");
+        assert!(after.copy_heap_bytes > before.copy_heap_bytes);
+        let buffer = m.new_buffer((3 * BYTES) as usize).unwrap();
+        // SAFETY: this test owns the shared buffer and has not submitted any GPU work.
+        unsafe { (buffer.cpu as *mut u8).write_bytes(0x6d, BYTES as usize) };
+        let size = [SIDE, SIDE, 1];
+        let errors = m.errors();
+        let mut stream = Stream::default();
+        for texture in [full.handle, low.handle] {
+            stream.upload(buffer.handle, 0, ROW, BYTES, texture, 0, 0, [0; 3], size);
+        }
+        stream.barrier();
+        stream.download(low.handle, 0, 0, [0; 3], size, buffer.handle, BYTES, ROW, BYTES);
+        let serial = m.submit(&mut stream).unwrap();
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        m.release(low.handle);
+        let pruned = m.residency();
+        assert_eq!(pruned.heaps, before.heaps, "the empty reduced-mip heap was pruned");
+        assert_eq!(pruned.copy_heap_bytes, before.copy_heap_bytes);
+
+        let mut stream = Stream::default();
+        stream.download(full.handle, 0, 0, [0; 3], size, buffer.handle, 2 * BYTES, ROW, BYTES);
+        let serial = m.submit(&mut stream).unwrap();
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), errors);
+        // SAFETY: the GPU has completed both downloads into the shared buffer.
+        let pixels = unsafe {
+            std::slice::from_raw_parts((buffer.cpu + BYTES as usize) as *const u8, (2 * BYTES) as usize)
+        };
+        assert!(pixels.iter().all(|&byte| byte == 0x6d));
+        m.release(full.handle);
+        m.release(buffer.handle);
+    }
 
     #[test]
     fn upload_spans_merge_overlap_and_adjacency_without_reading_gaps() {

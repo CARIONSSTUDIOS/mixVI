@@ -4341,6 +4341,7 @@ static NTSTATUS wait_serial(void *p)
 // transient allocations never pin unrelated heaps and empty heaps reclaim
 // immediately. On <32 GB Macs, 32 MiB heaps cut unused slack in half.
 static NSMutableArray<id<MTLHeap>> *tex_heaps;
+static NSMutableArray<id<MTLHeap>> *low_mip_heaps;
 static NSMutableArray<id<MTLHeap>> *rt_heaps;
 static NSMutableArray<id<MTLHeap>> *alias_rt_heaps;
 static NSMutableArray<id<MTLHeap>> *buf_heaps;
@@ -4350,6 +4351,7 @@ static const NSUInteger TEX_HEAP_MAX_ALLOC = 64ull << 20;
 static const u64 TEX_FLAG_EXCLUSIVE = 1ull;
 static const u64 TEX_FLAG_RT_POOL = 2ull;
 static const u64 TEX_FLAG_ALIAS_POOL = 4ull;
+static const u64 TEX_FLAG_LOW_MIP_POOL = 8ull;
 
 static NSUInteger tex_heap_bytes(void)
 {
@@ -4391,6 +4393,7 @@ static void prune_empty_tex_heaps(void)
 {
     os_unfair_lock_lock(&tex_heap_lock);
     prune_heap_pool_locked(tex_heaps, 0);
+    prune_heap_pool_locked(low_mip_heaps, 0);
     prune_heap_pool_locked(rt_heaps, 0);
     prune_heap_pool_locked(alias_rt_heaps, 0);
     os_unfair_lock_unlock(&tex_heap_lock);
@@ -4419,11 +4422,13 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d, u64 flags)
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
     int is_alias = (flags & TEX_FLAG_ALIAS_POOL) != 0;
     int is_rt = !is_alias && (((flags & TEX_FLAG_RT_POOL) != 0) || ((d.usage & MTLTextureUsageRenderTarget) != 0));
+    int is_low_mip = !is_alias && !is_rt && (flags & TEX_FLAG_LOW_MIP_POOL) != 0;
     os_unfair_lock_lock(&tex_heap_lock);
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
     if (!alias_rt_heaps) alias_rt_heaps = [NSMutableArray new];
-    NSMutableArray<id<MTLHeap>> *pool = is_alias ? alias_rt_heaps : (is_rt ? rt_heaps : tex_heaps);
+    if (is_low_mip && !low_mip_heaps) low_mip_heaps = [NSMutableArray new];
+    NSMutableArray<id<MTLHeap>> *pool = is_alias ? alias_rt_heaps : (is_rt ? rt_heaps : (is_low_mip ? low_mip_heaps : tex_heaps));
     NSUInteger heap_bytes = is_alias ? alias_rt_heap_bytes() : (is_rt ? rt_heap_bytes() : tex_heap_bytes());
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
@@ -4459,7 +4464,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d, u64 flags)
 // MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries,
 // and `bytes` the allocation's size. `exclusive` is a pool flags bitmask:
 // bit 0 = dedicated allocation outside pooled heaps, bit 1 = RT/target pool,
-// bit 2 = aliasable transient RT pool.
+// bit 2 = aliasable transient RT pool, bit 3 = reduced-mip sampled-copy pool.
 struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, exclusive, ok, handle, resource_id, bytes; };
 
 static NTSTATUS make_texture(void *p)
@@ -4726,6 +4731,10 @@ static NTSTATUS resident_call(void *p)
         prune_empty_tex_heaps();
         os_unfair_lock_lock(&tex_heap_lock);
         heap_pool_bytes(tex_heaps, &copy_heap_bytes, &copy_heap_used);
+        u64 low_mip_bytes = 0, low_mip_used = 0;
+        heap_pool_bytes(low_mip_heaps, &low_mip_bytes, &low_mip_used);
+        copy_heap_bytes += low_mip_bytes;
+        copy_heap_used += low_mip_used;
         heap_pool_bytes(rt_heaps, &rt_heap_bytes_out, &rt_heap_used_out);
         heap_pool_bytes(alias_rt_heaps, &alias_rt_bytes, &alias_rt_used);
         os_unfair_lock_unlock(&tex_heap_lock);

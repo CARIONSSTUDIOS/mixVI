@@ -25,6 +25,7 @@ pub(crate) const ABI: u64 = 23;
 pub(crate) const TEX_FLAG_EXCLUSIVE: u64 = 1;
 pub(crate) const TEX_FLAG_RT_POOL: u64 = 2;
 pub(crate) const TEX_FLAG_ALIAS_POOL: u64 = 4;
+pub(crate) const TEX_FLAG_LOW_MIP_POOL: u64 = 8;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]

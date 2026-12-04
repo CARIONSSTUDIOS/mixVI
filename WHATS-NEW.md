@@ -14,6 +14,8 @@ Skipping below-budget texture scans removed the slow scan entries. The trial sti
 
 ViMac has an [open Radicle patch](https://radicle.network/nodes/iris.radicle.network/rad%3Az2eMdsThVmw85DvnRgcYn5fjEAfhR/patches/560fa8b48fff247765595507f62e8fb11c02a043) for MIXVI's opt-in pooled Metal heap residency fix and an upstream descriptor test repair. Both targeted tests passed on M4. Launcher defaults are unchanged.
 
+A native Metal trial gives reduced-mip texture copies their own heaps. One paired replay reached the prison with 443 MiB less peak Metal allocation and fewer long frame gaps. [Test results](CONTINUE-WITH-AI.md#reduced-mip-texture-heap-comparison)
+
 Per-draw color samples now pair with the indirect arguments and packed mesh inputs that produced them. During the reproduced shoulder failure, the upper back had 299 zero pre-skin positions in two frames. The adjacent garment piece kept valid positions. [Garment comparison](CONTINUE-WITH-AI.md#prison-hair-shoulders-and-late-interior)
 
 A Radicle shader trial improved Lucia's diner lighting at 600p with 1080p MetalFX. The prison replay still showed glare and missing parts of the cell. MacBox's acceleration-structure address fix is already covered by the active MIXVI switches. [Upstream lighting checks](CONTINUE-WITH-AI.md#4-dec-upstream-lighting-checks) · [Screenshots](docs/screenshots.md)

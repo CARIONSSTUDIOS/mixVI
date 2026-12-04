@@ -279,6 +279,29 @@ pub(super) struct TargetDump {
 enum DrawSample {
     CharacterRows(u32),
     ColorPatch { origin: [u32; 2], buffer: u64, sequence: u32 },
+    ScenePatch([u32; 2]),
+}
+
+struct ScenePatchSeries {
+    first: u64,
+    last: u64,
+    origin: [u32; 2],
+}
+
+fn scene_patch_series() -> Option<&'static ScenePatchSeries> {
+    static SERIES: OnceLock<Option<ScenePatchSeries>> = OnceLock::new();
+    SERIES.get_or_init(|| {
+        if !cfg!(feature = "diagnostics") {
+            return None;
+        }
+        let value = std::env::var("VICTORY_METAL_SCENE_PATCH_SERIES").ok()?;
+        let mut parts = value.split(',').map(str::trim);
+        let first: u64 = parts.next()?.parse().ok()?;
+        let last: u64 = parts.next()?.parse().ok()?;
+        let origin = [parts.next()?.parse().ok()?, parts.next()?.parse().ok()?];
+        (parts.next().is_none() && first > 0 && last.checked_sub(first)? < 512)
+            .then_some(ScenePatchSeries { first, last, origin })
+    }).as_ref()
 }
 
 pub(super) struct PostDraw {
@@ -1692,6 +1715,11 @@ impl Recording {
             .iter()
             .find(|(_, stage)| *stage == Visibility::Pixel)?;
         let frame = crate::frame::current();
+        if let Some(series) = scene_patch_series().filter(|s| (s.first..=s.last).contains(&frame))
+            && let Some(mark) = self.begin_scene_patch(frame, series.origin, &shader.hash)
+        {
+            return Some(mark);
+        }
         if trace_sun_writers(frame) {
             for slot in 0..self.colors.len() {
                 if let Some((_, texture, _, _, _)) = self.colors[slot].as_ref().and_then(|t| super::attachment(t, false))
@@ -2178,7 +2206,7 @@ impl Recording {
         let buffer = crate::metal::metal()?.new_buffer(len)?;
         let handle = buffer.handle;
         self.end_pass();
-        self.copy_color_patch(&target, origin, handle, 0);
+        self.copy_texture_patch(&target, 0, origin, handle, 0);
         let path = folder.join(format!("color-patch-{frame}-{sequence}-{pixel}-t{}-w{w}-h{h}.bin", target.handle));
         self.current.target_dumps.push(TargetDump {
             buffer, len, path, saved: AtomicBool::new(false), _texture: Some(target.clone()),
@@ -2189,10 +2217,78 @@ impl Recording {
         })
     }
 
-    fn copy_color_patch(&mut self, target: &MetalTexture, [x, y]: [u32; 2], buffer: u64, offset: u64) {
+    fn copy_texture_patch(&mut self, target: &MetalTexture, level: u32, [x, y]: [u32; 2], buffer: u64, offset: u64) {
         self.current.stream.barrier();
-        self.current.stream.download(target.handle, 0, 0, [x, y, 0], [32, 32, 1], buffer, offset, 256, 32 * 256);
+        self.current.stream.download(target.handle, level, 0, [x, y, 0], [32, 32, 1], buffer, offset, 256, 32 * 256);
         self.current.stream.barrier();
+    }
+
+    fn begin_scene_patch(&mut self, frame: u64, origin: [u32; 2], pixel: &str) -> Option<PostDraw> {
+        static LIGHTING: AtomicU64 = AtomicU64::new(0);
+        static COMPOSITE: AtomicU64 = AtomicU64::new(0);
+        let (stage, captured, format) = match pixel {
+            "677ea27c05f1a634" => ("lighting", &LIGHTING, mtl::RGBA16_FLOAT),
+            "7c649c422f6208e4" | "21da915f3071c7a5" | "6318f669e4f17d65" | "5970ee6dbc47ec61" =>
+                ("composite", &COMPOSITE, mtl::RGB10A2_UNORM),
+            _ => return None,
+        };
+        let (attachment, target, (w, h), 1, _) = super::attachment(self.colors.first()?.as_ref()?, false)? else {
+            return None;
+        };
+        if target.format != format || target.samples != 1 || attachment.slice != 0
+            || w < 512 || h < 256 || origin[0].checked_add(32)? > w || origin[1].checked_add(32)? > h
+            || captured.fetch_max(frame, Ordering::Relaxed) >= frame
+        {
+            return None;
+        }
+
+        self.end_pass();
+        if stage == "lighting"
+            && let Some((start, end, step, heap)) = self.heap_spans[0]
+            && let Some(&Root::Table(table)) = self.roots[0].first()
+        {
+            for (word, label, format) in [
+                (584, "base-color", mtl::RGBA8_UNORM_SRGB),
+                (992, "depth", mtl::R32_FLOAT),
+                (1168, "normal", mtl::RGBA8_UNORM),
+                (1264, "emissive", mtl::RGBA8_UNORM),
+                (808, "sun-mask", mtl::BGR5A1_UNORM),
+                (400, "indirect-400", mtl::R32_UINT),
+                (456, "indirect-456", mtl::R32_UINT),
+                (1008, "indirect-1008", mtl::R32_UINT),
+            ] {
+                let address = table + u64::from(word) * 4;
+                if (start..end).contains(&address)
+                    && let Some(input) = heap.tex_at(((address - start) / step) as u32)
+                    && input.format == format
+                    && let Some((_, desc)) = self.probe_srv_record(0, (0, word))
+                {
+                    self.probe_scene_patch(frame, label, input, desc.map_or(0, |d| d[4]), origin);
+                }
+            }
+        }
+        Some(PostDraw {
+            sample: Some(DrawSample::ScenePatch(origin)),
+            frame,
+            stage,
+            target,
+            level: u32::from(attachment.level),
+        })
+    }
+
+    fn probe_scene_patch(&mut self, frame: u64, stage: &str, texture: Arc<MetalTexture>, level: u32, origin: [u32; 2]) {
+        if level >= texture.mips || texture.samples != 1 || texture.kind != crate::metal::texture::kind::TWO
+            || origin[0].saturating_add(32) > (texture.width >> level).max(1)
+            || origin[1].saturating_add(32) > (texture.height >> level).max(1)
+        {
+            return;
+        }
+        let Some(folder) = post_folder() else { return };
+        let len = 32 * 256;
+        let Some(buffer) = crate::metal::metal().and_then(|m| m.new_buffer(len)) else { return };
+        self.copy_texture_patch(&texture, level, origin, buffer.handle, 0);
+        let path = folder.join(format!("scene-patch-{stage}-frame{frame}-f{}.bin", texture.format));
+        self.current.target_dumps.push(TargetDump { buffer, len, path, saved: AtomicBool::new(false), _texture: Some(texture) });
     }
 
     /// Sample a character's color writes across the image without retaining a full target per draw.
@@ -2225,8 +2321,12 @@ impl Recording {
                 return;
             }
             Some(DrawSample::ColorPatch { origin, buffer, sequence }) => {
-                self.copy_color_patch(&mark.target, origin, buffer, 32 * 256);
+                self.copy_texture_patch(&mark.target, 0, origin, buffer, 32 * 256);
                 tracing::info!(frame = mark.frame, sequence, "metal completed color patch pair");
+                return;
+            }
+            Some(DrawSample::ScenePatch(origin)) => {
+                self.probe_scene_patch(mark.frame, mark.stage, mark.target, mark.level, origin);
                 return;
             }
             None => {}

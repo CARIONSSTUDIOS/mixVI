@@ -587,7 +587,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
             ProbeMaterial(_) => h.update(b"Screen-probe material resolver atomics trace v2"),
             PrimaryTraversal(_) => h.update(b"Primary probe neighborhood ray, triangle material selection and final packing trace"),
             PrimaryAuxiliary(_) => h.update(b"Primary probe auxiliary distance and sparse wide neighborhood trace"),
-            PrimaryWinding(_) => h.update(b"Primary probe signed triangle intersection against captured raw vertices"),
+            PrimaryWinding(_) => h.update(b"Primary probe signed triangle intersection, raw vertices and grid inputs"),
             First(_) | Second(_) => h.update(b"Final Gather probe and candidate selection trace"),
         };
         h.update(&[variant]);

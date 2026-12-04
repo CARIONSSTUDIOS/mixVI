@@ -34,7 +34,7 @@ The follow-up captured 57 in-range intersections on diner rays that ended as mis
 
 A later replay followed 74 rays whose material hit was displaced by a closer back-facing intersection. Each final ray retained the closer distance and carried no usable triangle ID. [Distance and material measurements](CONTINUE-WITH-AI.md#primary-material-choice-and-the-final-triangle-id)
 
-An independent CPU calculation matched all 3,185 sampled Metal triangle tests and confirmed the facing of all 129 closer intersections that displaced lighting hits in a later diner replay. The remaining question is how the lighting probes are placed relative to the blocking geometry. [Triangle winding verification](CONTINUE-WITH-AI.md#primary-probe-triangle-winding)
+An independent CPU calculation matched all 3,185 sampled Metal triangle tests and confirmed the facing of all 129 closer intersections that displaced lighting hits in a later diner replay. A follow-up verified 736 sampled ray origins against the game's grid parameters and observed a separate intermittent missing Metal page during traversal. [Winding, placement and page verification](CONTINUE-WITH-AI.md#primary-probe-grid-placement)
 
 ## Run the measured MIXVI profile
 

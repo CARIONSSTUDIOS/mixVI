@@ -39,7 +39,7 @@ impl Lower<'_> {
     }
 
     pub(super) fn trace_primary_probe_ray(&mut self, cell: u32, inst: &Inst, b: usize, i: usize, auxiliary: bool) {
-        use Reg::V;
+        use Reg::{S, V};
         let site = inst.machine.offset;
         let trace_gate = if auxiliary {
             matches!(site, 0x1544 | 0x160c | 0x17cc | 0x17f8 | 0x19dc | 0x1a64 | 0x8cac)
@@ -69,8 +69,24 @@ impl Lower<'_> {
                 (0x0598, V(5)), (0x05ac, V(6)), (0x0548, V(4)),
             ].map(|(site, reg)| self.probe_allocation_value(site, reg, true)) else { return };
             let zero = self.s.m.i32(0);
+            let mut dimensions = [zero; 2];
+            if matches!(self.x.mac.gather_store_trace, Some(crate::emit::GatherStoreTrace::PrimaryWinding(_))) {
+                // Record the grid inputs from the loads that fed this ray.
+                let fields = [
+                    (0x0080, S(6)), (0x0080, S(7)),
+                    (0x02d0, S(12)), (0x02d0, S(13)), (0x02d0, S(14)),
+                    (0x02d0, S(15)), (0x02dc, S(26)),
+                ];
+                if let [Some(width), Some(depth), Some(x), Some(y), Some(z), Some(xy_scale), Some(z_scale)] =
+                    fields.map(|(site, reg)| self.probe_allocation_value(site, reg, true))
+                {
+                    dimensions = [width, depth];
+                    self.trace_shadow_words(site + 2, index, [x, y, z, xy_scale, z_scale], Some(selected));
+                }
+            }
             self.trace_shadow_words(site, index, [ox, oy, oz, extent, active_cell], Some(selected));
-            self.trace_shadow_words(site + 1, index, [dx, dy, dz, zero, zero], Some(selected));
+            let [width, depth] = dimensions;
+            self.trace_shadow_words(site + 1, index, [dx, dy, dz, width, depth], Some(selected));
         } else {
             let [Some(first), Some(second), Some(third), Some(word)] = [
                 (site, V(4)), (0x8d08, V(8)), (0x8d10, V(12)), (site, V(0)),

@@ -926,6 +926,22 @@ struct macdrv_functions {
 static struct macdrv_functions *macdrv;
 static CAMetalLayer *layer;
 static void *metal_view;
+static _Atomic float fullscreen_aspect;
+
+// AppKit owns these dimensions. The present thread keeps the same drawable
+// size for MetalFX and reads only the aspect of the fullscreen view.
+static void update_fullscreen_aspect(void)
+{
+    NSView *view = (__bridge NSView *)metal_view;
+    CGSize bounds = view.bounds.size;
+    float aspect = 0.0f;
+    if ((view.window.styleMask & NSWindowStyleMaskFullScreen) && bounds.width > 0 && bounds.height > 0) {
+        aspect = (float)(bounds.width / bounds.height);
+    }
+    if (aspect != atomic_exchange(&fullscreen_aspect, aspect) && aspect > 0 && mfx_trace) {
+        fprintf(stderr, "victory_metal: fullscreen aspect-fill on %.0fx%.0f view\n", bounds.width, bounds.height);
+    }
+}
 
 // The layer's size in pixels from its bounds, on the main thread; set as
 // its drawable size when it differs (the window was resized).
@@ -939,6 +955,7 @@ static CGSize fit_layer(void)
                          : CGSizeMake(points.width * scale, points.height * scale);
         if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize))
             layer.drawableSize = pixels;
+        update_fullscreen_aspect();
         size = layer.drawableSize;
     });
     return size;
@@ -975,6 +992,16 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                NSView *view = (__bridge NSView *)metal_view;
+                NSWindow *window = view.window;
+                if (window) {
+                    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+                    for (NSString *event in @[NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification]) {
+                        [center addObserverForName:event object:window queue:nil usingBlock:^(NSNotification *note) {
+                            update_fullscreen_aspect();
+                        }];
+                    }
+                }
             });
             const char *game_mode = getenv("VICTORY_GAME_MODE");
             if (game_mode && strcmp(game_mode, "1") == 0) {
@@ -1016,15 +1043,17 @@ static NSString *const PRESENT_SOURCE = @
     "    float2 uv = float2((id << 1) & 2, id & 2);\n"
     "    V v; v.position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); v.uv = uv; return v;\n"
     "}\n"
-    "fragment float4 present_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
-    "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
-    "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
-    "    return float4(plane.read(at).rgb, 1);\n"
+    "static inline uint2 present_texel(float2 uv, float2 cover, uint2 size) {\n"
+    "    float2 cropped = uv * cover + 0.5 * (1.0 - cover);\n"
+    "    return min(uint2(cropped * float2(size)), size - 1);\n"
     "}\n"
-    "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
+    "fragment float4 present_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]], constant float2 &cover [[buffer(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
-    "    uint2 at = min(uint2(v.uv * float2(size)), size - 1);\n"
-    "    return plane.read(at);\n"
+    "    return float4(plane.read(present_texel(v.uv, cover, size)).rgb, 1);\n"
+    "}\n"
+    "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]], constant float2 &cover [[buffer(0)]]) {\n"
+    "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
+    "    return plane.read(present_texel(v.uv, cover, size));\n"
     "}\n"
     "struct FpsHud {\n"
     "    float4 rect;\n"
@@ -1413,8 +1442,18 @@ static NTSTATUS present(void *p)
         // overwrites the presented texture (all untracked).
         [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
         if (pipeline) {
+            float cover[2] = { 1.0f, 1.0f };
+            float view_aspect = atomic_load(&fullscreen_aspect);
+            if (view_aspect > 0.0f) {
+                float source_aspect = (float)present_src.width / (float)present_src.height;
+                // Sample the largest centered source rectangle with the view's
+                // aspect. This fills the window with equal scale on both axes.
+                cover[0] = fminf(1.0f, view_aspect / source_aspect);
+                cover[1] = fminf(1.0f, source_aspect / view_aspect);
+            }
             [encoder setRenderPipelineState:pipeline];
             [encoder setFragmentTexture:present_src atIndex:0];
+            [encoder setFragmentBytes:cover length:sizeof(cover) atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             if (a->overlay && overlay_pipeline) {
                 [encoder setRenderPipelineState:overlay_pipeline];

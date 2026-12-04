@@ -121,7 +121,7 @@ The native Metal MIXVI profile (`VICTORY_MIXVI_PROFILE=1`) now waits for shader 
 
 Set `VICTORY_METAL_HUD=1` when launching the game to show Apple's FPS, frame timing, and memory display. The launcher hides MIXVI's own FPS overlay during that run. The shader prewarm step reuses its existing receipt when you toggle the HUD. [Apple Metal Performance HUD](https://developer.apple.com/videos/play/tech-talks/110339/)
 
-Native Metal game launches open in macOS fullscreen by default so macOS can engage Game Mode. Set `VICTORY_GAME_MODE=0` for a windowed launch. The Metal HUD shows the current Game Mode status. [Apple Game Mode](https://support.apple.com/en-us/105118)
+Native Metal game launches open in macOS fullscreen by default so macOS can engage Game Mode. Fullscreen scales the picture proportionally and crops the edges as needed to fill the display. Set `VICTORY_GAME_MODE=0` for a windowed launch. The Metal HUD shows the current Game Mode status. [Apple Game Mode](https://support.apple.com/en-us/105118)
 
 MIXVI development now uses this public ViMac Radicle project as its working base: [`rad:z2eMdsThVmw85DvnRgcYn5fjEAfhR`](https://radicle.network/nodes/iris.radicle.network/rad%3Az2eMdsThVmw85DvnRgcYn5fjEAfhR), branch `vimac-res-fix`. The local branch starts from Radicle commit `3d4e40c`; the prior private GitHub MIXVI repository is kept separately and is not this branch's history.
 

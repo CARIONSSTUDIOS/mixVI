@@ -207,6 +207,8 @@ The SSD range cache now accepts several archives at once. In one matched replay 
 
 Consecutive native diner readbacks show that a printed tabletop can wash out at tiled lighting. Across one adjacent-frame jump, 529 pixels with similar base color and depth lost more than tenfold luminance. An archived bright and dark comparison still differed on pixels with the same sunlight mask, so the lighting inputs remain under investigation. [Frame-matched tabletop captures](CONTINUE-WITH-AI.md#frame-matched-tabletop-lighting)
 
+A later replay caught two indirect-light inputs dropping near zero and returning on the next frame. Across the initial drop, the tabletop's final RGB multiplier, sunlight mask and local-light membership stayed the same. [Lighting-input measurements](CONTINUE-WITH-AI.md#lighting-scale-and-local-light-inputs)
+
 Native Metal captures show that the white diner tabletop has already lost its print in the base-color input to lighting. In a matched close-up, an optional draw-time retry left zero of 210 sampled decal bindings missing, compared with 17 of 200 in the control. The placemats were visible in both runs. The white-tabletop fix remains unverified and the retry stays opt-in. [Tabletop capture and material bindings](CONTINUE-WITH-AI.md#diner-tabletop-material)
 
 A follow-up replay traced several prison lighting bands to the checkerboard shader's screen-space visibility pass. The optional `VICTORY_METAL_SCREEN_SHADOW_LINEAR=1` trial produced fewer sharp steps in the sampled prison view. The captures used different camera angles and bands remained in the diner. Both runs reached the prison at 600p with 1080p MetalFX under Rosetta 2 and reported zero GPU errors.

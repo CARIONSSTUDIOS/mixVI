@@ -2243,6 +2243,17 @@ impl Recording {
         }
 
         self.end_pass();
+        if stage == "lighting" {
+            self.probe_scene_lighting_parameters(frame);
+            self.probe_scene_light_tiles(frame, origin);
+        } else if let Some((resource, desc)) = self.probe_srv_record(0, (1, 32)) {
+            let (format, level) = desc.map_or((0, 0), |words| (words[0], words[4]));
+            if let Some(source) = crate::metal::texture::texture_as(resource, format)
+                && source.format == mtl::RGBA32_FLOAT && source.width <= 16 && source.height == 1
+            {
+                self.probe_post_image(frame, "scene-patch", "exposure", source, level);
+            }
+        }
         if stage == "lighting"
             && let Some((start, end, step, heap)) = self.heap_spans[0]
             && let Some(&Root::Table(table)) = self.roots[0].first()
@@ -2250,6 +2261,7 @@ impl Recording {
             for (word, label, format) in [
                 (584, "base-color", mtl::RGBA8_UNORM_SRGB),
                 (992, "depth", mtl::R32_FLOAT),
+                (1000, "surface", mtl::RGBA8_UNORM),
                 (1168, "normal", mtl::RGBA8_UNORM),
                 (1264, "emissive", mtl::RGBA8_UNORM),
                 (808, "sun-mask", mtl::BGR5A1_UNORM),
@@ -2274,6 +2286,64 @@ impl Recording {
             target,
             level: u32::from(attachment.level),
         })
+    }
+
+    fn probe_scene_lighting_parameters(&mut self, frame: u64) {
+        let Some(folder) = post_folder() else { return };
+        // The tiled shader reads the second float at word 168 before its
+        // final RGB multiplies. Read the sun vector and indirect-sampling
+        // scale at the same draw.
+        for (slot, word, offset, bytes, name) in [
+            (0, 168, 0, 16, "lighting-scale"),
+            (1, 0, 0x110, 48, "lighting-sun"),
+            (1, 32, 0x4c, 8, "lighting-indirect-scale"),
+            // The first eight 512-byte records cover the light IDs in the
+            // diner tiles. The separate tile capture reports the actual IDs.
+            (0, 216, 0, 8 * 512, "lighting-local-records-0-7"),
+        ] {
+            if let Some((address, len)) = self.probe_graphics_buffer_range(slot, word)
+                && offset + bytes <= len
+                && let Some(start) = address.checked_add(offset)
+            {
+                self.probe_buffer_snapshot(start, bytes, folder.join(format!("scene-patch-{name}-frame{frame}.bin")));
+            }
+        }
+    }
+
+    fn probe_scene_light_tiles(&mut self, frame: u64, [x, y]: [u32; 2]) {
+        use crate::metal::texture::kind;
+        let Some(texture) = self.probe_srv((1, 80)) else { return };
+        let actual = shape(&texture);
+        if !TILE_LIST_SHAPES.contains(&actual) || texture.format != mtl::R32_UINT
+            || texture.samples != 1 || !matches!(texture.kind, kind::THREE | kind::TWO_ARRAY)
+        {
+            return;
+        }
+        // The pixel shader indexes the list with screen position / 8.
+        let tiles = [x / 8, y / 8];
+        let [w, h] = [(x + 31) / 8 - tiles[0] + 1, (y + 31) / 8 - tiles[1] + 1];
+        if tiles[0] + w > actual[0] || tiles[1] + h > actual[1] {
+            return;
+        }
+        let Some(folder) = post_folder() else { return };
+        let layers = actual[2];
+        let row = 256;
+        let image = row * u64::from(h);
+        let len = (image * u64::from(layers)) as usize;
+        let Some(buffer) = crate::metal::metal().and_then(|m| m.new_buffer(len)) else { return };
+        self.current.stream.barrier();
+        for layer in 0..layers {
+            let (slice, z) = if texture.kind == kind::THREE { (0, layer) } else { (layer, 0) };
+            self.current.stream.download(
+                texture.handle, 0, slice, [tiles[0], tiles[1], z], [w, h, 1],
+                buffer.handle, u64::from(layer) * image, row, image,
+            );
+        }
+        self.current.stream.barrier();
+        let path = folder.join(format!(
+            "scene-light-tiles-frame{frame}-x{}-y{}-w{w}-h{h}-n{layers}-row{row}.bin", tiles[0], tiles[1],
+        ));
+        self.current.target_dumps.push(TargetDump { buffer, len, path, saved: AtomicBool::new(false), _texture: Some(texture) });
     }
 
     fn probe_scene_patch(&mut self, frame: u64, stage: &str, texture: Arc<MetalTexture>, level: u32, origin: [u32; 2]) {

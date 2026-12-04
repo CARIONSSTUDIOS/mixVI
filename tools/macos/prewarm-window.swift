@@ -55,10 +55,11 @@ final class PrewarmWindow: NSObject {
             row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
         progress.style = .bar
-        progress.isIndeterminate = true
+        progress.isIndeterminate = false
+        progress.minValue = 0
+        progress.maxValue = 100
         stack.addArrangedSubview(progress)
         progress.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        progress.startAnimation(nil)
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
@@ -76,12 +77,6 @@ final class PrewarmWindow: NSObject {
         return (label, done * 100 / total)
     }
 
-    private func setProgress(_ value: Double) {
-        progress.stopAnimation(nil)
-        progress.isIndeterminate = false
-        progress.doubleValue = value
-    }
-
     private func consume(_ line: String) {
         if line == "MIXVI prewarm reused" {
             cache.stringValue = "Matching shader cache found"
@@ -92,7 +87,7 @@ final class PrewarmWindow: NSObject {
             cache.stringValue = String(line[statistics.upperBound...])
             if let (count, percent) = phaseProgress(line, kind: "containers") {
                 shaders.stringValue = "\(count) containers checked (\(Int(percent))%)"
-                setProgress(percent)
+                progress.doubleValue = percent
             }
         } else if line.hasPrefix("containers   ") {
             if let statistics = line.range(of: ": ") {
@@ -102,8 +97,7 @@ final class PrewarmWindow: NSObject {
             if library.stringValue.hasPrefix("Waiting") {
                 library.stringValue = "Loading Metal libraries and archive shards"
             }
-            progress.isIndeterminate = true
-            progress.startAnimation(nil)
+            progress.doubleValue = 0
         } else if let end = line.range(of: " binary archive shards opened"),
                   line.hasPrefix("victory_metal: ") {
             let count = line.dropFirst("victory_metal: ".count).prefix(upTo: end.lowerBound)
@@ -113,16 +107,15 @@ final class PrewarmWindow: NSObject {
                 library.stringValue = "Metal libraries available"
             }
             pipelines.stringValue = "\(count) pipelines checked (\(Int(percent))%)"
-            setProgress(percent)
+            progress.doubleValue = percent
         } else if line == "MIXVI prewarm ready" {
             title.stringValue = "Ready to launch"
             pipelines.stringValue = "Pipeline cache ready"
-            setProgress(100)
+            progress.doubleValue = 100
             stoppedAt = Date()
         } else if line.hasPrefix("MIXVI prewarm failed: ") {
             title.stringValue = "Prewarm interrupted"
             pipelines.stringValue = String(line.dropFirst("MIXVI prewarm failed: ".count))
-            progress.stopAnimation(nil)
             stoppedAt = Date()
         }
     }

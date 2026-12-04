@@ -4425,6 +4425,9 @@ impl<'a> Lower<'a> {
                     self.trace_primary_triangle_gate(cell, inst, b, i, true);
                 }
             }
+            Some(super::GatherStoreTrace::SpatialFilter(origin)) => {
+                self.trace_spatial_filter_taps(origin, inst, b, i);
+            }
             _ => {}
         }
         match r {
@@ -9983,8 +9986,11 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 };
             }
-            let gather_output = self.x.mac.gather_store_trace.filter(|_| coords == 2 && self.used_kind(src)
-                .is_some_and(|used| used.slot == 1 && matches!(used.table_offset_dwords, 112 | 120)));
+            let gather_output = self.x.mac.gather_store_trace.filter(|trace| coords == 2 && self.used_kind(src)
+                .is_some_and(|used| used.slot == 1 && match trace {
+                    super::GatherStoreTrace::SpatialFilter(_) => used.table_offset_dwords == 72,
+                    _ => matches!(used.table_offset_dwords, 112 | 120),
+                }));
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             if let Some(trace) = gather_output {

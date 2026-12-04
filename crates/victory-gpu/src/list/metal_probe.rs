@@ -5,7 +5,7 @@ use super::{Recording, Root, This};
 use crate::metal::format::mtl;
 use crate::metal::{SharedBuffer, texture::MetalTexture};
 use crate::pipeline::metal::{
-    CHECK_PROBE_GEOMETRY, FINAL_GATHER_0, FINAL_GATHER_1, INJECT_PROBE_RADIANCE, MetalPipeline, PRIMARY_PROBE_WITH_FAR,
+    CHECK_PROBE_GEOMETRY, FINAL_GATHER_0, FINAL_GATHER_1, INDIRECT_SPATIAL_FILTER_STD, INJECT_PROBE_RADIANCE, MetalPipeline, PRIMARY_PROBE_WITH_FAR,
     REGISTER_PROBE_REQUESTS, RESOLVE_PROBE_RAY_MISS, UPDATE_PROBE_GRID, injection_trace_on,
     probe_allocation_trace_on, probe_geometry_trace_on, probe_material_trace, ray_miss_trace_on,
 };
@@ -24,7 +24,6 @@ const TILE_LIST_SHAPES: [[u32; 3]; 2] = [[134, 75, 13], [160, 90, 13]];
 const SCREEN_PROBE_RESOLVE: &str = "34fb51b8a0312e82";
 const INDIRECT_FRAME_STATISTICS: &str = "71883e40620a567a";
 const INDIRECT_BILATERAL_BLUR: &str = "dce085c07b9414b6";
-const INDIRECT_SPATIAL_FILTER_STD: &str = "63381c3250b287fa";
 const INDIRECT_SPATIAL_FILTER: &str = "ff6fdf23ce0b9048";
 const ACTIVATE_PROBES: &str = "b538852f58c99307";
 const ACTIVATE_RAYS: &str = "39f0e9aeb156a61c";
@@ -409,12 +408,17 @@ fn scene_gather_stage(pipeline: &crate::pipeline::metal::MetalPipeline) -> Optio
     }
 }
 
-pub(crate) fn gather_store_trace_origin() -> Option<[u32; 2]> {
+pub(crate) fn gather_store_trace_origin(shader: &str) -> Option<[u32; 2]> {
+    let series = scene_patch_series()?;
+    if shader == INDIRECT_SPATIAL_FILTER_STD {
+        static SPATIAL: OnceLock<bool> = OnceLock::new();
+        return (*SPATIAL.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_SPATIAL_TAPS"))
+            && scene_patch_producers_on()).then_some(series.origin);
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_GATHER_STORES")) {
         return None;
     }
-    let series = scene_patch_series()?;
     (scene_gather_on() && scene_patch_producers_on()).then_some(series.origin)
 }
 
@@ -578,7 +582,7 @@ pub(super) fn pppc_trace_capture() -> Option<TargetDump> {
 }
 
 pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static MetalPipeline, TargetDump)> {
-    static CAPTURED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    static CAPTURED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
     let trace = pipeline.gather_store_pipeline()?;
     let (shader, _) = pipeline.stages.first()?;
     let frame = crate::frame::current();
@@ -604,6 +608,7 @@ pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static
         UPDATE_PROBE_GRID if trace_scene_gather(frame) && gather_atlas_frame(frame) => (5, "probe-grid-update"),
         CHECK_PROBE_GEOMETRY if probe_geometry_frame(frame) => (6, "probe-geometry-stores"),
         PRIMARY_PROBE_WITH_FAR if trace_scene_gather(frame) && gather_atlas_frame(frame) => (7, "primary-probe-traversal"),
+        INDIRECT_SPATIAL_FILTER_STD if scene_patch_producers(frame).is_some() => (8, "indirect-spatial-taps"),
         FINAL_GATHER_0 if trace_scene_gather(frame) => (0, "gather-stores-0"),
         FINAL_GATHER_1 if trace_scene_gather(frame) => (1, "gather-stores-1"),
         _ => return None,
@@ -1996,7 +2001,7 @@ impl Recording {
                 self.probe_gather_radiance(frame);
             } else {
                 self.probe_light_buffer(frame, stage, (0, 264));
-                if gather_store_trace_origin().is_some() || gather_buffer_writers_on() || gather_buffer_stages_on() {
+                if gather_store_trace_origin(FINAL_GATHER_1).is_some() || gather_buffer_writers_on() || gather_buffer_stages_on() {
                     self.probe_light_buffer(frame, stage, (0, 280));
                 }
             }
@@ -2088,7 +2093,15 @@ impl Recording {
                 match shader.hash.as_str() {
                     SCREEN_PROBE_RESOLVE => self.probe_indirect_inputs(frame, "indirect-resolve1-input", series.origin, &[(1, 88)]),
                     INDIRECT_FRAME_STATISTICS => self.probe_indirect_inputs(frame, "indirect-resolve2-input", series.origin, &[(1, 104)]),
-                    INDIRECT_SPATIAL_FILTER_STD => self.probe_indirect_inputs(frame, "indirect-spatial-std-input", series.origin, &[(1, 64)]),
+                    INDIRECT_SPATIAL_FILTER_STD => {
+                        let stage = "indirect-spatial-std-input";
+                        if gather_store_trace_origin(INDIRECT_SPATIAL_FILTER_STD).is_some() {
+                            self.probe_post_constants(frame, stage, 1, (0, 1032));
+                            self.probe_indirect_inputs(frame, stage, series.origin, &[(1, 32), (1, 64)]);
+                        } else {
+                            self.probe_indirect_inputs(frame, stage, series.origin, &[(1, 64)]);
+                        }
+                    }
                     INDIRECT_SPATIAL_FILTER => self.probe_indirect_inputs(frame, "indirect-spatial-input", series.origin, &[(1, 64)]),
                     _ => {}
                 }

@@ -553,7 +553,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     let key = if let Some(trace) = options.gather_store_trace {
         use victory_shader::emit::GatherStoreTrace::{
             First, Inject, InjectTiles, PrimaryAuxiliary, PrimaryTraversal, PrimaryWinding, ProbeGeometry, ProbeGridUpdate, ProbeMaterial, ProbeRequests,
-            RayMiss, RayMissTaps, Second,
+            RayMiss, RayMissTaps, Second, SpatialFilter,
         };
         use victory_shader::emit::ProbeMaterialTrace::{Dirt, Standard, StandardHits, TwoLayer};
         let (variant, origin) = match trace {
@@ -573,6 +573,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
             PrimaryTraversal(cell) => (13, [cell, 0]),
             PrimaryAuxiliary(cell) => (14, [cell, 0]),
             PrimaryWinding(cell) => (15, [cell, 0]),
+            SpatialFilter(origin) => (16, origin),
         };
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -588,6 +589,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
             PrimaryTraversal(_) => h.update(b"Primary probe neighborhood ray, triangle material selection and final packing trace"),
             PrimaryAuxiliary(_) => h.update(b"Primary probe auxiliary distance and sparse wide neighborhood trace"),
             PrimaryWinding(_) => h.update(b"Primary probe signed triangle intersection, raw vertices and grid inputs"),
+            SpatialFilter(_) => h.update(b"Standard spatial filter gates, taps and output trace"),
             First(_) | Second(_) => h.update(b"Final Gather probe and candidate selection trace"),
         };
         h.update(&[variant]);
@@ -1443,7 +1445,7 @@ mod tests {
     fn gather_store_traces_have_a_key_per_variant_and_patch() {
         use victory_shader::emit::GatherStoreTrace::{
             First, Inject, InjectTiles, PrimaryAuxiliary, PrimaryTraversal, PrimaryWinding, ProbeGeometry, ProbeGridUpdate, ProbeMaterial, ProbeRequests,
-            RayMiss, RayMissTaps, Second,
+            RayMiss, RayMissTaps, Second, SpatialFilter,
         };
         use victory_shader::emit::ProbeMaterialTrace::{Dirt, Standard, StandardHits, TwoLayer};
 
@@ -1475,6 +1477,10 @@ mod tests {
         assert_ne!(traversal, translation_build(trace(PrimaryTraversal(16849))));
         assert_ne!(traversal, translation_build(trace(PrimaryAuxiliary(16880))));
         assert_ne!(translation_build(trace(PrimaryAuxiliary(16880))), translation_build(trace(PrimaryWinding(16880))));
+        let spatial = translation_build(trace(SpatialFilter([352, 326])));
+        assert_ne!(spatial, first);
+        assert_ne!(spatial, translation_build(off));
+        assert_ne!(spatial, translation_build(trace(SpatialFilter([353, 326]))));
     }
 
     /// Lane-dependent inputs kept out of the values one per console wave

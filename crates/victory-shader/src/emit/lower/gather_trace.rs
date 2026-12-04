@@ -8,6 +8,14 @@ impl Lower<'_> {
         use GatherStoreTrace::{First, Second};
         let origin = match trace {
             First(origin) | Second(origin) => origin,
+            GatherStoreTrace::SpatialFilter(origin) => {
+                let origin = origin.map(|n| n & !1);
+                if let Some(selected) = self.gather_trace_pixels(origin, [x, y], 16) {
+                    let [r, g, b] = rgb.map(|v| self.as_int(v));
+                    self.trace_shadow_checkpoint_words(inst, [x, y, r, g, b], Some(selected));
+                }
+                return;
+            }
             GatherStoreTrace::Inject => {
                 self.trace_injection_store(inst, [x, y], rgb);
                 return;
@@ -23,6 +31,49 @@ impl Lower<'_> {
         self.trace_shadow_checkpoint_words(inst, [x, y, r, g, b], Some(selected));
         if matches!(trace, Second(_)) && inst.machine.offset == 0x2bcc {
             self.trace_gather_lighting_inputs([x, y], selected);
+        }
+    }
+
+    pub(super) fn trace_spatial_filter_taps(&mut self, origin: [u32; 2], inst: &Inst, block: usize, index: usize) {
+        let site = inst.machine.offset;
+        if !matches!(site, 0x0684 | 0x0704 | 0x0a0c | 0x0c48 | 0x0f94 | 0x0fac | 0x1000 | 0x1068) {
+            return;
+        }
+        let program = self.x.p;
+        let at = |site| program.blocks.iter().flat_map(|block| &block.insts).find(|inst| inst.machine.offset == site);
+        let read = |site, reg| at(site)?.read(Reg::V(reg));
+        let write = |site, reg| at(site)?.write(Reg::V(reg));
+        let (Some(x), Some(y)) = (write(0x0118, 0), write(0x0124, 1)) else { return };
+        let (Ok(x), Ok(y)) = (self.i32_of(x), self.i32_of(y)) else { return };
+        let Some(selected) = self.gather_trace_pixels(origin.map(|n| n / 2), [x, y], 8) else { return };
+        let Ok(guard) = self.guard(block, index) else { return };
+        let active = Some(guard.map_or(selected, |guard| self.s.m.bin(self.cur, Bin::And, selected, guard)));
+
+        let (tag, fields) = match site {
+            0x0684 => (0, [read(site, 9), read(site, 10), write(site, 40)]),
+            0x0704 => (0, [write(site, 32), read(0x0700, 31), at(0x0700).and_then(|compare| compare.read(Reg::S(59)))]),
+            // Tap coordinates from the image address operands. The color
+            // records have the same site and a distinct tag in the same lane.
+            0x0a0c => (0, [read(site, 9), read(site, 10), read(0x0a50, 34)]),
+            0x0c48 => (0, [read(site, 41), read(site, 42), write(site, 47)]),
+            0x0f94 => (0, [read(0x0e04, 41), read(0x0e04, 42), write(site, 43)]),
+            0x0fac => (1, [write(site, 44), write(site, 45), write(site, 46)]),
+            0x1000 => (2, [read(site, 43), write(site, 34), read(site, 34)]),
+            0x1068 => (3, [read(site, 34), read(0x1080, 38), read(0x107c, 37)]),
+            _ => return,
+        };
+        if let [Some(a), Some(b), Some(c)] = fields.map(|value| self.i32_of(value?).ok()) {
+            let tag = self.s.m.i32(tag);
+            self.trace_shadow_words(site, tag, [x, y, a, b, c], active);
+        }
+        let other = match site {
+            0x0a0c => [36, 37, 38].map(|reg| write(site, reg)),
+            0x1068 => [read(0x1084, 36), read(site, 34), read(0x1064, 13)],
+            _ => return,
+        };
+        if let [Some(a), Some(b), Some(c)] = other.map(|value| self.i32_of(value?).ok()) {
+            let tag = self.s.m.i32(1);
+            self.trace_shadow_words(site, tag, [x, y, a, b, c], active);
         }
     }
 

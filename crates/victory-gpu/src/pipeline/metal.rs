@@ -75,6 +75,7 @@ const CHECKERBOARD_SHADOW: &str = "5cf00dc39042edaf";
 pub(crate) const PPPC_CHECKERBOARD: &str = "20b78ee12ecdb57d";
 pub(crate) const FINAL_GATHER_0: &str = "2dc364df5d3278b8";
 pub(crate) const FINAL_GATHER_1: &str = "940c2635dc1312f4";
+pub(crate) const INDIRECT_SPATIAL_FILTER_STD: &str = "63381c3250b287fa";
 pub(crate) const INJECT_PROBE_RADIANCE: &str = "6bb493a39685ddcc";
 pub(crate) const RESOLVE_PROBE_RAY_MISS: &str = "b48d48f8304e5bd3";
 pub(crate) const REGISTER_PROBE_REQUESTS: &str = "14264103296aa43a";
@@ -84,7 +85,7 @@ pub(crate) const PRIMARY_PROBE_WITH_FAR: &str = "3592426e3e9142d8";
 static SHADOW_COMPARISON: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 static SHADOW_SAMPLE_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 static PPPC_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
-static GATHER_STORE_TRACE: [OnceLock<Option<MetalPipeline>>; 11] = [const { OnceLock::new() }; 11];
+static GATHER_STORE_TRACE: [OnceLock<Option<MetalPipeline>>; 12] = [const { OnceLock::new() }; 12];
 
 static SHADOW_LINEAR_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 
@@ -220,12 +221,13 @@ pub(crate) fn probe_material_trace(hash: &str) -> Option<(usize, victory_shader:
 fn gather_store_trace_options(hash: &str) -> Option<(usize, victory_shader::emit::GatherStoreTrace)> {
     use victory_shader::emit::GatherStoreTrace::{
         First, Inject, InjectTiles, ProbeGeometry, ProbeGridUpdate, ProbeMaterial, ProbeRequests,
-        RayMiss, RayMissTaps, Second,
+        RayMiss, RayMissTaps, Second, SpatialFilter,
     };
     let origin = crate::list::metal::gather_store_trace_origin;
     match hash {
-        FINAL_GATHER_0 => Some((0, First(origin()?))),
-        FINAL_GATHER_1 => Some((1, Second(origin()?))),
+        FINAL_GATHER_0 => Some((0, First(origin(hash)?))),
+        FINAL_GATHER_1 => Some((1, Second(origin(hash)?))),
+        INDIRECT_SPATIAL_FILTER_STD => Some((11, SpatialFilter(origin(hash)?))),
         INJECT_PROBE_RADIANCE if injection_trace_on() => {
             Some((2, injection_tile_trace().map_or(Inject, InjectTiles)))
         }

@@ -21,18 +21,18 @@ esac
 EOF
 cat > "$fixture/wine/bin/wine" <<'EOF'
 #!/bin/sh
-printf '%s %s\n' "$2" "${MTL_HUD_ENABLED-unset}"
+printf '%s %s %s\n' "$2" "${MTL_HUD_ENABLED-unset}" "${VICTORY_METAL_FPS_OVERLAY-unset}"
 EOF
 cat > "$fixture/tools/macos/prewarm-metal.sh" <<'EOF'
-printf 'prewarm %s\n' "${MTL_HUD_ENABLED-unset}"
+printf 'prewarm %s %s\n' "${MTL_HUD_ENABLED-unset}" "${VICTORY_METAL_FPS_OVERLAY-unset}"
 EOF
 chmod +x "$fixture/bin/cargo" "$fixture/wine/bin/wine"
 touch "$fixture/converter" "$fixture/shader-pack"
-unset MTL_HUD_ENABLED VICTORY_METAL_HUD
+unset MTL_HUD_ENABLED VICTORY_METAL_HUD VICTORY_METAL_FPS_OVERLAY
 export PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export WINE="$fixture/wine/bin/wine" VICTORY_METAL_DLL=fixture
 export VICTORY_MSC_LIB="$fixture/converter" VICTORY_MIXVI_PROFILE=1
-export VICTORY_GPU=metal VICTORY_PREWARM=1 VICTORY_METAL_WINDOW_TITLE=0
+export VICTORY_GPU=metal VICTORY_PREWARM=1
 export VICTORY_HELPER_DXC=fixture
 
 check() {
@@ -44,13 +44,13 @@ check() {
     fi
 }
 
-check 'prewarm unset
-run unset' fixture.exe
-VICTORY_METAL_HUD=1 check 'prewarm unset
-run 1' fixture.exe
-VICTORY_METAL_HUD=0 check 'prewarm unset
-run unset' fixture.exe
-VICTORY_METAL_HUD=1 check 'translate unset' --prebuild "$fixture/shader-pack"
+check 'prewarm unset 1
+run unset 1' fixture.exe
+VICTORY_METAL_HUD=1 check 'prewarm unset 1
+run 1 0' fixture.exe
+VICTORY_METAL_HUD=0 check 'prewarm unset 1
+run unset 1' fixture.exe
+VICTORY_METAL_HUD=1 check 'translate unset 1' --prebuild "$fixture/shader-pack"
 
 export VICTORY_METAL_CACHE="$fixture/cache" VICTORY_PREWARM_WINDOW=0 WINEPREFIX="$fixture/prefix"
 export VICTORY_METAL_DLL="$fixture/metal/x86_64-windows/victory_metal.dll"

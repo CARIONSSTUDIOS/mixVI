@@ -119,7 +119,7 @@ The latest M4 prebuild completed all **27,146 queued Metal pipelines** out of 28
 
 The native Metal MIXVI profile (`VICTORY_MIXVI_PROFILE=1`) now waits for shader warming and pipeline preparation. Its macOS loading window shows shader cache hits, shader warmup, Metal library loading and pipeline progress. Later launches reuse matching caches. The launcher looks for `shaders.rpf` beside the executable. `VICTORY_PREWARM_PACK` selects another pack and `VICTORY_PREWARM=0` bypasses preparation. [Preparation and reuse](CONTINUE-WITH-AI.md#prewarm-and-loading-window)
 
-Set `VICTORY_METAL_HUD=1` when launching the game to show Apple's FPS, frame timing, and memory display. The shader prewarm step reuses its existing receipt when you toggle the HUD. [Apple Metal Performance HUD](https://developer.apple.com/videos/play/tech-talks/110339/)
+Set `VICTORY_METAL_HUD=1` when launching the game to show Apple's FPS, frame timing, and memory display. The launcher hides MIXVI's own FPS overlay during that run. The shader prewarm step reuses its existing receipt when you toggle the HUD. [Apple Metal Performance HUD](https://developer.apple.com/videos/play/tech-talks/110339/)
 
 MIXVI development now uses this public ViMac Radicle project as its working base: [`rad:z2eMdsThVmw85DvnRgcYn5fjEAfhR`](https://radicle.network/nodes/iris.radicle.network/rad%3Az2eMdsThVmw85DvnRgcYn5fjEAfhR), branch `vimac-res-fix`. The local branch starts from Radicle commit `3d4e40c`; the prior private GitHub MIXVI repository is kept separately and is not this branch's history.
 

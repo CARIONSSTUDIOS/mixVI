@@ -63,5 +63,7 @@ if [ "${VICTORY_PREWARM:-0}" = 1 ] && [ "${1:-}" = run ] && [ "${VICTORY_GPU:-}"
 fi
 if [ "${1:-}" = run ] && [ "${VICTORY_METAL_HUD:-0}" = 1 ]; then
     export MTL_HUD_ENABLED=1
+    # Keep a single overlay. This presentation setting applies after prewarm.
+    export VICTORY_METAL_FPS_OVERLAY=0
 fi
 exec "$WINE" "$exe" "$@"

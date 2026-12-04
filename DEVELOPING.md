@@ -4,8 +4,8 @@ How this fork is worked on, kept short. The Mac details are in [docs/macos.md](d
 
 ## Branch
 
-- `main-mac` is the working line. It updates by itself as work goes on, always as a fast-forward, so it's safe to track.
-- It started from VIctory for macOS `main` (25 November 2026). It takes fixes from the Windows forks and merges the Mac port's `main` from time to time.
+- `main` is the MIXVI working branch. Use it for edits, tests, and publication from the regular checkout.
+- The macOS work started from VIctory for macOS `main` on 25 November 2026. Upstream branches remain references for compatible fixes.
 
 ## Rules the code follows
 

@@ -8,10 +8,9 @@ Updated: 2026-12-04
 - Radicle Explorer: <https://radicle.network/nodes/iris.radicle.network/rad%3Az2eMdsThVmw85DvnRgcYn5fjEAfhR>
 - Fetch URL: `https://iris.radicle.network/rad:z2eMdsThVmw85DvnRgcYn5fjEAfhR.git`
 - Source branch `vimac-res-fix`. Local work starts at `3d4e40c`. The latest inspected upstream revision is `9ed3f3c`.
-- Active local branch: `codex/vimac-radicle`, based on the Radicle branch.
-- Private source checkpoint: `project-owner/MIXVI`, branch `codex/mixvi-native-metal`.
+- Active local and private GitHub branch: `main` in `project-owner/MIXVI`. Develop and test in the regular checkout.
 - The repository's `radicle` Git remote is read/fetch access through the public Iris node. Do not push to the original project: its delegate owns that repository.
-- The previous private GitHub MIXVI repo (`project-owner/MIXVI`) is preserved on `origin/main`. Its history is unrelated to this ViMac history; do not merge or force-push between them.
+- `e4acff7f` brings both prior histories into `main` while selecting the verified MIXVI source tree.
 - Radicle CLI 1.10.3 is installed. A local Radicle profile/identity has not been created. Publishing a new Radicle fork will require the user to initialize their own identity with `rad auth` and choose/store its passphrase themselves.
 
 ## Current priority
@@ -89,7 +88,7 @@ Set both experimental switches to `0` for the comparison profile and change one 
 - One fix per commit, with its source at the start of the message (for this base, `from Radicle <hash>:`; otherwise `mac:`).
 - Keep new behavior behind a `VICTORY_*` switch, off until measured. Keep Mac-specific code separate where possible.
 - Do not run tests unless requested. When the user asks for tests, use the repository's documented commands and update `README.md` with measured results.
-- Update this file and the README after verified tests. Publish source-only checkpoints to the user's private GitHub `codex/mixvi-native-metal` branch. Check each update against the asset policy.
+- Update this file and the README after verified tests. Publish source-only checkpoints to the private GitHub `main` branch. Check each update against the asset policy.
 
 ## Current session
 
@@ -1391,4 +1390,4 @@ The cell watcher reached state 4 at +117.7 s in the control and +148.8 s in the 
 
 ## Private GitHub checkpoint
 
-Use `codex/mixvi-native-metal` in private MIXVI when continuing on another machine. The first checkpoint, `c0d5cf1`, imports the ViMac source without the upstream screenshot and carries the verified MIXVI changes through local commit `d479047`. The published branch has source-only history. Commit trailers with `Local-development-commit` map its commits to the original local branch. Keep the title files, shader caches, captures, and run logs outside either checkout.
+Use `main` in private MIXVI when continuing on another machine. The first ViMac checkpoint is `c0d5cf1`. Historical `Local-development-commit` trailers map older checkpoints to their original source commits. Keep the title files, shader caches, captures, and run logs outside the checkout.

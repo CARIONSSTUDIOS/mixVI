@@ -1,6 +1,6 @@
 # Notes for AI coding agents
 
-- **What this is:** VIctory (a runtime that runs the Xbox Series build of GTA VI) built as a Windows program, run on Apple Silicon under CrossOver Wine plus Apple's D3DMetal. Rust workspace. The working branch is `main-mac`.
+- **What this is:** VIctory (a runtime that runs the Xbox Series build of GTA VI) built as a Windows program, run on Apple Silicon under CrossOver Wine plus Apple's D3DMetal. Rust workspace. The MIXVI working branch is `main`.
 - **Start with:** `README.md` (status, how to run), `DEVELOPING.md` (rules, measuring), `WHATS-NEW.md` (latest changes), `docs/macos.md` (every Mac problem and fix), `docs/architecture.md` (VIctory's design).
 - **Code map:**
   - `crates/victory-loader`: maps and patches the game image.
@@ -15,6 +15,7 @@
   - `tools/macos/play-main-mac.sh <exe>` (run with the measured settings)
 - **Hard rule:** nothing from the game in git (executables, shaders, textures, keys, dumps, screenshots). The game files are the user's own, outside the repository.
 - **Conventions:**
+  - Develop and publish MIXVI changes on `main` from this checkout.
   - One fix per commit, with its source at the start of the message (`from <fork> <hash>:` or `mac:`).
   - New behaviour behind a `VICTORY_*` switch, off until measured.
   - Mac-only code kept apart, so fixes from the Windows forks still apply.

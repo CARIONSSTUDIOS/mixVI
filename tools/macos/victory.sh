@@ -59,7 +59,17 @@ if [ "${VICTORY_PREWARM:-0}" = 1 ] && [ "${1:-}" = run ] && [ "${VICTORY_GPU:-}"
         echo "VICTORY_PREWARM=1 expects run --execute <game executable>" >&2
         exit 2
     }
-    sh tools/macos/prewarm-metal.sh "$WINE" "$exe" "$3"
+    if [ "${VICTORY_PREWARM_REBUILD:-0}" = 1 ]; then
+        prepared_cache=$(sh tools/macos/prewarm-metal.sh "$WINE" "$exe" "$3")
+        case "$prepared_cache" in
+            /*) ;;
+            *) echo 'Metal prewarm did not return a prepared cache directory' >&2; exit 1 ;;
+        esac
+        export VICTORY_METAL_CACHE="$prepared_cache"
+        export VICTORY_SHADER_CACHE_DIR="Z:$prepared_cache/shaders"
+    else
+        sh tools/macos/prewarm-metal.sh "$WINE" "$exe" "$3"
+    fi
 fi
 if [ "${1:-}" = run ] && [ "${VICTORY_METAL_HUD:-0}" = 1 ]; then
     export MTL_HUD_ENABLED=1

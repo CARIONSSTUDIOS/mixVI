@@ -429,7 +429,7 @@ pub fn run(
 /// (`prebuild`).
 pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result<()> {
     let paths = crate::default_paths(paths)?;
-    let shaders = victory_core::Config::load()?.cache_subdir("shaders")?;
+    let shaders = victory_core::Config::load()?.shader_cache_dir()?;
     let Some(dir) = victory_gpu::shader_cache::use_shader_cache(shaders.clone()) else {
         anyhow::bail!("no shader cache in {}", shaders.display());
     };

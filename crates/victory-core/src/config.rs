@@ -110,6 +110,15 @@ impl Config {
         subdir(&self.cache_dir, sub)
     }
 
+    /// Translated shaders can have a separate cache while the launcher
+    /// prepares a fresh Metal build.
+    pub fn shader_cache_dir(&self) -> Result<PathBuf> {
+        match std::env::var_os("VICTORY_SHADER_CACHE_DIR").filter(|path| !path.is_empty()) {
+            Some(path) => subdir(Path::new(&path), ""),
+            None => self.cache_subdir("shaders"),
+        }
+    }
+
     /// Returns `<data>/<sub>`, creating it, after checking the asset policy.
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)

@@ -70,6 +70,7 @@ has_shader_entries() {
 
 cache_dir=$(posix_path "${VICTORY_METAL_CACHE:-${VICTORY_CACHE_DIR:-}}")
 case "$cache_dir" in /*) ;; *) fail 'set VICTORY_METAL_CACHE to an absolute cache path' ;; esac
+rebuild=${VICTORY_PREWARM_REBUILD:-0}
 receipts="$cache_dir/prewarm"
 mkdir -p "$receipts"
 if [ "${4:-}" != locked ]; then
@@ -95,19 +96,36 @@ config_path=$(posix_path "${VICTORY_CONFIG:-victory.toml}")
 config_id=
 [ ! -f "$config_path" ] || config_id=$(shasum -a 256 "$config_path")
 profile=$(
-    env | LC_ALL=C sort | sed -n '/^VICTORY_PREWARM_WINDOW=/d; /^VICTORY_METAL_HUD=/d; /^VICTORY_GAME_MODE=/d; /^VICTORY_/p'
+    env | LC_ALL=C sort | sed -n '/^VICTORY_PREWARM_WINDOW=/d; /^VICTORY_PREWARM_BUILD_ROOT=/d; /^VICTORY_METAL_HUD=/d; /^VICTORY_GAME_MODE=/d; /^VICTORY_/p'
 )
 fingerprint=$(
     printf '%s\n' "$WINEPREFIX" "$wine_id" "$binary_id" "$config_id" "$pack_path" "$pack_version" \
-        "$converter_id" "$bridge_id" "$unix_bridge_id" "$host_build" "$profile" |
-        shasum -a 256 | cut -d ' ' -f 1
+        "$converter_id" "$bridge_id" "$unix_bridge_id" "$host_build" "$profile"
+    if [ "$rebuild" = 1 ]; then
+        # Launcher-only changes can affect what gets prepared even when the
+        # Rust executable and bridge are byte-for-byte the same.
+        source_dir=$(cd "$(dirname "$0")" && pwd)
+        shasum -a 256 "$0" "$source_dir/play-main-mac.sh" "$source_dir/victory.sh"
+    fi
 )
+fingerprint=$(printf '%s\n' "$fingerprint" | shasum -a 256 | cut -d ' ' -f 1)
 
 receipt="$receipts/$fingerprint.ready"
+build_dir=
 if [ -s "$receipt" ]; then
-    shader_dir=$(sed -n '1p' "$receipt")
-    if has_shader_entries "$shader_dir" && [ -n "$(sed -n '2p' "$receipt")" ] &&
-        tail -n +2 "$receipt" | while IFS= read -r archive; do [ -s "$archive" ] || exit 1; done; then
+    shader_line=1
+    if [ "$rebuild" = 1 ]; then
+        shader_line=2
+        build_dir=$(sed -n '1p' "$receipt")
+    fi
+    shader_dir=$(sed -n "${shader_line}p" "$receipt")
+    archives_line=$((shader_line + 1))
+    valid_build=1
+    if [ "$rebuild" = 1 ]; then
+        case "$shader_dir" in "$build_dir"/shaders/*) [ -n "$build_dir" ] && [ -d "$build_dir" ] || valid_build=0 ;; *) valid_build=0 ;; esac
+    fi
+    if [ "$valid_build" = 1 ] && has_shader_entries "$shader_dir" && [ -n "$(sed -n "${archives_line}p" "$receipt")" ] &&
+        tail -n "+$archives_line" "$receipt" | while IFS= read -r archive; do [ -s "$archive" ] || exit 1; done; then
         printf 'Metal prewarm: using the prepared shader and pipeline caches\n' >&2
         if [ "${VICTORY_PREWARM_WINDOW:-1}" != 0 ]; then
             log=$(mktemp "$receipts/prewarm.XXXXXXXX")
@@ -115,12 +133,27 @@ if [ -s "$receipt" ]; then
             start_loading
             finish_loading
         fi
+        if [ "$rebuild" = 1 ]; then printf '%s\n' "$build_dir"; fi
         exit 0
     fi
 fi
 
+if [ "$rebuild" = 1 ]; then
+    build_root=$(posix_path "${VICTORY_PREWARM_BUILD_ROOT:-$receipts/builds}")
+    case "$build_root" in /*) ;; *) fail 'set VICTORY_PREWARM_BUILD_ROOT to an absolute path' ;; esac
+    mkdir -p "$build_root"
+    build_dir=$(mktemp -d "$build_root/build.XXXXXXXX")
+    export VICTORY_SHADER_CACHE_DIR="Z:$build_dir/shaders"
+    export VICTORY_METAL_CACHE="$build_dir"
+    cache_dir="$build_dir"
+fi
+
 log=$(mktemp "$receipts/prewarm.XXXXXXXX")
-printf 'Metal prewarm: preparing shaders and pipelines for this build and profile\n' >&2
+if [ "$rebuild" = 1 ]; then
+    printf 'Metal prewarm: rebuilding all shaders and pipelines for this build and profile\n' >&2
+else
+    printf 'Metal prewarm: preparing shaders and pipelines for this build and profile\n' >&2
+fi
 printf 'Metal prewarm: log at %s\n' "$log" >&2
 start_loading
 status=0
@@ -129,6 +162,11 @@ summary=$(sed -n '/^pipelines  *[0-9][0-9]* in the pack, .*: [1-9][0-9]* native 
 if [ "$status" -ne 0 ]; then
     tail -12 "$log" >&2
     fail "prebuild exited with status $status"
+fi
+if [ "$rebuild" = 1 ]; then
+    translated=$(sed -n '/^containers .*: 0 already cached, [1-9][0-9]* translated, [0-9][0-9]* refused$/p' "$log")
+    [ -n "$translated" ] || fail 'the shader rebuild did not report a fresh translation pass'
+    printf '%s\n' "$translated" >&2
 fi
 [ -n "$summary" ] || fail 'prebuild did not finish resolving native Metal pipelines'
 queued=$(sed -n 's/.* of \([0-9][0-9]*\) pipelines to make (100%), .* native Metal states resolved$/\1/p' "$log" | tail -1)
@@ -140,7 +178,11 @@ shader_dir=$(posix_path "$shader_dir")
 archives=$(list_metal_archives)
 has_shader_entries "$shader_dir" && [ -n "$archives" ] || fail 'prepared shaders or Metal archives are missing'
 stamp=$(mktemp "$receipts/receipt.XXXXXXXX")
-printf '%s\n' "$shader_dir" "$archives" >"$stamp"
+{
+    if [ "$rebuild" = 1 ]; then printf '%s\n' "$build_dir"; fi
+    printf '%s\n' "$shader_dir" "$archives"
+} >"$stamp"
 mv -f "$stamp" "$receipt"
 printf '%s\n' "$summary" >&2
 finish_loading
+if [ "$rebuild" = 1 ]; then printf '%s\n' "$build_dir"; fi

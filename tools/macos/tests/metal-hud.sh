@@ -22,9 +22,17 @@ EOF
 cat > "$fixture/wine/bin/wine" <<'EOF'
 #!/bin/sh
 printf '%s %s %s\n' "$2" "${MTL_HUD_ENABLED-unset}" "${VICTORY_METAL_FPS_OVERLAY-unset}"
+if [ -n "${FIXTURE_PREPARED_CACHE:-}" ]; then
+    [ "$VICTORY_METAL_CACHE" = "$FIXTURE_PREPARED_CACHE" ] &&
+        [ "$VICTORY_SHADER_CACHE_DIR" = "Z:$FIXTURE_PREPARED_CACHE/shaders" ] || exit 1
+fi
 EOF
 cat > "$fixture/tools/macos/prewarm-metal.sh" <<'EOF'
-printf 'prewarm %s %s\n' "${MTL_HUD_ENABLED-unset}" "${VICTORY_METAL_FPS_OVERLAY-unset}"
+if [ "${VICTORY_PREWARM_REBUILD:-0}" = 1 ]; then
+    printf '%s\n' "$FIXTURE_PREPARED_CACHE"
+else
+    printf 'prewarm %s %s\n' "${MTL_HUD_ENABLED-unset}" "${VICTORY_METAL_FPS_OVERLAY-unset}"
+fi
 EOF
 cat > "$fixture/tools/macos/run-game-mode.sh" <<'EOF'
 printf 'fullscreen launch\n'
@@ -37,7 +45,7 @@ unset MTL_HUD_ENABLED VICTORY_METAL_HUD VICTORY_METAL_FPS_OVERLAY VICTORY_GAME_M
 export PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export WINE="$fixture/wine/bin/wine" VICTORY_METAL_DLL=fixture
 export VICTORY_MSC_LIB="$fixture/converter" VICTORY_MIXVI_PROFILE=1
-export VICTORY_GPU=metal VICTORY_PREWARM=1
+export VICTORY_GPU=metal VICTORY_PREWARM=1 VICTORY_PREWARM_REBUILD=0
 export VICTORY_HELPER_DXC=fixture
 
 check() {
@@ -61,8 +69,10 @@ VICTORY_METAL_HUD=1 check 'prewarm unset 1
 fullscreen launch
 run 1 0' fixture.exe
 VICTORY_GAME_MODE=1 check 'translate unset 1' --prebuild "$fixture/shader-pack"
+FIXTURE_PREPARED_CACHE="$fixture/ready build" VICTORY_PREWARM_REBUILD=1 VICTORY_GAME_MODE=0 VICTORY_METAL_HUD=0 \
+    check 'run unset 1' fixture.exe
 
-export VICTORY_METAL_CACHE="$fixture/cache" VICTORY_PREWARM_WINDOW=0 WINEPREFIX="$fixture/prefix"
+export VICTORY_METAL_CACHE="$fixture/cache" VICTORY_PREWARM_WINDOW=0 VICTORY_PREWARM_REBUILD=0 WINEPREFIX="$fixture/prefix"
 export VICTORY_METAL_DLL="$fixture/metal/x86_64-windows/victory_metal.dll"
 export FIXTURE_SHADER_CACHE="$fixture/shaders" FIXTURE_WARM_CALLS="$fixture/warm-calls"
 mkdir -p "$fixture/game" "$fixture/metal/x86_64-windows" "$fixture/metal/x86_64-unix" \
@@ -73,8 +83,21 @@ printf 'fixture\n' > "$FIXTURE_SHADER_CACHE/ab/entry"
 printf 'fixture\n' > "$VICTORY_METAL_CACHE/metal-cache-v1-fixture/pipelines.metallib"
 cat > "$fixture/bin/prebuild" <<'EOF'
 #!/bin/sh
+set -eu
 printf 'warm\n' >> "$FIXTURE_WARM_CALLS"
-printf 'cache  %s (1 MB)\n' "$FIXTURE_SHADER_CACHE"
+shader_cache="$FIXTURE_SHADER_CACHE"
+if [ "${VICTORY_PREWARM_REBUILD:-0}" = 1 ]; then
+    shader_cache="${VICTORY_SHADER_CACHE_DIR#Z:}/fixture"
+    archive="$VICTORY_METAL_CACHE/metal-cache-v1-fixture/pipelines.metallib"
+    [ "$shader_cache" = "$VICTORY_METAL_CACHE/shaders/fixture" ]
+    [ ! -e "$shader_cache" ]
+    [ ! -e "$archive" ]
+    mkdir -p "$shader_cache/ab" "$(dirname "$archive")"
+    printf 'fresh\n' > "$shader_cache/ab/entry"
+    printf 'fresh\n' > "$archive"
+    printf 'containers  1 in 0.1 s: 0 already cached, 1 translated, 0 refused\n'
+fi
+printf 'cache  %s (1 MB)\n' "$shader_cache"
 printf '%s\n' '1 of 1 pipelines to make (100%), 1 native Metal states resolved' \
     'pipelines  1 in the pack, fixture: 1 native Metal pipeline states resolved (complete)'
 EOF
@@ -85,4 +108,18 @@ warm() {
 VICTORY_METAL_HUD=0 warm
 VICTORY_METAL_HUD=1 VICTORY_GAME_MODE=1 warm
 [ "$(cat "$FIXTURE_WARM_CALLS")" = warm ]
-printf 'Metal HUD and Game Mode: 6 launch checks and the prewarm reuse check passed\n'
+
+export VICTORY_PREWARM_REBUILD=1 VICTORY_PREWARM_BUILD_ROOT="$fixture/rebuilt"
+first=$(warm)
+[ -s "$first/shaders/fixture/ab/entry" ]
+[ -s "$first/metal-cache-v1-fixture/pipelines.metallib" ]
+[ "$(VICTORY_METAL_HUD=1 warm)" = "$first" ]
+[ "$(env -u VICTORY_PREWARM_BUILD_ROOT sh "$root/tools/macos/prewarm-metal.sh" \
+    "$fixture/bin/prebuild" "$fixture/victory.exe" "$fixture/game/title.exe")" = "$first" ]
+printf 'new build\n' > "$fixture/victory.exe"
+second=$(warm)
+[ "$second" != "$first" ]
+[ -s "$second/shaders/fixture/ab/entry" ]
+[ -s "$first/shaders/fixture/ab/entry" ]
+[ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 3 ]
+printf 'Metal launch, cache reuse, and full shader rebuild checks passed\n'

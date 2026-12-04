@@ -94,3 +94,7 @@ The producer readback replay used `/Volumes/KINGSTON/MIXVI-local-diagnostics/pri
 The replay without producer readbacks used `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-152557-480302-pppc-control-storage-10/0`. `window-143.jpg` shows the back of the orange uniform. In `window-172.jpg` and `window-178.jpg` most of the uniform is missing behind the ponytail.
 
 The compute boundary replay used `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-153012-747167-pppc-control-storage-10/0`. `window-172.jpg` shows the full back of the uniform, and `window-178.jpg` shows both shoulders after the camera turns.
+
+The first replay applying the boundary to each skinning batch used `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-154259-240097-pppc-control-storage-10/0`. `window-172.jpg` and `window-178.jpg` show the full uniform beside the window and after the turn toward the bunk.
+
+The follow-up preserved the guest barrier and disabled the producer tracing. Its captures are in `/Volumes/KINGSTON/MIXVI-local-diagnostics/prison-cut-current-archive-set-20261204-154717-912471-pppc-control-storage-10/0`. `window-168.jpg` and `window-170.jpg` show the uniform before the first capture request. `window-178.jpg` and `window-186.jpg` show both shoulders from different camera angles.

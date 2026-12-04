@@ -1594,7 +1594,7 @@ impl Recording {
             .ok().and_then(|value| value.parse().ok()).filter(|count| (1..=4096).contains(count)));
         // The packed-vertex skinning variant selects its 12-byte position
         // stream in the 50 MiB pool with this combination of format bits.
-        if hash != "512416d975ace48b" || *vertices != Some(words[2]) || words[1] & 0x2300_0000 != 0x2100_0000 {
+        if hash != super::PACKED_PRESKIN_SHADER || *vertices != Some(words[2]) || words[1] & 0x2300_0000 != 0x2100_0000 {
             return;
         }
         let Some(folder) = post_folder() else { return };

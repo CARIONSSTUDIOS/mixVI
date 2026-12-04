@@ -166,6 +166,8 @@ pub(crate) struct Segment {
     pub(crate) stream: Stream,
     /// Identifies a recorded segment in the opt-in pre-skin handoff trace.
     pub(crate) preskin_trace_id: u64,
+    /// This segment has recorded packed skinning since its last guest barrier.
+    preskin_batch: bool,
     /// The waits at its start.
     pub(crate) waits: Vec<ValueWait>,
     /// Bottom-of-pipe writes and query values, stored once the GPU has run it.
@@ -1290,6 +1292,16 @@ impl Recording {
         if compute {
             self.histogram_sync(&shader.hash);
             self.probe_compute_writers(shader, &translated.used);
+            if shader.hash == PACKED_PRESKIN_SHADER {
+                static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                self.current.preskin_batch |= *SYNC.get_or_init(|| {
+                    let on = crate::switch::on("VICTORY_METAL_PRESKIN_BATCH_BOUNDARY");
+                    if on {
+                        tracing::info!("VICTORY_METAL_PRESKIN_BATCH_BOUNDARY=1: end the compute encoder at the guest barrier after packed skinning");
+                    }
+                    on
+                });
+            }
         }
         true
     }
@@ -2440,6 +2452,8 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     dispatch_with(this, [x, y, z], flags);
 }
 
+const PACKED_PRESKIN_SHADER: &str = "512416d975ace48b";
+
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
     let mut touched: Vec<This> = Vec::new();
@@ -2541,6 +2555,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
         }
         if need_barrier {
             r.current.stream.barrier();
+            if std::mem::take(&mut r.current.preskin_batch) {
+                // Keep the guest barrier, including render ordering, and end the
+                // compute encoder once the parallel skinning batch reaches it.
+                if r.current.preskin_trace_id != 0 {
+                    tracing::info!(frame = crate::frame::current(), segment = r.current.preskin_trace_id,
+                        word = r.current.stream.words().len(), "metal pre-skin batch boundary");
+                }
+                r.current.stream.compute_boundary();
+            }
         }
         for (t, to_depth) in syncs {
             let side = if to_depth { crate::metal::texture::DEPTH } else { crate::metal::texture::TWIN };

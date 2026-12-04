@@ -537,10 +537,15 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
-    let key = if options.pppc_branch_trace {
+    let pppc_tag: &[u8] = match options.pppc_trace {
+        victory_shader::emit::PppcTrace::Off => b"",
+        victory_shader::emit::PppcTrace::Resampling => b"pppc branch trace",
+        victory_shader::emit::PppcTrace::Mask => b"pppc mask inputs trace",
+    };
+    let key = if !pppc_tag.is_empty() {
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"pppc branch trace");
+        h.update(pppc_tag);
         *h.finalize().as_bytes()
     } else {
         key
@@ -730,7 +735,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         }),
         wave32_lockstep: false,
         shadow_sample_trace: false,
-        pppc_branch_trace: false,
+        pppc_trace: victory_shader::emit::PppcTrace::Off,
         pppc_wave64: false,
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
         frame_seconds_at: None,

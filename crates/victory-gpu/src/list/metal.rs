@@ -2806,8 +2806,8 @@ impl Recording {
             let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.compute) else {
                 return true;
             };
-            let pppc_capture = p.pppc_branch_pipeline().filter(|_| max == 1)
-                .and_then(|pipeline| probe::pppc_branch_capture().map(|dump| (pipeline, dump)));
+            let pppc_capture = p.pppc_trace_pipeline().filter(|_| max == 1)
+                .and_then(|pipeline| probe::pppc_trace_capture().map(|dump| (pipeline, dump)));
             let p = pppc_capture.as_ref().map_or(p, |(pipeline, _)| *pipeline);
             self.flush_pending_clears();
             self.end_pass();
@@ -2833,7 +2833,7 @@ impl Recording {
             self.probe_sun_indirect(p, records_va, at, stride, max, count_va.zip(counted));
             self.probe_after_dispatch(p, None);
             if let Some((_, dump)) = pppc_capture {
-                tracing::info!(frame = crate::frame::current(), "metal PPPC branch trace dispatched");
+                tracing::info!(frame = crate::frame::current(), mode = ?crate::pipeline::metal::pppc_trace(), "metal PPPC trace dispatched");
                 self.current.stream.barrier();
                 self.current.target_dumps.push(dump);
             }

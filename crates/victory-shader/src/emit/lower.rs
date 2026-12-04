@@ -4372,7 +4372,7 @@ impl<'a> Lower<'a> {
         if self.x.mac.shadow_sample_trace {
             self.trace_shadow_checkpoint(inst, b, i);
         }
-        if self.x.mac.pppc_branch_trace {
+        if self.x.mac.pppc_trace != super::PppcTrace::Off {
             self.trace_pppc_checkpoint(inst, b, i);
         }
         match r {
@@ -10453,15 +10453,30 @@ impl<'a> Lower<'a> {
     }
 
     fn trace_pppc_checkpoint(&mut self, inst: &Inst, b: usize, i: usize) {
+        use super::PppcTrace::{Mask, Resampling};
         use Reg::{S, V};
-        let inputs: &[Reg] = match (inst.machine.offset, inst.name()) {
-            (0x110e0, "v_min_f32") => &[V(23), V(24)],
-            (0x11198, "v_rcp_f32") => &[S(2)],
-            (0x111a0, "v_mad_f32") => &[S(3), V(25)],
-            (0x111e4, "v_cmp_eq_u32") => &[V(25)],
-            (0x11298, "v_cmpx_ne_u32") => &[V(23)],
-            (0x225b4, "image_store") => &[V(4), V(0), V(8), V(9), V(10)],
-            (0x22694, "image_store") => &[V(16), V(0), V(8), V(9), V(10)],
+        let (inputs, result): (&[Reg], Option<Reg>) = match (self.x.mac.pppc_trace, inst.machine.offset, inst.name()) {
+            (Resampling, 0x110e0, "v_min_f32") => (&[V(23), V(24)], None),
+            (Resampling, 0x11198, "v_rcp_f32") => (&[S(2)], None),
+            (Resampling, 0x111a0, "v_mad_f32") => (&[S(3), V(25)], None),
+            (Resampling, 0x111e4, "v_cmp_eq_u32") => (&[V(25)], None),
+            (Resampling, 0x11298, "v_cmpx_ne_u32") => (&[V(23)], None),
+            // Tile receiver header, material classification and main branch.
+            (Mask, 0x0274, "v_readfirstlane_b32") => (&[V(1)], Some(S(89))),
+            (Mask, 0x02ec, "s_and_b32") => (&[S(68)], None),
+            (Mask, 0x1128, "v_and_b32") => (&[V(31)], Some(V(37))),
+            (Mask, 0x1134, "v_mov_b32") => (&[], Some(V(8))),
+            (Mask, 0x1154, "v_and_b32") => (&[V(32)], Some(V(7))),
+            (Mask, 0x11b8, "v_cmpx_ngt_f32") => (&[V(50)], None),
+            (Mask, 0x9148, "v_and_b32") => (&[V(31)], Some(V(49))),
+            (Mask, 0xcd84, "v_mov_b32") => (&[], Some(V(54))),
+            (Mask, 0xd470, "v_cmpx_eq_u32") => (&[V(54)], None),
+            // Output of each main shading path before the partner branch.
+            (Mask, 0x9120, "v_fmac_f32") => (&[S(0), V(25)], Some(V(8))),
+            (Mask, 0xcd70, "v_fmac_f32") => (&[S(2), V(25)], Some(V(8))),
+            (Mask, 0x11070, "v_fmac_f32") => (&[S(0), V(25)], Some(V(8))),
+            (_, 0x225b4, "image_store") => (&[V(4), V(0), V(8), V(9), V(10)], None),
+            (_, 0x22694, "image_store") => (&[V(16), V(0), V(8), V(9), V(10)], None),
             _ => return,
         };
         let zero = self.s.m.i32(0);
@@ -10470,6 +10485,11 @@ impl<'a> Lower<'a> {
             let Some(value) = inst.read(reg) else { return };
             let Ok(word) = self.i32_of(value) else { return };
             *out = word;
+        }
+        if let Some(reg) = result {
+            let Some(value) = inst.write(reg) else { return };
+            let Ok(word) = self.i32_of(value) else { return };
+            words[inputs.len()] = word;
         }
         let Ok(guard) = self.guard(b, i) else { return };
         self.trace_shadow_checkpoint_words(inst, words, guard);
@@ -10483,7 +10503,7 @@ impl<'a> Lower<'a> {
         let Val::I32(y) = self.compute_id("groupId.i32", 94, 1) else { return };
         let c = self.cur;
         let [one, ten, twenty] = [1, 10, 20].map(|n| self.s.m.i32(n));
-        let (selected, thread) = if self.x.mac.pppc_branch_trace {
+        let (selected, thread) = if self.x.mac.pppc_trace != super::PppcTrace::Off {
             // PPPC dispatches along x. A flat workgroup thread ID distinguishes
             // all four Metal SIMD groups that share the same tile.
             (guard, Some(self.relabelled_flat()))

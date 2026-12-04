@@ -75,7 +75,7 @@ const CHECKERBOARD_SHADOW: &str = "5cf00dc39042edaf";
 pub(crate) const PPPC_CHECKERBOARD: &str = "20b78ee12ecdb57d";
 static SHADOW_COMPARISON: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 static SHADOW_SAMPLE_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
-static PPPC_BRANCH_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
+static PPPC_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 
 static SHADOW_LINEAR_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 
@@ -91,9 +91,20 @@ fn shadow_sample_trace_on() -> bool {
     *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_METAL_TRACE_SHADOW_SAMPLES"))
 }
 
-fn pppc_branch_trace_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_METAL_TRACE_PPPC_BRANCH"))
+pub(crate) fn pppc_trace() -> victory_shader::emit::PppcTrace {
+    use victory_shader::emit::PppcTrace;
+    static MODE: OnceLock<PppcTrace> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if !cfg!(feature = "diagnostics") {
+            PppcTrace::Off
+        } else if crate::switch::on("VICTORY_METAL_TRACE_PPPC_MASK") {
+            PppcTrace::Mask
+        } else if crate::switch::on("VICTORY_METAL_TRACE_PPPC_BRANCH") {
+            PppcTrace::Resampling
+        } else {
+            PppcTrace::Off
+        }
+    })
 }
 
 pub(crate) fn shadow_comparison_on() -> bool {
@@ -108,7 +119,7 @@ pub(crate) fn shadow_comparison_on() -> bool {
 
 pub(super) fn retain_shadow_container(hash: &str) -> bool {
     (hash == CHECKERBOARD_SHADOW && (shadow_sample_trace_on() || shadow_comparison_on()))
-        || (hash == PPPC_CHECKERBOARD && pppc_branch_trace_on())
+        || (hash == PPPC_CHECKERBOARD && pppc_trace() != victory_shader::emit::PppcTrace::Off)
 }
 
 fn prepare_shadow_variant(shader: &Shader, options: victory_shader::emit::Options) -> Option<MetalPipeline> {
@@ -343,14 +354,15 @@ impl MetalPipeline {
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<MetalPipeline> {
         if let [shader] = shaders
             && shader.hash == PPPC_CHECKERBOARD
-            && pppc_branch_trace_on()
+            && pppc_trace() != victory_shader::emit::PppcTrace::Off
         {
-            PPPC_BRANCH_TRACE.get_or_init(|| {
+            PPPC_TRACE.get_or_init(|| {
+                let mode = pppc_trace();
                 let pipeline = prepare_shadow_variant(shader, victory_shader::emit::Options {
-                    pppc_branch_trace: true,
+                    pppc_trace: mode,
                     ..crate::shader_cache::runtime_options()
                 });
-                tracing::info!(ready = pipeline.is_some(), hash = PPPC_CHECKERBOARD, "metal PPPC branch trace pipeline");
+                tracing::info!(ready = pipeline.is_some(), ?mode, hash = PPPC_CHECKERBOARD, "metal PPPC trace pipeline");
                 pipeline
             });
         }
@@ -414,9 +426,9 @@ impl MetalPipeline {
         }
     }
 
-    pub(crate) fn pppc_branch_pipeline(&self) -> Option<&'static Self> {
-        if self.compute && self.stages[0].0.hash == PPPC_CHECKERBOARD && pppc_branch_trace_on() {
-            PPPC_BRANCH_TRACE.get()?.as_ref()
+    pub(crate) fn pppc_trace_pipeline(&self) -> Option<&'static Self> {
+        if self.compute && self.stages[0].0.hash == PPPC_CHECKERBOARD {
+            PPPC_TRACE.get()?.as_ref()
         } else {
             None
         }

@@ -715,6 +715,16 @@ pub const SHADOW_SAMPLE_UAV: u8 = 253;
 pub const SHADOW_SAMPLE_RECORDS: u32 = 262_144;
 pub const SHADOW_SAMPLE_RECORD_BYTES: u32 = 32;
 pub const SHADOW_SAMPLE_HEADER_BYTES: u32 = 16;
+
+/// The PPPC checkerboard diagnostics to record for a requested dispatch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PppcTrace {
+    #[default]
+    Off,
+    Resampling,
+    Mask,
+}
+
 /// `RootType::Other` code of a user-data dword the host fills at a dispatch
 /// whose counts are threads, not groups (the console's `DispatchX` with its
 /// thread-dimensions flag, 0x20): the dispatch's thread count in dimension
@@ -950,8 +960,8 @@ pub struct Options {
     pub wave32_lockstep: bool,
     /// Record bindless comparison samples and adaptive decisions from selected checkerboard groups.
     pub shadow_sample_trace: bool,
-    /// Record the PPPC checkerboard depth test, partner decision, and mask stores.
-    pub pppc_branch_trace: bool,
+    /// Record the PPPC checkerboard depth test or the earlier mask decisions.
+    pub pppc_trace: PppcTrace,
     /// Keep empty PPPC waves present for the depth-range exchange on Metal.
     pub pppc_wave64: bool,
     /// The dword at this byte of a constant buffer in a descriptor table,
@@ -1608,7 +1618,7 @@ fn emit_form_with(
             metal_bvh_read_feedback_only: options.metal_bvh_read_feedback_only,
             wave32_mask_joins: options.wave32_mask_joins,
             shadow_sample_trace: options.shadow_sample_trace,
-            pppc_branch_trace: options.pppc_branch_trace,
+            pppc_trace: options.pppc_trace,
             frame_seconds_at: options.frame_seconds_at,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,

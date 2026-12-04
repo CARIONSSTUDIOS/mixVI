@@ -423,9 +423,15 @@ pub(super) fn checkerboard_sample_capture() -> Option<TargetDump> {
     shadow_trace_capture(&CAPTURED, "shadow-comparison-samples")
 }
 
-pub(super) fn pppc_branch_capture() -> Option<TargetDump> {
+pub(super) fn pppc_trace_capture() -> Option<TargetDump> {
+    use victory_shader::emit::PppcTrace;
     static CAPTURED: AtomicU64 = AtomicU64::new(0);
-    shadow_trace_capture(&CAPTURED, "pppc-branch")
+    let name = match crate::pipeline::metal::pppc_trace() {
+        PppcTrace::Off => return None,
+        PppcTrace::Resampling => "pppc-branch",
+        PppcTrace::Mask => "pppc-mask",
+    };
+    shadow_trace_capture(&CAPTURED, name)
 }
 
 fn shadow_trace_capture(captured: &AtomicU64, name: &str) -> Option<TargetDump> {
@@ -803,24 +809,35 @@ impl Recording {
         if stage == "sun-cascade-checkerboard-pppc" {
             // Capture the receiver inputs, including the packed input to the mask write
             // and the depth plane reduced across both pixels of the checkerboard pair.
-            for word in [272, 296, 336, 344, 416] {
+            let material: &[u32] = if crate::pipeline::metal::pppc_trace() == victory_shader::emit::PppcTrace::Mask {
+                &[200, 240]
+            } else {
+                &[]
+            };
+            for word in [272, 296, 336, 344, 416].into_iter().chain(material.iter().copied()) {
                 let Some(address) = table.checked_add(u64::from(word) * 4) else { continue };
                 if !(start..end).contains(&address) {
                     continue;
                 }
                 let Some(texture) = heap.tex_at(((address - start) / step) as u32) else { continue };
-                let level = self.probe_srv_record(1, (0, word)).and_then(|(_, desc)| desc).map_or(0, |d| d[4]);
+                let desc = self.probe_srv_record(1, (0, word)).and_then(|(_, desc)| desc);
+                let level = desc.map_or(0, |d| d[4]);
                 tracing::info!(frame, stage, word, level, extent = ?shape(&texture), format = texture.format,
-                    handle = texture.handle, "metal cascade receiver input");
+                    handle = texture.handle, ?desc, "metal cascade receiver input");
                 if level >= texture.mips {
                     continue;
                 }
                 let name = format!("receiver-word{word}");
                 if texture.format == mtl::DEPTH32_FLOAT_STENCIL8 {
-                    if let Some(view) = texture.view((texture.format, texture.kind, level, 1, 0, 1, 0)) {
+                    let stencil = desc.is_some_and(|d| {
+                        crate::metal::format::pixel(crate::resource::pc_format(d[0])) == mtl::X32_STENCIL8
+                            || (d[0] == 0 && d[1] == 4 && d[6] == 1)
+                    });
+                    let format = if stencil { mtl::X32_STENCIL8 } else { texture.format };
+                    if let Some(view) = texture.view((format, texture.kind, level, 1, 0, 1, 0)) {
                         let size = ((texture.width >> level).max(1), (texture.height >> level).max(1));
                         let path = format!("post-{stage}-{name}-frame{frame}");
-                        self.probe_depth_view(texture, view.handle, size, folder, &path, false);
+                        self.probe_depth_view(texture, view.handle, size, folder, &path, stencil);
                     }
                 } else {
                     self.probe_post_image(frame, stage, &name, texture, level);
@@ -2804,6 +2821,7 @@ impl Recording {
     }
 
     pub(super) fn probe_targets(&mut self, pass: super::PassKey) {
+        self.probe_pppc_stencil_pass(pass.depth);
         if light_resolve_probe_on() || clothing_geometry_on() {
             return;
         }
@@ -2921,6 +2939,35 @@ impl Recording {
         if *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_MATERIAL_DEPTH")) {
             self.probe_depth_snapshot(depth, folder, &format!("pass-{pass}-rt-depth"));
         }
+    }
+
+    fn probe_pppc_stencil_pass(&mut self, depth: Option<(usize, [u32; 7])>) {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_PPPC_STENCIL_WRITERS")) {
+            return;
+        }
+        let frame = crate::frame::current();
+        let Some((asked, _)) = settings() else { return };
+        if asked.frame() != Some(frame) {
+            return;
+        }
+        let Some(folder) = post_folder() else { return };
+        let Some((resource, words)) = depth else { return };
+        let Some((attachment, texture, (w, h), slices, _)) = super::attachment_from(resource as This, words, true) else { return };
+        if texture.format != mtl::DEPTH32_FLOAT_STENCIL8 || texture.samples != 1
+            || texture.kind != crate::metal::texture::kind::TWO || slices != 1
+            || attachment.slice != 0 || w < 512 || h < 256
+        {
+            return;
+        }
+        let level = u32::from(attachment.level);
+        let Some(view) = texture.view((mtl::X32_STENCIL8, texture.kind, level, 1, 0, 1, 0)) else { return };
+        static PASSES: AtomicU64 = AtomicU64::new(0);
+        let Ok(pass) = PASSES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 32).then_some(n + 1)) else { return };
+        tracing::info!(frame, pass, handle = texture.handle, w, h, level,
+            shaders = ?self.pass_probe_shaders, "metal PPPC stencil render pass");
+        let name = format!("pppc-stencil-pass{pass}-handle{}-frame{frame}", texture.handle);
+        self.probe_depth_view(texture, view.handle, (w, h), folder, &name, true);
     }
 
     fn probe_depth_snapshot(&mut self, depth: Option<(usize, [u32; 7])>, folder: &std::path::Path, name: &str) {

@@ -1,0 +1,155 @@
+import AppKit
+import Darwin
+
+final class PrewarmWindow: NSObject {
+    private let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 520, height: 252),
+        styleMask: [.titled, .miniaturizable], backing: .buffered, defer: false
+    )
+    private let log: FileHandle
+    private let launcher: pid_t
+    private var pending = Data()
+    private var stoppedAt: Date?
+
+    private let title = NSTextField(labelWithString: "Preparing MIXVI")
+    private let cache = NSTextField(labelWithString: "Checking the cache for this build")
+    private let shaders = NSTextField(labelWithString: "Waiting to scan the shader pack")
+    private let library = NSTextField(labelWithString: "Waiting for the shader scan")
+    private let pipelines = NSTextField(labelWithString: "Waiting for Metal")
+    private let progress = NSProgressIndicator()
+
+    init(log: FileHandle, launcher: pid_t) {
+        self.log = log
+        self.launcher = launcher
+        super.init()
+
+        window.title = "MIXVI"
+        window.isReleasedWhenClosed = false
+        let content = window.contentView!
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 24),
+        ])
+        title.font = .systemFont(ofSize: 23, weight: .semibold)
+        stack.addArrangedSubview(title)
+        for (name, detail) in [
+            ("Shader cache", cache), ("Shader warmup", shaders),
+            ("Metal library", library), ("Pipeline build", pipelines),
+        ] {
+            let label = NSTextField(labelWithString: name)
+            label.font = .systemFont(ofSize: 13, weight: .semibold)
+            label.widthAnchor.constraint(equalToConstant: 116).isActive = true
+            detail.textColor = .secondaryLabelColor
+            detail.lineBreakMode = .byTruncatingTail
+            detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let row = NSStackView(views: [label, detail])
+            row.spacing = 8
+            stack.addArrangedSubview(row)
+            row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+        progress.style = .bar
+        progress.isIndeterminate = true
+        stack.addArrangedSubview(progress)
+        progress.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        progress.startAnimation(nil)
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        _ = Timer.scheduledTimer(timeInterval: 0.2, target: self, selector: #selector(update), userInfo: nil, repeats: true)
+    }
+
+    private func phaseProgress(_ line: String, kind: String) -> (String, Double)? {
+        guard let suffix = line.range(of: " \(kind) ("),
+              let start = line[..<suffix.lowerBound].range(of: ": ", options: .backwards) else { return nil }
+        let label = String(line[start.upperBound..<suffix.lowerBound])
+        let numbers = label.split(separator: " ")
+        guard numbers.count == 3, let done = Double(numbers[0]), let total = Double(numbers[2]), total > 0 else {
+            return nil
+        }
+        return (label, done * 100 / total)
+    }
+
+    private func setProgress(_ value: Double) {
+        progress.stopAnimation(nil)
+        progress.isIndeterminate = false
+        progress.doubleValue = value
+    }
+
+    private func consume(_ line: String) {
+        if line == "MIXVI prewarm reused" {
+            cache.stringValue = "Matching shader cache found"
+            shaders.stringValue = "Prepared shaders reused"
+            library.stringValue = "Prepared archives available"
+            pipelines.stringValue = "Prepared pipelines reused"
+        } else if let statistics = line.range(of: "; all files so far: ") {
+            cache.stringValue = String(line[statistics.upperBound...])
+            if let (count, percent) = phaseProgress(line, kind: "containers") {
+                shaders.stringValue = "\(count) containers checked (\(Int(percent))%)"
+                setProgress(percent)
+            }
+        } else if line.hasPrefix("containers   ") {
+            if let statistics = line.range(of: ": ") {
+                cache.stringValue = String(line[statistics.upperBound...])
+            }
+            shaders.stringValue = "Shader scan complete"
+            if library.stringValue.hasPrefix("Waiting") {
+                library.stringValue = "Loading Metal libraries and archive shards"
+            }
+            progress.isIndeterminate = true
+            progress.startAnimation(nil)
+        } else if let end = line.range(of: " binary archive shards opened"),
+                  line.hasPrefix("victory_metal: ") {
+            let count = line.dropFirst("victory_metal: ".count).prefix(upTo: end.lowerBound)
+            library.stringValue = "\(count) archive shards open. Others load on demand."
+        } else if let (count, percent) = phaseProgress(line, kind: "pipelines to make") {
+            if library.stringValue.hasPrefix("Loading") {
+                library.stringValue = "Metal libraries available"
+            }
+            pipelines.stringValue = "\(count) pipelines checked (\(Int(percent))%)"
+            setProgress(percent)
+        } else if line == "MIXVI prewarm ready" {
+            title.stringValue = "Ready to launch"
+            pipelines.stringValue = "Pipeline cache ready"
+            setProgress(100)
+            stoppedAt = Date()
+        } else if line.hasPrefix("MIXVI prewarm failed: ") {
+            title.stringValue = "Prewarm interrupted"
+            pipelines.stringValue = String(line.dropFirst("MIXVI prewarm failed: ".count))
+            progress.stopAnimation(nil)
+            stoppedAt = Date()
+        }
+    }
+
+    @objc private func update() {
+        if let data = try? log.readToEnd(), !data.isEmpty {
+            pending.append(data)
+            var start = pending.startIndex
+            while let newline = pending[start...].firstIndex(of: 10) {
+                consume(String(decoding: pending[start..<newline], as: UTF8.self))
+                start = pending.index(after: newline)
+            }
+            pending.removeSubrange(..<start)
+        }
+        if let end = stoppedAt {
+            if Date().timeIntervalSince(end) >= 1.4 { NSApp.terminate(nil) }
+        } else if kill(launcher, 0) != 0 {
+            NSApp.terminate(nil)
+        }
+    }
+}
+
+let arguments = CommandLine.arguments
+guard arguments.count == 3,
+      let log = FileHandle(forReadingAtPath: arguments[1]),
+      let launcher = pid_t(arguments[2]) else { exit(2) }
+let app = NSApplication.shared
+app.setActivationPolicy(.regular)
+let controller = PrewarmWindow(log: log, launcher: launcher)
+withExtendedLifetime(controller) { app.run() }

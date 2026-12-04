@@ -2,6 +2,7 @@
 # Starts the game with the settings main-mac is measured with (see README.md).
 # Usage: tools/macos/play-main-mac.sh <the game's executable> [more victory arguments]
 # To warm the same settings before a run: --prebuild <shader pack> [--jobs N]
+# Set VICTORY_PREWARM=1 to require a prepared native Metal cache before play.
 # Any switch you set yourself before running this wins over the defaults below.
 prebuild=0
 if [ "${1:-}" = --prebuild ]; then
@@ -17,6 +18,7 @@ d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 if [ "${VICTORY_MIXVI_PROFILE:-0}" = 1 ]; then
   d VICTORY_GPU metal
   d VICTORY_DIAGNOSTICS 1
+  d VICTORY_PREWARM 1
   d VICTORY_OUTPUT 1280x720
   d VICTORY_UI_SIZE 1280x720
   d VICTORY_RENDER_SCALE 0.833334

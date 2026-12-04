@@ -1,5 +1,6 @@
 //! Optional SSD copies of observed DirectStorage archive ranges.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::os::windows::fs::FileExt;
@@ -20,22 +21,36 @@ pub(super) struct ReadCache {
 
 impl ReadCache {
     pub(super) fn for_source(path: &str, source: &File) -> Option<&'static Self> {
-        static CACHE: OnceLock<Option<ReadCache>> = OnceLock::new();
-        let cache = CACHE
+        static CACHES: OnceLock<Option<HashMap<String, ReadCache>>> = OnceLock::new();
+        let cache = CACHES
             .get_or_init(|| {
                 let dir = std::env::var_os("VICTORY_DSTORAGE_READ_CACHE")?;
-                Self::load(Path::new(&dir))
+                Some(Self::load_set(Path::new(&dir)))
             })
-            .as_ref()?;
-        if !cache.source_path.eq_ignore_ascii_case(path) {
-            return None;
-        }
+            .as_ref()?
+            .get(&path.to_ascii_lowercase())?;
         if !cache.matches_source(source) {
             tracing::warn!(%path, "dstorage: read cache identity mismatch");
             return None;
         }
         tracing::info!(%path, pages = cache.pages.len(), "dstorage: SSD read cache active");
         Some(cache)
+    }
+
+    /// A single cache directory or a directory containing separate caches.
+    fn load_set(dir: &Path) -> HashMap<String, Self> {
+        if let Some(cache) = Self::load(dir) {
+            return HashMap::from([(cache.source_path.to_ascii_lowercase(), cache)]);
+        }
+        let Ok(entries) = dir.read_dir() else { return HashMap::new() };
+        let mut paths: Vec<_> = entries.filter_map(Result::ok).map(|entry| entry.path()).collect();
+        paths.sort_unstable();
+        let mut caches = HashMap::new();
+        for cache in paths.iter().filter_map(|path| Self::load(path)) {
+            let source = cache.source_path.to_ascii_lowercase();
+            caches.entry(source).or_insert(cache);
+        }
+        caches
     }
 
     fn load(dir: &Path) -> Option<Self> {
@@ -117,6 +132,30 @@ impl ReadCache {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn read_cache_set_selects_each_archive_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, source, byte) in [("first", "G:\\FIRST.RPF", 1), ("second", "G:\\second.rpf", 2)] {
+            let cache = dir.path().join(name);
+            std::fs::create_dir(&cache).unwrap();
+            std::fs::write(cache.join("index.txt"), format!("VICTORY-DSTORAGE-READ-CACHE-1\n{source}\n{BLOCK}\n0\n0\n")).unwrap();
+            std::fs::write(cache.join("pages.dat"), vec![byte; BLOCK as usize]).unwrap();
+        }
+        std::fs::create_dir(dir.path().join("incomplete")).unwrap();
+
+        let caches = ReadCache::load_set(dir.path());
+        assert_eq!(caches.len(), 2);
+        for (source, expected) in [("g:\\first.rpf", 1), ("g:\\second.rpf", 2)] {
+            let (file, offset) = caches[source].range(42, 1).unwrap();
+            let mut byte = [0];
+            assert_eq!(file.seek_read(&mut byte, offset).unwrap(), 1);
+            assert_eq!(byte, [expected]);
+        }
+        let single = ReadCache::load_set(&dir.path().join("first"));
+        assert_eq!(single.len(), 1);
+        assert!(single.contains_key("g:\\first.rpf"));
+    }
 
     #[test]
     fn read_cache_uses_only_complete_ranges_of_the_matching_source() {

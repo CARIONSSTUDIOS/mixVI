@@ -1,6 +1,6 @@
 # MIXVI continuation notes
 
-Updated: 2026-12-03
+Updated: 2026-12-04
 
 ## Current working base
 
@@ -514,6 +514,16 @@ The cache-on replay `prison-levels-on-20261204-014437-129645` and cache-off repl
 With the cache on, interior slot 2047 reached state 4 at +123.75 s and the wall and bunk were visible at the +132 s prologue title. With it off, the wall was missing at +132 and +135 s and the observer did not record state 4 before the cutoff. At +84 s the cached run showed the phone display and a white tabletop. The uncached shot showed the printed tabletop and a dark phone. Diner median FPS was 10.96 with the cache and 7.16 without it. Prison median FPS was 5.88 and 6.82, respectively. Both tests logged zero GPU errors and zero failed storage reads. The synthetic builder test checked a page boundary, a skipped block and a partial final block. A separate spot check matched 130 pages of the real cache to the original archive, and all 21 DirectStorage tests passed under Wine.
 
 The combined replay `prison-levels-combined-20261204-015026-091439` used the same block cache and the earlier byte-identical `packs.rpf` SSD copy. Host file descriptors confirmed that both were on the internal SSD, with `levels.rpf` on KINGSTON for fallback reads. The phone display and printed tabletop were both visible at +84 and +86 s. The wall and bunk were visible at the prologue title and interior slot 2047 reached state 4 at +118.74 s. There were 32 slow `levels.rpf` reads and zero slow `packs.rpf` reads. The total slow-read count fell to 1,339, including 526 during +126–151 s. Prison pacing still worsened compared with the cache-off run. Median reported FPS was 5.27, with 61 gaps of at least 155 ms and a longest gap of 1,408.96 ms over +130–151 s. At that longest gap the interval between title present requests was about 1,093 ms. The run logged zero GPU errors and zero failed reads. Device allocation peaked at 11,858 MiB and sampled process RSS at 8.60 GiB. Keep the normal launch on its existing storage setup while scene timing and lighting are investigated independently. The two local trial directories are under `~/Library/Caches/MIXVI/storage-trials`.
+
+#### SSD ranges from multiple archives
+
+`VICTORY_DSTORAGE_READ_CACHE` accepts an individual cache directory or a directory containing one cache per title path. Build each `index.txt` and `pages.dat` pair with `tools/macos/pack-dstorage-cache.sh`, then put the finished directories or symlinks to them under the collection directory. Set the switch to the collection path in Wine's `Z:\` form. Matching still checks each source's title path, size, modification time and first block. Reads use the SSD only when the full requested range is present. The default launcher leaves the cache off.
+
+The local test set added 385,089,536 bytes across 52 files, using completed reads that took at least 100 ms in four earlier openings. Both variants use the original SSD range cache for `levels.rpf` and the same byte-identical SSD `packs.rpf` copy. The local set and its staging logs are under `~/Library/Caches/MIXVI/storage-trials` and `target/mixvi-diagnostics/shadow-study`. The 22 DirectStorage tests passed under Wine, including separate archive lookups and the existing missing-page and original-file checks. The translated x86-64 diagnostics build passed.
+
+In `prison-range-set-archive-set-20261204-043832-355208`, the game bound 53 caches and recorded 1,017 SSD hits for the traced `octa_imposters.ttpf` file. Both 151-second replays used Rosetta 2, the same warm shader cache, both freeze guards and 600p-to-1080p MetalFX. From +126 to +151 s, reads taking at least 100 ms fell from 504 to 200 and the cell reported ready at +113.90 s versus +119.76 s in `prison-range-set-levels-20261204-043557-770668`. The wall and window were in the +131 s title capture in both. The two +84 s diner shots showed readable phone text. The control showed the printed placemat and the collection run showed the pale tabletop instead. This is a new local window reference for the missing-print capture.
+
+Diner median FPS was 7.55 and 9.68 in control and collection order. Prison medians from +130 to +151 s were 6.35 and 6.27 FPS. The longest +126–151 s gap rose from 885.55 to 1,072.44 ms. At the collection run's longest gap, the title went 805.85 ms between present requests and the frame spent 214.56 ms on the Metal present worker, including resource cleanup. Peak Metal allocation was 11,818 and 11,798 MiB. Both runs reported zero GPU errors and zero failed reads. This pair supports testing the SSD set as a loading option. It leaves frame delivery and the matching tabletop material unresolved.
 
 ### Retired Metal resource batches
 

@@ -48,7 +48,7 @@ The M4 profile reaches the diner and prison scenes through native Metal under Ro
 
 In captured frames with missing shoulders, the upper-back draw received 299 zeroed positions. An opt-in Metal encoder boundary after the skinning batch kept all 299 positions valid in both captured draws during a 190-second replay. The uniform also stayed visible up to the prison guard in a 208-second replay without GPU readbacks. The switch is off by default while frame pacing and more scenes are verified. [Prison garment captures](CONTINUE-WITH-AI.md#prison-hair-shoulders-and-late-interior)
 
-The diner phone can bind a black texture. A separate failure leaves the live app populated and produces near-black emissive output before lighting. In the dim close-up, the title and Metal matched byte for byte on both brightness inputs, and those values account for the measured shader output. [Instance and palette measurements](CONTINUE-WITH-AI.md#handset-palette-record)
+The diner phone can bind a black texture. A separate failure leaves the live app populated and produces near-black emissive output before lighting. The readable close-up selected a high-gain entry of the same blue tint. That entry was absent from the full palette in the reduced-ray replay, which darkened the shot. The preferred `levels` screenshot uses the original ray settings. [Bright and dim palette measurements](CONTINUE-WITH-AI.md#bright-handset-palette-selection)
 
 On `main`, six and eight DirectStorage workers reduced the worst measured stall around the prison cut, with walls and bunks appearing later in both trials. The ten-worker profile remains the control for the next streaming fix. [Storage comparison](CONTINUE-WITH-AI.md#storage-concurrency-on-main)
 

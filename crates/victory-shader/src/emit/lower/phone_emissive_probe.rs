@@ -41,7 +41,9 @@ impl Lower<'_> {
                 (mode, 0x1224, "v_fmac_f32") if mode.writes_base_color() => {
                     self.phone_emissive_capture.gain = inst.write(Reg::V(32)).and_then(|v| self.float_of(v).ok());
                 }
-                (PhoneEmissiveProbe::LateTerms, _, "v_mul_legacy_f32") => self.probe_phone_late_terms(inst),
+                (PhoneEmissiveProbe::LateTerms | PhoneEmissiveProbe::LateTermsWholeTarget, _, "v_mul_legacy_f32") => {
+                    self.probe_phone_late_terms(inst);
+                }
                 (PhoneEmissiveProbe::LateInputs, _, _) => self.probe_phone_late_inputs(inst, name),
                 (_, 0x8e4, "v_mul_legacy_f32") => {
                     self.phone_emissive_capture.gain = inst.read(Reg::V(21)).and_then(|value| self.float_of(value).ok());
@@ -195,6 +197,9 @@ impl Lower<'_> {
             let bias = self.s.m.f32(0.25f32.to_bits());
             let scaled = self.s.m.bin(self.cur, Bin::Mul, luminance, scale);
             let marked = self.s.m.bin(self.cur, Bin::Add, scaled, bias);
+            if mode == PhoneEmissiveProbe::LateTermsWholeTarget {
+                return Ok(Some([encoded_red, green, blue, marked]));
+            }
             let inside = self.phone_probe_patch()?;
             let mut channels = [encoded_red, green, blue, marked];
             if mode == PhoneEmissiveProbe::LateInputs {

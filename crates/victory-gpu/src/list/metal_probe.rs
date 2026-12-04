@@ -2024,6 +2024,15 @@ impl Recording {
         );
         tracing::info!(frame, source, palette, address, offset, saved_title, saved_metal, ?gpu_address, ?native,
             "metal handset palette readback");
+        if bytes <= 384 * 16 {
+            let mut table = vec![0; bytes as usize];
+            let title_table = crate::host::read_into(base as *const u8, &mut table)
+                && std::fs::write(folder.join(format!("phone-palette-table-title-{source}-frame{frame}.bin")), table).is_ok();
+            let metal_table = self.probe_buffer_snapshot(
+                base, bytes, folder.join(format!("phone-palette-table-metal-{source}-frame{frame}.bin")),
+            );
+            tracing::info!(frame, source, bytes, title_table, metal_table, "metal handset palette table readback");
+        }
     }
 
     fn probe_heap_buffer_entry(&self, descriptor: u64) -> Option<(u32, crate::descriptor::metal::Entry)> {
@@ -3858,7 +3867,7 @@ impl Recording {
             self.probe_material_binding(frame, stage, &material, layout, heap, index);
             self.probe_post_constants(frame, &format!("{stage}-uv-{index}"), 0, (2, 0));
             if let Some(folder) = post_folder() {
-                if phone_probe == victory_shader::emit::PhoneEmissiveProbe::LateInputs
+                if phone_probe.records_instance()
                     && (texture.width, texture.height) == (736, 1280)
                 {
                     self.probe_phone_instance_buffer(frame, index, folder);

@@ -544,6 +544,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         victory_shader::emit::PhoneEmissiveProbe::Facing => b"phone emissive facing ratio and gain to MRT5",
         victory_shader::emit::PhoneEmissiveProbe::LateTerms => b"phone late emissive factors and luminance to MRT0 in a 32-pixel patch",
         victory_shader::emit::PhoneEmissiveProbe::LateInputs => b"phone per-instance row and exact intensity alongside red terms to MRT0",
+        victory_shader::emit::PhoneEmissiveProbe::LateTermsWholeTarget => b"phone late emissive factors and luminance to MRT0",
     };
     let key = if !phone_tag.is_empty() {
         let mut h = blake3::Hasher::new();
@@ -858,6 +859,7 @@ fn phone_emissive_probe() -> victory_shader::emit::PhoneEmissiveProbe {
             Ok("facing") => PhoneEmissiveProbe::Facing,
             Ok("late-terms") => PhoneEmissiveProbe::LateTerms,
             Ok("late-inputs") => PhoneEmissiveProbe::LateInputs,
+            Ok("late-terms-whole-target") => PhoneEmissiveProbe::LateTermsWholeTarget,
             _ => PhoneEmissiveProbe::Off,
         }
     })
@@ -1538,6 +1540,7 @@ mod tests {
             PhoneEmissiveProbe::Facing,
             PhoneEmissiveProbe::LateTerms,
             PhoneEmissiveProbe::LateInputs,
+            PhoneEmissiveProbe::LateTermsWholeTarget,
         ].map(|mode| translation_build(probe(mode)));
         assert_eq!(keys.into_iter().collect::<std::collections::BTreeSet<_>>().len(), keys.len());
     }

@@ -773,11 +773,16 @@ pub enum PhoneEmissiveProbe {
     Facing,
     LateTerms,
     LateInputs,
+    LateTermsWholeTarget,
 }
 
 impl PhoneEmissiveProbe {
     pub fn writes_base_color(self) -> bool {
-        matches!(self, Self::LateTerms | Self::LateInputs)
+        self == Self::LateTerms || self.records_instance()
+    }
+
+    pub fn records_instance(self) -> bool {
+        matches!(self, Self::LateInputs | Self::LateTermsWholeTarget)
     }
 }
 

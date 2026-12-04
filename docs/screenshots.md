@@ -134,3 +134,9 @@ Frame 1670 in `prison-cut-current-archive-set-20261204-165222-104648-pppc-contro
 Frame 1626 in `prison-cut-current-archive-set-20261204-165941-041349-pppc-control-storage-10-phone-app-trace-late-inputs/0/post` has the exact row and brightness encoded in lighting surface 584. `phone-instance-title-36410-frame1626.bin` and `phone-instance-metal-36410-frame1626.bin` contain the matching 128-byte records. The original dim output is in lighting surface 1264.
 
 In `prison-cut-current-archive-set-20261204-170650-579849-pppc-control-storage-10-phone-app-trace-late-inputs/0`, `window-082.jpg` shows the dark handset beside the printed table, with the small diagnostic square. The local `post/phone-palette-{title,metal}-66513-frame…` files for frames 1651 and 1659 hold the matching 16-byte palette records, alongside the instance and live-app readbacks.
+
+Frame 1699 in `prison-cut-current-archive-set-20261204-171328-917183-pppc-control-storage-10-phone-app-trace-late-terms-whole-target/0/post` captures the earlier whole-target shader layout. Its MRT0 changes the appearance of the composite. The original dark emissive output is in `post-lighting-surfaces-word1264-frame1699-w1066-h600-f70-row4352.bin`.
+
+In `prison-cut-current-levels-20261204-171701-791191-pppc-control-storage-10-phone-app-trace-late-inputs/0`, `window-085.jpg` shows the readable app print above the diagnostic square. Frame 1678 in `post/` contains the handset source, original emissive attachment, selected palette row and entire palette for source index 35234.
+
+In `prison-cut-current-levels-20261204-172509-649551-pppc-control-storage-10-rt-low-phone-app-trace-late-inputs/0`, `window-086.jpg` shows the darker reduced-ray version of the same shot. The full Metal palette files for frames 1723 and 1731 contain only the low-gain entry with the handset's blue tint.

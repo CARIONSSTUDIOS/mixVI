@@ -260,7 +260,8 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
             }
             static PREFER_SECTION: OnceLock<bool> = OnceLock::new();
             let prefer_section = *PREFER_SECTION.get_or_init(|| crate::switch::on("VICTORY_METAL_ROOT_SECTION_SPANS"));
-            span_for_root_view(&map, va_u, first, run_end, lo_limit, prefer_section).or_else(|| find(&map, va_u))
+            span_for_root_view(&map, va_u, first, run_end, lo_limit, prefer_section, buf.is_some())
+                .or_else(|| find(&map, va_u))
         }
     };
     // A root view over a wrap a sweep unnamed (`evict_idle`) names its pages
@@ -305,7 +306,10 @@ fn root_span_start(map: &BTreeMap<usize, Wrap>, first: usize, end: usize, lo_lim
 /// Finds or builds a span covering `[va, run_end)` with an allocated heap pair
 /// id, extending backward to contiguous wraps down to `lo_limit` so all root
 /// views in the same chunk share one span. Under `WRAPS`' read lock (`map`).
-fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_end: usize, lo_limit: usize, prefer_section: bool) -> Option<Place> {
+fn span_for_root_view(
+    map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_end: usize, lo_limit: usize,
+    prefer_section: bool, registered_buffer: bool,
+) -> Option<Place> {
     let place_of = |start: usize, w: &Wrap| {
         let offset = va - start;
         Place {
@@ -438,6 +442,8 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
             // and is never registered.
             if wrap.owned {
                 super::budget::register_span(wrap.handle, run_len as u64, run_start as u64);
+                let source = if registered_buffer { &ROOT_BUFFER_SPANS } else { &ROOT_WINDOW_SPANS };
+                source.note_created(run_len);
             }
             if prefer_section && !wrap.owned && run_start > lo_limit
                 && map.range(lo_limit..run_start).next_back().is_some_and(|(&at, prev)| at + prev.len == run_start)
@@ -465,6 +471,39 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
 static SPANS: RwLock<BTreeMap<(usize, usize), Wrap>> = RwLock::new(BTreeMap::new());
 /// The longest span made: one starting further below an address cannot hold it.
 static SPAN_MAX: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative creations of native buffers over several title mappings. A
+/// virtual span reuses an existing buffer and does not count as an allocation.
+struct SpanCreations {
+    count: AtomicU64,
+    bytes: AtomicU64,
+}
+
+impl SpanCreations {
+    const fn new() -> Self {
+        Self { count: AtomicU64::new(0), bytes: AtomicU64::new(0) }
+    }
+
+    fn note_created(&self, len: usize) {
+        if trace_span_creations() {
+            self.count.fetch_add(1, Ordering::Relaxed);
+            self.bytes.fetch_add(len as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn totals(&self) -> (u64, u64) {
+        (self.count.load(Ordering::Relaxed), self.bytes.load(Ordering::Relaxed) >> 20)
+    }
+}
+
+fn trace_span_creations() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_SPAN_CREATIONS"))
+}
+
+static ROOT_BUFFER_SPANS: SpanCreations = SpanCreations::new();
+static ROOT_WINDOW_SPANS: SpanCreations = SpanCreations::new();
+static DIRECT_SPANS: SpanCreations = SpanCreations::new();
 
 #[derive(Clone, Copy, Default)]
 struct CachedWrap {
@@ -844,6 +883,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
             SPAN_MAX.fetch_max(run_len as u64, Ordering::Relaxed);
             if wrap.owned {
                 super::budget::register_span(wrap.handle, run_len as u64, run_start as u64);
+                DIRECT_SPANS.note_created(run_len);
             }
             spans.insert((run_start, run_len), wrap);
             None
@@ -2010,6 +2050,15 @@ fn log_memory_breakdown() {
         section_mapped_mib = sec_bytes >> 20,
         "metal memory breakdown"
     );
+    if trace_span_creations() {
+        let (root_buffer_count, root_buffer_mib) = ROOT_BUFFER_SPANS.totals();
+        let (root_window_count, root_window_mib) = ROOT_WINDOW_SPANS.totals();
+        let (direct_count, direct_mib) = DIRECT_SPANS.totals();
+        tracing::info!(
+            root_buffer_count, root_buffer_mib, root_window_count, root_window_mib,
+            direct_count, direct_mib, "metal span creations"
+        );
+    }
 }
 
 /// Wraps unnamed and taken out of the GPU's reach, their bytes, wraps named
@@ -3026,7 +3075,8 @@ mod tests {
         wrap(base, PAGE);
         let root = {
             let map = WRAPS.read().unwrap();
-            span_for_root_view(&map, base + 2 * PAGE, base + 2 * PAGE, base + 4 * PAGE, base, true).expect("root section span")
+            span_for_root_view(&map, base + 2 * PAGE, base + 2 * PAGE, base + 4 * PAGE, base, true, true)
+                .expect("root section span")
         };
         assert!(root.id.is_some());
         assert_eq!(root.handle, sec_handle);

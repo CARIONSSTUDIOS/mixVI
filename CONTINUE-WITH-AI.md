@@ -889,6 +889,17 @@ The largest SSD-run prison gap followed a 1,223.57 ms gap between title present 
 
 The workspace passed 1,183 tests with 30 ignored. The Wine/Metal speculative-pressure cull test and the asset policy passed.
 
+### Trial that skips texture scans below budget
+
+`VICTORY_METAL_CULL_SKIP_WITH_ROOM=1` skips collecting eviction candidates when the current sweep has no pending texture refusal and sampled plus retired copy bytes fit the existing cap. Mip upgrades and pressure reclamation still execute. The same-binary comparison used internal SSD logging, both freeze guards, Rosetta 2 and the same MetalFX profile. Both 151-second runs reported zero GPU errors and showed the uniform during the close-up at +148 s.
+
+| Replay | Scans of at least 25 ms | Longest frame gap at +125–151 s | Median FPS at +125–151 s | Peak Metal device allocation | Interior reached state 4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Trial on, `prison-cut-current-archive-set-20261204-132918-367358` | 0 | 2,510.29 ms | 3.46 | 12,172 MiB | +127.41 s |
+| Trial off, `prison-cut-current-archive-set-20261204-133155-375449` | 8 | 862.35 ms | 5.15 | 12,188 MiB | +121.57 s |
+
+The longest cull reached 627.97 ms with the trial and 428.51 ms in the control. The slowest control scan took 185.42 ms near shutdown. Slow frame gaps persisted with the scan skipped, so the measured results favor the control for playback. The experiment is saved separately. Private trial branch
+
 ### CPU and archive reads at the prison cut
 
 `prison-cpu-profile-20261204-012958-750491` used the restored build and stopped at +151 s. The first macOS `sample` attempt timed out. A two-second sample at about +141.7 s recorded 49 observations per thread. The title main thread was in Wine's `NtWaitForSingleObject` in 46 observations. The Metal submit worker was in its timed idle wait in 32. Each of the ten DirectStorage workers had 22–26 observations in Wine's first host `pread` call. In the built Wine source, this is before the fallback that can take the virtual-memory mutex. The sample coincided with longer present gaps, so its frame timing is excluded from comparison. The Windows event and the exact read blocking it are still unknown. The run logged zero GPU errors and zero failed storage reads.

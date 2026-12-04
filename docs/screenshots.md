@@ -22,5 +22,7 @@ Game captures are stored on KINGSTON at `/Volumes/KINGSTON/MIXVI-local-diagnosti
 | `prison-uniform-ssd-log-132102.jpg` | +148 s | The window, wall, ponytail and orange uniform are visible. The shoulders are continuous in this pose. |
 | `prison-downstream-shoulder-gaps-132532.jpg` | +148 s | The room and window are visible while large gaps expose the background through both shoulders. |
 | `prison-shoulder-gaps-interactive-132532.jpg` | +157 s | The movement tutorial is visible and the shoulder gaps persist in direct sunlight. |
+| `prison-cull-skip-trial-132918.jpg` | +148 s | Lucia's uniform and ponytail are visible in a rear cinematic close-up with the experimental scan skip enabled. |
+| `prison-cull-skip-control-133155.jpg` | +148 s | The control shows the uniform and ponytail in a similar cinematic close-up. This moment precedes the playable camera. |
 
 The entrance captures show different poses and loading times. The replays used the M4's native Metal backend, Rosetta 2, 1066×600 scene rendering and 1920×1080 MetalFX output. The HUD records the instrumented replay at each capture. See the [lighting measurements](../CONTINUE-WITH-AI.md#indirect-light-across-alternating-output-textures) and [scene timing notes](../CONTINUE-WITH-AI.md#scene-transitions-and-individual-frame-timing).

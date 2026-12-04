@@ -124,6 +124,7 @@ fn lowered_with(
 
 const EARLY: Mac = Mac {
     shadow_sample_trace: false,
+    pppc_branch_trace: false,
     early_depth: true,
     lock_helpers: false,
     lock_keys: false,
@@ -301,6 +302,7 @@ fn the_early_depth_option_reaches_the_translation() {
 
 const WRITERS: Mac = Mac {
     shadow_sample_trace: false,
+    pppc_branch_trace: false,
     early_depth: false,
     lock_helpers: true,
     lock_keys: true,

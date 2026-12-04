@@ -949,6 +949,8 @@ pub struct Options {
     pub wave32_lockstep: bool,
     /// Record bindless comparison samples and adaptive decisions from selected checkerboard groups.
     pub shadow_sample_trace: bool,
+    /// Record the PPPC checkerboard depth test, partner decision, and mask stores.
+    pub pppc_branch_trace: bool,
     /// The dword at this byte of a constant buffer in a descriptor table,
     /// read by a scalar buffer load at a constant offset, is the host's
     /// frame time instead: user data [`USER_FRAME_SECONDS`]
@@ -1598,6 +1600,7 @@ fn emit_form_with(
             metal_bvh_read_feedback_only: options.metal_bvh_read_feedback_only,
             wave32_mask_joins: options.wave32_mask_joins,
             shadow_sample_trace: options.shadow_sample_trace,
+            pppc_branch_trace: options.pppc_branch_trace,
             frame_seconds_at: options.frame_seconds_at,
             lds_rounds: options.lds_rounds,
             whole_wave: options.halves_whole_wave,

@@ -419,14 +419,23 @@ impl TargetDump {
 }
 
 pub(super) fn checkerboard_sample_capture() -> Option<TargetDump> {
+    static CAPTURED: AtomicU64 = AtomicU64::new(0);
+    shadow_trace_capture(&CAPTURED, "shadow-comparison-samples")
+}
+
+pub(super) fn pppc_branch_capture() -> Option<TargetDump> {
+    static CAPTURED: AtomicU64 = AtomicU64::new(0);
+    shadow_trace_capture(&CAPTURED, "pppc-branch")
+}
+
+fn shadow_trace_capture(captured: &AtomicU64, name: &str) -> Option<TargetDump> {
     use victory_shader::emit::{SHADOW_SAMPLE_HEADER_BYTES, SHADOW_SAMPLE_RECORD_BYTES, SHADOW_SAMPLE_RECORDS};
     let frame = crate::frame::current();
     if settings().and_then(|(at, _)| at.frame()) != Some(frame) {
         return None;
     }
     let folder = post_folder()?;
-    static CAPTURED: AtomicU64 = AtomicU64::new(0);
-    if CAPTURED.fetch_max(frame, Ordering::AcqRel) >= frame {
+    if captured.fetch_max(frame, Ordering::AcqRel) >= frame {
         return None;
     }
     let len = (SHADOW_SAMPLE_HEADER_BYTES + SHADOW_SAMPLE_RECORD_BYTES * SHADOW_SAMPLE_RECORDS) as usize;
@@ -434,7 +443,7 @@ pub(super) fn checkerboard_sample_capture() -> Option<TargetDump> {
     Some(TargetDump {
         buffer,
         len,
-        path: folder.join(format!("shadow-comparison-samples-frame{frame}.bin")),
+        path: folder.join(format!("{name}-frame{frame}.bin")),
         saved: AtomicBool::new(false),
         _texture: None,
     })

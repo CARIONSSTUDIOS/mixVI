@@ -72,8 +72,10 @@ pub(crate) struct MetalPipeline {
 }
 
 const CHECKERBOARD_SHADOW: &str = "5cf00dc39042edaf";
+const PPPC_CHECKERBOARD: &str = "20b78ee12ecdb57d";
 static SHADOW_COMPARISON: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 static SHADOW_SAMPLE_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
+static PPPC_BRANCH_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 
 static SHADOW_LINEAR_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 
@@ -89,6 +91,11 @@ fn shadow_sample_trace_on() -> bool {
     *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_METAL_TRACE_SHADOW_SAMPLES"))
 }
 
+fn pppc_branch_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_METAL_TRACE_PPPC_BRANCH"))
+}
+
 pub(crate) fn shadow_comparison_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -100,7 +107,8 @@ pub(crate) fn shadow_comparison_on() -> bool {
 }
 
 pub(super) fn retain_shadow_container(hash: &str) -> bool {
-    hash == CHECKERBOARD_SHADOW && (shadow_sample_trace_on() || shadow_comparison_on())
+    (hash == CHECKERBOARD_SHADOW && (shadow_sample_trace_on() || shadow_comparison_on()))
+        || (hash == PPPC_CHECKERBOARD && pppc_branch_trace_on())
 }
 
 fn prepare_shadow_variant(shader: &Shader, options: victory_shader::emit::Options) -> Option<MetalPipeline> {
@@ -334,6 +342,19 @@ impl MetalPipeline {
     /// reason, counted in [`refused`]) when it cannot be made.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<MetalPipeline> {
         if let [shader] = shaders
+            && shader.hash == PPPC_CHECKERBOARD
+            && pppc_branch_trace_on()
+        {
+            PPPC_BRANCH_TRACE.get_or_init(|| {
+                let pipeline = prepare_shadow_variant(shader, victory_shader::emit::Options {
+                    pppc_branch_trace: true,
+                    ..crate::shader_cache::runtime_options()
+                });
+                tracing::info!(ready = pipeline.is_some(), hash = PPPC_CHECKERBOARD, "metal PPPC branch trace pipeline");
+                pipeline
+            });
+        }
+        if let [shader] = shaders
             && shader.hash == CHECKERBOARD_SHADOW
             && shadow_sample_trace_on()
         {
@@ -388,6 +409,14 @@ impl MetalPipeline {
             } else {
                 SHADOW_SAMPLE_TRACE.get()?.as_ref()
             }
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn pppc_branch_pipeline(&self) -> Option<&'static Self> {
+        if self.compute && self.stages[0].0.hash == PPPC_CHECKERBOARD && pppc_branch_trace_on() {
+            PPPC_BRANCH_TRACE.get()?.as_ref()
         } else {
             None
         }

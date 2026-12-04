@@ -4372,6 +4372,9 @@ impl<'a> Lower<'a> {
         if self.x.mac.shadow_sample_trace {
             self.trace_shadow_checkpoint(inst, b, i);
         }
+        if self.x.mac.pppc_branch_trace {
+            self.trace_pppc_checkpoint(inst, b, i);
+        }
         match r {
             Ok(()) => Ok(()),
             Err(why) if effect => Err(unsupported(offset, why)),
@@ -10449,6 +10452,29 @@ impl<'a> Lower<'a> {
         self.trace_shadow_words(inst.machine.offset, checkpoint, words, guard);
     }
 
+    fn trace_pppc_checkpoint(&mut self, inst: &Inst, b: usize, i: usize) {
+        use Reg::{S, V};
+        let inputs: &[Reg] = match (inst.machine.offset, inst.name()) {
+            (0x110e0, "v_min_f32") => &[V(23), V(24)],
+            (0x11198, "v_rcp_f32") => &[S(2)],
+            (0x111a0, "v_mad_f32") => &[S(3), V(25)],
+            (0x111e4, "v_cmp_eq_u32") => &[V(25)],
+            (0x11298, "v_cmpx_ne_u32") => &[V(23)],
+            (0x225b4, "image_store") => &[V(4), V(0), V(8), V(9), V(10)],
+            (0x22694, "image_store") => &[V(16), V(0), V(8), V(9), V(10)],
+            _ => return,
+        };
+        let zero = self.s.m.i32(0);
+        let mut words = [zero; 5];
+        for (&reg, out) in inputs.iter().zip(&mut words) {
+            let Some(value) = inst.read(reg) else { return };
+            let Ok(word) = self.i32_of(value) else { return };
+            *out = word;
+        }
+        let Ok(guard) = self.guard(b, i) else { return };
+        self.trace_shadow_checkpoint_words(inst, words, guard);
+    }
+
     /// One group per grid cell keeps the capture small while retaining all
     /// lanes of each selected group. One counter orders events within a lane.
     fn trace_shadow_words(&mut self, site: usize, index: V, words: [V; 5], guard: Option<V>) {
@@ -10456,14 +10482,21 @@ impl<'a> Lower<'a> {
         let Val::I32(x) = self.compute_id("groupId.i32", 94, 0) else { return };
         let Val::I32(y) = self.compute_id("groupId.i32", 94, 1) else { return };
         let c = self.cur;
-        let [one, three, seven, ten, twenty] = [1, 3, 7, 10, 20].map(|n| self.s.m.i32(n));
-        let gx = self.s.m.bin(c, Bin::And, x, seven);
-        let gy = self.s.m.bin(c, Bin::And, y, seven);
-        let on_x = self.s.m.cmp(c, pred::EQ, gx, one);
-        let on_y = self.s.m.cmp(c, pred::EQ, gy, three);
-        let selected = self.s.m.bin(c, Bin::And, on_x, on_y);
-        let selected = guard.map_or(selected, |g| self.s.m.bin(c, Bin::And, selected, g));
-        let outer = self.begin_guarded(Some(selected));
+        let [one, ten, twenty] = [1, 10, 20].map(|n| self.s.m.i32(n));
+        let (selected, thread) = if self.x.mac.pppc_branch_trace {
+            // PPPC dispatches along x. A flat workgroup thread ID distinguishes
+            // all four Metal SIMD groups that share the same tile.
+            (guard, Some(self.relabelled_flat()))
+        } else {
+            let [three, seven] = [3, 7].map(|n| self.s.m.i32(n));
+            let gx = self.s.m.bin(c, Bin::And, x, seven);
+            let gy = self.s.m.bin(c, Bin::And, y, seven);
+            let on_x = self.s.m.cmp(c, pred::EQ, gx, one);
+            let on_y = self.s.m.cmp(c, pred::EQ, gy, three);
+            let selected = self.s.m.bin(c, Bin::And, on_x, on_y);
+            (Some(guard.map_or(selected, |g| self.s.m.bin(c, Bin::And, selected, g))), None)
+        };
+        let outer = self.begin_guarded(selected);
         let c = self.cur;
         let h = self.s.root_uav_handle(SHADOW_SAMPLE_UAV, false);
         let zero = self.s.m.i32(0);
@@ -10473,7 +10506,7 @@ impl<'a> Lower<'a> {
         let fits = self.s.m.cmp(c, pred::IULT, record, limit);
         let inner = self.begin_guarded(Some(fits));
         let c = self.cur;
-        let lane = self.lane_index();
+        let lane = thread.unwrap_or_else(|| self.lane_index());
         let y = self.s.m.bin(c, Bin::Shl, y, ten);
         let lane = self.s.m.bin(c, Bin::Shl, lane, twenty);
         let xy = self.s.m.bin(c, Bin::Or, x, y);

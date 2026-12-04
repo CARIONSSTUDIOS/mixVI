@@ -38,6 +38,8 @@ An independent CPU calculation matched all 3,185 sampled Metal triangle tests an
 
 The diner trace found failed triangle reads on pages that still had live unified-memory buffers. One page aged out twice, 36 frames apart. A diagnostics-only option can keep a confirmed single-page mapping alive for 96 frames. [Page ownership and retention results](CONTINUE-WITH-AI.md#primary-bvh-leaf-page-publication)
 
+Two diner replays found similar depth and base color alongside a threefold difference in tiled lighting. The follow-up tracked the indirect-light texture across both alternating backings and verified its three compute handoffs through to lighting. [Indirect-light capture results](CONTINUE-WITH-AI.md#indirect-light-across-alternating-output-textures)
+
 ## Run the measured MIXVI profile
 
 Use this checkout's launcher for both steps after setting up Wine and the native Metal bridge. Wine hosts the x86-64 game and runtime under Rosetta 2. MIXVI submits graphics directly to Metal with `VICTORY_GPU=metal` and uses Apple's Metal IR Converter for shaders. The profile renders the Series S scene at 1066×600 and presents it at 1920×1080 with MetalFX. It enables the tested lighting, material streaming and controller settings. The launcher accepts individual environment overrides.

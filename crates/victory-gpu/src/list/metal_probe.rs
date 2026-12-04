@@ -2064,32 +2064,58 @@ impl Recording {
 
     fn probe_scene_light_producer(&mut self, pipeline: &crate::pipeline::metal::MetalPipeline, before: bool) {
         let frame = crate::frame::current();
-        let Some(series) = scene_patch_producers(frame).filter(|_| sparse_gather_frame(frame)) else { return };
+        let Some(series) = scene_patch_producers(frame) else { return };
         let Some((shader, _)) = pipeline.stages.first() else { return };
-        let bindings: &[(u32, &str)] = match (shader.hash.as_str(), before) {
-            (SCREEN_PROBE_RESOLVE, true) => &[(120, "resolve-input-120")],
-            (SCREEN_PROBE_RESOLVE, false) => &[(160, "resolve-160"), (168, "resolve-168"), (176, "resolve-176")],
-            (FINAL_GATHER_0, true) if scene_gather_stage(pipeline).is_some() =>
-                &[(112, "gather-before-0"), (120, "gather-alt-before-0")],
-            (FINAL_GATHER_1, true) if scene_gather_stage(pipeline).is_some() =>
-                &[(112, "gather-before-1"), (120, "gather-alt-before-1")],
-            (FINAL_GATHER_0, false) if scene_gather_stage(pipeline).is_some() =>
-                &[(112, "gather-0"), (120, "gather-alt-0")],
-            (FINAL_GATHER_1, false) if scene_gather_stage(pipeline).is_some() =>
-                &[(112, "gather-1"), (120, "gather-alt-1")],
-            (FINAL_GATHER_0, false) => &[(112, "gather-0")],
-            (FINAL_GATHER_1, false) => &[(112, "gather-1")],
-            _ => return,
+        static TRACE_456: OnceLock<bool> = OnceLock::new();
+        let extra: &[(u32, &str)] = if *TRACE_456.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_INDIRECT_456")) {
+            // Each pair can point at the same backing. Keep both bindings
+            // available so a change of the ping-pong output is captured.
+            match (shader.hash.as_str(), before) {
+                (SCREEN_PROBE_RESOLVE, true) => &[(152, "indirect-456-resolve-before"), (200, "indirect-456-resolve-before")],
+                (SCREEN_PROBE_RESOLVE, false) => &[(152, "indirect-456-resolve-after"), (200, "indirect-456-resolve-after")],
+                ("71883e40620a567a", true) => &[(128, "indirect-456-71883e40-before"), (144, "indirect-456-71883e40-before")],
+                ("71883e40620a567a", false) => &[(128, "indirect-456-71883e40-after"), (144, "indirect-456-71883e40-after")],
+                ("6fad2980c2774c90", true) => &[(40, "indirect-456-6fad2980-before"), (48, "indirect-456-6fad2980-before")],
+                ("6fad2980c2774c90", false) => &[(40, "indirect-456-6fad2980-after"), (48, "indirect-456-6fad2980-after")],
+                _ => &[],
+            }
+        } else {
+            &[]
         };
+        let bindings: &[(u32, &str)] = match (sparse_gather_frame(frame), shader.hash.as_str(), before) {
+            (true, SCREEN_PROBE_RESOLVE, true) => &[(120, "resolve-input-120")],
+            (true, SCREEN_PROBE_RESOLVE, false) => &[(160, "resolve-160"), (168, "resolve-168"), (176, "resolve-176")],
+            (true, FINAL_GATHER_0, true) if scene_gather_stage(pipeline).is_some() =>
+                &[(112, "gather-before-0"), (120, "gather-alt-before-0")],
+            (true, FINAL_GATHER_1, true) if scene_gather_stage(pipeline).is_some() =>
+                &[(112, "gather-before-1"), (120, "gather-alt-before-1")],
+            (true, FINAL_GATHER_0, false) if scene_gather_stage(pipeline).is_some() =>
+                &[(112, "gather-0"), (120, "gather-alt-0")],
+            (true, FINAL_GATHER_1, false) if scene_gather_stage(pipeline).is_some() =>
+                &[(112, "gather-1"), (120, "gather-alt-1")],
+            (true, FINAL_GATHER_0, false) => &[(112, "gather-0")],
+            (true, FINAL_GATHER_1, false) => &[(112, "gather-1")],
+            _ => &[],
+        };
+        if bindings.is_empty() && extra.is_empty() {
+            return;
+        }
         let Some(&Root::Table(table)) = self.roots[1].get(1) else { return };
         let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
         static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        for &(word, stage) in bindings {
+        let mut captured = None;
+        for &(word, stage) in extra.iter().chain(bindings) {
             let at = table + u64::from(word) * 4;
             if !(start..end).contains(&at) {
                 continue;
             }
             let Some(texture) = heap.tex_at(((at - start) / step) as u32) else { continue };
+            if stage.starts_with("indirect-456-") {
+                if captured == Some(texture.handle) {
+                    continue;
+                }
+                captured = Some(texture.handle);
+            }
             if !matches!(texture.format, mtl::RGBA16_FLOAT | mtl::R32_UINT | mtl::RGB9E5_FLOAT) {
                 continue;
             }

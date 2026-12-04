@@ -352,7 +352,13 @@ fn scene_gather_on() -> bool {
 }
 
 fn trace_scene_gather(frame: u64) -> bool {
-    scene_gather_on() && scene_patch_producers(frame).is_some()
+    scene_gather_on() && scene_patch_producers(frame).is_some() && sparse_gather_frame(frame)
+}
+
+fn sparse_gather_frame(frame: u64) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !*ON.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_GATHER_SPARSE"))
+        || gather_atlas_frame(frame)
 }
 
 fn gather_buffer_writers_on() -> bool {
@@ -1530,7 +1536,7 @@ impl Recording {
         if name.starts_with("probe-material-hits-") {
             if before {
                 let stage = format!("{name}-before");
-                for binding in [(1, 48), (0, 16)] {
+                for binding in [(1, 0), (1, 48), (1, 136), (1, 152), (0, 16)] {
                     self.probe_light_buffer(frame, &stage, binding);
                 }
             }
@@ -1994,7 +2000,7 @@ impl Recording {
 
     fn probe_scene_light_producer(&mut self, pipeline: &crate::pipeline::metal::MetalPipeline, before: bool) {
         let frame = crate::frame::current();
-        let Some(series) = scene_patch_producers(frame) else { return };
+        let Some(series) = scene_patch_producers(frame).filter(|_| sparse_gather_frame(frame)) else { return };
         let Some((shader, _)) = pipeline.stages.first() else { return };
         let bindings: &[(u32, &str)] = match (shader.hash.as_str(), before) {
             (SCREEN_PROBE_RESOLVE, true) => &[(120, "resolve-input-120")],

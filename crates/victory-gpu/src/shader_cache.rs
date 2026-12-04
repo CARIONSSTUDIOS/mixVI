@@ -580,6 +580,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
             RayMissTaps(_) => h.update(b"Screen-probe ray-miss lookup sample and object ID trace v2"),
             ProbeRequests | ProbeGridUpdate => h.update(b"Screen-probe virtual allocation trace v2"),
             ProbeGeometry => h.update(b"Screen-probe geometry ID selection trace"),
+            ProbeMaterial(StandardHits) => h.update(b"Screen-probe material hits and destination probe trace"),
             ProbeMaterial(_) => h.update(b"Screen-probe material resolver atomics trace v2"),
             First(_) | Second(_) => h.update(b"Final Gather probe and candidate selection trace"),
         };

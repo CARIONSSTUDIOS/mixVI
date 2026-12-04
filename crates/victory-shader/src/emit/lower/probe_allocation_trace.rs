@@ -127,6 +127,7 @@ impl Lower<'_> {
             0x1ad0 => ((site, V(8), false), Some((site, V(8), true))),
             0x2710 => ((site, V(8), false), Some((site, V(17), true))),
             0x28d0 => ((site, V(9), false), None),
+            0x3374 | 0x338c => ((site, V(0), false), Some((site, V(23), true))),
             0x34b0 => ((site, V(12), false), Some((0x34bc, S(7), false))),
             _ => return,
         };

@@ -686,6 +686,20 @@ Both replays kept native Metal, 600p internal rendering, 1080p MetalFX and both 
 
 The x86-64 diagnostic release build, 1,183 workspace tests, focused Wine shader cache-key test and asset policy passed. The workspace reported 30 ignored tests.
 
+##### Screen and material IDs in the same lighting frame
+
+Enable the Gather, producer series, Gather store, ray-dispatch, material-hit and probe geometry traces together. Set `VICTORY_METAL_SCENE_PATCH_GATHER_SPARSE=1` to align Gather traces and producer readbacks with the atlas stride. The replays used `VICTORY_METAL_SCENE_PATCH_RAY_MISS_TAPS=0` and `VICTORY_METAL_SCENE_PATCH_INJECT_TILE_TRACE=7`. With injection tile tracing and the Gather buffer stages on, the same frame contains the active ray directions. Include `scene-patch,gather-input,inject-probe-radiance` in the image stages. The standard material trace records its destination probe and captures the native list and metadata bindings to validate the join. The local analyzer is `target/mixvi-diagnostics/shadow-study/analyze-scene-probe-ids.py`.
+
+The 137-second replay `diner-scene-patches-archive-set-20261204-092337-763029` sampled every 32nd frame. Nine active fallback rays reached empty injection tiles associated with 43 Gather pixel drops. The precise screen metadata and standard material tables contained the expected ID for all 47 sampled taps that had positive interpolation and visibility weight before the ID check. Every traced lookup matched the native grid word. For 42 taps the required ID was absent from the entire grid. For the other five it appeared two to three cells away in the same cascade.
+
+The 126-second repeat `diner-scene-patches-archive-set-20261204-092633-017895` sampled every eighth frame around the diner cut. Five active fallback rays reached empty tiles associated with 33 of the 34 observed Gather pixel drops. All 13 taps with positive weights before ID filtering required ID 331, which matched the screen metadata and was present in 98 standard material records. One grid cell carried ID 331 in each of the two dropout frames. That cell was two to four cells from the sampled taps. Six rejected taps in frame 1592 matched the current geometry writes for two specific cells. Standard material rays supplied ID 331 to both. The geometry inputs also carried 331, with counts of 11 and 26 against the live 128-hit cutoff, so both cells were written with ID 0.
+
+Across both runs, all 15,835 traced destination-probe reads matched the native material lists. The material and geometry passes shared both metadata buffer addresses in 43 captured dispatches. All 4,384 joined candidate IDs matched their source. Compare the scheduled rays, traversal results and counted hits for a probe that gets the required ID and nearby probes that miss it. The affected cells already receive rays from the expected material group.
+
+Both runs kept both freeze guards, Rosetta 2, 600p internal rendering and 1080p spatial MetalFX on native Metal. Both finished on schedule with zero logged Metal GPU errors and failed storage reads. Device allocations peaked at 11,583 and 11,823 MiB. In the denser replay, the +90-second shot still showed dark faces and uneven shadows. Its diagnostic HUD read 6.7 FPS, 148.7 ms and 12.7 GB RAM at that instant.
+
+The Windows x86-64 diagnostic release build, 1,183 workspace tests, focused Wine shader cache-key test and asset policy passed. The workspace reported 30 ignored tests.
+
 ### Scene transitions and individual frame timing
 
 The opening is ready only when the diner entrance, phone close-up, prison title, and later camera changes each show the scene's characters, props, room and lighting on their first visible frames. Record the visual transition and the frame gaps together. A scene that fills in several seconds later still has a loading defect.

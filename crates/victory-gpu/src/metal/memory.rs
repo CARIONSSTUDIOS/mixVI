@@ -1837,6 +1837,8 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
         trace_reap(frame, "texture residency", || super::texture::evict_copies(finished, m));
         trace_reap(frame, "texture cull", || super::texture::cull(finished));
         trace_reap(frame, "wrap residency", || sweep(finished, m));
+    } else if finished > 0 {
+        super::texture::cull_after_refusal(finished);
     }
     let mut popped = Vec::new();
     {

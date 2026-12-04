@@ -1838,6 +1838,32 @@ pub(crate) fn cull(frame: u64) {
     trace_reap(frame, "remade textures", drain_remade);
     trace_reap(frame, "idle targets", || evict_idle_targets(frame));
     trace_reap(frame, "staging textures", trim_staging_pool);
+    cull_copies(frame);
+}
+
+/// A refused upload can wait for the normal sweep even when old copies can
+/// make room. Reclaim copies after a finished frame and give their deferred
+/// Metal releases four frames to drain before reclaiming again.
+pub(crate) fn cull_after_refusal(frame: u64) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    static LAST_CULL: AtomicU64 = AtomicU64::new(0);
+
+    if !*ENABLED.get_or_init(|| crate::switch::on("VICTORY_METAL_CULL_ON_REFUSAL"))
+        || !(PRESSURE_NEEDED.load(Ordering::Acquire) || PRESSURE_SPARE_FULL.load(Ordering::Acquire))
+    {
+        return;
+    }
+    let claimed = LAST_CULL.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+        (last == 0 || frame.saturating_sub(last) >= 4).then_some(frame)
+    });
+    if claimed.is_ok() {
+        super::memory::trace_reap(frame, "texture refusal cull", || cull_copies(frame));
+    }
+}
+
+fn cull_copies(frame: u64) {
+    use super::memory::trace_reap;
+
     if !cull_on() {
         return;
     }

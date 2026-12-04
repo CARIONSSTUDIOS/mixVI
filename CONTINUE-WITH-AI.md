@@ -1588,6 +1588,12 @@ The longer switch-on replay `205940-743001-pppc-control-storage-10-story-baselin
 
 `VICTORY_METAL_TRACE_SPAN_CREATIONS=1` logs separate creation totals for native Metal views made for a registered root buffer, an unregistered root address, and an explicit byte-range binding. Compare differences between successive `metal span creations` rows with the active owned-span bytes in `metal memory breakdown`. Creation counters are cumulative and exclude virtual spans that reuse an existing buffer.
 
+### Targeted internal SSD cache
+
+Adding 543 pages (33.94 MiB) to the existing `levels.rpf` cache moved 224 of 224 repeats of previously slow requests to the internal SSD in a 170-second opening replay. The control served zero of 261 repeats from the cache. The traces recorded 101 versus 123 `levels.rpf` reads at or above 100 ms, all from the source volume. The new cache trial peaked at 11,409 MiB of Metal allocation versus 11,927 MiB, with no Metal errors in either run. Camera timing differed. The diner ran at 9.05 versus 6.27 FPS, the next prison interval at 6.08 versus 8.64 FPS, and the longest post-70-second gap was 783 versus 682 ms. The cache removes repeat reads from the external volume, and this pair leaves overall pacing and the bank crash unresolved.
+
+Use `tools/macos/extend-dstorage-read-cache.sh --base /path/to/cache --archive /path/to/levels.rpf --output-parent /path/on/internal/ssd control.log repeat.log` to rebuild the optional cache. The helper prints the new directory to use as `VICTORY_DSTORAGE_READ_CACHE` after mapping its path into Wine. It verifies the source identity and output bytes and preserves the base cache. Keep archives and caches outside Git. Local replay tags end in `211607-907753-pppc-control-storage-10-story-baseline-low-mip-pool-on-span-creations` and `211903-734919-pppc-control-storage-10-story-baseline-low-mip-pool-on-slow-read-cache-span-creations`.
+
 ## Private GitHub checkpoint
 
 Use `main` in the private MIXVI repository when continuing on another machine. The first ViMac checkpoint is `c0d5cf1`. Historical `Local-development-commit` trailers map older checkpoints to their original source commits. Keep the title files, shader caches, captures, and run logs outside the checkout. Check incoming pull requests in the private MIXVI origin while working. Merge on `main` only when the change addresses a project issue and the relevant tests do not show a regression.

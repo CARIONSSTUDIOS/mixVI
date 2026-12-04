@@ -41,9 +41,10 @@
 //! issuing reads (a read that ended in an error it does not expect, or was
 //! cancelled because the thread that issued it ended) or stops altogether (a
 //! failed wait ends it), the state never changes again. Three steps:
-//! - A second XInput module (`xinput1_3.dll`, its own handles and read thread
-//!   in Wine) reads the same pads all along. Its packet number moving while
-//!   ours stays still means our read is behind: the slot shows its reading.
+//! - Once the primary module finds a pad, a second XInput module
+//!   (`xinput1_3.dll`, its own handles and read thread in Wine) reads it too.
+//!   Its packet number moving while ours stays still means our read is behind:
+//!   the slot shows its reading.
 //! - A pad off rest with the same packet number for `REARM_STILL`, or behind
 //!   the second module, gets its read re-armed: `XInputEnable(FALSE)` then
 //!   `TRUE`, which cancels each pad's read and issues a new one and keeps the
@@ -711,7 +712,7 @@ impl PadRearm {
         if let Some(on) = self.on {
             return on;
         }
-        let mut on =
+        let on =
             std::env::var("VICTORY_PAD_REARM").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
         if on && let Ok(v) = std::env::var("VICTORY_PAD_STALE_REST") {
             match v.trim().parse::<f64>() {
@@ -728,24 +729,27 @@ impl PadRearm {
                 ),
             }
         }
-        if on {
-            match helper::Helper::start() {
-                Ok(helper) => {
-                    tracing::info!(
-                        still_s = secs(REARM_STILL),
-                        wait_s = secs(REARM_WAIT),
-                        "pad rearm: a host pad off rest with the same packet number re-arms its read; a pad still frozen that the second XInput module finds gone reads at rest (VICTORY_PAD_REARM)"
-                    );
-                    self.helper = Some(helper);
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "pad rearm: no helper thread; VICTORY_PAD_REARM is off");
-                    on = false;
-                }
-            }
-        }
         self.on = Some(on);
         on
+    }
+
+    fn start_helper(&mut self) -> bool {
+        match helper::Helper::start() {
+            Ok(helper) => {
+                tracing::info!(
+                    still_s = secs(REARM_STILL),
+                    wait_s = secs(REARM_WAIT),
+                    "pad rearm: a host pad off rest with the same packet number re-arms its read; a pad still frozen that the second XInput module finds gone reads at rest (VICTORY_PAD_REARM)"
+                );
+                self.helper = Some(helper);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "pad rearm: no helper thread; VICTORY_PAD_REARM is off");
+                self.on = Some(false);
+                false
+            }
+        }
     }
 
     /// Whether XInput may be asked about pads, or set their rumble, now.
@@ -773,7 +777,11 @@ impl PadRearm {
         main: Option<Option<(PadState, u32)>>,
         now: u64,
     ) -> Option<PadState> {
-        if !self.on() {
+        // Wine can start both modules' SetupAPI enumeration on their first
+        // poll. Wait for the primary module to report a connected pad.
+        if !self.on()
+            || (self.helper.is_none() && (!matches!(main, Some(Some(_))) || !self.start_helper()))
+        {
             return main.flatten().map(|(pad, _)| pad);
         }
         let second = match self.helper.as_ref().and_then(helper::Helper::second) {

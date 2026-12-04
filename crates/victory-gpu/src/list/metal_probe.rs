@@ -5,8 +5,9 @@ use super::{Recording, Root, This};
 use crate::metal::format::mtl;
 use crate::metal::{SharedBuffer, texture::MetalTexture};
 use crate::pipeline::metal::{
-    FINAL_GATHER_0, FINAL_GATHER_1, INJECT_PROBE_RADIANCE, MetalPipeline, RESOLVE_PROBE_RAY_MISS,
-    injection_trace_on, ray_miss_trace_on,
+    FINAL_GATHER_0, FINAL_GATHER_1, INJECT_PROBE_RADIANCE, MetalPipeline, REGISTER_PROBE_REQUESTS,
+    RESOLVE_PROBE_RAY_MISS, UPDATE_PROBE_GRID, injection_trace_on, probe_allocation_trace_on,
+    ray_miss_trace_on,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -300,7 +301,7 @@ struct ScenePatchSeries {
 }
 
 static SCENE_GATHER_ANCHOR: AtomicU64 = AtomicU64::new(0);
-static GATHER_BUFFER_RANGES: Mutex<BTreeMap<(u64, u64), u32>> = Mutex::new(BTreeMap::new());
+static GATHER_BUFFER_RANGES: Mutex<BTreeMap<(u64, u64), (u8, u32)>> = Mutex::new(BTreeMap::new());
 
 impl ScenePatchSeries {
     fn contains(&self, frame: u64) -> bool {
@@ -555,13 +556,15 @@ pub(super) fn pppc_trace_capture() -> Option<TargetDump> {
 }
 
 pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static MetalPipeline, TargetDump)> {
-    static CAPTURED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static CAPTURED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
     let trace = pipeline.gather_store_pipeline()?;
     let (shader, _) = pipeline.stages.first()?;
     let frame = crate::frame::current();
     let (variant, name) = match shader.hash.as_str() {
         INJECT_PROBE_RADIANCE if trace_scene_gather(frame) && gather_atlas_frame(frame) => (2, "probe-inject-samples"),
         RESOLVE_PROBE_RAY_MISS if trace_scene_gather(frame) && gather_atlas_frame(frame) => (3, "probe-ray-miss-samples"),
+        REGISTER_PROBE_REQUESTS if trace_scene_gather(frame) && gather_atlas_frame(frame) => (4, "probe-allocation-requests"),
+        UPDATE_PROBE_GRID if trace_scene_gather(frame) && gather_atlas_frame(frame) => (5, "probe-grid-update"),
         FINAL_GATHER_0 if trace_scene_gather(frame) => (0, "gather-stores-0"),
         FINAL_GATHER_1 if trace_scene_gather(frame) => (1, "gather-stores-1"),
         _ => return None,
@@ -1336,10 +1339,11 @@ impl Recording {
         if (gather_buffer_writers_on() || ray_dispatch_trace_on())
             && matches!((stage, slot, offset),
                 ("gather-1-inputs", 0, 264 | 280) | ("gather-inject-rays", 1, 32 | 40)
-                | ("ray-miss-identity" | "ray-miss-grid", 0, 400))
+                | ("ray-miss-identity" | "ray-miss-grid", 0, 400)
+                | ("probe-grid-update-before", 0, 40))
             && let Some(end) = address.checked_add(bytes)
         {
-            GATHER_BUFFER_RANGES.lock().unwrap_or_else(|e| e.into_inner()).insert((address, end), offset);
+            GATHER_BUFFER_RANGES.lock().unwrap_or_else(|e| e.into_inner()).insert((address, end), (slot, offset));
         }
         let cap = match (stage, slot, offset) {
             // Ray indices can point anywhere in the direction table. Keep
@@ -1350,6 +1354,7 @@ impl Recording {
             ("gather-inject-rays", 0, 56) | ("gather-inject-rays", 1, 32 | 40) => 2 << 20,
             ("ray-dispatch-bin-after", 1, 16) | ("ray-dispatch-miss-before", 1, 88) => 4 << 20,
             ("ray-miss-identity", 0, 64 | 392 | 400) | ("ray-miss-grid", 0, 400) => 2 << 20,
+            ("probe-allocation-registered" | "probe-grid-update-before" | "probe-grid-update-after", _, _) => 768 << 10,
             (stage, 1, _) if stage.starts_with("ray-dispatch-") => 2 << 20,
             (stage, 1, 16) if stage.starts_with("gather-prefilter-") => 256 << 10,
             _ => 128 << 10,
@@ -1371,10 +1376,10 @@ impl Recording {
             // A root UAV has no size. Report it only when its base address
             // lies inside a range already bound to the consumer.
             let end = address.saturating_add(bytes.unwrap_or(1));
-            for (&(start, stop), &gather_word) in ranges.iter() {
+            for (&(start, stop), &(gather_slot, gather_word)) in ranges.iter() {
                 if address < stop && start < end {
                     tracing::info!(frame, hash = %shader.hash, slot = used.slot,
-                        word = used.table_offset_dwords, address, ?bytes, gather_word, gather_address = start,
+                        word = used.table_offset_dwords, address, ?bytes, gather_slot, gather_word, gather_address = start,
                         "metal Final Gather buffer candidate writer");
                 }
             }
@@ -1405,7 +1410,7 @@ impl Recording {
         let Some(translated) = shader.translated() else { return };
         let grids = {
             let ranges = GATHER_BUFFER_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-            ranges.iter().filter_map(|(&range, &word)| (word == 400).then_some(range))
+            ranges.iter().filter_map(|(&range, &binding)| (binding == (0, 400)).then_some(range))
                 .collect::<Vec<_>>()
         };
         for (start, end) in grids {
@@ -1421,6 +1426,37 @@ impl Recording {
             let name = format!("ray-miss-grid-write-{}-seq{seq}-frame{frame}.bin", shader.hash);
             if self.probe_buffer_snapshot(start, len, folder.join(name)) {
                 tracing::info!(frame, %shader.hash, address = start, len, seq, "metal ray miss grid candidate writer");
+            }
+        }
+    }
+
+    fn probe_allocation_buffers(&mut self, pipeline: &MetalPipeline, before: bool) {
+        let frame = crate::frame::current();
+        if !probe_allocation_trace_on() || !trace_scene_gather(frame) || !gather_atlas_frame(frame) {
+            return;
+        }
+        let Some((shader, _)) = pipeline.stages.first() else { return };
+        let (stage, bindings): (&str, &[(u8, u32)]) = match (shader.hash.as_str(), before) {
+            (REGISTER_PROBE_REQUESTS, false) => ("probe-allocation-registered", &[(1, 0), (1, 16)]),
+            (UPDATE_PROBE_GRID, true) => ("probe-grid-update-before", &[(0, 40), (1, 24), (1, 120)]),
+            (UPDATE_PROBE_GRID, false) => ("probe-grid-update-after", &[(1, 48), (1, 96), (1, 120)]),
+            _ => return,
+        };
+        for &binding in bindings {
+            self.probe_light_buffer(frame, stage, binding);
+        }
+    }
+
+    pub(super) fn probe_previous_grid_copy(&self, dst: u64, src: u64, bytes: u64) {
+        let frame = crate::frame::current();
+        if !probe_allocation_trace_on() || !gather_buffer_writers_on() || !trace_scene_gather(frame) {
+            return;
+        }
+        let ranges = GATHER_BUFFER_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        for (&(start, end), &binding) in ranges.iter() {
+            if binding == (0, 40) && dst < end && start < dst.saturating_add(bytes) {
+                tracing::info!(frame, dst, src, bytes, grid_address = start, grid_bytes = end - start,
+                    "metal previous probe grid copy");
             }
         }
     }
@@ -1442,8 +1478,8 @@ impl Recording {
                 let ranges = GATHER_BUFFER_RANGES.lock().unwrap_or_else(|e| e.into_inner());
                 let color = used.iter().filter(|u| u.kind == ResourceType::Uav)
                     .filter_map(|u| self.compute_buffer_binding(u))
-                    .any(|(address, bytes)| ranges.iter().any(|(&(start, stop), &word)| {
-                        word == 32 && address < stop && start < address.saturating_add(bytes.unwrap_or(1))
+                    .any(|(address, bytes)| ranges.iter().any(|(&(start, stop), &binding)| {
+                        binding == (1, 32) && address < stop && start < address.saturating_add(bytes.unwrap_or(1))
                     }));
                 if !color { return None }
                 "material"
@@ -1702,6 +1738,7 @@ impl Recording {
     ) {
         self.probe_ray_dispatch_buffers(pipeline, false, groups);
         self.probe_ray_grid_writes(pipeline);
+        self.probe_allocation_buffers(pipeline, false);
         self.probe_gather_buffer_stage(pipeline, "after");
         self.probe_packed_clothing_cull_records(pipeline, "after", groups);
         self.probe_scene_light_producer(pipeline, false);
@@ -1734,6 +1771,7 @@ impl Recording {
     }
 
     pub(super) fn probe_before_dispatch(&mut self, pipeline: &crate::pipeline::metal::MetalPipeline) {
+        self.probe_allocation_buffers(pipeline, true);
         self.probe_ray_dispatch_buffers(pipeline, true, None);
         self.probe_gather_buffer_stage(pipeline, "before");
         self.probe_scene_light_producer(pipeline, true);

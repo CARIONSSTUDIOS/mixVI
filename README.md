@@ -235,6 +235,8 @@ The ray-miss trace followed 156 sampled lighting drops through ten empty probes.
 
 The sample trace found that 15 of 24 detailed taps feeding selected empty probes had positive weight until the ID check. They sampled the grid's ID 0 while the lookup required ID 171. The screen IDs and material lookups matched the captured native resources. [Probe grid and object ID measurements](CONTINUE-WITH-AI.md#ray-miss-sample-identity-and-probe-grid)
 
+The allocation trace matched all 5,210 requests to their grid writes. The updater retained IDs from populated input cells and assigned ID 0 to all 200 empty input cells. [Probe allocation and retained IDs](CONTINUE-WITH-AI.md#probe-allocation-requests-and-retained-ids)
+
 Native Metal captures show that the white diner tabletop has already lost its print in the base-color input to lighting. In a matched close-up, an optional draw-time retry left zero of 210 sampled decal bindings missing, compared with 17 of 200 in the control. The placemats were visible in both runs. The white-tabletop fix remains unverified and the retry stays opt-in. [Tabletop capture and material bindings](CONTINUE-WITH-AI.md#diner-tabletop-material)
 
 A follow-up replay traced several prison lighting bands to the checkerboard shader's screen-space visibility pass. The optional `VICTORY_METAL_SCREEN_SHADOW_LINEAR=1` trial produced fewer sharp steps in the sampled prison view. The captures used different camera angles and bands remained in the diner. Both runs reached the prison at 600p with 1080p MetalFX under Rosetta 2 and reported zero GPU errors.

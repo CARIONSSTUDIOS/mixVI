@@ -32,6 +32,7 @@ mod f64_sum;
 mod fast_math;
 mod gather_trace;
 mod ray_miss_trace;
+mod probe_allocation_trace;
 mod inject_trace;
 mod halves;
 mod host16;
@@ -4406,6 +4407,8 @@ impl<'a> Lower<'a> {
             Some(super::GatherStoreTrace::RayMissTaps(residue)) => {
                 self.trace_ray_miss(inst, b, i, Some(residue));
             }
+            Some(super::GatherStoreTrace::ProbeRequests) => self.trace_probe_requests(inst, b, i),
+            Some(super::GatherStoreTrace::ProbeGridUpdate) => self.trace_probe_grid_update(inst, b, i),
             _ => {}
         }
         match r {

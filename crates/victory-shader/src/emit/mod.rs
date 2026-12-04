@@ -727,6 +727,8 @@ pub enum GatherStoreTrace {
     InjectTiles(u32),
     RayMiss,
     RayMissTaps(u32),
+    ProbeRequests,
+    ProbeGridUpdate,
 }
 
 /// The PPPC checkerboard diagnostics to record for a requested dispatch.

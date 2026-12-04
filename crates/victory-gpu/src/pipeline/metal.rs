@@ -77,10 +77,12 @@ pub(crate) const FINAL_GATHER_0: &str = "2dc364df5d3278b8";
 pub(crate) const FINAL_GATHER_1: &str = "940c2635dc1312f4";
 pub(crate) const INJECT_PROBE_RADIANCE: &str = "6bb493a39685ddcc";
 pub(crate) const RESOLVE_PROBE_RAY_MISS: &str = "b48d48f8304e5bd3";
+pub(crate) const REGISTER_PROBE_REQUESTS: &str = "14264103296aa43a";
+pub(crate) const UPDATE_PROBE_GRID: &str = "715da27a0501263f";
 static SHADOW_COMPARISON: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 static SHADOW_SAMPLE_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 static PPPC_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
-static GATHER_STORE_TRACE: [OnceLock<Option<MetalPipeline>>; 4] = [const { OnceLock::new() }; 4];
+static GATHER_STORE_TRACE: [OnceLock<Option<MetalPipeline>>; 6] = [const { OnceLock::new() }; 6];
 
 static SHADOW_LINEAR_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 
@@ -166,8 +168,17 @@ pub(crate) fn ray_miss_taps() -> Option<u32> {
     })
 }
 
+pub(crate) fn probe_allocation_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_METAL_SCENE_PATCH_PROBE_ALLOCATIONS")
+    })
+}
+
 fn gather_store_trace_options(hash: &str) -> Option<(usize, victory_shader::emit::GatherStoreTrace)> {
-    use victory_shader::emit::GatherStoreTrace::{First, Inject, InjectTiles, RayMiss, RayMissTaps, Second};
+    use victory_shader::emit::GatherStoreTrace::{
+        First, Inject, InjectTiles, ProbeGridUpdate, ProbeRequests, RayMiss, RayMissTaps, Second,
+    };
     let origin = crate::list::metal::gather_store_trace_origin;
     match hash {
         FINAL_GATHER_0 => Some((0, First(origin()?))),
@@ -176,6 +187,8 @@ fn gather_store_trace_options(hash: &str) -> Option<(usize, victory_shader::emit
             Some((2, injection_tile_trace().map_or(Inject, InjectTiles)))
         }
         RESOLVE_PROBE_RAY_MISS if ray_miss_trace_on() => Some((3, ray_miss_taps().map_or(RayMiss, RayMissTaps))),
+        REGISTER_PROBE_REQUESTS if probe_allocation_trace_on() => Some((4, ProbeRequests)),
+        UPDATE_PROBE_GRID if probe_allocation_trace_on() => Some((5, ProbeGridUpdate)),
         _ => None,
     }
 }

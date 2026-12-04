@@ -551,7 +551,9 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         key
     };
     let key = if let Some(trace) = options.gather_store_trace {
-        use victory_shader::emit::GatherStoreTrace::{First, Inject, InjectTiles, RayMiss, RayMissTaps, Second};
+        use victory_shader::emit::GatherStoreTrace::{
+            First, Inject, InjectTiles, ProbeGridUpdate, ProbeRequests, RayMiss, RayMissTaps, Second,
+        };
         let (variant, origin) = match trace {
             First(origin) => (0, origin),
             Second(origin) => (1, origin),
@@ -559,6 +561,8 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
             InjectTiles(residue) => (3, [residue, 0]),
             RayMiss => (4, [0; 2]),
             RayMissTaps(residue) => (5, [residue, 0]),
+            ProbeRequests => (6, [0; 2]),
+            ProbeGridUpdate => (7, [0; 2]),
         };
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -567,6 +571,7 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
             InjectTiles(_) => h.update(b"Radiance injection shared ray tiles v2"),
             RayMiss => h.update(b"Screen-probe ray-miss resolve input trace v2"),
             RayMissTaps(_) => h.update(b"Screen-probe ray-miss lookup sample and object ID trace v2"),
+            ProbeRequests | ProbeGridUpdate => h.update(b"Screen-probe virtual allocation trace v2"),
             First(_) | Second(_) => h.update(b"Final Gather probe and candidate selection trace"),
         };
         h.update(&[variant]);
@@ -1420,7 +1425,9 @@ mod tests {
 
     #[test]
     fn gather_store_traces_have_a_key_per_variant_and_patch() {
-        use victory_shader::emit::GatherStoreTrace::{First, Inject, InjectTiles, RayMiss, RayMissTaps, Second};
+        use victory_shader::emit::GatherStoreTrace::{
+            First, Inject, InjectTiles, ProbeGridUpdate, ProbeRequests, RayMiss, RayMissTaps, Second,
+        };
 
         let off = victory_shader::emit::Options::default();
         let trace = |gather_store_trace| victory_shader::emit::Options {
@@ -1437,6 +1444,7 @@ mod tests {
         assert_ne!(translation_build(trace(RayMiss)), tile);
         assert_ne!(translation_build(trace(RayMissTaps(0))), translation_build(trace(RayMiss)));
         assert_ne!(translation_build(trace(RayMissTaps(0))), translation_build(trace(RayMissTaps(1))));
+        assert_ne!(translation_build(trace(ProbeRequests)), translation_build(trace(ProbeGridUpdate)));
     }
 
     /// Lane-dependent inputs kept out of the values one per console wave

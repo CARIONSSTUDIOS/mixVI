@@ -1628,6 +1628,12 @@ In the opening replay starting at `224712-410702`, descriptor buffer views accou
 
 The last frame summary arrived at +627.3 seconds. The replay stayed at the prison window and was stopped before the bank scene. Peak Metal allocation was 11,194 MiB, sampled swap rose from 1,455 to 5,388 MiB, and the longest logged present gap was 2,867 ms. The replay logged zero command errors. For the next bank test, use the scripted movement sequence under [Extended prologue test](#extended-prologue-test) timed to the actual cell transition. `window-480.jpg` and `window-610.jpg` in the external replay folder show the stationary view.
 
+#### Large direct-view padding trial
+
+An opt-in trial rounded the requested endpoints of large no-copy Metal buffer views to 256 KiB boundaries inside the already mapped range. A Wine/Metal test verified GPU writes across two backing ranges, reuse of a covered request, and invalidation and recreation after a constituent unmap. In the two 195-second replays, the first 55 descriptor allocations used 825 MiB in the control and 529 MiB with trimming. Peak Metal allocation fell from 11,347 to 10,956 MiB and the longest logged post-startup present gap from 2,104 to 1,421 ms. Both runs reported zero GPU command errors. Starting swap rose from 2,566 MiB in the control to 2,923 MiB in the trial. Scenes advanced at different rates.
+
+The trimmed run showed open sections in the prison cell wall and Lucia's uniform at the same window angle where those sections rendered in the control. Compare `window-143.jpg` in the control with `window-148.jpg` in the trial for the prologue title and window, and `window-180.jpg` with `window-168.jpg` for the rear camera angle. The two external run folders start with `prison-cut-current-levels-20261204-230355-966146` and `prison-cut-current-levels-20261204-230722-170097`. The trial code was removed. The replay does not distinguish a buffer-view coherence problem from data availability or changed timing. Bank stability still needs a run through the flashback interaction.
+
 ## Private GitHub checkpoint
 
 Use `main` in the private MIXVI repository when continuing on another machine. The first ViMac checkpoint is `c0d5cf1`. Historical `Local-development-commit` trailers map older checkpoints to their original source commits. Keep the title files, shader caches, captures, and run logs outside the checkout. Check incoming pull requests in the private MIXVI origin while working. Merge on `main` only when the change addresses a project issue and the relevant tests do not show a regression.

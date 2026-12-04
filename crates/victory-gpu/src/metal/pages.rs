@@ -66,6 +66,75 @@ pub(crate) fn probe_named_pages(address: u64, count: u32) -> u64 {
     })
 }
 
+#[derive(Debug)]
+pub(crate) struct PageSnapshot {
+    pub named: bool,
+    pub covered: bool,
+    pub expired: bool,
+    pub wrap: Option<(u64, u64)>,
+    pub wrap_bytes: u64,
+}
+
+/// Snapshot the page table at readback time, without pinning or refreshing a wrap.
+pub(crate) fn probe_page_owner(address: u64) -> Option<PageSnapshot> {
+    if address >= TOP {
+        return None;
+    }
+    let mut o = owners();
+    let entry = o.entry(address >> PAGE_SHIFT, false)?;
+    let owner = o.owner(entry);
+    let wrap = (owner & OWNER_ID).checked_sub(1)
+        .and_then(|id| o.ids.get(id as usize).copied().flatten())
+        .map(|named| (named.va, named.len));
+    Some(PageSnapshot {
+        named: o.gpu_name(entry).is_some(),
+        covered: o.covered(entry),
+        expired: owner & EXPIRED_WINDOW != 0,
+        wrap,
+        wrap_bytes: owner >> 32,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SampledBvhPage {
+    Unchanged,
+    Published,
+    Retained,
+}
+
+/// Keep one already wrapped page after a validated BVH readback.
+pub(crate) fn repair_sampled_bvh_page(page: u64) -> SampledBvhPage {
+    use SampledBvhPage::{Published, Retained, Unchanged};
+    const HOLD_FRAMES: u64 = 96;
+    if !(WINDOW..TOP).contains(&page) || !page.is_multiple_of(WINDOW) {
+        return Unchanged;
+    }
+    let Some(id) = super::memory::touch_shader_page(page) else { return Unchanged };
+    let frame = crate::frame::current();
+    let keep_until = frame.saturating_add(HOLD_FRAMES);
+    let mut o = owners();
+    let Some(entry) = o.entry(page >> PAGE_SHIFT, false) else { return Unchanged };
+    let owner = o.owner(entry);
+    if owner & OWNER_ID != u64::from(id + 1) || owner >> 32 != WINDOW {
+        return Unchanged;
+    }
+    if !o.covered(entry) {
+        if owner & READ_WINDOW != 0 {
+            return Unchanged;
+        }
+        o.windows.insert(page, Window { len: WINDOW, last: frame, keep_until });
+        o.cover(page, WINDOW, 1);
+        return Published;
+    }
+    // The ordinary miss handler can publish a page before the readback lands.
+    // Keep its single-page window without extending a larger binding.
+    if let Some(window) = o.windows.get_mut(&page).filter(|w| w.len == WINDOW) {
+        window.keep_until = window.keep_until.max(keep_until);
+        return Retained;
+    }
+    Unchanged
+}
+
 /// Wraps a table can name.
 pub(crate) const IDS: u32 = 1 << 18;
 /// Entries a view heap's twin keeps after the title's slots: a pair per
@@ -234,6 +303,7 @@ struct Block {
 struct Window {
     len: u64,
     last: u64,
+    keep_until: u64,
 }
 
 const EXPIRED_WINDOW: u64 = 1 << 31;
@@ -580,11 +650,12 @@ fn name_holding_range(address: u64, len: u64, complete: bool) {
             if let Some(w) = o.windows.get_mut(&start) {
                 w.len = want;
                 w.last = frame;
+                w.keep_until = 0;
             }
             complete.then_some(len)
         }
         None => {
-            o.windows.insert(start, Window { len: want, last: frame });
+            o.windows.insert(start, Window { len: want, last: frame, keep_until: 0 });
             o.cover(start, want, 1);
             Some(0)
         }
@@ -619,7 +690,7 @@ pub(crate) fn age(frame: u64, idle: u64) -> usize {
     for start in starts {
         let Some(w) = o.windows.get(&start) else { continue };
         let (len, last) = (w.len, w.last);
-        if frame.saturating_sub(last) < idle {
+        if frame < w.keep_until || frame.saturating_sub(last) < idle {
             continue;
         }
         // Whether any of its pages was named again since the last look; the
@@ -921,7 +992,7 @@ fn recover_missed_page(address: u64) -> bool {
     if !o.can_recover(entry) {
         return false;
     }
-    o.windows.insert(address, Window { len: WINDOW, last: frame });
+    o.windows.insert(address, Window { len: WINDOW, last: frame, keep_until: 0 });
     o.cover(address, WINDOW, 1);
     o.named(entry).is_some()
 }
@@ -1083,6 +1154,36 @@ mod tests {
         super::super::memory::unwrap(base as usize, (4 * WINDOW) as usize);
         // SAFETY: this allocation and the affected page mappings belong to this test.
         unsafe { VirtualFree(reservation as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_sampled_bvh_repair_names_one_existing_page() {
+        use SampledBvhPage::{Published, Retained, Unchanged};
+
+        let _held = pages_held();
+        if super::super::metal().is_none() {
+            println!("SKIPPED sampled BVH repair: no Metal bridge");
+            return;
+        }
+        let base = our_pages(4);
+        assert!((WINDOW..TOP - 4 * WINDOW).contains(&base));
+        super::super::memory::wrap(base as usize, (3 * WINDOW) as usize);
+        assert_eq!(probe_named_pages(base, 4), 0);
+        assert_eq!(repair_sampled_bvh_page(base + 3 * WINDOW), Unchanged);
+        assert_eq!(repair_sampled_bvh_page(base + WINDOW + 1), Unchanged);
+        assert_eq!(repair_sampled_bvh_page(base + WINDOW), Published);
+        assert_eq!(repair_sampled_bvh_page(base + WINDOW), Retained);
+        assert_eq!(probe_named_pages(base, 4), 0b0010);
+        name_holding_range(base + 2 * WINDOW, 1, false);
+        assert_eq!(repair_sampled_bvh_page(base + 2 * WINDOW), Retained);
+        let frame = crate::frame::current();
+        age(frame + 36, 32);
+        assert_eq!(probe_named_pages(base, 4), 0b0110);
+        age(frame + 96, 32);
+        assert_eq!(probe_named_pages(base, 4), 0);
+        super::super::memory::unwrap(base as usize, (3 * WINDOW) as usize);
+        // SAFETY: the test owns the reservation and has retired its Metal buffer.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

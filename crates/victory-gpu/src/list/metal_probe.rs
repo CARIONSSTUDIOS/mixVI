@@ -542,6 +542,12 @@ impl TargetDump {
         }
         // The segment has completed, and owns the shared buffer until Drop.
         let bytes = unsafe { std::slice::from_raw_parts(self.buffer.cpu as *const u8, self.len) };
+        if let Some(frame) = self.path.file_stem().and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("primary-probe-traversal-frame"))
+            .and_then(|frame| frame.parse::<u64>().ok())
+        {
+            super::bvh::inspect_primary_page_misses(frame, bytes);
+        }
         match std::fs::write(&self.path, bytes) {
             Ok(()) => {
                 tracing::info!(path = %self.path.display(), bytes = self.len, "metal target probe saved")

@@ -6,7 +6,7 @@ use crate::metal::format::mtl;
 use crate::metal::{SharedBuffer, texture::MetalTexture};
 use crate::pipeline::metal::{
     CHECK_PROBE_GEOMETRY, FINAL_GATHER_0, FINAL_GATHER_1, INDIRECT_SPATIAL_FILTER_STD, INJECT_PROBE_RADIANCE, MetalPipeline, PRIMARY_PROBE_WITH_FAR,
-    REGISTER_PROBE_REQUESTS, RESOLVE_PROBE_RAY_MISS, UPDATE_PROBE_GRID, injection_trace_on,
+    REFLECTION_RAY_BUDGET, REGISTER_PROBE_REQUESTS, RESOLVE_PROBE_RAY_MISS, UPDATE_PROBE_GRID, injection_trace_on,
     probe_allocation_trace_on, probe_geometry_trace_on, probe_material_trace, ray_miss_trace_on,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -410,6 +410,11 @@ fn scene_gather_stage(pipeline: &crate::pipeline::metal::MetalPipeline) -> Optio
 
 pub(crate) fn gather_store_trace_origin(shader: &str) -> Option<[u32; 2]> {
     let series = scene_patch_series()?;
+    if shader == REFLECTION_RAY_BUDGET {
+        static BUDGET: OnceLock<bool> = OnceLock::new();
+        return (*BUDGET.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_REFLECTION_BUDGET"))
+            && scene_patch_producers_on()).then_some(series.origin);
+    }
     if shader == INDIRECT_SPATIAL_FILTER_STD {
         static SPATIAL: OnceLock<bool> = OnceLock::new();
         return (*SPATIAL.get_or_init(|| crate::switch::on("VICTORY_METAL_SCENE_PATCH_SPATIAL_TAPS"))
@@ -586,6 +591,14 @@ pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static
     let trace = pipeline.gather_store_pipeline()?;
     let (shader, _) = pipeline.stages.first()?;
     let frame = crate::frame::current();
+    if shader.hash == REFLECTION_RAY_BUDGET {
+        scene_patch_producers(frame)?;
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let name = format!("reflection-budget-decisions-seq{seq}");
+        let dump = compute_trace_dump(post_folder()?, &name, frame, victory_shader::emit::REFLECTION_BUDGET_TRACE_RECORDS)?;
+        return Some((trace, dump));
+    }
     if let Some((_, mode)) = probe_material_trace(&shader.hash) {
         if !trace_scene_gather(frame) || !gather_atlas_frame(frame) {
             return None;
@@ -1547,6 +1560,12 @@ impl Recording {
 
     pub(super) fn probe_material_resolve_io(&mut self, dump: &TargetDump, before: bool) {
         let Some(name) = dump.path.file_stem().and_then(|name| name.to_str()) else { return };
+        if name.starts_with("reflection-budget-decisions-") {
+            if let Some((trace, _)) = name.rsplit_once("-frame") {
+                self.probe_reflection_budget_surface(trace, before);
+            }
+            return;
+        }
         if !name.starts_with("probe-material-") {
             return;
         }
@@ -1569,6 +1588,41 @@ impl Recording {
         for &word in bindings {
             self.probe_light_buffer(frame, &stage, (1, word));
         }
+    }
+
+    fn probe_reflection_budget_surface(&mut self, trace: &str, before: bool) {
+        let frame = crate::frame::current();
+        let Some(series) = scene_patch_producers(frame) else { return };
+        let Some(&Root::Table(table)) = self.roots[1].get(1) else { return };
+        let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
+        let at = table + 72 * 4;
+        if !(start..end).contains(&at) {
+            return;
+        }
+        let Some(texture) = heap.tex_at(((at - start) / step) as u32) else { return };
+        if texture.format != mtl::R32_UINT {
+            return;
+        }
+        let [w, h, _] = shape(&texture);
+        let Some(origin) = scene_patch_origin([w, h], series.origin) else { return };
+        let phase = if before { "before" } else { "after" };
+        if before {
+            self.probe_post_constants(frame, trace, 1, (0, 1032));
+            // The game's mapped constants can advance after recording. Copy
+            // the phase in the Metal stream at the dispatch's position.
+            if let Some(folder) = post_folder()
+                && let Some(&Root::Table(constants)) = self.roots[1].first()
+                && let Some(view) = crate::descriptor::view(constants + 1032 * 4)
+                && let crate::descriptor::View::Constant(address, size) = *view
+                && size >= 0x184
+                && let Some(address) = address.checked_add(0x180)
+            {
+                self.probe_buffer_snapshot(address, 4, folder.join(format!("phase-{trace}-frame{frame}.bin")));
+            }
+        }
+        tracing::info!(frame, trace, phase, ?origin, w, h, handle = texture.handle,
+            memory = texture.memory, "metal reflection budget surface");
+        self.probe_scene_patch(frame, &format!("{trace}-{phase}"), texture, 0, origin);
     }
 
     fn probe_geometry_writers(&mut self, frame: u64, shader: &crate::pipeline::Shader) {

@@ -24,7 +24,8 @@ impl Lower<'_> {
             | GatherStoreTrace::RayMissTaps(_) | GatherStoreTrace::ProbeRequests
             | GatherStoreTrace::ProbeGridUpdate | GatherStoreTrace::ProbeGeometry
             | GatherStoreTrace::ProbeMaterial(_) | GatherStoreTrace::PrimaryTraversal(_)
-            | GatherStoreTrace::PrimaryAuxiliary(_) | GatherStoreTrace::PrimaryWinding(_) => return,
+            | GatherStoreTrace::PrimaryAuxiliary(_) | GatherStoreTrace::PrimaryWinding(_)
+            | GatherStoreTrace::ReflectionBudget(_) => return,
         };
         let [r, g, b] = rgb.map(|v| self.as_int(v));
         let Some(selected) = self.gather_trace_pixels(origin, [x, y], 32) else { return };
@@ -75,6 +76,32 @@ impl Lower<'_> {
             let tag = self.s.m.i32(1);
             self.trace_shadow_words(site, tag, [x, y, a, b, c], active);
         }
+    }
+
+    pub(super) fn trace_reflection_budget(&mut self, origin: [u32; 2], inst: &Inst, block: usize, index: usize) {
+        let site = inst.machine.offset;
+        let (reg, assigned) = match site {
+            0x03c8 => (Reg::V(4), true),
+            0x0990 => (Reg::V(12), false),
+            0x09a8 => (Reg::S(7), true),
+            0x09d0 | 0x09e8 | 0x0a00 => (Reg::V(20), true),
+            0x0a4c => (Reg::V(20), false),
+            0x0b4c => (Reg::V(1), false),
+            0x0ba8 => (Reg::V(4), false),
+            _ => return,
+        };
+        let value = if assigned { inst.write(reg) } else { inst.read(reg) };
+        let program = self.x.p;
+        let at = |site| program.blocks.iter().flat_map(|block| &block.insts).find(|inst| inst.machine.offset == site);
+        let x = at(0x0194).and_then(|a| a.write(Reg::V(2)));
+        let y = at(0x0198).and_then(|a| a.write(Reg::V(3)));
+        let words = [x, y, value].map(|value| self.i32_of(value?).ok());
+        let [Some(x), Some(y), Some(value)] = words else { return };
+        let Some(selected) = self.gather_trace_pixels(origin.map(|n| n / 2), [x, y], 16) else { return };
+        let Ok(guard) = self.guard(block, index) else { return };
+        let active = Some(guard.map_or(selected, |guard| self.s.m.bin(self.cur, Bin::And, selected, guard)));
+        let zero = self.s.m.i32(0);
+        self.trace_shadow_checkpoint_words(inst, [x, y, value, zero, zero], active);
     }
 
     fn gather_trace_pixels(&mut self, origin: [u32; 2], [x, y]: [V; 2], width: u32) -> Option<V> {

@@ -1,0 +1,12 @@
+# MIXVI screenshots
+
+Game captures are stored on KINGSTON at `/Volumes/KINGSTON/MIXVI-local-diagnostics/screenshots/`. Each filename below is a copy of an original game-window capture from a bounded replay. Times start at GameInput initialization.
+
+| Capture | Time | What is visible |
+| --- | ---: | --- |
+| `diner-entrance-control-114021.jpg` | +78 s | Both diners have visible clothing detail. The left diner wears reflective glasses. The entrance is bright behind them. |
+| `diner-entrance-whole-wave-trial-114249.jpg` | +86 s | At the same line of dialogue, the left diner's face and clothing lack detail. The right diner's face is visible. The tested option was whole-wave ordering on the second temporal resolve. |
+| `diner-phone-reflection-budget-121054.jpg` | +93 s | The phone displays its app and account message. Lucia's hands, sleeves and tabletop materials are visible. The HUD shows 2.9 FPS during the diagnostic replay. |
+| `diner-phone-gpu-phase-121808.jpg` | +93 s | The phone is black at the same line of dialogue in the GPU phase replay. The glass, menus and hands remain visible. |
+
+The two entrance captures show different poses and loading times. The replays used the M4's native Metal backend, Rosetta 2, 1066×600 scene rendering and 1920×1080 MetalFX output. The HUD records the instrumented replay at each capture. See the [lighting measurements](../CONTINUE-WITH-AI.md#indirect-light-across-alternating-output-textures) and [scene timing notes](../CONTINUE-WITH-AI.md#scene-transitions-and-individual-frame-timing).

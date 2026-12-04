@@ -4428,6 +4428,9 @@ impl<'a> Lower<'a> {
             Some(super::GatherStoreTrace::SpatialFilter(origin)) => {
                 self.trace_spatial_filter_taps(origin, inst, b, i);
             }
+            Some(super::GatherStoreTrace::ReflectionBudget(origin)) => {
+                self.trace_reflection_budget(origin, inst, b, i);
+            }
             _ => {}
         }
         match r {
@@ -10568,7 +10571,7 @@ impl<'a> Lower<'a> {
     /// One group per grid cell keeps the capture small while retaining all
     /// lanes of each selected group. One counter orders events within a lane.
     fn trace_shadow_words(&mut self, site: usize, index: V, words: [V; 5], guard: Option<V>) {
-        use super::{GATHER_STORE_TRACE_RECORDS, GatherStoreTrace, INJECTION_TILE_TRACE_RECORDS,
+        use super::{GATHER_STORE_TRACE_RECORDS, GatherStoreTrace, INJECTION_TILE_TRACE_RECORDS, REFLECTION_BUDGET_TRACE_RECORDS,
             PRIMARY_TRAVERSAL_TRACE_RECORDS, PROBE_MATERIAL_TRACE_RECORDS, SHADOW_SAMPLE_HEADER_BYTES, SHADOW_SAMPLE_RECORD_BYTES,
             SHADOW_SAMPLE_RECORDS, SHADOW_SAMPLE_UAV};
         let Val::I32(x) = self.compute_id("groupId.i32", 94, 0) else { return };
@@ -10602,6 +10605,7 @@ impl<'a> Lower<'a> {
             Some(GatherStoreTrace::ProbeMaterial(_)) => PROBE_MATERIAL_TRACE_RECORDS,
             Some(GatherStoreTrace::PrimaryTraversal(_) | GatherStoreTrace::PrimaryAuxiliary(_) | GatherStoreTrace::PrimaryWinding(_)) => PRIMARY_TRAVERSAL_TRACE_RECORDS,
             Some(GatherStoreTrace::RayMiss | GatherStoreTrace::RayMissTaps(_)) => SHADOW_SAMPLE_RECORDS,
+            Some(GatherStoreTrace::ReflectionBudget(_)) => REFLECTION_BUDGET_TRACE_RECORDS,
             Some(_) => GATHER_STORE_TRACE_RECORDS,
             None => SHADOW_SAMPLE_RECORDS,
         };

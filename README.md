@@ -38,7 +38,11 @@ An independent CPU calculation matched all 3,185 sampled Metal triangle tests an
 
 The diner trace found failed triangle reads on pages that still had live unified-memory buffers. One page aged out twice, 36 frames apart. A diagnostics-only option can keep a confirmed single-page mapping alive for 96 frames. [Page ownership and retention results](CONTINUE-WITH-AI.md#primary-bvh-leaf-page-publication)
 
-Two diner replays found similar depth and base color alongside a threefold difference in tiled lighting. A follow-up verified that Final Gather and spatial-filter outputs reached both temporal resolves byte for byte at all sampled pixels. The standard spatial filter skipped the center sample in every captured zero-weight case with nearby light. The native ray-budgeting pass writes that skip flag. [Indirect-light capture results](CONTINUE-WITH-AI.md#indirect-light-across-alternating-output-textures)
+Two diner replays found similar depth and base color alongside a threefold difference in tiled lighting. The sampled ray-budget decisions matched the phase read from the GPU, and the output flags reached the spatial filter byte for byte. Some pixels lost light during the later temporal resolve even with valid ray-budget decisions. [Indirect-light capture results](CONTINUE-WITH-AI.md#indirect-light-across-alternating-output-textures)
+
+## Progress and screenshots
+
+The M4 profile reaches the diner and prison scenes through native Metal under Rosetta 2. The diner cast and props have rendered in recorded replays. Facial detail, the phone, prison geometry, and frame pacing have varied across runs. The opening remains under verification. [Handoff and measurements](CONTINUE-WITH-AI.md) · [Screenshot index](docs/screenshots.md)
 
 ## Run the measured MIXVI profile
 

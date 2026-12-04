@@ -1621,3 +1621,5 @@ A follow-up waited until the device's allocation came within 256 MiB of its reco
 ## Private GitHub checkpoint
 
 Use `main` in the private MIXVI repository when continuing on another machine. The first ViMac checkpoint is `c0d5cf1`. Historical `Local-development-commit` trailers map older checkpoints to their original source commits. Keep the title files, shader caches, captures, and run logs outside the checkout. Check incoming pull requests in the private MIXVI origin while working. Merge on `main` only when the change addresses a project issue and the relevant tests do not show a regression.
+
+The collaborator's `84a9167c` is integrated as `608c8101`. The `VICTORY_METAL_HUD=1` launcher switch enables Apple's overlay for game launches. The four launch fixture checks and the warmed-cache receipt reuse check pass through `sh tools/macos/tests/metal-hud.sh`. The other collaborator changes are available on `origin/froziiik` for individual testing.

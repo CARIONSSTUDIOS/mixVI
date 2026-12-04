@@ -8,6 +8,12 @@ How this fork is worked on, kept short. The Mac details are in [docs/macos.md](d
 - Apply each merged collaborator fix to the local MIXVI app immediately. Rebuild the affected runtime or native Metal bridge, refresh any invalidated pipeline or shader cache, and verify through the normal launcher before reporting the update.
 - The macOS work started from VIctory for macOS `main` on 25 November 2026. Upstream branches remain references for compatible fixes.
 
+## Pull requests
+
+- Merge verified fixes directly when they are suitable for the default profile.
+- Keep safe experimental or hardware-specific changes opt-in with a documented `VICTORY_*` switch. Verify the default and opt-in behavior.
+- Reject a PR only when it introduces harm. If it also contains a usable fix, isolate and keep that part when possible.
+
 ## Rules the code follows
 
 - **Nothing from the game goes into git:** no executables, shaders, textures, keys, dumps or screenshots. `cargo xtask policy` checks this. Run it before every commit, or once run `cargo xtask install-hooks`.

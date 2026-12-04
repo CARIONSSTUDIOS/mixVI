@@ -16,6 +16,7 @@
 - **Hard rule:** nothing from the game in git (executables, shaders, textures, keys, dumps, screenshots). The game files are the user's own, outside the repository.
 - **Conventions:**
   - Develop and publish MIXVI changes on `main` from this checkout.
+  - Merge verified PR fixes directly. Put other safe PR changes behind an opt-in `VICTORY_*` switch. Reject harmful changes only. See [the review rules](DEVELOPING.md#pull-requests).
   - After merging a collaborator fix, immediately apply it to the local MIXVI app in this checkout. Rebuild the affected components, refresh any invalidated shader or pipeline cache, and verify the normal launcher before reporting the update.
   - One fix per commit, with its source at the start of the message (`from <fork> <hash>:` or `mac:`).
   - New behaviour behind a `VICTORY_*` switch, off until measured.

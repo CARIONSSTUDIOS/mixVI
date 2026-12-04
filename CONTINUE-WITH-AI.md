@@ -864,7 +864,7 @@ The 151-second baseline `prison-cut-current-archive-set-20261204-130939-941354` 
 
 ### Full-mip texture upgrade cost
 
-The texture cull now reports its remade texture releases, idle render targets, staging cleanup, full-mip upgrades, discarded copies, and demoted copies under `VICTORY_METAL_TRACE_REAP_MS`. The parent cull line carries the presenting frame. Its child phases use the completed frame whose resources can be swept. Compare the timestamps to associate them.
+The texture cull reports its remade texture releases, idle render targets, staging cleanup, full-mip upgrades, discarded copies, and demoted copies under `VICTORY_METAL_TRACE_REAP_MS`. It also reports the texture-map read-lock wait, candidate scan, selection and release, and reset of refused keys. The parent cull line carries the presenting frame. Its child phases use the completed frame whose resources can be swept. Match the timestamps, and count the read-lock wait as part of the scan.
 
 In the `present-cull-20261204-011949-822083` control, only the selected interior was sampled. The phone showed its red app header and readable text at +84 s, and the cell wall and bunk were visible at the +132 s prologue title. The interior reached state 4 at +125.78 s. The longest full-mip upgrade took 120.22 ms of a 140.06 ms cull at +91.6 s. A separate 1,083.46 ms gap at the prison cut followed an 899.72 ms gap between the title's present requests. The 214-second run logged zero GPU errors and zero failed storage reads. Metal allocation peaked at 11,630 MiB and sampled process RSS at 7.76 GiB.
 
@@ -873,6 +873,21 @@ The full-mip batch trial groups the selected copy retirements into one descripto
 In the matched 214-second `present-cull-batched-20261204-012402-764839` replay, the count of full-mip upgrade phases taking at least 25 ms fell from 13 to zero over +66–214 s. Peak cull time fell from 152.81 to 91.77 ms and the cumulative upgrade counts at the last reports were 146 and 150. Across the same window the number of present gaps of at least 155 ms rose from 264 to 280. Median prison FPS fell from 8.62 to 6.95, and the largest observed gap was 813.58 ms. The app text was visible at +84 s in both replays. The trial showed the yard through the missing cell wall at +132 and +138 s. The interior reached state 4 at +143.85 s and the wall and bunk were visible at +147 s. Both runs used the same saved native bridge, 600p internal, 1080p MetalFX and both freeze guards. The trial recorded zero GPU errors and zero failed storage reads, with 11,468 MiB peak Metal allocation and 8.50 GiB sampled process RSS.
 
 The single-slot observer saw the first two-reference request at +110.70 s in the control and +124.81 s in the trial. The 19-reference stage appeared at +118.74 s and +127.82 s respectively. The trial still had only two acknowledgments at +140.85 s, although DirectStorage reported zero queued reads at +137.46 s. That aggregate count leaves execution or delivery of individual model requests open. The next comparison should follow the request to animation and interior readiness, and collect a short separate CPU stack sample around the +130 s title-side present gap. Keep stack sampling out of the clean frame-pacing trials.
+
+### Live log destination and the prison cut
+
+Two 151-second replays used the same binary, cached archive ranges, Rosetta 2, both freeze guards, 1066×600 scene rendering and 1920×1080 spatial MetalFX. They used a 25 ms reaping threshold and had no GPU image readbacks. Both stopped on schedule with zero reported GPU errors. The second run changed the live log destination from KINGSTON to the internal SSD and copied the file to KINGSTON after exit.
+
+| Replay | Peak texture cull | Longest prison-window frame gap | Median FPS at +125–151 s | Peak Metal device allocation | Interior reached state 4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `prison-cut-current-archive-set-20261204-131802-603934` | 464.24 ms | 1,312.21 ms | 5.19 | 12,060 MiB | +124.54 s |
+| `prison-cut-current-archive-set-20261204-132102-143574` | 104.86 ms | 1,379.00 ms | 5.50 | 11,546 MiB | +146.28 s |
+
+On KINGSTON, a 464.24 ms cull at +143.60 s had a 43.35 ms mip upgrade and a 28.50 ms scan. Other log producers wrote entries out of timestamp order. On SSD, a 53.32 ms mip upgrade and 47.82 ms scan accounted for 101.14 ms of the longest 104.86 ms cull. No texture read-lock wait, candidate selection, or final release crossed 25 ms in either run. The log destination is a plausible contributor to the unaccounted time. The repeat also took a different streaming and camera path, so this pair does not establish the cause of every cull spike.
+
+The largest SSD-run prison gap followed a 1,223.57 ms gap between title present requests and overlapped eleven reads of 100 ms or longer. The +134 s screenshot was still washed out. At +148 s the wall and window were visible in both replays, and both shoulders of the uniform were intact in the SSD replay. The KINGSTON replay had openings in both shoulders from a different pose. Use the same garment and camera pose when comparing coverage, and write live timing logs to the internal SSD. [Screenshot index](docs/screenshots.md)
+
+The workspace passed 1,183 tests with 30 ignored. The Wine/Metal speculative-pressure cull test and the asset policy passed.
 
 ### CPU and archive reads at the prison cut
 

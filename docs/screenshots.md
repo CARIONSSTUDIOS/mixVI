@@ -16,5 +16,9 @@ Game captures are stored on KINGSTON at `/Volumes/KINGSTON/MIXVI-local-diagnosti
 | `diner-lucia-taa-taps-130016.jpg` | +90 s | Lucia's hair and the wall beside her have uneven highlights. This image triggered the capture of the five history taps used by temporal anti-aliasing. |
 | `prison-cut-glare-130939.jpg` | +134 s | Glare at the prison cut obscures much of the window view. |
 | `prison-prologue-wall-130939.jpg` | +148 s | The prologue title is visible with the cell wall, bunk, window and Lucia's uniform. |
+| `diner-cull-trace-131802.jpg` | +89 s | Lucia's face, curls and hoodie are visible. The face remains dim beside the bright window. |
+| `prison-shoulder-gaps-cull-trace-131802.jpg` | +148 s | The wall, wired window, bunk and ponytail are visible. Both outer shoulders of the red uniform have large gaps. |
+| `prison-cut-glare-ssd-log-132102.jpg` | +134 s | Glare washes out nearly the entire window and yard during the cut. |
+| `prison-uniform-ssd-log-132102.jpg` | +148 s | The window, wall, ponytail and orange uniform are visible. The shoulders are continuous in this pose. |
 
 The entrance captures show different poses and loading times. The replays used the M4's native Metal backend, Rosetta 2, 1066×600 scene rendering and 1920×1080 MetalFX output. The HUD records the instrumented replay at each capture. See the [lighting measurements](../CONTINUE-WITH-AI.md#indirect-light-across-alternating-output-textures) and [scene timing notes](../CONTINUE-WITH-AI.md#scene-transitions-and-individual-frame-timing).

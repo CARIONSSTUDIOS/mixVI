@@ -1867,9 +1867,11 @@ pub(crate) fn cull(frame: u64) {
     let mut total = 0u64;
     let mut unused_cands: Vec<(u64, Arc<MetalTexture>)> = Vec::new();
     let mut live_cands: Vec<(bool, bool, u64, Arc<MetalTexture>)> = Vec::new();
-    {
-        let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
-        let Some(map) = map.as_ref() else { return };
+    let scanned = trace_reap(frame, "texture cull scan", || {
+        let map = trace_reap(frame, "texture cull read lock", || {
+            TEXTURES.read().unwrap_or_else(|e| e.into_inner())
+        });
+        let Some(map) = map.as_ref() else { return false };
         for t in map.values() {
             if t.target {
                 continue;
@@ -1902,6 +1904,10 @@ pub(crate) fn cull(frame: u64) {
                 live_cands.push((needed, t.first_mip != 0, last, t.clone()));
             }
         }
+        true
+    });
+    if !scanned {
+        return;
     }
     let grave = grave_copy_bytes();
     let mut freed = 0u64;
@@ -1912,37 +1918,41 @@ pub(crate) fn cull(frame: u64) {
     // drop, so reclaim them first whenever under pressure or over the cap.
     let mut to_forget: Vec<Arc<MetalTexture>> = Vec::new();
     if total.saturating_add(grave) > unused_goal && !unused_cands.is_empty() {
-        unused_cands.sort_unstable_by_key(|&(last, _)| last);
-        for (_, t) in unused_cands {
-            if total.saturating_add(grave) <= unused_goal {
-                break;
+        trace_reap(frame, "texture cull unused candidates", || {
+            unused_cands.sort_unstable_by_key(|&(last, _)| last);
+            for (_, t) in unused_cands.drain(..) {
+                if total.saturating_add(grave) <= unused_goal {
+                    break;
+                }
+                total = total.saturating_sub(t.est_bytes);
+                freed += 1;
+                freed_unused += 1;
+                freed_bytes += t.est_bytes;
+                to_forget.push(t);
             }
-            total = total.saturating_sub(t.est_bytes);
-            freed += 1;
-            freed_unused += 1;
-            freed_bytes += t.est_bytes;
-            to_forget.push(t);
-        }
+        });
     }
     // Phase 2: live copies when still over the goal. If `GRAVE` already holds
     // a sizable batch of pending texture releases (and no direct draw is
     // blocked), let those finish draining before evicting more live copies.
     let wait_for_grave = !pressed_needed && grave >= total_high / 16;
     if !wait_for_grave && total.saturating_add(grave) > live_goal && !live_cands.is_empty() {
-        live_cands.sort_unstable_by_key(|&(needed, is_low, last, _)| (needed, is_low, last));
-        for (_, _, _, t) in live_cands {
-            if total <= live_goal {
-                break;
+        trace_reap(frame, "texture cull live candidates", || {
+            live_cands.sort_unstable_by_key(|&(needed, is_low, last, _)| (needed, is_low, last));
+            for (_, _, _, t) in live_cands.drain(..) {
+                if total <= live_goal {
+                    break;
+                }
+                total = total.saturating_sub(t.est_bytes);
+                freed += 1;
+                freed_bytes += t.est_bytes;
+                if only_speculative && requeue_demoted() {
+                    demoted.push(t);
+                } else {
+                    to_forget.push(t);
+                }
             }
-            total = total.saturating_sub(t.est_bytes);
-            freed += 1;
-            freed_bytes += t.est_bytes;
-            if only_speculative && requeue_demoted() {
-                demoted.push(t);
-            } else {
-                to_forget.push(t);
-            }
-        }
+        });
     }
     if !to_forget.is_empty() {
         trace_reap(frame, "discarded texture copies", || forget_copies_batch(&to_forget, false));
@@ -1951,7 +1961,7 @@ pub(crate) fn cull(frame: u64) {
         trace_reap(frame, "demoted texture copies", || forget_copies_batch(&demoted, true));
     }
     if freed != 0 {
-        clear_refused_keys();
+        trace_reap(frame, "texture cull refusal reset", clear_refused_keys);
         RETRY_AT.store(0, Ordering::Release);
         tracing::debug!(
             freed,
@@ -1962,6 +1972,12 @@ pub(crate) fn cull(frame: u64) {
             "metal textures: copies freed for the cache's cap"
         );
     }
+    trace_reap(frame, "texture cull candidate release", || {
+        drop(demoted);
+        drop(to_forget);
+        drop(live_cands);
+        drop(unused_cands);
+    });
 }
 
 pub(crate) fn requeue_demoted() -> bool {

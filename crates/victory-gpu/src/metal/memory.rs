@@ -38,6 +38,10 @@ pub(crate) struct Wrap {
     /// True if this wrap owns `handle` and must bury it on unwrap; false for
     /// views/virtual spans sharing a `PhysicalHeap` backing buffer.
     pub(crate) owned: bool,
+    /// True for an owned span whose only consumers use its root pair. A
+    /// general byte-range lookup clears this before it can create a texture
+    /// view or a persistent descriptor backed by this span.
+    root_only: AtomicBool,
     /// True once `translate` or `span` handed out this wrap to GPU work.
     pub(crate) touched: AtomicBool,
     /// The frame this wrap was last handed to GPU work (`translate`, `span`)
@@ -395,6 +399,7 @@ fn span_for_root_view(
                 id: None,
                 wrap_id: next_wrap_id(),
                 owned: false,
+                root_only: AtomicBool::new(false),
                 touched: AtomicBool::new(true),
                 last_frame: AtomicU64::new(crate::frame::current()),
                 allocation: 0,
@@ -427,6 +432,7 @@ fn span_for_root_view(
                 id: None,
                 wrap_id: next_wrap_id(),
                 owned: true,
+                root_only: AtomicBool::new(true),
                 touched: AtomicBool::new(true),
                 last_frame: AtomicU64::new(crate::frame::current()),
                 allocation: 0,
@@ -765,6 +771,9 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
         }
         let lowest = end.saturating_sub(max_len);
         let (&(start, _), w) = spans.range((lowest, 0)..=(va, usize::MAX)).rev().find(|&(&(s, l), _)| s + l >= end)?;
+        if w.root_only.load(Ordering::Relaxed) {
+            w.root_only.store(false, Ordering::Relaxed);
+        }
         stamp(w);
         let offset = va - start;
         Some(Place {
@@ -831,6 +840,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
                 id: None,
                 wrap_id: next_wrap_id(),
                 owned: false,
+                root_only: AtomicBool::new(false),
                 touched: AtomicBool::new(true),
                 last_frame: AtomicU64::new(crate::frame::current()),
                 allocation: 0,
@@ -909,6 +919,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
                 id: None,
                 wrap_id: next_wrap_id(),
                 owned: true,
+                root_only: AtomicBool::new(false),
                 touched: AtomicBool::new(true),
                 last_frame: AtomicU64::new(crate::frame::current()),
                 allocation: 0,
@@ -922,6 +933,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
         if let Some(p) = find_span(&spans) {
             Some(p)
         } else if let Some(w) = spans.get(&(run_start, run_len)) {
+            w.root_only.store(false, Ordering::Relaxed);
             let offset = va - run_start;
             Some(Place {
                 handle: w.handle,
@@ -1031,6 +1043,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                 id,
                 wrap_id: next_wrap_id(),
                 owned: false,
+                root_only: AtomicBool::new(false),
                 touched: AtomicBool::new(false),
                 last_frame: AtomicU64::new(crate::frame::current()),
                 allocation: 0,
@@ -1244,6 +1257,7 @@ fn wrap_lazy_chunk(at: usize, len: usize, split_on_refusal: bool) {
             id,
             wrap_id: next_wrap_id(),
             owned: true,
+            root_only: AtomicBool::new(false),
             touched: AtomicBool::new(false),
             last_frame: AtomicU64::new(crate::frame::current()),
             allocation: allocation_base(at),
@@ -1343,6 +1357,7 @@ pub(crate) fn wrap(at: usize, len: usize) {
                         id,
                         wrap_id: next_wrap_id(),
                         owned: true,
+                        root_only: AtomicBool::new(false),
                         touched: AtomicBool::new(false),
                         last_frame: AtomicU64::new(crate::frame::current()),
                         allocation: allocation_base(at),
@@ -2060,17 +2075,21 @@ fn log_memory_breakdown() {
     if n >= 3 && n % 20 != 0 {
         return;
     }
-    let (owned_spans, owned_spans_bytes) = {
+    let (owned_spans, owned_spans_bytes, root_spans_bytes) = {
         let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
         let mut on = 0usize;
         let mut ob = 0u64;
+        let mut roots = 0u64;
         for w in spans.values() {
             if w.owned {
                 on += 1;
                 ob = ob.saturating_add(w.len as u64);
+                if w.root_only.load(Ordering::Relaxed) {
+                    roots = roots.saturating_add(w.len as u64);
+                }
             }
         }
-        (on, ob)
+        (on, ob, roots)
     };
     let (owned_wraps, owned_wrap_bytes, sec_handles, sec_bytes) = {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -2097,6 +2116,7 @@ fn log_memory_breakdown() {
     tracing::info!(
         owned_spans,
         owned_spans_mib = owned_spans_bytes >> 20,
+        root_spans_mib = root_spans_bytes >> 20,
         owned_wraps,
         owned_wraps_mib = owned_wrap_bytes >> 20,
         lazy_unwrapped_mib = lazy_bytes >> 20,
@@ -2222,10 +2242,13 @@ fn sweep(frame: u64, m: &super::Metal) {
             );
         }
         static TRIM_SPANS: OnceLock<bool> = OnceLock::new();
-        if *TRIM_SPANS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRIM_IDLE_SPANS")) {
-            let (retired, bytes) = trim_idle_spans(frame, idle);
+        static TRIM_ROOT_SPANS: OnceLock<bool> = OnceLock::new();
+        let trim_nonresident = *TRIM_SPANS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRIM_IDLE_SPANS"));
+        let trim_roots = *TRIM_ROOT_SPANS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRIM_IDLE_ROOT_SPANS"));
+        if trim_nonresident || trim_roots {
+            let (retired, bytes, roots) = trim_idle_spans(frame, idle, trim_nonresident, trim_roots);
             if retired != 0 {
-                tracing::info!(retired, mib = bytes >> 20, "metal retired cold nonresident span buffers");
+                tracing::info!(retired, mib = bytes >> 20, roots, "metal retired cold span buffers");
             }
         }
         log_memory_breakdown();
@@ -2308,14 +2331,14 @@ fn sweep(frame: u64, m: &super::Metal) {
     }
 }
 
-/// Retires cached Metal buffers over existing title pages once the GPU can
-/// no longer address them. The title's underlying page mappings stay live.
-fn trim_idle_spans(frame: u64, idle: u64) -> (usize, u64) {
+/// Retires cached Metal buffers once the GPU has no user left. A root-only
+/// span owns a separate pair, never the underlying address-table pages.
+fn trim_idle_spans(frame: u64, idle: u64, trim_nonresident: bool, trim_roots: bool) -> (usize, u64, usize) {
     let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
     let _wraps = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-    let nonresident = super::budget::nonresident_spans();
-    if nonresident.is_empty() {
-        return (0, 0);
+    let nonresident = if trim_nonresident { super::budget::nonresident_spans() } else { Default::default() };
+    if !trim_roots && nonresident.is_empty() {
+        return (0, 0, 0);
     }
     let mut pinned: std::collections::HashSet<super::Handle> = {
         let state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2327,39 +2350,51 @@ fn trim_idle_spans(frame: u64, idle: u64) -> (usize, u64) {
         .iter()
         .filter_map(|(&key, w)| {
             let last = w.last_frame.load(Ordering::Relaxed);
+            let root = trim_roots && w.id.is_some() && w.root_only.load(Ordering::Relaxed);
             (w.owned
-                && w.id.is_none()
-                && nonresident.contains(&w.handle)
+                && (root || (w.id.is_none() && nonresident.contains(&w.handle)))
                 && !pinned.contains(&w.handle)
                 && frame.saturating_sub(last) >= idle)
-                .then_some((last, key))
+                .then_some((last, key, root))
         })
         .collect();
     candidates.sort_unstable();
     let mut retired = 0;
     let mut bytes = 0;
-    for (_, key) in candidates {
+    let mut roots = 0;
+    let mut ids = Vec::new();
+    for (_, key, root) in candidates {
         if retired >= EVICTS_PER_SWEEP || bytes >= EVICT_BYTES_PER_SWEEP {
             break;
         }
         let w = &spans[&key];
-        if super::pages::any_covered(key.0 as u64, key.1 as u64)
+        if (!root && super::pages::any_covered(key.0 as u64, key.1 as u64))
             || crate::descriptor::metal::wrap_in_use(w.wrap_id)
         {
             continue;
         }
         let Some(w) = spans.remove(&key) else { continue };
+        if let Some(id) = w.id
+            && super::pages::unmap_pair(id)
+        {
+            // Root pairs are read only through arguments whose segments pin
+            // this span until GPU completion. No pin can start under WRAPS.write().
+            ids.push(id);
+        }
         for view in crate::descriptor::metal::wrap_gone(w.wrap_id) {
             bury_view(view);
         }
         bury_wrap(&w);
         retired += 1;
         bytes += w.len as u64;
+        roots += usize::from(root);
     }
-    if retired != 0 {
+    super::pages::free_ids(&ids);
+    if retired != roots {
+        // Root-only retirements cannot affect a recorded command: its span would be pinned.
         MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
-    (retired, bytes)
+    (retired, bytes, roots)
 }
 
 /// Releases the owned wraps, over backings nothing can reach, whose memory
@@ -2738,6 +2773,7 @@ mod tests {
                         id: Some(at as u32 >> 16),
                         wrap_id: at as u64,
                         owned: true,
+                        root_only: AtomicBool::new(false),
                         touched: AtomicBool::new(false),
                         last_frame: AtomicU64::new(0),
                         allocation: 0,
@@ -2912,11 +2948,11 @@ mod tests {
         m.resident(prior.handle, false);
         super::super::budget::taken(&[prior.handle]);
         let frame = crate::frame::current().saturating_add(90);
-        trim_idle_spans(frame, 64);
+        trim_idle_spans(frame, 64, true, false);
         assert!(SPANS.read().unwrap().contains_key(&(base, LEN)), "a recorded span stays cached");
         drop(pins);
 
-        trim_idle_spans(frame, 64);
+        trim_idle_spans(frame, 64, true, false);
         assert!(!SPANS.read().unwrap().contains_key(&(base, LEN)), "the cold span was retired");
         let revived = translate(base as u64, LEN as u64).expect("new span over the same pages");
         assert_ne!(revived.wrap_id, prior.wrap_id);
@@ -2924,6 +2960,58 @@ mod tests {
         assert_eq!(unsafe { memory.read() }, 0x1234_5678);
         unwrap(base, LEN);
         // SAFETY: the title memory is no longer wrapped by this test.
+        unsafe { VirtualFree(memory.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn cold_root_only_span_retires_while_its_title_pages_stay_named() {
+        let _held = counting_tests();
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED cold_root_only_span_retires_while_its_title_pages_stay_named: no Metal bridge");
+            return;
+        };
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const PAGE: usize = 1 << 16;
+        const LEN: usize = 2 * PAGE;
+        // SAFETY: a fresh, aligned title range owned by this test.
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!memory.is_null());
+        let base = memory as usize;
+        wrap(base, PAGE);
+        wrap(base + PAGE, PAGE);
+        super::super::pages::name_buffer(base as u64, LEN as u64);
+        let (prior, pins) = collecting(|| translate_root_view(base as u64).expect("owned root span"));
+        let id = prior.id.expect("root pair");
+        assert!(SPANS.read().unwrap()[&(base, LEN)].root_only.load(Ordering::Relaxed));
+
+        let frame = crate::frame::current().saturating_add(90);
+        trim_idle_spans(frame, 64, false, true);
+        assert!(SPANS.read().unwrap().contains_key(&(base, LEN)), "the recorded root pair is still pinned");
+        drop(pins);
+        trim_idle_spans(frame, 64, false, true);
+        assert!(!SPANS.read().unwrap().contains_key(&(base, LEN)));
+        assert!(!super::super::pages::unmap_pair(id), "the old root pair was cleared");
+        assert!(super::super::pages::named_at(base as u64));
+        assert!(super::super::pages::named_at((base + PAGE) as u64));
+
+        let (revived, pins) = collecting(|| translate_root_view(base as u64).expect("recreated root span"));
+        assert_ne!(revived.wrap_id, prior.wrap_id);
+        let mut stream = super::super::Stream::default();
+        stream.fill(revived.handle, (PAGE - 4) as u64, 8, 0x7d);
+        let serial = m.submit(&mut stream).expect("fill both pages through the new span");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        drop(pins);
+        // SAFETY: these bytes are on both sides of the page boundary and the GPU write is complete.
+        let bytes = unsafe { std::slice::from_raw_parts(memory.add(PAGE - 4), 8) };
+        assert_eq!(bytes, &[0x7d; 8]);
+
+        let direct = translate((base + PAGE - 4) as u64, 8).expect("a buffer view can reuse the root span");
+        assert_eq!(direct.wrap_id, revived.wrap_id);
+        trim_idle_spans(frame, 64, false, true);
+        assert!(SPANS.read().unwrap().contains_key(&(base, LEN)), "a general byte-range lookup prevents early retirement");
+        super::super::pages::buffer_released(base as u64, LEN as u64);
+        unwrap(base, LEN);
+        // SAFETY: the title pages belong to this test and have been unwrapped.
         unsafe { VirtualFree(memory.cast(), 0, MEM_RELEASE) };
     }
 

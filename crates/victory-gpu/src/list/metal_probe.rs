@@ -4,7 +4,10 @@
 use super::{Recording, Root, This};
 use crate::metal::format::mtl;
 use crate::metal::{SharedBuffer, texture::MetalTexture};
-use crate::pipeline::metal::{FINAL_GATHER_0, FINAL_GATHER_1, INJECT_PROBE_RADIANCE, MetalPipeline, injection_trace_on};
+use crate::pipeline::metal::{
+    FINAL_GATHER_0, FINAL_GATHER_1, INJECT_PROBE_RADIANCE, MetalPipeline, RESOLVE_PROBE_RAY_MISS,
+    injection_trace_on, ray_miss_trace_on,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,7 +29,6 @@ const EVALUATE_BINNED_RAYS: &str = "cb6adcc6da2613ff";
 const GENERATE_SHADER_BINS: &str = "ffdb43445541c981";
 const TRACE_MIXED_PROBE_RAYS: &str = "f22a76fcb967ee59";
 const DUMMY_RAY_RESOLVE: &str = "a9c43aa1a29e7b32";
-const RESOLVE_PROBE_RAY_MISS: &str = "b48d48f8304e5bd3";
 
 fn shape(texture: &MetalTexture) -> [u32; 3] {
     [texture.width, texture.height, texture.depth_or_layers]
@@ -553,12 +555,13 @@ pub(super) fn pppc_trace_capture() -> Option<TargetDump> {
 }
 
 pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static MetalPipeline, TargetDump)> {
-    static CAPTURED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static CAPTURED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     let trace = pipeline.gather_store_pipeline()?;
     let (shader, _) = pipeline.stages.first()?;
     let frame = crate::frame::current();
     let (variant, name) = match shader.hash.as_str() {
         INJECT_PROBE_RADIANCE if trace_scene_gather(frame) && gather_atlas_frame(frame) => (2, "probe-inject-samples"),
+        RESOLVE_PROBE_RAY_MISS if trace_scene_gather(frame) && gather_atlas_frame(frame) => (3, "probe-ray-miss-samples"),
         FINAL_GATHER_0 if trace_scene_gather(frame) => (0, "gather-stores-0"),
         FINAL_GATHER_1 if trace_scene_gather(frame) => (1, "gather-stores-1"),
         _ => return None,
@@ -567,10 +570,12 @@ pub(super) fn gather_store_capture(pipeline: &MetalPipeline) -> Option<(&'static
     if CAPTURED[variant].fetch_max(frame, Ordering::AcqRel) >= frame {
         return None;
     }
-    let (name, capacity) = if variant == 2 && crate::pipeline::metal::injection_tile_trace().is_some() {
-        ("probe-inject-tiles", victory_shader::emit::INJECTION_TILE_TRACE_RECORDS)
-    } else {
-        (name, victory_shader::emit::GATHER_STORE_TRACE_RECORDS)
+    let (name, capacity) = match variant {
+        2 if crate::pipeline::metal::injection_tile_trace().is_some() => {
+            ("probe-inject-tiles", victory_shader::emit::INJECTION_TILE_TRACE_RECORDS)
+        }
+        3 => (name, victory_shader::emit::SHADOW_SAMPLE_RECORDS),
+        _ => (name, victory_shader::emit::GATHER_STORE_TRACE_RECORDS),
     };
     let dump = compute_trace_dump(folder, name, frame, capacity)?;
     Some((trace, dump))
@@ -1444,6 +1449,9 @@ impl Recording {
         let label = format!("ray-dispatch-{stage}-{side}");
         for &word in words {
             self.probe_light_buffer(frame, &label, (1, word));
+        }
+        if stage == "miss" && before && ray_miss_trace_on() {
+            self.probe_post_constants(frame, "ray-miss-flags", 1, (1, 144));
         }
     }
 

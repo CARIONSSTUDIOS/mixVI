@@ -76,10 +76,11 @@ pub(crate) const PPPC_CHECKERBOARD: &str = "20b78ee12ecdb57d";
 pub(crate) const FINAL_GATHER_0: &str = "2dc364df5d3278b8";
 pub(crate) const FINAL_GATHER_1: &str = "940c2635dc1312f4";
 pub(crate) const INJECT_PROBE_RADIANCE: &str = "6bb493a39685ddcc";
+pub(crate) const RESOLVE_PROBE_RAY_MISS: &str = "b48d48f8304e5bd3";
 static SHADOW_COMPARISON: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 static SHADOW_SAMPLE_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 static PPPC_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
-static GATHER_STORE_TRACE: [OnceLock<Option<MetalPipeline>>; 3] = [const { OnceLock::new() }; 3];
+static GATHER_STORE_TRACE: [OnceLock<Option<MetalPipeline>>; 4] = [const { OnceLock::new() }; 4];
 
 static SHADOW_LINEAR_TRACE: OnceLock<Option<MetalPipeline>> = OnceLock::new();
 
@@ -146,8 +147,15 @@ pub(crate) fn injection_tile_trace() -> Option<u32> {
     })
 }
 
+pub(crate) fn ray_miss_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_METAL_SCENE_PATCH_RAY_MISS_TRACE")
+    })
+}
+
 fn gather_store_trace_options(hash: &str) -> Option<(usize, victory_shader::emit::GatherStoreTrace)> {
-    use victory_shader::emit::GatherStoreTrace::{First, Inject, InjectTiles, Second};
+    use victory_shader::emit::GatherStoreTrace::{First, Inject, InjectTiles, RayMiss, Second};
     let origin = crate::list::metal::gather_store_trace_origin;
     match hash {
         FINAL_GATHER_0 => Some((0, First(origin()?))),
@@ -155,6 +163,7 @@ fn gather_store_trace_options(hash: &str) -> Option<(usize, victory_shader::emit
         INJECT_PROBE_RADIANCE if injection_trace_on() => {
             Some((2, injection_tile_trace().map_or(Inject, InjectTiles)))
         }
+        RESOLVE_PROBE_RAY_MISS if ray_miss_trace_on() => Some((3, RayMiss)),
         _ => None,
     }
 }

@@ -6,6 +6,8 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 ## MIXVI on M4 (5 December 2026)
 
+The texture upload queue now continues after an oversized speculative single-mip texture is refused while smaller copies can still fit. A separate opt-in buffer descriptor optimization completed a 250-second replay with a 730 ms maximum gameplay gap, 11,530 MiB peak sampled Metal allocation, and zero Metal command errors. [Reproduction settings](docs/reproduce-mixvi.md#reproduce-the-16-gb-memory-failure)
+
 Normal play uses the prepared shader and Metal pipeline caches. Use `VICTORY_PREWARM_REBUILD=1` for a cold rebuild. The texture-refusal cleanup and the tiled sun-shadow changes are opt-in. Both the diner and prison rendered during the comparison, with frame gaps over one second still present. [Opening replay and measurements](CONTINUE-WITH-AI.md#opt-in-texture-and-lighting-replay)
 
 MIXVI's Wine upgrade routes official DualShock 4 devices through SDL's Xbox-compatible controller mapping. The patched driver and upgrade passed their build and startup checks. The reported setup still needs an in-game retest. [Controller verification](CONTINUE-WITH-AI.md#dualshock-4-through-winebus)

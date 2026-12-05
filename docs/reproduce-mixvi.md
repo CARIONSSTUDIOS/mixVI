@@ -103,6 +103,12 @@ For an isolated descriptor comparison, keep section reuse off in both runs and s
 
 The Metal regression `oversized_single_mip_refusals_do_not_starve_later_deferred_slots` fills most of a small test cache, refuses 40 large single-mip speculative copies, and checks that the smaller textures later in the descriptor heap still load. Run it under Wine with the native Metal bridge enabled. It also checks that later passes cool down repeated refusals of the same large textures.
 
+### Extended prison replay
+
+Keep the internal log, the 11,100 MiB soft residency target and root trimming from the 250-second comparison. For the recorded run, enable `VICTORY_METAL_BUFFER_METADATA_ONCE=1` and leave section reuse off. Append `,247:W:6,262:W:6,279:W:6,298:W:6,321:W:6,347:W:6` to its `VICTORY_KEYS` sequence. End at +650 s or the first Metal out-of-memory error. Record the furthest scene reached.
+
+This run reached prison gate A106 with zero Metal command errors, 11,941 MiB peak sampled Metal allocation, and a 1,113 ms longest post-opening gap. It averaged 7.28 FPS through the dayroom interval and 10.34 FPS at the gate. The fixed sequence ended in the prison. A bank comparison needs additional movement and confirmation of the flashback scene.
+
 ## Check and report the result
 
 - Record the commit from `git rev-parse HEAD` and whether the source contains local edits. Include the Mac chip, unified memory, macOS build, Toolkit version, title build, game drive, cache warm state and any launcher overrides.

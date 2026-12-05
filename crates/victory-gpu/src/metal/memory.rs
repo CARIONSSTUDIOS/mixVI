@@ -658,6 +658,15 @@ pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
     translate_checked(va, len).map(|(p, _)| p)
 }
 
+/// Resolves a raw or structured SRV with the complete byte range declared
+/// by its descriptor. Large owned spans can omit unrelated boundary pages.
+#[track_caller]
+pub(crate) fn translate_buffer_srv(va: u64, len: u64) -> Option<Place> {
+    static COMPACT: OnceLock<bool> = OnceLock::new();
+    let compact = *COMPACT.get_or_init(|| crate::switch::on("VICTORY_METAL_COMPACT_BUFFER_SRVS"));
+    translate_checked_with_padding(va, len, compact).map(|(p, _)| p)
+}
+
 /// Refresh a page already known to Metal. GPU feedback is speculative and
 /// must leave lazy CPU allocations to the normal resource-binding path.
 pub(crate) fn touch_shader_page(va: u64) -> Option<u32> {
@@ -675,6 +684,11 @@ pub(crate) fn touch_shader_page(va: u64) -> Option<u32> {
 /// `move_epoch` is unchanged) rather than a multi-wrap span.
 #[track_caller]
 pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
+    translate_checked_with_padding(va, len, false)
+}
+
+#[track_caller]
+fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(Place, bool)> {
     if va == 0 {
         MISSES.fetch_add(1, Ordering::Relaxed);
         note_miss();
@@ -727,7 +741,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     }
     let mut is_single = true;
     let found = match place {
-        Some(p) if (p.left as u64) < len => match span(&map, va as usize, len as usize) {
+        Some(p) if (p.left as u64) < len => match span(&map, va as usize, len as usize, compact) {
             Some(span) => {
                 is_single = false;
                 Some(span)
@@ -790,7 +804,7 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
 /// over the run of adjacent wraps from the one holding `va` (`None` where a
 /// gap breaks the run, or Metal refuses it). Under `WRAPS`' lock (`map`).
 #[track_caller]
-fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
+fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize, compact: bool) -> Option<Place> {
     let end = va.checked_add(len)?;
     let find_span = |spans: &BTreeMap<(usize, usize), Wrap>| -> Option<Place> {
         let max_len = SPAN_MAX.load(Ordering::Relaxed) as usize;
@@ -882,7 +896,10 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
         const SPAN_CHUNK: usize = 256 << 10;
         const MAX_COALESCE: usize = 1 << 20;
         let mut run_start = first;
-        if orig_run_len < MAX_COALESCE {
+        if compact && orig_run_len >= MAX_COALESCE {
+            run_start = (va & !(SPAN_CHUNK - 1)).max(first);
+            run_end = end.checked_next_multiple_of(SPAN_CHUNK).unwrap_or(orig_run_end).min(orig_run_end);
+        } else if orig_run_len < MAX_COALESCE {
             let lo_limit = first & !(SPAN_CHUNK - 1);
             let hi_target = ((run_end.saturating_add(SPAN_CHUNK - 1)) & !(SPAN_CHUNK - 1))
                 .min(lo_limit.saturating_add(MAX_COALESCE));
@@ -936,6 +953,13 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
         } else {
             return None;
         };
+        if compact && final_len < orig_run_len {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                tracing::info!(requested_bytes = len, span_bytes = final_len, original_bytes = orig_run_len,
+                    "metal compacted a read-only descriptor span");
+            });
+        }
         (
             final_start,
             final_len,
@@ -2947,7 +2971,7 @@ mod tests {
                         if worker % 2 == 0 {
                             span_for_root_view(&map, base, base, base + LEN, base, true, false)
                         } else {
-                            span(&map, base, LEN)
+                            span(&map, base, LEN, false)
                         }.expect("covering Metal buffer")
                     })
                 })
@@ -3003,6 +3027,52 @@ mod tests {
         assert_eq!(unsafe { memory.read() }, 0x1234_5678);
         unwrap(base, LEN);
         // SAFETY: the title memory is no longer wrapped by this test.
+        unsafe { VirtualFree(memory.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn compact_buffer_span_keeps_the_full_descriptor_range() {
+        let _held = counting_tests();
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED compact_buffer_span_keeps_the_full_descriptor_range: no Metal bridge");
+            return;
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const REGION: usize = 1 << 20;
+        const LEN: usize = 32;
+        // SAFETY: a fresh title range owned by this test.
+        let memory = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * REGION, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        }.cast::<u8>();
+        assert!(!memory.is_null());
+        let base = memory as usize;
+        wrap(base, REGION);
+        wrap(base + REGION, REGION);
+        super::super::pages::name_buffer(base as u64, (2 * REGION) as u64);
+
+        let address = (base + REGION - LEN / 2) as u64;
+        let (prior, single) = translate_checked_with_padding(address, LEN as u64, true).unwrap();
+        assert!(!single);
+        assert!(prior.left >= LEN && prior.left < REGION);
+        assert_eq!(translate(address, LEN as u64).unwrap().wrap_id, prior.wrap_id);
+
+        let mut stream = super::super::Stream::default();
+        stream.fill(prior.handle, prior.offset, LEN as u64, 0x6d);
+        let serial = m.submit(&mut stream).expect("fill across the original wraps");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        // SAFETY: the title pages remain owned by this test and the GPU is done.
+        let bytes = unsafe { std::slice::from_raw_parts(memory.add(REGION - LEN / 2), LEN) };
+        assert_eq!(bytes, &[0x6d; LEN]);
+
+        unwrap(base, REGION);
+        wrap(base, REGION);
+        let (replaced, _) = translate_checked_with_padding(address, LEN as u64, true).unwrap();
+        assert_ne!(replaced.wrap_id, prior.wrap_id);
+        super::super::pages::buffer_released(base as u64, (2 * REGION) as u64);
+        unwrap(base, 2 * REGION);
+        // SAFETY: the GPU is done and the ranges have been unwrapped.
         unsafe { VirtualFree(memory.cast(), 0, MEM_RELEASE) };
     }
 

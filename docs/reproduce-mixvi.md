@@ -119,6 +119,14 @@ With the same Series S profile and an 11,100 MiB soft residency target, the M4 r
 
 A repeat with a 10,600 MiB soft target reached the teller's aim tutorial before its first Metal out-of-memory error. Hold `Z` for the stand-in pad's left trigger and use `J` or `L` in short pulses to turn while aiming. The trial reached the second aim prompt, then fell to 0.68 FPS and sampled 13,139 MiB of Metal allocation. The soft target remains a test override. Record how far the replay advances before comparing the two memory peaks.
 
+### Compact read-only buffer views
+
+Keep both runs at the 11,100 MiB soft target and enable `VICTORY_METAL_COMPACT_BUFFER_SRVS=1` in the trial. The switch reduces padding in large spanning raw and structured read-only views while preserving the declared descriptor range. The native Metal fixture wrote across the original mappings, checked the bytes in title memory, and verified span reuse and recreation after an unmap. The first compact allocation logged during play covered a 2,621,440-byte request in a 2,883,584-byte buffer. The original mapping covered 8,388,608 bytes.
+
+Thirteen native memory fixtures passed with the switch enabled. The existing `a_physical_section_is_one_small_buffer_of_its_own` fixture failed with either switch setting because it expects a 4 MiB physical section and the current build uses 32 MiB.
+
+Replay `vimac-rebuilt-memory-bank-compact-srv-motion-20261205-035635` averaged 10.51 FPS in the diner and 8.92 FPS at the prison cut. The guard's torso was visible at the A107 doorway, where the earlier adaptive replay had gaps during the same sequence at another camera angle. The trial sampled 12,242 MiB at peak and stopped at its first Metal out-of-memory error near +580 s at the bank entrance. The longest gameplay gap was 2,389 ms. Keep the change opt-in and match the scene position before comparing memory or visual quality.
+
 ## Check and report the result
 
 - Record the commit from `git rev-parse HEAD` and whether the source contains local edits. Include the Mac chip, unified memory, macOS build, Toolkit version, title build, game drive, cache warm state and any launcher overrides.

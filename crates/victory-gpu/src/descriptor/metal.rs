@@ -2233,7 +2233,11 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
         let words = if unordered { 2 } else { 4 };
         d[1] == 1 && d[0] != 0 && d[8] & 1 == 0 && d[words + 3] == 0
     });
-    let place = crate::metal::memory::translate(at + offset, size);
+    let place = if !unordered && typed.is_none() {
+        crate::metal::memory::translate_buffer_srv(at + offset, size)
+    } else {
+        crate::metal::memory::translate(at + offset, size)
+    };
     let entry = match place {
         Some(p) => {
             meta.wrap_id = p.wrap_id;

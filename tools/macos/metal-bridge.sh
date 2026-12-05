@@ -1570,6 +1570,8 @@ static NTSTATUS present(void *p)
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
+        // No command buffer means no completion handler: give the permit back.
+        if (!commands && headless()) dispatch_semaphore_signal(in_flight);
         int commands_have_blit = 0;
         id<MTLTexture> present_src = a->texture ? OBJ(a->texture) : nil;
         if (mfx_spatial_enabled && pipeline && present_src &&

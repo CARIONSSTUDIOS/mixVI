@@ -58,6 +58,30 @@ On Macs with at least 20 GB and under 32 GB of unified memory, set `VICTORY_META
 
 Set `VICTORY_METAL_UPGRADE_UNSEEN=1` to let low-detail texture copies be made whole while the cache has room, including those no draw was seen to sample. It is off by default and changes nothing unless set. It only uses room the cache already allows, so it is most useful with the larger cache above.
 
+## Headless runs, screenshots and the benchmark
+
+`VICTORY_HEADLESS=1` presents the frame into an offscreen target under the native Metal backend: no window is on the screen, the run takes no focus and Game Mode is forced off. The drawable size, the MetalFX target and the number of frames the GPU may hold (three, as a layer's three drawables) are unchanged, so the frame pacing of a headless run is the one a windowed run gets. It is off by default; `VICTORY_GAME_MODE` keeps its own default otherwise. The screenshots and the benchmark require nothing of it, and a windowed comparison is `VICTORY_HEADLESS=0`.
+
+`VICTORY_SHOTS=<folder>` with `VICTORY_SHOT_TIMES=60,120` writes the final presented image (after MetalFX, with the UI plane over it) as a PNG, that many seconds **after the first presented frame** in the log, not after the launch, so a slow load does not move the shot. Each time is taken once, on the first present at or after it, and each shot logs its frame number and path.
+
+```sh
+tools/macos/bench/run.sh --seconds 600 --window 60:590 --shots 30 \
+  -- ~/Development/gta6-game/game_scarlett_master.exe --console series-s
+```
+
+One bounded run, one row. The runner holds `~/Library/Caches/victory-macos/game.lock` with `/usr/bin/lockf`, so only one game runs on the Mac and a queued run waits instead of failing. It drops every inherited `VICTORY_*` except `VICTORY_GAME_DIR`, `VICTORY_CONFIG`, `VICTORY_METAL_BRIDGE_DIR`, `VICTORY_MSC_LIB`, `WINEPREFIX`, `WINE` (add more with `--keep`), sets the measured profile, and writes the commit, the dirty flag, every live switch, the chip, macOS, Wine, the Toolkit version and the cache sizes into the head of the run's log. Swap and memory pressure are sampled every 10 s. The row goes to `~/MIXVI-reports/results.tsv` and the log, samples and screenshots to `~/MIXVI-runs/<run>/`: nothing lands in the checkout.
+
+The frame numbers come from the lines the log already prints, measured inside `--window`: `metal frame summary` for the passes in each five-second window and `metal present intervals` for their percentiles. `median_fps` is the median of the windows' median interval, `low5_fps` the median of their 95th percentiles, `low1_fps` the worst interval of the window; a field the run never printed is `-`.
+
+For a comparison, let the batch define the floor:
+
+```sh
+tools/macos/bench/batch.sh --runs 3 --seconds 600 --shots 30 --trial "VICTORY_METAL_WRAP_BUDGET_MB=12288" \
+  -- ~/Development/gta6-game/game_scarlett_master.exe --console series-s
+```
+
+It runs control, trial, control, trial ... and prints each arm's median together with the spread of the control runs, which changes nothing and therefore measures the noise of that batch on that Mac. A difference smaller than that spread is reported as `no proven difference`. Reprint a batch with `python3 tools/macos/bench/summary.py --batch <run id prefix>`, and check the parser and the row with `tools/macos/bench/tests/test-report.sh`.
+
 ## Repeat a bounded opening test
 
 For an automatic menu entry, launch with `VICTORY_KEYS=menu:Enter:4`, `VICTORY_HOST_PADS=0` and `VICTORY_PAD_REARM=0`. Apply these settings before the first warm launch and keep them for the measured repeat. Begin the timer at `gameinput: GameInputCreate` in the runtime log. Compare +70–103 s in the diner and +125–155 s around the prison cut, and close the test at +165 s. Record the scenes actually reached. End the run at the first Metal out-of-memory error.

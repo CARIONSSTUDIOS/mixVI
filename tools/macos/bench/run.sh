@@ -1,0 +1,218 @@
+#!/bin/bash
+# One bounded, measured MIXVI run: a fixed duration, a fixed measurement window,
+# a self-describing log, and one row in the results table.
+#
+#   tools/macos/bench/run.sh [options] -- <game executable> [launcher arguments]
+#
+# Options
+#   --seconds S      the bound on the whole run, in seconds (default 600)
+#   --window A:B     the measurement window, seconds after `gameinput: GameInputCreate`
+#                    in the log (default 60:590: skip the loading, stop with margin)
+#   --label NAME     the run's id (default bench-<utc>)
+#   --out DIR        the run's folder (default ~/MIXVI-runs/<label>)
+#   --arm NAME       which arm of a batch this is (default control)
+#   --batch ID       the batch id, so a summary can find its rows
+#   --scene NAME     the scene label recorded in the row (default -)
+#   --shots S        save the presented image every S seconds into <out>/shots
+#   --set K=V        a switch for this run only (repeatable)
+#   --keep NAME      an inherited variable to keep past the scrub (repeatable)
+#   --print          print the header and the command, run nothing
+#
+# Rules this script exists to enforce:
+#   * one game process at a time, through `/usr/bin/lockf` on
+#     ~/Library/Caches/victory-macos/game.lock (a queued run waits, it never fails);
+#   * the switches are scrubbed to a known set, so a stray export cannot make one
+#     arm differ in more than the switch it means to compare;
+#   * the header (commit, dirty flag, every live VICTORY_*, chip, macOS, cache
+#     state) is written into the run's log, so a log found later explains itself;
+#   * swap and memory pressure are sampled every 10 s;
+#   * the row goes to ~/MIXVI-reports/results.tsv, and the log and screenshots to
+#     ~/MIXVI-runs/<label>/: never into Git.
+set -u
+
+here="$(cd "$(dirname "$0")" && pwd)"
+repo="$(cd "$here/../../.." && pwd)"
+runs_root="${MIXVI_RUNS:-$HOME/MIXVI-runs}"
+reports="${MIXVI_REPORTS:-$HOME/MIXVI-reports}"
+lock="${VICTORY_GAME_LOCK:-$HOME/Library/Caches/victory-macos/game.lock}"
+
+seconds=600
+window="60:590"
+label=""
+out=""
+arm="control"
+batch="-"
+scene="-"
+shot_every=0
+print_only=0
+sets=()
+keeps=()
+exe=""
+extra=()
+
+usage() {
+    sed -n '2,30p' "$0" | sed -n 's/^# \{0,1\}//p'
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --seconds) seconds="${2:?}"; shift 2 ;;
+        --window) window="${2:?}"; shift 2 ;;
+        --label) label="${2:?}"; shift 2 ;;
+        --out) out="${2:?}"; shift 2 ;;
+        --arm) arm="${2:?}"; shift 2 ;;
+        --batch) batch="${2:?}"; shift 2 ;;
+        --scene) scene="${2:?}"; shift 2 ;;
+        --shots) shot_every="${2:?}"; shift 2 ;;
+        --set) sets[${#sets[@]}]="${2:?}"; shift 2 ;;
+        --keep) keeps[${#keeps[@]}]="${2:?}"; shift 2 ;;
+        --print) print_only=1; shift ;;
+        --help|-h) usage; exit 0 ;;
+        --) shift; exe="${1:-}"; shift; extra=("$@"); break ;;
+        *) echo "run.sh: unknown option $1 (see --help)" >&2; exit 2 ;;
+    esac
+done
+[ -n "$exe" ] || { echo "run.sh: no game executable; put it after -- (see --help)" >&2; exit 2; }
+# A Windows executable usually has no execute bit here (Wine does not need one),
+# so this asks for a readable file, not an executable one.
+[ -f "$exe" ] && [ -r "$exe" ] || { echo "run.sh: not a readable file: $exe" >&2; exit 2; }
+
+# A run is only comparable with a known environment: keep what a Mac needs, drop
+# every inherited VICTORY_*, then set this bench's own profile.
+# `VICTORY_INPUT_SCRIPT` is kept because a route is an input to the run, not a
+# performance switch: `--set` would work too, but a route already exported before
+# the run means what it says.
+kept() {
+    case "$1" in
+        VICTORY_GAME_DIR|VICTORY_CONFIG|VICTORY_METAL_BRIDGE_DIR|VICTORY_MSC_LIB|VICTORY_INPUT_SCRIPT|WINEPREFIX|WINE) return 0 ;;
+    esac
+    for wanted in ${keeps[@]+"${keeps[@]}"}; do
+        [ "$1" = "$wanted" ] && return 0
+    done
+    return 1
+}
+kept_list=()
+for name in $(compgen -e); do
+    kept "$name" && kept_list[${#kept_list[@]}]="$name=${!name}"
+done
+for name in $(compgen -e); do
+    case "$name" in VICTORY_*) unset "$name" ;; esac
+done
+for entry in ${kept_list[@]+"${kept_list[@]}"}; do export "$entry"; done
+
+# The measured profile, the same in every arm unless --set says otherwise.
+# VICTORY_PREWARM=0 is deliberate: the prepared caches are on disk and shared, and
+# the prewarm's completeness gate belongs before a session, not inside a timed run.
+export VICTORY_MIXVI_PROFILE=1
+export VICTORY_GPU=metal
+export VICTORY_HEADLESS=1
+export VICTORY_METAL_STATS=1
+export VICTORY_METAL_PIPELINE_MISS_LOG=1
+export VICTORY_PREWARM=0
+for assignment in ${sets[@]+"${sets[@]}"}; do
+    case "$assignment" in
+        *=*) export "$assignment" ;;
+        *) export "$assignment=1" ;;
+    esac
+done
+
+[ -n "$label" ] || label="bench-$(date -u +%Y%m%d-%H%M%S)"
+[ -n "$out" ] || out="$runs_root/$label"
+mkdir -p "$out" || exit 1
+shots_dir="$out/shots"
+if [ "$shot_every" != 0 ]; then
+    mkdir -p "$shots_dir"
+    times=""
+    at="$shot_every"
+    while [ "$at" -le "${seconds%%.*}" ]; do
+        times="${times:+$times,}$at"
+        at=$((at + shot_every))
+    done
+    export VICTORY_SHOTS="$shots_dir"
+    export VICTORY_SHOT_TIMES="$times"
+fi
+
+switches="$(env | grep '^VICTORY_' | sort)"
+switches_hash="$(printf '%s\n' "$switches" | shasum -a 256 | cut -c1-16)"
+commit="$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo -)"
+dirty="$(git -C "$repo" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+chip="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo -)"
+memory_gb="$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 ))"
+macos="$(sw_vers -productVersion 2>/dev/null || echo -) ($(sw_vers -buildVersion 2>/dev/null || echo -))"
+wine="${WINE:-}"
+if [ -z "$wine" ]; then
+    for candidate in "$repo/target/wine-cx/bin/wine" "$HOME/Library/Caches/victory-macos/target/wine-cx/bin/wine"; do
+        [ -x "$candidate" ] && { wine="$candidate"; break; }
+    done
+fi
+[ -n "$wine" ] || wine=-
+wine_version="$([ "$wine" = - ] && echo - || "$wine" --version 2>/dev/null || echo -)"
+gptk="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+    "$HOME/Library/Caches/victory-macos/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/Info.plist" \
+    2>/dev/null || echo -)"
+metal_cache="${VICTORY_METAL_CACHE:-$HOME/Library/Caches/MIXVI/Radicle}"
+cache_state() {
+    [ -d "$1" ] || { echo "-"; return; }
+    printf '%s MiB in %s files, newest %s' \
+        "$(du -sm "$1" 2>/dev/null | cut -f1)" \
+        "$(find "$1" -type f 2>/dev/null | wc -l | tr -d ' ')" \
+        "$(find "$1" -type f -exec stat -f '%m %Sm' -t '%Y-%m-%d' {} + 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-)"
+}
+receipts="$(find "$metal_cache/prewarm" -name '*.ready' 2>/dev/null | wc -l | tr -d ' ')"
+# The route a run plays, with its hash: the same path can hold a different route.
+input_script="${VICTORY_INPUT_SCRIPT:--}"
+[ -f "${VICTORY_INPUT_SCRIPT:-}" ] && input_script="$VICTORY_INPUT_SCRIPT ($(shasum -a 256 "$VICTORY_INPUT_SCRIPT" | cut -c1-16))"
+command_line=(/usr/bin/lockf -k "$lock" "$repo/tools/macos/play-main-mac.sh" "$exe" ${extra[@]+"${extra[@]}"})
+
+{
+    echo "# MIXVI bench run $label"
+    echo "utc              $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "commit           $commit"
+    echo "dirty_files      $dirty"
+    echo "switches_hash    $switches_hash"
+    echo "chip             $chip"
+    echo "memory_gb        $memory_gb"
+    echo "macos            $macos"
+    echo "wine             $wine ($wine_version)"
+    echo "gptk             $gptk"
+    echo "metal_cache      $metal_cache"
+    echo "metal_cache_state $([ -d "$metal_cache" ] && cache_state "$metal_cache" || echo -)"
+    echo "shader_cache_state $([ -d "$HOME/Library/Caches/victory-macos/cache" ] && cache_state "$HOME/Library/Caches/victory-macos/cache" || echo -)"
+    echo "prewarm_receipts $receipts"
+    echo "input_script     $input_script"
+    echo "lock             $lock"
+    echo "seconds          $seconds"
+    echo "window           $window"
+    echo "shots            $([ "$shot_every" = 0 ] && echo - || echo "$shots_dir every ${shot_every}s")"
+    echo "arm              $arm"
+    echo "batch            $batch"
+    echo "command          ${command_line[*]}"
+    echo "switches:"
+    printf '%s\n' "$switches" | sed 's/^/  /'
+} > "$out/header.txt"
+
+if [ "$print_only" = 1 ]; then
+    cat "$out/header.txt"
+    exit 0
+fi
+
+cat "$out/header.txt" > "$out/game.log"
+echo "run.sh: log at $out/game.log, waiting for $lock" >&2
+started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+python3 "$here/bounded.py" --seconds "$seconds" --samples "$out/samples.tsv" \
+    --status "$out/status.txt" -- "${command_line[@]}" >> "$out/game.log" 2>&1
+status_text="$(cat "$out/status.txt" 2>/dev/null || echo 'status=-')"
+echo "run.sh: $status_text" >&2
+
+run_exit="$(printf '%s\n' "$status_text" | sed -n 's/.*status=\([^ ]*\).*/\1/p')"
+[ -n "$run_exit" ] || run_exit="-"
+
+shot_count="$(find "$shots_dir" -name '*.png' 2>/dev/null | wc -l | tr -d ' ')"
+[ "$shot_every" = 0 ] || echo "run.sh: $shot_count screenshots in $shots_dir" >&2
+
+python3 "$here/report.py" --log "$out/game.log" --results "$reports/results.tsv" \
+    --run-id "$label" --commit "$commit" --dirty "$dirty" --switches "$switches_hash" \
+    --arm "$arm" --batch "$batch" --seconds "$seconds" --window "$window" \
+    --exit "$run_exit" --samples "$out/samples.tsv" --scene "$scene" --shots "$shots_dir"
+echo "run.sh: $label started $started, $status_text, log $out/game.log" >&2
+exit 0

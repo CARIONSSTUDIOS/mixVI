@@ -76,6 +76,7 @@
 *.swp
 Thumbs.db
 .DS_Store
+__pycache__/
 
 # Private notes, kept out of the repository
 AGENTS.md

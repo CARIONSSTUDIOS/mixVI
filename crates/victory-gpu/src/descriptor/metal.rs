@@ -115,8 +115,8 @@ pub(crate) unsafe fn write_entry(dst: *mut Entry, entry: Entry) {
     // SAFETY: `Entry` is `#[repr(C)]` of three `u64`s (8-byte aligned).
     let words = unsafe { &*(dst.cast::<[AtomicU64; 3]>()) };
     words[2].store(0, Ordering::Release);
-    words[1].store(entry.view, Ordering::Relaxed);
-    words[0].store(entry.gpu, Ordering::Relaxed);
+    words[1].store(entry.view, Ordering::Release);
+    words[0].store(entry.gpu, Ordering::Release);
     words[2].store(entry.metadata, Ordering::Release);
 }
 

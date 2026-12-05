@@ -53,6 +53,17 @@ if [ "${VICTORY_MIXVI_PROFILE:-0}" = 1 ]; then
   d VICTORY_METAL_PIPELINE_MISS_LOG 1
 fi
 
+# Headless: `VICTORY_HEADLESS=1` renders into an offscreen target under the
+# native Metal backend, so a run needs no window on the screen, takes no
+# focus and never enters fullscreen. It implies no Game Mode, which is what
+# would otherwise make the window fullscreen and hold the display.
+# Screenshots (`VICTORY_SHOTS=<folder>`, `VICTORY_SHOT_TIMES=60,120`) work the
+# same way with or without it; both are off unless set.
+if [ -n "${VICTORY_HEADLESS:-}" ] && [ "${VICTORY_HEADLESS}" != 0 ]; then
+  export VICTORY_GAME_MODE=0
+  echo "play-main-mac.sh: headless: offscreen present, no window, no Game Mode" >&2
+fi
+
 # Native Metal is an explicit backend choice. Load this checkout's Wine stub
 # and x86_64 unix library, Apple's converter, and the external MIXVI cache;
 # otherwise the game falls back to a missing bridge and misses the prebuilt

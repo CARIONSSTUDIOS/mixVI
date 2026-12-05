@@ -3314,6 +3314,91 @@ static int lift_readonly(u64 va, u64 len)
     return lifted;
 }
 
+// Opt-in report of why Metal refused a wrap (`VICTORY_METAL_TRACE_REFUSED_WRAP=1`):
+// a no-copy buffer needs both ends aligned to the 16 KiB page, and every page
+// of the range writable, resident and backed by this task's own VM object. The
+// alignment of both ends and each Mach subregion's protection, share mode and
+// backing object name which of those a refused range lacks.
+static int trace_refused_wraps_state = -1;
+static int trace_refused_wraps(void)
+{
+    if (trace_refused_wraps_state < 0) {
+        const char *v = getenv("VICTORY_METAL_TRACE_REFUSED_WRAP");
+        trace_refused_wraps_state = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return trace_refused_wraps_state;
+}
+
+static const char *share_mode_name(unsigned mode)
+{
+    switch (mode) {
+    case SM_COW: return "cow";
+    case SM_PRIVATE: return "private";
+    case SM_EMPTY: return "empty";
+    case SM_SHARED: return "shared";
+    case SM_TRUESHARED: return "true-shared";
+    case SM_PRIVATE_ALIASED: return "private-aliased";
+    case SM_SHARED_ALIASED: return "shared-aliased";
+    case SM_LARGE_PAGE: return "large-page";
+    default: return "?";
+    }
+}
+
+// The protection as three letters and, for zero, that it is a hole.
+static void protection_str(vm_prot_t p, char out[4])
+{
+    out[0] = (p & VM_PROT_READ) ? 'r' : '-';
+    out[1] = (p & VM_PROT_WRITE) ? 'w' : '-';
+    out[2] = (p & VM_PROT_EXECUTE) ? 'x' : '-';
+    out[3] = 0;
+}
+
+static void report_refused_wrap(u64 va, u64 len)
+{
+    const u64 page = (u64)vm_page_size;
+    fprintf(stderr,
+            "victory_metal: refused wrap va=0x%llx len=%llu (mib %llu): page %llu, start off %llu (16 KiB off %llu), length off %llu (16 KiB off %llu)\n",
+            va, len, len >> 20, page, va % page, va % (16 << 10), len % page, len % (16 << 10));
+    mach_vm_address_t cur = (mach_vm_address_t)va;
+    mach_vm_address_t end = cur + (mach_vm_address_t)len;
+    natural_t depth = 0;
+    int n = 0;
+    while (cur < end) {
+        mach_vm_address_t addr = cur;
+        mach_vm_size_t size = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &addr, &size, &depth,
+                                                  (vm_region_recurse_info_t)&info, &count);
+        if (kr != KERN_SUCCESS || size == 0) {
+            fprintf(stderr, "victory_metal:   region %d: none at 0x%llx (kr %d): the range is not mapped\n",
+                    n, (u64)cur, (int)kr);
+            break;
+        }
+        if (info.is_submap) {
+            depth++;
+            continue;
+        }
+        depth = 0;
+        char prot[4], maxprot[4];
+        protection_str(info.protection, prot);
+        protection_str(info.max_protection, maxprot);
+        fprintf(stderr,
+                "victory_metal:   region %d: 0x%llx +%llu, prot %s max %s, share %s, object 0x%llx, refs %u, resident %u/%llu%s%s\n",
+                n, (u64)addr, (u64)size, prot, maxprot, share_mode_name(info.share_mode),
+                (u64)info.object_id, (unsigned)info.ref_count, (unsigned)info.pages_resident,
+                (u64)(size / (4 << 10)),
+                addr < (mach_vm_address_t)va ? " [starts before the range]" : "",
+                addr + size > end ? " [ends after the range]" : "");
+        cur = addr + size;
+        if (++n >= 64) {
+            fprintf(stderr, "victory_metal:   stopped after 64 subregions\n");
+            break;
+        }
+    }
+    fprintf(stderr, "victory_metal:   %d subregions in the range\n", n);
+}
+
 // 4: wraps PE memory [va, va + len) as a shared, untracked Metal buffer with
 // no copy, and makes it resident. Both ends must be page-aligned.
 struct wrap_args { u64 va, len, ok, handle, gpu; };
@@ -3338,6 +3423,7 @@ static NTSTATUS wrap(void *p)
                     k, WRAP_RETRIES, lifted, b ? "made" : "still refused");
         }
         if (!b) {
+            if (trace_refused_wraps()) report_refused_wrap(a->va, a->len);
             static _Atomic u64 refused;
             if (atomic_fetch_add(&refused, 1) < 4) {
                 char why[96];

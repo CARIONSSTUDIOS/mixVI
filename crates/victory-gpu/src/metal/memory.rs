@@ -1506,6 +1506,7 @@ fn ensure_lazy_wrapped(va: usize, len: usize) -> bool {
 /// without taking `BUILDING.write()` (callers inside descriptor heap sync
 /// already hold `BUILDING.read()`, and lazy chunks never replace existing
 /// wraps). Lock order remains strictly `BUILDING` -> `WRAPS`.
+#[track_caller]
 fn wrap_lazy_chunk(at: usize, len: usize, split_on_refusal: bool) {
     let Some(m) = super::metal() else { return };
     if len == 0 {
@@ -1515,6 +1516,10 @@ fn wrap_lazy_chunk(at: usize, len: usize, split_on_refusal: bool) {
     // Allocate the Metal wrap before taking `WRAPS.write()` so concurrent
     // readers are not stalled during `VirtualProtect` + `newBufferWithBytesNoCopy`.
     let Some(w) = wrap_writable(m, at, len) else {
+        if trace_refused_wrap() {
+            let wraps = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+            report_refused_wrap(&wraps, at, len, std::panic::Location::caller());
+        }
         // A no-copy buffer cannot span a hole in the backing memory. Keep
         // the usable portions down to the console's 64 KiB GPU page size.
         let half = if split_on_refusal { crate::wrap_split::half(len) } else { 0 };
@@ -1568,6 +1573,7 @@ fn wrap_lazy_chunk(at: usize, len: usize, split_on_refusal: bool) {
 /// console protection `protect` and XMem `flags`. CPU-only allocations (or
 /// all commits of at least 1 MiB when `VICTORY_METAL_LAZY_COMMITS=all`) stay
 /// lazily tracked until the GPU actually accesses them.
+#[track_caller]
 pub(crate) fn wrap_committed(at: usize, len: usize, protect: u32, flags: u64) {
     if super::metal().is_none() || len == 0 {
         return;
@@ -1605,6 +1611,7 @@ pub(crate) fn wrap_committed(at: usize, len: usize, protect: u32, flags: u64) {
 /// Wraps `len` bytes of committed memory at `at` (page-aligned), unless a
 /// wrap already starts there with that length. Ranges overlapping older
 /// wraps replace them (the memory was released and committed again).
+#[track_caller]
 pub(crate) fn wrap(at: usize, len: usize) {
     let Some(m) = super::metal() else { return };
     if len == 0 {
@@ -1670,6 +1677,9 @@ pub(crate) fn wrap(at: usize, len: usize) {
                 true
             }
             None => {
+                if trace_refused_wrap() {
+                    report_refused_wrap(&map, at, len, std::panic::Location::caller());
+                }
                 if REFUSED.fetch_add(1, Ordering::Relaxed) == 0 {
                     tracing::warn!(at = format_args!("{at:#x}"), len, "metal: title memory could not be wrapped");
                 }
@@ -1739,6 +1749,7 @@ fn readd_at(start: usize) -> bool {
 /// block): the GPU reaches it through addresses recorded once, which nothing
 /// resolves again, so it never leaves the residency set
 /// (`crate::metal_residency::permanent`).
+#[track_caller]
 pub(crate) fn wrap_permanent(at: usize, len: usize) {
     wrap(at, len);
     let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -1782,6 +1793,79 @@ fn still_committed(at: usize, allocation: usize) -> bool {
 /// through the wrap, which the title may map elsewhere next for its own
 /// data. So everything submitted runs first. On the D3D12 path such writes
 /// land in copies of title memory instead.
+/// Whether a refused wrap is reported (`VICTORY_METAL_TRACE_REFUSED_WRAP=1`):
+/// the range's Windows subregions, the live wraps over it and the call site.
+fn trace_refused_wrap() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_METAL_TRACE_REFUSED_WRAP"))
+}
+
+/// Reports a refused wrap of `[at, at + len)` at `site`.
+///
+/// A no-copy buffer needs both ends aligned to the 16 KiB page, every page in
+/// one allocation of the task's own, and no other buffer over the memory. The
+/// bridge reports the Mach side (alignment, protection, share mode) under the
+/// same switch; this reports what Windows sees of the range and which live
+/// wraps it would alias.
+fn report_refused_wrap(wraps: &BTreeMap<usize, Wrap>, at: usize, len: usize, site: &std::panic::Location<'_>) {
+    use std::fmt::Write as _;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+    };
+    let end = at.saturating_add(len);
+    let mut live = String::new();
+    for (&s, w) in wraps.range(..end) {
+        if s.saturating_add(w.len) > at {
+            let _ = write!(live, " {} at {s:#x} len {}", w.wrap_id, w.len);
+        }
+    }
+    let mut regions = String::new();
+    let mut here = at;
+    while here < end {
+        // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is a valid value; the query fills it.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of our own address space.
+        if unsafe { VirtualQuery(here as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            let _ = write!(regions, " unmapped at {here:#x}");
+            break;
+        }
+        let region_end = (info.BaseAddress as usize + info.RegionSize).min(end);
+        let kind = match info.Type {
+            MEM_IMAGE => "image",
+            MEM_MAPPED => "mapped",
+            MEM_PRIVATE => "private",
+            _ => "free",
+        };
+        let protect = match info.Protect & 0xff {
+            PAGE_NOACCESS => "none",
+            PAGE_READONLY => "ro",
+            PAGE_READWRITE => "rw",
+            PAGE_WRITECOPY => "wc",
+            PAGE_EXECUTE_READ => "rx",
+            PAGE_EXECUTE_READWRITE => "rwx",
+            PAGE_EXECUTE_WRITECOPY => "wcx",
+            _ => "?",
+        };
+        let _ = write!(
+            regions,
+            " {kind} {protect}{} at {here:#x} len {}",
+            if info.State == MEM_COMMIT { "" } else { " (not committed)" },
+            region_end - here
+        );
+        here = region_end.max(here + 1);
+    }
+    tracing::warn!(
+        at = format_args!("{at:#x}"),
+        len,
+        mib = len >> 20,
+        site = format_args!("{}:{}", site.file(), site.line()),
+        live_wraps = if live.is_empty() { "none" } else { live.trim_start() },
+        windows_regions = if regions.is_empty() { "none" } else { regions.trim_start() },
+        "metal: refused wrap"
+    );
+}
+
 /// Wraps `[at, at + len)` of title memory for the GPU with every page
 /// temporarily writable so Metal maps the pages read-write in the GPU MMU
 /// even when the write watch currently guards them read-only.

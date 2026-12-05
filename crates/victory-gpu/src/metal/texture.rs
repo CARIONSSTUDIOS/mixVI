@@ -2012,6 +2012,20 @@ fn cull_copies(frame: u64) {
     });
 }
 
+/// `VICTORY_METAL_UPGRADE_UNSEEN=1`: low-detail copies no draw was seen to
+/// sample are made whole too while the speculative share has room
+/// ([`upgrade_low`]). Off by default.
+fn upgrade_unseen() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_METAL_UPGRADE_UNSEEN");
+        if on {
+            tracing::info!("VICTORY_METAL_UPGRADE_UNSEEN=1: low-detail copies no draw sampled are made whole while the speculative share has room");
+        }
+        on
+    })
+}
+
 pub(crate) fn requeue_demoted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_REQUEUE_DEMOTED"))
@@ -2046,8 +2060,16 @@ fn upgrade_low(frame: u64) {
                 continue;
             }
             // A copy no draw sampled stays coarse: making it whole would fill
-            // the cap with the whole chains of what is off screen.
+            // the cap with the whole chains of what is off screen. With
+            // `VICTORY_METAL_UPGRADE_UNSEEN=1` one that live heap slots still
+            // name is a candidate too, after every sampled one and only into
+            // the room speculative full copies may take: a shader that picks
+            // its textures by heap index is never seen to sample them, so
+            // without this they keep their smaller mips for good.
             if !t.needed.load(Ordering::Relaxed) {
+                if upgrade_unseen() && t.live_slots.load(Ordering::Acquire) > 0 {
+                    cands.push((0, false, t.clone()));
+                }
                 continue;
             }
             let last = t.last_used.load(Ordering::Acquire);
@@ -2065,12 +2087,21 @@ fn upgrade_low(frame: u64) {
     cands.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)).then(a.2.full_bytes.cmp(&b.2.full_bytes)));
     let mut upgraded = 0usize;
     let mut bytes = 0u64;
-    for (_, _, t) in cands {
+    let full_limit = full_speculative_limit(cap);
+    let mut taken = 0u64;
+    for (_, needed, t) in cands {
         let extra = t.full_bytes.saturating_sub(t.est_bytes);
         if extra > room {
             continue;
         }
+        // An unseen copy is made again by the speculative heap scan, which
+        // gives it its whole chain only under the speculative share: past
+        // that it would come back coarse, and be taken out again next sweep.
+        if !needed && total_copy_bytes().saturating_add(taken).saturating_add(extra) > full_limit {
+            continue;
+        }
         room -= extra;
+        taken += extra;
         bytes += t.est_bytes;
         forget_copy(&t);
         LOW_UPGRADED.fetch_add(1, Ordering::Relaxed);

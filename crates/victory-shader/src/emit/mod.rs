@@ -293,6 +293,8 @@ mod f16_host_tests;
 #[cfg(test)]
 mod quad_swap_tests;
 #[cfg(test)]
+mod halves_ballot_tests;
+#[cfg(test)]
 mod halves_local_tests;
 #[cfg(test)]
 mod halves_order_tests;

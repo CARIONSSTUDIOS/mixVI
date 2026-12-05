@@ -205,7 +205,7 @@ Both runs recorded zero GPU errors and no out-of-memory error. The trial removed
 
 ### Restart from the opening
 
-The title autosaves during replays, so a later launch resumes mid-story. Before an opening comparison, rename the play prefix's save folder, `drive_c/users/crossover/AppData/Local/victory/data/<title id>/saves`, to a unique name. Keep the renamed copies.
+The title autosaves during replays, so a later launch resumes mid-story. Move your own save folder, `drive_c/users/crossover/AppData/Local/victory/data/<title id>/saves` in the play prefix, aside once under a new name. Before each later opening comparison, remove only the `saves` folder the previous test run created.
 
 ## Check and report the result
 

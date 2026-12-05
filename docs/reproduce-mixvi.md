@@ -44,6 +44,8 @@ The first launch of each MIXVI build and profile opens a preparation window and 
 
 For a cold test, set `VICTORY_PREWARM_REBUILD=1` so the launcher attempts every distinct shader in the pack and resolves the queued pipelines into a fresh native Metal archive. Set `VICTORY_PREWARM_BUILD_ROOT` to an absolute path outside the repository to place new cache builds on a volume with room for the generated files.
 
+If preparation stops with fewer resolved pipelines than it queued, retain the first `unresolved native Metal record` lines and the final counts. To test whether the refusals recur, set `VICTORY_METAL_PREBUILD_RETRY=1` and relaunch with the same graphics settings. Failed records get one serial retry after the parallel pass. The launcher still requires every queued record to resolve before starting the game. A warm M4 prebuild with the switch enabled resolved all 27,146 queued records on the first pass. The M5 Pro report in issue #38 needs a repeat with this setting.
+
 The opening visual trial used `VICTORY_METAL_CULL_ON_REFUSAL=1` for early texture-cache cleanup and `VICTORY_METAL_PPPC_SCALAR_ORIGINS=1` for four tiled sun-shadow shaders. Both are opt-in. Record the settings and compare them against the normal renderer on the same scene.
 
 The game opens in macOS fullscreen through Launch Services. Check the Metal HUD for Game Mode and leave the game in the foreground for measurements. If the app stops before printing a runtime log, check for a macOS file-access dialog for MIXVI. For a deliberately windowed comparison, set `VICTORY_GAME_MODE=0` for every run in that comparison and record it. For manual controller testing, set `VICTORY_KEYS=` to disable scheduled Enter presses and leave `VICTORY_HOST_PADS` at its profile default.

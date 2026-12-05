@@ -54,6 +54,8 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         .flatten()
         .filter(|&seconds| seconds > 0)
         .map(std::time::Duration::from_secs);
+    let retry_metal = native_metal
+        && std::env::var("VICTORY_METAL_PREBUILD_RETRY").as_deref() == Ok("1");
     pipeline::use_pipeline_cache(victory_core::Config::load()?.cache_subdir("pipelines")?);
     // The files that hold shaders (or the pack itself).
     let files: Vec<(PathBuf, Vec<u8>)> = paths
@@ -239,6 +241,10 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     let todo: Vec<Job> = todo.into_iter().map(|(_, job)| job).collect();
 
     let next = AtomicUsize::new(0);
+    // One result per queued record. Metal's runtime counters also include
+    // extra pipelines built for shader diagnostics.
+    let metal_resolved = AtomicUsize::new(0);
+    let metal_failures = Mutex::new(Vec::new());
     let (made0, loaded0) = pipeline::pipeline_counts();
     let counts = || {
         let (made, loaded) = pipeline::pipeline_counts();
@@ -253,8 +259,13 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
                             break;
                         }
                         let Some(&job) = todo.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
-                        if let Err(why) = prepare(job).and_then(|p| p.make()) {
-                            skip(why);
+                        match prepare(job).and_then(|p| p.make()) {
+                            Ok(()) if native_metal => {
+                                metal_resolved.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Ok(()) => {}
+                            Err(why) if native_metal => lock(&metal_failures).push((job, why)),
+                            Err(why) => skip(why),
                         }
                     }
                 })
@@ -262,20 +273,49 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
             .collect();
         let (n, what) = (todo.len(), "pipelines to make");
         crate::translate::report(pack_path, n, what, &next, started, &workers, || {
-            let (made, loaded) = counts();
             if native_metal {
+                let made = metal_resolved.load(Ordering::Relaxed);
                 format!("; {made} native Metal states resolved")
             } else {
+                let (made, loaded) = counts();
                 format!("; {made} made, {loaded} found in the library")
             }
         });
     });
+    let mut metal_resolved = metal_resolved.into_inner();
+    let failures = metal_failures.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut remaining = 0;
+    let mut retried = 0;
+    for (job, mut why) in failures {
+        if retry_metal && !deadline.is_some_and(|limit| started.elapsed() >= limit) {
+            retried += 1;
+            match prepare(job).and_then(|p| p.make()) {
+                Ok(()) => {
+                    metal_resolved += 1;
+                    continue;
+                }
+                Err(error) => why = error,
+            }
+        }
+        remaining += 1;
+        if remaining <= 8 {
+            eprintln!("  unresolved native Metal record {job:?}: {why}");
+        }
+        skip(why);
+    }
+    if retried != 0 {
+        println!("  retried {retried} native Metal records serially");
+    }
     pipeline::save_pipeline_cache();
-    let (made, loaded) = counts();
     if native_metal {
-        let status = if deadline.is_some_and(|limit| started.elapsed() >= limit) { "stopped at deadline" } else { "complete" };
-        println!("pipelines    {} in the pack, {:.1} s: {made} native Metal pipeline states resolved ({status})", jobs.len(), started.elapsed().as_secs_f64());
+        let status = if next.into_inner() < todo.len() {
+            "stopped at deadline"
+        } else {
+            "complete"
+        };
+        println!("pipelines    {} in the pack, {:.1} s: {metal_resolved} native Metal pipeline states resolved ({status})", jobs.len(), started.elapsed().as_secs_f64());
     } else {
+        let (made, loaded) = counts();
         println!(
             "pipelines    {} in the pack, {:.1} s: {made} made, {} already in the library",
             jobs.len(),

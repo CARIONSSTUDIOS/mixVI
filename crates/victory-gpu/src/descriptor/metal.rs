@@ -896,8 +896,7 @@ impl MetalHeap {
                     None
                 } else {
                     let view = view_at(i, generation);
-                    let epoch_before = crate::metal::memory::wrap_epoch();
-                    let (d, n) = self.write_view_in_stripe(&mut stripe, idx, key, view, create, epoch_before);
+                    let (d, n) = self.write_view_in_stripe(&mut stripe, idx, key, view, create, None);
                     drop_item = d;
                     n
                 };
@@ -1026,8 +1025,10 @@ impl MetalHeap {
                 if !batch_keys.is_empty() {
                     let pins = super::views_at_batch(&batch_keys);
                     for ((idx, key), pin) in stripe_live.iter().copied().zip(pins) {
+                        // With the fast path off this is the whole sync, so it reads the
+                        // epoch per slot, as it did before the fast path hoisted it.
                         let (drop_item, use_item) =
-                            self.write_view_in_stripe(&mut stripe, idx, key, pin, create, epoch_before);
+                            self.write_view_in_stripe(&mut stripe, idx, key, pin, create, inline_fast.then_some(epoch_before));
                         if let Some(d) = drop_item {
                             drops.push(d);
                         }
@@ -1229,7 +1230,7 @@ impl MetalHeap {
         key: u64,
         view: Option<super::ViewPin>,
         create: bool,
-        epoch_before: u64,
+        epoch_before: Option<u64>,
     ) -> (
         Option<(
             Option<super::ViewPin>,
@@ -1244,6 +1245,9 @@ impl MetalHeap {
         let mut old_tex = None;
         let mut old_depth = None;
         let mut meta = SlotMeta::default();
+        // `Some` is the fast path's one read for the whole sync; `None` reads it
+        // here, for this slot, as every write did before the fast path shared it.
+        let epoch_before = epoch_before.unwrap_or_else(crate::metal::memory::wrap_epoch);
         let target_epoch_before = crate::metal::texture::target_epoch();
         let entry = match view.as_deref() {
             Some(v) => entry(v, self.sampler, &mut meta, create),
@@ -1411,8 +1415,7 @@ impl MetalHeap {
                 (self.clear_in_stripe(&mut stripe, index), None)
             } else {
                 let view = view_at(i, generation);
-                let epoch_before = crate::metal::memory::wrap_epoch();
-                self.write_view_in_stripe(&mut stripe, index, key, view, false, epoch_before)
+                self.write_view_in_stripe(&mut stripe, index, key, view, false, None)
             };
             drop(stripe);
             if let Some((wrap, chunk)) = noted {

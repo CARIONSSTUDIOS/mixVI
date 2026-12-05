@@ -564,9 +564,10 @@ pub(crate) fn evict_idle_targets(frame: u64) -> u64 {
 
 /// What the copy cache of the title's textures may hold:
 /// `VICTORY_METAL_TEXTURE_CACHE_MB` bytes, and how much of it may be textures
-/// no live descriptor slot views (a quarter of it). Below 32 GB of memory the
-/// cache defaults to 1 GiB, where the title's wraps already take much of the
-/// device's working set; on a larger Mac it is 3 GiB, as before.
+/// no live descriptor slot views ([`copy_pool_watermarks`]). Below 32 GB of
+/// memory the cache defaults to 2,304 MiB, where the title's wraps already
+/// take much of the device's working set; on a larger Mac it is 3 GiB, as
+/// before.
 fn cache_limits() -> (u64, u64, u64) {
     static LIMITS: OnceLock<(u64, u64, u64)> = OnceLock::new();
     *LIMITS.get_or_init(|| {
@@ -581,16 +582,35 @@ fn cache_limits() -> (u64, u64, u64) {
                 }
             }
         };
-        let unused_high = (total / 4).min(256 << 20);
-        let unused_low = unused_high / 4;
+        let pool_mib = match std::env::var("VICTORY_METAL_COPY_POOL_MB").ok().as_deref() {
+            Some(value) => value.trim().parse::<u64>().ok(),
+            None => None,
+        };
+        let (unused_high, unused_low) = copy_pool_watermarks(total, pool_mib);
         tracing::info!(
             total_mib = total >> 20,
             unused_mib = unused_high >> 20,
             small,
-            "metal textures: the copy cache's size (VICTORY_METAL_TEXTURE_CACHE_MB)"
+            "metal textures: the copy cache's size (VICTORY_METAL_TEXTURE_CACHE_MB) and the copies no \
+             draw views it keeps behind a sweep (VICTORY_METAL_COPY_POOL_MB)"
         );
         (total, unused_high, unused_low)
     })
+}
+
+/// The most of the copy cache may hold copies no live descriptor slot views,
+/// and the low-water mark their sweep takes them down to: a quarter of the cap,
+/// at most 256 MiB, as before. `override_mib` (`VICTORY_METAL_COPY_POOL_MB`)
+/// says how much an unreferenced copy may hold instead: `0` keeps none of them
+/// past a sweep, and a value past the cap is the cap. What it buys back is
+/// device memory and room under the cap for copies a draw does sample: an
+/// unreferenced copy costs both until it is sampled again.
+fn copy_pool_watermarks(total: u64, override_mib: Option<u64>) -> (u64, u64) {
+    let high = match override_mib {
+        Some(mib) => (mib << 20).min(total),
+        None => (total / 4).min(256 << 20),
+    };
+    (high, high / 4)
 }
 
 /// Bytes of sampled copies (not targets) in [`TEXTURES`]: reserved by
@@ -4602,6 +4622,21 @@ mod tests {
         let mut spans = vec![(16, 24), (40, 48), (8, 12), (8, 14), (11, 16), (42, 46), (50, 56)];
         merge_read_spans(&mut spans);
         assert_eq!(spans, vec![(8, 24), (40, 48), (50, 56)]);
+    }
+
+    #[test]
+    fn the_copy_pool_holds_a_quarter_of_the_cap_up_to_256_mib_unless_told_otherwise() {
+        // A small Mac's 2,304 MiB cap and a large one's 3 GiB both take the
+        // 256 MiB ceiling; a cap under 1 GiB takes its quarter.
+        assert_eq!(copy_pool_watermarks(2304 << 20, None), (256 << 20, 64 << 20));
+        assert_eq!(copy_pool_watermarks(3 << 30, None), (256 << 20, 64 << 20));
+        assert_eq!(copy_pool_watermarks(512 << 20, None), (128 << 20, 32 << 20));
+        // The switch says how much an unreferenced copy may hold, and the sweep
+        // takes the pool down to a quarter of it: none, past a sweep, or the
+        // whole cache.
+        assert_eq!(copy_pool_watermarks(2304 << 20, Some(64)), (64 << 20, 16 << 20));
+        assert_eq!(copy_pool_watermarks(2304 << 20, Some(0)), (0, 0));
+        assert_eq!(copy_pool_watermarks(2304 << 20, Some(4096)), (2304 << 20, 576 << 20));
     }
 
     #[test]

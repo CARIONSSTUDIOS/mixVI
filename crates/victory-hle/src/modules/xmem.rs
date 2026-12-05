@@ -1164,6 +1164,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     });
     let direct_overwrite = !pages.is_null()
         && in_direct_reservation(base, n * PAGE)
+        // SAFETY: the title passes `n` page numbers, as above.
         && unsafe { std::slice::from_raw_parts(pages, n) }
             .iter()
             .all(|p| physical.pages.get(p).is_some_and(|s| s.section.metal.is_some()));
@@ -2010,7 +2011,7 @@ mod tests {
         assert_eq!(asked, vec![4, 2, 2, 2, 2, 2]);
         assert_eq!(sections.iter().map(|&(n, _)| n).sum::<usize>(), 10);
         // A cap of 0 still asks for whole pages one at a time.
-        assert_eq!(allocate_sections(2, 0, |pages| Some(pages)).map(|s| s.len()), Some(2));
+        assert_eq!(allocate_sections(2, 0, Some).map(|s| s.len()), Some(2));
     }
 
     #[test]
@@ -2107,9 +2108,9 @@ mod tests {
         };
         // Pages in use at the bottom; the runs are what is left of the rest.
         let mut given = vec![false; total];
-        for k in 0..1024 {
+        for (k, given) in given.iter_mut().enumerate().take(1024) {
             table.pages.insert(f(k), dummy_slice());
-            given[k] = true;
+            *given = true;
         }
         // Every number given, marked: none may come out twice.
         let mut give = |table: &mut Physical, n: usize| {
@@ -2642,10 +2643,10 @@ mod tests {
         // The GPU's page-mapping copy: page 2 at `b` too.
         assert!(map_alias(b as u64, at(a, 2) as u64, PAGE as u64));
         assert!(victory_gpu::alias_physical_flush_now());
-        for k in 0..3 {
+        for (k, page) in pages.iter().enumerate().take(3) {
             assert_eq!(
                 victory_gpu::alias_physical_tile_at(at(a, k)),
-                Some((id, index(pages[k]))),
+                Some((id, index(*page))),
                 "page {k}"
             );
         }
@@ -2678,10 +2679,10 @@ mod tests {
         let swapped = [pages[2], pages[1], pages[0]];
         assert_eq!(XMemMapPhysicalPages(a, 3, swapped.as_ptr()), a);
         assert!(victory_gpu::alias_physical_flush_now());
-        for k in 0..3 {
+        for (k, page) in swapped.iter().enumerate() {
             assert_eq!(
                 victory_gpu::alias_physical_tile_at(at(a, k)),
-                Some((id, index(swapped[k]))),
+                Some((id, index(*page))),
                 "swapped {k}"
             );
         }

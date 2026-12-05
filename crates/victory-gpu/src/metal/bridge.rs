@@ -472,7 +472,13 @@ impl Bridge {
                      victory_metal.so in x86_64-unix beside its folder on WINEDLLPATH?"
                 ));
             }
-            Ok(Bridge { handle, unix_call: std::mem::transmute(call) })
+            Ok(Bridge {
+                handle,
+                unix_call: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "system" fn(u64, u32, *mut std::ffi::c_void) -> i32,
+                >(call),
+            })
         }
     }
 

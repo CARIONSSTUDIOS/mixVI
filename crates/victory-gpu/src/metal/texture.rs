@@ -29,6 +29,10 @@ use super::{Handle, Object, Stream, TextureArgs, ViewArgs};
 use crate::object::This;
 use crate::resource::ResourceDesc;
 
+/// What a dirty check found made: clean flags, spans copied and zeroed, and
+/// the bytes it counted.
+type DirtyTake = (bool, bool, Vec<(usize, usize)>, Vec<(usize, usize)>, u64);
+
 /// `D3D12_RESOURCE_FLAGS` the texture's uses come from.
 const RENDER_TARGET: u32 = 1;
 const DEPTH_FLAG: u32 = 2;
@@ -870,7 +874,7 @@ fn low_detail_bytes() -> u64 {
     *BYTES.get_or_init(|| {
         let default_kib = if crate::metal_residency::small_mac() { 256 } else { 512 };
         let kib = match std::env::var("VICTORY_METAL_TEXTURE_LOW_KB").ok().as_deref() {
-            Some(value) => value.trim().parse::<u64>().map_or(0, |k| k),
+            Some(value) => value.trim().parse::<u64>().unwrap_or(0),
             None => default_kib,
         };
         tracing::info!(
@@ -1091,7 +1095,7 @@ fn note_refused(mips: u32, desc: &ResourceDesc, full_bytes: u64, hold: bool) {
     // The first refusal, and then one every so many, say why: run jd-21's
     // 275,280 came with no low copy made, and the state says which limit
     // they hit.
-    if n == 1 || n % 50_000 == 0 {
+    if n == 1 || n.is_multiple_of(50_000) {
         tracing::warn!(
             refusals = n,
             speculative = spec,
@@ -1459,10 +1463,11 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     };
     let mut work: Vec<DirtyWork> = Vec::new();
     for t in todo {
-        if (!t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire)) && !t.gpu_written.load(Ordering::Relaxed) {
-            if let Some(dw) = t.take_dirty(frame) {
-                work.push(dw);
-            }
+        if (!t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire))
+            && !t.gpu_written.load(Ordering::Relaxed)
+            && let Some(dw) = t.take_dirty(frame)
+        {
+            work.push(dw);
         }
     }
     if work.is_empty() {
@@ -1620,7 +1625,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 (i, w)
             })
             .collect();
-        order.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        order.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
         let mut buckets: Vec<Vec<&DirtyWork>> = (0..workers).map(|_| Vec::new()).collect();
         let mut loads = vec![0u64; workers];
         for (idx, weight) in order {
@@ -1701,7 +1706,7 @@ fn pixel(desc: &ResourceDesc) -> u64 {
     let host = crate::resource::pc_format(desc.format);
     if desc.flags & DEPTH_FLAG != 0 {
         return match host {
-            39 | 40 | 41 => mtl::DEPTH32_FLOAT,
+            39..=41 => mtl::DEPTH32_FLOAT,
             53 | 55 | 56 => mtl::DEPTH16_UNORM,
             19..=22 | 44..=47 => mtl::DEPTH32_FLOAT_STENCIL8,
             f => format::pixel(f),
@@ -2714,70 +2719,68 @@ fn make_with_mip_policy(
     // nothing a draw names stays a blank stand-in while any of its mips fits
     // (`VICTORY_METAL_TEXTURE_CACHE_MB`, `VICTORY_METAL_TEXTURE_LOW_KB`).
     let (mut first_mip, mut est_bytes) = (0u32, full_bytes);
-    if !target {
-        if !try_reserve(full_bytes, false) {
-            if require_full_mips {
-                return None;
-            }
-            let budget = low_detail_bytes();
-            let mut tried_low = false;
-            // A small texture whose whole chain already fits the low-detail
-            // per-texture budget, or any 1-mip texture up to 8 MiB (e.g.
-            // 128x256x8 RGBA8_SRGB skin/LUT arrays which have no smaller mip
-            // to drop to and would otherwise stay pitch-black stand-ins), may
-            // use the low-detail room directly.
-            let one_mip_ok = mips == 1 && full_bytes <= (8 << 20);
-            let mut reserved = if (budget != 0 && full_bytes <= budget) || one_mip_ok {
-                tried_low = true;
-                try_reserve(full_bytes, true)
-            } else {
-                false
-            };
-            if !reserved {
-                let mut k = 1u32;
-                while budget != 0 && k < mips {
-                    let bytes = layout.as_ref().map_or(0, |l| copy_bytes_from(l, k, slices, mips));
-                    if bytes != 0 && bytes <= budget {
-                        tried_low = true;
-                        if try_reserve(bytes, true) {
-                            (first_mip, est_bytes) = (k, bytes);
-                            reserved = true;
-                            break;
-                        }
-                    }
-                    k += 1;
-                }
-            }
-            if !reserved && mips > 1 && !SPECULATIVE.with(|c| c.get()) {
-                // For a directly drawn texture whose coarsest mip still exceeds
-                // `low_detail_bytes`, fall back to that coarsest mip under `cap`
-                // rather than leaving it a blank stand-in.
-                let k = mips - 1;
+    if !target && !try_reserve(full_bytes, false) {
+        if require_full_mips {
+            return None;
+        }
+        let budget = low_detail_bytes();
+        let mut tried_low = false;
+        // A small texture whose whole chain already fits the low-detail
+        // per-texture budget, or any 1-mip texture up to 8 MiB (e.g.
+        // 128x256x8 RGBA8_SRGB skin/LUT arrays which have no smaller mip
+        // to drop to and would otherwise stay pitch-black stand-ins), may
+        // use the low-detail room directly.
+        let one_mip_ok = mips == 1 && full_bytes <= (8 << 20);
+        let mut reserved = if (budget != 0 && full_bytes <= budget) || one_mip_ok {
+            tried_low = true;
+            try_reserve(full_bytes, true)
+        } else {
+            false
+        };
+        if !reserved {
+            let mut k = 1u32;
+            while budget != 0 && k < mips {
                 let bytes = layout.as_ref().map_or(0, |l| copy_bytes_from(l, k, slices, mips));
-                if bytes != 0 && try_reserve(bytes, true) {
-                    (first_mip, est_bytes) = (k, bytes);
-                    reserved = true;
+                if bytes != 0 && bytes <= budget {
+                    tried_low = true;
+                    if try_reserve(bytes, true) {
+                        (first_mip, est_bytes) = (k, bytes);
+                        reserved = true;
+                        break;
+                    }
                 }
+                k += 1;
             }
-            if !reserved {
-                // Neither the whole chain nor any of its smaller mips fits: the
-                // slot keeps its stand-in until idle copies are freed. Hold new
-                // copies off only when the relevant budget is actually full
-                // (a needed copy at `cap`, or a low-detail candidate rejected
-                // by `copy_limit(true)`), not when a single oversized 1-mip
-                // texture exceeds `low_detail_bytes` while low-detail room
-                // remains for other slots in the heap.
-                let spec = SPECULATIVE.with(|c| c.get());
-                let oversized_single_mip = mips == 1 && full_bytes > budget;
-                let hold = !spec
-                    || (tried_low && !oversized_single_mip)
-                    || total_copy_bytes().saturating_add(4096) > copy_limit(true);
-                note_refused(mips, desc, full_bytes, hold);
-                return None;
+        }
+        if !reserved && mips > 1 && !SPECULATIVE.with(|c| c.get()) {
+            // For a directly drawn texture whose coarsest mip still exceeds
+            // `low_detail_bytes`, fall back to that coarsest mip under `cap`
+            // rather than leaving it a blank stand-in.
+            let k = mips - 1;
+            let bytes = layout.as_ref().map_or(0, |l| copy_bytes_from(l, k, slices, mips));
+            if bytes != 0 && try_reserve(bytes, true) {
+                (first_mip, est_bytes) = (k, bytes);
+                reserved = true;
             }
-            if first_mip != 0 {
-                LOW_MADE.fetch_add(1, Ordering::Relaxed);
-            }
+        }
+        if !reserved {
+            // Neither the whole chain nor any of its smaller mips fits: the
+            // slot keeps its stand-in until idle copies are freed. Hold new
+            // copies off only when the relevant budget is actually full
+            // (a needed copy at `cap`, or a low-detail candidate rejected
+            // by `copy_limit(true)`), not when a single oversized 1-mip
+            // texture exceeds `low_detail_bytes` while low-detail room
+            // remains for other slots in the heap.
+            let spec = SPECULATIVE.with(|c| c.get());
+            let oversized_single_mip = mips == 1 && full_bytes > budget;
+            let hold = !spec
+                || (tried_low && !oversized_single_mip)
+                || total_copy_bytes().saturating_add(4096) > copy_limit(true);
+            note_refused(mips, desc, full_bytes, hold);
+            return None;
+        }
+        if first_mip != 0 {
+            LOW_MADE.fetch_add(1, Ordering::Relaxed);
         }
     }
     let level = |n: u32, k: u32| (n >> k).max(1);
@@ -3072,10 +3075,10 @@ impl StagingChunk {
     fn acquire(min_bytes: usize) -> Option<Self> {
         let std_chunk = chunk_bytes();
         let size = if min_bytes <= std_chunk {
-            if let Some(raw) = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-                if raw.len >= min_bytes {
-                    return Some(Self { raw: Some(raw) });
-                }
+            if let Some(raw) = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).pop()
+                && raw.len >= min_bytes
+            {
+                return Some(Self { raw: Some(raw) });
             }
             std_chunk
         } else {
@@ -3161,10 +3164,10 @@ impl StagingBatch {
     }
 
     fn finish(mut self) -> Option<Staging> {
-        if let Some((chunk, used)) = self.current.take() {
-            if used > 0 {
-                self.done.push(chunk);
-            }
+        if let Some((chunk, used)) = self.current.take()
+            && used > 0
+        {
+            self.done.push(chunk);
         }
         (!self.done.is_empty()).then_some(Staging { _chunks: self.done })
     }
@@ -3250,8 +3253,8 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
     let mut h3 = 0x517c_c1b7_2722_0a95u64;
     let mut nz = 0u64;
-    let mut blocks = bytes.chunks_exact(32);
-    for b in &mut blocks {
+    let (blocks, rest) = bytes.as_chunks::<32>();
+    for b in blocks {
         let w0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
         let w1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
         let w2 = u64::from_le_bytes(b[16..24].try_into().unwrap());
@@ -3263,13 +3266,13 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
         h3 = (h3 ^ w3).wrapping_mul(PRIME);
     }
     let mut h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME) ^ h2.rotate_left(31)).wrapping_mul(PRIME) ^ h3.rotate_left(47);
-    let mut tail = blocks.remainder().chunks_exact(8);
-    for c in &mut tail {
-        let w = u64::from_le_bytes(c.try_into().unwrap());
+    let (tail, left) = rest.as_chunks::<8>();
+    for c in tail {
+        let w = u64::from_le_bytes(*c);
         nz |= w;
         h = (h ^ w).wrapping_mul(PRIME);
     }
-    for &b in tail.remainder() {
+    for &b in left {
         nz |= u64::from(b);
         h = (h ^ u64::from(b)).wrapping_mul(PRIME);
     }
@@ -3813,7 +3816,7 @@ impl MetalTexture {
         Some(DirtyWork { tex: self.clone(), tracked, tried, copy, zero, sum })
     }
 
-    fn take_dirty_inner(&self, frame: u64, force_check: bool) -> Option<(bool, bool, Vec<(usize, usize)>, Vec<(usize, usize)>, u64)> {
+    fn take_dirty_inner(&self, frame: u64, force_check: bool) -> Option<DirtyTake> {
         if self.target || self.gpu_written.load(Ordering::Relaxed) {
             return None;
         }
@@ -3838,7 +3841,7 @@ impl MetalTexture {
         if self.ensure_tracked() {
             let reported = self.tracked_state.load(Ordering::Acquire) == REPORTED_TRACKING;
             let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(t) = g.as_ref() else { return None };
+            let t = g.as_ref()?;
             if !tried || mip_needed || !t.clean() {
                 let (copy, zero) = t.take_split(track_start, track_end);
                 if copy.is_empty() && zero.is_empty() && !mip_needed && (tried || reported) {
@@ -4766,6 +4769,7 @@ mod tests {
         // SAFETY: reserve the entire layout and commit only the upper half.
         let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE) };
         assert!(!base.is_null());
+        // SAFETY: committing the reservation above, from its upper half on.
         let mapped = unsafe { VirtualAlloc(base.byte_add(split), len - split, MEM_COMMIT, PAGE_READWRITE) };
         assert!(!mapped.is_null());
         // SAFETY: the committed half is ours and writable.
@@ -4840,7 +4844,7 @@ mod tests {
         assert_eq!(metal.errors(), errors);
         // SAFETY: the GPU has completed the download to the BYTES-byte buffer.
         let actual = unsafe { std::slice::from_raw_parts(readback.cpu as *const u8, BYTES as usize) };
-        assert!(actual.chunks_exact(ROW as usize).all(|row| row[..(SIDE as usize * 2)].iter().all(|&b| b == 0x56)));
+        assert!(actual.as_chunks::<{ ROW as usize }>().0.iter().all(|row| row[..(SIDE as usize * 2)].iter().all(|&b| b == 0x56)));
         metal.release(readback.handle);
         drop((staging, texture));
         // SAFETY: the reservation is ours and the GPU completed both submissions.
@@ -4993,6 +4997,7 @@ mod tests {
         desc.mip_levels = 0;
         let layout = crate::resource::texture_layout(&desc).expect("BC3 layout");
         let len = (layout.planes[0].layout.size as usize).next_multiple_of(1 << 16);
+        // SAFETY: address space for the test, writable throughout.
         let memory = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
         assert!(!memory.is_null());
 
@@ -5013,6 +5018,7 @@ mod tests {
         forget_copy(&full);
         drop(full);
         drop(reduced);
+        // SAFETY: the allocation above, released once.
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 
@@ -5506,6 +5512,7 @@ mod tests {
 
         // SAFETY: GPU finished; inspect texel (0, 0) of both readbacks.
         let got1 = unsafe { u16::from_le_bytes(*(out1.cpu as *const [u8; 2])) };
+        // SAFETY: as above, of the second readback.
         let got2 = unsafe { u16::from_le_bytes(*(out2.cpu as *const [u8; 2])) };
         assert_eq!(got1, 0x1234, "d1 preserved its own texels across shared twin handoff");
         assert_eq!(got2, 0x5678, "d2 wrote and preserved its own texels");
@@ -5563,6 +5570,7 @@ mod tests {
             if round == 7 {
                 // SAFETY: GPU finished; check first pixel of A (red=255, green=0) and B (red=0, green=1.0 half).
                 let pa = unsafe { *(out_a.cpu as *const [u8; 4]) };
+                // SAFETY: as above, of B's readback.
                 let pb = unsafe { *(out_b.cpu as *const [u16; 4]) };
                 assert_eq!(pa[0], 255, "A rendered red");
                 assert_eq!(pa[1], 0, "A had zero green");

@@ -55,11 +55,12 @@ fn sdk() -> Library {
             assert!(!f.is_null(), "xg_xs.dll lacks {n:?}");
             f
         };
-        let set: SetHardware = std::mem::transmute(get(c"XGSetHardwareVersion"));
+        let set: SetHardware =
+            std::mem::transmute::<*mut u8, SetHardware>(get(c"XGSetHardwareVersion").cast());
         set(hardware);
         Library {
-            create: std::mem::transmute(get(c"XGCreateTextureComputer")),
-            suggest: std::mem::transmute(get(c"XGSuggestSwizzleMode")),
+            create: std::mem::transmute::<*mut u8, Create>(get(c"XGCreateTextureComputer").cast()),
+            suggest: std::mem::transmute::<*mut u8, Suggest>(get(c"XGSuggestSwizzleMode").cast()),
         }
     }
 }

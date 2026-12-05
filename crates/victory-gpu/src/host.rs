@@ -18,6 +18,9 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
+/// One worker's share of a two-phase refresh: offset, length, slot and value.
+type PhaseResults = Mutex<Vec<(usize, usize, usize, u64)>>;
+
 /// A console state as a host texture state: PC bits only (not the console's
 /// own, compression hints from bit 25 up, which the host rejects), and none
 /// of the buffer-only ones the console allows on textures (vertex, constant
@@ -5042,7 +5045,7 @@ fn refresh(shadow: &crate::shadow::Shadow, address: usize, len: usize, early: bo
 /// and the bytes copied are an update's; each copy comes after its guard.
 fn refresh_in_two_phases(
     work: &[(std::sync::Arc<crate::shadow::Shadow>, crate::ranges::Ranges)],
-    results: &[Mutex<Vec<(usize, usize, usize, u64)>>],
+    results: &[PhaseResults],
     total_requested: usize,
 ) {
     use crate::prep_cut::{C, add, since};
@@ -5555,7 +5558,7 @@ impl Batch {
                 continue;
             }
             let floats = |b: &[u8]| -> Vec<f32> {
-                b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+                b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
             };
             tracing::info!(
                 target: "victory_gpu::trace",

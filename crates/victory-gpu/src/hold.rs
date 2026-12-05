@@ -17,6 +17,9 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+/// The lookahead into writes already submitted ahead on the same queue.
+type PendingLeaves<'a> = Option<&'a dyn Fn(&ValueWait) -> Option<Option<bool>>>;
+
 /// A wait for a memory value, as a list records it: the value at `address`
 /// (`bytes` 4 or 8, the 32-bit form masked) compared with `reference` by a
 /// D3D12 comparison function.
@@ -172,7 +175,7 @@ pub(crate) struct Joining<'a, S> {
     pub(crate) leaves: &'a dyn Fn(&S, &ValueWait) -> Option<Option<bool>>,
     /// Optional lookahead into writes already submitted ahead on the same FIFO
     /// GPU queue (consulted when `leaves` returns `None`, before CPU memory).
-    pub(crate) pending_leaves: Option<&'a dyn Fn(&ValueWait) -> Option<Option<bool>>>,
+    pub(crate) pending_leaves: PendingLeaves<'a>,
     /// Whether a segment may join a piece (not empty) that holds segments of
     /// another queue, or that it joins through the piece's writes or
     /// Signals: the order of what the submission does on the CPU, and a cap.

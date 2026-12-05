@@ -719,7 +719,8 @@ fn log_planes(frame: u64, planes: u32, found: &[Vec<This>], shown: usize) {
     use std::sync::Mutex;
     /// A resource's width, height and reported DXGI format.
     type Dimensions = (u64, u32, i64);
-    static LAST: Mutex<Option<(u32, usize, Vec<Vec<Dimensions>>)>> = Mutex::new(None);
+    type Last = (u32, usize, Vec<Vec<Dimensions>>);
+    static LAST: Mutex<Option<Last>> = Mutex::new(None);
     let native = crate::metal::on();
     let sizes: Vec<Vec<Dimensions>> = found
         .iter()

@@ -495,8 +495,8 @@ fn one_wave_exact(
     };
 
     // Classify every reachable branch block.
-    for b in 0..n {
-        if !reachable[b] {
+    for (b, &reachable) in reachable.iter().enumerate() {
+        if !reachable {
             continue;
         }
         let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {

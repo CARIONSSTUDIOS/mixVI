@@ -847,20 +847,16 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize, compact: bool) -> Op
     let mut next_base = w.base_offset + w.len;
     let mut run_end = first + w.len;
     while run_end < end {
-        match map.get(&run_end) {
-            Some(next) => {
-                if !next.touched.load(Ordering::Relaxed) {
-                    next.touched.store(true, Ordering::Release);
-                }
-                stamp(next);
-                if next.handle != first_handle || next.base_offset != next_base {
-                    same_section = false;
-                }
-                next_base = next.base_offset + next.len;
-                run_end += next.len;
-            }
-            None => return None,
+        let next = map.get(&run_end)?;
+        if !next.touched.load(Ordering::Relaxed) {
+            next.touched.store(true, Ordering::Release);
         }
+        stamp(next);
+        if next.handle != first_handle || next.base_offset != next_base {
+            same_section = false;
+        }
+        next_base = next.base_offset + next.len;
+        run_end += next.len;
     }
     let orig_run_end = run_end;
     let orig_run_len = orig_run_end - first;
@@ -1324,9 +1320,9 @@ fn wrap_lazy_chunk(at: usize, len: usize, split_on_refusal: bool) {
 }
 
 /// Handles an `XMemVirtualAlloc(MEM_COMMIT)` of `len` bytes at `at` with
-/// console protection `protect` and XMem `flags`. CPU-only allocations (or all
-/// >= 1 MiB commits when `VICTORY_METAL_LAZY_COMMITS=all`) stay lazily tracked
-/// until the GPU actually accesses them.
+/// console protection `protect` and XMem `flags`. CPU-only allocations (or
+/// all commits of at least 1 MiB when `VICTORY_METAL_LAZY_COMMITS=all`) stay
+/// lazily tracked until the GPU actually accesses them.
 pub(crate) fn wrap_committed(at: usize, len: usize, protect: u32, flags: u64) {
     if super::metal().is_none() || len == 0 {
         return;
@@ -1508,6 +1504,7 @@ pub(crate) fn wrap_permanent(at: usize, len: usize) {
 /// memory later is in a new allocation (`VICTORY_METAL_RELEASE_FREED`).
 fn allocation_base(at: usize) -> usize {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is a valid value; the query fills it.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a query of our own address space.
     if unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
@@ -1520,6 +1517,7 @@ fn allocation_base(at: usize) -> usize {
 /// allocation, and committed with access.
 fn still_committed(at: usize, allocation: usize) -> bool {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery};
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is a valid value; the query fills it.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a query of our own address space.
     if unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
@@ -1547,6 +1545,7 @@ fn wrap_writable(m: &super::Metal, at: usize, len: usize) -> Option<super::Wrapp
     let mut changed = Vec::new();
     let mut here = at;
     while here < end {
+        // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is a valid value; the query fills it.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a query of our own address space.
         if unsafe { VirtualQuery(here as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
@@ -2160,7 +2159,7 @@ fn evicted_totals(gone: &[(super::Handle, usize, usize)], kept: &std::collection
 fn log_memory_breakdown() {
     static LOG_SWEEPS: AtomicU64 = AtomicU64::new(0);
     let n = LOG_SWEEPS.fetch_add(1, Ordering::Relaxed);
-    if n >= 3 && n % 20 != 0 {
+    if n >= 3 && !n.is_multiple_of(20) {
         return;
     }
     let span_trace = trace_span_creations();
@@ -2372,10 +2371,10 @@ fn sweep(frame: u64, m: &super::Metal) {
     if !under_pressure {
         log_memory_breakdown();
         static RELAXED_SWEEPS: AtomicU64 = AtomicU64::new(0);
-        if RELAXED_SWEEPS.fetch_add(1, Ordering::Relaxed) % 10 == 9 {
-            if let Some(s) = settings {
-                super::pages::age(frame, s.idle);
-            }
+        if RELAXED_SWEEPS.fetch_add(1, Ordering::Relaxed) % 10 == 9
+            && let Some(s) = settings
+        {
+            super::pages::age(frame, s.idle);
         }
         return;
     }
@@ -2728,8 +2727,9 @@ fn reservation_len(at: usize) -> usize {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut end = at;
     loop {
-        // SAFETY: VirtualQuery only inspects the current process's mapping.
+        // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is a valid value; the query fills it.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: VirtualQuery only inspects the current process's mapping.
         if unsafe { VirtualQuery(end as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0
             || info.AllocationBase as usize != at
         {
@@ -3330,7 +3330,9 @@ mod tests {
         // SAFETY: these views belong to this test, and the sections outlive them.
         let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(base, 0);
+        // SAFETY: as above, a page of it a view.
         assert!(unsafe { cold.alias_view(base, 0, PAGE) });
+        // SAFETY: as above, the next page a view.
         assert!(unsafe { active.alias_view(base + PAGE, 0, PAGE) });
         wrap_slice(base, PAGE, cold_handle, cold_offset, cold_gpu);
         wrap_slice(base + PAGE, PAGE, active_handle, active_offset, active_gpu);
@@ -3385,8 +3387,8 @@ mod tests {
         let (count, bytes) = crate::metal_residency::taken(&[handle]);
         assert_eq!((count, bytes), (1, cap as u64));
         // A view of one of its pages still maps and translates after that.
-        // SAFETY: fresh 64 KiB pages to remap the section's first page onto.
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: fresh 64 KiB pages to remap the section's first page onto.
         let view = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(view, 0);
         // SAFETY: the view is ours and the section outlives it.
@@ -3414,6 +3416,7 @@ mod tests {
         let at = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
         assert_ne!(at, 0);
         for address in [at, at + 3 * PAGE] {
+            // SAFETY: committing a page of the reservation above.
             assert_eq!(unsafe { VirtualAlloc(address as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) } as usize, address);
         }
         wrap_lazy_chunk(at, 4 * PAGE, true);
@@ -3427,6 +3430,7 @@ mod tests {
         assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
         // SAFETY: GPU writes completed and both addresses are committed.
         assert_eq!(unsafe { *(at as *const u8) }, 0x36);
+        // SAFETY: as above.
         assert_eq!(unsafe { *((at + 3 * PAGE) as *const u8) }, 0x94);
         assert_eq!(reservation_len(at), 4 * PAGE);
         unwrap(at, reservation_len(at));

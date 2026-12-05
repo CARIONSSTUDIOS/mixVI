@@ -263,7 +263,8 @@ pub(crate) fn take_mark_sites() -> [u32; 7] {
     MARK_SITES.with(|m| m.replace([0; 7]))
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+// Only the tests lower without kept work or a lockstep plan.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_with(parts, None, None)
 }
@@ -282,10 +283,13 @@ pub(crate) fn lower_with(
         let fresh = FRESH_KEPT.get().then(exchange::Kept::default);
         #[cfg(test)]
         let kept = fresh.as_ref().unwrap_or(&kept);
+        // The attempt is given the kept work by reference in either build.
+        #[cfg(not(test))]
+        let kept = &kept;
         // Tests: the marks census counts the last attempt's marks.
         #[cfg(test)]
         MARK_SITES.set([0; 7]);
-        match Lower::new(parts, &bad, keep, &kept, lockstep).run() {
+        match Lower::new(parts, &bad, keep, kept, lockstep).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 #[cfg(test)]
@@ -11119,7 +11123,7 @@ impl<'a> Lower<'a> {
         // compiler crashes on (found by Ahmet-Dedeler, Marvisak/VIctory#1128).
         // Compilers emit an element's stores together; hosts expect that.
         let mut ready = Vec::with_capacity(stores.len());
-        let phone = self.phone_probe_export(&e)?;
+        let phone = self.phone_probe_export(e)?;
         for (id, col, value, half) in stores {
             if let Some(channels) = phone {
                 elements(self, primitive)[id].usage |= 1 << col;

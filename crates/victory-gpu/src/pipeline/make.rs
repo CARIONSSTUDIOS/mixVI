@@ -292,7 +292,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // Listed for an early start in later runs from its first use, made or
     // not: one a run never got made is the one it should start early.
     if !p.used.swap(true, Ordering::Relaxed) {
+        // Counted in either build: the frame's burst decides the budget.
+        #[cfg(feature = "diagnostics")]
         let uses = note_first_use(crate::frame::current());
+        #[cfg(not(feature = "diagnostics"))]
+        note_first_use(crate::frame::current());
         super::library::note_used(&p.key);
         #[cfg(feature = "diagnostics")]
         log("used", &p.key, || uses.to_string());

@@ -39,6 +39,18 @@ use crate::metal::pages::{self, Ours, Table};
 use crate::metal::{Handle, SamplerArgs};
 use crate::object::This;
 
+/// The CPU-fed textures bound in one slot, by view id.
+type SlotTextures = HashMap<u32, Arc<crate::metal::texture::MetalTexture>>;
+
+/// Slots waiting for a wrap, per 64 KiB page.
+type MissedWaits = HashMap<u64, Vec<(usize, u32)>>;
+
+/// Deferred refill targets, per slot.
+type DeferredTargets = HashMap<usize, Vec<(usize, u32)>>;
+
+/// A Metal sampler's handle and resource id, by the description's words.
+type Samplers = HashMap<[u32; 13], (Handle, u64)>;
+
 /// Preserve the location that title ray shaders read from an acceleration
 /// structure SRV. The shader traverses the title's nodes through its page
 /// table, so this is a title address and has no converter texture or buffer view.
@@ -151,7 +163,7 @@ pub(crate) struct MetalHeap {
     chunk_seen: Box<[[AtomicU64; 8]]>,
     /// Per-slot stripe locks guarding `entries`/`addresses`/`strides`/`keys`
     /// and the currently-bound CPU-fed texture per slot (for `live_slots`).
-    slot_locks: Box<[Mutex<HashMap<u32, Arc<crate::metal::texture::MetalTexture>>>]>,
+    slot_locks: Box<[Mutex<SlotTextures>]>,
     /// Lock-free bitset mirroring keys in `slot_locks` so non-texture slots skip HashMap lookup.
     tex_bits: Box<[AtomicU64]>,
     /// The frame of the last whole scan.
@@ -561,11 +573,11 @@ impl MetalHeap {
             self.deferred_cursor.store(stopped % self.count, Ordering::Relaxed);
             return;
         }
-        if cur > 0 {
-            if let Some(stopped) = self.make_deferred_budget(0, cur, start, step, &mut budget) {
-                self.deferred_cursor.store(stopped % self.count, Ordering::Relaxed);
-                return;
-            }
+        if cur > 0
+            && let Some(stopped) = self.make_deferred_budget(0, cur, start, step, &mut budget)
+        {
+            self.deferred_cursor.store(stopped % self.count, Ordering::Relaxed);
+            return;
         }
         self.deferred_cursor.store(0, Ordering::Relaxed);
     }
@@ -1523,7 +1535,7 @@ fn forget_uses(wrap_id: u64) {
 
 /// Slots whose buffer lookup missed a wrap, keyed by 64 KiB page (`va >> 16`),
 /// so only newly arriving wraps covering that exact page re-queue those slots.
-static MISSED_WAITS: Mutex<Option<HashMap<u64, Vec<(usize, u32)>>>> = Mutex::new(None);
+static MISSED_WAITS: Mutex<Option<MissedWaits>> = Mutex::new(None);
 static MISSED_WAITS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn note_missed_slot(page: u64, heap: usize, slot: u32) {
@@ -1607,7 +1619,7 @@ fn forget_missed_heap(heap: usize) {
 /// base memory address, so creating that target immediately wakes and mirrors
 /// those slots without allocating hundreds of unused targets during speculative
 /// heap scans.
-static DEFERRED_TARGETS: Mutex<Option<HashMap<usize, Vec<(usize, u32)>>>> = Mutex::new(None);
+static DEFERRED_TARGETS: Mutex<Option<DeferredTargets>> = Mutex::new(None);
 static DEFERRED_TARGETS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn note_deferred_target(memory: usize, heap: usize, slot: u32) {
@@ -2356,6 +2368,8 @@ fn fill_shadow_typed(address: u64, src_bytes: usize, dst_cpu: usize, widen_w: Op
     true
 }
 
+// A view's typed twin is described by the view's own fields; bundling them would only copy them.
+#[allow(clippy::too_many_arguments)]
 fn shadow_typed_view(
     wrap_id: u64,
     address: u64,
@@ -2550,7 +2564,7 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
 }
 
 /// Metal sampler states by D3D12 description, made once each.
-static SAMPLERS: Mutex<Option<HashMap<[u32; 13], (Handle, u64)>>> = Mutex::new(None);
+static SAMPLERS: Mutex<Option<Samplers>> = Mutex::new(None);
 
 /// A sampler entry for a D3D12 sampler description (as 13 words: filter,
 /// address U V W, LOD bias, anisotropy, compare, border RGBA, LOD min and
@@ -3471,9 +3485,11 @@ mod tests {
             h.note_use_chunk(meta.wrap_id, 2 >> WRAP_CHUNK_SHIFT);
             h
         });
+        // SAFETY: inside the entries.
         let before = unsafe { placed.entries.add(2).read() };
         assert_ne!(before.gpu, 0, "live entry found before unwrap");
         crate::metal::memory::unwrap(at as usize, 0);
+        // SAFETY: inside the entries.
         let after = unsafe { placed.entries.add(2).read() };
         assert_eq!((after.gpu, after.view, after.metadata), (0, 7, 0), "slot forgotten after moving twin");
         // SAFETY: ours, no longer used.
@@ -3700,6 +3716,7 @@ mod tests {
             println!("SKIPPED demoted_texture_uses_next_speculative_slot_budget: no Metal bridge");
             return;
         };
+        // SAFETY: address space for the test.
         let start = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
         assert_ne!(start, 0);
         let step = 64;

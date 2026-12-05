@@ -46,6 +46,10 @@ use crate::resource::HostTexture;
 
 pub(crate) use set::{DEPTH, DRAWS_SKY, ENDS_REFLECTIONS, LIGHT, REFLECTIONS, RESOLVES};
 
+/// What [`light_now`] answers: the estimate's least level and power, the
+/// level it follows (if it does), and the sky image the title last drew.
+type LightNow = (f32, [f32; 3], Option<[f32; 3]>, Option<std::sync::Arc<HostTexture>>);
+
 /// Whether the stand-in is on: `VICTORY_AMBIENT=1` (off when unset, empty,
 /// `0` or `off`). Read once.
 pub(crate) fn on() -> bool {
@@ -183,7 +187,7 @@ pub(crate) fn sky_drawn(image: usize) {
 /// estimate (`crate::ambient_estimate`): its level and colour, the gain,
 /// least level and power with which it follows the sky (if it does), and
 /// the sky image the title last drew (if any).
-pub(crate) fn light_now() -> (f32, [f32; 3], Option<[f32; 3]>, Option<std::sync::Arc<HostTexture>>) {
+pub(crate) fn light_now() -> LightNow {
     let sky = SKY_IMAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
     (live_level().unwrap_or_else(level), tint(), follow(), sky)
 }

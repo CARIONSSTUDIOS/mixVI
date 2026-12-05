@@ -4466,39 +4466,91 @@ fn copy_bytes_from(layout: &victory_formats::texture::Layout, first: u32, layers
     total.saturating_mul(slices).max(4096)
 }
 
+const HASH_PRIME: u64 = 0x0100_0000_01b3;
+
+/// The four-lane mixer behind [`hash_bytes`], fed in pieces so a whole
+/// texture is hashed without copying it into one buffer: a word's lane
+/// follows its byte offset, so any split into pieces of a multiple of 32
+/// bytes hashes as the single call would.
+struct ByteHash {
+    lanes: [u64; 4],
+    nz: u64,
+    /// Bytes of the last piece that did not fill a 32-byte block.
+    tail: [u8; 32],
+    filled: usize,
+}
+
+impl ByteHash {
+    fn new() -> Self {
+        Self {
+            lanes: [0xcbf2_9ce4_8422_2325, 0xaf63_dc4c_8601_ec8c, 0x9e37_79b9_7f4a_7c15, 0x517c_c1b7_2722_0a95],
+            nz: 0,
+            tail: [0; 32],
+            filled: 0,
+        }
+    }
+
+    fn block(&mut self, b: &[u8]) {
+        let w = [
+            u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            u64::from_le_bytes(b[8..16].try_into().unwrap()),
+            u64::from_le_bytes(b[16..24].try_into().unwrap()),
+            u64::from_le_bytes(b[24..32].try_into().unwrap()),
+        ];
+        self.nz |= w[0] | w[1] | w[2] | w[3];
+        for (lane, word) in self.lanes.iter_mut().zip(w) {
+            *lane = (*lane ^ word).wrapping_mul(HASH_PRIME);
+        }
+    }
+
+    fn update(&mut self, mut bytes: &[u8]) {
+        if self.filled != 0 {
+            let take = (32 - self.filled).min(bytes.len());
+            self.tail[self.filled..self.filled + take].copy_from_slice(&bytes[..take]);
+            self.filled += take;
+            bytes = &bytes[take..];
+            if self.filled < 32 {
+                return;
+            }
+            let block = self.tail;
+            self.block(&block);
+            self.filled = 0;
+        }
+        let (blocks, rest) = bytes.as_chunks::<32>();
+        for b in blocks {
+            self.block(b);
+        }
+        self.tail[..rest.len()].copy_from_slice(rest);
+        self.filled = rest.len();
+    }
+
+    /// `1` if every byte fed was 0, else `(hash | 4)`.
+    fn finish(self) -> u64 {
+        let Self { lanes: [h0, h1, h2, h3], nz, tail, filled } = self;
+        let mut h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(HASH_PRIME) ^ h2.rotate_left(31))
+            .wrapping_mul(HASH_PRIME)
+            ^ h3.rotate_left(47);
+        let mut nz = nz;
+        let (words, rest) = tail[..filled].as_chunks::<8>();
+        for c in words {
+            let w = u64::from_le_bytes(*c);
+            nz |= w;
+            h = (h ^ w).wrapping_mul(HASH_PRIME);
+        }
+        for &b in rest {
+            nz |= u64::from(b);
+            h = (h ^ u64::from(b)).wrapping_mul(HASH_PRIME);
+        }
+        if nz == 0 { 1 } else { h | 4 }
+    }
+}
+
 /// Fast content hash of a subresource's tiled bytes: `1` if every byte is 0,
-/// else `(hash | 2)` (never 0 or 1).
+/// else `(hash | 4)` (never 0 or 1).
 fn hash_bytes(bytes: &[u8]) -> u64 {
-    const PRIME: u64 = 0x0100_0000_01b3;
-    let mut h0 = 0xcbf2_9ce4_8422_2325u64;
-    let mut h1 = 0xaf63_dc4c_8601_ec8cu64;
-    let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
-    let mut h3 = 0x517c_c1b7_2722_0a95u64;
-    let mut nz = 0u64;
-    let (blocks, rest) = bytes.as_chunks::<32>();
-    for b in blocks {
-        let w0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
-        let w1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
-        let w2 = u64::from_le_bytes(b[16..24].try_into().unwrap());
-        let w3 = u64::from_le_bytes(b[24..32].try_into().unwrap());
-        nz |= w0 | w1 | w2 | w3;
-        h0 = (h0 ^ w0).wrapping_mul(PRIME);
-        h1 = (h1 ^ w1).wrapping_mul(PRIME);
-        h2 = (h2 ^ w2).wrapping_mul(PRIME);
-        h3 = (h3 ^ w3).wrapping_mul(PRIME);
-    }
-    let mut h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME) ^ h2.rotate_left(31)).wrapping_mul(PRIME) ^ h3.rotate_left(47);
-    let (tail, left) = rest.as_chunks::<8>();
-    for c in tail {
-        let w = u64::from_le_bytes(*c);
-        nz |= w;
-        h = (h ^ w).wrapping_mul(PRIME);
-    }
-    for &b in left {
-        nz |= u64::from(b);
-        h = (h ^ u64::from(b)).wrapping_mul(PRIME);
-    }
-    if nz == 0 { 1 } else { h | 4 }
+    let mut hash = ByteHash::new();
+    hash.update(bytes);
+    hash.finish()
 }
 
 /// Opt-in (`VICTORY_METAL_CLEAN_VERIFY=1`, off by default): fast-path
@@ -4602,6 +4654,83 @@ fn sampled_sum(at: usize, len: usize, sparse: bool) -> u64 {
         offset += step;
     }
     if any_read { sum | 1 } else { 1 }
+}
+
+/// The most one texture on the sampled checksum path may hold for the whole
+/// content to be hashed instead of 256 probes (`VICTORY_METAL_FULL_SUM_MB`,
+/// MiB; 0: probes only, a write between two of them is never uploaded).
+fn full_sum_bytes() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mib = std::env::var("VICTORY_METAL_FULL_SUM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        tracing::info!(
+            mib,
+            "metal textures: untracked textures up to this size are checksummed whole \
+             (VICTORY_METAL_FULL_SUM_MB)"
+        );
+        mib << 20
+    })
+}
+
+/// Bytes read and hashed at a time by [`full_content_sum`].
+const FULL_SUM_STEP: usize = 64 << 10;
+
+/// Hash of every byte of `[at, at + len)` instead of 256 probes: what a glyph
+/// written into a region no probe lands in needs ([`full_sum_bytes`]).
+///
+/// Pages that cannot be read count as zeros, as they do for an upload, and a
+/// range nothing of which can be read is `1` like an all-zero one: a texture
+/// whose pages arrive later then changes its sum when they do.
+fn full_content_sum(at: usize, len: usize, sparse: bool) -> u64 {
+    thread_local! {
+        static PIECE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    let mut piece = PIECE.with(|b| b.take());
+    if piece.len() < FULL_SUM_STEP.min(len.max(1)) {
+        piece.resize(FULL_SUM_STEP.min(len.max(1)), 0);
+    }
+    let mut hash = ByteHash::new();
+    let mut any_read = false;
+    let mut off = 0usize;
+    while off < len {
+        let n = (len - off).min(piece.len());
+        let readable = crate::host::read_into((at + off) as *const u8, &mut piece[..n]);
+        any_read |= readable;
+        if !readable {
+            if !sparse {
+                PIECE.with(|b| *b.borrow_mut() = piece);
+                return 1;
+            }
+            // The kernel stops at the first page it cannot read, so read the
+            // piece page by page and zero the holes it could not fill.
+            const PAGE: usize = 4096;
+            for (i, part) in piece[..n].chunks_mut(PAGE).enumerate() {
+                let start = at + off + i * PAGE;
+                if !crate::host::read_into(start as *const u8, part) {
+                    part.fill(0);
+                }
+            }
+        }
+        hash.update(&piece[..n]);
+        off += n;
+    }
+    PIECE.with(|b| *b.borrow_mut() = piece);
+    let sum = hash.finish();
+    if any_read { sum } else { 1 }
+}
+
+/// The checksum of memory no write watch covers: 256 probes ([`sampled_sum`]),
+/// or the whole content when it fits [`full_sum_bytes`] and it is set.
+fn untracked_sum(at: usize, len: usize, sparse: bool) -> u64 {
+    let limit = full_sum_bytes();
+    if limit != 0 && len <= limit {
+        full_content_sum(at, len, sparse)
+    } else {
+        sampled_sum(at, len, sparse)
+    }
 }
 
 impl MetalTexture {
@@ -5109,7 +5238,7 @@ impl MetalTexture {
         } else {
             static SPARSE: OnceLock<bool> = OnceLock::new();
             let sparse = *SPARSE.get_or_init(|| crate::switch::on("VICTORY_METAL_SPARSE_TEXTURE_SUM"));
-            let sum = sampled_sum(track_start, track_end.saturating_sub(track_start), sparse);
+            let sum = untracked_sum(track_start, track_end.saturating_sub(track_start), sparse);
             if tried && !mip_needed && self.sum.load(Ordering::Relaxed) == sum {
                 return None;
             }
@@ -6036,6 +6165,119 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, 0);
         assert_ne!(b, 0);
+    }
+
+    /// The sums `sum` and `checked` already hold came from the four-lane mixer
+    /// `ByteHash` replaced, so these fixed inputs keep their values: a
+    /// different one would differ from every stored sum and re-upload every
+    /// texture on its first poll. `1` stays the all-zero marker.
+    #[test]
+    fn hash_bytes_keeps_the_values_the_replaced_mixer_returned() {
+        let ramp: Vec<u8> = (0..77u8).map(|i| i.wrapping_mul(37) ^ 0x5a).collect();
+        let last_byte_set = {
+            let mut bytes = vec![0u8; 40];
+            bytes[39] = 7;
+            bytes
+        };
+        let ramp32: Vec<u8> = (0..32u8).collect();
+        let cases: [(&[u8], u64); 6] = [
+            (&[], 1),
+            (&[0u8; 64], 1),
+            (&ramp32, 0x1c22_206d_a818_912e),
+            (&ramp, 0x7810_a017_3619_472d),
+            (&last_byte_set, 0x0c98_df95_b5bb_fe6c),
+            (&[0xffu8; 64], 0x6941_d9da_9706_ecae),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(hash_bytes(bytes), expected, "{} bytes", bytes.len());
+        }
+    }
+
+    /// [`ByteHash`] fed in pieces hashes what one [`hash_bytes`] call does,
+    /// whatever the pieces are: `full_content_sum` feeds 64 KiB of a texture
+    /// at a time and the last one is almost never a multiple of 32 bytes.
+    #[test]
+    fn byte_hash_fed_in_pieces_hashes_as_one_call() {
+        let bytes: Vec<u8> = (0..4096u32).map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes()[1]).collect();
+        let whole = hash_bytes(&bytes);
+        for piece in [1usize, 7, 31, 32, 33, 64, 1000, 4095, 4096] {
+            let mut hash = ByteHash::new();
+            for part in bytes.chunks(piece) {
+                hash.update(part);
+            }
+            assert_eq!(hash.finish(), whole, "pieces of {piece} bytes");
+        }
+        // Every two-piece split of a short input, uneven ones included.
+        for cut in 0..=bytes.len().min(70) {
+            let mut hash = ByteHash::new();
+            hash.update(&bytes[..cut]);
+            hash.update(&bytes[cut..]);
+            assert_eq!(hash.finish(), whole, "split at {cut}");
+        }
+    }
+
+    /// All zeros is the marker an upload compares against to mean "nothing
+    /// was written here", fed whole or in pieces.
+    #[test]
+    fn byte_hash_of_all_zeros_is_the_all_zero_marker() {
+        let zeros = vec![0u8; 1000];
+        assert_eq!(hash_bytes(&zeros), 1, "one call");
+        let mut hash = ByteHash::new();
+        for part in zeros.chunks(7) {
+            hash.update(part);
+        }
+        assert_eq!(hash.finish(), 1, "in 7-byte pieces");
+        assert_ne!(hash_bytes(&[1u8]), 1);
+    }
+
+    /// The defect a missing letter comes from: a glyph written between two
+    /// probes leaves the sampled checksum alone, so the write is never
+    /// uploaded, while the whole-content hash (`VICTORY_METAL_FULL_SUM_MB`)
+    /// sees it.
+    #[test]
+    fn a_write_between_two_probes_is_missed_by_the_sampled_sum_and_seen_by_the_whole_one() {
+        let mut bytes = vec![0u8; 1 << 20];
+        let at = bytes.as_ptr() as usize;
+        let len = bytes.len();
+        // Probes at 0, 4096, 8192, ... (`step = (len / 256).clamp(256, 65536)`).
+        let before_sampled = sampled_sum(at, len, false);
+        let before_whole = full_content_sum(at, len, false);
+        bytes[256] = 0xff;
+        assert_eq!(sampled_sum(at, len, false), before_sampled, "a write between two probes is unseen");
+        assert_ne!(full_content_sum(at, len, false), before_whole, "the whole content hash sees it");
+    }
+
+    /// What a whole-content checksum of a font-atlas-sized texture costs
+    /// against the 256 probes it replaces. Prints its numbers: run it with
+    /// `-- --nocapture`.
+    #[test]
+    fn the_whole_content_checksum_costs_what_reading_every_byte_costs() {
+        for mib in [4usize, 16] {
+            let mut bytes = vec![0xa5u8; mib << 20];
+            let at = bytes.as_ptr() as usize;
+            let len = bytes.len();
+            let rounds = if mib > 4 { 8 } else { 32 };
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(sampled_sum(at, len, false));
+            }
+            let probes = start.elapsed() / rounds;
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(full_content_sum(at, len, false));
+            }
+            let whole = start.elapsed() / rounds;
+            println!(
+                "{mib} MiB: sampled_sum {:.1} us, full_content_sum {:.1} us ({:.2} GiB/s)",
+                probes.as_secs_f64() * 1e6,
+                whole.as_secs_f64() * 1e6,
+                len as f64 / whole.as_secs_f64() / (1u64 << 30) as f64,
+            );
+            // The pieces are fed in order, so the last byte still lands in the sum.
+            let before = full_content_sum(at, len, false);
+            bytes[len - 1] ^= 1;
+            assert_ne!(full_content_sum(at, len, false), before, "{mib} MiB: the last byte is in the sum");
+        }
     }
 
     #[test]

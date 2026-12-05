@@ -102,7 +102,7 @@ fn stores(image: usize) -> Option<Vec<(u32, usize)>> {
     let mut table = vec![0; count * 16];
     copy(pointer(image, 0xabc_d200)?, &mut table)?;
     let mut ranges = Vec::with_capacity(count);
-    for entry in table.chunks_exact(16) {
+    for entry in table.as_chunks::<16>().0 {
         let end = u32::from_le_bytes(entry[8..12].try_into().unwrap());
         let store = usize::from_le_bytes(entry[..8].try_into().unwrap());
         ranges.push((end, store));
@@ -121,8 +121,7 @@ fn record(engine: usize, object: u32) -> Option<(u8, u16)> {
         return None;
     }
     copy(pointer(bucket, 0x28)?, &mut rows)?;
-    rows.chunks_exact(super::RECORD).find_map(|row| {
-        let row = <&[u8; super::RECORD]>::try_from(row).ok()?;
+    rows.as_chunks::<{ super::RECORD }>().0.iter().find_map(|row| {
         let key = u32::from_le_bytes(row[..4].try_into().ok()?) & OBJECT_MASK;
         (key == object).then(|| {
             (
@@ -179,8 +178,8 @@ pub(super) fn snapshot(image: usize, slot: usize, trace: bool) -> Option<(Snapsh
     let engine = pointer(engine, 0);
     let available = engine.and_then(|p| pointer(p, 0x16850));
     snap.sampled = words.len() / 4;
-    for (index, raw) in words.chunks_exact(4).enumerate() {
-        let word = u32::from_le_bytes(raw.try_into().unwrap());
+    for (index, raw) in words.as_chunks::<4>().0.iter().enumerate() {
+        let word = u32::from_le_bytes(*raw);
         let object = word & OBJECT_MASK;
         if word & 0x1000_0000 == 0 || object == OBJECT_MASK {
             continue;

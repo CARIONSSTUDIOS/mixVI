@@ -159,6 +159,11 @@ cache_state() {
         "$(find "$1" -type f -exec stat -f '%m %Sm' -t '%Y-%m-%d' {} + 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-)"
 }
 receipts="$(find "$metal_cache/prewarm" -name '*.ready' 2>/dev/null | wc -l | tr -d ' ')"
+# The native bridge is half of what a Metal run measures, and it is a build
+# product: name it and hash it, so a row says which one it ran.
+bridge="${VICTORY_METAL_BRIDGE_DIR:-$repo/target/metal}/x86_64-unix/victory_metal.so"
+bridge_state="$bridge"
+[ -f "$bridge" ] && bridge_state="$bridge ($(shasum -a 256 "$bridge" | cut -c1-16), $(stat -f '%Sm' -t '%Y-%m-%dT%H:%M' "$bridge"))"
 # The route a run plays, with its hash: the same path can hold a different route.
 input_script="${VICTORY_INPUT_SCRIPT:--}"
 [ -f "${VICTORY_INPUT_SCRIPT:-}" ] && input_script="$VICTORY_INPUT_SCRIPT ($(shasum -a 256 "$VICTORY_INPUT_SCRIPT" | cut -c1-16))"
@@ -181,6 +186,7 @@ invocation=(/usr/bin/lockf -k "$lock" python3 "$here/bounded.py" --seconds "$sec
     echo "wine             $wine ($wine_version)"
     echo "gptk             $gptk"
     echo "metal_cache      $metal_cache"
+    echo "metal_bridge     $bridge_state"
     echo "metal_cache_state $([ -d "$metal_cache" ] && cache_state "$metal_cache" || echo -)"
     echo "shader_cache_state $([ -d "$HOME/Library/Caches/victory-macos/cache" ] && cache_state "$HOME/Library/Caches/victory-macos/cache" || echo -)"
     echo "prewarm_receipts $receipts"

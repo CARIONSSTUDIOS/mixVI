@@ -55,6 +55,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -943,6 +944,173 @@ static CAMetalLayer *layer;
 static void *metal_view;
 static _Atomic float fullscreen_aspect;
 
+// Headless (`VICTORY_HEADLESS=1`): present into a texture of our own instead
+// of the layer's drawable, so a run renders with no window on the screen,
+// never enters fullscreen and never waits on a display. The window's own
+// backpressure (a layer keeps three drawables in flight) is kept with three
+// command buffers in flight, so frame pacing does not change.
+static _Atomic int headless_state = -1;
+static CGSize headless_size;
+static dispatch_semaphore_t in_flight;
+#define IN_FLIGHT 3
+
+static int headless(void)
+{
+    int state = atomic_load(&headless_state);
+    if (state < 0) {
+        const char *v = getenv("VICTORY_HEADLESS");
+        state = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+        atomic_store(&headless_state, state);
+    }
+    return state;
+}
+
+// The headless present targets: BGRA8 at the size the drawable would have
+// had, one per frame in flight and remade on a size change, the way a layer
+// keeps three drawables. One texture shared by three frames would make Metal
+// serialise them on its own hazard tracking, which a windowed run never pays.
+// Private storage: only the GPU writes them, and a shot copies one out (see
+// `save_shot`).
+static id<MTLTexture> offscreen_target[IN_FLIGHT];
+static CGSize offscreen_size[IN_FLIGHT];
+static unsigned offscreen_next;
+
+static id<MTLTexture> offscreen(CGSize size)
+{
+    NSUInteger width = (NSUInteger)size.width, height = (NSUInteger)size.height;
+    if (width < 1 || height < 1) return nil;
+    unsigned slot = offscreen_next++ % IN_FLIGHT;
+    if (offscreen_target[slot] && !CGSizeEqualToSize(offscreen_size[slot], size)) {
+        offscreen_target[slot] = nil;
+    }
+    if (!offscreen_target[slot]) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                         width:width
+                                        height:height
+                                     mipmapped:NO];
+        d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        d.storageMode = MTLStorageModePrivate;
+        offscreen_target[slot] = [device newTextureWithDescriptor:d];
+        offscreen_size[slot] = size;
+    }
+    return offscreen_target[slot];
+}
+
+// Screenshots (`VICTORY_SHOTS=<folder>`, `VICTORY_SHOT_TIMES=60,120`): the
+// final presented image (after MetalFX, with the UI plane) written as a PNG
+// that many seconds after the first presented frame, each taken once, on the
+// first present at or after it. Off unless both are set. The clock is the
+// first present, not the launch: a run that loads for a minute has its 60 s
+// shot at the same point of the story whatever the loading was.
+#define MAX_SHOTS 32
+static char shots_dir[PATH_MAX];
+static double shots_at[MAX_SHOTS];
+static int shot_count;
+static int shots_ready = -1;
+static int shot_next;
+static u64 first_present_ns;
+
+// `mkdir -p`, for a folder outside Git that need not exist yet.
+static void make_folders(const char *path)
+{
+    char copy[PATH_MAX];
+    snprintf(copy, sizeof(copy), "%s", path);
+    for (char *p = copy + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        mkdir(copy, 0755);
+        *p = '/';
+    }
+    mkdir(copy, 0755);
+}
+
+static void shots_init(void)
+{
+    const char *dir = getenv("VICTORY_SHOTS");
+    const char *times = getenv("VICTORY_SHOT_TIMES");
+    if (!dir || !dir[0] || !times || !times[0]) return;
+    snprintf(shots_dir, sizeof(shots_dir), "%s", dir);
+    const char *p = times;
+    while (*p && shot_count < MAX_SHOTS) {
+        char *end = NULL;
+        double seconds = strtod(p, &end);
+        if (end == p) break;
+        if (seconds >= 0.0) shots_at[shot_count++] = seconds;
+        p = (*end == ',') ? end + 1 : end;
+    }
+    // Taken in time order, so a shot can never hold up a later one.
+    for (int i = 1; i < shot_count; i++) {
+        double v = shots_at[i];
+        int j = i - 1;
+        while (j >= 0 && shots_at[j] > v) {
+            shots_at[j + 1] = shots_at[j];
+            j--;
+        }
+        shots_at[j + 1] = v;
+    }
+    make_folders(shots_dir);
+    fprintf(stderr, "victory_metal: shots to %s: %d times from %.0f s since the first presented frame\n",
+            shots_dir, shot_count, shot_count ? shots_at[0] : 0.0);
+}
+
+// The shot due at `now`, as an index into `shots_at`, or -1.
+static int shot_due(u64 now)
+{
+    if (shots_ready < 0) {
+        shots_ready = 1;
+        shots_init();
+    }
+    if (shot_next >= shot_count || !first_present_ns) return -1;
+    if ((double)(now - first_present_ns) < shots_at[shot_next] * 1e9) return -1;
+    return shot_next++;
+}
+
+// Writes `height` rows of `pitch` bytes as a PNG: 8-bit BGRA rows to an
+// RGBA bitmap, then AppKit's PNG encoder.
+static void save_shot(int index, u64 frame, NSUInteger width, NSUInteger height, const void *bytes, size_t pitch)
+{
+    @autoreleasepool {
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL
+                          pixelsWide:width
+                          pixelsHigh:height
+                       bitsPerSample:8
+                     samplesPerPixel:4
+                            hasAlpha:YES
+                            isPlanar:NO
+                      colorSpaceName:NSCalibratedRGBColorSpace
+                         bytesPerRow:(NSInteger)width * 4
+                        bitsPerPixel:32];
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/shot-%04d-frame-%06llu.png",
+                 shots_dir, (int)shots_at[index], (unsigned long long)frame);
+        if (!rep) {
+            fprintf(stderr, "victory_metal: shot not saved: no bitmap for %s\n", path);
+            return;
+        }
+        unsigned char *to = rep.bitmapData;
+        for (NSUInteger y = 0; y < height; y++) {
+            const unsigned char *from = (const unsigned char *)bytes + y * pitch;
+            unsigned char *row = to + y * rep.bytesPerRow;
+            for (NSUInteger x = 0; x < width; x++) {
+                row[x * 4 + 0] = from[x * 4 + 2];
+                row[x * 4 + 1] = from[x * 4 + 1];
+                row[x * 4 + 2] = from[x * 4 + 0];
+                row[x * 4 + 3] = 255;
+            }
+        }
+        NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (!png || ![png writeToFile:[NSString stringWithUTF8String:path] atomically:YES]) {
+            fprintf(stderr, "victory_metal: shot not saved: %s\n", path);
+            return;
+        }
+        fprintf(stderr, "victory_metal: shot saved %s (%lux%lu, %lu bytes) at frame %llu, %.1f s after the first presented frame\n",
+                path, (unsigned long)width, (unsigned long)height, (unsigned long)png.length,
+                (unsigned long long)frame, (double)(now_ns() - first_present_ns) / 1e9);
+    }
+}
+
 // AppKit owns these dimensions. The present thread keeps the same drawable
 // size for MetalFX and reads only the aspect of the fullscreen view.
 static void update_fullscreen_aspect(void)
@@ -972,6 +1140,7 @@ static CGSize fit_layer(void)
             layer.drawableSize = pixels;
         update_fullscreen_aspect();
         size = layer.drawableSize;
+        headless_size = size;
     });
     return size;
 }
@@ -1019,7 +1188,29 @@ static NTSTATUS make_layer(void *p)
                 }
             });
             const char *game_mode = getenv("VICTORY_GAME_MODE");
-            if (game_mode && strcmp(game_mode, "1") == 0) {
+            if (headless()) {
+                // Shown, composited, never on a display, never clicked, never
+                // activated: the present goes into a texture of its own (see
+                // `present`), so the window is only used for its size.
+                //
+                // Both simpler treatments ended the title. An ordered-out
+                // window and a window at zero alpha are hidden to Win32 and
+                // to AppKit's occlusion state, and the title ends its own
+                // process (`ExitProcess(0)`, with no runtime log line) as it
+                // leaves its splash for the world and makes a new swapchain:
+                // two such runs stopped at frames 862 and 864 on this Mac,
+                // while a windowed run of the same build went past it. Moved
+                // off the displays instead, the window stays visible and
+                // opaque, and nothing of it shows anywhere.
+                macdrv->on_main_thread(^{
+                    NSWindow *window = ((__bridge NSView *)metal_view).window;
+                    window.ignoresMouseEvents = YES;
+                    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+                    NSRect frame = window.frame;
+                    frame.origin = NSMakePoint(-frame.size.width * 2.0, -frame.size.height * 2.0);
+                    [window setFrameOrigin:frame.origin];
+                });
+            } else if (game_mode && strcmp(game_mode, "1") == 0) {
                 // AppKit enters a native fullscreen Space after Wine finishes
                 // attaching the view. macOS manages Game Mode for this Space.
                 NSView *view = (__bridge NSView *)metal_view;
@@ -1336,6 +1527,8 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 // present is committed behind everything submitted before it. `cpu_ns` is
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
+// Headless (`VICTORY_HEADLESS=1`) draws into a texture of the layer's size
+// instead of a drawable: nothing on the screen, and no display to wait for.
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
 static NTSTATUS present(void *p)
 {
@@ -1350,13 +1543,30 @@ static NTSTATUS present(void *p)
         u64 start = now_ns();
         if (a->refit) fit_layer();
         u64 asked = now_ns();
-        id<CAMetalDrawable> drawable = [layer nextDrawable];
-        a->waited_ns = now_ns() - asked;
-        if (!drawable) {
+        id<CAMetalDrawable> drawable = nil;
+        id<MTLTexture> target = nil;
+        if (headless()) {
+            target = offscreen(headless_size);
+            a->waited_ns = 0;
+        } else {
+            drawable = [layer nextDrawable];
+            a->waited_ns = now_ns() - asked;
+            if (drawable) target = drawable.texture;
+        }
+        if (!target) {
             a->cpu_ns = now_ns() - start;
             return 0;
         }
-        id<MTLTexture> target = drawable.texture;
+        // The shot clock starts at the first frame that will be presented,
+        // windowed or headless.
+        if (!first_present_ns) first_present_ns = now_ns();
+        // A layer holds three drawables and blocks on the fourth: headless
+        // holds three command buffers the same way, so the title is paced by
+        // the GPU as before and by nothing else.
+        if (headless()) {
+            if (!in_flight) in_flight = dispatch_semaphore_create(IN_FLIGHT);
+            dispatch_semaphore_wait(in_flight, DISPATCH_TIME_FOREVER);
+        }
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -1375,6 +1585,8 @@ static NTSTATUS present(void *p)
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
         id<MTLCommandBuffer> commands = [queue commandBuffer];
+        // No command buffer means no completion handler: give the permit back.
+        if (!commands && headless()) dispatch_semaphore_signal(in_flight);
         if (labels_enabled()) commands.label = @"present";
         int commands_have_blit = 0;
         id<MTLTexture> present_src = a->texture ? OBJ(a->texture) : nil;
@@ -1489,15 +1701,48 @@ static NTSTATUS present(void *p)
         }
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
+        // A shot of what this frame presents: the finished target (after
+        // MetalFX and the UI plane) copied into a shared buffer, written as a
+        // PNG when the GPU is done with it.
+        id<MTLBuffer> shot_buffer = nil;
+        size_t shot_pitch = 0;
+        int shot = shot_due(now_ns());
+        if (shot >= 0) {
+            shot_pitch = ((size_t)target.width * 4 + 255) & ~(size_t)255;
+            shot_buffer = [device newBufferWithLength:shot_pitch * target.height
+                                              options:MTLResourceStorageModeShared];
+            if (!shot_buffer) {
+                fprintf(stderr, "victory_metal: shot not saved: no %lu MiB buffer for the %lux%lu frame\n",
+                        (unsigned long)(shot_pitch * target.height / (1024 * 1024)),
+                        (unsigned long)target.width, (unsigned long)target.height);
+            } else {
+                id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+                [blit copyFromTexture:target
+                          sourceSlice:0
+                          sourceLevel:0
+                         sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(target.width, target.height, 1)
+                             toBuffer:shot_buffer
+                    destinationOffset:0
+               destinationBytesPerRow:shot_pitch
+             destinationBytesPerImage:shot_pitch * target.height];
+                [blit endEncoding];
+            }
+        }
+        // `a` is the caller's stack struct: copy what the handler needs.
+        u64 shot_frame = a->frame;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
                     fprintf(stderr, "victory_metal: present command buffer failed: code %ld, %s\n",
                             (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+            } else if (shot_buffer && done.status == MTLCommandBufferStatusCompleted) {
+                save_shot(shot, shot_frame, target.width, target.height, shot_buffer.contents, shot_pitch);
             }
+            if (headless()) dispatch_semaphore_signal(in_flight);
         }];
-        [commands presentDrawable:drawable];
+        if (drawable) [commands presentDrawable:drawable];
         [commands commit];
         os_unfair_lock_lock(&residency_lock);
         if (residency_added || (residency_removed && (residency_removed >= 64 || (a->frame & 15) == 0))) {

@@ -1483,7 +1483,75 @@ mod host {
                 }
             }
         }
+        drop(menus);
+        append_replay_file_keys(&mut down);
         down
+    }
+
+    struct ReplayFileKeys {
+        path: std::path::PathBuf,
+        next_read: Instant,
+        held: Vec<u8>,
+    }
+
+    /// An optional local input file for following a play test from screen captures.
+    /// Short expiry lets the title release a key if the test driver stops.
+    fn append_replay_file_keys(down: &mut Vec<u8>) {
+        static REPLAY: LazyLock<Option<Mutex<ReplayFileKeys>>> = LazyLock::new(|| {
+            let path = std::env::var_os("VICTORY_KEYS_FILE").filter(|value| !value.is_empty())?;
+            Some(Mutex::new(ReplayFileKeys {
+                path: path.into(),
+                next_read: Instant::now(),
+                held: Vec::new(),
+            }))
+        });
+        let Some(source) = &*REPLAY else { return };
+        let mut source = lock(source);
+        let now = Instant::now();
+        if now >= source.next_read {
+            source.next_read = now + Duration::from_millis(100);
+            source.held = read_replay_file_keys(&source.path).unwrap_or_default();
+        }
+        for &key in &source.held {
+            if !down.contains(&key) {
+                down.push(key);
+            }
+        }
+    }
+
+    fn read_replay_file_keys(path: &std::path::Path) -> Option<Vec<u8>> {
+        use std::io::Read;
+
+        const LIMIT: u64 = 128;
+        let file = std::fs::File::open(path).ok()?;
+        let metadata = file.metadata().ok()?;
+        if !metadata.is_file()
+            || metadata.len() > LIMIT
+            || metadata.modified().ok()?.elapsed().ok()? > Duration::from_secs(2)
+        {
+            return None;
+        }
+
+        let mut text = String::new();
+        file.take(LIMIT).read_to_string(&mut text).ok()?;
+        Some(text.split_ascii_whitespace().filter_map(super::virtual_key).collect())
+    }
+
+    #[test]
+    fn stale_replay_input_releases_held_keys() {
+        use std::fs::FileTimes;
+        use std::io::Write;
+        use std::time::SystemTime;
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"W invalid K").unwrap();
+        let fresh = read_replay_file_keys(file.path());
+        file.as_file()
+            .set_times(FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(5)))
+            .unwrap();
+        let stale = read_replay_file_keys(file.path());
+        assert_eq!(fresh, Some(vec![b'W', b'K']));
+        assert_eq!(stale, None);
     }
 
     /// The foreground window is one of ours (the title's or our fallback).

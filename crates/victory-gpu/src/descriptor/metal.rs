@@ -2335,6 +2335,126 @@ struct ShadowTyped {
     view_handle: Handle,
     buf_handle: Handle,
     resource_id: u64,
+    /// Bytes it holds (its own buffer's, or its share of a packed block).
+    bytes: u64,
+    /// `buf_handle` is a block of [`shadow_pack`], shared with others.
+    packed: bool,
+}
+
+/// Shadows alive and the bytes they hold (the frame line's `shadows`).
+static SHADOW_TYPED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The shadow typed views alive and the bytes they hold, and the bytes of
+/// the packed blocks (`VICTORY_METAL_SHADOW_PACK`) holding them.
+pub(crate) fn shadow_stats() -> (usize, u64, u64) {
+    (SHADOW_TYPED_COUNT.load(Ordering::Relaxed), SHADOW_TYPED_BYTES.load(Ordering::Relaxed), shadow_pack::block_bytes())
+}
+
+/// Releases shadow `s`'s view and buffer (or its share of a packed block)
+/// once in-flight GPU work is done: the handles go to `out`.
+fn shadow_release(s: ShadowTyped, out: &mut Vec<Handle>) {
+    SHADOW_TYPED_BYTES.fetch_sub(s.bytes, Ordering::Relaxed);
+    out.push(s.view_handle);
+    if s.packed {
+        out.extend(shadow_pack::free(s.buf_handle));
+    } else {
+        out.push(s.buf_handle);
+    }
+}
+
+/// mac (`VICTORY_METAL_SHADOW_PACK=1`, off by default): shadow typed views
+/// packed into shared 4 MiB blocks instead of a buffer each. A shadow is
+/// copied once when made and lives until its wrap goes; most are far below
+/// 64 KiB, but a buffer of its own is a 64 KiB multiple (`make_buffer`'s
+/// pooled heaps), so thousands of them hold hundreds of MiB. Here each takes
+/// its size rounded to 256 bytes in a block; a block is released once every
+/// shadow in it is gone. Space is never handed out twice (a bump allocator),
+/// so the GPU never reads a slot written again; contents and lifetimes are
+/// as before. Shadows above 1 MiB keep a buffer of their own.
+mod shadow_pack {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::metal::Handle;
+
+    const BLOCK: usize = 4 << 20;
+    const ALIGN: usize = 256;
+    pub(super) const MAX_PACKED: usize = 1 << 20;
+
+    struct Block {
+        cpu: usize,
+        used: usize,
+        live: usize,
+    }
+
+    #[derive(Default)]
+    struct Packer {
+        blocks: HashMap<Handle, Block>,
+        current: Option<Handle>,
+    }
+
+    static PACKER: Mutex<Option<Packer>> = Mutex::new(None);
+    static BLOCK_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("VICTORY_METAL_SHADOW_PACK").is_ok_and(|v| v == "1");
+            if on {
+                tracing::info!("VICTORY_METAL_SHADOW_PACK: shadow typed views share 4 MiB blocks, each its size rounded to 256 bytes");
+            }
+            on
+        })
+    }
+
+    pub(super) fn block_bytes() -> u64 {
+        BLOCK_BYTES.load(Ordering::Relaxed)
+    }
+
+    /// Room for `len` bytes, zeroed and never used before: the block, the
+    /// offset in it and the CPU address. `None` if no block could be made.
+    pub(super) fn alloc(len: usize) -> Option<(Handle, u64, usize)> {
+        let len = len.next_multiple_of(ALIGN).max(ALIGN);
+        let mut guard = PACKER.lock().unwrap_or_else(|e| e.into_inner());
+        let p = guard.get_or_insert_with(Packer::default);
+        let fits = p.current.and_then(|h| p.blocks.get(&h)).is_some_and(|b| b.used + len <= BLOCK);
+        if !fits {
+            let m = crate::metal::metal()?;
+            let buf = m.new_buffer(BLOCK)?;
+            BLOCK_BYTES.fetch_add(BLOCK as u64, Ordering::Relaxed);
+            // The full block before: released if nothing in it lives.
+            if let Some(old) = p.current.replace(buf.handle)
+                && p.blocks.get(&old).is_some_and(|b| b.live == 0)
+            {
+                p.blocks.remove(&old);
+                BLOCK_BYTES.fetch_sub(BLOCK as u64, Ordering::Relaxed);
+                crate::metal::memory::bury(old);
+            }
+            p.blocks.insert(buf.handle, Block { cpu: buf.cpu, used: 0, live: 0 });
+        }
+        let handle = p.current?;
+        let b = p.blocks.get_mut(&handle)?;
+        let at = b.used;
+        b.used += len;
+        b.live += 1;
+        Some((handle, at as u64, b.cpu + at))
+    }
+
+    /// One shadow in block `handle` is gone: the block, to be released once
+    /// in-flight work is done, if nothing in it lives and it takes no more.
+    pub(super) fn free(handle: Handle) -> Option<Handle> {
+        let mut guard = PACKER.lock().unwrap_or_else(|e| e.into_inner());
+        let p = guard.as_mut()?;
+        let b = p.blocks.get_mut(&handle)?;
+        b.live = b.live.saturating_sub(1);
+        if b.live == 0 && p.current != Some(handle) {
+            p.blocks.remove(&handle);
+            BLOCK_BYTES.fetch_sub(BLOCK as u64, Ordering::Relaxed);
+            return Some(handle);
+        }
+        None
+    }
 }
 
 type ShadowKey = (u64, u64, u32);
@@ -2397,31 +2517,54 @@ fn shadow_typed_view(
         return Ok(id);
     }
     let m = crate::metal::metal().ok_or(4usize)?;
-    // 64 KiB multiple so `make_buffer` suballocates from `buf_heaps` with no residency churn.
-    let alloc_len = (dst_bytes as usize).next_multiple_of(65536);
-    let buf = m.new_buffer(alloc_len).ok_or(4usize)?;
+    // Packed into a shared block (`VICTORY_METAL_SHADOW_PACK`), or a buffer
+    // of its own: a 64 KiB multiple so `make_buffer` suballocates from
+    // `buf_heaps` with no residency churn.
+    let packed = (shadow_pack::on() && dst_bytes as usize <= shadow_pack::MAX_PACKED)
+        .then(|| shadow_pack::alloc(dst_bytes as usize))
+        .flatten();
+    let (buf_handle, offset, cpu, bytes) = match packed {
+        Some((h, at, cpu)) => (h, at, cpu, (dst_bytes as usize).next_multiple_of(256) as u64),
+        None => {
+            let alloc_len = (dst_bytes as usize).next_multiple_of(65536);
+            let buf = m.new_buffer(alloc_len).ok_or(4usize)?;
+            (buf.handle, 0, buf.cpu, alloc_len as u64)
+        }
+    };
+    let shadow = |view_handle: Handle, resource_id: u64| ShadowTyped {
+        view_handle,
+        buf_handle,
+        resource_id,
+        bytes,
+        packed: packed.is_some(),
+    };
     let mut tmp = Vec::new();
-    let _ = fill_shadow_typed(address, src_bytes as usize, buf.cpu, widen_w, &mut tmp);
-    let Some(v) = m.buffer_view(buf.handle, 0, texels, mtl_format, dst_elem_bytes) else {
-        crate::metal::memory::bury(buf.handle);
+    let _ = fill_shadow_typed(address, src_bytes as usize, cpu, widen_w, &mut tmp);
+    let Some(v) = m.buffer_view(buf_handle, offset, texels, mtl_format, dst_elem_bytes) else {
+        let mut gone = Vec::new();
+        SHADOW_TYPED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+        shadow_release(shadow(0, 0), &mut gone);
+        // No view was made: only the buffer (or block share) goes.
+        for h in gone.into_iter().filter(|&h| h != 0) {
+            crate::metal::memory::bury(h);
+        }
         return Err(4);
     };
+    SHADOW_TYPED_BYTES.fetch_add(bytes, Ordering::Relaxed);
     let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
     let entry = guard.get_or_insert_with(HashMap::new).entry(wrap_id).or_default();
     if let Some(existing) = entry.get(&key) {
-        crate::metal::memory::bury_view(v.handle);
-        crate::metal::memory::bury(buf.handle);
-        return Ok(existing.resource_id);
+        let id = existing.resource_id;
+        drop(guard);
+        let mut gone = Vec::new();
+        shadow_release(shadow(v.handle, v.resource_id), &mut gone);
+        for h in gone {
+            crate::metal::memory::bury(h);
+        }
+        return Ok(id);
     }
     let id = v.resource_id;
-    entry.insert(
-        key,
-        ShadowTyped {
-            view_handle: v.handle,
-            buf_handle: buf.handle,
-            resource_id: id,
-        },
-    );
+    entry.insert(key, shadow(v.handle, id));
     SHADOW_TYPED_COUNT.fetch_add(1, Ordering::Relaxed);
     Ok(id)
 }
@@ -2537,8 +2680,7 @@ pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
     {
         SHADOW_TYPED_COUNT.fetch_sub(removed.len(), Ordering::Relaxed);
         for s in removed.into_values() {
-            views.push(s.view_handle);
-            views.push(s.buf_handle);
+            shadow_release(s, &mut views);
         }
     }
     views
@@ -2709,6 +2851,47 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Packed shadows (`VICTORY_METAL_SHADOW_PACK`) never share bytes, stay
+    /// 256-byte aligned, roll over to a new block when one is full, and a
+    /// full block goes once its last shadow does (the current one stays).
+    /// Wine, Metal.
+    #[test]
+    fn packed_shadows_never_overlap_and_free_their_blocks() {
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED packed_shadows_never_overlap_and_free_their_blocks: no Metal bridge");
+            return;
+        }
+        let sizes = [100usize, 4096, 300, 65_536, 1 << 20, 1 << 20, 1 << 20, 1 << 20, 17];
+        let got: Vec<(Handle, u64, usize)> = sizes.iter().map(|&n| shadow_pack::alloc(n).expect("room")).collect();
+        let mut by_block: HashMap<Handle, Vec<(u64, u64)>> = HashMap::new();
+        for (&(h, at, cpu), &n) in got.iter().zip(&sizes) {
+            assert_eq!(at % 256, 0, "aligned");
+            assert_ne!(cpu, 0);
+            by_block.entry(h).or_default().push((at, at + n.next_multiple_of(256) as u64));
+        }
+        for ranges in by_block.values_mut() {
+            ranges.sort_unstable();
+            assert!(ranges.windows(2).all(|w| w[0].1 <= w[1].0), "no byte handed out twice");
+            assert!(ranges.last().unwrap().1 <= 4 << 20, "inside the block");
+        }
+        assert!(by_block.len() >= 2, "four 1 MiB shadows after the rest roll over");
+        let first = got[0].0;
+        let last = got.last().unwrap().0;
+        assert_ne!(first, last);
+        // The full first block goes with its last shadow; the current one stays.
+        let mut released = Vec::new();
+        for &(h, ..) in &got {
+            if let Some(gone) = shadow_pack::free(h) {
+                released.push(gone);
+            }
+        }
+        assert!(released.contains(&first), "the full block is released");
+        assert!(!released.contains(&last), "the current block stays");
+        for h in released {
+            crate::metal::memory::bury(h);
+        }
+    }
 
     #[test]
     fn acceleration_structure_srv_preserves_its_title_address() {

@@ -791,6 +791,7 @@ impl Metal {
             let tc = texcache::stats();
             let targets_deferred_slots = crate::descriptor::metal::deferred_target_slots();
             let set = self.residency();
+            let (shadows, shadows_bytes, shadow_blocks_bytes) = crate::descriptor::metal::shadow_stats();
             let device_budget = budget::settings().map_or(0, |s| s.budget);
             let (page_windows, pages_unnamed) = pages::counts();
             let (wraps_unnamed, wraps_unnamed_bytes, wraps_renamed, residency_candidates) = memory::eviction_counts();
@@ -897,6 +898,9 @@ impl Metal {
                 own_textures = set.textures,
                 own_buffers_mib = set.buf_bytes >> 20,
                 own_buffers = set.buffers,
+                shadows,
+                shadows_mib = shadows_bytes >> 20,
+                shadow_blocks_mib = shadow_blocks_bytes >> 20,
                 pipelines = ?crate::pipeline::metal::made(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),

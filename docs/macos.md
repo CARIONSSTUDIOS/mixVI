@@ -148,9 +148,11 @@ Run `./setup.sh` again to add controller support to an older install, then recon
 
 Wine's HID bus delegates gamepads to SDL; building it with `--without-sdl` can leave even an Xbox pad invisible to XInput. SDL supplies the controller mappings and macOS GameController support. A controller must first be recognized by macOS. The keyboard stand-in above remains available when no pad is connected.
 
-This ports [VIctory-macOS #466](https://github.com/pragyaangaur/VIctory-macOS/pull/466), whose author tested a wired Xbox 360 adapter (045e:028e) on an M1 Max: buttons, D-pad diagonals, sticks, triggers, rumble and game-menu input. cgaspart also reports a successful test with a wireless Xbox controller using SDL-enabled Wine. PlayStation pads need one more step, below. The launcher's existing `VICTORY_PAD_RUMBLE=0` setting still disables rumble in play.
+This ports [VIctory-macOS #466](https://github.com/pragyaangaur/VIctory-macOS/pull/466), whose author tested buttons, D-pad diagonals, sticks, triggers, rumble and game-menu input with a wired Xbox 360 adapter (045e:028e) on an M1 Max. cgaspart also reports a successful test with a wireless Xbox controller using SDL-enabled Wine. The launcher setting `VICTORY_PAD_RUMBLE=0` disables rumble in play.
 
 Current MIXVI Wine builds route official DualShock 4 models `054C:05C4` and `054C:09CC` and Sony's `054C:0BA0` wireless adapter through SDL's Xbox-compatible mapping when SDL starts and controller mapping is enabled. Run `./setup.sh` to upgrade both parts of the installed WineBus driver. Raw HID stays available as a fallback, and Wine still honors explicit per-device settings.
+
+For a manual Bluetooth test, press the PS button and confirm that macOS shows the controller as Connected before opening MIXVI. Use a normal launch with `VICTORY_HOST_PADS=1`. The automated keyboard replay uses `VICTORY_HOST_PADS=0` and will ignore a physical controller.
 
 On older Wine builds, a DualShock 4 or DualSense can be invisible to XInput when Wine selects raw HID. The manual override can route PlayStation pads through SDL. Apply it with the game closed:
 

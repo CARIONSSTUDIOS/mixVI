@@ -69,6 +69,15 @@ typedef uint64_t u64;
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLSharedEvent> event;
+// Opt-in shader converter trials for GPU cost (off by default): leave out
+// bounds checks (`VICTORY_METAL_IR_NO_BOUNDS=1`), globally coherent views
+// (`VICTORY_METAL_IR_NOT_COHERENT=1`) or loop yields
+// (`VICTORY_METAL_IR_NO_YIELD=1`). Each gets its own converted-shader cache.
+static int ir_trial_on(const char *name)
+{
+    const char *v = getenv(name);
+    return v && strcmp(v, "1") == 0;
+}
 // Every resource is untracked, so Metal orders nothing by itself: every
 // encoder waits for this fence when it starts and updates it when it ends,
 // which keeps all work on the queue in order (to be relaxed later).
@@ -275,7 +284,12 @@ static void init_cache(void)
     buf[o] = 0;
     if (buf[0] != '/') return;
     NSString *base = [NSString stringWithUTF8String:buf];
-    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d", gpu_family];
+    // Converter trials (`ir_trial_*`) convert into a cache of their own so
+    // shaders converted with the standard settings are never reused for them.
+    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d%s%s%s", gpu_family,
+                     ir_trial_on("VICTORY_METAL_IR_NO_BOUNDS") ? "-nobounds" : "",
+                     ir_trial_on("VICTORY_METAL_IR_NOT_COHERENT") ? "-notcoherent" : "",
+                     ir_trial_on("VICTORY_METAL_IR_NO_YIELD") ? "-noyield" : ""];
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_root = root;
@@ -2075,10 +2089,12 @@ static void configure(IRCompiler *compiler)
     // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
     // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 10), and 0x600.
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
+    if (ir_trial_on("VICTORY_METAL_IR_NO_BOUNDS")) flags &= ~1ull;
+    if (ir_trial_on("VICTORY_METAL_IR_NO_YIELD")) yield = 0;
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
-    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, 1);
+    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, !ir_trial_on("VICTORY_METAL_IR_NOT_COHERENT"));
     if (ir.FP64Emulation) ir.FP64Emulation(compiler, 1);
     if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, 1);
     if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, 1);

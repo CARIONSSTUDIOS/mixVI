@@ -26,6 +26,8 @@ mod buffer;
 mod bvh;
 mod code_table;
 mod pages;
+mod smem_pages;
+use smem_pages::SmemPage;
 mod exchange;
 mod f64_cvt;
 mod f64_sum;
@@ -535,6 +537,9 @@ struct Lower<'a> {
     code_table: Option<(V, u32, u32)>,
     /// The null pair's view in the page table ([`Lower::memory_null`]).
     memory_null: Option<V>,
+    /// Scalar title-memory lookups to reuse in their block
+    /// (`Mac::smem_page_reuse`), by base registers and coherence.
+    smem_pages: Vec<SmemPage>,
     /// Reads that cross a page (`pages`).
     pages: pages::Pages,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
@@ -1170,6 +1175,7 @@ impl<'a> Lower<'a> {
             section_out: Set::default(),
             code_table: None,
             memory_null: None,
+            smem_pages: Vec::new(),
             pages: Default::default(),
             counters: HashMap::new(),
             abort: None,
@@ -5404,6 +5410,7 @@ impl<'a> Lower<'a> {
             l.i32_of(v)
         };
         let (lo, hi) = (word(self, 0)?, word(self, 1)?);
+        let base_regs = (lo, hi);
         // The base's high dword holds address bits 32-47.
         let mask = self.s.m.i32(0xFFFF);
         let hi = self.s.m.bin(self.cur, Bin::And, hi, mask);
@@ -5417,7 +5424,11 @@ impl<'a> Lower<'a> {
             (lo, hi) = self.add64(lo, hi, x, negative);
         }
         let coherent = cache.glc || self.device_sync;
-        let (h, off) = self.memory(lo, hi, 4 * count, false, coherent, None);
+        let (h, off) = if self.x.mac.smem_page_reuse && !self.x.mac.metal_read_feedback {
+            self.memory_smem_reuse(base_regs, lo, hi, 4 * count, coherent)
+        } else {
+            self.memory(lo, hi, 4 * count, false, coherent, None)
+        };
         for k in 0..count {
             let four = self.s.m.i32(4 * k);
             let at = self.s.m.bin(self.cur, Bin::Add, off, four);

@@ -226,6 +226,9 @@ pub(crate) struct Mac {
     /// through that page's copy (`lower::pages`,
     /// `emit::Options::cross_page_reads`; VIctory-macOS #595).
     pub cross_page_reads: bool,
+    /// Scalar title-memory loads reuse an earlier same-page lookup in the
+    /// block (`emit::Options::smem_page_reuse`).
+    pub smem_page_reuse: bool,
     /// Native Metal page permissions and read feedback.
     pub metal_read_feedback: bool,
     /// Report only BVH node reads when Metal read feedback is enabled.

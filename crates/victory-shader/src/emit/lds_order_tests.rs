@@ -40,6 +40,7 @@ const ORDER: Mac = Mac {
     whole_wave_no_lds: false,
     code_table_loads: false,
     cross_page_reads: false,
+    smem_page_reuse: false,
     metal_read_feedback: false,
     metal_bvh_read_feedback_only: false,
     wave32_mask_joins: false,

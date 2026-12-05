@@ -407,6 +407,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
+    // And scalar loads reusing a same-page lookup (`VICTORY_SMEM_PAGE_REUSE=1`);
+    // off, nothing.
+    let key = if options.smem_page_reuse {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"smem page reuse");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the four-dword loads (`VICTORY_SHADER_OPT=64`); off, nothing.
     let key = if options.wide_loads {
         let mut h = blake3::Hasher::new();
@@ -812,6 +822,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         halves_whole_wave_no_lds: false,
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
+        smem_page_reuse: crate::switch::on("VICTORY_SMEM_PAGE_REUSE"),
         metal_read_feedback: crate::metal::pages::read_feedback_on(),
         metal_bvh_read_feedback_only: crate::metal::pages::bvh_read_feedback_only(),
         wave32_mask_joins: crate::metal::on() && *WAVE32_MASK_JOINS.get_or_init(|| {

@@ -1009,6 +1009,12 @@ pub struct Options {
     /// where the next page is another copy's: 0. The shader cache keys on
     /// it. Mac.
     pub cross_page_reads: bool,
+    /// A scalar load from title memory reuses the page-table lookup of an
+    /// earlier scalar load in the same block when both addresses lie in the
+    /// same 64 KiB page, checked at run time (a wave-uniform branch skips
+    /// the walk); otherwise it looks the page up as before. The shader cache
+    /// keys on it. Mac (`VICTORY_SMEM_PAGE_REUSE=1`).
+    pub smem_page_reuse: bool,
     /// Native Metal reports and refreshes read-only title pages through a
     /// separate bitmap in the title-memory write-mark buffer.
     pub metal_read_feedback: bool,
@@ -1681,6 +1687,7 @@ fn emit_form_with(
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
             cross_page_reads: options.cross_page_reads,
+            smem_page_reuse: options.smem_page_reuse,
             metal_read_feedback: options.metal_read_feedback,
             metal_bvh_read_feedback_only: options.metal_bvh_read_feedback_only,
             wave32_mask_joins: options.wave32_mask_joins,

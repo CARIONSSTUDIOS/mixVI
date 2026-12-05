@@ -365,6 +365,10 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// mac: a read the staging buffer has no room for does not hold back the
+    /// reads behind it ([`skip_unstartable_on`],
+    /// `VICTORY_DSTORAGE_SKIP_UNSTARTABLE=1`).
+    skip_unstartable: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -410,6 +414,27 @@ fn order_on() -> bool {
         on
     })
 }
+
+/// mac: `VICTORY_DSTORAGE_SKIP_UNSTARTABLE=1` (off by default): when the
+/// next read of the chosen queue does not fit the staging buffer, start the
+/// next queue's read that does rather than leave every worker waiting, and
+/// refuse only when none fits.
+fn skip_unstartable_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DSTORAGE_SKIP_UNSTARTABLE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "VICTORY_DSTORAGE_SKIP_UNSTARTABLE=1: a read the staging buffer has no room for no longer holds back the reads behind it"
+            );
+        }
+        on
+    })
+}
+
+/// [`skip_unstartable_on`]: times a read is passed over before the reads
+/// behind it wait for it, so a big read cannot starve behind small ones.
+const SKIP_LIMIT: u32 = 8;
 
 /// Whether a queue created with `options` submits itself half full;
 /// `honoured`: [`options_on`].
@@ -480,6 +505,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
+                    skip_unstartable: skip_unstartable_on(),
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -610,16 +636,18 @@ impl Lanes {
             .filter(|(_, l)| l.class == class)
             .filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id)))
             .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let (&seq, &queued) = lane.reads.first_key_value()?;
-        let request = queued.request;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
+        let Some(id) = self.pick(id) else {
             self.starved = true;
             self.refused += 1;
             return None;
-        }
-        lane.reads.pop_first();
+        };
+        let lane = self.lanes.get_mut(&id)?;
+        // With `VICTORY_DSTORAGE_SKIP_UNSTARTABLE` the read started may be
+        // another lane's: its own class takes the credit.
+        let class = lane.class;
+        let (seq, queued) = lane.reads.pop_first()?;
+        let request = queued.request;
+        let staging = staging_bytes(&request);
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -635,6 +663,52 @@ impl Lanes {
             #[cfg(feature = "diagnostics")]
             timing: queued.timing,
         })
+    }
+
+    /// mac: the lane whose next read to start: `preferred`'s when it fits the
+    /// staging buffer, else (with `VICTORY_DSTORAGE_SKIP_UNSTARTABLE`) the
+    /// first lane of the others in preference order (class virtual time,
+    /// then lane clock) whose read fits. A read passed over [`SKIP_LIMIT`]
+    /// times is no longer passed over (`None`: the others wait for it), so
+    /// a big read cannot starve behind the small ones.
+    fn pick(&mut self, preferred: u64) -> Option<u64> {
+        let (staged, limit) = (self.staged, self.staging);
+        let fits = |staging: u64| staged == 0 || staged + staging <= limit;
+        let head = self.lanes.get(&preferred)?.reads.values().next()?;
+        if fits(staging_bytes(&head.request)) {
+            return Some(preferred);
+        }
+        if !self.skip_unstartable {
+            return None;
+        }
+        let mut order: Vec<(u64, usize, u64, u64, u64)> = self
+            .lanes
+            .iter()
+            .filter(|(_, l)| !l.reads.is_empty())
+            .filter_map(|(&id, l)| {
+                let seq = *l.reads.keys().next()?;
+                Some((self.clock[l.class], l.class, l.clock, seq, id))
+            })
+            .collect();
+        order.sort_unstable();
+        let mut start = None;
+        for (index, &(_, _, _, _, id)) in order.iter().enumerate() {
+            let queued = self.lanes.get(&id)?.reads.values().next()?;
+            if fits(staging_bytes(&queued.request)) {
+                start = Some((index, id));
+                break;
+            }
+            if queued.skipped >= SKIP_LIMIT {
+                return None;
+            }
+        }
+        let (index, start) = start?;
+        // The reads passed over were all left out for one that fits.
+        for &(_, _, _, _, id) in &order[..index] {
+            let queued = self.lanes.get_mut(&id)?.reads.values_mut().next()?;
+            queued.skipped += 1;
+        }
+        Some(start)
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
@@ -885,6 +959,10 @@ enum Command {
 #[derive(Clone, Copy)]
 struct QueuedRead {
     request: Request,
+    /// mac: times another read started in its place
+    /// ([`skip_unstartable_on`]); past [`SKIP_LIMIT`] it is no longer
+    /// passed over.
+    skipped: u32,
     #[cfg(feature = "diagnostics")]
     timing: Option<request_trace::Timing>,
 }
@@ -893,6 +971,7 @@ impl QueuedRead {
     fn new(request: Request) -> Self {
         Self {
             request,
+            skipped: 0,
             #[cfg(feature = "diagnostics")]
             timing: request_trace::Timing::read(&request),
         }
@@ -1689,6 +1768,7 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
+            skip_unstartable: false,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -1753,6 +1833,58 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    /// Staging mostly held by a running read, a read behind it that does not
+    /// fit, and `small` reads in another queue that do: what
+    /// `VICTORY_DSTORAGE_SKIP_UNSTARTABLE=1` changes.
+    fn skip_setup(skip: bool, small: usize) -> (Lanes, Job) {
+        let mut l = lanes(100);
+        l.skip_unstartable = skip;
+        for id in 0..3 {
+            l.lanes.insert(id, Lane::new(0, 64));
+        }
+        read(&mut l, 2, ZLIB, 60); // runs, holding 60 of the 100 bytes
+        l.submit(2);
+        let running = l.start().unwrap();
+        read(&mut l, 0, ZLIB, 60); // first in its class: 60 + 60 > 100
+        l.submit(0);
+        for _ in 0..small {
+            read(&mut l, 1, ZLIB, 10);
+        }
+        l.submit(1);
+        (l, running)
+    }
+
+    #[test]
+    fn a_read_that_does_not_fit_steps_aside_for_one_that_does() {
+        let (mut l, _running) = skip_setup(true, 1);
+        let job = l.start().unwrap(); // lane 0's 60-byte read came first
+        assert_eq!((job.lane, job.staging), (1, 10));
+        assert_eq!(l.lanes[&0].reads.len(), 1, "the big read still waits");
+        assert_eq!((l.refused, l.starved), (0, false), "something started");
+    }
+
+    #[test]
+    fn a_read_passed_over_eight_times_holds_the_staging_buffer() {
+        let (mut l, running) = skip_setup(true, SKIP_LIMIT as usize + 1);
+        for _ in 0..SKIP_LIMIT {
+            let job = l.start().unwrap();
+            assert_eq!(job.lane, 1);
+            l.finish(&job, Ok(()));
+        }
+        assert!(l.start().is_none(), "no more stepping aside");
+        assert_eq!((l.refused, l.starved), (1, true));
+        l.finish(&running, Ok(()));
+        let job = l.start().unwrap();
+        assert_eq!((job.lane, job.staging), (0, 60));
+    }
+
+    #[test]
+    fn without_the_switch_a_read_that_does_not_fit_holds_the_staging_buffer() {
+        let (mut l, _running) = skip_setup(false, 1);
+        assert!(l.start().is_none());
+        assert_eq!((l.refused, l.starved), (1, true));
     }
 
     #[test]

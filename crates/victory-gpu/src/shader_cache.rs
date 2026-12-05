@@ -644,10 +644,10 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
-    let key = if options.pppc_scalar_origins {
+    let key = if options.no_scalar_origins {
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"pppc scalar origins");
+        h.update(b"no scalar origins");
         *h.finalize().as_bytes()
     } else {
         key
@@ -834,7 +834,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         gather_store_trace: None,
         phone_emissive_probe: victory_shader::emit::PhoneEmissiveProbe::Off,
         pppc_wave64: false,
-        pppc_scalar_origins: false,
+        no_scalar_origins: !crate::mac_switches::scalar_origins(),
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
         frame_seconds_at: None,
         // Only for the BVH builder's pipelines, which ask for it
@@ -892,21 +892,6 @@ pub(crate) fn phone_emissive_probe_for(hash: &str) -> victory_shader::emit::Phon
     probe
 }
 
-/// Whether `hash` (the first 16 hex chars of the container's BLAKE3) is in the
-/// tiled sun-shadow PPPC set that `VICTORY_METAL_PPPC_SCALAR_ORIGINS=1` enables
-/// scalar-origin skip opening for.
-fn pppc_scalar_origins_hash(hash: &str) -> bool {
-    matches!(
-        hash,
-        crate::pipeline::metal::PPPC_CHECKERBOARD
-            | "56f3bf2d9388e5a7"
-            | "ce79e9eba7ae0348"
-            | "466ec41d3f9d24c0"
-            | "f133e35efed2a48a"
-            | "fa0bd10a35bfef3c"
-    )
-}
-
 /// [`host_shader`] made from `options` instead of this run's (cached under
 /// their own key): the BVH builder's own forms (`crate::pipeline::builder`).
 pub(crate) fn host_shader_with(
@@ -915,7 +900,6 @@ pub(crate) fn host_shader_with(
 ) -> (Result<HostShader, String>, bool) {
     static SHADOW_LOCKSTEP: OnceLock<bool> = OnceLock::new();
     static PPPC_WAVE64: OnceLock<bool> = OnceLock::new();
-    static PPPC_SCALAR_ORIGINS: OnceLock<bool> = OnceLock::new();
     let mut options = options;
     if phone_emissive_probe() != victory_shader::emit::PhoneEmissiveProbe::Off {
         let probe = phone_emissive_probe_for(&blake3::hash(container).to_hex()[..16]);
@@ -934,15 +918,6 @@ pub(crate) fn host_shader_with(
         && &blake3::hash(container).to_hex()[..16] == crate::pipeline::metal::PPPC_CHECKERBOARD
     {
         options.pppc_wave64 = true;
-    }
-    if crate::metal::on()
-        && *PPPC_SCALAR_ORIGINS.get_or_init(|| crate::switch::on("VICTORY_METAL_PPPC_SCALAR_ORIGINS"))
-    {
-        let hash = blake3::hash(container).to_hex();
-        options.pppc_scalar_origins = pppc_scalar_origins_hash(&hash[..16]);
-        if options.pppc_scalar_origins {
-            tracing::debug!(hash = &hash[..16], "metal PPPC scalar origins enabled");
-        }
     }
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
@@ -1938,21 +1913,5 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 1));
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], None, 0));
-    }
-
-    #[test]
-    fn pppc_scalar_origins_covers_all_four_half_local_sun_mask_variants() {
-        for hash in [
-            crate::pipeline::metal::PPPC_CHECKERBOARD,
-            "ce79e9eba7ae0348",
-            "f133e35efed2a48a",
-            "fa0bd10a35bfef3c",
-            "56f3bf2d9388e5a7",
-            "466ec41d3f9d24c0",
-        ] {
-            assert!(pppc_scalar_origins_hash(hash), "missing {hash}");
-        }
-        assert!(!pppc_scalar_origins_hash("191ecaed66eea3b1"));
-        assert!(!pppc_scalar_origins_hash("be6ce5d849d51127"));
     }
 }

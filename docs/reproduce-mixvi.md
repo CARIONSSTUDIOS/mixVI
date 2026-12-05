@@ -115,7 +115,9 @@ Use the extended profile and route above. For turns and short movement holds dur
 
 Follow the guard from the cell through the dayroom. Give the guard room to pass at A106 and follow through the open gate. At A107, turn into the open side door on the left and let the prison office conversation run. Confirm the outdoor flashback on screen. Continue toward the teller only while the Metal log is free of out-of-memory errors.
 
-With the same Series S profile and an 11,100 MiB soft residency target, the M4 replay reached the outdoor flashback and stopped at its first Metal out-of-memory error around +578 s. The last complete sample reported 12,320 MiB of sampled device allocation against a 12,124 MiB recommended working set and 0.62 FPS. Its longest gameplay gap was 3,271 ms. The teller scene still needs verification.
+With the same Series S profile and an 11,100 MiB soft residency target, the M4 replay reached the outdoor flashback and stopped at its first Metal out-of-memory error around +578 s. The last complete sample reported 12,320 MiB of sampled device allocation against a 12,124 MiB recommended working set and 0.62 FPS. Its longest gameplay gap was 3,271 ms.
+
+A repeat with a 10,600 MiB soft target reached the teller's aim tutorial before its first Metal out-of-memory error. Hold `Z` for the stand-in pad's left trigger and use `J` or `L` in short pulses to turn while aiming. The trial reached the second aim prompt, then fell to 0.68 FPS and sampled 13,139 MiB of Metal allocation. The soft target remains a test override. Record how far the replay advances before comparing the two memory peaks.
 
 ## Check and report the result
 

@@ -161,6 +161,32 @@ Replay `vimac-rebuilt-memory-bank-compact-srv-motion-20261205-035635` averaged 1
 
 A follow-up with the same settings and `VICTORY_METAL_LOW_MIP_POOL=1` finished 800 seconds at prison gate A106 with zero Metal command errors. It peaked at 11,748 MiB and had a 985 ms longest gameplay gap. Diner and prison-cut FPS were 5.11 and 6.90, with missing body parts visible at the prison gate. Keep the separate low-mip heaps disabled for the repeat. This run ended before the flashback, so its peak describes the opening and prison route only.
 
+### GPU wired-memory limit and the flashback
+
+Each bank replay with the default macOS GPU limit stopped at its first Metal out-of-memory error as the outdoor flashback loaded. At the failure, the bridge logged `device 12.0 GiB allocated of 11.8 GiB working set`. Under `VICTORY_METAL_TRACE_SPAN_CREATIONS=1`, 99% or more of owned Metal span bytes lie over pages whose wraps are still named (`owned_span_named_wrap_mib`). Metal counts those pages twice, about 1.1–1.9 GiB on this route. Only about 85 MiB of spans come from runs crossing a 32 MiB physical section (`section_boundary_only_span_mib`), so larger sections do not remove them.
+
+The same 800-second replay was repeated with only the GPU limit raised, using `sudo sysctl iogpu.wired_limit_mb=13824`. The setting resets at reboot, and `sudo sysctl iogpu.wired_limit_mb=0` restores the default. Both runs used the 11,100 MiB soft target, compact buffer SRVs, single-pass buffer metadata and warm caches:
+
+| M4, 16 GB | Default limit | 13,824 MiB limit |
+| --- | ---: | ---: |
+| First Metal OOM | +424 s, flashback entry | none in 800 s |
+| Peak sampled Metal allocation | 12,284 MiB | 13,223 MiB |
+| Longest gap after +70 s | 2,194 ms | 988 ms |
+| Gaps of at least 999 ms | 4 | 0 |
+| System swap, start to peak | 2,050 to 3,993 MiB | 1,880 to 3,314 MiB |
+| Late prison FPS | 12.38 | 12.88 |
+| Flashback FPS | 5.27 before the OOM | 5.62 while loading, 10.52 after |
+
+The raised-limit run passed the prison office and reached a later boat flashback. The HUD reported about 15.5 GB of app memory. Faces in the office still showed stepped banding at the edges and overexposure. The default-limit failure remains open until span memory stops being counted twice. Use the raised limit only for comparison runs, and record it.
+
+### GPU time per pipeline
+
+Instruments does not attach its Metal layer to the x86-64 Wine process under Rosetta 2, so `tools/macos/profile/` records no title GPU work on this host. Set `VICTORY_METAL_PASS_TIMING=1` and `VICTORY_METAL_PROFILE_LABELS=1`. Every five seconds, the bridge prints `pass time/frame` and the top pipelines by GPU time. The `metal pipeline identity` lines map compute ids to shader hashes. In the opening replay, the totals were 48 ms per frame in the diner and 63–66 ms in the prison, matching `gpu_ms`. The costliest compute shader, `6d7fe7745ab9c6d8`, took up to 6.9 ms per frame. The 15 costliest pipelines covered only about 25 ms, so GPU time is spread over many passes. The opening averaged about 1,700 dispatches and 554 compute memory barriers per frame.
+
+### Restart from the opening
+
+The title autosaves during replays, so a later launch resumes mid-story. Before an opening comparison, rename the play prefix's save folder, `drive_c/users/crossover/AppData/Local/victory/data/<title id>/saves`, to a unique name. Keep the renamed copies.
+
 ## Check and report the result
 
 - Record the commit from `git rev-parse HEAD` and whether the source contains local edits. Include the Mac chip, unified memory, macOS build, Toolkit version, title build, game drive, cache warm state and any launcher overrides.

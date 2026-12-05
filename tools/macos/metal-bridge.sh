@@ -3272,51 +3272,71 @@ static NTSTATUS present(void *p)
     return 0;
 }
 
+// Wine implements MEM_WRITE_WATCH by keeping untouched pages at Mach
+// VM_PROT_READ while VirtualQuery reports PAGE_READWRITE (and
+// VirtualProtect(PAGE_READWRITE) leaves VPROT_WRITEWATCH pages VM_PROT_READ).
+// On Apple Silicon, newBufferWithBytesNoCopy maps VM_PROT_READ pages read-only
+// in the GPU MMU, so a GPU write there faults. Lift any writable-max read-only
+// Mach subregions before wrapping so every page receives a read-write GPU
+// mapping. Returns how many subregions it lifted.
+static int lift_readonly(u64 va, u64 len)
+{
+    int lifted = 0;
+    mach_vm_address_t cur = (mach_vm_address_t)va;
+    mach_vm_address_t end = cur + (mach_vm_address_t)len;
+    natural_t depth = 0;
+    while (cur < end) {
+        mach_vm_address_t reg_addr = cur;
+        mach_vm_size_t reg_size = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &reg_addr, &reg_size, &depth,
+                                                  (vm_region_recurse_info_t)&info, &count);
+        if (kr != KERN_SUCCESS || reg_size == 0) break;
+        if (info.is_submap) {
+            depth++;
+            continue;
+        }
+        if (reg_addr >= end) break;
+        mach_vm_address_t seg_start = reg_addr > cur ? reg_addr : cur;
+        mach_vm_address_t seg_end = reg_addr + reg_size;
+        if (seg_end > end) seg_end = end;
+        if (seg_end <= cur) break;
+        if ((info.protection & VM_PROT_READ) && !(info.protection & VM_PROT_WRITE)
+            && (info.max_protection & VM_PROT_WRITE)) {
+            if (mach_vm_protect(mach_task_self(), seg_start, seg_end - seg_start, FALSE,
+                                info.protection | VM_PROT_WRITE) == KERN_SUCCESS)
+                lifted++;
+        }
+        cur = seg_end;
+        depth = 0;
+    }
+    return lifted;
+}
+
 // 4: wraps PE memory [va, va + len) as a shared, untracked Metal buffer with
 // no copy, and makes it resident. Both ends must be page-aligned.
 struct wrap_args { u64 va, len, ok, handle, gpu; };
+enum { WRAP_RETRIES = 2 };
 static NTSTATUS wrap(void *p)
 {
     struct wrap_args *a = p;
     @autoreleasepool {
-        // Wine implements MEM_WRITE_WATCH by keeping untouched pages at Mach
-        // VM_PROT_READ while VirtualQuery reports PAGE_READWRITE (and
-        // VirtualProtect(PAGE_READWRITE) leaves VPROT_WRITEWATCH pages
-        // VM_PROT_READ). On Apple Silicon, newBufferWithBytesNoCopy maps
-        // VM_PROT_READ pages read-only in the GPU MMU, so a GPU write there
-        // faults. Lift any writable-max read-only Mach subregions before
-        // wrapping so every page receives a read-write GPU mapping.
-        mach_vm_address_t cur = (mach_vm_address_t)a->va;
-        mach_vm_address_t end = cur + (mach_vm_address_t)a->len;
-        natural_t depth = 0;
-        while (cur < end) {
-            mach_vm_address_t reg_addr = cur;
-            mach_vm_size_t reg_size = 0;
-            vm_region_submap_info_data_64_t info;
-            mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
-            kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &reg_addr, &reg_size, &depth,
-                                                      (vm_region_recurse_info_t)&info, &count);
-            if (kr != KERN_SUCCESS || reg_size == 0) break;
-            if (info.is_submap) {
-                depth++;
-                continue;
-            }
-            if (reg_addr >= end) break;
-            mach_vm_address_t seg_start = reg_addr > cur ? reg_addr : cur;
-            mach_vm_address_t seg_end = reg_addr + reg_size;
-            if (seg_end > end) seg_end = end;
-            if (seg_end <= cur) break;
-            if ((info.protection & VM_PROT_READ) && !(info.protection & VM_PROT_WRITE)
-                && (info.max_protection & VM_PROT_WRITE)) {
-                mach_vm_protect(mach_task_self(), seg_start, seg_end - seg_start, FALSE,
-                                info.protection | VM_PROT_WRITE);
-            }
-            cur = seg_end;
-            depth = 0;
-        }
+        // Wine's write watch can set pages read-only again on another
+        // thread between the lift and the wrap, and newBufferWithBytesNoCopy
+        // then refuses the range; lift again and retry.
+        lift_readonly(a->va, a->len);
         id<MTLBuffer> b = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)a->va length:a->len
                                                     options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
                                                 deallocator:nil];
+        for (int k = 1; !b && k <= WRAP_RETRIES; k++) {
+            int lifted = lift_readonly(a->va, a->len);
+            b = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)a->va length:a->len
+                                         options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
+                                     deallocator:nil];
+            fprintf(stderr, "victory_metal: wrap retry %d of %d (%d read-only subregions lifted again): %s\n",
+                    k, WRAP_RETRIES, lifted, b ? "made" : "still refused");
+        }
         if (!b) {
             static _Atomic u64 refused;
             if (atomic_fetch_add(&refused, 1) < 4) {

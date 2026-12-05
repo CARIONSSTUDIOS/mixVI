@@ -1709,6 +1709,8 @@ static NTSTATUS present(void *p)
                 [blit endEncoding];
             }
         }
+        // `a` is the caller's stack struct: copy what the handler needs.
+        u64 shot_frame = a->frame;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
@@ -1716,7 +1718,7 @@ static NTSTATUS present(void *p)
                     fprintf(stderr, "victory_metal: present command buffer failed: code %ld, %s\n",
                             (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
             } else if (shot_buffer && done.status == MTLCommandBufferStatusCompleted) {
-                save_shot(shot, a->frame, target.width, target.height, shot_buffer.contents, shot_pitch);
+                save_shot(shot, shot_frame, target.width, target.height, shot_buffer.contents, shot_pitch);
             }
             if (headless()) dispatch_semaphore_signal(in_flight);
         }];

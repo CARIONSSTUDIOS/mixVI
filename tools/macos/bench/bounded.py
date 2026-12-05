@@ -78,6 +78,15 @@ def main(argv):
     if not command:
         parser.error("no command")
 
+    # The game runs in its own session, so a terminal's Ctrl-C reaches only
+    # this script: turn every stop signal into an exception, so the `finally`
+    # below ends the game's group instead of leaving it outside the lock.
+    def stopped(signum, frame):
+        raise KeyboardInterrupt(signum)
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stopped)
+
     started = time.monotonic()
     child = subprocess.Popen(
         command,
@@ -121,6 +130,13 @@ def main(argv):
             except subprocess.TimeoutExpired:
                 status = None
         status_text = "killed" if status is None else f"bounded:{status}"
+    finally:
+        if child.poll() is None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait()
     stop.set()
     elapsed = time.monotonic() - started
     summary = f"elapsed={elapsed:.1f} status={status_text} bounded={int(bounded)}"

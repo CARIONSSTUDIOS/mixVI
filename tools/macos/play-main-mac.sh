@@ -110,6 +110,23 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
     exit 1
   fi
   d VICTORY_METAL_CACHE "$HOME/Library/Caches/MIXVI/Radicle"
+  # Finished DirectStorage reads kept on the internal SSD and served from
+  # there the next time (from larp; docs/reproduce-mixvi.md): 96% of a
+  # replayed route's requests, the read stage 8.47 -> 0.25 busy-s per s
+  # (16 GB M4, 6 December). Only with room for it: 24 GB free, or a store
+  # already made. VICTORY_DSTORAGE_STORE= turns it off.
+  dstorage_store="$HOME/Library/Caches/MIXVI/dstorage-store"
+  free_kb="$(df -k "$HOME" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+  if [ -d "$dstorage_store" ] || [ "${free_kb:-0}" -ge 25165824 ]; then
+    d VICTORY_DSTORAGE_STORE "Z:$(printf '%s' "$dstorage_store" | sed 's,/,\\,g')"
+  fi
+  # larp's code patches, when a table was written from a larp source with
+  # tools/macos/larp-code-patches.py (it holds the title's code, so it stays
+  # outside the repository).
+  code_patches="$HOME/Library/Caches/MIXVI/larp/code-patches.txt"
+  if [ -f "$code_patches" ]; then
+    d VICTORY_CODE_PATCHES "Z:$(printf '%s' "$code_patches" | sed 's,/,\\,g')"
+  fi
   # Preserve full resolution for textures the frame actually samples; limit
   # speculative copies to make room for sampled textures and smaller mips.
   mac_memory_bytes="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"

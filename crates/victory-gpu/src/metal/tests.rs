@@ -31,11 +31,15 @@ impl Memory {
         Memory { at: at.cast(), len }
     }
 
+    // The pages are the GPU's: its writes and the test's reads never
+    // overlap in time, so one shape serves both.
+    #[allow(clippy::mut_from_ref)]
     fn bytes(&self) -> &mut [u8] {
         // SAFETY: our committed pages; tests read them only when the GPU is done.
         unsafe { std::slice::from_raw_parts_mut(self.at, self.len) }
     }
 
+    #[allow(clippy::mut_from_ref)]
     fn words(&self) -> &mut [u32] {
         // SAFETY: as `bytes`; the allocation is page-aligned.
         unsafe { std::slice::from_raw_parts_mut(self.at.cast(), self.len / 4) }
@@ -292,7 +296,7 @@ fn wave32_shadow_neighbor_reads_on_metal() {
         let serial = m.submit(&mut s).expect("submit");
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
         assert_eq!(m.errors(), 0);
-        for (lane, values) in data.words()[..64].chunks_exact(2).enumerate() {
+        for (lane, values) in data.words()[..64].as_chunks::<2>().0.iter().enumerate() {
             let lane = lane as u32;
             let nearest = match lane {
                 0..8 => 0x3008 + lane,
@@ -300,7 +304,7 @@ fn wave32_shadow_neighbor_reads_on_metal() {
                 _ => 0xbeef0000 + lane,
             };
             let opposite = if lane < 16 { 0x3010 + lane } else { 0xcafe0000 + lane };
-            assert_eq!(values, [nearest, opposite], "lockstep={wave32_lockstep} lane={lane}");
+            assert_eq!(*values, [nearest, opposite], "lockstep={wave32_lockstep} lane={lane}");
         }
         m.release(pipeline.handle);
     }
@@ -419,14 +423,14 @@ fn wave64_checkerboard_depth_extrema_reach_both_halves() {
     let serial = m.submit(&mut stream).expect("submit");
     assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
     assert_eq!(m.errors(), 0);
-    for (lane, pair) in data.words()[..256].chunks_exact(2).enumerate() {
+    for (lane, pair) in data.words()[..256].as_chunks::<2>().0.iter().enumerate() {
         let wave = (lane & !63) as f32;
         let expected = if lane % 2 == 1 {
             [(wave + 1.0).to_bits(), (wave + 63.0).to_bits()]
         } else {
             [0xdeadbeef; 2]
         };
-        assert_eq!(pair, expected, "flat thread {lane}");
+        assert_eq!(*pair, expected, "flat thread {lane}");
     }
     m.release(pipeline.handle);
     for h in [wh.handle, wd.handle] {
@@ -1529,8 +1533,8 @@ fn the_ambient_estimate_lights_an_image_through_its_metal_passes() {
     let lit = 0x001c_0000u32; // R11G11B10 of (0, 0.5, 0)
     let mut s = Stream::default();
     let mut keep = Vec::new();
-    let radiance = ambient_texture(&m, RG11B10_FLOAT, size, 1 | 0x10, &vec![lit; 64 * 36], &mut s, &mut keep);
-    let light = ambient_texture(&m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
+    let radiance = ambient_texture(m, RG11B10_FLOAT, size, 1 | 0x10, &vec![lit; 64 * 36], &mut s, &mut keep);
+    let light = ambient_texture(m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
     // The keep, the mean, then the raise with no depth: the slow mean alone.
     let bytes = ambient_constants(size, true);
     s.ambient(0, 0, radiance.handle, 0, [set::CX / 8, set::CY / 4, 1], &bytes);
@@ -1574,8 +1578,8 @@ fn the_ambient_estimate_keeps_a_nan_texel_out_of_its_light_on_metal() {
     texels[77] = 0x003e_0000; // green +inf
     let mut s = Stream::default();
     let mut keep = Vec::new();
-    let radiance = ambient_texture(&m, RG11B10_FLOAT, size, 1 | 0x10, &texels, &mut s, &mut keep);
-    let light = ambient_texture(&m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
+    let radiance = ambient_texture(m, RG11B10_FLOAT, size, 1 | 0x10, &texels, &mut s, &mut keep);
+    let light = ambient_texture(m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
     let bytes = ambient_constants(size, true);
     s.ambient(0, 0, radiance.handle, 0, [set::CX / 8, set::CY / 4, 1], &bytes);
     s.ambient(1, 0, 0, 0, [1, 1, 1], &bytes);
@@ -1619,14 +1623,14 @@ fn the_ambient_estimate_reads_the_depth_image_on_metal() {
     let lit = 0x001c_0000u32; // R11G11B10 of (0, 0.5, 0)
     let mut s = Stream::default();
     let mut keep = Vec::new();
-    let radiance = ambient_texture(&m, RG11B10_FLOAT, size, 1 | 0x10, &vec![lit; 64 * 36], &mut s, &mut keep);
-    let flat = ambient_texture(&m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
-    let shaded = ambient_texture(&m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
+    let radiance = ambient_texture(m, RG11B10_FLOAT, size, 1 | 0x10, &vec![lit; 64 * 36], &mut s, &mut keep);
+    let flat = ambient_texture(m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
+    let shaded = ambient_texture(m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
     // A depth image of the light's size, half way to the near plane, with a
     // step much nearer down its middle: a corner where less light reaches.
     let (near, far) = (0.5f32.to_bits(), 0.02f32.to_bits());
     let wall: Vec<u32> = (0..64 * 36).map(|i| if i % 64 < 32 { near } else { far }).collect();
-    let depth = ambient_texture(&m, DEPTH32_FLOAT_STENCIL8, size, 1 | 0x10 | 4, &wall, &mut s, &mut keep);
+    let depth = ambient_texture(m, DEPTH32_FLOAT_STENCIL8, size, 1 | 0x10 | 4, &wall, &mut s, &mut keep);
     let flat_bytes = ambient_constants(size, true);
     s.ambient(0, 0, radiance.handle, 0, [set::CX / 8, set::CY / 4, 1], &flat_bytes);
     s.ambient(1, 0, 0, 0, [1, 1, 1], &flat_bytes);

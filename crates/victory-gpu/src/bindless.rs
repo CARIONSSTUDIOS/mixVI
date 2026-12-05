@@ -20,6 +20,12 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::shadow::Shadow;
 
+/// A staged texture and the host texture it fills.
+type StagedTexture = (Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>);
+
+/// A write's shadow, its offset and its length.
+type WriteSpan = (Arc<Shadow>, usize, usize);
+
 /// What a title heap slot views that title memory feeds.
 #[derive(Clone)]
 pub(crate) enum Seen {
@@ -870,7 +876,7 @@ fn left_kind(view: &View) -> (usize, u64, u64) {
 fn walk_heap_textures(
     heaps: &[Arc<Viewed>],
     staged: &mut std::collections::HashSet<*const crate::texture::Staging>,
-    work: &mut Vec<(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)>,
+    work: &mut Vec<StagedTexture>,
 ) {
     // (No clock read without the switch.)
     let walking = (crate::prep_cut::gather() != crate::prep_cut::Mode::Off).then(std::time::Instant::now);
@@ -937,7 +943,7 @@ static RECENT: Mutex<Vec<Recent>> = Mutex::new(Vec::new());
 fn reuse_heap_textures(
     heaps: &[Arc<Viewed>],
     staged: &mut std::collections::HashSet<*const crate::texture::Staging>,
-    work: &mut Vec<(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)>,
+    work: &mut Vec<StagedTexture>,
 ) {
     let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
     // Heaps gone, and a bound on what is kept.
@@ -1020,8 +1026,8 @@ fn reuse_heap_textures(
 /// [`Uploads::land_late`]).
 pub(crate) fn uploads_after(
     heaps: &[Arc<Viewed>],
-    textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
-    before: &mut dyn FnMut(&[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)]) -> Reads,
+    textures: &[StagedTexture],
+    before: &mut dyn FnMut(&[StagedTexture]) -> Reads,
 ) -> Option<Uploads> {
     // mac: two, used in turn with flights' `alias`, else the first only: a
     // submission prepared while the one before still runs takes the list
@@ -1051,7 +1057,7 @@ pub(crate) fn uploads_after(
     // memory, detiling and making staging buffers took half the submitting
     // thread in a new shot, and title threads setting views waited on the
     // lock meanwhile (run evict5).
-    let mut work: Vec<(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)> = Vec::new();
+    let mut work: Vec<StagedTexture> = Vec::new();
     let mut staged = std::collections::HashSet::new();
     for (staging, copy) in textures {
         // A host copy wrote it in a submission made before this one (it
@@ -1104,7 +1110,7 @@ pub(crate) fn uploads_after(
     crate::nmt_tex::since(crate::nmt_tex::C::GatherNs, gathering);
     // (E2c: the state each texture read beside it was in, for after.)
     let mut now_states = Vec::new();
-    let later = |item: (Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>), late: &mut Late| {
+    let later = |item: StagedTexture, late: &mut Late| {
         let (first, back) = crate::texture::upload_later(list, &item.1);
         if let Some(first) = first {
             // SAFETY: an open list; the barrier names a live texture.
@@ -1264,7 +1270,7 @@ pub(crate) fn uploads_after(
 #[cfg(test)]
 pub(crate) fn uploads(
     heaps: &[Arc<Viewed>],
-    textures: &[(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)],
+    textures: &[StagedTexture],
 ) -> Option<Uploads> {
     uploads_after(heaps, textures, &mut |_| Reads::Now)
 }
@@ -1292,7 +1298,7 @@ pub(crate) enum Reads {
 /// submission left is finished, and the barriers that leave them readable.
 #[derive(Default)]
 struct Late {
-    work: Vec<(Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>)>,
+    work: Vec<StagedTexture>,
     back: Vec<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER>,
     /// mac (E2c, `uploads2`): the check's other textures, looked at again
     /// after the finish; the count of texture-page marks at the check
@@ -1306,7 +1312,7 @@ struct Late {
 /// the one left, and the state it was in before the submission's preludes
 /// (what the upload list, run first, finds it in on the GPU).
 struct Again {
-    item: (Arc<crate::texture::Staging>, Arc<crate::resource::HostTexture>),
+    item: StagedTexture,
     state: u32,
     read: bool,
 }
@@ -1764,7 +1770,7 @@ pub(crate) fn widened_writes_into(viewed: &Viewed, out: &mut Vec<(Arc<Shadow>, u
 /// at all, or one made from those ranges alone. The same ranges (in another
 /// order where the census is in hash maps, whose order is none anyway).
 /// None without the switch.
-pub(crate) fn unordered_writes(viewed: &Viewed) -> Option<Arc<[(Arc<Shadow>, usize, usize)]>> {
+pub(crate) fn unordered_writes(viewed: &Viewed) -> Option<Arc<[WriteSpan]>> {
     let fast = viewed.fast.as_ref()?;
     if !crate::under_wine() {
         return Some(Arc::new([]));

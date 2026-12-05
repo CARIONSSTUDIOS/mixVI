@@ -9,6 +9,9 @@
 //! addresses are written into the commands when the stream is sealed, so
 //! the area may grow while recording.
 
+/// A resolved root's handle, its address, offset and size, and its byte.
+type Resolved = (Handle, u64, u64, u64, Option<u32>);
+
 /// Command kinds; tools/macos/metal-bridge.sh has the same.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
@@ -713,8 +716,8 @@ impl Stream {
             // root constant's offset).
             unsafe { bytes.as_ptr().cast::<u8>().add(unit * 16 + byte).cast::<u32>().read_unaligned() }
         };
-        let mut last_root: Option<(u64, (Handle, u64, u64, u64, Option<u32>))> = None;
-        let now: Vec<(Handle, u64, u64, u64, Option<u32>)> = self
+        let mut last_root: Option<(u64, Resolved)> = None;
+        let now: Vec<Resolved> = self
             .fixups
             .iter()
             .map(|f| {
@@ -841,6 +844,7 @@ mod tests {
         let (_, bytes) = s.resolved(|_, _, root| { assert!(root); (2, 0x20080, 0x80, 0, Some(9)) }).expect("patched");
         // SAFETY: the first unit's two dwords at bytes 0 and 4.
         let pair = unsafe { bytes.as_ptr().cast::<u32>().read_unaligned() };
+        // SAFETY: the second unit's dword, at byte 4 of the same bytes.
         let offset = unsafe { bytes.as_ptr().cast::<u32>().add(1).read_unaligned() };
         assert_eq!((pair, offset), (119, 0x80));
     }

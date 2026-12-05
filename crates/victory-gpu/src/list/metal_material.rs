@@ -278,7 +278,8 @@ impl Recording {
         let texture = heap.tex_at(index);
         let resource = texture.as_ref().map(|texture| texture.resource_id);
         let frame = crate::frame::current();
-        static SEEN: Mutex<(u64, BTreeSet<(u32, Option<u64>)>)> = Mutex::new((0, BTreeSet::new()));
+        type Seen = (u64, BTreeSet<(u32, Option<u64>)>);
+        static SEEN: Mutex<Seen> = Mutex::new((0, BTreeSet::new()));
         let mut seen = SEEN.lock().unwrap_or_else(|error| error.into_inner());
         if seen.0 != frame {
             seen.0 = frame;

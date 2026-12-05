@@ -682,6 +682,9 @@ pub(super) fn log(frames: f64) {
 #[cfg(test)]
 pub(super) use tests::{Shared, shared};
 
+/// A page table's reach, none once a table is not found.
+type PagePrograms = Option<Vec<std::sync::Arc<Vec<(usize, usize)>>>>;
+
 impl Host {
     /// The submission lock, once the submission left to the host GPU (if
     /// any) is finished: the holder prepares or submits with none running.
@@ -767,6 +770,8 @@ impl Host {
 
     /// Gives a prepared submission (`lists`, then the mark) to the host
     /// GPU and leaves it there. Under the submission lock, with none left.
+    // The submission's pieces are its caller's locals, passed as they are.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn leave(
         &self,
         submitted: &mut u64,
@@ -1376,7 +1381,7 @@ impl Host {
         };
         // mac (title-memory programs, 30 November): per page table their
         // reach (`crate::memory::reach`); `None` once a table is not found.
-        let mut programs: Option<Vec<std::sync::Arc<Vec<(usize, usize)>>>> = Some(Vec::new());
+        let mut programs: PagePrograms = Some(Vec::new());
         for l in title {
             let deferred = l.deferred();
             for viewed in &deferred.heap_writers {
@@ -1406,10 +1411,8 @@ impl Host {
                             _ => programs = None,
                         }
                     }
-                    Step::Heap(viewed) => {
-                        if !heaps.iter().any(|h| std::sync::Arc::ptr_eq(h, viewed)) {
-                            heaps.push(viewed.clone());
-                        }
+                    Step::Heap(viewed) if !heaps.iter().any(|h| std::sync::Arc::ptr_eq(h, viewed)) => {
+                        heaps.push(viewed.clone());
                     }
                     _ => {}
                 }

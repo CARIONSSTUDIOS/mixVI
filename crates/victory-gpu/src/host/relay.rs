@@ -55,6 +55,9 @@ pub(crate) mod uploads;
 pub(crate) use ahead::{FORCED as AHEAD_FORCED, counts as ahead_counts, reset as ahead_reset};
 pub(crate) use programs::join_most;
 
+/// A title-memory program's reach: spans of title memory.
+type Programs = Vec<Arc<Vec<(usize, usize)>>>;
+
 /// Whether the relay is on (`VICTORY_LANDER=2`, [`lander::mode`]).
 pub(crate) fn on() -> bool {
     lander::mode() == lander::Mode::Relay
@@ -103,7 +106,7 @@ pub(crate) struct Plan {
     /// (`crate::memory::reach`). Kept until the landing, which copies their
     /// marked pages back (the look does not read their bitmaps). `None`: a
     /// table not found, then every copy until the look, as before.
-    pub(crate) programs: Option<Vec<Arc<Vec<(usize, usize)>>>>,
+    pub(crate) programs: Option<Programs>,
     /// It may set marks in the shared written-pages bitmaps (taken whole
     /// by a look, `crate::shadow::take_marks`).
     pub(crate) marks: bool,
@@ -1316,7 +1319,7 @@ struct Planned {
     /// It may write every copy until its look.
     everywhere: bool,
     /// Its title-memory programs' reach ([`Plan::programs`]).
-    programs: Option<Vec<Arc<Vec<(usize, usize)>>>>,
+    programs: Option<Programs>,
     /// It may set marks.
     marks: bool,
     /// [`Plan::censuses`].

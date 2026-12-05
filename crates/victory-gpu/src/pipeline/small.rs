@@ -182,7 +182,7 @@ mod tests {
     #[test]
     fn the_small_mac_line_is_32_gb() {
         assert_eq!(SMALL_MAC, 32 << 30);
-        assert!(18 << 30 < SMALL_MAC);
-        assert!(!((32 << 30) < SMALL_MAC));
+        const _: () = assert!(18 << 30 < SMALL_MAC);
+        const _: () = assert!(!((32 << 30) < SMALL_MAC));
     }
 }

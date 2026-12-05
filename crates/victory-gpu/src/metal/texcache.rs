@@ -541,11 +541,11 @@ impl TexCache {
                 break;
             }
             let Some(entry) = idx.entries.get(&k) else { continue };
-            if std::fs::remove_file(&entry.path).is_ok() || !entry.path.exists() {
-                if let Some(removed) = idx.entries.remove(&k) {
-                    idx.total_bytes = idx.total_bytes.saturating_sub(removed.size);
-                    evicted += 1;
-                }
+            if (std::fs::remove_file(&entry.path).is_ok() || !entry.path.exists())
+                && let Some(removed) = idx.entries.remove(&k)
+            {
+                idx.total_bytes = idx.total_bytes.saturating_sub(removed.size);
+                evicted += 1;
             }
         }
         if evicted != 0 {
@@ -670,6 +670,8 @@ impl TexCache {
         self.write_cv.notify_one();
     }
 
+    // The job's fields, as the queue's other jobs take theirs.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn enqueue_verify(
         &self,
         tex: Weak<MetalTexture>,

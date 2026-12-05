@@ -23,6 +23,9 @@ use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::{HwStage, RootType};
 
+/// A made shader and its pixel-shader twin, or why it was not made.
+type Made = Result<(HostShader, Option<HostShader>), String>;
+
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -984,7 +987,7 @@ fn linked_key(
 struct TranslateLinked<F> {
     translate: F,
     ran: AtomicBool,
-    made: Mutex<Option<Result<(HostShader, Option<HostShader>), String>>>,
+    made: Mutex<Option<Made>>,
 }
 
 #[cfg(any(windows, test))]
@@ -1910,8 +1913,8 @@ mod tests {
             Ok((ms.clone(), Some(ps.clone())))
         };
         let key_a = linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 0);
-        assert_eq!(cached_linked(&cache, &key_a, translate).1, false);
-        assert_eq!(cached_linked(&cache, &key_a, translate).1, true);
+        assert!(!cached_linked(&cache, &key_a, translate).1);
+        assert!(cached_linked(&cache, &key_a, translate).1);
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 1));
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], None, 0));

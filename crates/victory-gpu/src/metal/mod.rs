@@ -485,7 +485,7 @@ impl Metal {
     pub(crate) fn texture_sized(&self, mut desc: TextureArgs) -> Option<(Object, u64)> {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Texture, &mut desc) };
-        (desc.ok != 0).then(|| (Object { handle: desc.handle, resource_id: desc.resource_id }, desc.bytes))
+        (desc.ok != 0).then_some((Object { handle: desc.handle, resource_id: desc.resource_id }, desc.bytes))
     }
 
     /// A view of a texture (another format, type, levels, slices or
@@ -502,6 +502,8 @@ impl Metal {
 
     /// A zero-copy 2D linear texture backed directly by wrapped buffer `buffer`
     /// at byte `offset` with `row_bytes` stride.
+    // Named as the texture's description names them, as the other Metal calls are.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn linear_texture(
         &self,
         buffer: Handle,

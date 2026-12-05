@@ -3092,6 +3092,8 @@ void main(uint3 g : SV_GroupID) {
         // how a caller with stale high halves reaches the function.
         let narrow: extern "system" fn(This, u32, u32) -> *mut u8 = allocate_upload;
         let dirty: extern "system" fn(This, u64, u64) -> *mut u8 =
+            // SAFETY: the two signatures differ only in how wide each
+            // argument is read, as above.
             unsafe { std::mem::transmute(narrow) };
         let q = dirty(list, 0xdead_0000_0000_0040, 0xbeef_0000_0000_0100);
         assert!(!q.is_null() && (q as usize).is_multiple_of(0x100));

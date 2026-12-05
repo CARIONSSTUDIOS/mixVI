@@ -31,6 +31,9 @@ use crate::metal::format::{self, mtl};
 use crate::metal::stream::GeometrySizes;
 use crate::metal::{DepthArgs, Handle, Program, RenderTargets, VertexInput, blend_word};
 
+/// A vertex input plan: the inputs, their stride and the attributes' offsets.
+type VertexPlan = (Vec<VertexInput>, u32, Vec<(u32, u32, u32)>);
+
 /// What a draw sets besides the pipeline: `MTLCullMode`, `MTLWinding`,
 /// `MTLTriangleFillMode`, depth bias, slope and clamp, `MTLDepthClipMode`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -268,7 +271,7 @@ fn prepare_shadow_variant(shader: &Shader, options: victory_shader::emit::Option
 /// `(slot, byte_offset, dxgi_format)` descriptors for rectangle expansion;
 /// `None` for one Metal's vertex fetch cannot read (a format, more than 16
 /// elements or slots past 15).
-fn vertex_inputs(inputs: &[D3D12_INPUT_ELEMENT_DESC]) -> Option<(Vec<VertexInput>, u32, Vec<(u32, u32, u32)>)> {
+fn vertex_inputs(inputs: &[D3D12_INPUT_ELEMENT_DESC]) -> Option<VertexPlan> {
     if inputs.len() > 16 {
         return None;
     }

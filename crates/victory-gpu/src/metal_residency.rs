@@ -498,7 +498,7 @@ pub(crate) fn taken(handles: &[Handle]) -> (u64, u64) {
 pub(crate) fn counts() -> (u64, u64, u64, u64) {
     (
         RESIDENT_BYTES.load(Ordering::Relaxed),
-        TAKEN.load(Ordering::Relaxed).then(|| OUT.load(Ordering::Relaxed)).unwrap_or(0),
+        if TAKEN.load(Ordering::Relaxed) { OUT.load(Ordering::Relaxed) } else { 0 },
         OUT_BYTES.load(Ordering::Relaxed),
         BACK_IN.load(Ordering::Relaxed),
     )

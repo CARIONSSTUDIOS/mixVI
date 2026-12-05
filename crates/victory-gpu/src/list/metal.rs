@@ -47,6 +47,16 @@ mod bvh;
 mod probe;
 pub(crate) use probe::gather_store_trace_origin;
 
+/// A render target or depth view: the attachment, its Metal texture, the
+/// view's size and level, and the title's format.
+type AttachmentView = (Attachment, Arc<MetalTexture>, (u32, u32), u32, u64);
+
+/// A colour attachment's Metal texture, level and format.
+type ColorMeta = (Attachment, Arc<MetalTexture>, u32, u64);
+
+/// The rectangle expansion a draw asks for, if it asks for one.
+type Expand = Option<(u32, u32, Option<(u64, bool, i32)>)>;
+
 /// Expanded vertex buffer for a rectangle-list draw with an input layout:
 /// filled at submission time via `crate::primitive::expand_rects` so updates
 /// written by the title between recording and submission are seen.
@@ -64,6 +74,7 @@ pub(crate) struct RectExpand {
 
 // SAFETY: `dst_ptr` points into the Metal shared buffer `handle`, owned here.
 unsafe impl Send for RectExpand {}
+// SAFETY: as for `Send`: it points into the Metal shared buffer `handle`, owned here.
 unsafe impl Sync for RectExpand {}
 
 impl Drop for RectExpand {
@@ -100,6 +111,7 @@ pub(crate) struct BufferUpload {
 
 // SAFETY: `dst_ptr` points into the Metal shared buffer `handle`, owned here.
 unsafe impl Send for BufferUpload {}
+// SAFETY: as for `Send`: it points into the Metal shared buffer `handle`, owned here.
 unsafe impl Sync for BufferUpload {}
 
 impl Drop for BufferUpload {
@@ -123,6 +135,7 @@ pub(crate) struct BufferDownload {
 
 // SAFETY: `src_ptr` points into the Metal shared buffer `handle`, owned here.
 unsafe impl Send for BufferDownload {}
+// SAFETY: as for `Send`: it points into the Metal shared buffer `handle`, owned here.
 unsafe impl Sync for BufferDownload {}
 
 impl Drop for BufferDownload {
@@ -222,7 +235,7 @@ impl Segment {
                 let idx_stride = if wide { 4 } else { 2 };
                 let mut raw_idx = vec![0u8; count.saturating_mul(idx_stride)];
                 if crate::host::read_into(idx_va as *const u8, &mut raw_idx) {
-                    let max_vtx = if r.stride > 0 { r.src_size / r.stride } else { 0 };
+                    let max_vtx = r.src_size.checked_div(r.stride).unwrap_or(0);
                     for i in 0..count {
                         let raw = if wide {
                             u32::from_le_bytes(raw_idx[i * 4..i * 4 + 4].try_into().unwrap()) as i64
@@ -571,10 +584,8 @@ impl Recording {
                 return Some(p);
             }
             if let Some(p) = caches.wrap_sets[set_idx][1].lookup(stamp, va, end_need) {
-                let e = caches.wrap_sets[set_idx][1];
-                caches.wrap_sets[set_idx][1] = caches.wrap_sets[set_idx][0];
-                caches.wrap_sets[set_idx][0] = e;
-                caches.wrap_mru = e;
+                caches.wrap_sets[set_idx].swap(0, 1);
+                caches.wrap_mru = caches.wrap_sets[set_idx][0];
                 return Some(p);
             }
         }
@@ -1047,17 +1058,16 @@ impl Recording {
                                     let byte = base + u.index as usize * 4;
                                     if u.dword == victory_shader::emit::ROOT_VIEW_OFFSET {
                                         arg_fixes.push(ArgFix::WrapOffset { byte, va: address });
-                                    } else if u.dword == victory_shader::emit::ROOT_SRV_VIEW
-                                        || u.dword == victory_shader::emit::ROOT_UAV_VIEW
+                                    } else if (u.dword == victory_shader::emit::ROOT_SRV_VIEW
+                                        || u.dword == victory_shader::emit::ROOT_UAV_VIEW)
+                                        && let Some(first) = self.view_twin().and_then(|tw| tw.pair_first())
                                     {
-                                        if let Some(first) = self.view_twin().and_then(|tw| tw.pair_first()) {
-                                            arg_fixes.push(ArgFix::PairIndex {
-                                                byte,
-                                                va: address,
-                                                first,
-                                                uav: u.dword == victory_shader::emit::ROOT_UAV_VIEW,
-                                            });
-                                        }
+                                        arg_fixes.push(ArgFix::PairIndex {
+                                            byte,
+                                            va: address,
+                                            first,
+                                            uav: u.dword == victory_shader::emit::ROOT_UAV_VIEW,
+                                        });
                                     }
                                 }
                             }
@@ -1400,7 +1410,7 @@ impl Recording {
             return true;
         }
         self.end_pass();
-        let mut color_meta: Vec<Option<(Attachment, Arc<MetalTexture>, u32, u64)>> = Vec::with_capacity(self.colors.len());
+        let mut color_meta: Vec<Option<ColorMeta>> = Vec::with_capacity(self.colors.len());
         let mut size = (0, 0);
         let mut layers = u32::MAX;
         let mut back_colors = Vec::new();
@@ -1562,7 +1572,7 @@ impl Recording {
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
     fn bind_draw_rects(
         &mut self,
-        expand: Option<(u32, u32, Option<(u64, bool, i32)>)>,
+        expand: Expand,
         mesh_group_word: Option<u32>,
     ) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
@@ -1574,8 +1584,8 @@ impl Recording {
             stages.resize_with(n_stages, || (RenderStage::Vertex, Vec::new(), Vec::new()));
         }
         let mut ok_stages = true;
-        for i in 0..n_stages {
-            let stage = match p.stages[i].1 {
+        for (i, stage_arg) in p.stages.iter().enumerate() {
+            let stage = match stage_arg.1 {
                 Visibility::Pixel => RenderStage::Fragment,
                 Visibility::Mesh => RenderStage::Mesh,
                 // The converter's geometry emulation runs the vertex
@@ -1934,12 +1944,12 @@ fn view_level_and_slice(words: &[u32; 7], depth: bool) -> (u32, u32) {
 /// texture has not (a pass with one faults the GPU).
 static OUT_OF_RANGE_VIEWS: AtomicU64 = AtomicU64::new(0);
 
-fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTexture>, (u32, u32), u32, u64)> {
+fn attachment(r: &RtvRecord, depth: bool) -> Option<AttachmentView> {
     let (_, words) = r.key();
     attachment_from(r.resource, words, depth)
 }
 
-fn attachment_from(resource: This, words: [u32; 7], depth: bool) -> Option<(Attachment, Arc<MetalTexture>, (u32, u32), u32, u64)> {
+fn attachment_from(resource: This, words: [u32; 7], depth: bool) -> Option<AttachmentView> {
     let t = crate::metal::texture::texture(resource)?;
     let (described, format) = (words[0] != 0, words[1]);
     // Probe level first so 3D depth-plane count uses that mip's depth.
@@ -3058,7 +3068,7 @@ extern "system" fn execute_indirect(this: This, signature: This, max: u32, recor
     });
 }
 
-/// Resolves and unordered clears: dropped for now, counted.
+// Resolves and unordered clears: dropped for now, counted.
 
 /// A copy location's Metal texture, with the level and slice of
 /// subresource `index` and the title's format; none for a stencil plane.
@@ -3911,6 +3921,17 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
+/// Slots past each table slot a draw reads whose deferred copies it makes
+/// too (`VICTORY_METAL_TABLE_REACH`, default 16; 0 or 1 makes only the slot
+/// itself): a shader indexes a table's texture array at offsets the host
+/// cannot see (`VICTORY_METAL_TEXTURE_CULL`).
+fn table_reach() -> u32 {
+    static REACH: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *REACH.get_or_init(|| {
+        std::env::var("VICTORY_METAL_TABLE_REACH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4234,20 +4255,9 @@ mod tests {
         assert_eq!(m.errors(), 0);
         // SAFETY: GPU finished; 16 dwords written.
         let words = unsafe { std::slice::from_raw_parts(buf.cpu as *const u32, 16) };
-        for i in 0..16 {
-            assert_eq!(words[i], if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
+        for (i, word) in words.iter().enumerate().take(16) {
+            assert_eq!(*word, if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
         }
         m.release(buf.handle);
     }
-}
-
-/// Slots past each table slot a draw reads whose deferred copies it makes
-/// too (`VICTORY_METAL_TABLE_REACH`, default 16; 0 or 1 makes only the slot
-/// itself): a shader indexes a table's texture array at offsets the host
-/// cannot see (`VICTORY_METAL_TEXTURE_CULL`).
-fn table_reach() -> u32 {
-    static REACH: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *REACH.get_or_init(|| {
-        std::env::var("VICTORY_METAL_TABLE_REACH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16)
-    })
 }

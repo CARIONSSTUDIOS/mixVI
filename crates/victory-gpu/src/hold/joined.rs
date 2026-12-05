@@ -35,6 +35,9 @@ use std::sync::OnceLock;
 
 use super::{Held, Item, Pumped, ValueWait, World};
 
+/// The lookahead into writes already submitted ahead on the same queue.
+type PendingLeaves<'a> = Option<&'a dyn Fn(&ValueWait) -> Option<Option<bool>>>;
+
 /// Whether the pump joins pieces across queues (`VICTORY_COALESCE_PIECES=1`;
 /// off unless set, read once).
 pub(crate) fn on() -> bool {
@@ -135,7 +138,7 @@ fn verdict<S>(
     waits: &[ValueWait],
     piece: &[(S, bool)],
     leaves: &dyn Fn(&S, &ValueWait) -> Option<Option<bool>>,
-    pending_leaves: Option<&dyn Fn(&ValueWait) -> Option<Option<bool>>>,
+    pending_leaves: PendingLeaves<'_>,
     read: &dyn Fn(u64, u8) -> Option<u64>,
     met_ahead: &dyn Fn(&ValueWait) -> bool,
 ) -> Verdict {

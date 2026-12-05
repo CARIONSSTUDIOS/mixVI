@@ -54,6 +54,10 @@ The approximate opening reference is the diner dialogue and phone close-up, the 
 
 On Macs with at least 20 GB and under 32 GB of unified memory, set `VICTORY_METAL_LARGE_TEXTURE_CACHE=1` before running `tools/macos/play-main-mac.sh` to use a 5,120 MiB texture-copy cache and give speculative full-resolution copies 75% of that cache. Leave the switch unset for the standard profile. On other memory sizes the switch has no effect. Explicit `VICTORY_METAL_TEXTURE_CACHE_MB` and `VICTORY_METAL_TEXTURE_FULL_PCT` values take precedence.
 
+### Optional upgrade of low-detail copies
+
+Set `VICTORY_METAL_UPGRADE_UNSEEN=1` to let low-detail texture copies be made whole while the cache has room, including those no draw was seen to sample. It is off by default and changes nothing unless set. It only uses room the cache already allows, so it is most useful with the larger cache above.
+
 ## Repeat a bounded opening test
 
 For an automatic menu entry, launch with `VICTORY_KEYS=menu:Enter:4`, `VICTORY_HOST_PADS=0` and `VICTORY_PAD_REARM=0`. Apply these settings before the first warm launch and keep them for the measured repeat. Begin the timer at `gameinput: GameInputCreate` in the runtime log. Compare +70–103 s in the diner and +125–155 s around the prison cut, and close the test at +165 s. Record the scenes actually reached. End the run at the first Metal out-of-memory error.

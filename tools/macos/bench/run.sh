@@ -84,7 +84,7 @@ done
 # the run means what it says.
 kept() {
     case "$1" in
-        VICTORY_GAME_DIR|VICTORY_CONFIG|VICTORY_METAL_BRIDGE_DIR|VICTORY_MSC_LIB|VICTORY_INPUT_SCRIPT|WINEPREFIX|WINE) return 0 ;;
+        VICTORY_GAME_DIR|VICTORY_CONFIG|VICTORY_METAL_CACHE|VICTORY_CACHE_DIR|VICTORY_METAL_BRIDGE_DIR|VICTORY_MSC_LIB|VICTORY_INPUT_SCRIPT|WINEPREFIX|WINE) return 0 ;;
     esac
     for wanted in ${keeps[@]+"${keeps[@]}"}; do
         [ "$1" = "$wanted" ] && return 0

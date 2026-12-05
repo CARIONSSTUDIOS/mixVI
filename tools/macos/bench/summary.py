@@ -61,7 +61,7 @@ def main(argv):
     args = parser.parse_args(argv)
 
     slow = {name for name in args.slow.split(",") if name}
-    kept = [r for r in rows(args.results, args.batch) if r["run_id"] not in slow]
+    kept = [r for r in rows(args.results, args.batch) if r["run_id"] not in slow and r.get("arm") != "warmup"]
     if not kept:
         print(f"no rows for batch {args.batch} in {args.results}", file=sys.stderr)
         return 1

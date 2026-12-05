@@ -157,6 +157,9 @@ pub(crate) struct MetalTexture {
     /// uploaded (0: not yet).
     checked: AtomicU64,
     sum: AtomicU64,
+    /// Times the checksum of memory no write watch covers changed after the
+    /// first upload (`VICTORY_METAL_UNTRACKED_TRACE=1` reports it per texture).
+    poll_changes: AtomicU32,
     uploading: AtomicBool,
     /// In [`VIEWED`], and how many live descriptor-heap slots currently name it.
     listed: AtomicBool,
@@ -1154,6 +1157,68 @@ pub(crate) fn take_upload_counts() -> [u64; 3] {
         UP_DIRTY.swap(0, Ordering::Relaxed),
         UP_POLL.swap(0, Ordering::Relaxed),
     ]
+}
+
+/// Textures that fell back to sampled checksums (no write watch on their
+/// memory), counted for the doubling report of [`note_untracked`].
+static SAMPLED_PATH: AtomicU64 = AtomicU64::new(0);
+
+/// Whether every texture that falls back to sampled checksums is named in the
+/// log with what it holds (`VICTORY_METAL_UNTRACKED_TRACE=1`).
+fn untracked_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_METAL_UNTRACKED_TRACE");
+        if on {
+            tracing::info!(
+                "VICTORY_METAL_UNTRACKED_TRACE=1: name every texture the write watch does not \
+                 cover, and every time its sampled checksum changes"
+            );
+        }
+        on
+    })
+}
+
+fn note_untracked(t: &MetalTexture, start: usize, end: usize) {
+    if !untracked_trace() {
+        return;
+    }
+    let count = SAMPLED_PATH.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::info!(
+        count,
+        memory = start,
+        bytes = end.saturating_sub(start),
+        mib = end.saturating_sub(start) >> 20,
+        format = t.format,
+        console_format = t.console_format,
+        width = t.width,
+        height = t.height,
+        layers = t.depth_or_layers,
+        mips = t.mips,
+        target = t.target,
+        "metal: texture falls back to sampled checksums"
+    );
+}
+
+fn note_poll_change(t: &MetalTexture, len: usize) {
+    if !untracked_trace() {
+        return;
+    }
+    let changes = t.poll_changes.fetch_add(1, Ordering::Relaxed) + 1;
+    if changes.is_power_of_two() {
+        tracing::info!(
+            changes,
+            memory = t.memory,
+            bytes = len,
+            format = t.format,
+            console_format = t.console_format,
+            width = t.width,
+            height = t.height,
+            layers = t.depth_or_layers,
+            mips = t.mips,
+            "metal: sampled texture checksum changed"
+        );
+    }
 }
 
 #[inline]
@@ -3472,6 +3537,7 @@ fn make_with_mip_policy(
                 needs_mip_upload: AtomicBool::new(false),
                 checked: AtomicU64::new(u64::MAX),
                 sum: AtomicU64::new(0),
+                poll_changes: AtomicU32::new(0),
                 uploading: AtomicBool::new(false),
                 listed: AtomicBool::new(false),
                 live_slots: AtomicUsize::new(0),
@@ -3729,6 +3795,7 @@ fn make_with_mip_policy(
         needs_mip_upload: AtomicBool::new(false),
         checked: AtomicU64::new(u64::MAX),
         sum: AtomicU64::new(0),
+        poll_changes: AtomicU32::new(0),
         uploading: AtomicBool::new(false),
         listed: AtomicBool::new(false),
         live_slots: AtomicUsize::new(0),
@@ -4198,6 +4265,7 @@ fn external(name: usize, desc: &ResourceDesc, from: u32, first: u32) -> Option<M
         needs_mip_upload: AtomicBool::new(false),
         checked: AtomicU64::new(u64::MAX),
         sum: AtomicU64::new(0),
+        poll_changes: AtomicU32::new(0),
         uploading: AtomicBool::new(false),
         listed: AtomicBool::new(false),
         live_slots: AtomicUsize::new(0),
@@ -4688,6 +4756,7 @@ impl MetalTexture {
                         needs_mip_upload: AtomicBool::new(false),
                         checked: AtomicU64::new(u64::MAX),
                         sum: AtomicU64::new(0),
+                        poll_changes: AtomicU32::new(0),
                         uploading: AtomicBool::new(false),
                         listed: AtomicBool::new(false),
                         live_slots: AtomicUsize::new(0),
@@ -4908,6 +4977,7 @@ impl MetalTexture {
             None => {
                 self.tracked_bit.store(u32::MAX, Ordering::Relaxed);
                 self.tracked_state.store(2, Ordering::Release);
+                note_untracked(self, start, end);
                 false
             }
         }
@@ -5042,6 +5112,9 @@ impl MetalTexture {
             let sum = sampled_sum(track_start, track_end.saturating_sub(track_start), sparse);
             if tried && !mip_needed && self.sum.load(Ordering::Relaxed) == sum {
                 return None;
+            }
+            if tried {
+                note_poll_change(self, track_end.saturating_sub(track_start));
             }
             (Vec::new(), Vec::new(), sum)
         };

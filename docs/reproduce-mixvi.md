@@ -187,6 +187,22 @@ An opt-in trial put one sparse Metal buffer behind each direct title reservation
 
 Instruments does not attach its Metal layer to the x86-64 Wine process under Rosetta 2, so `tools/macos/profile/` records no title GPU work on this host. Set `VICTORY_METAL_PASS_TIMING=1` and `VICTORY_METAL_PROFILE_LABELS=1`. Every five seconds, the bridge prints `pass time/frame` and the top pipelines by GPU time. The `metal pipeline identity` lines map compute ids to shader hashes. In the opening replay, the totals were 48 ms per frame in the diner and 63–66 ms in the prison, matching `gpu_ms`. The costliest compute shader, `6d7fe7745ab9c6d8`, took up to 6.9 ms per frame. The 15 costliest pipelines covered only about 25 ms, so GPU time is spread over many passes. The opening averaged about 1,700 dispatches and 554 compute memory barriers per frame.
 
+### Deferred compute barrier trial
+
+A bridge-only trial emitted each compute barrier just before the next dispatch in the same encoder. It dropped barriers that an encoder closed first, because the encoder's fence already orders the following work. The Metal and list fixtures had the same results with the trial on and off. Two 250-second opening replays used the raised GPU limit and per-pass timing, starting from a fresh save:
+
+| Opening, M4 | Control | Deferred barriers |
+| --- | ---: | ---: |
+| Compute barriers per frame | 555.6 | 514.6 |
+| FPS +73–103 s | 13.56 | 14.04 |
+| FPS +128–153 s | 13.35 | 13.44 |
+| FPS +158–189 s | 10.31 | 10.12 |
+| FPS +194–249 s | 13.22 | 13.23 |
+| Longest gap after +70 s | 468 ms | 541 ms |
+| Peak sampled Metal allocation | 11,188 MiB | 11,261 MiB |
+
+Both runs recorded zero GPU errors and no out-of-memory error. The trial removed about 7% of barriers without a measurable change in FPS or GPU time, so it was not kept. Frame time is set by 50–75 ms of GPU shader work spread across many passes.
+
 ### Restart from the opening
 
 The title autosaves during replays, so a later launch resumes mid-story. Before an opening comparison, rename the play prefix's save folder, `drive_c/users/crossover/AppData/Local/victory/data/<title id>/saves`, to a unique name. Keep the renamed copies.

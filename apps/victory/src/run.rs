@@ -421,6 +421,8 @@ pub fn run(
             Err(why) => println!("pool watch     not started: {why}"),
         }
     }
+    #[cfg(windows)]
+    victory_hle::modules::audio::mute::start();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {

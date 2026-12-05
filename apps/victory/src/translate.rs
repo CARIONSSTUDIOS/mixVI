@@ -442,6 +442,8 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     let seen = Mutex::new(HashSet::new());
     // Containers already cached, translated now, refused now.
     let counts = [const { AtomicUsize::new(0) }; 3];
+    // Code patches applied (`VICTORY_CODE_PATCHES`): "<patch> <program>".
+    let patched = Mutex::new(std::collections::BTreeSet::new());
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -472,8 +474,12 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                     continue;
                                 }
                                 let one = std::time::Instant::now();
+                                let _ = victory_shader::code_patches::take_applied();
                                 let (done, cached) =
                                     victory_gpu::shader_cache::host_shader(container);
+                                for name in victory_shader::code_patches::take_applied() {
+                                    lock(&patched).insert(format!("{name} {}", &hash.to_hex()[..16]));
+                                }
                                 extract(&hash.to_hex()[..16], container, done.as_ref().ok().map(|h| h.dxil.as_slice()));
                                 let k = if cached {
                                     0
@@ -529,6 +535,14 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         cached + translated + refused,
         started.elapsed().as_secs_f64()
     );
+    let patched = patched.into_inner().unwrap_or_else(|e| e.into_inner());
+    if !patched.is_empty() {
+        println!(
+            "code patches {} applied: {}",
+            patched.len(),
+            patched.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
     if pipelines {
         crate::prebuild::run(&paths, threads)?;
     }

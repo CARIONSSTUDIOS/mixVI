@@ -253,8 +253,14 @@ impl Shader {
                     }
                     let _ = victory_shader::emit::code_table_loads();
                     let _ = victory_shader::emit::halves_order_sites();
+                    let _ = victory_shader::code_patches::take_applied();
                     let done = translate(&container, self.options);
                     note_code_table_loads(&self.hash, &done);
+                    let applied: std::collections::BTreeSet<String> =
+                        victory_shader::code_patches::take_applied().into_iter().collect();
+                    for name in applied {
+                        tracing::info!(hash = %self.hash, patch = %name, "code patch applied");
+                    }
                     note_halves_order(&self.hash, &done);
                     // After the translation, not before: if it panics, the
                     // bytes are still there for the next try.

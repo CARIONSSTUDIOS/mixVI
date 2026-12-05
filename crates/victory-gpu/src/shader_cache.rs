@@ -74,7 +74,27 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        key(victory_shader::SOURCE_HASH, ENCODING, limit, host_wave32())
+        let base = key(victory_shader::SOURCE_HASH, ENCODING, limit, host_wave32());
+        // A table of code patches in use (`VICTORY_CODE_PATCHES`, mac) keys
+        // every translation by its identity; none, nothing changes.
+        match victory_shader::code_patches::load() {
+            Ok(Some(table)) => {
+                tracing::info!(
+                    patches = table.patches.len(),
+                    "VICTORY_CODE_PATCHES: stretches of programs' code swapped before translation"
+                );
+                let mut h = blake3::Hasher::new();
+                h.update(&base);
+                h.update(b"code patches");
+                h.update(&table.identity);
+                *h.finalize().as_bytes()
+            }
+            Ok(None) => base,
+            Err(error) => {
+                tracing::warn!(%error, "VICTORY_CODE_PATCHES: the table is not used");
+                base
+            }
+        }
     })
 }
 

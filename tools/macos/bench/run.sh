@@ -162,7 +162,12 @@ receipts="$(find "$metal_cache/prewarm" -name '*.ready' 2>/dev/null | wc -l | tr
 # The route a run plays, with its hash: the same path can hold a different route.
 input_script="${VICTORY_INPUT_SCRIPT:--}"
 [ -f "${VICTORY_INPUT_SCRIPT:-}" ] && input_script="$VICTORY_INPUT_SCRIPT ($(shasum -a 256 "$VICTORY_INPUT_SCRIPT" | cut -c1-16))"
-command_line=(/usr/bin/lockf -k "$lock" "$repo/tools/macos/play-main-mac.sh" "$exe" ${extra[@]+"${extra[@]}"})
+# The lock is taken outside the bound, so a queued run waits for the game lock
+# without spending the bound it was given: `--seconds` counts the run, never the
+# queue. It also means the lock is held for exactly the game's life.
+command_line=("$repo/tools/macos/play-main-mac.sh" "$exe" ${extra[@]+"${extra[@]}"})
+invocation=(/usr/bin/lockf -k "$lock" python3 "$here/bounded.py" --seconds "$seconds"
+    --samples "$out/samples.tsv" --status "$out/status.txt" -- "${command_line[@]}")
 
 {
     echo "# MIXVI bench run $label"
@@ -186,7 +191,7 @@ command_line=(/usr/bin/lockf -k "$lock" "$repo/tools/macos/play-main-mac.sh" "$e
     echo "shots            $([ "$shot_every" = 0 ] && echo - || echo "$shots_dir every ${shot_every}s")"
     echo "arm              $arm"
     echo "batch            $batch"
-    echo "command          ${command_line[*]}"
+    echo "command          ${invocation[*]}"
     echo "switches:"
     printf '%s\n' "$switches" | sed 's/^/  /'
 } > "$out/header.txt"
@@ -199,8 +204,7 @@ fi
 cat "$out/header.txt" > "$out/game.log"
 echo "run.sh: log at $out/game.log, waiting for $lock" >&2
 started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-python3 "$here/bounded.py" --seconds "$seconds" --samples "$out/samples.tsv" \
-    --status "$out/status.txt" -- "${command_line[@]}" >> "$out/game.log" 2>&1
+"${invocation[@]}" >> "$out/game.log" 2>&1
 status_text="$(cat "$out/status.txt" 2>/dev/null || echo 'status=-')"
 echo "run.sh: $status_text" >&2
 

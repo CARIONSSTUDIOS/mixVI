@@ -474,6 +474,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                 let one = std::time::Instant::now();
                                 let (done, cached) =
                                     victory_gpu::shader_cache::host_shader(container);
+                                extract(&hash.to_hex()[..16], container, done.as_ref().ok().map(|h| h.dxil.as_slice()));
                                 let k = if cached {
                                     0
                                 } else if done.is_ok() {
@@ -1026,4 +1027,29 @@ mod tests {
             "{err}"
         );
     }
+}
+
+/// `VICTORY_SHADER_EXTRACT=<hash prefix>[,...]` with
+/// `VICTORY_SHADER_EXTRACT_DIR=<folder>`: writes the title container and the
+/// emitted DXIL of each matching program during the warm-up, so a costly or
+/// wrongly rendered shader can be disassembled. The files are the title's
+/// own data: keep the folder outside the repository.
+fn extract(hash: &str, container: &[u8], dxil: Option<&[u8]>) {
+    static WANTED: std::sync::OnceLock<Option<(Vec<String>, PathBuf)>> = std::sync::OnceLock::new();
+    let Some((wanted, dir)) = WANTED.get_or_init(|| {
+        let list = std::env::var("VICTORY_SHADER_EXTRACT").ok()?;
+        let dir = PathBuf::from(std::env::var_os("VICTORY_SHADER_EXTRACT_DIR")?);
+        Some((list.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect(), dir))
+    }) else {
+        return;
+    };
+    if !wanted.iter().any(|w| hash.starts_with(w.as_str())) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join(format!("{hash}.container")), container);
+    if let Some(dxil) = dxil {
+        let _ = std::fs::write(dir.join(format!("{hash}.dxil")), dxil);
+    }
+    tracing::info!(hash, dxil = dxil.is_some(), "shader extracted");
 }

@@ -506,6 +506,126 @@ static int labels_enabled(void)
     return profile_labels;
 }
 
+// Opt-in GPU time per pipeline (`VICTORY_METAL_PASS_TIMING=1`): Instruments
+// cannot attach its Metal layer to this x86_64 Wine process, so the bridge
+// samples stage-boundary timestamps at the start and end of every stream
+// encoder and sums the GPU time by the pipeline each encoder starts with
+// (the ids `VICTORY_METAL_PROFILE_LABELS=1` maps to shader hashes). The top
+// pipelines print beside `stats/frame`. Off by default.
+#define PT_ENCODERS 512
+#define PT_POOL 64
+#define PT_TABLE 8192
+static int pass_timing = -1;
+static id<MTLCounterSet> pt_set = nil;
+static id<MTLCounterSampleBuffer> pt_pool[PT_POOL];
+static int pt_pool_n = 0;
+static os_unfair_lock pt_lock = OS_UNFAIR_LOCK_INIT;
+static u64 pt_keys[PT_TABLE], pt_ticks[PT_TABLE], pt_count[PT_TABLE];
+static u64 pt_lost = 0;
+static MTLTimestamp pt_cal_cpu = 0, pt_cal_gpu = 0;
+static int pass_timing_enabled(void)
+{
+    if (pass_timing < 0) {
+        const char *v = getenv("VICTORY_METAL_PASS_TIMING");
+        pass_timing = 0;
+        if (v && v[0] && strcmp(v, "0") != 0 && device
+            && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+            for (id<MTLCounterSet> set in device.counterSets)
+                if ([set.name isEqualToString:MTLCommonCounterSetTimestamp]) pt_set = set;
+            pass_timing = pt_set != nil;
+            if (pass_timing) [device sampleTimestamps:&pt_cal_cpu gpuTimestamp:&pt_cal_gpu];
+        }
+        if (v && v[0] && strcmp(v, "0") != 0)
+            fprintf(stderr, "victory_metal: pass timing %s\n",
+                    pass_timing ? "on (stage-boundary timestamps per stream encoder)" : "unavailable on this device");
+    }
+    return pass_timing;
+}
+static id<MTLCounterSampleBuffer> pt_take(void)
+{
+    id<MTLCounterSampleBuffer> b = nil;
+    os_unfair_lock_lock(&pt_lock);
+    if (pt_pool_n) { b = pt_pool[--pt_pool_n]; pt_pool[pt_pool_n] = nil; }
+    os_unfair_lock_unlock(&pt_lock);
+    if (b) return b;
+    MTLCounterSampleBufferDescriptor *d = [MTLCounterSampleBufferDescriptor new];
+    d.counterSet = pt_set;
+    d.storageMode = MTLStorageModeShared;
+    d.sampleCount = 2 * PT_ENCODERS;
+    NSError *e = nil;
+    return [device newCounterSampleBufferWithDescriptor:d error:&e];
+}
+static void pt_give(id<MTLCounterSampleBuffer> b)
+{
+    os_unfair_lock_lock(&pt_lock);
+    if (pt_pool_n < PT_POOL) pt_pool[pt_pool_n++] = b;
+    os_unfair_lock_unlock(&pt_lock);
+}
+static void pt_collect(id<MTLCounterSampleBuffer> b, const u64 *ids, u64 n)
+{
+    if (!n) return;
+    NSData *data = [b resolveCounterRange:NSMakeRange(0, 2 * n)];
+    if (!data || data.length < 2 * n * sizeof(MTLCounterResultTimestamp)) return;
+    const MTLCounterResultTimestamp *t = data.bytes;
+    os_unfair_lock_lock(&pt_lock);
+    for (u64 i = 0; i < n; i++) {
+        u64 s0 = t[2 * i].timestamp, s1 = t[2 * i + 1].timestamp;
+        if (s0 == MTLCounterErrorValue || s1 == MTLCounterErrorValue || s1 <= s0) { pt_lost++; continue; }
+        u64 key = ids[i], h = (key * 0x9e3779b97f4a7c15ull) >> 51;
+        for (u64 probe = 0; probe < PT_TABLE; probe++, h = (h + 1) & (PT_TABLE - 1)) {
+            if (pt_keys[h] == key || pt_count[h] == 0) {
+                pt_keys[h] = key;
+                pt_ticks[h] += s1 - s0;
+                pt_count[h]++;
+                break;
+            }
+        }
+    }
+    os_unfair_lock_unlock(&pt_lock);
+}
+// The top pipelines by GPU time since the last report, per frame.
+static void pt_report(double frames)
+{
+    if (pass_timing <= 0 || frames <= 0) return;
+    MTLTimestamp cpu = 0, gpu = 0;
+    [device sampleTimestamps:&cpu gpuTimestamp:&gpu];
+    double ns_per_tick = (gpu > pt_cal_gpu && cpu > pt_cal_cpu) ? (double)(cpu - pt_cal_cpu) / (double)(gpu - pt_cal_gpu) : 1.0;
+    pt_cal_cpu = cpu;
+    pt_cal_gpu = gpu;
+    enum { TOP = 15 };
+    u64 top[TOP] = {0};
+    int topn = 0;
+    double total = 0;
+    os_unfair_lock_lock(&pt_lock);
+    for (u64 i = 0; i < PT_TABLE; i++) {
+        if (!pt_count[i]) continue;
+        total += pt_ticks[i];
+        int at;
+        if (topn < TOP) {
+            at = topn++;
+        } else if (pt_ticks[i] > pt_ticks[top[TOP - 1]]) {
+            at = TOP - 1;
+        } else {
+            continue;
+        }
+        top[at] = i;
+        while (at > 0 && pt_ticks[top[at - 1]] < pt_ticks[top[at]]) { u64 x = top[at]; top[at] = top[at - 1]; top[at - 1] = x; at--; }
+    }
+    fprintf(stderr, "victory_metal: pass time/frame total=%.2fms lost=%llu ns_per_tick=%.3f\n",
+            total * ns_per_tick / 1e6 / frames, pt_lost, ns_per_tick);
+    for (int i = 0; i < topn; i++) {
+        u64 k = pt_keys[top[i]];
+        fprintf(stderr, "victory_metal: pass time %c%llu ms=%.2f encoders=%.1f\n",
+                k == 1 ? 'b' : (k >> 63) ? 'r' : 'c', k & ~(1ull << 63),
+                pt_ticks[top[i]] * ns_per_tick / 1e6 / frames, pt_count[top[i]] / frames);
+    }
+    memset(pt_keys, 0, sizeof(pt_keys));
+    memset(pt_ticks, 0, sizeof(pt_ticks));
+    memset(pt_count, 0, sizeof(pt_count));
+    pt_lost = 0;
+    os_unfair_lock_unlock(&pt_lock);
+}
+
 static void stats_maybe_report_locked(void)
 {
     if (!stats_enabled()) return;
@@ -547,6 +667,7 @@ static void stats_maybe_report_locked(void)
             res_allocs, res_bytes / 1073741824.0,
             device ? device.currentAllocatedSize / 1073741824.0 : 0.0,
             atomic_load(&archive_hits), atomic_load(&archive_misses), atomic_load(&archive_grown));
+    pt_report(f);
     memset(&gstats, 0, sizeof(gstats));
     gstats.last_report_ns = now;
 }
@@ -3526,6 +3647,10 @@ static NTSTATUS submit(void *p)
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
         id<MTLRenderCommandEncoder> render = nil;
+        id<MTLCounterSampleBuffer> pt_buf = pass_timing_enabled() ? pt_take() : nil;
+        u64 *pt_ids = pt_buf ? calloc(PT_ENCODERS, sizeof(u64)) : NULL;
+        u64 pt_n = 0;
+        if (pt_buf && !pt_ids) { pt_give(pt_buf); pt_buf = nil; }
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0};
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
@@ -3558,10 +3683,27 @@ static NTSTATUS submit(void *p)
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
+            if (pt_buf && pt_n < PT_ENCODERS) { \
+                MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
+                cpd.dispatchType = serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
+                cpd.sampleBufferAttachments[0].sampleBuffer = pt_buf; \
+                cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * pt_n; \
+                cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * pt_n + 1; \
+                compute = [commands computeCommandEncoderWithDescriptor:cpd]; \
+                pt_ids[pt_n++] = first_pipeline(stream, at, stream_words, 0); \
+            } else \
             compute = [commands computeCommandEncoderWithDispatchType:serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             if (labels_enabled()) compute.label = [NSString stringWithFormat:@"c%llu", first_pipeline(stream, at, stream_words, 0)]; \
             [compute waitForFence:fence]; st_cenc++; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
+            if (pt_buf && pt_n < PT_ENCODERS) { \
+                MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
+                bpd.sampleBufferAttachments[0].sampleBuffer = pt_buf; \
+                bpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * pt_n; \
+                bpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * pt_n + 1; \
+                blit = [commands blitCommandEncoderWithDescriptor:bpd]; \
+                pt_ids[pt_n++] = 1; \
+            } else \
             blit = [commands blitCommandEncoder]; \
             if (labels_enabled()) blit.label = @"blit"; \
             [blit waitForFence:fence]; st_benc++; }
@@ -4079,6 +4221,15 @@ static NTSTATUS submit(void *p)
                 } else if (prev_has_array) {
                     pass.renderTargetArrayLength = 0;
                     prev_has_array = 0;
+                }
+                if (pass_timing > 0) {
+                    int timed = pt_buf && pt_n < PT_ENCODERS;
+                    pass.sampleBufferAttachments[0].sampleBuffer = timed ? pt_buf : nil;
+                    pass.sampleBufferAttachments[0].startOfVertexSampleIndex = timed ? 2 * pt_n : MTLCounterDontSample;
+                    pass.sampleBufferAttachments[0].endOfVertexSampleIndex = MTLCounterDontSample;
+                    pass.sampleBufferAttachments[0].startOfFragmentSampleIndex = MTLCounterDontSample;
+                    pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = timed ? 2 * pt_n + 1 : MTLCounterDontSample;
+                    if (timed) pt_ids[pt_n++] = first_pipeline(stream, at + len, stream_words, 1) | (1ull << 63);
                 }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
@@ -4600,7 +4751,16 @@ static NTSTATUS submit(void *p)
         if (!ok) {
             a->bad = at;
             pthread_mutex_unlock(&submit_lock);
+            if (pt_buf) { pt_give(pt_buf); free(pt_ids); }
             return 0;
+        }
+        if (pt_buf) {
+            u64 pt_count_here = pt_n;
+            [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                if (done.status == MTLCommandBufferStatusCompleted) pt_collect(pt_buf, pt_ids, pt_count_here);
+                pt_give(pt_buf);
+                free(pt_ids);
+            }];
         }
         u64 ts3 = st_on ? now_ns() : 0;
         os_unfair_lock_lock(&residency_lock);

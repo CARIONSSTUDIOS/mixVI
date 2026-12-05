@@ -2617,6 +2617,11 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
         Some(p) => {
             meta.wrap_id = p.wrap_id;
             meta.uav = unordered;
+            if typed.is_none() && (p.left as u64) < size {
+                // Cut short: re-mirror this slot when the rest arrives.
+                // From macbox-gdk cd4a2e5d14.
+                meta.missed_va = cut_waits_on(at + offset, size);
+            }
             Entry { gpu: p.gpu, view: 0, metadata: size.min(p.left as u64).min(u64::from(u32::MAX)) }
         }
         None => {
@@ -3049,6 +3054,20 @@ pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
     views
 }
 
+/// The address a slot waits on for a view of `size` bytes at `address` that
+/// was cut short: the first address of the range no wrap holds (a wrap
+/// arriving there wakes the slot). 0 where wraps hold all of it.
+///
+/// From macbox-gdk cd4a2e5d14: a view cut at the end of its first wrap used to
+/// keep its cut metadata forever, so every read past the cut returned zero —
+/// which is the pre-skin pool's 299 positions when its view crosses a wrap.
+fn cut_waits_on(address: u64, size: u64) -> u64 {
+    if address == 0 {
+        return 0;
+    }
+    crate::metal::memory::first_gap(address, size).unwrap_or(0)
+}
+
 /// A buffer entry for `size` bytes of title memory at `address`: its GPU
 /// address and size, or null where no wrap holds it.
 fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
@@ -3057,6 +3076,11 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
             meta.null_view = view;
+            if (p.left as u64) < size {
+                // Cut short: re-mirror this slot when the rest arrives, as the
+                // typed path does. From macbox-gdk cd4a2e5d14.
+                meta.missed_va = cut_waits_on(address, size);
+            }
             Entry { gpu: p.gpu, view, metadata: size.min(p.left as u64).min(u64::from(u32::MAX)) }
         }
         None => {
@@ -3358,6 +3382,99 @@ mod tests {
             // SAFETY: ours, no longer used.
             unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
         }
+    }
+
+    /// A view over a range only its first page is wrapped for is cut at the
+    /// end of that page, and the slot waits on the page that is missing: the
+    /// wrap that covers it wakes the slot, so the rest is mirrored. Before
+    /// cd4a2e5d14 the buffer and raw paths kept the cut forever, so every read
+    /// past it returned zero (the pre-skin pool's 299 positions).
+    fn partly_wrapped_view_waits(name: &str, make: fn(u64, &mut SlotMeta) -> Entry) {
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        // SAFETY: a fresh allocation of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 2 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        let mut meta = SlotMeta::default();
+        let e = make(at, &mut meta);
+        crate::metal::memory::unwrap(at as usize, 0);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        assert_ne!(e.gpu, 0, "the wrapped page is read now");
+        assert_eq!(e.metadata, 1 << 16, "cut at the end of the wrapped page");
+        assert_eq!(meta.missed_va, at + (1 << 16), "the slot waits on the page that is missing");
+    }
+
+    #[test]
+    fn a_buffer_that_is_only_partly_wrapped_waits_for_the_rest() {
+        partly_wrapped_view_waits("a_buffer_that_is_only_partly_wrapped_waits_for_the_rest", |at, meta| {
+            buffer(at, 2 << 16, meta)
+        });
+    }
+
+    #[test]
+    fn a_raw_buffer_view_that_is_only_partly_wrapped_waits_for_the_rest() {
+        partly_wrapped_view_waits("a_raw_buffer_view_that_is_only_partly_wrapped_waits_for_the_rest", |at, meta| {
+            buffer_view(at, 2 << 16, None, false, meta)
+        });
+    }
+
+    /// A view over three pages with the first two wrapped (as two wraps) is cut
+    /// by the third: its slot waits on that page, not on the second, which it
+    /// has, and which no wrap will arrive on again.
+    #[test]
+    fn a_view_cut_by_a_gap_further_on_waits_on_the_gap() {
+        let name = "a_view_cut_by_a_gap_further_on_waits_on_the_gap";
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        // SAFETY: a fresh allocation of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 3 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        crate::metal::memory::wrap(at as usize + (1 << 16), 1 << 16);
+        assert_eq!(crate::metal::memory::first_gap(at, 3 << 16), Some(at + (2 << 16)));
+        assert_eq!(crate::metal::memory::first_gap(at, 2 << 16), None, "two pages are all wrapped");
+        let mut meta = SlotMeta::default();
+        let e = buffer(at, 3 << 16, &mut meta);
+        assert_ne!(e.gpu, 0, "the wrapped pages are read now");
+        assert_eq!(meta.missed_va, at + (2 << 16), "the slot waits on the page no wrap holds");
+        note_missed_slot(meta.missed_va >> 16, Arc::as_ptr(&h) as usize, 2);
+        h.keys[2].store(9, Ordering::Release);
+        crate::metal::memory::wrap(at as usize + (2 << 16), 1 << 16);
+        assert_eq!(h.keys[2].load(Ordering::Acquire), FORGOTTEN_KEY, "the gap was wrapped: the slot is made again");
+        for page in [2, 1, 0] {
+            crate::metal::memory::unwrap(at as usize + (page << 16), 0);
+        }
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A slot whose view missed every wrap waits on that 64 KiB page, and the
+    /// wrap that covers the page wakes it to be made again.
+    #[test]
+    fn a_slot_that_missed_its_page_is_woken_when_a_wrap_covers_it() {
+        let name = "a_slot_that_missed_its_page_is_woken_when_a_wrap_covers_it";
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        // SAFETY: a fresh allocation of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 2 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        let mut meta = SlotMeta::default();
+        let e = buffer(at, 4096, &mut meta);
+        assert_eq!(e.gpu, 0, "no wrap holds the page yet");
+        assert_eq!(meta.missed_va, at, "the slot names the page it waits on");
+        note_missed_slot(meta.missed_va >> 16, Arc::as_ptr(&h) as usize, 3);
+        h.keys[3].store(77, Ordering::Release);
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        assert_eq!(h.keys[3].load(Ordering::Acquire), FORGOTTEN_KEY, "woken, to be made again");
+        assert!(h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).contains(&3));
+        crate::metal::memory::unwrap(at as usize, 0);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

@@ -1174,22 +1174,26 @@ static NTSTATUS make_layer(void *p)
             });
             const char *game_mode = getenv("VICTORY_GAME_MODE");
             if (headless()) {
-                // Invisible, never clicked, never activated: the present goes
-                // into a texture of its own (see `present`), so the window is
-                // only used for its size.
+                // Shown, composited, never on a display, never clicked, never
+                // activated: the present goes into a texture of its own (see
+                // `present`), so the window is only used for its size.
                 //
-                // It stays *shown*, at zero alpha, rather than ordered out.
-                // An ordered-out window is hidden to Win32 too, and the title
-                // ends its own process (`ExitProcess(0)`, with no runtime log
-                // line) as it leaves its splash for the world, where it makes
-                // a new swapchain: a run that hid the window stopped at frame
-                // 862 on this Mac, while a windowed run of the same build went
-                // on past it.
+                // Both simpler treatments ended the title. An ordered-out
+                // window and a window at zero alpha are hidden to Win32 and
+                // to AppKit's occlusion state, and the title ends its own
+                // process (`ExitProcess(0)`, with no runtime log line) as it
+                // leaves its splash for the world and makes a new swapchain:
+                // two such runs stopped at frames 862 and 864 on this Mac,
+                // while a windowed run of the same build went past it. Moved
+                // off the displays instead, the window stays visible and
+                // opaque, and nothing of it shows anywhere.
                 macdrv->on_main_thread(^{
                     NSWindow *window = ((__bridge NSView *)metal_view).window;
-                    window.alphaValue = 0.0;
                     window.ignoresMouseEvents = YES;
                     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+                    NSRect frame = window.frame;
+                    frame.origin = NSMakePoint(-frame.size.width * 2.0, -frame.size.height * 2.0);
+                    [window setFrameOrigin:frame.origin];
                 });
             } else if (game_mode && strcmp(game_mode, "1") == 0) {
                 // AppKit enters a native fullscreen Space after Wine finishes

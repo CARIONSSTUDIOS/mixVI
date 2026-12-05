@@ -152,6 +152,17 @@ fn find(map: &BTreeMap<usize, Wrap>, va: usize) -> Option<Place> {
     })
 }
 
+/// Returns the exclusive end address of the live wrap containing `at`, if any.
+/// Used by descriptor-heap sync (`VICTORY_METAL_SYNC_FAST=1`) to avoid per-page
+/// `VirtualQuery` syscalls when write-watch page protections split an
+/// `XMemVirtualAlloc` region into 64 KiB fragments.
+pub(crate) fn wrapped_run_end(at: usize) -> Option<usize> {
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let (&start, w) = map.range(..=at).next_back()?;
+    let end = start.saturating_add(w.len);
+    (at < end).then_some(end)
+}
+
 /// Where title address `va` (`len` bytes from it) is now, for a recorded
 /// command submitted again (`stream::Stream::resolved`): its buffer, the
 /// offset in it, the GPU address, and its page-table id; memory no wrap
@@ -3595,5 +3606,28 @@ mod tests {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
             VirtualFree(dst as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn wrapped_run_end_returns_live_wrap_end_and_none_after_unwrap() {
+        let name = "wrapped_run_end_returns_live_wrap_end_and_none_after_unwrap";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const LEN: usize = 2 * (1 << 16);
+        // SAFETY: fresh aligned allocation owned by this test.
+        let mem = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(mem, 0);
+        assert_eq!(wrapped_run_end(mem), None);
+        wrap(mem, LEN);
+        assert_eq!(wrapped_run_end(mem), Some(mem + LEN));
+        assert_eq!(wrapped_run_end(mem + (1 << 16) + 123), Some(mem + LEN));
+        assert_eq!(wrapped_run_end(mem + LEN), None);
+        unwrap(mem, LEN);
+        assert_eq!(wrapped_run_end(mem), None);
+        // SAFETY: unwrapped and owned by this test.
+        unsafe { VirtualFree(mem as *mut _, 0, MEM_RELEASE) };
     }
 }

@@ -2059,6 +2059,50 @@ fn buffer_records(view: &View) -> Option<u32> {
     u32::try_from(count).ok()
 }
 
+/// Both shader-visible fields of a buffer view from one resource lookup and
+/// descriptor decode. Other view types use the ordinary metadata path.
+pub(super) fn buffer_address_and_stride(view: &View, records: bool) -> Option<([u32; 4], u32)> {
+    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    let (base, words, unordered): (u64, &[u32; 10], bool) = match view {
+        View::Shader(resource, Some(desc)) if desc[1] == 1 => (
+            crate::resource::buffer_bytes(*resource as crate::object::This)?.0 as u64, desc, false,
+        ),
+        View::Unordered(resource, _, Some(desc)) if desc[1] == 1 => (
+            crate::resource::buffer_bytes(*resource as crate::object::This)?.0 as u64, desc, true,
+        ),
+        View::Placed(unordered, resource, desc) if resource[0] == 1 && desc[1] == 1 => (
+            u64::from(desc[10]) | u64::from(desc[11]) << 32, desc[..10].try_into().ok()?, *unordered,
+        ),
+        _ => return None,
+    };
+    let (format, first, count, stride, raw) = if unordered {
+        let desc = uav_desc(words);
+        // SAFETY: the descriptor's dimension is a buffer.
+        let b = unsafe { desc.Anonymous.Buffer };
+        (desc.Format.0, b.FirstElement, b.NumElements, b.StructureByteStride,
+            b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0)
+    } else {
+        let desc = srv_desc(words);
+        // SAFETY: the descriptor's dimension is a buffer.
+        let b = unsafe { desc.Anonymous.Buffer };
+        (desc.Format.0, b.FirstElement, b.NumElements, b.StructureByteStride,
+            b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0)
+    };
+    let element = buffer_element(stride, raw, format)?;
+    let address = base + first * element;
+    let record_count = if records {
+        if raw { u32::try_from(u64::from(count) * element).unwrap_or(0) } else { count }
+    } else {
+        0
+    };
+    let kind = match typed_buffer(stride, raw).then(|| integer_format(format as u32)).flatten() {
+        Some(true) => VIEW_INTEGER | VIEW_SIGNED,
+        Some(false) => VIEW_INTEGER,
+        None => 0,
+    };
+    Some(([address as u32, (address >> 32) as u32 & 0xffff, record_count, 0], element.max(1) as u32 | kind))
+}
+
 /// Whether a buffer view is raw: no format of its own, its elements 4 bytes
 /// wide whatever its stride field says.
 fn raw_buffer(view: &View) -> bool {
@@ -2980,6 +3024,36 @@ pub(crate) fn raw_views_long() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_buffer_decode_preserves_descriptor_words_and_stride() {
+        let mut resource = [0; 14];
+        resource[0] = 1;
+        for unordered in [false, true] {
+            for (format, stride, raw) in [(41, 0, false), (42, 0, false), (43, 0, false), (0, 24, false), (39, 0, true)] {
+                let mut desc = [0; 16];
+                desc[0] = format;
+                desc[1] = 1;
+                let first_word = if unordered { 2 } else { 4 };
+                desc[first_word] = 5;
+                desc[first_word + 2] = 37;
+                desc[first_word + 3] = stride;
+                desc[8] = u32::from(raw);
+                desc[10] = 0x4000;
+                desc[11] = 0x7fff;
+                let view = View::Placed(unordered, resource, desc);
+                for records in [false, true] {
+                    assert_eq!(
+                        buffer_address_and_stride(&view, records),
+                        Some((address_words(Some(&view), records), view_stride(&view) | view_kind(&view))),
+                    );
+                }
+            }
+        }
+        let mut texture_desc = [0; 10];
+        texture_desc[1] = 4;
+        assert!(buffer_address_and_stride(&View::Shader(0, Some(texture_desc)), true).is_none());
+    }
 
     #[test]
     fn raw_views_hold_2_gib_under_wine_and_512_mib_elsewhere() {

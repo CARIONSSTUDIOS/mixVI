@@ -1771,3 +1771,9 @@ The 250-second trial `vimac-rebuilt-memory-fast-root-motion-20261205-025046` use
 ### Live log on the internal SSD
 
 The 250-second control repeat `vimac-rebuilt-memory-internal-log-motion-20261205-025641` kept the 11,100 MiB target and the usual deferred root release. It wrote the live log to the internal SSD while leaving the title and captures on their existing drive. It reached the guard at the door with zero Metal errors. Peak sampled Metal allocation was 11,871 MiB and swap rose from 2,098 to 3,378 MiB. The longest gap after +70 s was 756 ms. Diner, prison-cut and later prologue FPS were 6.65, 7.67 and 11.28. Starting conditions and scenes differed between this run and the external-log control. The normal fullscreen launcher already captures native output on the internal drive.
+
+### ViMac buffer descriptor decode
+
+The isolated `VICTORY_METAL_BUFFER_METADATA_ONCE=1` trial adapts ViMac `ad77f975`. It uses one resource lookup and descriptor decode to populate address words and stride when both tables are present. The dimension check runs before resolving the resource. Texture and acceleration-structure descriptors retain their existing paths. The Wine fixture matched the original address words and stride for raw, structured and typed SRVs and UAVs.
+
+With the internal log and 11,100 MiB residency target, replay `vimac-rebuilt-memory-metadata-motion-20261205-030401` completed 250 s with zero Metal command errors. Peak sampled Metal allocation was 11,530 MiB and peak swap was 3,575 MiB, compared with the control's 11,871 MiB and 3,378 MiB. Starting swap differed by 22 MiB. The largest post-70 s gap fell from 756 to 730 ms. FPS changed from 6.65 to 6.46 in the diner, from 7.67 to 8.45 around the prison cut, and from 11.28 to 11.62 later in the prologue. Both runs reached the cell and the late shots differed in camera position. Keep the switch opt-in. The bank and sustained 20 FPS still need verification.

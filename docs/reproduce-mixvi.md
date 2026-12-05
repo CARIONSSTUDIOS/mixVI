@@ -97,6 +97,8 @@ In one M4 pair, both runs completed 250 s with zero Metal command errors. The tr
 
 Keep the live runtime log on the internal SSD while collecting frame timings, as in the launch command above. The fullscreen launcher also creates its native logs on the internal drive. A 250-second replay with section reuse off and the live log moved to the SSD reached the guard, recorded zero Metal command errors, and measured a 756 ms maximum post-opening gap and 11.28 FPS over +156–186 s. Peak sampled Metal allocation was 11,871 MiB. Continue to report the actual swap and story state for each comparison.
 
+For an isolated descriptor comparison, keep section reuse off in both runs and set `VICTORY_METAL_BUFFER_METADATA_ONCE=1` for the trial. Continue using the same warm caches, internal log storage and 250-second input sequence. This opt-in decodes buffer address words and stride together. Both M4 runs reached the cell with zero Metal command errors. The trial peaked at 11,530 MiB of sampled Metal allocation, with a 730 ms longest gameplay gap and 11.62 FPS over +155–186 s. Retain the standard profile for the first baseline. The trial had higher peak swap and still needs bank verification.
+
 ## Check and report the result
 
 - Record the commit from `git rev-parse HEAD` and whether the source contains local edits. Include the Mac chip, unified memory, macOS build, Toolkit version, title build, game drive, cache warm state and any launcher overrides.

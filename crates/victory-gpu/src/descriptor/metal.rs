@@ -890,14 +890,29 @@ impl MetalHeap {
         let new_texback = meta.texback;
         let wrap_id = meta.wrap_id;
         let null_view = meta.null_view;
-        let words = if self.memory.is_some() {
+        static BUFFER_METADATA_ONCE: OnceLock<bool> = OnceLock::new();
+        let combined = if self.memory.is_some()
+            && self.strides.is_some()
+            && *BUFFER_METADATA_ONCE.get_or_init(|| crate::switch::on("VICTORY_METAL_BUFFER_METADATA_ONCE"))
+        {
+            view.as_deref().and_then(|v| {
+                super::host::buffer_address_and_stride(v, crate::shader_cache::descriptor_as_data())
+            })
+        } else {
+            None
+        };
+        let words = if let Some((words, _)) = combined {
+            words
+        } else if self.memory.is_some() {
             static BVH_ROOTS: OnceLock<bool> = OnceLock::new();
             let bvh_roots = *BVH_ROOTS.get_or_init(|| crate::switch::on("VICTORY_METAL_BVH_ROOT_VIEWS"));
             shader_address_words(view.as_deref(), crate::shader_cache::descriptor_as_data(), bvh_roots)
         } else {
             [0; 4]
         };
-        let stride_val = if self.strides.is_some() {
+        let stride_val = if let Some((_, stride)) = combined {
+            stride
+        } else if self.strides.is_some() {
             view.as_deref().map_or(0, |v| super::host::view_stride(v) | super::host::view_kind(v))
         } else {
             0

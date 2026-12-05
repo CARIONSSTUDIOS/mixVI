@@ -909,25 +909,32 @@ impl MetalHeap {
             return;
         }
         let inline_fast = sync_fast_on();
-        if changed.len() >= 256 {
-            let mut buckets: [Vec<(u32, u64)>; 4] = Default::default();
-            for &item in changed {
-                let sid = (item.0 as usize >> 8) & (SLOT_LOCKS - 1);
-                buckets[sid & 3].push(item);
-            }
-            let non_empty = buckets.iter().filter(|b| !b.is_empty()).count();
-            if non_empty >= 2 {
-                rayon::scope(|s| {
-                    for bucket in &buckets {
-                        if !bucket.is_empty() {
-                            s.spawn(move |_| self.sync_changed_serial(bucket, create, inline_fast));
-                        }
-                    }
-                });
-                return;
-            }
+        if changed.len() >= 256 && self.sync_changed_split(changed, create, inline_fast) {
+            return;
         }
         self.sync_changed_serial(changed, create, inline_fast);
+    }
+
+    /// Syncs `changed` in parallel when it holds two or more slot-stripe
+    /// buckets: reports whether it split, leaving the caller's own call to make
+    /// when every slot falls in one bucket anyway.
+    fn sync_changed_split(&self, changed: &[(u32, u64)], create: bool, inline_fast: bool) -> bool {
+        let mut buckets: [Vec<(u32, u64)>; 4] = Default::default();
+        for &item in changed {
+            let sid = (item.0 as usize >> 8) & (SLOT_LOCKS - 1);
+            buckets[sid & 3].push(item);
+        }
+        if buckets.iter().filter(|b| !b.is_empty()).count() < 2 {
+            return false;
+        }
+        rayon::scope(|s| {
+            for bucket in &buckets {
+                if !bucket.is_empty() {
+                    s.spawn(move |_| self.sync_changed_serial(bucket, create, inline_fast));
+                }
+            }
+        });
+        true
     }
 
     fn sync_changed_serial(&self, changed: &[(u32, u64)], create: bool, inline_fast: bool) {
@@ -4328,54 +4335,99 @@ mod tests {
         }
     }
 
+    /// The inline fast path mirrors constant and placed buffer slots without
+    /// building a `ViewPin`; with it off the same slots go through
+    /// `write_view_in_stripe`. Sync the same records into two heaps, one path
+    /// each, and every slot word must match: the entry, the null view, the wrap
+    /// id with its UAV bit, the address words and the stride. Once through
+    /// `sync_changed_serial` and once with enough changed slots for the split.
     #[test]
-    fn sync_ranges_parallel_matches_inline_buffer_and_uav_bit() {
-        let Some(heap) = MetalHeap::new(false, 16) else {
-            println!("SKIPPED sync_ranges_parallel_matches_inline_buffer_and_uav_bit: no Metal bridge");
+    fn a_full_sync_matches_the_inline_fast_path_slot_for_slot() {
+        let name = "a_full_sync_matches_the_inline_fast_path_slot_for_slot";
+        const SLOTS: u32 = 512;
+        let heaps = || {
+            (
+                MetalHeap::new(false, SLOTS),
+                MetalHeap::new(false, SLOTS),
+                MetalHeap::new(false, SLOTS),
+                MetalHeap::new(false, SLOTS),
+            )
+        };
+        let (Some(serial_full), Some(serial_fast), Some(split_full), Some(split_fast)) = heaps() else {
+            println!("SKIPPED {name}: no Metal bridge");
             return;
         };
-        // SAFETY: page-aligned memory owned by this test.
-        let heap_mem = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
-        // SAFETY: page-aligned buffer backing owned by this test.
-        let buf_mem = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
-        assert_ne!(heap_mem, 0);
-        assert_ne!(buf_mem, 0);
-        crate::metal::memory::wrap(buf_mem as usize, 1 << 16);
-        let expected_place = crate::metal::memory::translate(buf_mem, 256).expect("wrapped test buffer");
-
-        let step = 32u64;
-        let cbv_words = super::super::inline::words(&View::Constant(buf_mem, 256), true).expect("inline cbv");
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        // SAFETY: pages of ours: one for the records, one for the memory they view.
+        let (record, mem) = unsafe {
+            (
+                VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as u64,
+                VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as u64,
+            )
+        };
+        assert_ne!(record, 0);
+        assert_ne!(mem, 0);
+        crate::metal::memory::wrap(mem as usize, 1 << 16);
         let mut resource = [0u32; 14];
         resource[0] = 1;
-        resource[4] = 65536;
-        let mut uav_desc = [0u32; 16];
-        uav_desc[..10].copy_from_slice(&[0, 1, 2, 0, 10, 48, 0, 0, 0, 0]);
-        (uav_desc[10], uav_desc[11]) = (buf_mem as u32, (buf_mem >> 32) as u32);
-        let uav_words = super::super::inline::words(&View::Placed(true, resource, uav_desc), true).expect("inline uav");
-
-        // SAFETY: inside `heap_mem` (64 KiB).
-        unsafe {
-            (heap_mem as *mut [u32; 3]).write_unaligned([VIEW_TAG, cbv_words[0], cbv_words[1]]);
-            ((heap_mem + step) as *mut [u32; 3]).write_unaligned([VIEW_TAG, uav_words[0], uav_words[1]]);
+        resource[4] = 1 << 16;
+        // A structured UAV of 10 48-byte elements, and a typed SRV of RGBA32F.
+        let mut structured = [0u32; 16];
+        structured[..10].copy_from_slice(&[0, 1, 2, 0, 10, 48, 0, 0, 0, 0]);
+        let (addr, hi) = ((mem + 4096) as u32, ((mem + 4096) >> 32) as u32);
+        (structured[10], structured[11]) = (addr, hi);
+        let mut typed = [0u32; 16];
+        typed[..10].copy_from_slice(&[2, 1, 0x1688, 0, 4, 0, 1000, 0, 0, 0]);
+        let (addr, hi) = ((mem + 8192) as u32, ((mem + 8192) >> 32) as u32);
+        (typed[10], typed[11]) = (addr, hi);
+        let mut changed = Vec::with_capacity(SLOTS as usize);
+        for i in 0..SLOTS {
+            let at = record + u64::from(i) * 64;
+            let named = |view: &View| super::super::inline::words(view, true).expect("a record the fast path names");
+            let (tag, words) = match i % 4 {
+                // A constant buffer view: the inline constant path.
+                0 => (VIEW_TAG, named(&View::Constant(mem + u64::from(i % 64) * 64, 128))),
+                // A structured UAV: the inline placed path, with the UAV bit.
+                1 => (VIEW_TAG, named(&View::Placed(true, resource, structured))),
+                // A typed SRV: no inline shape, so both paths write it as a view.
+                2 => (VIEW_TAG, named(&View::Placed(false, resource, typed))),
+                // A slot the title cleared: both paths clear it.
+                _ => (0, [0, 0]),
+            };
+            // SAFETY: inside our record page, 64 bytes a slot.
+            unsafe { (at as *mut [u32; 3]).write_unaligned([tag, words[0], words[1]]) };
+            changed.push((i, at));
         }
-        // Directly exercise `write_inline_buffer_in_stripe` and `sync_ranges_parallel`.
-        heap.sync_ranges_parallel(&[(0, 4)], 4, heap_mem, step);
-        let (_, e0) = heap.probe_entry(0).expect("slot 0");
-        assert_eq!(e0.gpu, expected_place.gpu);
-        assert_eq!(e0.metadata, 256);
-        assert_eq!(heap.slot_wraps[0].load(Ordering::Acquire) & UAV_BIT, 0);
+        assert!(changed.len() >= 300, "enough changed slots for the split");
+        let stride = |h: &MetalHeap, i: usize| {
+            let strides = h.strides.as_ref().expect("the view-stride table");
+            // SAFETY: inside the table, a dword per slot.
+            unsafe { strides.at.cast::<u32>().add(i).read() }
+        };
+        let compare = |full: &MetalHeap, fast: &MetalHeap, how: &str| {
+            for i in 0..SLOTS as usize {
+                let what = format!("{how}: slot {i}");
+                assert_eq!(full.probe_entry(i as u32), fast.probe_entry(i as u32), "{what}: entry");
+                assert_eq!(full.slot_nulls[i].load(Ordering::Relaxed), fast.slot_nulls[i].load(Ordering::Relaxed), "{what}: null view");
+                assert_eq!(full.slot_wraps[i].load(Ordering::Relaxed), fast.slot_wraps[i].load(Ordering::Relaxed), "{what}: wrap and UAV bit");
+                assert_eq!(full.probe_view_address(i as u32), fast.probe_view_address(i as u32), "{what}: address words");
+                assert_eq!(stride(full, i), stride(fast, i), "{what}: stride");
+            }
+        };
+        serial_full.sync_changed_serial(&changed, false, false);
+        serial_fast.sync_changed_serial(&changed, false, true);
+        compare(&serial_full, &serial_fast, "sync_changed_serial");
+        assert!(split_full.sync_changed_split(&changed, false, false), "the split is reached");
+        assert!(split_fast.sync_changed_split(&changed, false, true));
+        compare(&split_full, &split_fast, "sync_changed_split");
 
-        let (_, e1) = heap.probe_entry(1).expect("slot 1");
-        assert_eq!(e1.gpu, expected_place.gpu + 96);
-        assert_eq!(e1.metadata, 480);
-        assert_ne!(heap.slot_wraps[1].load(Ordering::Acquire) & UAV_BIT, 0, "placed UAV keeps UAV_BIT");
-
-        drop(heap);
-        crate::metal::memory::unwrap(buf_mem as usize, 1 << 16);
-        // SAFETY: unwrapped and heap dropped.
+        crate::metal::memory::unwrap(mem as usize, 1 << 16);
+        drop((serial_full, serial_fast, split_full, split_fast));
+        // SAFETY: ours, no longer used.
         unsafe {
-            VirtualFree(heap_mem as *mut _, 0, MEM_RELEASE);
-            VirtualFree(buf_mem as *mut _, 0, MEM_RELEASE);
+            VirtualFree(record as *mut _, 0, MEM_RELEASE);
+            VirtualFree(mem as *mut _, 0, MEM_RELEASE);
         }
     }
+
 }

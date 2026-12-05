@@ -32,6 +32,7 @@ use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing
 use crate::{HleModule, hle_export};
 
 mod read_cache;
+mod store;
 #[cfg(feature = "diagnostics")]
 mod request_trace;
 
@@ -147,6 +148,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let read_cache = read_cache::ReadCache::for_source(&name, &file);
+    // The decoded-result store's name for the file (`VICTORY_DSTORAGE_STORE`).
+    let store_id = store::FileId::of(&name, &file);
     // SAFETY: the title passes a NUL-terminated path.
     let wide_path = unsafe {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
@@ -158,7 +161,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let file = Instance::create(
         Object::new("dstorage file", &FILE_VTABLE),
-        File { file, path: name, read_cache, wide_path, id },
+        File { file, path: name, read_cache, wide_path, id, store_id },
     );
     put(out, file)
 }
@@ -308,6 +311,8 @@ struct File {
     /// workers' own handles (`VICTORY_DSTORAGE_HANDLE_PER_WORKER=1`).
     wide_path: Vec<u16>,
     id: u64,
+    /// The decoded-result store's name for it (`VICTORY_DSTORAGE_STORE`).
+    store_id: Option<store::FileId>,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -1298,19 +1303,50 @@ fn execute(
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| {
+        let wanted = store::wanted(request, store_file_id(request));
+        if let Some(stored) = wanted.as_ref().and_then(store::Wanted::get) {
+            let bytes = stored.bytes();
+            let n = bytes.len().min(size);
+            return into_destination(request, size, |out| {
+                out[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
+            })
+            .map_err(|hr| fail(hr, "copying from the store"));
+        }
+        let mut kept = None;
+        into_destination(request, size, |out| {
             read_into(
                 request, out,
                 #[cfg(feature = "diagnostics")]
                 file_timing,
-            ).map(|()| size)
-        }).map_err(|hr| fail(hr, "copying"));
+            )?;
+            if let Some(wanted) = &wanted {
+                kept = wanted.keep(&out[..size]);
+            }
+            Ok(size)
+        }).map_err(|hr| fail(hr, "copying"))?;
+        if let (Some(wanted), Some(kept)) = (wanted, kept) {
+            wanted.put(kept);
+        }
+        return Ok(());
     }
     let tables = if bc != 0 {
         Some(bcpack_tables()?)
     } else {
         None
     };
+    // The store: a request from a file it holds is written from there,
+    // through the same destination path as a decode.
+    let wanted = store::wanted(request, store_file_id(request));
+    if let Some(stored) = wanted.as_ref().and_then(store::Wanted::get) {
+        let bytes = stored.bytes();
+        let n = bytes.len().min(size);
+        into_destination(request, size, |out| {
+            out[..n].copy_from_slice(&bytes[..n]);
+            Ok(n)
+        })?;
+        return Ok(());
+    }
     let source = stage_stats::time(stage_stats::READ, request.source_size as usize, || read_source(
         request,
         #[cfg(feature = "diagnostics")]
@@ -1326,12 +1362,22 @@ fn execute(
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => stage_stats::time(stage_stats::BCPACK, out.len(), || bcpack::decode(bc, &source, out, tables))
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => stage_stats::time(stage_stats::INFLATE, out.len(), || inflate(&source, out)).map_err(|hr| fail(hr, "zlib")),
+    let mut kept = None;
+    into_destination(request, size, |out| {
+        let n = match tables {
+            Some(tables) => stage_stats::time(stage_stats::BCPACK, out.len(), || bcpack::decode(bc, &source, out, tables))
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            None => stage_stats::time(stage_stats::INFLATE, out.len(), || inflate(&source, out)).map_err(|hr| fail(hr, "zlib")),
+        }?;
+        if let Some(wanted) = &wanted {
+            kept = wanted.keep(&out[..n]);
+        }
+        Ok(n)
     })?;
+    if let (Some(wanted), Some(kept)) = (wanted, kept) {
+        wanted.put(kept);
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1339,6 +1385,20 @@ fn execute(
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// The store's name for a request's file (none for a memory source or
+/// without a store).
+fn store_file_id(request: &Request) -> Option<&store::FileId> {
+    if request.options & MEMORY_SOURCE != 0 {
+        return None;
+    }
+    // SAFETY: a file object we created; the title keeps it open until the
+    // request completes.
+    unsafe { &*request.source.cast::<Instance<File>>() }
+        .state
+        .store_id
+        .as_ref()
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream

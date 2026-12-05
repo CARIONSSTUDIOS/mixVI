@@ -105,6 +105,25 @@ fn stamp(w: &Wrap) {
     w.last_frame.store(crate::frame::current(), Ordering::Relaxed);
 }
 
+/// The first address in `[va, va + len)` no wrap holds, found by walking from
+/// the wrap holding `va` to the wrap that starts where it ends, and so on;
+/// `None` where wraps hold all of it. Where a view of the range is cut short,
+/// this is the page a wrap must arrive on for the view to be made whole.
+///
+/// From macbox-gdk cd4a2e5d14.
+pub(crate) fn first_gap(va: u64, len: u64) -> Option<u64> {
+    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let end = va.saturating_add(len);
+    let mut at = va;
+    while at < end {
+        match map.range(..=at as usize).next_back() {
+            Some((&start, w)) if (at as usize) - start < w.len => at = (start + w.len) as u64,
+            _ => return Some(at),
+        }
+    }
+    None
+}
+
 /// Incremented each time a new wrap is added.
 pub(crate) fn wrap_epoch() -> u64 {
     WRAP_EPOCH.load(Ordering::Acquire)

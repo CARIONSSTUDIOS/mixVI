@@ -1791,3 +1791,13 @@ The [local replay control](docs/reproduce-mixvi.md#reproduce-the-flashback-failu
 Replay `vimac-rebuilt-memory-bank-adaptive-motion-20261205-032758` stopped on the first Metal out-of-memory error around +578 s before reaching the teller. Peak sampled device allocation was 12,320 MiB and system swap rose from 2,210 to 4,010 MiB. The last summary at +575.7 s reported 0.62 FPS and 1,497 ms of completed GPU time per frame. The longest gap was 3,271 ms. Over the 38 seconds leading into the flashback, active owned spans rose from 1,328 to 2,064 MiB, while the root-only portion rose from 107 to 516 MiB. Most new direct span allocations came from descriptor buffer views. Compare the same flashback transition before changing graphics settings.
 
 The 10,600 MiB soft-budget repeat `vimac-rebuilt-memory-bank-headroom-motion-20261205-034133` reached the bank interior and responded to aiming. It stopped on the first Metal out-of-memory error at about +594 s. Its last complete sample at +591.7 s showed 13,139 MiB device allocation and 0.68 FPS. Peak system swap was 3,986 MiB and the longest gameplay gap was 1,789 ms. During the last 46-second allocation interval, active owned spans grew from 2,048 to 2,998 MiB and root spans grew from 289 to 745 MiB. Five residency candidates were available in the last complete frame summary and the residency set reported zero refused additions. The bank interior showed blown-out exposure and missing geometry. The earlier soft target remains a test setting.
+
+### larp ports (6 December 2026)
+
+The larp source (GIMZZY build, a GPL-3.0 VIctory fork for Windows and NVIDIA) was reviewed for Mac fixes. Ported: the per-program code patches (`VICTORY_CODE_PATCHES`, table written by `tools/macos/larp-code-patches.py` outside the repository) and the DirectStorage decoded-result store (`VICTORY_DSTORAGE_STORE`, widened to every read). Both are on in `play-main-mac.sh` when their file or folder can be used. Measurements are in [the reproduction guide](docs/reproduce-mixvi.md#larps-code-patches-and-the-directstorage-store).
+
+Not ported yet, each a D3D12 subsystem that needs a Metal rewrite:
+- Card-only streamed mips (`larp-gpu` `mips.rs`, `pager.rs`, `pieces.rs`, `texevents.rs`, and `apps/larp` `mips.rs` and `pieces.rs`). The title's mip-streaming functions are replaced so that streamed levels live only in host textures. This is larp's main memory saving.
+- Host ray tracing (`rt.rs`, `larp-shader` `sites.rs` and `sites/table.rs`), with the replacement shaders under `shaders/replace` that need it.
+- The per-program lowering lists (`by_hash` `WHOLE`, `CHOSEN_SAMPLERS`, `IDLE_LDS_READS` and others), which name lowering forms MIXVI's translator does not have.
+

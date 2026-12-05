@@ -203,6 +203,33 @@ A bridge-only trial emitted each compute barrier just before the next dispatch i
 
 Both runs recorded zero GPU errors and no out-of-memory error. The trial removed about 7% of barriers without a measurable change in FPS or GPU time, so it was not kept. Frame time is set by 50–75 ms of GPU shader work spread across many passes.
 
+### larp's code patches and the DirectStorage store
+
+Two pieces of larp (a GPL-3.0 Windows fork of VIctory, GIMZZY build) run on the Mac. The standard launcher turns both on when it can.
+
+**Code patches** (`VICTORY_CODE_PATCHES=<file>`). larp swaps stretches of single programs' console code before translation, for wave64 code with no exact form on 32-lane waves. Examples are the water tile list's slot election, which drew black blocks in the water reflection, the waterline transmission programs, tiled local lights, the character cut-out shaders and the GPU heap defrag scan. The table holds the title's instruction words, so it never enters the repository. Write it once from your copy of the larp source:
+
+```sh
+python3 -I tools/macos/larp-code-patches.py <larp source folder> ~/Library/Caches/MIXVI/larp/code-patches.txt
+```
+
+`play-main-mac.sh` passes the file when it exists. The translation cache keys on the table, so the first launch after a new table translates every shader again (about 5 minutes on M4). The prewarm log's `code patches N applied:` line names the programs that matched.
+
+**DirectStorage store** (`VICTORY_DSTORAGE_STORE=<Windows path of a folder>`). Every finished read from a file is kept in the folder, in `data.bin` and `index.bin`. The same request later is served from the internal SSD instead of the game's archive on the external drive. `VICTORY_DSTORAGE_STORE_GB` caps it, 16 GB by default. The store stops adding entries at the cap and has no eviction yet. `VICTORY_DSTORAGE_STORE_KINDS=bcpack` keeps only BCPack requests, as larp does. `play-main-mac.sh` uses `~/Library/Caches/MIXVI/dstorage-store` when that folder exists or the disk has 24 GB free. Set `VICTORY_DSTORAGE_STORE=` to turn it off. A `dstorage store (10 s)` line reports what it served and stored.
+
+Measured on the 16 GB M4 bank route (420 s, Series S profile, raised wired limit):
+
+| Bank route, M4 | Merged main | Patches + store, first run | Patches + store, warm store |
+| --- | ---: | ---: | ---: |
+| Requests served from the store | – | 62% (filling an empty store) | 96% (447,133) |
+| Read stage, busy s per s | 8.47 | 7–8 (misses only) | 0.25 |
+| FPS by window | 11.9 / 7.1 / 9.9 / 13.3 / 13.4 / 4.3 | 13.7 / 11.2 / 12.2 / 16.9 / 14.2 / 13.0 | 11.6 / 9.0 / 10.6 / 11.1 / 12.9 / 11.9 |
+| Longest gap after +70 s | 688 ms | 497 ms | 774 ms |
+| Peak sampled Metal allocation | 11,630 MiB | 11,866 MiB | 12,266 MiB |
+| Peak swap | 2,335 MiB | 2,332 MiB | 2,284 MiB |
+
+All three runs recorded zero GPU errors and no out-of-memory error. 19 of the 24 code patches applied on the route, and the same 195 programs were refused as without them. FPS stays GPU-bound and varies by run. The store removes the read bottleneck, and the first store run reached the prison scenes earlier on the timed route. One route fills about 14 GB of store.
+
 ### Restart from the opening
 
 The title autosaves during replays, so a later launch resumes mid-story. Move your own save folder, `drive_c/users/crossover/AppData/Local/victory/data/<title id>/saves` in the play prefix, aside once under a new name. Before each later opening comparison, remove only the `saves` folder the previous test run created.

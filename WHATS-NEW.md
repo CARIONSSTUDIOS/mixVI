@@ -4,6 +4,12 @@ MIXVI development and Mac testing use `main` in the existing checkout. The histo
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## MIXVI on M4 (6 December 2026)
+
+Collaborator PRs 50, 51, 52, 64, 65 and 66, plus the fix commit of PR 53, are merged. A combined 420-second bank-route replay recorded zero GPU errors and no out-of-memory error. Peak sampled Metal allocation was 11,956 MiB, and the longest gap was 399 ms.
+
+Two pieces of larp, a GPL-3.0 Windows fork of VIctory, now run on the Mac. Its per-program code patches cover the water reflection's tile list, the waterline transmission, tiled local lights, character cut-out shaders and the heap defrag scan. Its DirectStorage store, widened here to every read, keeps finished reads on the internal SSD. With a warm store, 96% of the route's requests came from the SSD, and the read stage fell from 8.47 to 0.25 busy-seconds per second. The standard launcher turns both on when it can. FPS is still GPU-bound at about 10–17. [Reproduction and measurements](docs/reproduce-mixvi.md#larps-code-patches-and-the-directstorage-store)
+
 ## MIXVI on M4 (5 December 2026)
 
 The texture upload queue now continues after an oversized speculative single-mip texture is refused while smaller copies can still fit. A separate opt-in buffer descriptor optimization completed a 250-second replay with a 730 ms maximum gameplay gap, 11,530 MiB peak sampled Metal allocation, and zero Metal command errors. [Reproduction settings](docs/reproduce-mixvi.md#reproduce-the-16-gb-memory-failure)

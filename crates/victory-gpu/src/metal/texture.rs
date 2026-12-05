@@ -2691,7 +2691,7 @@ fn make_with_mip_policy(
             let budget = low_detail_bytes();
             let mut tried_low = false;
             // A small texture whose whole chain already fits the low-detail
-            // per-texture budget, OR any 1-mip texture up to 4 MiB (e.g.
+            // per-texture budget, or any 1-mip texture up to 8 MiB (e.g.
             // 128x256x8 RGBA8_SRGB skin/LUT arrays which have no smaller mip
             // to drop to and would otherwise stay pitch-black stand-ins), may
             // use the low-detail room directly.
@@ -2737,7 +2737,10 @@ fn make_with_mip_policy(
                 // texture exceeds `low_detail_bytes` while low-detail room
                 // remains for other slots in the heap.
                 let spec = SPECULATIVE.with(|c| c.get());
-                let hold = !spec || tried_low || total_copy_bytes().saturating_add(4096) > copy_limit(true);
+                let oversized_single_mip = mips == 1 && full_bytes > budget;
+                let hold = !spec
+                    || (tried_low && !oversized_single_mip)
+                    || total_copy_bytes().saturating_add(4096) > copy_limit(true);
                 note_refused(mips, desc, full_bytes, hold);
                 return None;
             }

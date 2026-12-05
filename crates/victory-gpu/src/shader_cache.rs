@@ -892,6 +892,21 @@ pub(crate) fn phone_emissive_probe_for(hash: &str) -> victory_shader::emit::Phon
     probe
 }
 
+/// Whether `hash` (the first 16 hex chars of the container's BLAKE3) is in the
+/// tiled sun-shadow PPPC set that `VICTORY_METAL_PPPC_SCALAR_ORIGINS=1` enables
+/// scalar-origin skip opening for.
+fn pppc_scalar_origins_hash(hash: &str) -> bool {
+    matches!(
+        hash,
+        crate::pipeline::metal::PPPC_CHECKERBOARD
+            | "56f3bf2d9388e5a7"
+            | "ce79e9eba7ae0348"
+            | "466ec41d3f9d24c0"
+            | "f133e35efed2a48a"
+            | "fa0bd10a35bfef3c"
+    )
+}
+
 /// [`host_shader`] made from `options` instead of this run's (cached under
 /// their own key): the BVH builder's own forms (`crate::pipeline::builder`).
 pub(crate) fn host_shader_with(
@@ -924,13 +939,7 @@ pub(crate) fn host_shader_with(
         && *PPPC_SCALAR_ORIGINS.get_or_init(|| crate::switch::on("VICTORY_METAL_PPPC_SCALAR_ORIGINS"))
     {
         let hash = blake3::hash(container).to_hex();
-        options.pppc_scalar_origins = matches!(
-            &hash[..16],
-            crate::pipeline::metal::PPPC_CHECKERBOARD
-                | "56f3bf2d9388e5a7"
-                | "ce79e9eba7ae0348"
-                | "466ec41d3f9d24c0"
-        );
+        options.pppc_scalar_origins = pppc_scalar_origins_hash(&hash[..16]);
         if options.pppc_scalar_origins {
             tracing::debug!(hash = &hash[..16], "metal PPPC scalar origins enabled");
         }
@@ -1929,5 +1938,21 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 1));
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], None, 0));
+    }
+
+    #[test]
+    fn pppc_scalar_origins_covers_all_four_half_local_sun_mask_variants() {
+        for hash in [
+            crate::pipeline::metal::PPPC_CHECKERBOARD,
+            "ce79e9eba7ae0348",
+            "f133e35efed2a48a",
+            "fa0bd10a35bfef3c",
+            "56f3bf2d9388e5a7",
+            "466ec41d3f9d24c0",
+        ] {
+            assert!(pppc_scalar_origins_hash(hash), "missing {hash}");
+        }
+        assert!(!pppc_scalar_origins_hash("191ecaed66eea3b1"));
+        assert!(!pppc_scalar_origins_hash("be6ce5d849d51127"));
     }
 }

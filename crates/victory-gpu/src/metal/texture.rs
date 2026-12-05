@@ -2043,6 +2043,16 @@ const UPGRADE_AGE: u64 = 120;
 /// does not churn the cache.
 const UPGRADES_PER_SWEEP: usize = 8;
 
+/// Whether [`upgrade_low`] may take a copy out to be made whole again: a
+/// low-detail copy of a whole chain (`first_mip` 0 is a copy of the whole
+/// chain) that the GPU has not written. A copy the GPU wrote holds what a draw
+/// or a copy into a retained mip put there, and a fresh one is filled from
+/// title memory, which never held those levels, so making it whole would throw
+/// them away ([`promote_bake_copy`] keeps such a copy for the same reason).
+fn upgradable(target: bool, first_mip: u32, full_bytes: u64, est_bytes: u64, gpu_written: bool) -> bool {
+    !target && first_mip != 0 && full_bytes > est_bytes && !gpu_written
+}
+
 /// Makes low-detail copies a draw sampled recently whole again while the
 /// cache's cap has room for the full copy: the copy is taken out of
 /// [`TEXTURES`], its slots emptied, and the next draw that samples one makes
@@ -2061,7 +2071,13 @@ fn upgrade_low(frame: u64) {
         let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
         let Some(map) = map.as_ref() else { return };
         for t in map.values() {
-            if t.target || t.first_mip == 0 || t.full_bytes <= t.est_bytes {
+            if !upgradable(
+                t.target,
+                t.first_mip,
+                t.full_bytes,
+                t.est_bytes,
+                t.gpu_written.load(Ordering::Relaxed),
+            ) {
                 continue;
             }
             // A copy no draw sampled stays coarse: making it whole would fill
@@ -4957,6 +4973,20 @@ mod tests {
         forget_copy(&low);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
+    }
+
+    /// A low-detail copy the GPU has written is not made whole again: a fresh
+    /// copy is filled from title memory, which never held the levels the GPU
+    /// wrote (hand port of BareMetalVI 109c54b7).
+    #[test]
+    fn a_gpu_written_low_detail_copy_is_not_made_whole_again() {
+        // A copy of a 1 MiB chain that keeps the smaller mips (64 KiB).
+        assert!(upgradable(false, 4, 1 << 20, 64 << 10, false));
+        assert!(!upgradable(false, 4, 1 << 20, 64 << 10, true), "the GPU wrote it");
+        // The rest of what the sweep leaves alone.
+        assert!(!upgradable(true, 4, 1 << 20, 64 << 10, false), "a target");
+        assert!(!upgradable(false, 0, 1 << 20, 64 << 10, false), "the whole chain");
+        assert!(!upgradable(false, 4, 64 << 10, 64 << 10, false), "nothing to gain");
     }
 
     #[test]

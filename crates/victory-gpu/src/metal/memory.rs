@@ -3367,9 +3367,13 @@ mod tests {
     fn a_physical_section_is_one_small_buffer_of_its_own() {
         let _held = counting_tests();
         let name = "a_physical_section_is_one_small_buffer_of_its_own";
-        // 32 MiB, in 64 KiB pages, is what one named page may pin.
+        // With pooling disabled, one named page may pin its 32 MiB section.
         assert_eq!(crate::alias::section_pages() * (64 << 10), crate::alias::SECTION_PIECES);
         assert_eq!(crate::alias::SECTION_PIECES, 32 << 20);
+        if !std::env::var("VICTORY_METAL_POOL_SECTIONS").is_ok_and(|v| v.trim() == "0") {
+            println!("SKIPPED {name}: needs VICTORY_METAL_POOL_SECTIONS=0");
+            return;
+        }
         let Some(m) = super::super::metal() else {
             println!("SKIPPED {name}: no Metal bridge");
             return;

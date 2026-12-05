@@ -2116,9 +2116,27 @@ fn evict_idle_with_pool_guard(
         m.residents(&handles, false);
         super::budget::taken(&handles);
     }
-    EVICTED.fetch_add(gone.len() as u64, Ordering::Relaxed);
-    EVICT_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    // A wrap whose handle a kept pooled section still holds stayed in the
+    // device's memory: its pages are unnamed, but nothing left the residency
+    // set, so it is not evicted.
+    let stayed: std::collections::HashSet<super::Handle> = if keep_pooled {
+        gone.iter().map(|&(handle, ..)| handle).filter(|&handle| !handles.contains(&handle)).collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let (evicted, evicted_bytes) = evicted_totals(&gone, &stayed);
+    EVICTED.fetch_add(evicted, Ordering::Relaxed);
+    EVICT_BYTES.fetch_add(evicted_bytes, Ordering::Relaxed);
     (gone.len(), bytes)
+}
+
+/// The wraps of `gone` that really left the GPU's residency set, and their
+/// bytes: a wrap whose handle is in `kept` still shares its memory with a
+/// pooled section nothing may remove individually, so only its pages went.
+fn evicted_totals(gone: &[(super::Handle, usize, usize)], kept: &std::collections::HashSet<super::Handle>) -> (u64, u64) {
+    gone.iter().filter(|&&(handle, ..)| !kept.contains(&handle)).fold((0, 0), |(count, bytes), &(_, _, len)| {
+        (count + 1, bytes.saturating_add(len as u64))
+    })
 }
 
 /// Logs the breakdown of Metal buffer memory (owned spans, owned wraps, and
@@ -2457,8 +2475,14 @@ fn trim_idle_spans(frame: u64, idle: u64, trim_nonresident: bool, trim_roots: bo
         roots += usize::from(root);
     }
     super::pages::free_ids(&ids);
-    if retired != roots {
-        // Root-only retirements cannot affect a recorded command: its span would be pinned.
+    if retired != 0 {
+        // Any retirement invalidates a list's recorded root views. A pin only
+        // proves a span is live when the resolve that made it is still the
+        // only path to it, and a recording's root-view cache returns the place
+        // it stored without resolving again, so it never re-pins
+        // (`list::metal::translate_root_view_cached`). A retired root span's
+        // pair id may be another span's by now, so the cache has to be dropped
+        // either way.
         MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
     }
     (retired, bytes, roots)
@@ -3122,6 +3146,61 @@ mod tests {
         assert_eq!(direct.wrap_id, revived.wrap_id);
         trim_idle_spans(frame, 64, false, true);
         assert!(SPANS.read().unwrap().contains_key(&(base, LEN)), "a general byte-range lookup prevents early retirement");
+        super::super::pages::buffer_released(base as u64, LEN as u64);
+        unwrap(base, LEN);
+        // SAFETY: the title pages belong to this test and have been unwrapped.
+        unsafe { VirtualFree(memory.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_section_kept_resident_is_not_counted_as_evicted() {
+        const PAGE: usize = 1 << 16;
+        // Two views of one pooled section (handle 7) and one buffer of its own.
+        let gone = [(7, 0, PAGE), (7, PAGE, PAGE), (9, 0x2_0000, 2 * PAGE)];
+        assert_eq!(evicted_totals(&gone, &Default::default()), (3, (4 * PAGE) as u64), "nothing kept: every wrap left");
+        let stayed = [(7, 0, PAGE), (7, PAGE, PAGE)].into_iter().map(|(handle, ..): (super::Handle, usize, usize)| handle).collect();
+        assert_eq!(
+            evicted_totals(&gone, &stayed),
+            (1, (2 * PAGE) as u64),
+            "a pooled section kept resident still holds its views' memory"
+        );
+    }
+
+    #[test]
+    fn retiring_a_root_only_span_rebases_recorded_views() {
+        let _held = counting_tests();
+        let name = "retiring_a_root_only_span_rebases_recorded_views";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const PAGE: usize = 1 << 16;
+        const LEN: usize = 2 * PAGE;
+        // SAFETY: a fresh, aligned title range owned by this test.
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!memory.is_null());
+        let base = memory as usize;
+        wrap(base, PAGE);
+        wrap(base + PAGE, PAGE);
+        super::super::pages::name_buffer(base as u64, LEN as u64);
+        let (prior, pins) = collecting(|| translate_root_view(base as u64).expect("owned root span"));
+        assert!(prior.id.is_some(), "a root view binds through a heap pair");
+        let frame = crate::frame::current().saturating_add(90);
+        drop(pins);
+        let before = move_epoch();
+        let (retired, _, roots) = trim_idle_spans(frame, 64, false, true);
+        assert!(retired >= 1 && roots >= 1, "the idle root-only span was retired");
+        assert!(!SPANS.read().unwrap().contains_key(&(base, LEN)));
+        // A recording's root-view cache hands back the place it stored without
+        // resolving again, so it never re-pins: retiring the span has to be
+        // enough for the next recorded command to resolve the address afresh
+        // (`list::metal::with` clears on a new `move_epoch`).
+        assert_ne!(
+            move_epoch(),
+            before,
+            "a root-only retirement still rebases recorded views, whose pair id may belong to another span now"
+        );
         super::super::pages::buffer_released(base as u64, LEN as u64);
         unwrap(base, LEN);
         // SAFETY: the title pages belong to this test and have been unwrapped.

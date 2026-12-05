@@ -1990,6 +1990,22 @@ pub(crate) fn evict_idle(frame: u64, m: &super::Metal, idle: u64, pinned: &std::
     evict_idle_with_pool_guard(frame, m, idle, pinned, keep_pooled)
 }
 
+/// Sum, over each `[start, end)` interval, of its bytes that lie inside the
+/// non-overlapping `[start -> end)` ranges of `covered`. Intervals may overlap
+/// each other; each counts on its own.
+fn intervals_covered_bytes(intervals: &[(usize, usize)], covered: &BTreeMap<usize, usize>) -> u64 {
+    let mut total = 0u64;
+    for &(start, end) in intervals {
+        let first = covered.range(..=start).next_back().map_or(start, |(&s, _)| s);
+        for (&s, &e) in covered.range(first..end) {
+            let lo = s.max(start);
+            let hi = e.min(end);
+            total += hi.saturating_sub(lo) as u64;
+        }
+    }
+    total
+}
+
 fn evict_idle_with_pool_guard(
     frame: u64,
     m: &super::Metal,
@@ -2147,21 +2163,90 @@ fn log_memory_breakdown() {
     if n >= 3 && n % 20 != 0 {
         return;
     }
-    let (owned_spans, owned_spans_bytes, root_spans_bytes) = {
+    let span_trace = trace_span_creations();
+    // Owned-span bytes whose title pages a named (resident) wrap also covers.
+    // Metal counts both buffers in its allocated size.
+    let span_wrap_double = span_trace.then(|| {
+        let intervals: Vec<(usize, usize)> = {
+            let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+            spans.iter().filter(|(_, w)| w.owned).map(|(&(s, _), w)| (s, s.saturating_add(w.len))).collect()
+        };
+        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        let now = crate::frame::current();
+        let mut named = BTreeMap::new();
+        let mut idle = Vec::new();
+        for (&s, w) in map.iter().filter(|(_, w)| w.id.is_some()) {
+            let end = s.saturating_add(w.len);
+            named.insert(s, end);
+            if now.saturating_sub(w.last_frame.load(Ordering::Relaxed)) >= 32 {
+                idle.push((s, end));
+            }
+        }
+        // Classify each owned span by why its run is not one section's slice:
+        // only section boundaries crossed end-to-start (a larger section
+        // would make it a virtual span), or scattered pages and owned wraps.
+        let section = crate::alias::SECTION_PIECES;
+        let mut boundary_only = 0u64;
+        for &(s, e) in &intervals {
+            let Some((&first, _)) = map.range(..=s).next_back() else { continue };
+            let mut prev: Option<(super::Handle, usize, usize, bool)> = None;
+            let mut boundary = false;
+            let mut other = false;
+            for (_, w) in map.range(first..e) {
+                if let Some((h, base, len, owned)) = prev {
+                    if owned || w.owned {
+                        other = true;
+                    } else if h == w.handle && base + len == w.base_offset {
+                    } else if h != w.handle && base + len == section && w.base_offset == 0 {
+                        boundary = true;
+                    } else {
+                        other = true;
+                    }
+                }
+                prev = Some((w.handle, w.base_offset, w.len, w.owned));
+            }
+            if boundary && !other {
+                boundary_only += (e - s) as u64;
+            }
+        }
+        drop(map);
+        // Named wraps a span holds whole and no direct use refreshed lately.
+        let span_starts: BTreeMap<usize, usize> = intervals.iter().fold(BTreeMap::new(), |mut m, &(s, e)| {
+            let slot = m.entry(s).or_insert(e);
+            *slot = (*slot).max(e);
+            m
+        });
+        let longest = SPAN_MAX.load(Ordering::Relaxed) as usize;
+        let idle_inside: u64 = idle.iter().filter(|&&(s, e)| {
+            span_starts.range(s.saturating_sub(longest)..=s).any(|(_, &span_end)| span_end >= e)
+        }).map(|&(s, e)| (e - s) as u64).sum();
+        (intervals_covered_bytes(&intervals, &named), idle_inside, boundary_only)
+    });
+    let (owned_spans, owned_spans_bytes, root_spans_bytes, span_overlap) = {
         let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
         let mut on = 0usize;
         let mut ob = 0u64;
         let mut roots = 0u64;
-        for w in spans.values() {
+        let mut covered_end = 0u64;
+        let mut overlap = 0u64;
+        for (&(start, _), w) in spans.iter() {
             if w.owned {
                 on += 1;
                 ob = ob.saturating_add(w.len as u64);
                 if w.root_only.load(Ordering::Relaxed) {
                     roots = roots.saturating_add(w.len as u64);
                 }
+                if span_trace {
+                    // The keys are sorted by title address. Count virtual
+                    // overlap between owned spans without sampling title bytes.
+                    let start = start as u64;
+                    let end = start.saturating_add(w.len as u64);
+                    overlap += covered_end.min(end).saturating_sub(start);
+                    covered_end = covered_end.max(end);
+                }
             }
         }
-        (on, ob, roots)
+        (on, ob, roots, overlap)
     };
     let (owned_wraps, owned_wrap_bytes, sec_handles, sec_bytes) = {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -2196,7 +2281,7 @@ fn log_memory_breakdown() {
         section_mapped_mib = sec_bytes >> 20,
         "metal memory breakdown"
     );
-    if trace_span_creations() {
+    if span_trace {
         let (root_buffer_count, root_buffer_mib) = ROOT_BUFFER_SPANS.totals();
         let (root_window_count, root_window_mib) = ROOT_WINDOW_SPANS.totals();
         let (direct_count, direct_mib) = DIRECT_SPANS.totals();
@@ -2205,6 +2290,10 @@ fn log_memory_breakdown() {
         tracing::info!(
             root_buffer_count, root_buffer_mib, root_window_count, root_window_mib,
             direct_count, direct_mib, raced_count, raced_mib, avoided_count, avoided_mib,
+            owned_span_va_overlap_mib = span_overlap >> 20,
+            owned_span_named_wrap_mib = span_wrap_double.map_or(0, |d| d.0) >> 20,
+            idle_wraps_inside_spans_mib = span_wrap_double.map_or(0, |d| d.1) >> 20,
+            section_boundary_only_span_mib = span_wrap_double.map_or(0, |d| d.2) >> 20,
             "metal span creations"
         );
         let sites = DIRECT_SPAN_SITES.lock().unwrap_or_else(|e| e.into_inner());
@@ -2826,6 +2915,16 @@ pub(crate) fn counting_tests() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn span_bytes_under_named_wraps_count_each_span() {
+        let covered: super::BTreeMap<usize, usize> = [(0, 100), (100, 150), (300, 400)].into_iter().collect();
+        // Fully covered, partly covered across a gap, overlapping spans, and none.
+        assert_eq!(super::intervals_covered_bytes(&[(10, 140)], &covered), 130);
+        assert_eq!(super::intervals_covered_bytes(&[(120, 350)], &covered), 30 + 50);
+        assert_eq!(super::intervals_covered_bytes(&[(0, 50), (25, 75)], &covered), 100);
+        assert_eq!(super::intervals_covered_bytes(&[(150, 300)], &covered), 0);
+    }
+
     use super::*;
 
     #[test]

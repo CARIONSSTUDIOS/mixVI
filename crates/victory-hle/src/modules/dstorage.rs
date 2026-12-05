@@ -147,7 +147,19 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let read_cache = read_cache::ReadCache::for_source(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name, read_cache });
+    // SAFETY: the title passes a NUL-terminated path.
+    let wide_path = unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        let mut v = std::slice::from_raw_parts(path, len).to_vec();
+        v.push(0);
+        v
+    };
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File { file, path: name, read_cache, wide_path, id },
+    );
     put(out, file)
 }
 
@@ -248,8 +260,20 @@ extern "system" fn create_queue(
 /// Grand Theft Auto VI asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     tracing::info!(size, "dstorage: staging buffer size");
+    // mac (`VICTORY_DSTORAGE_STAGING_MB=<n>`, off by default): the bytes of
+    // reads in flight may reach `n` MiB when that is more than the title
+    // asked for. Here staging is only an accounting limit (each read has its
+    // own buffer), so a larger one lets more reads run at once.
+    let floor = std::env::var("VICTORY_DSTORAGE_STAGING_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(0, |mb| mb << 20);
+    let staging = u64::from(size).max(floor);
+    if staging != u64::from(size) {
+        tracing::info!(staging_mib = staging >> 20, "dstorage: staging limit raised (VICTORY_DSTORAGE_STAGING_MB)");
+    }
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = u64::from(size);
+        scheduler.lock().staging = staging;
     }
     S_OK
 }
@@ -280,6 +304,10 @@ struct File {
     /// As the title named it (diagnostics).
     path: String,
     read_cache: Option<&'static read_cache::ReadCache>,
+    /// The title's path as passed, NUL-terminated, and a unique id, for the
+    /// workers' own handles (`VICTORY_DSTORAGE_HANDLE_PER_WORKER=1`).
+    wide_path: Vec<u16>,
+    id: u64,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -1149,6 +1177,94 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// Worker time by stage (`VICTORY_DSTORAGE_STAGE_STATS=1`, off by default):
+/// reads, zlib inflates and BCPack decodes, in nanoseconds and destination
+/// bytes, summed over every worker and logged about every five seconds, to
+/// show which stage keeps the streaming workers busy.
+mod stage_stats {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    pub(super) const READ: usize = 0;
+    pub(super) const INFLATE: usize = 1;
+    pub(super) const BCPACK: usize = 2;
+    const NAMES: [&str; 3] = ["read", "inflate", "bcpack"];
+    static NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static BYTES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static COUNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_DSTORAGE_STAGE_STATS").is_ok_and(|v| v == "1"))
+    }
+
+    /// How many reads begin within 64 KiB after the end of one of the last
+    /// 64 reads of the same file (merging candidates), and how many in all.
+    static NEAR: AtomicU64 = AtomicU64::new(0);
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    static RECENT: std::sync::Mutex<Option<std::collections::HashMap<u64, std::collections::VecDeque<u64>>>> =
+        std::sync::Mutex::new(None);
+
+    pub(super) fn note_offset(file: u64, offset: u64, len: u64) {
+        let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        let ends = recent.get_or_insert_with(Default::default).entry(file).or_default();
+        if ends.iter().any(|&end| offset >= end && offset - end <= 64 << 10) {
+            NEAR.fetch_add(1, Ordering::Relaxed);
+        }
+        ALL.fetch_add(1, Ordering::Relaxed);
+        ends.push_back(offset + len);
+        if ends.len() > 64 {
+            ends.pop_front();
+        }
+    }
+
+    fn start() -> &'static Instant {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now)
+    }
+
+    /// Times `f` as stage `stage` over `bytes` bytes when the stats are on.
+    pub(super) fn time<T>(stage: usize, bytes: usize, f: impl FnOnce() -> T) -> T {
+        if !on() {
+            return f();
+        }
+        let begun = Instant::now();
+        let out = f();
+        NS[stage].fetch_add(begun.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        BYTES[stage].fetch_add(bytes as u64, Ordering::Relaxed);
+        COUNT[stage].fetch_add(1, Ordering::Relaxed);
+        report();
+        out
+    }
+
+    fn report() {
+        let now = start().elapsed().as_millis() as u64;
+        let last = LAST_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 5000
+            || LAST_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+        {
+            return;
+        }
+        let window = now.saturating_sub(last).max(1) as f64 / 1000.0;
+        let take = |a: &[AtomicU64; 3]| [0, 1, 2].map(|i| a[i].swap(0, Ordering::Relaxed));
+        let (ns, bytes, count) = (take(&NS), take(&BYTES), take(&COUNT));
+        let (near, all) = (NEAR.swap(0, Ordering::Relaxed), ALL.swap(0, Ordering::Relaxed));
+        tracing::info!(near, all, "dstorage reads starting within 64 KiB after a recent read of the same file");
+        for i in 0..3 {
+            tracing::info!(
+                stage = NAMES[i],
+                busy_s_per_s = format_args!("{:.2}", ns[i] as f64 / 1e9 / window),
+                mib_per_s = format_args!("{:.1}", bytes[i] as f64 / 1048576.0 / window),
+                requests = count[i],
+                us_per_request = ns[i].checked_div(count[i]).map_or(0, |v| v / 1000),
+                "dstorage worker stage time"
+            );
+        }
+    }
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(
     request: &Request,
@@ -1195,25 +1311,26 @@ fn execute(
     } else {
         None
     };
-    let source = read_source(
+    let source = stage_stats::time(stage_stats::READ, request.source_size as usize, || read_source(
         request,
         #[cfg(feature = "diagnostics")]
         file_timing,
-    ).map_err(|hr| fail(hr, "reading the source"))?;
+    )).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        let n = stage_stats::time(stage_stats::INFLATE, packed.len(), || inflate(&source, &mut packed))
+            .map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Cow::Owned(packed)
     } else {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
+        Some(tables) => stage_stats::time(stage_stats::BCPACK, out.len(), || bcpack::decode(bc, &source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => stage_stats::time(stage_stats::INFLATE, out.len(), || inflate(&source, out)).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1314,6 +1431,59 @@ fn read_file(file: &std::fs::File, offset: u64, out: &mut [u8], done: &mut usize
     Ok(())
 }
 
+/// mac (`VICTORY_DSTORAGE_HANDLE_PER_WORKER=1`, off by default): each
+/// worker reads a DirectStorage file through a handle of its own, opened on
+/// its first read of that file. Every worker otherwise reads one shared
+/// handle per archive, and Wine serializes I/O on a handle: with ten workers
+/// a 5 KB read averaged about 2 ms, with twenty about 14 ms. A file the
+/// worker cannot open again is read through the shared handle as before.
+mod worker_handles {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::os::windows::io::FromRawHandle;
+    use std::sync::OnceLock;
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("VICTORY_DSTORAGE_HANDLE_PER_WORKER").is_ok_and(|v| v == "1");
+            if on {
+                tracing::info!("VICTORY_DSTORAGE_HANDLE_PER_WORKER=1: each DirectStorage worker reads through its own file handles");
+            }
+            on
+        })
+    }
+
+    thread_local! {
+        static HANDLES: RefCell<HashMap<u64, Option<std::fs::File>>> = RefCell::new(HashMap::new());
+    }
+
+    /// Runs `f` with this thread's handle to file `id` (opened from
+    /// `wide_path` on first use), or `None` where it could not be opened.
+    pub(super) fn with<T>(id: u64, wide_path: &[u16], f: impl FnOnce(Option<&std::fs::File>) -> T) -> T {
+        HANDLES.with(|handles| {
+            let mut handles = handles.borrow_mut();
+            let entry = handles.entry(id).or_insert_with(|| {
+                const GENERIC_READ: u32 = 0x8000_0000;
+                const FILE_SHARE_READ: u32 = 1;
+                const OPEN_EXISTING: u32 = 3;
+                let handle = super::super::files::CreateFileW(
+                    wide_path.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                );
+                // SAFETY: a handle we just opened and nobody else owns.
+                (handle as isize != -1).then(|| unsafe { std::fs::File::from_raw_handle(handle) })
+            });
+            f(entry.as_ref())
+        })
+    }
+}
+
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(
     request: &Request,
@@ -1329,6 +1499,9 @@ fn read_into(
     }
     // SAFETY: a file object we created; the title keeps it open.
     let source = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    if stage_stats::on() {
+        stage_stats::note_offset(source.id, request.offset, out.len() as u64);
+    }
     let started = std::time::Instant::now();
     let mut done = 0;
     let cached = source.read_cache.is_some_and(|cache| {
@@ -1347,7 +1520,13 @@ fn read_into(
     } else {
         // A partial SSD read may have written a prefix. Retry the entire request.
         done = 0;
-        read_file(&source.file, request.offset, out, &mut done)
+        if worker_handles::on() {
+            worker_handles::with(source.id, &source.wide_path, |own| {
+                read_file(own.unwrap_or(&source.file), request.offset, out, &mut done)
+            })
+        } else {
+            read_file(&source.file, request.offset, out, &mut done)
+        }
     };
     let elapsed = started.elapsed();
     READING.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
@@ -1640,6 +1819,39 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Request, source_size), 0x30);
         assert_eq!(std::mem::offset_of!(Request, name), 0x40);
         assert_eq!(std::mem::offset_of!(QueueDesc, options), 0x18);
+    }
+
+    #[test]
+    fn worker_handles_read_the_same_bytes_from_every_thread() {
+        let dir = std::env::temp_dir().join(format!("victory-dstorage-workers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("archive.bin");
+        let bytes: Vec<u8> = (0..300_000u32).map(|i| (i * 13 + 5) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let threads: Vec<_> = (0..8u64)
+            .map(|t| {
+                let (wide, bytes) = (wide.clone(), bytes.clone());
+                std::thread::spawn(move || {
+                    for k in 0..50u64 {
+                        let offset = ((t * 37_000 + k * 4_099) % 290_000) as usize;
+                        let mut out = vec![0u8; 5_000];
+                        let mut done = 0;
+                        worker_handles::with(777, &wide, |own| {
+                            let own = own.expect("this thread's own handle");
+                            read_file(own, offset as u64, &mut out, &mut done).expect("read");
+                        });
+                        assert_eq!(out, bytes[offset..offset + 5_000], "thread {t} at {offset}");
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let missing: Vec<u16> = dir.join("no-such-archive.bin").as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        assert!(worker_handles::with(778, &missing, |own| own.is_none()), "an unopenable file falls back");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

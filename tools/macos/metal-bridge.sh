@@ -1174,12 +1174,21 @@ static NTSTATUS make_layer(void *p)
             });
             const char *game_mode = getenv("VICTORY_GAME_MODE");
             if (headless()) {
-                // No window on screen and nobody to take focus from: the
-                // present goes into a texture of its own (see `present`), so
-                // the window is only ever used for its size.
-                dispatch_async(dispatch_get_main_queue(), ^{
+                // Invisible, never clicked, never activated: the present goes
+                // into a texture of its own (see `present`), so the window is
+                // only used for its size.
+                //
+                // It stays *shown*, at zero alpha, rather than ordered out.
+                // An ordered-out window is hidden to Win32 too, and the title
+                // ends its own process (`ExitProcess(0)`, with no runtime log
+                // line) as it leaves its splash for the world, where it makes
+                // a new swapchain: a run that hid the window stopped at frame
+                // 862 on this Mac, while a windowed run of the same build went
+                // on past it.
+                macdrv->on_main_thread(^{
                     NSWindow *window = ((__bridge NSView *)metal_view).window;
-                    [window orderOut:nil];
+                    window.alphaValue = 0.0;
+                    window.ignoresMouseEvents = YES;
                     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
                 });
             } else if (game_mode && strcmp(game_mode, "1") == 0) {

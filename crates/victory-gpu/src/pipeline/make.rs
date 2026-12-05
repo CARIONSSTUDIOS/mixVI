@@ -236,6 +236,48 @@ fn graphics_budget() -> Duration {
     }))
 }
 
+/// How many pipelines must a frame draw with for the first time before the
+/// tight graphics budget stops applying to it (`VICTORY_GRAPHICS_BURST`, 0:
+/// off). A cut's first frame brings a whole shot's materials at once, and the
+/// 25 ms budget then drops most of their draws: at 8 to 20 fps the shot fills
+/// in over the next frames instead, which reads as surfaces changing.
+fn burst_threshold() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_GRAPHICS_BURST")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Pipelines a draw or dispatch drew with for the first time in `frame`.
+static FIRST_USES: AtomicU64 = AtomicU64::new(0);
+/// The frame [`FIRST_USES`] counts for.
+static FIRST_USES_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// A draw or dispatch with `p` for the first time: counts towards the frame's
+/// burst, which decides the wait budget ([`burst_threshold`]).
+fn note_first_use(frame: u64) -> u64 {
+    if FIRST_USES_FRAME.swap(frame, Ordering::Relaxed) != frame {
+        FIRST_USES.store(1, Ordering::Relaxed);
+        return 1;
+    }
+    FIRST_USES.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// The wait `p` may take while frame `frame` has budget left: [`BUDGET`], or
+/// the tighter [`graphics_budget`] for a graphics pipeline once the title has
+/// been playing a while (`frame >= 300`) and this frame is not a burst of
+/// first uses (`burst`, 0: never a burst).
+fn budget_for(graphics: bool, frame: u64, first_uses: u64, burst: u64) -> Duration {
+    if graphics && frame >= 300 && (burst == 0 || first_uses < burst) {
+        graphics_budget()
+    } else {
+        BUDGET
+    }
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -250,9 +292,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // Listed for an early start in later runs from its first use, made or
     // not: one a run never got made is the one it should start early.
     if !p.used.swap(true, Ordering::Relaxed) {
+        let uses = note_first_use(crate::frame::current());
         super::library::note_used(&p.key);
         #[cfg(feature = "diagnostics")]
-        log("used", &p.key, String::new);
+        log("used", &p.key, || uses.to_string());
     }
     if p.made.get().is_none() {
         start(p, true);
@@ -356,11 +399,12 @@ fn wait(p: &Pending, frame: u64) {
     if FRAME.swap(frame, Ordering::Relaxed) != frame {
         WAITED_US.store(0, Ordering::Relaxed);
     }
-    let budget = if p.graphics.is_some() && frame >= 300 {
-        graphics_budget()
-    } else {
-        BUDGET
-    };
+    let budget = budget_for(
+        p.graphics.is_some(),
+        frame,
+        FIRST_USES.load(Ordering::Relaxed),
+        burst_threshold(),
+    );
     let left = budget.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
     if left.is_zero() {
         return;
@@ -541,6 +585,28 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A graphics pipeline waits the tight gameplay budget, unless the frame
+    /// is a burst of first uses and the switch is on.
+    #[test]
+    fn a_burst_of_first_uses_waits_the_long_budget() {
+        let tight = graphics_budget();
+        assert_eq!(budget_for(true, 400, 3, 8), tight, "a few first uses: the gameplay budget");
+        assert_eq!(budget_for(true, 400, 8, 8), BUDGET, "the shot's first frame");
+        assert_eq!(budget_for(true, 400, 99, 0), tight, "off by default");
+        assert_eq!(budget_for(true, 299, 99, 8), BUDGET, "before gameplay a graphics pipeline waits long");
+        assert_eq!(budget_for(false, 400, 99, 8), BUDGET, "a compute pipeline always waits long");
+    }
+
+    /// A frame's first uses are counted once per frame, and count again in the
+    /// next one.
+    #[test]
+    fn first_uses_are_counted_per_frame() {
+        let f = 987_654;
+        assert_eq!(note_first_use(f), 1);
+        assert_eq!(note_first_use(f), 2);
+        assert_eq!(note_first_use(f + 1), 1, "the next frame starts over");
+    }
 
     /// An early start is queued once; a draw waiting for it puts it ahead,
     /// once, unless a worker has taken it.

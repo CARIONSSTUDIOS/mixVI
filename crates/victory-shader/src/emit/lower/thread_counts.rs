@@ -47,9 +47,8 @@ impl Lower<'_> {
         let free = ends.chain([user]).max().unwrap_or(0);
         let e = self.s.entry;
         let mut on = self.s.m.bool(true);
-        let mut word = 0;
         // A dimension of one thread a group has no partial group.
-        for d in (0..3u8).filter(|&d| threads[usize::from(d)] > 1) {
+        for (word, d) in (0..3u8).filter(|&d| threads[usize::from(d)] > 1).enumerate() {
             let (Val::I32(t), Val::I32(g)) = (self.thread_id(d), self.compute_id("groupId.i32", 94, d)) else {
                 unreachable!("compute ids are numbers")
             };
@@ -57,12 +56,11 @@ impl Lower<'_> {
             let at = self.s.m.bin(e, Bin::Mul, g, n);
             let at = self.s.m.bin(e, Bin::Add, at, t);
             let count = self.user_at(UserData {
-                index: free + word,
+                index: free + word as u32,
                 slot: 0,
                 root: RootType::Other(super::super::USER_DISPATCH_THREADS),
                 dword: d.into(),
             });
-            word += 1;
             let zero = self.s.m.i32(0);
             let all = self.s.m.cmp(e, pred::EQ, count, zero);
             let below = self.s.m.cmp(e, pred::IULT, at, count);

@@ -290,6 +290,8 @@ impl Lower<'_> {
         [head.lo, high, kind]
     }
 
+    // The trace's per-lane inputs arrive as separate vectors.
+    #[allow(clippy::too_many_arguments)]
     fn trace_primary_winding(
         &mut self, site: usize, index: V, selected: V, [lo, hi, kind]: [V; 3],
         ray: &Ray, [t_num, t_denom, bary_i, bary_j]: [V; 4], words: &[V],

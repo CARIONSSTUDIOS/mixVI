@@ -3367,9 +3367,9 @@ mod tests {
     fn a_physical_section_is_one_small_buffer_of_its_own() {
         let _held = counting_tests();
         let name = "a_physical_section_is_one_small_buffer_of_its_own";
-        // 4 MiB, in 64 KiB pages, is what one named page may pin.
+        // 32 MiB, in 64 KiB pages, is what one named page may pin.
         assert_eq!(crate::alias::section_pages() * (64 << 10), crate::alias::SECTION_PIECES);
-        assert_eq!(crate::alias::SECTION_PIECES, 4 << 20);
+        assert_eq!(crate::alias::SECTION_PIECES, 32 << 20);
         let Some(m) = super::super::metal() else {
             println!("SKIPPED {name}: no Metal bridge");
             return;

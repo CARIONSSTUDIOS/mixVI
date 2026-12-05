@@ -131,6 +131,8 @@ Thirteen native memory fixtures passed with the switch enabled. The existing `a_
 
 Replay `vimac-rebuilt-memory-bank-compact-srv-motion-20261205-035635` averaged 10.51 FPS in the diner and 8.92 FPS at the prison cut. The guard's torso was visible at the A107 doorway, where the earlier adaptive replay had gaps during the same sequence at another camera angle. The trial sampled 12,242 MiB at peak and stopped at its first Metal out-of-memory error near +580 s at the bank entrance. The longest gameplay gap was 2,389 ms. Keep the change opt-in and match the scene position before comparing memory or visual quality.
 
+A follow-up with the same settings and `VICTORY_METAL_LOW_MIP_POOL=1` finished 800 seconds at prison gate A106 with zero Metal command errors. It peaked at 11,748 MiB and had a 985 ms longest gameplay gap. Diner and prison-cut FPS were 5.11 and 6.90, with missing body parts visible at the prison gate. Keep the separate low-mip heaps disabled for the repeat. This run ended before the flashback, so its peak describes the opening and prison route only.
+
 ## Check and report the result
 
 - Record the commit from `git rev-parse HEAD` and whether the source contains local edits. Include the Mac chip, unified memory, macOS build, Toolkit version, title build, game drive, cache warm state and any launcher overrides.

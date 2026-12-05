@@ -95,6 +95,8 @@ The scripted input attempts to move Lucia once the cell becomes controllable. At
 
 In one M4 pair, both runs completed 250 s with zero Metal command errors. The trial reached the guard opening the cell door at +248 s while the control still faced the window. The bank flashback remains unverified. Peak sampled Metal allocation changed from 11,670 to 11,543 MiB, the longest post-opening gap from 884 to 954 ms, and diner FPS from 6.76 to 5.93. The +155–187 s window improved from 8.18 to 9.86 FPS. Starting system swap differed by 692 MiB. Keep physical-section reuse opt-in and recheck the same shots before drawing a performance conclusion.
 
+Keep the live runtime log on the internal SSD while collecting frame timings, as in the launch command above. The fullscreen launcher also creates its native logs on the internal drive. A 250-second replay with section reuse off and the live log moved to the SSD reached the guard, recorded zero Metal command errors, and measured a 756 ms maximum post-opening gap and 11.28 FPS over +156–186 s. Peak sampled Metal allocation was 11,871 MiB. Continue to report the actual swap and story state for each comparison.
+
 ## Check and report the result
 
 - Record the commit from `git rev-parse HEAD` and whether the source contains local edits. Include the Mac chip, unified memory, macOS build, Toolkit version, title build, game drive, cache warm state and any launcher overrides.

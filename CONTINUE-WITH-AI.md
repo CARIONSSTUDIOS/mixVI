@@ -1761,3 +1761,13 @@ The [250-second comparison](docs/reproduce-mixvi.md#reproduce-the-16-gb-memory-f
 | Later prologue FPS | 8.18 | 9.86 |
 
 At +248 s the control showed Lucia at the window. The trial showed the guard at the doorway and the cell walls. The differing camera progression and memory pressure limit the comparison. Keep the section switch opt-in. Neither run reached the bank. The local runs are `vimac-rebuilt-memory-headroom-motion-20261205-023854` and `vimac-rebuilt-memory-section-motion-20261205-024404`.
+
+### Immediate release of idle root buffers
+
+A trial released unpinned root-only buffers during the completed-frame sweep, after clearing their root pair and checking for descriptor references. The Wine/Metal fixture verified that an active pin blocks the release. After the span was retired, both title pages remained named and a recreated span wrote across their boundary. The standard launcher rebuilt and reused its existing shader entries for the gameplay test.
+
+The 250-second trial `vimac-rebuilt-memory-fast-root-motion-20261205-025046` used the 11,100 MiB target and reached the cell doorway with zero Metal errors. Peak sampled Metal allocation was 11,702 MiB, and its longest post-70 s gap was 1,011 ms, compared with the deferred-release control's 11,670 MiB and 884 ms. FPS improved in the diner and later prison window but fell to 5.32 for the prison cut. Starting swap was 2,179 MiB in this trial and 1,333 MiB in the control. The immediate-release change was removed after these mixed results. The longest gap included 567 ms in the present worker's maintenance, including elapsed time between logged texture phases. Compare log storage before attributing that interval to the renderer.
+
+### Live log on the internal SSD
+
+The 250-second control repeat `vimac-rebuilt-memory-internal-log-motion-20261205-025641` kept the 11,100 MiB target and the usual deferred root release. It wrote the live log to the internal SSD while leaving the title and captures on their existing drive. It reached the guard at the door with zero Metal errors. Peak sampled Metal allocation was 11,871 MiB and swap rose from 2,098 to 3,378 MiB. The longest gap after +70 s was 756 ms. Diner, prison-cut and later prologue FPS were 6.65, 7.67 and 11.28. Starting conditions and scenes differed between this run and the external-log control. The normal fullscreen launcher already captures native output on the internal drive.

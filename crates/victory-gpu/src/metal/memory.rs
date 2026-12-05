@@ -2756,8 +2756,21 @@ fn reservation_len(at: usize) -> usize {
 }
 
 pub(crate) fn unmap_title_memory(at: usize, len: usize) {
-    let len = if len == 0 && split_lazy_wraps() { reservation_len(at) } else { len };
-    unwrap(at, len);
+    unmap_title_memory_spanning(at, len, release_spans_reservation(split_lazy_wraps(), crate::descriptor::metal::sync_fast_on()));
+}
+
+/// Whether a zero-size (whole-allocation) release takes every wrap in the
+/// reservation, not only the one starting at the address: the lazy-wrap split
+/// needs it, and so does the descriptor sync fast path
+/// (`VICTORY_METAL_SYNC_FAST`), whose `wrapped_run_end` trusts any wrap still
+/// in the map — one left over a page the title has freed is a page the sync
+/// then reads.
+fn release_spans_reservation(lazy_split: bool, sync_fast: bool) -> bool {
+    lazy_split || sync_fast
+}
+
+fn unmap_title_memory_spanning(at: usize, len: usize, spanning: bool) {
+    unwrap(at, if len == 0 && spanning { reservation_len(at) } else { len });
 }
 
 pub(crate) fn unwrap(at: usize, len: usize) {
@@ -3629,5 +3642,56 @@ mod tests {
         assert_eq!(wrapped_run_end(mem), None);
         // SAFETY: unwrapped and owned by this test.
         unsafe { VirtualFree(mem as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A zero-size release takes every wrap in the reservation, not only the one
+    /// starting at the address: the descriptor sync fast path
+    /// (`VICTORY_METAL_SYNC_FAST`) trusts `wrapped_run_end`, so a wrap left over
+    /// a page the title has freed is a page the sync then reads.
+    #[test]
+    fn a_zero_size_release_removes_every_wrap_in_the_reservation() {
+        let name = "a_zero_size_release_removes_every_wrap_in_the_reservation";
+        if super::super::metal().is_none() {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        }
+        // The fast path widens the release on its own, and the split still does.
+        assert!(release_spans_reservation(false, true), "the sync fast path spans the reservation");
+        assert!(release_spans_reservation(true, false), "the lazy-wrap split spans the reservation");
+        assert!(!release_spans_reservation(false, false), "with neither, the release stays narrow");
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const PAGE: usize = 1 << 16;
+        // SAFETY: fresh reservations of ours, two wraps in each.
+        let (whole, narrow) = unsafe {
+            (
+                VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize,
+                VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize,
+            )
+        };
+        assert_ne!(whole, 0);
+        assert_ne!(narrow, 0);
+        for at in [whole, narrow] {
+            wrap(at, PAGE);
+            wrap(at + PAGE, PAGE);
+            assert_eq!(reservation_len(at), 2 * PAGE, "one reservation, two wraps");
+            assert_eq!(wrapped_run_end(at + PAGE), Some(at + 2 * PAGE));
+        }
+        // What the fast path asks for: both wraps go, so nothing answers for the
+        // freed page any more.
+        unmap_title_memory_spanning(whole, 0, true);
+        assert_eq!(wrapped_run_end(whole), None);
+        assert_eq!(wrapped_run_end(whole + PAGE), None, "the release takes both wraps");
+        // The narrow release, which the fast path took before: the second wrap
+        // outlives the free, which is the read this test's fix closes.
+        unmap_title_memory_spanning(narrow, 0, false);
+        assert_eq!(wrapped_run_end(narrow), None, "the wrap starting at the address goes");
+        assert_eq!(wrapped_run_end(narrow + PAGE), Some(narrow + 2 * PAGE), "and the one after it stays");
+        unwrap(narrow + PAGE, PAGE);
+        assert_eq!(wrapped_run_end(narrow + PAGE), None);
+        // SAFETY: ours, no longer used.
+        unsafe {
+            VirtualFree(whole as *mut _, 0, MEM_RELEASE);
+            VirtualFree(narrow as *mut _, 0, MEM_RELEASE);
+        }
     }
 }

@@ -294,6 +294,17 @@ pub fn run(
             Err(why) => println!("map evict      not applied: {why}"),
         }
     }
+    // mac: larp's streamed-texture port (crate::larp_mips); stage one only
+    // compares its table with the image.
+    if let Ok(mode) = std::env::var("VICTORY_LARP_MIPS")
+        && !mode.is_empty()
+        && mode != "0"
+    {
+        match crate::larp_mips::verify(&hash, image.base()) {
+            Ok(n) => println!("larp mips      {mode}: all {n} functions and call sites match the table (nothing replaced yet)"),
+            Err(why) => println!("larp mips      {mode}: not usable: {why}"),
+        }
+    }
     // macOS port: on a Series S the title's upscaler choice returns its own
     // upscaler (type 6), not FSR 4, whose passes show nothing here
     // (victory_loader::upscaler_patch); `VICTORY_UPSCALER_PATCH=0` leaves it.

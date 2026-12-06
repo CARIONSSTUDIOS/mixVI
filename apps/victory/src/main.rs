@@ -5,6 +5,7 @@
 
 mod census;
 mod inspect;
+mod larp_mips;
 #[cfg(windows)]
 mod prebuild;
 mod replay;

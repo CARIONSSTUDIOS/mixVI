@@ -150,6 +150,12 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
     pager_table="$HOME/Library/Caches/MIXVI/larp/pager-table.rs"
     [ ! -f "$pager_table" ] || export VICTORY_LARP_PAGER_TABLE="${VICTORY_LARP_PAGER_TABLE-$pager_table}"
   fi
+  # larp's rain height-range fix, with its table
+  # (tools/macos/larp-rain-table.py): the rain height map reads the range
+  # its depth was drawn with, so the ground fog no longer jumps for a frame
+  # (docs/reproduce-mixvi.md).
+  rain_table="$HOME/Library/Caches/MIXVI/larp/rain-table.rs"
+  [ ! -f "$rain_table" ] || export VICTORY_LARP_RAIN_TABLE="${VICTORY_LARP_RAIN_TABLE-$rain_table}"
   # Preserve full resolution for textures the frame actually samples; limit
   # speculative copies to make room for sampled textures and smaller mips.
   mac_memory_bytes="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"

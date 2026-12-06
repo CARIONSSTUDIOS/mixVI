@@ -320,6 +320,15 @@ pub fn run(
             Err(why) => println!("larp mips      {mode}: not usable: {why}"),
         }
     }
+    // From larp (GIMZZY build): the rain height map's build reads the height
+    // range its depth was drawn with (crate::larp_rain_hooks); on whenever
+    // the table is built in, `VICTORY_LARP_RAIN=0` leaves the title's.
+    if std::env::var("VICTORY_LARP_RAIN").map_or(true, |v| v.trim() != "0") {
+        match crate::larp_rain_hooks::rain_height_range(&hash, image.base()) {
+            Ok(()) => println!("larp rain      on: the rain height map reads the range its depth was drawn with"),
+            Err(why) => println!("larp rain      off: {why}"),
+        }
+    }
     // macOS port: on a Series S the title's upscaler choice returns its own
     // upscaler (type 6), not FSR 4, whose passes show nothing here
     // (victory_loader::upscaler_patch); `VICTORY_UPSCALER_PATCH=0` leaves it.

@@ -2309,7 +2309,16 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     // mac: a handle of larp's streamed-texture port stands where the title's
     // memory was: its texture, or none until its first change is complete.
     if crate::larp_mips::is_handle(memory as u64) {
-        return super::larp_textures::texture(memory as u64);
+        let shown = super::larp_textures::texture(memory as u64);
+        super::larp_textures::note_view(memory as u64, desc, shown.as_deref());
+        if shown.is_none() {
+            // Not made yet (its reads are landing): the slot keeps its
+            // stand-in and a later draw asks again, as for a copy refused at
+            // the cap. Without it the slot stayed null for good (hair and a
+            // phone's screen missing, 6 December).
+            WAS_REFUSED.with(|c| c.set(true));
+        }
+        return shown;
     }
     let is_target_desc = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0;
     let exact_key = tex_key(memory, desc, false)?;

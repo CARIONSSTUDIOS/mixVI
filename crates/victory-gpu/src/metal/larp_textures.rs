@@ -166,11 +166,20 @@ pub(crate) fn release(handle: u64) {
         s.handles.remove(&handle).and_then(|h| h.shown)
     });
     if let Some(old) = old {
-        retire(old);
+        retire(old, false);
     }
 }
 
-fn retire(old: Arc<MetalTexture>) {
+fn retire(old: Arc<MetalTexture>, replaced: bool) {
+    // A texture a newer change of its handle replaces: the slots that show it
+    // are made again with the new one, as MIXVI does for a texture it
+    // replaces. A released handle's texture stays in the slots that show it
+    // until the title writes them again (larp's linger): made again at once,
+    // they had nothing to show in between (hair gone for a moment at a
+    // handle's hand-over, 6 December). The slots hold their own reference.
+    if replaced {
+        crate::descriptor::metal::strip_texture_requeue(&old, true);
+    }
     let bytes = old.footprint_bytes();
     let _ = super::texture::EXTERNAL_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |b| Some(b.saturating_sub(bytes)));
     retire_remade(old);
@@ -278,7 +287,7 @@ pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
         report(s);
     });
     for old in retired {
-        retire(old);
+        retire(old, true);
     }
     staging
 }
@@ -306,6 +315,11 @@ fn report(s: &State) {
         superseded = SUPERSEDED.load(Ordering::Relaxed),
         texture_mib = super::texture::EXTERNAL_BYTES.load(Ordering::Relaxed) >> 20,
         staging_mib,
+        views_shown = VIEWS_SHOWN.swap(0, Ordering::Relaxed),
+        views_not_yet = VIEWS_NONE.swap(0, Ordering::Relaxed),
+        views_unknown_handle = VIEWS_UNKNOWN.load(Ordering::Relaxed),
+        views_other_format = VIEWS_FORMAT.load(Ordering::Relaxed),
+        loaded_all_zero = LOADED_ZERO.load(Ordering::Relaxed),
         "larp mips (5 s)"
     );
 }
@@ -328,6 +342,12 @@ pub(crate) fn hand_out_loaded(desc: [u32; 14], memory: usize, size: u64) -> Opti
             // SAFETY: the title's bytes of the texture, whole at `memory` (its caller's contract).
             let bytes = unsafe { std::slice::from_raw_parts(memory as *const u8, n) };
             staging[..n].copy_from_slice(bytes);
+            if bytes.iter().all(|&b| b == 0) {
+                let z = LOADED_ZERO.fetch_add(1, Ordering::Relaxed);
+                if z < 8 {
+                    tracing::info!(memory = format_args!("{memory:#x}"), size, "larp mips: a loaded texture's bytes are all zero at its hand-out");
+                }
+            }
             h.staging = Some(staging);
         }
         s.loaded.insert(handle);
@@ -377,6 +397,43 @@ pub(crate) fn level_image(handle: u64, level: u32) -> Option<(Vec<u8>, u32, u32,
 /// The first `len` bytes of the handle's memory as the title placed them.
 pub(crate) fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
     with(|s| s.handles.get(&handle).and_then(|h| h.staging.as_ref()).map(|st| st[..len.min(st.len())].to_vec()))
+}
+
+static VIEWS_NONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static VIEWS_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static VIEWS_FORMAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static VIEWS_UNKNOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOADED_ZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Diagnostics: a view of `handle` with description `desc` asked for its
+/// texture and got `shown`.
+pub(crate) fn note_view(handle: u64, desc: &ResourceDesc, shown: Option<&MetalTexture>) {
+    let Some(t) = shown else {
+        let known = with(|s| s.handles.contains_key(&handle));
+        if known {
+            VIEWS_NONE.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let n = VIEWS_UNKNOWN.fetch_add(1, Ordering::Relaxed);
+            if n < 8 {
+                tracing::info!(handle = format_args!("{handle:#x}"), format = desc.format, "larp mips: a view of a handle not (or no longer) known");
+            }
+        }
+        return;
+    };
+    VIEWS_SHOWN.fetch_add(1, Ordering::Relaxed);
+    if desc.format != t.console_format {
+        let n = VIEWS_FORMAT.fetch_add(1, Ordering::Relaxed);
+        if n < 16 {
+            tracing::info!(
+                handle = format_args!("{handle:#x}"),
+                view_format = desc.format,
+                texture_format = t.console_format,
+                width = desc.width,
+                height = desc.height,
+                "larp mips: a view of a handle in another format than its texture"
+            );
+        }
+    }
 }
 
 /// The texture the title's views of `handle` show; `None` before its first

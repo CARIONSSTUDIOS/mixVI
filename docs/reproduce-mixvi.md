@@ -271,6 +271,26 @@ Bank route, 16 GB M4, 420 s, after the fixes below:
 
 Neither run recorded GPU errors or an out-of-memory error. About 57,000 handles were handed out and 251,000 textures made. In the captures, characters' clothing showed no torn patches in the scenes reached. Texture memory moved from MIXVI's copies to larp's textures, and the title's own memory did not shrink: that saving needs larp's stream pager too. Three earlier runs found and fixed out-of-memory failures: a texture per completed change in one refresh, a staging chunk per texture (26 GB for a burst of 8,700 loaded textures), and per-handle CPU staging kept for the handle's life (8.4 GB). It is on by default whenever the table is present.
 
+### larp's stream pager
+
+With larp's streamed-texture system on, `play-main-mac.sh` also replaces the title's streaming pager with larp's allocator (`crates/victory-gpu/src/larp_pager.rs`, `apps/victory/src/larp_pager_hooks.rs`) whenever its table exists. On the console the pager maps the whole stream pool, 63,632 pages or 3,977 MiB as a Series S, under its windows at the graphics init, so MIXVI backed all of it with Metal heaps. larp's allocator publishes one arena of plain title memory as both windows instead. It commits pages only where it hands memory out, and texture levels take none of it because they live under handles. Each commit is wrapped for the GPU. A block given back has its wraps removed without a wait, and its pages are freed once the GPU work queued before that has finished. A hand-out of such pages takes them as they are. DirectStorage keeps the destinations of requests in flight, so a block a read still writes is not handed out again. Write the table once:
+
+```sh
+python3 -I tools/macos/larp-pager-table.py <larp source folder> ~/Library/Caches/MIXVI/larp/pager-table.rs
+```
+
+Bank route, 16 GB M4, 420 s, with the texture system:
+
+| | Main | larp pager + textures |
+| --- | ---: | ---: |
+| Peak sampled Metal allocation | 11,459 MiB | 8,374 MiB |
+| Title sections mapped | 8,883 MiB | 1,908 MiB |
+| Swap, start to peak | 876 to 1,647 MiB | 881 to 1,690 MiB |
+| FPS by window | 13.9–17.2 | 9.8–15.7 |
+| Longest gap after +70 s | 609 ms | 810 ms |
+
+Neither run recorded GPU errors, an out-of-memory error or a hang, and the characters rendered whole. The first working run peaked at 7,152 MiB with a 976 MiB swap peak, but it unwrapped given-back pages with a wait for the GPU under the title's pager lock. A later run hung there until the title's watchdog ended it (+197 s). Keeping the pages committed instead let reused blocks show their old owner's bytes, so characters' meshes broke into shards. The deferred release above fixes both. One pager run showed a "COULDN'T AUTOSAVE" screen after reaching the beach. Later runs did not reach that point, so it is not settled whether main does the same there.
+
 ### Restart from the opening
 
 The title autosaves during replays, so a later launch resumes mid-story. Move your own save folder, `drive_c/users/crossover/AppData/Local/victory/data/<title id>/saves` in the play prefix, aside once under a new name. Before each later opening comparison, remove only the `saves` folder the previous test run created.

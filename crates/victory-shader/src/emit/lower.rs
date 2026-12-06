@@ -39,6 +39,9 @@ mod probe_allocation_trace;
 mod phone_emissive_probe;
 mod inject_trace;
 mod halves;
+mod lane_pairs;
+pub(super) use lane_pairs::with_lane_pairs;
+use lane_pairs::LANE_PAIRS;
 mod host16;
 mod known;
 pub(crate) mod lds_order;
@@ -925,7 +928,10 @@ impl<'a> Lower<'a> {
                     )
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
-            }) || {
+            }) || LANE_PAIRS.get()
+                // (larp: a branch the wave takes together asks the wave)
+                || !x.st.wide.is_empty()
+                || {
                 // Masks held as numbers or constant lane sets: the lane
                 // tests its own bit by its console lane.
                 let whens = x.st.exits.iter().filter_map(|e| match *e {
@@ -1938,6 +1944,11 @@ impl<'a> Lower<'a> {
         }
         self.fill_phis()?;
         self.early_depth_flag();
+        if LANE_PAIRS.get() {
+            self.s
+                .pair_lanes(1 | 8)
+                .map_err(|w| unsupported(0, w))?;
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -11252,8 +11263,10 @@ impl<'a> Lower<'a> {
                 not_taken,
             } => {
                 // A negated condition branches the other way round.
-                let (cond, taken, not_taken) =
-                    if let Some(&gb) = self.lockstep.and_then(|l| l.branches.get(&b)) {
+                let (cond, taken, not_taken) = if self.x.st.wide.contains(&b) {
+                    let c = self.wave_wide(b, when).map_err(|w| unsupported(offset, w))?;
+                    (c, taken, not_taken)
+                } else if let Some(&gb) = self.lockstep.and_then(|l| l.branches.get(&b)) {
                         let stay = self
                             .lockstep_stay(gb)
                             .map_err(|w| unsupported(offset, w))?;

@@ -444,6 +444,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     let counts = [const { AtomicUsize::new(0) }; 3];
     // Code patches applied (`VICTORY_CODE_PATCHES`): "<patch> <program>".
     let patched = Mutex::new(std::collections::BTreeSet::new());
+    let paired = Mutex::new(std::collections::BTreeSet::new());
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -475,8 +476,20 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                 }
                                 let one = std::time::Instant::now();
                                 let _ = victory_shader::code_patches::take_applied();
+                                let _ = victory_shader::emit::take_lane_pairs();
                                 let (done, cached) =
                                     victory_gpu::shader_cache::host_shader(container);
+                                // larp's lane pairs: which programs took the form, and
+                                // why any asked for it were refused.
+                                match victory_shader::emit::take_lane_pairs() {
+                                    (0, None) => {}
+                                    (0, Some(why)) => {
+                                        lock(&paired).insert(format!("{} refused ({why})", &hash.to_hex()[..16]));
+                                    }
+                                    _ => {
+                                        lock(&paired).insert(format!("{} paired", &hash.to_hex()[..16]));
+                                    }
+                                }
                                 for name in victory_shader::code_patches::take_applied() {
                                     lock(&patched).insert(format!("{name} {}", &hash.to_hex()[..16]));
                                 }
@@ -541,6 +554,14 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
             "code patches {} applied: {}",
             patched.len(),
             patched.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
+    let paired = paired.into_inner().unwrap_or_else(|e| e.into_inner());
+    if !paired.is_empty() {
+        println!(
+            "lane pairs   {}: {}",
+            paired.len(),
+            paired.into_iter().collect::<Vec<_>>().join(", ")
         );
     }
     if pipelines {

@@ -295,6 +295,8 @@ mod quad_swap_tests;
 #[cfg(test)]
 mod halves_ballot_tests;
 #[cfg(test)]
+mod lane_pairs_tests;
+#[cfg(test)]
 mod halves_local_tests;
 #[cfg(test)]
 mod halves_order_tests;
@@ -1037,6 +1039,14 @@ pub struct Options {
     pub phone_emissive_probe: PhoneEmissiveProbe,
     /// Keep empty PPPC waves present for the depth-range exchange on Metal.
     pub pppc_wave64: bool,
+    /// From larp (GIMZZY build), its `Rule::LanePairs`: a console wave64
+    /// compute program on a host of 32-lane waves, before any other form, as
+    /// the console runs it with every host thread carrying two console lanes
+    /// ([`lane_pairs`]). A host wave then is a whole console wave and gives
+    /// the wave-wide values itself. Set per program by the host (larp's six
+    /// tiled cascade-shadow programs); falls back to the other forms when the
+    /// pairing refuses the program.
+    pub lane_pairs: bool,
     /// Disable resolving scalar copies, trivial phis and restored SGPR spills
     /// when opening EXEC skips in `emit::walk` / `emit::lockstep` (escape hatch;
     /// off by default so scalar origins are always resolved).
@@ -1559,6 +1569,22 @@ fn emit_pruned(
     // Mac (`Options::shader_clean`): the modules made from here on get the
     // clean-up passes.
     let _clean = shader::CleanScope::new(options.shader_clean);
+    // From larp: two console lanes to a host thread, for the programs the
+    // host names (`Options::lane_pairs`).
+    if keep.is_none()
+        && options.lane_pairs
+        && options.host_wave32
+        && input.native.stage == HwStage::Cs
+        && input.native.wave64
+    {
+        match lane_pairs(input, options) {
+            Ok(paired) => {
+                LANE_PAIRED.with(|n| n.set(n.get() + 1));
+                return Ok(paired);
+            }
+            Err(e) => LANE_PAIRS_REFUSED.with(|w| *w.borrow_mut() = Some(e.to_string())),
+        }
+    }
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {
@@ -1570,6 +1596,58 @@ fn emit_pruned(
         }
     }
     emit_form(input, options, keep)
+}
+
+thread_local! {
+    /// Programs this thread translated in [`lane_pairs`]' form.
+    static LANE_PAIRED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Why the last program asked for in that form was refused.
+    static LANE_PAIRS_REFUSED: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Programs this thread translated in the lane-pairs form since the last
+/// call, and why the last refused one was refused (`Options::lane_pairs`).
+pub fn take_lane_pairs() -> (u32, Option<String>) {
+    (
+        LANE_PAIRED.with(|n| n.replace(0)),
+        LANE_PAIRS_REFUSED.with(|w| w.borrow_mut().take()),
+    )
+}
+
+/// From larp (GIMZZY build), `emit::lane_pairs`: a console wave64 compute
+/// program whose thread group is whole console waves and uses no group
+/// memory, as the console runs it, each host thread running two console
+/// lanes.
+///
+/// Every branch on a lane mask is taken by the whole wave
+/// ([`structure::structure_wide`] with all of them), so the lanes of a wave
+/// stay together from the first instruction to the last as on the console,
+/// EXEC is a guard on each vector instruction, and a scalar register holds
+/// the wave's one value. Lowered as for a host of 64-lane waves (no halves),
+/// that is the console's program lane for lane. [`lower::with_lane_pairs`]
+/// then gives each host thread lanes `n` and `n + 32` of a console wave: a
+/// host wave of 32 holds all 64, and a ballot, a reduction, a first-lane
+/// read is the console wave's without anything crossing between host waves.
+fn lane_pairs(input: &EmitInput<'_>, options: Options) -> Result<HostShader, ShaderError> {
+    let p = input.p;
+    let wide: std::collections::HashSet<usize> = (0..p.blocks.len())
+        .filter(|&b| input.st.wave_any.get(b).copied().flatten().is_some())
+        .collect();
+    let st = structure::structure_wide(p, &wide)?;
+    let res = resource::track(p, &input.native.layout, input.native.stage, Some(&st))?;
+    let paired = EmitInput {
+        st: &st,
+        res: &res,
+        ..*input
+    };
+    let options = Options {
+        host_wave32: false,
+        narrow_waves: false,
+        lane_pairs: false,
+        ..options
+    };
+    lower::with_lane_pairs(|| emit_form(&paired, options, None))
 }
 
 /// [`emit_pruned`] of the program as `input` has it.

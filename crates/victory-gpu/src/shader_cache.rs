@@ -707,6 +707,15 @@ fn settings_key(build: &[u8; 32], options: victory_shader::emit::Options) -> [u8
     } else {
         key
     };
+    // From larp: two console lanes to a host thread (per program).
+    let key = if options.lane_pairs {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"larp lane pairs");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.no_scalar_origins {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -885,6 +894,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         gather_store_trace: None,
         phone_emissive_probe: victory_shader::emit::PhoneEmissiveProbe::Off,
         pppc_wave64: false,
+        // Per program (`host_shader_with`, larp's lane pairs).
+        lane_pairs: false,
         no_scalar_origins: !crate::mac_switches::scalar_origins(),
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
         frame_seconds_at: None,
@@ -970,6 +981,9 @@ pub(crate) fn host_shader_with(
     {
         options.pppc_wave64 = true;
     }
+    // From larp (GIMZZY build): its six tiled cascade-shadow programs as
+    // the console runs them, two console lanes to a host thread.
+    options.lane_pairs = crate::mac_switches::lane_pairs_for(container);
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
     // The whole-wave switch's LDS part, if a list leaves this program out.

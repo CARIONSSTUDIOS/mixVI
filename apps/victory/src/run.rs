@@ -447,6 +447,11 @@ pub fn run(
         return Ok(0);
     }
     victory_loader::report_crashes();
+    // The exceptions the run takes, by code, address and thread
+    // (VICTORY_EXCEPTION_COUNT=<seconds>); off unless asked for.
+    if let Some(line) = victory_loader::count_exceptions() {
+        println!("{line}");
+    }
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
     if guard_lookup {

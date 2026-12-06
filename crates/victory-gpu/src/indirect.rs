@@ -35,9 +35,9 @@
 //! ours and three barriers before).
 //!
 //! shortcut: the bounds (2^24 vertices, 2^26 vertex instances, 65,535
-//! groups per dimension except in x where [`widest`] allows more, 2^20
-//! per dispatch, one-dimensional mesh dispatches, the budget) cut
-//! legitimate work beyond them; raise them if the title needs more.
+//! groups per dimension except where [`widest`] allows more, 2^20 per
+//! dispatch, one-dimensional mesh dispatches, the budget) cut legitimate
+//! work beyond them; raise them if the title needs more.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -54,14 +54,20 @@ const SOURCE: &str = include_str!("indirect-clamp.hlsl");
 /// dispatches batched in the title's own host list.
 pub(crate) mod dispatch_batch;
 
-/// The most groups in x the clamp lets a dispatch run (2^20 groups in all
-/// still bound it). The title's tile passes are dispatches of one group per
-/// 8x4 tile of the picture, 67,440 and 47,760 for its two tile classes in a
+/// The most groups a dimension of a dispatch runs (2^20 groups in all still
+/// bound it). The title's tile passes are dispatches of one group per 8x4
+/// tile of the picture, 67,440 and 47,760 for its two tile classes in a
 /// frame at 2560x1440 (measured on Windows in VIctory-7900XTX, 84eae35);
-/// cut to 65,535, the last tiles, the lowest of the picture, never run.
-/// The console runs what it is asked, and so does D3DMetal: an M5 Pro ran
-/// every group of indirect dispatches up to 2^20 wide. D3D12's own limit,
-/// 65,535, stays for other hosts. `VICTORY_INDIRECT_WIDE=0` or `1`
+/// cut to 65,535, the last tiles, the lowest of the picture, never run. The
+/// console runs what it is asked, and so does D3DMetal: an M5 Pro ran every
+/// group of indirect dispatches up to 2^20 wide, in any dimension. D3D12's
+/// own limit, 65,535, stays for other hosts; a record past either is cut to
+/// 65,535 in every dimension, as the clamp cut it before.
+///
+/// Not laid out in rows instead, as the forks that need them do: their
+/// program adds its row's base group number back (`victory_shader`'s
+/// `USER_GROUP_ROWS`, two user-data words), and a Metal dispatch numbers
+/// its groups from 0 with no base to add. `VICTORY_INDIRECT_WIDE=0` or `1`
 /// overrides.
 pub(crate) fn widest() -> u32 {
     static WIDEST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -161,7 +167,7 @@ uint clamped(uint at) {
         }
     } else if (kind == 2) {
         uint3 g = load3(at);
-        g = uint3(g.x <= widest ? g.x : 65535u, min(g.y, 65535u), min(g.z, 65535u));
+        g = uint3(g.x <= widest ? g.x : 65535u, g.y <= widest ? g.y : 65535u, g.z <= widest ? g.z : 65535u);
         if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
             g = uint3(0, 0, 0);
         }
@@ -250,7 +256,7 @@ uint clamped(uint kind, uint slot, uint at, uint put) {
         }
     } else if (kind == 2) {
         uint3 g = load3(slot, at);
-        g = uint3(g.x <= widest ? g.x : 65535u, min(g.y, 65535u), min(g.z, 65535u));
+        g = uint3(g.x <= widest ? g.x : 65535u, g.y <= widest ? g.y : 65535u, g.z <= widest ? g.z : 65535u);
         if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
             g = uint3(0, 0, 0);
         }
@@ -1376,9 +1382,12 @@ void main(uint3 g : SV_GroupID) {
         );
     }
 
-    /// Dispatches wider than [`super::widest`] are cut to 65,535 groups in x
-    /// as before, and one whose groups pass 2^20 in all runs empty, also
-    /// where x times y would wrap 32 bits.
+    /// Dispatches past [`super::widest`] in x are cut to 65,535 groups there
+    /// as before (each dimension has the same limit; the portable test
+    /// `every_dimension_of_a_dispatch_takes_the_hosts_groups` has y and z,
+    /// and `a_batch_clamps_as_each_alone_does` compares this program's
+    /// records with the model's), and one whose groups pass 2^20 in all runs
+    /// empty, also where x times y would wrap 32 bits.
     #[test]
     fn dispatches_past_the_bounds_are_cut() {
         let widest = super::widest();

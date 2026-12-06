@@ -2795,9 +2795,10 @@ static u64 first_pipeline(const u64 *w, u64 at, u64 words, int render)
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
 // index counts to 2^24, instances to 2^26 vertex instances, groups to
-// 65,535 a dimension (x up to `widest`) and 2^20 a dispatch, mesh
-// dispatches one-dimensional, and a budget of 2^27 vertex instances or
-// threads per command buffer past which records run empty. Records past
+// `widest` a dimension (65,535 past that, as D3D12's limit has it) and 2^20
+// a dispatch, mesh dispatches one-dimensional, and a budget of 2^27 vertex
+// instances or threads per command buffer past which records run empty.
+// Records past
 // the count run empty too. The clamped records go to the command buffer's
 // scratch, 20 bytes each (a budget word first); indirect draws are clamped
 // before their render pass, so that nothing comes between its draws.
@@ -2818,7 +2819,7 @@ static const char *CLAMP_SOURCE =
     "    }\n"
     "    uint3 g = uint3(a[0], a[1], a[2]);\n"
     "    if (kind == 2) {\n"
-    "        g = uint3(g.x <= widest ? g.x : 65535u, min(g.y, 65535u), min(g.z, 65535u));\n"
+    "        g = uint3(g.x <= widest ? g.x : 65535u, g.y <= widest ? g.y : 65535u, g.z <= widest ? g.z : 65535u);\n"
     "        if ((g.y != 0 && g.x > (1u << 20) / g.y) || (g.z != 0 && g.x * g.y > (1u << 20) / g.z)) g = uint3(0);\n"
     "    } else {\n"
     "        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));\n"

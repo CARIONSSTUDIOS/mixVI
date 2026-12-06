@@ -1616,12 +1616,14 @@ impl MetalHeap {
     /// Marks every slot that names `t` to be made again from its record by
     /// the next `sync_forgotten`, and leaves its entry as it is: the slot
     /// keeps showing `t` until then, where [`MetalHeap::strip_texture`] puts
-    /// a stand-in. Two callers, one per switch: a copy replaced in the
+    /// a stand-in. Three callers, one per switch: a copy replaced in the
     /// texture cache by one of the same key
     /// (`VICTORY_METAL_TEXTURE_VIEWED_MIPS=1`), where the slot finds the new
-    /// copy; and a handle's texture whose levels grew in place
+    /// copy; a handle's texture whose levels grew in place
     /// (`VICTORY_LARP_MIPS_IN_PLACE=1`, `crate::metal::larp_textures`), the
-    /// same texture viewed from a finer level.
+    /// same texture viewed from a finer level; and a handle's texture
+    /// replaced under `VICTORY_LARP_MIPS_LINGER=1`, which keeps the old
+    /// picture rather than a 1x1 stand-in.
     pub(crate) fn requeue_texture(&self, t: &Arc<crate::metal::texture::MetalTexture>) -> usize {
         let mut again = Vec::new();
         for stripe in self.slot_locks.iter() {
@@ -1842,10 +1844,10 @@ impl Drop for StripeHeld {
 
 /// Like [`strip_texture`], optionally re-queueing stripped slots so the next
 /// `sync_forgotten` immediately re-mirrors them onto a replacement texture.
-pub(crate) fn strip_texture_requeue(t: &Arc<crate::metal::texture::MetalTexture>, requeue: bool) {
+pub(crate) fn strip_texture_requeue(t: &Arc<crate::metal::texture::MetalTexture>, requeue: bool) -> usize {
     if STRIPES_HELD.with(|c| c.get()) != 0 {
         PENDING_STRIPS.lock().unwrap_or_else(|e| e.into_inner()).push((t.clone(), requeue));
-        return;
+        return 0;
     }
     let heaps: Vec<Arc<MetalHeap>> = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1863,29 +1865,33 @@ pub(crate) fn strip_texture_requeue(t: &Arc<crate::metal::texture::MetalTexture>
             "metal textures: a freed texture left its slots to be made again"
         );
     }
+    slots
 }
 
-/// [`MetalHeap::requeue_texture`] on every live heap: like
-/// [`strip_texture_requeue`] without emptying the slots, every slot that names
-/// `t` is marked to be made again, so the next `sync_forgotten` re-mirrors it
-/// while a draw in between keeps the picture it holds. Two callers, one per
-/// switch: a sampled copy replaced by one of the same key
-/// (`VICTORY_METAL_TEXTURE_VIEWED_MIPS=1`) and a handle's texture whose levels
-/// arrive in place (`VICTORY_LARP_MIPS_IN_PLACE=1`), which takes the finer
-/// ones without its slots ever pointing at nothing. Asked for while this
-/// thread holds a stripe, it is queued and runs when the last stripe is let go.
-pub(crate) fn requeue_texture(t: &Arc<crate::metal::texture::MetalTexture>) {
+/// [`MetalHeap::requeue_texture`] on every live heap, returning how many slots
+/// it marked: like [`strip_texture_requeue`] without emptying the slots, every
+/// slot that names `t` is marked to be made again, so the next `sync_forgotten`
+/// re-mirrors it while a draw in between keeps the picture it holds. Three
+/// callers, one per switch: a sampled copy replaced by one of the same key
+/// (`VICTORY_METAL_TEXTURE_VIEWED_MIPS=1`); a handle's texture whose levels
+/// arrive in place (`VICTORY_LARP_MIPS_IN_PLACE=1`), which takes the finer ones
+/// without its slots ever pointing at nothing; and a handle's texture replaced
+/// under `VICTORY_LARP_MIPS_LINGER=1`. Asked for while this thread holds a
+/// stripe, it is queued and runs when the last stripe is let go.
+pub(crate) fn requeue_texture(t: &Arc<crate::metal::texture::MetalTexture>) -> usize {
     if STRIPES_HELD.with(|c| c.get()) != 0 {
         PENDING_REQUEUES.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
-        return;
+        return 0;
     }
     let heaps: Vec<Arc<MetalHeap>> = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         live.as_ref().map(|m| m.values().filter_map(std::sync::Weak::upgrade).collect()).unwrap_or_default()
     };
+    let mut slots = 0usize;
     for heap in &heaps {
-        heap.requeue_texture(t);
+        slots += heap.requeue_texture(t);
     }
+    slots
 }
 
 /// Sharded by wrap instance id: the `(twin, chunk)` 1,024-slot chunks that

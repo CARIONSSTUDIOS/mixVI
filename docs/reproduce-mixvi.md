@@ -339,6 +339,26 @@ python3 -I tools/macos/larp-rain-table.py <larp source folder> ~/Library/Caches/
 
 The game prints `larp rain      on` at the start when the hooks are placed.
 
+### Thread quality of service
+
+`VICTORY_THREAD_QOS=1` asks macOS for a QoS class per thread (see [macOS notes](macos.md#thread-quality-of-service-victory_thread_qos-off)). Build the library once, then run the standard profile as usual:
+
+```sh
+sh tools/macos/thread-qos.sh target/metal tools/macos/gnullvm-cc.sh
+```
+
+The game prints `thread qos     on: ...` at the start. If the library is missing it prints `off`, or one `thread qos: ... did not load` warning, and nothing changes. **Not yet measured in a game run here; this is what such a run has to show.**
+
+Two arms, three runs each, same route and settings, from the same warm cache, alternating: `VICTORY_THREAD_QOS=0` and `VICTORY_THREAD_QOS=1`.
+
+- Frames: the median and the 5th-percentile frame time over the same elapsed window, from the `frame` field of the Metal frame summary, as [above](#check-and-report-the-result). A change under about 3 % is noise on this port.
+- Where the threads actually ran, which the frame times alone cannot show:
+  - `ps -M <pid> -o pid,tid,pri,state` twice a second during the run: a thread's `pri` follows its class, and the count of threads at each value shows whether the title's threads ask for the same class in both arms.
+  - Cluster residency: `sudo powermetrics --samplers cpu_power -i 1000 -n 30`, reported as the P-cluster and E-cluster idle percentages. With the switch on and the shader translators at `UTILITY`, the E cluster should be busier while the P cluster's idle stays as low; on this Mac powermetrics needs a password.
+  - The class a thread ended up with is only visible from inside the process. A run where the title set a thread's priority before the class was asked for logs one `thread qos: ... was refused` line naming the class, which is the `EPERM` in the Mac notes showing up.
+
+The switch is expected to help most when the performance cores are contended (a world load, a first pass through an area, compiling while drawing) and to be invisible in a steady frame where nothing is compiling.
+
 ### Restart from the opening
 
 The title autosaves during replays, so a later launch resumes mid-story. Move your own save folder, `drive_c/users/crossover/AppData/Local/victory/data/<title id>/saves` in the play prefix, aside once under a new name. Before each later opening comparison, remove only the `saves` folder the previous test run created.

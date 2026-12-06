@@ -64,7 +64,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 25
+#define ABI 26
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -491,6 +491,27 @@ static _Atomic u64 *busy_delay_count_word;
 // The end of the last command buffer the GPU finished, in its own clock
 // (`GPUEndTime`).
 static _Atomic u64 last_gpu_end;
+// The command buffers' GPU intervals since the PE side last took them, as
+// (start, end) pairs of nanoseconds in a ring of interval_slots pairs.
+// `interval_head` counts what has been written and is published after its
+// pair; the handlers write it under this lock, so a pair is whole when its
+// count is seen.
+static _Atomic u64 *interval_head;
+static u64 *interval_ring;
+static u64 interval_slots;
+static pthread_mutex_t interval_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void record_interval(double start, double end)
+{
+    if (!interval_head || !interval_ring || !interval_slots) return;
+    pthread_mutex_lock(&interval_lock);
+    u64 index = atomic_load_explicit(interval_head, memory_order_relaxed) + 1;
+    u64 at = (index - 1) % interval_slots;
+    interval_ring[2 * at] = (u64)(start * 1e9);
+    interval_ring[2 * at + 1] = (u64)(end * 1e9);
+    atomic_store_explicit(interval_head, index, memory_order_release);
+    pthread_mutex_unlock(&interval_lock);
+}
 
 static u64 now_ns(void)
 {
@@ -1019,7 +1040,10 @@ static id<MTLFXSpatialScaler> mfx_get_spatial_scaler(MTLPixelFormat in_fmt,
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, gap_ns, gaps, late_ns, late_count, busy_delay_ns, busy_delay_count, max_buffer, working_set, unified, max_samplers, physical_memory; char name[64]; char err[128]; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns,
+    gap_ns, gaps, late_ns, late_count, busy_delay_ns, busy_delay_count,
+    intervals, interval_count, interval_slots,
+    max_buffer, working_set, unified, max_samplers, physical_memory; char name[64]; char err[128]; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1065,6 +1089,9 @@ static NTSTATUS init(void *p)
         late_count_word = (_Atomic u64 *)(uintptr_t)a->late_count;
         busy_delay_word = (_Atomic u64 *)(uintptr_t)a->busy_delay_ns;
         busy_delay_count_word = (_Atomic u64 *)(uintptr_t)a->busy_delay_count;
+        interval_head = (_Atomic u64 *)(uintptr_t)a->intervals;
+        interval_ring = (u64 *)(uintptr_t)(a->interval_count);
+        interval_slots = a->interval_slots;
         a->max_buffer = device.maxBufferLength;
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
@@ -4904,8 +4931,10 @@ static NTSTATUS submit(void *p)
                 report_error(done, serial);
             }
             if (gpu_word && done.status == MTLCommandBufferStatusCompleted
-                && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0)
+                && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
                 atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+                record_interval(done.GPUStartTime, done.GPUEndTime);
+            }
             // The GPU sat idle from the end of the last command buffer this GPU
             // finished to the start of this one (`VICTORY_METAL_WAIT_STATS`).
             if ((gap_word || late_word) && done.status == MTLCommandBufferStatusCompleted

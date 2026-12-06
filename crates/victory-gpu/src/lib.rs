@@ -109,6 +109,10 @@ mod flicker;
 #[cfg(any(windows, test))]
 mod placed_read;
 pub mod frame;
+// mac: the GPU's busy time as the union of its command buffers' intervals
+// (`VICTORY_GPU=metal`); plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod gpu_span;
 mod hold;
 #[cfg(windows)]
 mod host;

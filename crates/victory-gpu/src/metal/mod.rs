@@ -123,6 +123,9 @@ pub(crate) fn wait_stats_frame(frame: u64) {
 
 fn make() -> Result<Metal, String> {
     let bridge = Bridge::load()?;
+    // Where the library records each command buffer's GPU interval, for the
+    // union beside `gpu_ms` in the frame summary.
+    let (intervals, interval_count, interval_slots) = crate::gpu_span::pointers();
     let mut init = InitArgs {
         abi: bridge::ABI,
         ok: 0,
@@ -135,6 +138,9 @@ fn make() -> Result<Metal, String> {
         late_count: if crate::waitstats::on() { GPU_LATES.as_ptr() as u64 } else { 0 },
         busy_delay_ns: if crate::waitstats::on() { GPU_BUSY_DELAY_NS.as_ptr() as u64 } else { 0 },
         busy_delay_count: if crate::waitstats::on() { GPU_BUSY_DELAYS.as_ptr() as u64 } else { 0 },
+        intervals,
+        interval_count,
+        interval_slots,
         max_buffer: 0,
         working_set: 0,
         unified: 0,
@@ -819,6 +825,9 @@ impl Metal {
             let seconds = elapsed.as_secs_f64();
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            // The same time as the intervals under it: `gpu_ms` is a sum, so
+            // buffers that ran at once are in it twice (`crate::gpu_span`).
+            let span = crate::gpu_span::drain();
             let [upload_ns, complete_ns, sync_ns, pump_ns, encode_ns, reap_ns] = queue::phase_ns(true);
             let upload_ms = upload_ns as f64 / 1e6 / frames;
             p.queue_phase_ns = [0; 6];
@@ -869,6 +878,10 @@ impl Metal {
                 fps = format_args!("{:.2}", frames / seconds),
                 frame_ms = format_args!("{:.1}", seconds * 1e3 / frames),
                 gpu_ms = format_args!("{gpu_ms:.1}"),
+                gpu_busy_ms = format_args!("{:.1}", span.busy_ns as f64 / 1e6 / frames),
+                gpu_busy_spans = span.spans,
+                gpu_longest_ms = format_args!("{:.2}", span.longest_ns as f64 / 1e6),
+                gpu_intervals_lost = span.lost,
                 upload_ms = format_args!("{upload_ms:.1}"),
                 sync_ms = format_args!("{sync_ms:.1}"),
                 pump_ms = format_args!("{pump_ms:.1}"),

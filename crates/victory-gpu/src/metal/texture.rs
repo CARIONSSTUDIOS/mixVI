@@ -2306,6 +2306,11 @@ pub(crate) fn promote_bake_copy(
 }
 
 fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
+    // mac: a handle of larp's streamed-texture port stands where the title's
+    // memory was: its texture, or none until its first change is complete.
+    if crate::larp_mips::is_handle(memory as u64) {
+        return super::larp_textures::texture(memory as u64);
+    }
     let is_target_desc = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0;
     let exact_key = tex_key(memory, desc, false)?;
     let target_key = tex_key(memory, desc, true)?;
@@ -3206,6 +3211,205 @@ impl StagingBatch {
             self.done.push(chunk);
         }
         (!self.done.is_empty()).then_some(Staging { _chunks: self.done })
+    }
+}
+
+/// mac: bytes of the textures larp's streamed-texture port fills itself
+/// ([`external_texture`]), counted apart from [`COPY_BYTES`]: they stand
+/// for title memory the title no longer holds, so the copy cap does not
+/// refuse them.
+pub(crate) static EXTERNAL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// mac: a texture of `desc` holding title levels `first..` that larp's
+/// streamed-texture port (`crate::larp_mips`) fills by its own uploads and
+/// copies. Made like a sampled copy but never refreshed from title memory:
+/// it has no layout ([`MetalTexture::take_dirty_inner`] stops there), and
+/// `name` (a handle, not an address) is its memory for the maps. `None`
+/// where Metal has no texture of the description.
+pub(crate) fn external_texture(name: usize, desc: &ResourceDesc, first: u32) -> Option<MetalTexture> {
+    let m = super::metal()?;
+    let raw_format = storage_pixel(desc);
+    if raw_format == mtl::INVALID {
+        return None;
+    }
+    let samples = desc.sample_count.max(1);
+    if samples != 1 || desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
+        return None;
+    }
+    let format = raw_format;
+    let layers = if desc.dimension == TEXTURE_3D { 1 } else { u32::from(desc.depth_or_array_size).max(1) };
+    let kind = match desc.dimension {
+        TEXTURE_1D if layers > 1 => kind::TWO_ARRAY,
+        TEXTURE_1D => kind::TWO,
+        TEXTURE_2D if layers > 1 => kind::TWO_ARRAY,
+        TEXTURE_2D => kind::TWO,
+        TEXTURE_3D => kind::THREE,
+        _ => return None,
+    };
+    let mut usage = usage_for(desc);
+    if !format::shader_writable(format) {
+        usage &= !2;
+    }
+    let mips = crate::resource::mip_count(desc);
+    if first >= mips {
+        return None;
+    }
+    let depth = if desc.dimension == TEXTURE_3D { u32::from(desc.depth_or_array_size) } else { 1 };
+    let level = |n: u32| (n >> first).max(1);
+    let (width, height, tex_depth, levels) =
+        (level(desc.width as u32), level(desc.height.max(1)), level(depth), mips - first);
+    let (made, bytes) = m.texture_sized(TextureArgs {
+        kind,
+        format,
+        width: u64::from(width),
+        height: u64::from(height),
+        depth: u64::from(tex_depth),
+        layers: u64::from(layers),
+        levels: u64::from(levels),
+        samples: 1,
+        usage,
+        storage: 2,
+        ..Default::default()
+    })?;
+    EXTERNAL_BYTES.fetch_add(bytes, Ordering::AcqRel);
+    Some(MetalTexture {
+        handle: made.handle,
+        resource_id: made.resource_id,
+        format,
+        console_format: desc.format,
+        kind,
+        width,
+        height,
+        depth_or_layers: if desc.dimension == TEXTURE_3D { tex_depth } else { layers },
+        mips: levels,
+        samples: 1,
+        target: false,
+        gpu_written: AtomicBool::new(false),
+        usage,
+        memory: name,
+        layout: None,
+        spans: Vec::new(),
+        state: Mutex::new(RefreshState::default()),
+        tracked: Mutex::new(None),
+        tracked_state: AtomicU8::new(0),
+        tracked_bit: AtomicU32::new(u32::MAX),
+        tried: AtomicBool::new(true),
+        min_viewed_mip: AtomicU8::new(u8::MAX),
+        needs_mip_upload: AtomicBool::new(false),
+        checked: AtomicU64::new(u64::MAX),
+        sum: AtomicU64::new(0),
+        uploading: AtomicBool::new(false),
+        listed: AtomicBool::new(false),
+        live_slots: AtomicUsize::new(0),
+        last_used: AtomicU64::new(crate::frame::current()),
+        material_polled: AtomicU64::new(u64::MAX),
+        est_bytes: bytes,
+        first_mip: first,
+        full_bytes: bytes,
+        needed: AtomicBool::new(true),
+        out: AtomicBool::new(false),
+        views: RwLock::new(HashMap::new()),
+        twin: OnceLock::new(),
+        written: AtomicU64::new(u64::MAX),
+        orig_swizzle: desc_swizzle(desc),
+        deduped: AtomicBool::new(false),
+        console_size: 0,
+        skip_texcache: AtomicBool::new(true),
+        false_dirty_streak: AtomicU8::new(0),
+        next_dirty_check: AtomicU64::new(0),
+        linear_parent: 0,
+    })
+}
+
+impl MetalTexture {
+    /// mac: its estimated GPU footprint, as the cache budgets count it.
+    pub(crate) fn footprint_bytes(&self) -> u64 {
+        self.est_bytes
+    }
+}
+
+/// mac: what [`upload_externals`] uploads for one texture: `t` (an
+/// [`external_texture`] holding title levels `t.first_mip..`), its console
+/// `layout`, its title memory `tiled` as laid out from its start (the levels
+/// below `t.first_mip` may be absent) and its slices.
+pub(crate) struct ExternalUpload<'a> {
+    pub(crate) texture: &'a MetalTexture,
+    pub(crate) layout: &'a victory_formats::texture::Layout,
+    pub(crate) tiled: &'a [u8],
+    pub(crate) slices: u32,
+    /// The texture's own levels to upload, `[from, to)` (0 is its first).
+    pub(crate) levels: (u32, u32),
+}
+
+/// mac: uploads every level of each texture, detiled, through one staging
+/// batch (a batch per texture took a chunk per texture: a burst of thousands
+/// of small loaded textures asked for tens of GB of staging). Returns the
+/// staging to keep until the GPU has copied from it and, per texture,
+/// whether all its levels went.
+pub(crate) fn upload_externals(items: &[ExternalUpload<'_>], stream: &mut super::Stream) -> (Option<Staging>, Vec<bool>) {
+    let mut batch = StagingBatch::default();
+    let done = items.iter().map(|item| upload_one(item, &mut batch, stream)).collect();
+    (batch.finish(), done)
+}
+
+fn upload_one(item: &ExternalUpload<'_>, batch: &mut StagingBatch, stream: &mut super::Stream) -> bool {
+    let (t, layout) = (item.texture, item.layout);
+    let element = u64::from(layout.desc.element_bytes);
+    let level = |n: u32, k: u32| (n >> k).max(1);
+    for slice in 0..item.slices {
+        for mip in item.levels.0..item.levels.1.min(t.mips) {
+            let lmip = t.first_mip + mip;
+            let Some(info) = layout.mips.get(lmip as usize) else { return false };
+            let row = u64::from(info.width) * element;
+            let image = row * u64::from(info.height);
+            let depth = layout.subresource_depth(lmip);
+            let sub_bytes = (image * u64::from(depth)) as usize;
+            if sub_bytes == 0 {
+                continue;
+            }
+            let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else { return false };
+            // SAFETY: `batch.alloc(sub_bytes)` returned a unique slice of at least `sub_bytes`.
+            let linear = unsafe { std::slice::from_raw_parts_mut(ptr, sub_bytes) };
+            if let Err(e) = layout.detile(item.tiled, lmip, slice, linear, row as usize, image as usize) {
+                batch.rewind(saved);
+                tracing::debug!(?e, mip = lmip, slice, "larp mips: a level not detiled");
+                return false;
+            }
+            stream.upload(
+                handle,
+                offset,
+                row,
+                image,
+                t.handle,
+                mip,
+                slice,
+                [0; 3],
+                [level(t.width, mip), level(t.height, mip), depth],
+            );
+        }
+    }
+    true
+}
+
+/// mac: copies, on the GPU, title levels `[from, mips)` of every slice from
+/// `old` into `new` (both [`external_texture`]s of one description): the
+/// levels a change of a larp handle keeps.
+pub(crate) fn copy_external_levels(old: &MetalTexture, new: &MetalTexture, from: u32, slices: u32, stream: &mut super::Stream) {
+    let level = |n: u32, k: u32| (n >> k).max(1);
+    let end = old.first_mip + old.mips;
+    for title in from.max(old.first_mip).max(new.first_mip)..end.min(new.first_mip + new.mips) {
+        let (src, dst) = (title - old.first_mip, title - new.first_mip);
+        let depth = if old.kind == kind::THREE { level(old.depth_or_layers, src) } else { 1 };
+        for slice in 0..slices {
+            stream.copy_texture_region(
+                (old.handle, src, slice),
+                [0; 3],
+                [level(old.width, src), level(old.height, src), depth],
+                (new.handle, dst, slice),
+                [0; 3],
+                false,
+            );
+        }
     }
 }
 
@@ -5871,5 +6075,25 @@ mod tests {
             unsafe { VirtualFree(p.cast(), 0, MEM_RELEASE) };
         }
         reset_for_test();
+    }
+
+    #[test]
+    fn an_external_texture_holds_its_levels_from_first_and_is_never_refreshed() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED an_external_texture_holds_its_levels_from_first_and_is_never_refreshed: no Metal bridge");
+            return;
+        };
+        let res = crate::resource::test_texture_mips(64, 64, 28, 1, 4);
+        let (_, desc) = crate::resource::texture_memory(res).expect("texture desc");
+        let before = EXTERNAL_BYTES.load(Ordering::Acquire);
+        let copies = copy_bytes();
+        let name = (crate::larp_mips::HANDLE | 7) as usize;
+        let t = external_texture(name, &desc, 1).expect("an external texture");
+        assert_eq!((t.width, t.height, t.mips, t.first_mip, t.memory), (32, 32, 3, 1, name));
+        assert!(EXTERNAL_BYTES.load(Ordering::Acquire) > before, "counted as external bytes");
+        assert_eq!(copy_bytes(), copies, "not charged to the copy cap");
+        assert!(t.take_dirty_inner(1, true).is_none(), "never refreshed from title memory");
+        assert!(external_texture(name, &desc, 4).is_none(), "no levels from past the last");
+        m.release(t.handle);
     }
 }

@@ -1,0 +1,430 @@
+//! mac: the handles of larp's streamed-texture layer (`VICTORY_LARP_MIPS`),
+//! ported from larp's `larp-gpu/src/mips.rs` (GPL-3.0-or-later, GIMZZY build)
+//! as plain bookkeeping, with no GPU calls: the Metal side (per-change
+//! textures, uploads, copies of kept levels) takes the events this module
+//! returns.
+//!
+//! A handle stands where the title kept the address of a range of its
+//! memory for a texture's streamed levels. Its level set changes only
+//! through a change (the hand-out's, or one [`set_levels`] opens); each read
+//! of a change gets a buffer of its own ([`read_into`]), and a buffer is
+//! complete when every one of its bytes has landed ([`landed`]): a byte two
+//! requests bring counts once. A change is complete when it was
+//! [`issued`] and all its buffers are complete, and the changes of a handle
+//! complete in the order they were opened.
+//!
+//! **Handles.** Bit 62 ([`HANDLE`]), a generation of 16 bits and an index of
+//! 24 bits (bits 24-39 and 0-23). A handle used after its release names no
+//! record ([`Error::Stale`]); generation 0 names none ever.
+
+use std::collections::{BTreeMap, VecDeque};
+
+/// The bit every handle has.
+pub const HANDLE: u64 = 1 << 62;
+const INDEX_BITS: u32 = 24;
+const GENERATION_BITS: u32 = 16;
+/// The bits of a handle a view's record carries.
+const RECORD_MASK: u64 = (1 << (INDEX_BITS + GENERATION_BITS)) - 1;
+
+/// Whether `value` has a handle's bit (an address the title computes never
+/// has bit 62).
+pub fn is_handle(value: u64) -> bool {
+    value & HANDLE != 0
+}
+
+fn handle_of(index: u32, generation: u16) -> u64 {
+    HANDLE | u64::from(generation) << INDEX_BITS | u64::from(index)
+}
+
+fn parts(value: u64) -> Option<(u32, u16)> {
+    if !is_handle(value) || value & !(HANDLE | RECORD_MASK) != 0 {
+        return None;
+    }
+    Some(((value & ((1 << INDEX_BITS) - 1)) as u32, (value >> INDEX_BITS) as u16))
+}
+
+/// What a handle stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A level set read whole into a range of its own: the levels from
+    /// `first` on, laid out from offset 0.
+    Whole,
+    /// A texture's in-place memory: every level at its place in the full
+    /// layout, of which the levels from `first` on are resident.
+    InPlace,
+}
+
+/// A range the title asks for (larp's `Range`).
+#[derive(Clone, Copy, Debug)]
+pub struct Range {
+    pub kind: Kind,
+    /// The title's texinfo (its address: a name for the diagnostics).
+    pub texinfo: usize,
+    /// The class's key (the class table entry's first qword).
+    pub class: u64,
+    /// The console description of the class's full texture.
+    pub desc: [u32; 14],
+    /// The first level the range holds once its reads have landed.
+    pub first: u32,
+    /// The bytes the title asked its allocator for.
+    pub size: u64,
+    /// The title's CPU reads this texture's finest level.
+    pub cpu_read: bool,
+    /// A whole range laid out as the description shifted to start at
+    /// `first` (the title's cube view of a whole range).
+    pub shifted: bool,
+    /// What names its content but its first level, if known.
+    pub content: Option<Content>,
+}
+
+impl Default for Range {
+    fn default() -> Range {
+        Range {
+            kind: Kind::InPlace,
+            texinfo: 0,
+            class: 0,
+            desc: [0; 14],
+            first: 0,
+            size: 0,
+            cpu_read: false,
+            shifted: false,
+            content: None,
+        }
+    }
+}
+
+/// A mip texture's content but its first level: the hash of its mip file's
+/// path and the texinfo's index in that file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Content {
+    pub path: u32,
+    pub index: u32,
+}
+
+/// Why a call did not apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Not a handle's shape, or never handed out.
+    Unknown,
+    /// Released.
+    Stale,
+    /// No change is open to read into.
+    NoChange,
+}
+
+/// What the Metal side does next, in the order returned.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    /// Every byte of a buffer has landed: its bytes are the range's from
+    /// `offset`, for the change `change` of `handle`. The bytes are handed
+    /// over and the buffer is gone.
+    Landed { handle: u64, change: u64, offset: u64, bytes: Vec<u8>, failed: bool },
+    /// A change is complete: the handle shows its levels from `first` on.
+    Complete { handle: u64, change: u64, first: u32 },
+}
+
+struct Change {
+    id: u64,
+    first: u32,
+    open: u32,
+    issued: bool,
+}
+
+struct Record {
+    range: Range,
+    shown: Option<u32>,
+    changes: VecDeque<Change>,
+    next_change: u64,
+}
+
+struct Buffer {
+    handle: u64,
+    change: u64,
+    offset: u64,
+    bytes: Box<[u8]>,
+    /// Disjoint landed pieces, start to end; those that meet are joined.
+    landed: BTreeMap<usize, usize>,
+    covered: usize,
+    failed: bool,
+    /// Its handle was released: the bytes are kept until every byte has
+    /// landed (a storage request may still be writing them), then dropped.
+    orphan: bool,
+}
+
+struct Slot {
+    generation: u16,
+    record: Option<Record>,
+}
+
+/// The handles and their buffers.
+#[derive(Default)]
+pub struct Mips {
+    slots: Vec<Slot>,
+    free: VecDeque<u32>,
+    /// By the address of their bytes.
+    buffers: BTreeMap<usize, Buffer>,
+}
+
+impl Mips {
+    fn record(&mut self, handle: u64) -> Result<&mut Record, Error> {
+        let (index, generation) = parts(handle).ok_or(Error::Unknown)?;
+        let slot = self.slots.get_mut(index as usize).ok_or(Error::Unknown)?;
+        if generation == 0 {
+            return Err(Error::Unknown);
+        }
+        if slot.generation != generation {
+            return Err(Error::Stale);
+        }
+        slot.record.as_mut().ok_or(Error::Stale)
+    }
+
+    /// A handle for `range`, with its first change open until [`issued`].
+    pub fn hand_out(&mut self, range: Range) -> u64 {
+        let record = Record {
+            range,
+            shown: None,
+            changes: VecDeque::from([Change { id: 0, first: range.first, open: 0, issued: false }]),
+            next_change: 1,
+        };
+        let index = match self.free.pop_front() {
+            Some(index) => index,
+            None => {
+                self.slots.push(Slot { generation: 0, record: None });
+                (self.slots.len() - 1) as u32
+            }
+        };
+        let slot = &mut self.slots[index as usize];
+        slot.generation = slot.generation.wrapping_add(1).max(1);
+        slot.record = Some(record);
+        handle_of(index, slot.generation)
+    }
+
+    /// Opens a change of `handle` to the levels from `first` on.
+    pub fn set_levels(&mut self, handle: u64, first: u32) -> Result<(), Error> {
+        let r = self.record(handle)?;
+        let id = r.next_change;
+        r.next_change += 1;
+        r.changes.push_back(Change { id, first, open: 0, issued: false });
+        Ok(())
+    }
+
+    /// A buffer of `len` zeroed bytes for a read of the range from `offset`,
+    /// for the handle's last change: where the read's destination goes.
+    pub fn read_into(&mut self, handle: u64, offset: u64, len: usize) -> Result<*mut u8, Error> {
+        let r = self.record(handle)?;
+        let change = r.changes.back_mut().ok_or(Error::NoChange)?;
+        change.open += 1;
+        let id = change.id;
+        let mut bytes = vec![0u8; len.max(1)].into_boxed_slice();
+        let at = bytes.as_mut_ptr();
+        self.buffers.insert(
+            at as usize,
+            Buffer { handle, change: id, offset, bytes, landed: BTreeMap::new(), covered: 0, failed: false, orphan: false },
+        );
+        Ok(at)
+    }
+
+    /// The buffer that holds `[at, at + len)`, if any: the start of its bytes.
+    pub fn buffer_of(&self, at: usize, len: usize) -> Option<usize> {
+        let (&start, b) = self.buffers.range(..=at).next_back()?;
+        (at + len <= start + b.bytes.len()).then_some(start)
+    }
+
+    /// `[at, at + len)` of a buffer has landed (`ok`: its request
+    /// succeeded). Returns what follows: the buffer's bytes when all have
+    /// landed, then any change that is complete with it.
+    pub fn landed(&mut self, at: usize, len: usize, ok: bool) -> Vec<Event> {
+        let Some(start) = self.buffer_of(at, len) else {
+            return Vec::new();
+        };
+        let b = self.buffers.get_mut(&start).expect("found");
+        b.failed |= !ok;
+        let (mut from, mut to) = (at - start, at - start + len);
+        // Join every piece that meets [from, to).
+        let meeting: Vec<(usize, usize)> = b
+            .landed
+            .range(..=to)
+            .filter(|&(&s, &e)| e >= from && s <= to)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        for (s, e) in meeting {
+            b.landed.remove(&s);
+            b.covered -= e - s;
+            from = from.min(s);
+            to = to.max(e);
+        }
+        b.landed.insert(from, to);
+        b.covered += to - from;
+        if b.covered < b.bytes.len() {
+            return Vec::new();
+        }
+        let b = self.buffers.remove(&start).expect("found");
+        if b.orphan {
+            return Vec::new();
+        }
+        let mut events = vec![Event::Landed {
+            handle: b.handle,
+            change: b.change,
+            offset: b.offset,
+            bytes: b.bytes.into_vec(),
+            failed: b.failed,
+        }];
+        if let Ok(r) = self.record(b.handle)
+            && let Some(c) = r.changes.iter_mut().find(|c| c.id == b.change)
+        {
+            c.open -= 1;
+        }
+        events.extend(self.complete(b.handle));
+        events
+    }
+
+    /// The change being read is issued: no more reads will be made for it.
+    pub fn issued(&mut self, handle: u64) -> Result<Vec<Event>, Error> {
+        let r = self.record(handle)?;
+        if let Some(c) = r.changes.back_mut() {
+            c.issued = true;
+        }
+        Ok(self.complete(handle))
+    }
+
+    /// The handle's changes that are complete, oldest first, each only
+    /// after the one before it.
+    fn complete(&mut self, handle: u64) -> Vec<Event> {
+        let Ok(r) = self.record(handle) else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        while let Some(c) = r.changes.front() {
+            if !(c.issued && c.open == 0) {
+                break;
+            }
+            let c = r.changes.pop_front().expect("front");
+            r.shown = Some(c.first);
+            events.push(Event::Complete { handle, change: c.id, first: c.first });
+        }
+        events
+    }
+
+    /// Whether reads of the handle are still to land.
+    pub fn reads_pending(&mut self, handle: u64) -> bool {
+        self.record(handle).is_ok_and(|r| r.changes.iter().any(|c| c.open > 0))
+    }
+
+    /// The first level the handle shows, once a change is complete.
+    pub fn shown(&mut self, handle: u64) -> Option<u32> {
+        self.record(handle).ok().and_then(|r| r.shown)
+    }
+
+    /// The range the handle was handed out for.
+    pub fn range(&mut self, handle: u64) -> Option<Range> {
+        self.record(handle).ok().map(|r| r.range)
+    }
+
+    /// The handle goes; its buffers' bytes are dropped once they have
+    /// landed, as a storage request may still be writing them.
+    pub fn release(&mut self, handle: u64) -> Result<(), Error> {
+        let (index, _) = parts(handle).ok_or(Error::Unknown)?;
+        self.record(handle)?;
+        self.slots[index as usize].record = None;
+        self.free.push_back(index);
+        for b in self.buffers.values_mut().filter(|b| b.handle == handle) {
+            b.orphan = true;
+        }
+        Ok(())
+    }
+
+    /// Buffers not yet complete.
+    pub fn open_buffers(&self) -> usize {
+        self.buffers.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn range(first: u32) -> Range {
+        Range { kind: Kind::InPlace, first, size: 4096, ..Range::default() }
+    }
+
+    #[test]
+    fn handles_have_the_bit_and_a_released_one_is_stale() {
+        let mut m = Mips::default();
+        let a = m.hand_out(range(2));
+        assert!(is_handle(a));
+        assert!(!is_handle(0x1_2345_6000));
+        m.release(a).expect("released");
+        assert_eq!(m.set_levels(a, 1), Err(Error::Stale));
+        let b = m.hand_out(range(0));
+        assert_ne!(a, b, "the slot's generation moved on");
+        assert_eq!(m.set_levels(0x1234, 1), Err(Error::Unknown));
+    }
+
+    #[test]
+    fn a_buffer_lands_once_every_byte_has_and_overlaps_count_once() {
+        let mut m = Mips::default();
+        let h = m.hand_out(range(1));
+        let at = m.read_into(h, 64, 100).expect("buffer") as usize;
+        // SAFETY: the buffer's own bytes, as a storage request writes them.
+        unsafe { at.cast_mut_ptr().add(10).write(7) };
+        assert!(m.landed(at, 40, true).is_empty());
+        assert!(m.landed(at + 30, 40, true).is_empty(), "overlap counted once");
+        assert!(m.landed(at, 70, true).is_empty(), "said twice counts once");
+        let events = m.landed(at + 70, 30, true);
+        let Event::Landed { offset, ref bytes, failed, .. } = events[0] else { panic!("landed first") };
+        assert_eq!((offset, bytes.len(), bytes[10], failed), (64, 100, 7, false));
+        assert_eq!(events.len(), 1, "not issued yet: no completion");
+        assert_eq!(m.open_buffers(), 0);
+        assert_eq!(m.issued(h).expect("issued"), vec![Event::Complete { handle: h, change: 0, first: 1 }]);
+        assert_eq!(m.shown(h), Some(1));
+    }
+
+    #[test]
+    fn changes_complete_in_order_even_when_a_later_one_lands_first() {
+        let mut m = Mips::default();
+        let h = m.hand_out(range(3));
+        let first = m.read_into(h, 0, 16).expect("buffer") as usize;
+        m.issued(h).expect("issued");
+        m.set_levels(h, 1).expect("opened");
+        let second = m.read_into(h, 16, 16).expect("buffer") as usize;
+        m.issued(h).expect("issued");
+        let events = m.landed(second, 16, true);
+        assert_eq!(events.len(), 1, "the later change waits for the earlier");
+        assert!(m.reads_pending(h));
+        let events = m.landed(first, 16, true);
+        let completes: Vec<_> = events.iter().filter(|e| matches!(e, Event::Complete { .. })).collect();
+        assert_eq!(
+            completes,
+            vec![
+                &Event::Complete { handle: h, change: 0, first: 3 },
+                &Event::Complete { handle: h, change: 1, first: 1 }
+            ]
+        );
+        assert_eq!(m.shown(h), Some(1));
+        assert!(!m.reads_pending(h));
+    }
+
+    #[test]
+    fn a_failed_request_is_said_and_a_released_handles_buffers_go() {
+        let mut m = Mips::default();
+        let h = m.hand_out(range(0));
+        let at = m.read_into(h, 0, 8).expect("buffer") as usize;
+        let events = m.landed(at, 8, false);
+        assert!(matches!(events[0], Event::Landed { failed: true, .. }));
+        let h2 = m.hand_out(range(0));
+        let at2 = m.read_into(h2, 0, 8).expect("buffer") as usize;
+        m.release(h2).expect("released");
+        assert_eq!(m.open_buffers(), 1, "kept while a request may write it");
+        assert!(m.landed(at2, 8, true).is_empty(), "its bytes are dropped, unsaid");
+        assert_eq!(m.open_buffers(), 0);
+    }
+
+    trait Ptr {
+        fn cast_mut_ptr(self) -> *mut u8;
+    }
+    impl Ptr for usize {
+        fn cast_mut_ptr(self) -> *mut u8 {
+            self as *mut u8
+        }
+    }
+}

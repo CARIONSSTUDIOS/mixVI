@@ -1633,11 +1633,19 @@ fn into_destination(
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first.
-        let _writing = victory_gpu::kernel_will_write(request.destination as usize, len);
+        let at = request.destination as usize;
+        // mac: a read buffer of larp's streamed-texture handles is ours, not
+        // title memory: no guard to open, and its end is said to the handles.
+        let handle_buffer = victory_gpu::larp_read_buffer(at, len);
+        let _writing = (!handle_buffer).then(|| victory_gpu::kernel_will_write(at, len));
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        return fill(out).map(drop);
+        let done = fill(out).map(drop);
+        if handle_buffer {
+            victory_gpu::larp_landed(at, len, done.is_ok());
+        }
+        return done;
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let count = (offset + len).div_ceil(PAGE);

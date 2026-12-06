@@ -15,6 +15,8 @@ pub(crate) mod queue;
 pub(crate) mod stream;
 pub(crate) mod texcache;
 pub(crate) mod texture;
+// mac: larp's streamed-texture handles' textures (`VICTORY_LARP_MIPS=1`).
+pub(crate) mod larp_textures;
 #[cfg(test)]
 mod tests;
 

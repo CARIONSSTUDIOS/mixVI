@@ -732,7 +732,7 @@ fn upload_viewed() {
             true
         }
     };
-    if !full && !super::texture::has_untried() && !super::texture::has_material_polls() {
+    if !full && !super::texture::has_untried() && !super::texture::has_material_polls() && !super::larp_textures::pending() {
         return;
     }
     if super::metal().is_none() {
@@ -746,6 +746,8 @@ fn upload_viewed() {
         super::texture::refresh_untried(frame, &mut uploads)
     };
     staging.extend(super::texture::refresh_materials(&mut uploads));
+    // mac: textures of larp's handles whose change completed (VICTORY_LARP_MIPS).
+    staging.extend(super::larp_textures::drain(&mut uploads));
     UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     if uploads.is_empty() {
         return;

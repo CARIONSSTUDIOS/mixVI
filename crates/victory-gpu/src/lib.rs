@@ -48,6 +48,10 @@ mod alias_plan;
 mod batch;
 #[cfg(windows)]
 mod bindless;
+// mac: larp's streamed-texture handles (`VICTORY_LARP_MIPS`).
+pub mod larp_mips;
+#[cfg(windows)]
+pub mod larp_layer;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(any(windows, test))]
@@ -347,6 +351,21 @@ pub use watch::{
     Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,
     title_memory_remapped, writing as kernel_will_write,
 };
+
+/// mac: whether `[at, at + len)` is a read buffer of larp's streamed-texture
+/// handles (`VICTORY_LARP_MIPS=1`): a storage request's destination that is
+/// ours, not title memory.
+#[cfg(windows)]
+pub fn larp_read_buffer(at: usize, len: usize) -> bool {
+    metal::larp_textures::is_read_buffer(at, len)
+}
+
+/// mac: a storage request into a read buffer of larp's handles has ended
+/// (`ok`: it succeeded).
+#[cfg(windows)]
+pub fn larp_landed(at: usize, len: usize, ok: bool) {
+    metal::larp_textures::landed(at, len, ok);
+}
 
 /// [`shader_cache::under_wine`], asked once: it looks `wine_get_version` up
 /// in ntdll, which takes Wine's loader lock, and draws ask it per descriptor,

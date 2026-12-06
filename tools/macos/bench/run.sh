@@ -109,6 +109,9 @@ export VICTORY_HEADLESS=1
 export VICTORY_METAL_STATS=1
 export VICTORY_METAL_PIPELINE_MISS_LOG=1
 export VICTORY_PREWARM=0
+# Unattended runs make no sound; the title still mixes its audio, so CPU load is
+# unchanged (crates/victory-hle/src/modules/audio/mute.rs). --set VICTORY_MUTE=0 plays it.
+export VICTORY_MUTE=1
 for assignment in ${sets[@]+"${sets[@]}"}; do
     case "$assignment" in
         *=*) export "$assignment" ;;

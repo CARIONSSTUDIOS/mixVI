@@ -510,17 +510,15 @@ pub(crate) fn forget_at(memory: u64) {
     }
     crate::descriptor::metal::forget_deferred_target_memory(mem);
     mipswap::forget_address(mem);
-    let m = super::metal();
     for t in evicted {
         let was_target = t.target;
         crate::descriptor::metal::strip_texture_requeue(&t, false);
         if was_target {
-            if let Some(metal) = m {
-                metal.make_aliasable(t.handle);
-            }
             TARGETS_FORGOTTEN.fetch_add(1, Ordering::Relaxed);
+            retire_aliasable(t);
+        } else {
+            retire_remade(t);
         }
-        retire_remade(t);
     }
 }
 
@@ -572,13 +570,9 @@ pub(crate) fn evict_idle_targets(frame: u64) -> u64 {
         }
     }
     let count = evicted.len() as u64;
-    let m = super::metal();
     for t in evicted {
         crate::descriptor::metal::strip_texture_requeue(&t, false);
-        if let Some(metal) = m {
-            metal.make_aliasable(t.handle);
-        }
-        retire_remade(t);
+        retire_aliasable(t);
     }
     if count != 0 {
         TARGETS_IDLE_EVICTED.fetch_add(count, Ordering::Relaxed);
@@ -2442,14 +2436,10 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         }
     }
     if !aliased_evicted.is_empty() {
-        let m = super::metal();
         let n = aliased_evicted.len() as u64;
         for old in aliased_evicted {
             crate::descriptor::metal::strip_texture_requeue(&old, false);
-            if let Some(metal) = m {
-                metal.make_aliasable(old.handle);
-            }
-            retire_remade(old);
+            retire_aliasable(old);
         }
         ALIAS_EVICTS.fetch_add(n, Ordering::Relaxed);
     }
@@ -2544,16 +2534,14 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     };
     // Strip heap slots and retire replaced textures AFTER releasing `TEXTURES`
     // so lock ordering (`slot_locks` -> `TEXTURES`) is never inverted.
-    let m = super::metal();
     for old in replaced {
         let was_target = old.target;
         crate::descriptor::metal::strip_texture_requeue(&old, true);
-        if was_target
-            && let Some(metal) = m
-        {
-            metal.make_aliasable(old.handle);
+        if was_target {
+            retire_aliasable(old);
+        } else {
+            retire_remade(old);
         }
-        retire_remade(old);
     }
     if t.target {
         crate::descriptor::metal::wake_target_memory(memory);
@@ -2563,7 +2551,25 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
 
 /// Retired/remade textures awaiting completion of every GPU submission token
 /// that may still reference their resource id.
-static REMADE: Mutex<VecDeque<(u64, Arc<MetalTexture>)>> = Mutex::new(VecDeque::new());
+static REMADE: Mutex<VecDeque<(u64, Arc<MetalTexture>, bool)>> = Mutex::new(VecDeque::new());
+
+/// Whether a heap target's space is given back only once the submissions that
+/// may still read it have finished (`VICTORY_METAL_SAFE_RETIRE`, off by
+/// default).
+///
+/// The alias pool of placed targets hands the space of an evicted target to the
+/// next allocation in the same frame, while the heaps are
+/// `MTLHazardTrackingModeUntracked`: Metal orders nothing here, so a target the
+/// previous frame's temporal passes still read (a history image, an alternating
+/// indirect target) can hold another target's contents when they reach it. On,
+/// [`retire_aliasable`] marks the target aliasable when its token has finished.
+fn safe_retire() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_METAL_SAFE_RETIRE").ok().as_deref() {
+        Some(v) => v.trim() != "0" && !v.trim().is_empty(),
+        None => false,
+    })
+}
 
 /// Retires `old` once every submission enqueued so far has finished on the GPU
 /// (caller must have already stripped all descriptor-heap slots naming `old`).
@@ -2572,12 +2578,73 @@ pub(crate) fn retire_remade(old: Arc<MetalTexture>) {
 }
 
 fn retire_remade_at(token: u64, old: Arc<MetalTexture>) {
-    if super::queue::token_finished(token) {
-        drop(old);
-        REMADE_FREED.fetch_add(1, Ordering::Relaxed);
-        return;
+    retire_remade_flagged(token, old, false);
+}
+
+/// Retires the heap target `old` like [`retire_remade`], and marks its space
+/// aliasable: now, or with [`safe_retire`] only once its token has finished.
+pub(crate) fn retire_aliasable(old: Arc<MetalTexture>) {
+    retire_remade_flagged(super::queue::pending_token(), old, true);
+}
+
+fn retire_remade_flagged(token: u64, old: Arc<MetalTexture>, asked: bool) {
+    let finished = super::queue::token_finished(token);
+    match release_timing(asked, finished, safe_retire()) {
+        Release::Now => {
+            if asked {
+                release_aliasable(&old);
+            }
+            drop(old);
+            REMADE_FREED.fetch_add(1, Ordering::Relaxed);
+        }
+        Release::OnCompletion => queue_remade(token, old, true),
+        // Not asked to wait, so the space goes back now, as before; and a
+        // texture that is no target never gives any back. Either way it is
+        // released as soon as its token has finished.
+        Release::Never => {
+            if finished {
+                drop(old);
+                REMADE_FREED.fetch_add(1, Ordering::Relaxed);
+            } else {
+                queue_remade(token, old, false);
+            }
+        }
     }
-    REMADE.lock().unwrap_or_else(|e| e.into_inner()).push_back((token, old));
+}
+
+fn queue_remade(token: u64, old: Arc<MetalTexture>, defer: bool) {
+    REMADE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back((token, old, defer));
+}
+
+/// When a retired texture's space is handed back: now, once the submissions
+/// that may still read it have finished, or never (it is no heap target).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Release {
+    Now,
+    OnCompletion,
+    Never,
+}
+
+fn release_timing(asked: bool, token_finished: bool, safe: bool) -> Release {
+    if !asked {
+        Release::Never
+    } else if !safe || token_finished {
+        Release::Now
+    } else {
+        Release::OnCompletion
+    }
+}
+
+/// Marks a retired heap target's space reusable by the next allocation.
+fn release_aliasable(tex: &MetalTexture) {
+    if tex.target
+        && let Some(metal) = super::metal()
+    {
+        metal.make_aliasable(tex.handle);
+    }
 }
 
 /// Releases every retired/remade texture whose submission token has completed
@@ -2591,11 +2658,14 @@ pub(crate) fn drain_remade() -> u64 {
             return 0;
         }
         let mut keep = VecDeque::with_capacity(q.len());
-        while let Some((tok, tex)) = q.pop_front() {
+        while let Some((tok, tex, defer)) = q.pop_front() {
             if super::queue::token_finished(tok) {
+                if defer {
+                    release_aliasable(&tex);
+                }
                 ready.push(tex);
             } else {
-                keep.push_back((tok, tex));
+                keep.push_back((tok, tex, defer));
             }
         }
         *q = keep;
@@ -2612,7 +2682,7 @@ pub(crate) fn drain_remade() -> u64 {
 /// complete: count and bytes.
 pub(crate) fn remade() -> (u64, u64) {
     let list = REMADE.lock().unwrap_or_else(|e| e.into_inner());
-    (list.len() as u64, list.iter().map(|(_, t)| t.est_bytes).sum())
+    (list.len() as u64, list.iter().map(|(_, t, _)| t.est_bytes).sum())
 }
 
 /// `MTLTextureUsage` for a resource: shader read and pixel-format views,
@@ -5033,6 +5103,24 @@ impl MetalTexture {
 mod tests {
     use super::*;
 
+    /// `VICTORY_METAL_SAFE_RETIRE`: a retired heap target's space goes back
+    /// now (the switch off, unchanged), or only once the submission that may
+    /// still read it has finished (on). A texture that is no target never
+    /// gives any back. No GPU needed: this is the decision alone.
+    #[test]
+    fn a_retired_targets_space_waits_for_its_submission_only_when_asked() {
+        assert_eq!(release_timing(false, true, true), Release::Never);
+        assert_eq!(release_timing(false, false, true), Release::Never);
+        assert_eq!(release_timing(false, false, false), Release::Never);
+        // The switch off: as before, at once, finished or not.
+        assert_eq!(release_timing(true, false, false), Release::Now);
+        assert_eq!(release_timing(true, true, false), Release::Now);
+        // The switch on: at once when nothing can still be reading it.
+        assert_eq!(release_timing(true, true, true), Release::Now);
+        // The switch on, work in flight: not until that work is done.
+        assert_eq!(release_timing(true, false, true), Release::OnCompletion);
+    }
+
     #[test]
     fn low_mip_heap_retires_without_disturbing_a_full_copy() {
         let Some(m) = super::super::metal() else {
@@ -5957,7 +6045,7 @@ mod tests {
         // Pop our synthetic future token so it doesn't pollute later tests.
         {
             let mut q = REMADE.lock().unwrap_or_else(|e| e.into_inner());
-            q.retain(|(tok, _)| *tok != future_tok);
+            q.retain(|(tok, ..)| *tok != future_tok);
         }
         assert!(weak_up.upgrade().is_none(), "target dropped cleanly");
         drop((t1, t2, t3));

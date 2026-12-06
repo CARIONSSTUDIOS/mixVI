@@ -144,6 +144,11 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
   if [ -f "$mips_table" ]; then
     export VICTORY_LARP_MIPS_TABLE="${VICTORY_LARP_MIPS_TABLE-$mips_table}"
     d VICTORY_LARP_MIPS 1
+    # And larp's allocator in place of the title's stream pager, with its
+    # table (tools/macos/larp-pager-table.py): the title's stream pool is no
+    # longer mapped whole (docs/reproduce-mixvi.md).
+    pager_table="$HOME/Library/Caches/MIXVI/larp/pager-table.rs"
+    [ ! -f "$pager_table" ] || export VICTORY_LARP_PAGER_TABLE="${VICTORY_LARP_PAGER_TABLE-$pager_table}"
   fi
   # Preserve full resolution for textures the frame actually samples; limit
   # speculative copies to make room for sampled textures and smaller mips.

@@ -172,6 +172,7 @@ mod win {
     /// what each took in the interval and its rate.
     fn report(every: u64) {
         let mut before = vec![0u64; super::SLOTS];
+        let mut before_total = 0u64;
         let mut last = std::time::Instant::now();
         loop {
             std::thread::sleep(std::time::Duration::from_secs(every));
@@ -179,10 +180,11 @@ mod win {
             last = std::time::Instant::now();
             let (top, lost) = TALLY.top(TOP);
             let total = TALLY.total();
+            let took = total.saturating_sub(std::mem::replace(&mut before_total, total));
             let mut text = String::from("VIctory: exceptions by code, address and thread\n");
             text.push_str(&format!(
                 "  {total} in total, {:.0}/s over the last {secs:.0} s{}",
-                total as f64 / secs,
+                took as f64 / secs,
                 if lost != 0 {
                     format!(" ({lost} past the tally)")
                 } else {
@@ -192,7 +194,7 @@ mod win {
             for (hits, code, at, thread, slot) in top {
                 let was = std::mem::replace(&mut before[slot], hits);
                 text.push_str(&format!(
-                    "\n  {:#010x} at {} (thread {thread}): {hits} in total, {}/s",
+                    "\n  {:#010x} at {} (thread {thread}): {hits} in total, {:.0}/s",
                     code as u32,
                     crate::locate(at as usize),
                     (hits.saturating_sub(was)) as f64 / secs

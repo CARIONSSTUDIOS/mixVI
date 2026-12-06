@@ -24,8 +24,10 @@
 //! table calls read-only means the table is wrong, and it is warned about by
 //! address for a human to read. The count is on the frame line
 //! ([`frame_line`]) in both modes. Hydra measured +16 % median fps on Windows
-//! with the skip on and 0 warnings in the check mode; the switch ships off
-//! here until the check run on this Mac is clean.
+//! with the skip on and 0 warnings in the check mode. Here the check mode ran
+//! clean and the switch ships **off** (`VICTORY_GPU_RO_SKIP=1` asks for it):
+//! nothing has yet run with the skip on, so no picture on this Mac has been
+//! compared with the picture as it was.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -50,21 +52,30 @@ static WARNED_TOTAL: AtomicU64 = AtomicU64::new(0);
 const WARN_LINES: u64 = 16;
 const NOTED_LINES: u64 = 8;
 
-/// Whether shader write declarations exclude GPU-read-only sub-ranges
-/// (`VICTORY_GPU_RO_SKIP=0` turns it off; `VICTORY_GPU_RO_CHECK=1` also
-/// declares full ranges, so that the compare can check the table). On by
-/// default, as in Hydra, where the check run found no warning on any kind of
-/// frame; `VICTORY_GPU_RO_SKIP=0` while measuring.
+/// Whether shader write declarations exclude GPU-read-only sub-ranges.
+///
+/// Off unless asked for (`VICTORY_GPU_RO_SKIP=1`; `0`, empty or unset: off),
+/// where Hydra ships it on. The difference is what has been measured here:
+/// the check mode ran clean (0 warnings), but nothing has yet run with the
+/// skip on, so no frame here has been compared with the picture as it was.
+/// A skip that hid a real write would show as a wrong picture, so the switch
+/// stays off until a run compares the two. `VICTORY_GPU_RO_CHECK=1` forces it
+/// off and declares full ranges, so that the compare can check the table.
 pub(crate) fn skip() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !check() && std::env::var_os("VICTORY_GPU_RO_SKIP").is_none_or(|v| v != "0");
+        let on = !check() && switch_rule(std::env::var("VICTORY_GPU_RO_SKIP").ok().as_deref());
         tracing::info!(
             on,
             "VICTORY_GPU_RO_SKIP: shader write declarations leave out title memory the GPU only reads ({on} here)"
         );
         on
     })
+}
+
+/// `VICTORY_GPU_RO_SKIP`'s rule: on only for `1`, so that a run says so.
+fn switch_rule(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
 }
 
 /// Verification mode (`VICTORY_GPU_RO_CHECK=1`, off by default): shader write
@@ -354,6 +365,16 @@ mod tests {
 
     fn subtract_of(ranges: &[(u64, u64)], start: u64, end: u64) -> Option<Vec<(u64, u64)>> {
         subtract(&only(ranges), start, end)
+    }
+
+    #[test]
+    fn the_skip_is_on_only_when_a_run_asks_for_it() {
+        assert!(!switch_rule(None));
+        assert!(!switch_rule(Some("0")));
+        assert!(!switch_rule(Some("")));
+        assert!(!switch_rule(Some("off")));
+        assert!(switch_rule(Some("1")));
+        assert!(switch_rule(Some(" 1 ")));
     }
 
     #[test]

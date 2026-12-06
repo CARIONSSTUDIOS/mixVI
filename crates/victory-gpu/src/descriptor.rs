@@ -298,6 +298,27 @@ pub(crate) fn sync_heaps() {
     sync(None);
 }
 
+/// The slots marked to be made again since the last sync, now: a texture
+/// copy replaced by a larger one has its slots moved over before the
+/// submission that follows (`VICTORY_METAL_TEXTURE_VIEWED_MIPS=1`, the only
+/// caller).
+#[cfg(windows)]
+pub(crate) fn sync_forgotten_heaps() {
+    if !crate::metal::on() {
+        return;
+    }
+    let _syncing = slots::Syncing::enter();
+    // Held throughout: a heap is not dropped while its slots are made.
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(start, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if let (Some(twin), Some(step)) = (heap.metal_made(), increment(heap.desc.kind)) {
+            twin.sync_forgotten(start, u64::from(step));
+        }
+    }
+}
+
 /// A round of [`sync_heaps`] while the host GPU runs a submission left to
 /// it ([`ahead`]): what the title wrote so far for the lists to come, but
 /// for the slots a round leaves ([`host::HostHeap::mirror`]). `ran` says

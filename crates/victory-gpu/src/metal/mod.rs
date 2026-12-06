@@ -808,6 +808,9 @@ impl Metal {
             let evicted_mib = set.evicted_bytes >> 20;
             let outside_other_mib =
                 outside_mib.saturating_sub(evicted_mib).saturating_sub(set.scratch_bytes >> 20);
+            // Which mips the copies' views can reach (one pass over the
+            // copies, as `low_detail` makes).
+            let mips = texture::mipswap::census();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
             // mac: the indirect light stand-in's passes, when they run here
@@ -856,6 +859,17 @@ impl Metal {
                 textures_upgraded = texture::low_copies_made().1,
                 zc_linear = texture::zero_copy_linear_count(),
                 up_cnt = ?texture::take_upload_counts(),
+                tex_verify = ?texture::verify::counts(),
+                tex_upload_fails = ?texture::verify::upload_fails(),
+                tex_mip_spare = ?mips.spare,
+                tex_mip_wanted = ?mips.wanted,
+                tex_low_whole = ?mips.low_whole,
+                tex_mip_swap = ?texture::mipswap::counts(),
+                tex_viewed_made = ?texture::viewedmips::made_counts(),
+                tex_viewed_raise = ?texture::viewedmips::raise_counts(),
+                tex_viewed_gpu = ?texture::viewedmips::gpu_counts(),
+                tex_viewed_lacking = ?texture::viewedmips::lacking(),
+                tex_slot_audit = ?crate::descriptor::metal::audit_textures(),
                 texcache_hits = tc.hits,
                 texcache_misses = tc.misses,
                 texcache_writes = tc.writes,

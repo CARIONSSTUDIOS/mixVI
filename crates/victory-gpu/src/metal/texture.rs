@@ -29,6 +29,11 @@ use super::{Handle, Object, Stream, TextureArgs, ViewArgs};
 use crate::object::This;
 use crate::resource::ResourceDesc;
 
+pub(crate) mod gputrace;
+pub(crate) mod mipswap;
+pub(crate) mod viewedmips;
+pub(crate) mod verify;
+
 /// What a dirty check found made: clean flags, spans copied and zeroed, and
 /// the bytes it counted.
 type DirtyTake = (bool, bool, Vec<(usize, usize)>, Vec<(usize, usize)>, u64);
@@ -193,6 +198,10 @@ pub(crate) struct MetalTexture {
     /// Lowest mip level viewed by any SRV (or 0 once copied/default-viewed;
     /// `u8::MAX` before any view). Mips finer than this are skipped until viewed.
     min_viewed_mip: AtomicU8,
+    /// The frame `min_viewed_mip` last fell in (the frame the copy was made
+    /// in until a view names a mip): how long the finest viewed mip has stood
+    /// (`mipswap`).
+    mip_viewed_frame: AtomicU64,
     /// Set when a new SRV lowers `min_viewed_mip` after initial upload so the
     /// newly exposed finer mips upload without waiting for a memory write.
     needs_mip_upload: AtomicBool,
@@ -221,6 +230,10 @@ pub(crate) struct MetalTexture {
     /// Backing `MTLBuffer` handle for true zero-copy 2D linear textures (`0` for
     /// private heap textures), kept resident for the lifetime of this texture.
     linear_parent: Handle,
+    /// The description a sampled copy was made from: what
+    /// `VICTORY_METAL_TEXTURE_VIEWED_MIPS=1` makes its replacement from
+    /// (`viewedmips`). None for what is not made from one.
+    made_desc: Option<ResourceDesc>,
 }
 
 #[derive(Default)]
@@ -240,6 +253,7 @@ unsafe impl Sync for MetalTexture {}
 
 impl Drop for MetalTexture {
     fn drop(&mut self) {
+        gputrace::ev(self, "destroyed", format_args!("the copy object went"));
         if let Ok(mut views) = self.views.write() {
             for (_, v) in views.drain() {
                 if v.handle != 0 {
@@ -476,6 +490,7 @@ pub(crate) fn forget_at(memory: u64) {
         if let (Some(m), Some(keys)) = (map.as_mut(), keys) {
             for k in keys {
                 if let Some(t) = m.remove(&k) {
+                    gputrace::ev(&t, "forgotten", format_args!("its address was freed or written over by the title"));
                     if t.target {
                         remove_target_span(k);
                     }
@@ -486,6 +501,7 @@ pub(crate) fn forget_at(memory: u64) {
         }
     }
     crate::descriptor::metal::forget_deferred_target_memory(mem);
+    mipswap::forget_address(mem);
     let m = super::metal();
     for t in evicted {
         let was_target = t.target;
@@ -1362,6 +1378,14 @@ pub(crate) fn note_viewed_mip(t: &Arc<MetalTexture>, level: u32) {
     }
     let lvl = level.min(255) as u8;
     let prev = t.min_viewed_mip.fetch_min(lvl, Ordering::AcqRel);
+    if lvl < prev {
+        t.mip_viewed_frame.store(crate::frame::current(), Ordering::Relaxed);
+        // `VICTORY_METAL_TEXTURE_VIEWED_MIPS=1`: a finer mip than the copy
+        // holds is named, and the copy is brought up in place.
+        if u32::from(lvl) < t.first_mip {
+            viewedmips::want(t);
+        }
+    }
     if prev != u8::MAX && lvl < prev && t.tried.load(Ordering::Acquire) {
         t.needs_mip_upload.store(true, Ordering::Release);
         t.checked.store(u64::MAX, Ordering::Relaxed);
@@ -1481,6 +1505,12 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         let mut q = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q)
     };
+    refresh_list(todo, frame, stream)
+}
+
+/// The uploads `todo`'s copies need that have seen none, or whose views
+/// name a mip not uploaded yet.
+fn refresh_list(todo: Vec<Arc<MetalTexture>>, frame: u64, stream: &mut Stream) -> Vec<Staging> {
     let mut work: Vec<DirtyWork> = Vec::new();
     for t in todo {
         if (!t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire))
@@ -1896,7 +1926,9 @@ fn cull_copies(frame: u64) {
     let total_high = if cap == 0 { cache_limits().0 } else { cap };
     // A low-detail copy a draw is sampling is made whole again while the cap
     // has room for it (`VICTORY_METAL_TEXTURE_LOW_KB`).
-    trace_reap(frame, "low-mip upgrades", || upgrade_low(frame));
+    // (`VICTORY_METAL_TEXTURE_MIP_SWAP=1`: up to the finest mip its views
+    // name, with room taken from mips no view names, `mipswap`.)
+    trace_reap(frame, "low-mip upgrades", || if mipswap::on() { mipswap::sweep(frame) } else { upgrade_low(frame) });
     // A copy was refused: reclaim dead unreferenced copies (`live_slots == 0`)
     // first so loading-screen leftovers do not hold the cache above `full_mib`,
     // then evict live speculative or idle copies down to the relevant margin.
@@ -2199,6 +2231,7 @@ fn forget_scanned_copies(ptrs: &std::collections::HashSet<usize>) {
     let mut removed = Vec::new();
     for key in keys {
         if let Some(old) = map.remove(&key) {
+            gputrace::ev(&old, "forgotten", format_args!("taken out of the cache (cull, sweep or upgrade)"));
             removed.push((old.memory, key));
             unreserve(&old);
         }
@@ -2233,6 +2266,7 @@ fn forget_indexed_copies(batch: &[Arc<MetalTexture>], ptrs: &std::collections::H
     // Otherwise a replacement of the same key can lose its address entry.
     for key in keys {
         if let Some(old) = textures.remove(&key) {
+            gputrace::ev(&old, "forgotten", format_args!("taken out of the cache (cull, sweep or upgrade)"));
             unreserve(&old);
             if let Some(index) = by.as_mut()
                 && let Some(entries) = index.get_mut(&old.memory)
@@ -2293,6 +2327,8 @@ pub(crate) fn promote_bake_copy(
         let new = Arc::new(made);
         let old = textures.insert(key, new.clone()).unwrap();
         unreserve(&old);
+        gputrace::mark(&old, "replaced", format_args!("a compression's destination made whole, new obj={:#x}", new.handle));
+        gputrace::ev(&new, "created", format_args!("whole, for a compression's destination"));
         (new, old)
     };
     crate::descriptor::metal::strip_texture_requeue(&old, true);
@@ -2462,8 +2498,10 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             return None;
         };
         let t = Arc::new(made);
+        gputrace::ev(&t, "created", format_args!("by a lookup, view_mip={:?} speculative={spec}", viewedmips::first_for_make().1));
         let inserted_old = map.insert(key, t.clone());
         if let Some(old) = inserted_old {
+            gputrace::ev(&old, "replaced", format_args!("by a lookup that needs more usage, new obj={:#x}", t.handle));
             unreserve(&old);
             static LOG_REMAKE: AtomicU64 = AtomicU64::new(0);
             if LOG_REMAKE.fetch_add(1, Ordering::Relaxed) < 5 {
@@ -2721,6 +2759,7 @@ fn make_with_mip_policy(
                 tracked_bit: AtomicU32::new(u32::MAX),
                 tried: AtomicBool::new(true),
                 min_viewed_mip: AtomicU8::new(u8::MAX),
+                mip_viewed_frame: AtomicU64::new(crate::frame::current()),
                 needs_mip_upload: AtomicBool::new(false),
                 checked: AtomicU64::new(u64::MAX),
                 sum: AtomicU64::new(0),
@@ -2744,6 +2783,7 @@ fn make_with_mip_policy(
                 false_dirty_streak: AtomicU8::new(0),
                 next_dirty_check: AtomicU64::new(0),
                 linear_parent,
+                made_desc: None,
             });
         }
     }
@@ -2769,7 +2809,57 @@ fn make_with_mip_policy(
     // nothing a draw names stays a blank stand-in while any of its mips fits
     // (`VICTORY_METAL_TEXTURE_CACHE_MB`, `VICTORY_METAL_TEXTURE_LOW_KB`).
     let (mut first_mip, mut est_bytes) = (0u32, full_bytes);
-    if !target && !try_reserve(full_bytes, false) {
+    // `VICTORY_METAL_TEXTURE_MIP_SWAP=1`: a copy a sweep took out to be made
+    // from the finest mip its views name is made from that mip, under the
+    // limit a low-detail copy has (mip 0: the whole chain, for a copy whose
+    // views named it). Without room for that, as any other copy.
+    let mut planned = false;
+    // `VICTORY_METAL_TEXTURE_VIEWED_MIPS=1`: the mip the slot's view starts
+    // at (`floor`: no finer mip is held, whatever fits), or the one a copy
+    // brought up in place is to start at (`forced`: that or nothing).
+    let (forced, viewed) = if target || require_full_mips { (None, None) } else { viewedmips::first_for_make() };
+    // Whole where the GPU read or wrote the key's copy before, by level
+    // (`viewedmips::whole_for_gpu`).
+    let sticky = viewed.is_some_and(|k| k != 0) && viewedmips::gpu_key(memory, desc);
+    let viewed = if sticky { Some(0) } else { viewed };
+    let mut floor = 0u32;
+    if let Some((k, sampled)) = forced {
+        let k = k.min(mips.saturating_sub(1));
+        let bytes = layout.as_ref().map_or(0, |l| copy_bytes_from(l, k, slices, mips));
+        let cap = copy_cap();
+        // What no draw sampled grows under the spare room's limit only.
+        let fits = sampled || cap == 0 || total_copy_bytes().saturating_add(bytes) <= cap - cap / 8;
+        if bytes == 0 || !fits || !try_reserve(bytes, false) {
+            return None;
+        }
+        (first_mip, est_bytes) = (k, bytes);
+        planned = true;
+    } else if !target
+        && !require_full_mips
+        && let Some(l) = layout.as_ref()
+    {
+        // A planned mip is the finest any view of the copy named before it
+        // was taken out: the finer of it and this slot's.
+        let plan = mipswap::hint(memory, desc).filter(|&k| k < mips);
+        let from = match (viewed.map(|k| k.min(mips.saturating_sub(1))), plan) {
+            (Some(v), Some(k)) => Some(v.min(k)),
+            (v, k) => v.or(k),
+        };
+        if let Some(k) = from.filter(|&k| k != 0 || plan.is_some()) {
+            floor = if viewed.is_some() { k } else { 0 };
+            let bytes = copy_bytes_from(l, k, slices, mips);
+            // A slot's own copy under the limit any whole copy has, a
+            // planned one under a low-detail copy's.
+            if bytes != 0 && try_reserve(bytes, viewed.is_none()) {
+                (first_mip, est_bytes) = (k, bytes);
+                planned = true;
+                if plan.is_some() {
+                    mipswap::made();
+                }
+            }
+        }
+    }
+    if !planned && !target && !try_reserve(full_bytes, false) {
         if require_full_mips {
             return None;
         }
@@ -2781,14 +2871,14 @@ fn make_with_mip_policy(
         // to drop to and would otherwise stay pitch-black stand-ins), may
         // use the low-detail room directly.
         let one_mip_ok = mips == 1 && full_bytes <= (8 << 20);
-        let mut reserved = if (budget != 0 && full_bytes <= budget) || one_mip_ok {
+        let mut reserved = if floor == 0 && ((budget != 0 && full_bytes <= budget) || one_mip_ok) {
             tried_low = true;
             try_reserve(full_bytes, true)
         } else {
             false
         };
         if !reserved {
-            let mut k = 1u32;
+            let mut k = floor.max(1);
             while budget != 0 && k < mips {
                 let bytes = layout.as_ref().map_or(0, |l| copy_bytes_from(l, k, slices, mips));
                 if bytes != 0 && bytes <= budget {
@@ -2898,6 +2988,9 @@ fn make_with_mip_policy(
         crate::metal_residency::register_texture(made.handle, bytes);
     }
     let spans = layout.as_ref().map(|l| subresource_spans(l, slices, first_mip, tex_levels)).unwrap_or_default();
+    if !target {
+        viewedmips::made(first_mip, forced.is_some() || viewed.is_some());
+    }
     Some(MetalTexture {
         handle: made.handle,
         resource_id: made.resource_id,
@@ -2921,6 +3014,7 @@ fn make_with_mip_policy(
         tracked_bit: AtomicU32::new(u32::MAX),
         tried: AtomicBool::new(false),
         min_viewed_mip: AtomicU8::new(u8::MAX),
+        mip_viewed_frame: AtomicU64::new(crate::frame::current()),
         needs_mip_upload: AtomicBool::new(false),
         checked: AtomicU64::new(u64::MAX),
         sum: AtomicU64::new(0),
@@ -2944,6 +3038,7 @@ fn make_with_mip_policy(
         false_dirty_streak: AtomicU8::new(0),
         next_dirty_check: AtomicU64::new(0),
         linear_parent: 0,
+        made_desc: (!target).then_some(*desc),
     })
 }
 
@@ -2969,6 +3064,19 @@ impl MetalTexture {
         } else {
             requested
         }
+    }
+
+    /// For the slot audit (`VICTORY_METAL_TEXTURE_GPU_TRACE`): whether it
+    /// was uploaded, whether the GPU wrote it, the frame a draw last used
+    /// it, and whether its views have named a finer mip than it holds.
+    pub(crate) fn audit_state(&self) -> (bool, bool, u64, bool) {
+        let viewed = self.min_viewed_mip.load(Ordering::Relaxed);
+        (
+            self.tried.load(Ordering::Relaxed),
+            self.gpu_written.load(Ordering::Relaxed),
+            self.last_used.load(Ordering::Relaxed),
+            viewed != u8::MAX && u32::from(viewed) < self.first_mip,
+        )
     }
 
     /// The title mip level that is this copy's level 0 (`0` for a whole chain).
@@ -3308,6 +3416,8 @@ pub(crate) fn external_texture(name: usize, desc: &ResourceDesc, first: u32) -> 
         tracked_bit: AtomicU32::new(u32::MAX),
         tried: AtomicBool::new(true),
         min_viewed_mip: AtomicU8::new(u8::MAX),
+        mip_viewed_frame: AtomicU64::new(crate::frame::current()),
+        made_desc: None,
         needs_mip_upload: AtomicBool::new(false),
         checked: AtomicU64::new(u64::MAX),
         sum: AtomicU64::new(0),
@@ -3768,6 +3878,7 @@ impl MetalTexture {
                         tracked_bit: AtomicU32::new(u32::MAX),
                         tried: AtomicBool::new(true),
                         min_viewed_mip: AtomicU8::new(0),
+                        mip_viewed_frame: AtomicU64::new(crate::frame::current()),
                         needs_mip_upload: AtomicBool::new(false),
                         checked: AtomicU64::new(u64::MAX),
                         sum: AtomicU64::new(0),
@@ -3791,6 +3902,7 @@ impl MetalTexture {
                         false_dirty_streak: AtomicU8::new(0),
                         next_dirty_check: AtomicU64::new(0),
                         linear_parent: 0,
+                        made_desc: None,
                     }));
                 }
                 let shared = {
@@ -4011,7 +4123,9 @@ impl MetalTexture {
     /// stale CPU memory is never uploaded over it (matching D3D12's `host_written`).
     pub(crate) fn gpu_wrote(&self) {
         self.written.store(crate::frame::current(), Ordering::Relaxed);
-        self.gpu_written.store(true, Ordering::Relaxed);
+        if !self.gpu_written.swap(true, Ordering::Relaxed) {
+            gputrace::mark(self, "gpu-written", format_args!("first GPU write, tried before={}", self.tried.load(Ordering::Relaxed)));
+        }
         self.tried.store(true, Ordering::Relaxed);
         trace_phone_surface(self, "gpu-copy-destination");
     }
@@ -4184,6 +4298,8 @@ impl MetalTexture {
         let mut changed_pages: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut plan: Vec<(usize, Band)> = Vec::new();
         let mut first_upload_subs: Vec<usize> = Vec::new();
+        // The finest mip the plan below took as viewed (tracked memory).
+        let mut planned_from = 0u32;
         static CLEAR_UNMAPPED: OnceLock<bool> = OnceLock::new();
         let clear_unmapped = is_tracked && *CLEAR_UNMAPPED.get_or_init(|| {
             crate::switch::on("VICTORY_METAL_CLEAR_UNMAPPED_MIPS")
@@ -4224,6 +4340,7 @@ impl MetalTexture {
                 let v = self.min_viewed_mip.load(Ordering::Acquire);
                 if v == u8::MAX || u32::from(v) >= lmips { 0 } else { u32::from(v) }
             };
+            planned_from = min_mip;
             // On re-uploads, hash each touched 64 KiB page slice belonging to this
             // texture first so false-dirty, shared-page and unchanged re-faults
             // skip detiling and GPU blits altogether.
@@ -4284,6 +4401,19 @@ impl MetalTexture {
                 let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
                 let lmip = first + mip;
                 if lmip < min_mip || lmip >= lmips {
+                    // `VICTORY_METAL_TEXTURE_VIEWED_MIP_FIX=1`: a mip no view
+                    // names is skipped, but the pages taken for it count as
+                    // seen from here on. One uploaded all the same (a
+                    // material poll uploads every mip) would keep its old
+                    // texels when a view names it later: no page of it is
+                    // changed any more. Forgetting its upload has it staged
+                    // whole then.
+                    if lmip < lmips && st.hashes[sub] != 0 && verify::viewed_mip_fix() {
+                        let (a, b) = span(sub);
+                        if overlaps(&real_changed, a, b) {
+                            st.hashes[sub] = 0;
+                        }
+                    }
                     continue;
                 }
                 let (a, b) = span(sub);
@@ -4388,6 +4518,7 @@ impl MetalTexture {
                 }
             }
             self.tried.store(true, Ordering::Relaxed);
+            self.viewed_since_plan(planned_from);
             self.sum.store(sum, Ordering::Relaxed);
             self.uploading.store(false, Ordering::Release);
             TILED.with(|buf| {
@@ -4570,6 +4701,9 @@ impl MetalTexture {
             let level = |n: u32, mip: u32| (n >> mip).max(1);
             let mut uploaded_any = false;
             let mut failed_subs: Vec<usize> = Vec::new();
+            // No staging memory for a subresource (or for the ones planned
+            // after it, which the loop then leaves).
+            let mut staging_failed = false;
             let total_full_subs = slices.saturating_mul(lmips) as usize;
             let collect_for_cache = cache_write.is_some()
                 && first == 0
@@ -4601,6 +4735,8 @@ impl MetalTexture {
                         let Some((handle, offset, ptr, saved)) = batch.alloc(band_bytes) else {
                             #[cfg(test)]
                             TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
+                            verify::failed(true);
+                            staging_failed = true;
                             failed_subs.push(sub);
                             continue;
                         };
@@ -4613,6 +4749,7 @@ impl MetalTexture {
                             tracing::debug!(?e, mip = lmip, slice, "metal: texture rows not detiled");
                             #[cfg(test)]
                             TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
+                            verify::failed(false);
                             failed_subs.push(sub);
                             continue;
                         }
@@ -4647,6 +4784,7 @@ impl MetalTexture {
                             buf: 0, offset: 0, row, image, tex: self.handle, mip, slice,
                             origin: [0; 3], size: [mip_w, mip_h, depth],
                         }, block_h, cmds, batch) {
+                            verify::failed(true);
                             failed_subs.push(sub);
                             self.needs_mip_upload.store(true, Ordering::Release);
                             continue;
@@ -4674,6 +4812,8 @@ impl MetalTexture {
                 let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else {
                     #[cfg(test)]
                     TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
+                    verify::failed(true);
+                    staging_failed = true;
                     failed_subs.push(sub);
                     break;
                 };
@@ -4701,6 +4841,7 @@ impl MetalTexture {
                     tracing::debug!(?e, mip = lmip, slice, "metal: texture not detiled");
                     #[cfg(test)]
                     TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
+                    verify::failed(false);
                     failed_subs.push(sub);
                     continue;
                 }
@@ -4769,13 +4910,38 @@ impl MetalTexture {
                     }
                 }
                 // Commit changed page hashes unless an overlapping subresource failed.
+                // With the retry, none: the subresources the loop left when
+                // staging ran out are not in `failed_subs`, and a page counted
+                // as uploaded would not plan them again.
+                let retry = staging_failed && verify::retry_failed();
                 for &(pi, olo, ohi, h) in &changed_pages {
-                    let failed = failed_subs.iter().any(|&sub| {
+                    let failed = retry || failed_subs.iter().any(|&sub| {
                         let (a, b) = span(sub);
                         olo < b && a < ohi
                     });
                     st.page_hashes[pi] = if failed { 0 } else { h };
                 }
+            }
+            // `VICTORY_METAL_TEXTURE_RETRY_FAILED=1`: the copy is marked tried
+            // below and its pages were taken, so without this nothing looks at
+            // it again until the title writes its memory once more: a texture
+            // streamed in once keeps the mips that found no staging memory
+            // unwritten (whatever the pooled Metal texture held) for good.
+            // Asked again as a newly viewed mip is, at the next check, with
+            // the pages this check took put back.
+            if staging_failed && verify::retry_failed() {
+                self.needs_mip_upload.store(true, Ordering::Release);
+                if is_tracked {
+                    let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(t) = g.as_ref() {
+                        t.retry(copy);
+                        t.retry(zero);
+                    }
+                }
+            }
+            if uploaded_any {
+                verify::uploaded(self);
+                gputrace::ev(self, "cpu-upload", format_args!("title memory uploaded, first upload={} from mip {}", !tried, self.min_viewed_mip.load(Ordering::Relaxed)));
             }
             #[cfg(test)]
             if uploaded_any {
@@ -4790,8 +4956,24 @@ impl MetalTexture {
             }
         });
         self.tried.store(true, Ordering::Relaxed);
+        self.viewed_since_plan(planned_from);
         self.sum.store(sum, Ordering::Relaxed);
         self.uploading.store(false, Ordering::Release);
+    }
+
+    /// `VICTORY_METAL_TEXTURE_VIEWED_MIP_FIX=1`: a view that named a finer mip
+    /// while the first upload was being staged asked for nothing
+    /// ([`note_viewed_mip`] queues an upload only for a copy already tried),
+    /// and the upload had planned from the coarser mip: the finer ones would
+    /// stay unwritten until the title writes the memory again. Called once
+    /// the copy counts as tried (a view from then on queues its own).
+    fn viewed_since_plan(&self, planned_from: u32) {
+        if planned_from != 0
+            && u32::from(self.min_viewed_mip.load(Ordering::Acquire)) < planned_from
+            && verify::viewed_mip_fix()
+        {
+            self.needs_mip_upload.store(true, Ordering::Release);
+        }
     }
 }
 

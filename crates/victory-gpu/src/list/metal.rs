@@ -3094,9 +3094,17 @@ extern "system" fn execute_indirect(this: This, signature: This, max: u32, recor
 
 /// A copy location's Metal texture, with the level and slice of
 /// subresource `index` and the title's format; none for a stencil plane.
-fn texture_at(resource: This, index: u32) -> Option<(Arc<MetalTexture>, u32, u32, u32)> {
+fn texture_at(t: Arc<MetalTexture>, resource: This, index: u32) -> Option<(Arc<MetalTexture>, u32, u32, u32)> {
     let (_, desc) = crate::resource::texture_memory(resource)?;
-    let t = crate::metal::texture::texture(resource)?;
+    if t.first_mip() != 0 {
+        // `VICTORY_METAL_TEXTURE_VIEWED_MIPS=1` (nothing without it): the
+        // copy could not be made whole for this, and the level may be one it
+        // does not hold (counted and said, `tex_viewed_gpu`).
+        let level = index % crate::resource::mip_count(&desc).max(1);
+        if level < t.first_mip() || !crate::metal::texture::scaled_mip_copies() {
+            crate::metal::texture::viewedmips::gpu_lacks(&t, level);
+        }
+    }
     if crate::metal::texture::scaled_mip_copies() {
         let layers = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
         let mapped = copy_subresource(index, crate::resource::mip_count(&desc), t.first_mip(), t.mips, layers);
@@ -3188,7 +3196,60 @@ impl Recording {
             return None;
         }
         let full = crate::metal::texture::promote_bake_copy(&current, &desc)?;
+        // `VICTORY_METAL_TEXTURE_VIEWED_MIPS=1`: its key is made whole from
+        // now on (nothing else: it is whole).
+        let _ = crate::metal::texture::viewedmips::whole_for_gpu(&full);
         Some((full, desc.format))
+    }
+
+    /// The Metal texture a GPU copy reads or writes for `resource`. With
+    /// `VICTORY_METAL_TEXTURE_VIEWED_MIPS=1` (as before without it) one that
+    /// holds fewer mips than the title's is made whole first: a copy names
+    /// title levels, and what it writes cannot be had again from title
+    /// memory when a view later asks for more (`viewedmips::whole_for_gpu`).
+    /// The whole copy has the old one's content before the copy recorded
+    /// after this: title memory uploaded, or what the GPU wrote into the old
+    /// one copied level by level.
+    fn copy_texture(&mut self, resource: This) -> Option<Arc<MetalTexture>> {
+        let t = crate::metal::texture::texture(resource)?;
+        let Some((whole, carry)) = crate::metal::texture::viewedmips::whole_for_gpu(&t) else {
+            return Some(t);
+        };
+        if Arc::ptr_eq(&whole, &t) {
+            return Some(t);
+        }
+        self.end_pass();
+        if carry {
+            let layers = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
+            let s = &mut self.current.stream;
+            s.barrier();
+            for level in 0..t.mips {
+                let to_level = level + t.first_mip();
+                if to_level >= whole.mips {
+                    break;
+                }
+                let size = level_size(&t, level);
+                for slice in 0..layers {
+                    s.copy_texture_region((t.handle, level, slice), [0; 3], size, (whole.handle, to_level, slice), [0; 3], false);
+                }
+            }
+            s.barrier();
+            whole.gpu_wrote();
+            self.current.keep.extend([t, whole.clone()]);
+        } else {
+            self.fresh(&whole);
+        }
+        Some(whole)
+    }
+
+    /// `VICTORY_METAL_TEXTURE_GPU_TRACE`: a texture-to-texture copy's ends.
+    fn trace_copy(from: &MetalTexture, level: u32, to: &MetalTexture, to_level: u32, to_slice: u32, how: &str) {
+        use crate::metal::texture::gputrace;
+        if !gputrace::on() {
+            return;
+        }
+        gputrace::mark(to, "gpu-copy-dst", format_args!("level={to_level} slice={to_slice} {how}, from level={level} of {}", gputrace::state(from)));
+        gputrace::mark(from, "gpu-copy-src", format_args!("level={level} {how}, into level={to_level} of {}", gputrace::state(to)));
     }
 
     /// Brings copy source `t` up to date with what the title wrote into its
@@ -3223,13 +3284,16 @@ impl Recording {
         let plain = |t: &MetalTexture| !format::has_depth(t.format) && !format::has_stencil(t.format);
         match (src.kind == FOOTPRINT, dst.kind == FOOTPRINT) {
             (false, false) => {
-                let Some((from, level, slice, from_format)) = texture_at(src.resource, src.footprint.offset as u32) else {
+                let from = self.copy_texture(src.resource).and_then(|t| texture_at(t, src.resource, src.footprint.offset as u32));
+                let Some((from, level, slice, from_format)) = from else {
                     return false;
                 };
                 let promoted = Self::complete_bake_destination(dst, at, level_size(&from, level), source_box, from_format);
                 let refresh_promoted = promoted.is_some();
-                let dest = promoted.map(|(t, dxgi)| (t, 0, 0, dxgi))
-                    .or_else(|| texture_at(dst.resource, dst.footprint.offset as u32));
+                let dest = match promoted {
+                    Some((t, dxgi)) => Some((t, 0, 0, dxgi)),
+                    None => self.copy_texture(dst.resource).and_then(|t| texture_at(t, dst.resource, dst.footprint.offset as u32)),
+                };
                 let Some((to, to_level, to_slice, to_format)) = dest else {
                     return false;
                 };
@@ -3300,6 +3364,7 @@ impl Recording {
                     let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer(bytes.next_multiple_of(1 << 16))) else {
                         return false;
                     };
+                    Self::trace_copy(&from, level, &to, to_level, to_slice, "through a buffer (uncompressed and block-compressed)");
                     self.end_pass();
                     self.fresh(&from);
                     if refresh_promoted {
@@ -3349,6 +3414,7 @@ impl Recording {
                         }
                     }
                 };
+                Self::trace_copy(&from, level, &to, to_level, to_slice, "texture to texture");
                 self.end_pass();
                 self.fresh(&from);
                 self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
@@ -3376,7 +3442,8 @@ impl Recording {
                 true
             }
             (true, false) => {
-                let Some((to, level, slice, _)) = texture_at(dst.resource, dst.footprint.offset as u32) else { return false };
+                let to = self.copy_texture(dst.resource).and_then(|t| texture_at(t, dst.resource, dst.footprint.offset as u32));
+                let Some((to, level, slice, _)) = to else { return false };
                 if to.expanded_packed_color() {
                     return Self::unsupported_packed_color_copy();
                 }
@@ -3390,6 +3457,10 @@ impl Recording {
                 let Some((offset, bytes, pitch, image)) = footprint_span(f, origin, size) else { return false };
                 if !plain(&to) {
                     return false;
+                }
+                if crate::metal::texture::gputrace::on() {
+                    crate::metal::texture::gputrace::mark(&to, "gpu-copy-dst",
+                        format_args!("level={level} slice={slice} at={at:?} size={size:?} from a buffer"));
                 }
                 let place = crate::metal::memory::translate(base as u64 + offset, bytes);
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
@@ -3421,7 +3492,8 @@ impl Recording {
                 true
             }
             (false, true) => {
-                let Some((from, level, slice, _)) = texture_at(src.resource, src.footprint.offset as u32) else { return false };
+                let from = self.copy_texture(src.resource).and_then(|t| texture_at(t, src.resource, src.footprint.offset as u32));
+                let Some((from, level, slice, _)) = from else { return false };
                 if from.expanded_packed_color() {
                     return Self::unsupported_packed_color_copy();
                 }
@@ -3479,7 +3551,7 @@ impl Recording {
 
     /// `CopyResource` of two textures: every level and slice the two share.
     fn copy_whole(&mut self, dst: This, src: This) -> bool {
-        let (Some(from), Some(to)) = (crate::metal::texture::texture(src), crate::metal::texture::texture(dst)) else {
+        let (Some(from), Some(to)) = (self.copy_texture(src), self.copy_texture(dst)) else {
             return false;
         };
         let layers = if from.kind == 7 { 1 } else { from.depth_or_layers.min(to.depth_or_layers) };

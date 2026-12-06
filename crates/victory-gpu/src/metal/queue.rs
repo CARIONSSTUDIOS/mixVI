@@ -732,7 +732,17 @@ fn upload_viewed() {
             true
         }
     };
-    if !full && !super::texture::has_untried() && !super::texture::has_material_polls() && !super::larp_textures::pending() {
+    // `VICTORY_METAL_TEXTURE_VIEWED_MIPS=1` (nothing without it): copies a
+    // view asks finer mips of are made beside the old ones here, so that
+    // their first upload is among this submission's, and those the GPU has
+    // uploaded take the old ones' slots.
+    super::texture::viewedmips::step(frame);
+    if !full
+        && !super::texture::has_untried()
+        && !super::texture::has_material_polls()
+        && !super::texture::viewedmips::has_work()
+        && !super::larp_textures::pending()
+    {
         return;
     }
     if super::metal().is_none() {
@@ -745,9 +755,16 @@ fn upload_viewed() {
     } else {
         super::texture::refresh_untried(frame, &mut uploads)
     };
+    staging.extend(super::texture::viewedmips::uploads(frame, &mut uploads));
     staging.extend(super::texture::refresh_materials(&mut uploads));
     // mac: textures of larp's handles whose change completed (VICTORY_LARP_MIPS).
     staging.extend(super::larp_textures::drain(&mut uploads));
+    if full {
+        // `VICTORY_METAL_TEXTURE_VERIFY=<n>` (nothing without it): after the
+        // frame's own check, so that what it finds differing is what that
+        // check left.
+        staging.extend(super::texture::verify::run(frame, &mut uploads));
+    }
     UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     if uploads.is_empty() {
         return;

@@ -1613,6 +1613,30 @@ impl MetalHeap {
         gone.len()
     }
 
+    /// Marks every slot that names `t` to be made again from its record by
+    /// the next `sync_forgotten`, and leaves its entry as it is: the slot
+    /// keeps showing `t` until then, where [`MetalHeap::strip_texture`] puts
+    /// a stand-in. For a copy replaced in the texture cache by one of the
+    /// same key (`VICTORY_METAL_TEXTURE_VIEWED_MIPS=1`): the slot finds the
+    /// new copy and lets go of `t`.
+    pub(crate) fn requeue_texture(&self, t: &Arc<crate::metal::texture::MetalTexture>) -> usize {
+        let mut again = Vec::new();
+        for stripe in self.slot_locks.iter() {
+            let s = stripe.lock().unwrap_or_else(|e| e.into_inner());
+            for (&index, arc) in s.iter() {
+                if Arc::ptr_eq(arc, t) && index < self.count {
+                    self.keys[index as usize].store(FORGOTTEN_KEY, Ordering::Release);
+                    again.push(index);
+                }
+            }
+        }
+        if !again.is_empty() {
+            self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&again);
+            self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+        }
+        again.len()
+    }
+
     /// Records that chunk `chunk` of this heap references wrap `wrap_id`, then
     /// publishes `wrap_id` in `chunk_seen[chunk]` so subsequent slots in this
     /// chunk referencing the same wrap skip `USES` completely.
@@ -1707,6 +1731,78 @@ pub(crate) fn strip_textures_batch(batch: &[Arc<crate::metal::texture::MetalText
     for h in &heaps {
         h.strip_textures_batch(batch, demote);
     }
+}
+
+/// `VICTORY_METAL_TEXTURE_GPU_TRACE` (the frame summary's `tex_slot_audit`,
+/// asked for with the trace on only): over every live view heap now, slots
+/// that hold a sampled copy; slots left on a stand-in to be made again
+/// (their copy not made, refused or taken out); slots whose copy has seen no
+/// upload and no GPU write; slots whose copy is not the one the texture
+/// cache holds for its key any more; and slots whose copy holds no mip as
+/// fine as its views have named. The copies of the last three are said by
+/// the trace, once a state.
+pub(crate) fn audit_textures() -> [u64; 5] {
+    use crate::metal::texture::{gputrace, viewedmips};
+    let mut out = [0u64; 5];
+    if !gputrace::on() {
+        return out;
+    }
+    let heaps: Vec<Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.as_ref().map(|m| m.values().filter_map(std::sync::Weak::upgrade).collect()).unwrap_or_default()
+    };
+    let mut found: Vec<(Arc<crate::metal::texture::MetalTexture>, &'static str, u32)> = Vec::new();
+    for h in heaps.iter().filter(|h| !h.sampler) {
+        for idx in 0..h.count as usize {
+            if h.keys[idx].load(Ordering::Relaxed) == FORGOTTEN_KEY
+                && h.tex_bits[idx >> 6].load(Ordering::Relaxed) & (1u64 << (idx & 63)) == 0
+            {
+                out[1] += 1;
+            }
+        }
+        for stripe in h.slot_locks.iter() {
+            let s = stripe.lock().unwrap_or_else(|e| e.into_inner());
+            for (&index, t) in s.iter() {
+                if t.target {
+                    continue;
+                }
+                out[0] += 1;
+                let (tried, gpu, _, lacks) = t.audit_state();
+                let what = if !tried && !gpu {
+                    out[2] += 1;
+                    "audit-not-uploaded"
+                } else if !viewedmips::is_current(t) {
+                    out[3] += 1;
+                    "audit-not-in-cache"
+                } else if lacks {
+                    out[4] += 1;
+                    "audit-lacks-mip"
+                } else {
+                    continue;
+                };
+                if found.len() < 64 {
+                    found.push((t.clone(), what, index));
+                }
+            }
+        }
+    }
+    for (t, what, index) in found {
+        gputrace::mark_state(&t, what, format_args!("slot={index}"));
+    }
+    out
+}
+
+/// [`MetalHeap::requeue_texture`] on every live heap. Not while this thread
+/// holds a stripe (its caller runs between a sync and the uploads).
+pub(crate) fn requeue_texture(t: &Arc<crate::metal::texture::MetalTexture>) -> usize {
+    if STRIPES_HELD.with(|c| c.get()) != 0 {
+        return 0;
+    }
+    let heaps: Vec<Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.as_ref().map(|m| m.values().filter_map(std::sync::Weak::upgrade).collect()).unwrap_or_default()
+    };
+    heaps.iter().map(|h| h.requeue_texture(t)).sum()
 }
 
 thread_local! {
@@ -2357,6 +2453,14 @@ fn texture_entry(
     } else {
         None
     };
+    // `VICTORY_METAL_TEXTURE_VIEWED_MIPS=1` (nothing without it): a copy
+    // made for this slot starts at the view's most detailed mip, as read
+    // below (a shader-resource view's first word; mip 0 for a default
+    // view, a multisampled one, and an unordered view, which is written).
+    let view_mip = match desc {
+        Some(d) if !unordered && !matches!(d[1], 6 | 7) => d[4],
+        _ => 0,
+    };
     let t = if let Some((memory, skip_spec, is_depth)) = target_defer {
         match crate::metal::texture::cached_as(resource, asked) {
             Some(t) => t,
@@ -2374,10 +2478,10 @@ fn texture_entry(
         }
     } else if create || !crate::metal::texture::cull_on() {
         crate::metal::texture::take_refused();
-        let made = match asked {
+        let made = crate::metal::texture::viewedmips::with_view(view_mip, || match asked {
             0 => crate::metal::texture::texture(resource),
             dxgi => crate::metal::texture::texture_as(resource, dxgi),
-        };
+        });
         match made {
             Some(t) => t,
             // Refused at the cache's cap: the slot keeps its stand-in and a
@@ -2398,6 +2502,10 @@ fn texture_entry(
             }
         }
     };
+    // And one that holds no mip as fine as the view names is replaced by one
+    // that does before the slot is written: no view shows fewer mips than
+    // it names (`viewedmips::raise_now`).
+    let t = crate::metal::texture::viewedmips::raise_now(&t, view_mip.min(t.title_mips().saturating_sub(1))).unwrap_or(t);
     meta.texture = Some(t.clone());
     if format::has_depth(t.format) || format::has_stencil(t.format) {
         meta.depth = Some((t.clone(), unordered));
@@ -2466,6 +2574,7 @@ fn texture_entry(
     let total_mips = t.title_mips();
     let Some(d) = desc else {
         crate::metal::texture::note_viewed_mip(&t, 0);
+        crate::metal::texture::gputrace::ev(&t, "view", format_args!("default view, unordered={unordered}"));
         let format = if rgb9e5_default(resource) { format::mtl::RGB9E5_FLOAT } else { t.format };
         let swizzle = if unordered { 0 } else { srv_swizzle(format, 0x1688) };
         if format != t.format || swizzle != 0 {
@@ -2522,6 +2631,7 @@ fn texture_entry(
     let level = level.min(total_mips.saturating_sub(1));
     let levels = levels.min(total_mips.saturating_sub(level)).max(1);
     crate::metal::texture::note_viewed_mip(&t, level);
+    crate::metal::texture::gputrace::ev(&t, "view", format_args!("mip={level} levels={levels} dimension={dimension} unordered={unordered}"));
     let max_slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
     let slice = if t.kind == 7 { 0 } else { slice.min(max_slices.saturating_sub(1)) };
     let avail = max_slices.saturating_sub(slice).max(1);

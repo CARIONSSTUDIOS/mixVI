@@ -9873,7 +9873,7 @@ impl<'a> Lower<'a> {
                 let h = self.handle(site, src, false, (kind | 0x1000 | 0x4000, 0x205))?;
                 // The umax reduction (#240), before anything locks and
                 // before the guarded region: the ballot of the guard is
-                // taken where the guard is live — inside, a ballot of the
+                // taken where the guard is live - inside, a ballot of the
                 // branch's own condition is not exact under D3DMetal. A
                 // glc-set umax reads its old value, so it cannot reduce.
                 let (value, not_rep) = if self.x.atomic_umax

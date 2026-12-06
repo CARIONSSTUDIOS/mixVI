@@ -119,6 +119,9 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
   free_kb="$(df -k "$HOME" 2>/dev/null | awk 'NR == 2 { print $4 }')"
   if [ -d "$dstorage_store" ] || [ "${free_kb:-0}" -ge 25165824 ]; then
     d VICTORY_DSTORAGE_STORE "Z:$(printf '%s' "$dstorage_store" | sed 's,/,\\,g')"
+    # One replayed route fills about 14 GB; with room, 32 GB holds two or
+    # more before the store starts over (95% full at a start).
+    [ "${free_kb:-0}" -lt 41943040 ] || d VICTORY_DSTORAGE_STORE_GB 32
   fi
   # larp's code patches, when a table was written from a larp source with
   # tools/macos/larp-code-patches.py (it holds the title's code, so it stays

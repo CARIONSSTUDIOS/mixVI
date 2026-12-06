@@ -252,8 +252,13 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         let mut found = [0u8; HEADER as usize];
         read_all_at(file, &mut found, 0).is_ok() && found == header
     };
-    if !(ours(&data) && ours(&index)) {
-        let had = data.metadata()?.len();
+    let had = data.metadata()?.len();
+    // A store that starts nearly full could take nothing new this run: the
+    // places played next would be read from the archives again. It starts
+    // over instead (there is no eviction of single entries).
+    let full = had >= full_at(store.cap);
+    let foreign = !(ours(&data) && ours(&index));
+    if foreign || full {
         data.set_len(0)?;
         index.set_len(0)?;
         write_all_at(&data, &header, 0)?;
@@ -262,7 +267,12 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
             dir = %dir.display(),
             emptied_mb = had >> 20,
             cap_gb = store.cap >> 30,
-            "dstorage store: new (another decoder, format or none before)"
+            "{}",
+            if foreign {
+                "dstorage store: new (another decoder, format or none before)"
+            } else {
+                "dstorage store: started over (95% of VICTORY_DSTORAGE_STORE_GB used at the start)"
+            }
         );
         return Ok(Files {
             data,
@@ -325,6 +335,11 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         data_end,
         index_end,
     })
+}
+
+/// The size at which a store found at the start begins again: 95% of `cap`.
+fn full_at(cap: u64) -> u64 {
+    cap / 20 * 19
 }
 
 /// The writer: appends each queued entry not already stored, data record
@@ -754,5 +769,36 @@ mod tests {
         assert_eq!(index.len() as u64, HEADER + INDEX_RECORD as u64);
         assert_eq!(&index[..16], MAGIC);
         drop(fresh);
+    }
+
+    #[test]
+    fn a_store_nearly_full_at_the_start_begins_again_and_one_with_room_is_kept() {
+        let dir = std::env::temp_dir().join(format!("mixvi-store-full-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("folder");
+        let store = |cap: u64| Store {
+            data: dir.join("data.bin"),
+            cap,
+            index: RwLock::new(HashMap::new()),
+            queue: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+        };
+        // A new store: header only.
+        let files = load(&store(1 << 20), &dir).expect("made");
+        assert_eq!(files.data_end, HEADER);
+        // Grow the data file past 95% of a 1 MiB cap with unindexed bytes.
+        files.data.set_len(1 << 20).expect("grown");
+        drop(files);
+        let files = load(&store(1 << 20), &dir).expect("read");
+        assert_eq!(files.data_end, HEADER, "started over");
+        assert_eq!(files.data.metadata().expect("meta").len(), HEADER);
+        // Under the mark the store is read and its unindexed tail cut off.
+        files.data.set_len(4096).expect("grown");
+        drop(files);
+        let files = load(&store(1 << 20), &dir).expect("read");
+        assert_eq!(files.data_end, HEADER);
+        assert_eq!(full_at(20 << 30), 19 << 30);
+        drop(files);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

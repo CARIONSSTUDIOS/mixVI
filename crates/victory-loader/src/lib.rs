@@ -46,6 +46,8 @@ mod threads;
 #[cfg(windows)]
 mod thunks;
 #[cfg(windows)]
+pub mod detour;
+#[cfg(windows)]
 mod tls;
 #[cfg(windows)]
 mod clzero;

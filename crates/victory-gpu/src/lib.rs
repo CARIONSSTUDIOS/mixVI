@@ -133,6 +133,10 @@ pub(crate) mod metal;
 /// (`crate::metal`'s residency set); plain std, so its rules' tests run
 /// anywhere.
 pub(crate) mod metal_residency;
+/// mac: how much dirty texture-upload work a frame takes
+/// (`VICTORY_METAL_UPLOAD_MB`); plain std, so its rules' tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod metal_upload;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]

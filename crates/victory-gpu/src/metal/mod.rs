@@ -848,6 +848,9 @@ impl Metal {
             let (alias_evicts, targets_idle_evicted) = texture::alias_stats();
             let (depth_twins, depth_twins_bytes) = texture::depth_twins();
             let tc = texcache::stats();
+            // What the frame's upload budget took, and what it turned away
+            // (`VICTORY_METAL_UPLOAD_MB`).
+            let (up_held, up_taken) = crate::metal_upload::take_counts();
             let targets_deferred_slots = crate::descriptor::metal::deferred_target_slots();
             // mac: slots a draw found without a new picture - the one it kept
             // (`VICTORY_METAL_KEEP_STALE`) or a 1x1 stand-in over zeros.
@@ -934,6 +937,8 @@ impl Metal {
                 tex_viewed_gpu = ?texture::viewedmips::gpu_counts(),
                 tex_viewed_lacking = ?texture::viewedmips::lacking(),
                 tex_slot_audit = ?crate::descriptor::metal::audit_textures(),
+                up_held,
+                up_taken_mib = up_taken >> 20,
                 texcache_hits = tc.hits,
                 texcache_misses = tc.misses,
                 texcache_writes = tc.writes,

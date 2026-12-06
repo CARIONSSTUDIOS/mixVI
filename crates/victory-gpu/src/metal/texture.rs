@@ -1577,6 +1577,9 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         let mut out = Vec::new();
         let mut detach = Vec::new();
         let mut untracked_indices = Vec::new();
+        // Dirty updates, taken up to the frame's budget below
+        // (`VICTORY_METAL_UPLOAD_MB`).
+        let mut dirty = Vec::new();
         // Keep trackers attached briefly after `live_slots` hits 0 so textures
         // cycling in and out of the descriptor heap across adjacent frames do
         // not thrash `VirtualProtect` syscalls and `VIEWED.write()` locks.
@@ -1612,8 +1615,10 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 1 | REPORTED_TRACKING => {
                     let bit = t.tracked_bit.load(Ordering::Relaxed);
                     let clean = bit != u32::MAX && crate::watch::clean_bit(Some(bit));
-                    if !tried || (!clean && (tracking == REPORTED_TRACKING || frame >= t.next_dirty_check.load(Ordering::Relaxed))) {
+                    if !tried {
                         out.push(t.clone());
+                    } else if !clean && (tracking == REPORTED_TRACKING || frame >= t.next_dirty_check.load(Ordering::Relaxed)) {
+                        dirty.push(t.clone());
                     } else if clean && tracking == REPORTED_TRACKING {
                         untracked_indices.push(i);
                     }
@@ -1631,9 +1636,31 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         if !untracked_indices.is_empty() {
             let start = NEXT_CHECK.fetch_add(CHECKS_PER_FRAME as u64, Ordering::Relaxed) as usize;
             for k in 0..CHECKS_PER_FRAME.min(untracked_indices.len()) {
-                out.push(viewed[untracked_indices[(start + k) % untracked_indices.len()]].clone());
+                dirty.push(viewed[untracked_indices[(start + k) % untracked_indices.len()]].clone());
             }
         }
+        // Of the dirty ones, what the frame's budget takes
+        // (`VICTORY_METAL_UPLOAD_MB`, `crate::metal_upload`), starting one
+        // further along each frame so the ones it turns away are looked at
+        // first next frame. A texture turned away was neither taken from its
+        // tracker nor hashed, so it comes up again with what it has.
+        let mut bytes = 0u64;
+        let mut held = 0u64;
+        if !dirty.is_empty() {
+            let mut budget = crate::metal_upload::Budget::new(crate::metal_upload::budget());
+            let at = crate::metal_upload::turn();
+            for k in 0..dirty.len() {
+                let t = &dirty[(at + k) % dirty.len()];
+                let size = t.copy_bytes();
+                if budget.take(size) {
+                    bytes += size;
+                    out.push(t.clone());
+                } else {
+                    held += 1;
+                }
+            }
+        }
+        crate::metal_upload::note(held, bytes);
         (out, detach)
     };
     // Drop write-watch trackers for textures no longer viewed or now GPU-written
@@ -4307,6 +4334,13 @@ impl MetalTexture {
     fn take_dirty(self: &Arc<Self>, frame: u64) -> Option<DirtyWork> {
         let (tracked, tried, copy, zero, sum) = self.take_dirty_inner(frame, false)?;
         Some(DirtyWork { tex: self.clone(), tracked, tried, copy, zero, sum })
+    }
+
+    /// The bytes of title memory this texture's copy covers (0: no layout):
+    /// what a frame's upload budget charges for it
+    /// (`VICTORY_METAL_UPLOAD_MB`).
+    fn copy_bytes(&self) -> u64 {
+        self.layout.as_ref().map_or(0, |layout| layout.size)
     }
 
     fn take_dirty_inner(&self, frame: u64, force_check: bool) -> Option<DirtyTake> {

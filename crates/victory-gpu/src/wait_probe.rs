@@ -127,6 +127,12 @@ pub(crate) fn log(frames: f64) {
     let c = TALLY
         .each_ref()
         .map(|t| t.swap(0, Relaxed) as f64 / frames.max(1.0));
+    // The waits counted here are the D3D12 run loop's: on the Metal path
+    // (`VICTORY_GPU=metal`) the switch is on and nothing calls in, and a line
+    // of zeros would read as a measurement.
+    if c.iter().all(|&n| n == 0.0) {
+        return;
+    }
     let per = |what: Count| c[what as usize];
     tracing::info!(
         "wait probe: {:.1} waits a frame ({:.1} over at once) of {:.1} ms; sleeps {:.1} ended by the event, {:.1} timed out, {:.1} ms slept; \

@@ -313,6 +313,12 @@ pub(crate) fn page_faults() -> u64 {
 /// took most bytes.
 pub(crate) fn log(frames: f64) {
     static FAULTS: AtomicU64 = AtomicU64::new(0);
+    // These are the D3D12 run loop's counters: on the Metal path
+    // (`VICTORY_GPU=metal`) nothing feeds them, and a row of zeros would read
+    // as a measurement.
+    if COUNT.iter().all(|a| a.load(Relaxed) == 0) {
+        return;
+    }
     let faults = page_faults();
     let faults = faults - FAULTS.swap(faults, Relaxed).min(faults);
     let c: Vec<f64> = COUNT

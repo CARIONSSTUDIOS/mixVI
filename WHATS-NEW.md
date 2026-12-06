@@ -6,6 +6,8 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 ## MIXVI on M4 (6 December 2026)
 
+larp's lane pairs and rain fix are on by default, and the whole build was made again from scratch. The six tiled cascade-shadow programs now run as the console does, two console lanes to each Mac thread, and larp's fix for the ground fog that jumps for a frame in rain is placed at every start (rain was not on the test route). On the opening route, peak Metal allocation fell from 12,002 to 6,595 MiB, swap stayed flat at 544 MiB, and the app used 10.1 to 11.3 GB where main used 14.3 GB. Characters' hair showed in every capture, including the car-stealing scene. The phone scene is not confirmed yet, and larp's pager can still hang: a bank-route run stopped at about +175 s and the title's watchdog ended it. [Reproduction and measurements](docs/reproduce-mixvi.md#larps-lane-pairs-for-tiled-shadows)
+
 larp's lights and shadows: 13 of the title's lighting and shadow programs (irradiance-cache shading, cluster and tiled local lights, hair shadow masks, the sky-probe fallback and others) lit rooms that were dark on the bank route, such as the couch room and the diner. They broke the phone screen and characters' hair, so they are off by default while the culprits are found. [Reproduction](docs/reproduce-mixvi.md#larps-lights-and-shadows)
 
 larp's stream pager now replaces the title's on the Mac, by default with the texture system. On the 420-second bank route, peak Metal allocation fell from 11,459 to 8,374 MiB and the title's mapped memory from 8,883 to 1,908 MiB. The run had no GPU errors, out-of-memory errors or hangs. [Reproduction and measurements](docs/reproduce-mixvi.md#larps-stream-pager)

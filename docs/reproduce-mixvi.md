@@ -293,7 +293,7 @@ Neither run recorded GPU errors, an out-of-memory error or a hang, and the chara
 
 ### larp's lights and shadows
 
-larp marks 20 of the title's lighting and shadow programs whose console waves must be computed whole on a host of 32-lane waves (larp's `by_hash` `WHOLE`). One wave there is a tile or a probe, and each half-wave on its own computes half-tile results. Adding larp's 13 wave-wide and console-branches programs to `VICTORY_HALVES_WHOLE_WAVE_LDS` (not a default: see below), MIXVI's list of programs whose whole-wave walk orders the wave's group memory. They are hair shadow masks, irradiance-cache shading and its secondary pass, world-space cluster lights, tiled local lights, the deferred sky-probe fallback, the particle light atlas, projected decal resolve, density readback gathering, shader-bin offsets, diffusion gathering and opaque tiling. larp's six lane-pairs programs (the tiled shadow passes) need a form MIXVI's translator does not have.
+larp marks 20 of the title's lighting and shadow programs whose console waves must be computed whole on a host of 32-lane waves (larp's `by_hash` `WHOLE`). One wave there is a tile or a probe, and each half-wave on its own computes half-tile results. Adding larp's 13 wave-wide and console-branches programs to `VICTORY_HALVES_WHOLE_WAVE_LDS` (not a default: see below), MIXVI's list of programs whose whole-wave walk orders the wave's group memory. They are hair shadow masks, irradiance-cache shading and its secondary pass, world-space cluster lights, tiled local lights, the deferred sky-probe fallback, the particle light atlas, projected decal resolve, density readback gathering, shader-bin offsets, diffusion gathering and opaque tiling. larp's six lane-pairs programs, the tiled cascade-shadow passes, have their own form (next section).
 
 Bank route, 16 GB M4, 420 s, with larp's texture system and pager:
 
@@ -307,6 +307,37 @@ Bank route, 16 GB M4, 420 s, with larp's texture system and pager:
 In the same scenes, the couch room and the diner were lit where they had been dark: the room's indirect light and the diner's interior behind the waitress. Neither run recorded GPU errors or an out-of-memory error.
 
 Watching the run live, the phone screen did not light up and characters' hair did not appear. So the 13 are off by default again while the programs that break hair and the phone are found. `CS_GenerateShadowMasks_HairOnly` (`0a5ecfee6b79e13b`) and the projected decal and light-atlas programs are the first suspects. To try the list, add the 13 hashes after the default ones in `VICTORY_HALVES_WHOLE_WAVE_LDS`.
+
+### larp's lane pairs for tiled shadows
+
+larp translates the six tiled cascade-shadow programs (`CS_ShadowRenderTiledCascades*` and `CS_ShadowRenderTiledMiscAlphaPPPC`, larp's `Rule::LanePairs`) as the console runs them, with every host thread carrying two console lanes. Each console wave is one 8 x 8 tile whose depth range and votes are wave-wide. Split into two 32-lane waves, each half gets its own. Paired, one 32-lane host wave holds the whole console wave, so nothing crosses between host waves. MIXVI now has the same form: the structurizer keeps each branch on a lane mask as the wave's one decision (`structure::structure_wide`), the lowering lowers the program for 64-lane waves with those branches as wave votes, and larp's pass (`emit/bitcode/pairs.rs`) rewrites the module for 32-lane waves (`Shader::pair_lanes`). It is on by default for those six programs (`crates/victory-gpu/src/mac_switches.rs`). `VICTORY_LARP_LANE_PAIRS=0` turns it off. A program the pairing refuses keeps its other forms. `victory translate --cache` prints a `lane pairs` line naming each of the six as paired or refused, when the translation is fresh.
+
+Fresh build, every cache made again (shaders, pipelines, textures), opening route from the arrest, 16 GB M4, 250 s, with larp's texture system, pager, rain fix and lane pairs, against the same route on main before them:
+
+| | Main (before) | Fresh build with larp |
+| --- | ---: | ---: |
+| Peak sampled Metal allocation | 12,002 MiB | 6,595 MiB |
+| Swap, start to peak | 736 to 2,249 MiB | 544 to 544 MiB |
+| Peak process memory (RSS) | 7.2 GB | 3.5 GB |
+| App memory in the overlay | 14.3 GB | 10.1 to 11.3 GB |
+| FPS by window | 9.6 / 7.6 / 15.2 / 13.4 | 14.4 / 11.2 / 12.8 / 15.3 |
+| Longest gap after +70 s | 900 ms | 548 ms |
+
+All six programs paired, 25,694 programs translated (the 195 refused are containers without a program, as before) and 27,146 native Metal pipeline states resolved. Neither run recorded GPU errors, an out-of-memory error or a hang on this route. Characters' hair was present in every capture, from the car-stealing scene to the couch room. The phone scene was not on this route, so the phone screen is not confirmed yet.
+
+The same build carries three fixes to the ported texture system. A slot whose handle has no texture yet is made again when the texture arrives. A released handle's texture stays in its slots until the title writes them again, as larp lets it linger: hair was gone for a moment at each hand-over before. Handle textures that the GPU draws into, such as the phone's screen, are made targets instead of being refused. And larp's pager calls off texture copy-backs into pages it gives back before freeing them, against one cause of the hang at +290 s seen earlier.
+
+The pager can still hang. The same fresh build on the bank route, which also started at the arrest, ran cleanly to about +175 s (peak Metal 6,597 MiB, swap flat at 544 MiB, longest gap 289 ms) and then stopped making progress: DirectStorage served nothing more, and the title's watchdog ended it about 30 seconds later with its write to address 0. This intermittent hang with larp's pager is the main open problem.
+
+### larp's rain height range
+
+In rain the title draws a top-down depth map around the camera and turns it into the world heights that the fog march and the weathering read. The build reads the height range from the rain phase when the render thread records it, and by then the next tick may have written the next frame's range, so the ground fog jumps for a frame whenever the range changes. larp copies the range at the phase's prepare, where the view is copied, and points the build's two reads at the copy (`apps/victory/src/larp_rain_hooks.rs`). Its table holds the title's code, so write it once outside the checkout; `play-main-mac.sh` builds it in whenever it exists, and `VICTORY_LARP_RAIN=0` leaves the title's reads:
+
+```sh
+python3 -I tools/macos/larp-rain-table.py <larp source folder> ~/Library/Caches/MIXVI/larp/rain-table.rs
+```
+
+The game prints `larp rain      on` at the start when the hooks are placed.
 
 ### Restart from the opening
 

@@ -301,10 +301,21 @@ pub fn run(
         && mode != "0"
     {
         match crate::larp_mips::verify(&hash, image.base()) {
-            Ok(n) if mode == "1" => match crate::larp_mips_hooks::install(&hash, image.base()) {
-                Ok(()) => println!("larp mips      on: {n} functions and call sites replaced; streamed levels live in Metal textures of ours"),
-                Err(why) => println!("larp mips      on, but not installed: {why}"),
-            },
+            Ok(n) if mode == "1" => {
+                // larp's stream pager first (its table is built in when
+                // VICTORY_LARP_PAGER_TABLE named it), then the mip functions.
+                let pager = crate::larp_pager_hooks::stream_pager(&hash, image.base(), None);
+                match crate::larp_mips_hooks::install(&hash, image.base()) {
+                    Ok(()) => println!(
+                        "larp mips      on: {n} functions and call sites replaced; streamed levels live in Metal textures of ours; stream pager {}",
+                        match &pager {
+                            Ok(()) => "replaced by larp's allocator".to_string(),
+                            Err(why) => format!("the title's ({why})"),
+                        }
+                    ),
+                    Err(why) => println!("larp mips      on, but not installed: {why}"),
+                }
+            }
             Ok(n) => println!("larp mips      {mode}: all {n} functions and call sites match the table (nothing replaced)"),
             Err(why) => println!("larp mips      {mode}: not usable: {why}"),
         }

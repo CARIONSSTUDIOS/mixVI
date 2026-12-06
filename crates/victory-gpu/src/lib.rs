@@ -52,6 +52,9 @@ mod bindless;
 pub mod larp_mips;
 #[cfg(windows)]
 pub mod larp_layer;
+// mac: larp's allocator of streamed memory (`VICTORY_LARP_MIPS=1`).
+#[cfg(windows)]
+pub mod larp_pager;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(any(windows, test))]
@@ -307,6 +310,13 @@ pub fn metal_memory_unmapping(at: usize, len: usize) {
     if metal::on() && at != 0 {
         metal::memory::unmap_title_memory(at, len);
     }
+}
+
+/// Whether the GPU work queued before `token` (from
+/// [`metal_memory_unmapping_physical`]) has finished.
+#[cfg(windows)]
+pub fn metal_token_finished(token: u64) -> bool {
+    metal::queue::token_finished(token)
 }
 
 /// Defers the GPU wait when unmapping an XMem view backed by a `MetalPhysicalHeap`.

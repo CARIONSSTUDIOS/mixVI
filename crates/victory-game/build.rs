@@ -4,6 +4,16 @@
 //! so it is never part of the repository.
 
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(victory_larp_pager_table)");
+    println!("cargo::rerun-if-env-changed=VICTORY_LARP_PAGER_TABLE");
+    if let Some(path) = std::env::var_os("VICTORY_LARP_PAGER_TABLE").filter(|p| !p.is_empty()) {
+        if std::path::Path::new(&path).is_file() {
+            println!("cargo::rerun-if-changed={}", path.to_string_lossy());
+            println!("cargo::rustc-cfg=victory_larp_pager_table");
+        } else {
+            println!("cargo::warning=VICTORY_LARP_PAGER_TABLE names no file; the pager table stays empty");
+        }
+    }
     println!("cargo::rustc-check-cfg=cfg(victory_larp_mips_table)");
     println!("cargo::rerun-if-env-changed=VICTORY_LARP_MIPS_TABLE");
     if let Some(path) = std::env::var_os("VICTORY_LARP_MIPS_TABLE").filter(|p| !p.is_empty()) {

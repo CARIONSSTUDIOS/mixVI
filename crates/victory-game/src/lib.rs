@@ -5,6 +5,7 @@
 
 pub mod cityhash;
 pub mod larp_mips;
+pub mod larp_pager;
 pub mod pipelines;
 pub mod sgd5;
 pub mod shaderpack;

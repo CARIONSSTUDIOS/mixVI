@@ -290,7 +290,12 @@ fn report(s: &State) {
     if last.is_some_and(|t| t.elapsed().as_secs() < 5) {
         return;
     }
+    let frames = last.map_or(150.0, |t| (t.elapsed().as_secs_f64() * 30.0).max(1.0));
     *last = Some(std::time::Instant::now());
+    // The allocator of streamed memory's line beside it (larp's pager):
+    // hand-outs, refusals for the budget or the arena, the title's counter.
+    crate::larp_pager::line(frames);
+    crate::larp_pager::sweep();
     let staging_mib: usize = s.handles.values().filter_map(|h| h.staging.as_ref().map(Vec::len)).sum::<usize>() >> 20;
     tracing::info!(
         handles = s.handles.len(),

@@ -3242,9 +3242,13 @@ pub(crate) fn external_texture(name: usize, desc: &ResourceDesc, first: u32) -> 
         return None;
     }
     let samples = desc.sample_count.max(1);
-    if samples != 1 || desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 {
+    if samples != 1 || desc.flags & DEPTH_FLAG != 0 {
         return None;
     }
+    // A texture the GPU draws or writes into (a phone's screen the title
+    // renders its interface to): made a target, which MIXVI never refreshes
+    // from title memory either. Refused before, it showed black.
+    let target = desc.flags & (RENDER_TARGET | UNORDERED) != 0;
     let format = raw_format;
     let layers = if desc.dimension == TEXTURE_3D { 1 } else { u32::from(desc.depth_or_array_size).max(1) };
     let kind = match desc.dimension {
@@ -3255,7 +3259,7 @@ pub(crate) fn external_texture(name: usize, desc: &ResourceDesc, first: u32) -> 
         TEXTURE_3D => kind::THREE,
         _ => return None,
     };
-    let mut usage = usage_for(desc);
+    let mut usage = usage_for(desc) | if target && format::shader_writable(format) { 2 } else { 0 };
     if !format::shader_writable(format) {
         usage &= !2;
     }
@@ -3292,8 +3296,8 @@ pub(crate) fn external_texture(name: usize, desc: &ResourceDesc, first: u32) -> 
         depth_or_layers: if desc.dimension == TEXTURE_3D { tex_depth } else { layers },
         mips: levels,
         samples: 1,
-        target: false,
-        gpu_written: AtomicBool::new(false),
+        target,
+        gpu_written: AtomicBool::new(target),
         usage,
         memory: name,
         layout: None,

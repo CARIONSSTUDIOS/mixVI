@@ -37,7 +37,7 @@ cargo xtask policy            # asset check
 Use the [MIXVI reproduction guide](docs/reproduce-mixvi.md) to match the native Metal launch profile, prewarm and opening test windows before comparing a collaborator's results.
 
 - Use the same shader and pipeline preparation mode across comparable runs. Normal play prepares the cache using available entries. Set `VICTORY_PREWARM_REBUILD=1` for an explicit cold rebuild, then verify that preparation reported zero previously cached translations and resolved every queued pipeline. Later launches with the same build and rebuild profile reuse that completed cache.
-- For MIXVI opening replays, record the scene, elapsed time, render and output sizes, and switch values alongside the result. Keep the window captures outside Git and record their filenames in the [screenshot index](docs/screenshots.md). Update the [handoff](CONTINUE-WITH-AI.md) with the measurements and open issues.
+- For MIXVI opening replays, record the scene, elapsed time, render and output sizes, and switch values alongside the result. Keep the window captures outside Git and record their filenames in the screenshot index. Update the handoff with the measurements and open issues.
 
 - **Use fixed views, so runs can be compared:**
   - the prison checkpoint, with a picture at the end;

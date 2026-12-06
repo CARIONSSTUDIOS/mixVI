@@ -766,7 +766,10 @@ mod tests {
         };
         // The writer holds the files open for writing; read them shared.
         let index = std::fs::read(dir.join("index.bin")).expect("index readable");
-        assert_eq!(index.len() as u64, HEADER + INDEX_RECORD as u64);
+        // Other tests of this process may have stored entries meanwhile (the
+        // store is the process's): whole records after the header.
+        assert!(index.len() as u64 >= HEADER + INDEX_RECORD as u64);
+        assert_eq!((index.len() as u64 - HEADER) % INDEX_RECORD as u64, 0);
         assert_eq!(&index[..16], MAGIC);
         drop(fresh);
     }

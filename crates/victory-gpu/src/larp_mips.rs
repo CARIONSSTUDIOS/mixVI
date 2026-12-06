@@ -345,12 +345,46 @@ impl Mips {
 /// the change brings no level finer than those: the title's range keeps what
 /// it had.
 ///
-/// This is what lets a handle's texture be made once at its whole chain and
-/// be filled in place: the levels of a chain arrive coarsest first, so each
-/// change contributes the part of the range from its first up to the level
-/// the one before it brought, and no level is uploaded twice.
+/// This is what lets a handle's texture be made once and be filled in place:
+/// the levels of a chain arrive coarsest first, so each change contributes the
+/// part of the range from its first up to the level the one before it brought,
+/// and no level is uploaded twice.
 pub fn levels_to_upload(first: u32, loaded_from: u32) -> Option<(u32, u32)> {
     (first < loaded_from).then_some((first, loaded_from))
+}
+
+/// The finest title level a handle's texture is allocated from when a change
+/// brings the levels from `first` on: the levels it brings, and while `cap`
+/// bytes allow, levels finer than them (headroom) so a later change that
+/// brings a finer level fills this texture instead of making another one.
+/// `level_bytes` is the bytes of one title level (every slice).
+///
+/// `cap` is the most the texture may hold. Level sizes fall by four per level,
+/// so one level of headroom costs about four times the levels under it: `cap`
+/// 0 asks for none, and only a cap that covers the whole chain allocates it.
+/// Stops at the first finer level that does not fit, so a level deeper than
+/// `first` is never allocated without the ones between.
+pub fn chain_floor(first: u32, mips: u32, cap: u64, level_bytes: impl Fn(u32) -> u64) -> u32 {
+    if mips == 0 {
+        return 0;
+    }
+    let mut from = first.min(mips - 1);
+    let mut bytes: u64 = (from..mips).map(&level_bytes).sum();
+    while from > 0 {
+        let finer = level_bytes(from - 1);
+        if bytes.saturating_add(finer) > cap {
+            break;
+        }
+        bytes += finer;
+        from -= 1;
+    }
+    from
+}
+
+/// The texture's own levels for the title levels `[from, to)` a change adds,
+/// in a texture whose level 0 is title level `first_mip`.
+pub fn own_levels(from: u32, to: u32, first_mip: u32) -> (u32, u32) {
+    (from.saturating_sub(first_mip), to.saturating_sub(first_mip))
 }
 
 /// The levels `[start, start + count)` of a copy that a view of title levels
@@ -429,6 +463,109 @@ mod levels {
         assert_eq!(view_levels(2, 1, 2, 0, 2), (0, 1));
         assert_eq!(view_levels(3, 1, 2, 0, 2), (1, 1));
         assert_eq!(view_levels(0, 1, 0, 0, 0), (0, 1), "a texture with no levels");
+    }
+
+    /// A chain's level sizes: level 0 is 1 MiB, each finer level a quarter, 11
+    /// levels (1.33 MiB in all).
+    fn chain(level: u32) -> u64 {
+        1 << 20 >> (2 * level)
+    }
+
+    /// No cap allocates exactly the levels the change brings: v1's whole-chain
+    /// allocation is what cost 8.7 GiB, and almost no handle ever fills it.
+    #[test]
+    fn no_headroom_allocates_the_levels_the_change_brings() {
+        for first in 0..8 {
+            assert_eq!(chain_floor(first, 11, 0, chain), first, "first {first}");
+        }
+        // A cap smaller than the next finer level changes nothing.
+        assert_eq!(chain_floor(3, 11, 1, chain), 3, "no room for level 2");
+    }
+
+    /// The cap buys headroom, and one level of headroom is the levels under it
+    /// four times over: levels 3.. hold 21.3 KiB, level 2 adds 64 KiB.
+    #[test]
+    fn a_cap_buys_headroom_one_level_at_a_time() {
+        assert_eq!(chain_floor(3, 11, 21_845, chain), 3, "exactly the levels it brings");
+        assert_eq!(chain_floor(3, 11, 21_846, chain), 3, "one byte short of level 2");
+        assert_eq!(chain_floor(3, 11, 87_381, chain), 2, "level 2 fits");
+        assert_eq!(chain_floor(3, 11, 87_380, chain), 3, "and not one byte less");
+        assert_eq!(chain_floor(3, 11, 349_525, chain), 1, "level 1 fits");
+        assert_eq!(chain_floor(3, 11, 1_398_101, chain), 0, "the whole chain fits");
+        assert_eq!(chain_floor(0, 11, 1_398_101, chain), 0, "level 0 is the finest");
+    }
+
+    /// It stops at the first finer level that does not fit, so a texture never
+    /// holds a level without the ones between it and the levels loaded.
+    #[test]
+    fn it_stops_at_the_first_level_that_does_not_fit() {
+        // Level 2 priced at 1 GiB: the walk stops there even though level 1
+        // would fit under the cap on its own.
+        let odd = |level: u32| if level == 2 { 1 << 30 } else { chain(level) };
+        assert_eq!(chain_floor(3, 11, 512 << 10, odd), 3, "stopped before level 2");
+    }
+
+    /// A change's levels are the texture's own only less the level its 0 is.
+    #[test]
+    fn a_changes_levels_are_the_textures_own_less_its_first() {
+        // The whole chain: the texture's level 0 is title level 0.
+        assert_eq!(own_levels(3, 6, 0), (3, 6));
+        // Allocated from level 2: title level 3 is the texture's level 1.
+        assert_eq!(own_levels(3, 6, 2), (1, 4));
+        assert_eq!(own_levels(2, 6, 2), (0, 4), "the change starts at its first");
+    }
+
+    /// The bookkeeping a run makes: a handle's changes, a cap, and what each
+    /// one allocates, uploads and (only when it must) remakes.
+    #[test]
+    fn a_capped_handle_grows_only_when_a_finer_level_arrives() {
+        // (first, cap) -> (level the texture is made from, remake?)
+        let walk = |cap: u64| {
+            let mut floor: Option<u32> = None;
+            let mut loaded = 6u32;
+            let mut out = Vec::new();
+            for first in [3u32, 2, 0] {
+                let Some(from) = floor else {
+                    let from = chain_floor(first, 6, cap, chain);
+                    floor = Some(from);
+                    loaded = first;
+                    out.push((first, from, own_levels(first, 6, from), false));
+                    continue;
+                };
+                if from <= first {
+                    // Fills in place: the levels from its first up to loaded.
+                    let levels = levels_to_upload(first, loaded)
+                        .map(|(f, t)| own_levels(f, t, from));
+                    loaded = loaded.min(first);
+                    out.push((first, from, levels.unwrap_or((0, 0)), false));
+                } else {
+                    let from = chain_floor(first, 6, cap, chain);
+                    floor = Some(from);
+                    loaded = first;
+                    out.push((first, from, own_levels(first, 6, from), true));
+                }
+            }
+            out
+        };
+        // No cap: every change finer than the levels loaded remakes, and each
+        // texture holds exactly what arrived.
+        assert_eq!(
+            walk(0),
+            vec![(3, 3, (0, 3), false), (2, 2, (0, 4), true), (0, 0, (0, 6), true)]
+        );
+        // The whole chain: made once at level 0 and filled in place after.
+        assert_eq!(
+            walk(u64::MAX),
+            vec![(3, 0, (3, 6), false), (2, 0, (2, 3), false), (0, 0, (0, 2), false)]
+        );
+    }
+
+    /// A change at or past the last level, and a texture with no levels.
+    #[test]
+    fn its_bounds() {
+        assert_eq!(chain_floor(11, 11, 0, chain), 10, "never past the last level");
+        assert_eq!(chain_floor(9, 11, 0, chain), 9);
+        assert_eq!(chain_floor(3, 0, 0, chain), 0, "no levels at all");
     }
 }
 

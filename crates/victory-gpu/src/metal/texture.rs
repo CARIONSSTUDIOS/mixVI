@@ -172,13 +172,13 @@ pub(crate) struct MetalTexture {
     /// the cache's cap, keeps only the smaller mips and its views name them
     /// (`VICTORY_METAL_TEXTURE_LOW_KB`).
     first_mip: u32,
-    /// The finest title mip level a handle's whole-chain texture holds
-    /// ([`external_texture_whole`]): its levels come and go in place, so its
-    /// level 0 is title level 0 while nothing finer than this has been
-    /// uploaded yet. Views of those levels start here, as a low-detail
-    /// copy's start at `first_mip` ([`crate::larp_mips::view_levels`]). `0`
-    /// for every copy that is not a handle's, and for a handle's once its
-    /// level 0 has landed.
+    /// The finest title mip level a handle's texture holds
+    /// ([`external_texture_chain`]): its levels come and go in place, so it
+    /// holds every level from here down while nothing finer has been uploaded
+    /// yet. Views of those levels start here, as a low-detail copy's start at
+    /// `first_mip` ([`crate::larp_mips::view_levels`]). `0` for every copy
+    /// that is not a handle's, and for a handle's once its finest level has
+    /// landed.
     loaded_from: AtomicU32,
     /// What a copy of the whole chain would count against the cap
     /// (`est_bytes` is what this copy holds now): it says when a low-detail
@@ -3436,28 +3436,32 @@ impl StagingBatch {
 }
 
 /// mac: bytes of the textures larp's streamed-texture port fills itself
-/// ([`external_texture`]), counted apart from [`COPY_BYTES`]: they stand
+/// ([`external_texture_chain`]), counted apart from [`COPY_BYTES`]: they stand
 /// for title memory the title no longer holds, so the copy cap does not
 /// refuse them.
 pub(crate) static EXTERNAL_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// mac: a texture of `desc` holding title levels `first..` that larp's
-/// streamed-texture port (`crate::larp_mips`) fills by its own uploads and
-/// copies. Made like a sampled copy but never refreshed from title memory:
-/// it has no layout ([`MetalTexture::take_dirty_inner`] stops there), and
-/// `name` (a handle, not an address) is its memory for the maps. `None`
+/// mac: a texture of `desc` for larp's streamed-texture port
+/// (`crate::larp_mips`), holding title levels `from..` and filled by its own
+/// uploads and copies. Made like a sampled copy but never refreshed from title
+/// memory: it has no layout ([`MetalTexture::take_dirty_inner`] stops there),
+/// and `name` (a handle, not an address) is its memory for the maps. `None`
 /// where Metal has no texture of the description.
-pub(crate) fn external_texture(name: usize, desc: &ResourceDesc, first: u32) -> Option<MetalTexture> {
-    external(name, desc, first, false)
-}
-
-/// mac: a handle's texture made once at the whole chain of `desc`, holding
-/// title levels `loaded_from..` so far: a later change of the handle uploads
-/// the levels it brings into this same texture ([`MetalTexture::loaded_from`])
-/// instead of making another one and copying the levels it keeps
-/// (`VICTORY_LARP_MIPS_IN_PLACE`).
-pub(crate) fn external_texture_whole(name: usize, desc: &ResourceDesc, loaded_from: u32) -> Option<MetalTexture> {
-    external(name, desc, loaded_from, true)
+///
+/// Level 0 of the texture is title level `from` — the levels a change brings,
+/// and the headroom a cap allows ([`crate::larp_mips::chain_floor`]) — and it
+/// holds title levels `loaded_from..` so far: a later change of the handle
+/// uploads the levels it brings into this same texture
+/// ([`MetalTexture::loaded_from`]) instead of making another one and copying
+/// the levels it keeps (`VICTORY_LARP_MIPS_IN_PLACE`). `from` 0 is the whole
+/// chain; `loaded_from` 0 is "nothing uploaded yet", which no view shifts.
+pub(crate) fn external_texture_chain(
+    name: usize,
+    desc: &ResourceDesc,
+    from: u32,
+    loaded_from: u32,
+) -> Option<MetalTexture> {
+    external(name, desc, from, loaded_from)
 }
 
 /// mac: whether `desc` is a texture the GPU draws or writes into (a render
@@ -3467,10 +3471,10 @@ pub(crate) fn gpu_target(desc: &ResourceDesc) -> bool {
     desc.flags & (RENDER_TARGET | UNORDERED) != 0
 }
 
-/// mac: a texture of `desc` for larp's streamed-texture port: levels `first..`
-/// where `whole` is false (level 0 of the texture is title level `first`),
-/// else the whole chain with `first` as the finest level uploaded so far.
-fn external(name: usize, desc: &ResourceDesc, first: u32, whole: bool) -> Option<MetalTexture> {
+/// mac: a texture of `desc` for larp's streamed-texture port: title levels
+/// `from..`, level 0 of the texture being title level `from`, with `first` as
+/// the finest level uploaded into it so far.
+fn external(name: usize, desc: &ResourceDesc, from: u32, first: u32) -> Option<MetalTexture> {
     let m = super::metal()?;
     let raw_format = storage_pixel(desc);
     if raw_format == mtl::INVALID {
@@ -3499,13 +3503,13 @@ fn external(name: usize, desc: &ResourceDesc, first: u32, whole: bool) -> Option
         usage &= !2;
     }
     let mips = crate::resource::mip_count(desc);
-    if first >= mips {
+    if from >= mips {
         return None;
     }
     let depth = if desc.dimension == TEXTURE_3D { u32::from(desc.depth_or_array_size) } else { 1 };
-    let level = |n: u32| if whole { n } else { (n >> first).max(1) };
+    let level = |n: u32| (n >> from).max(1);
     let (width, height, tex_depth, levels) =
-        (level(desc.width as u32), level(desc.height.max(1)), level(depth), if whole { mips } else { mips - first });
+        (level(desc.width as u32), level(desc.height.max(1)), level(depth), mips - from);
     let (made, bytes) = m.texture_sized(TextureArgs {
         kind,
         format,
@@ -3554,8 +3558,8 @@ fn external(name: usize, desc: &ResourceDesc, first: u32, whole: bool) -> Option
         last_used: AtomicU64::new(crate::frame::current()),
         material_polled: AtomicU64::new(u64::MAX),
         est_bytes: bytes,
-        first_mip: if whole { 0 } else { first },
-        loaded_from: AtomicU32::new(if whole { first } else { 0 }),
+        first_mip: from,
+        loaded_from: AtomicU32::new(first),
         full_bytes: bytes,
         needed: AtomicBool::new(true),
         out: AtomicBool::new(false),
@@ -3580,7 +3584,7 @@ impl MetalTexture {
 }
 
 /// mac: what [`upload_externals`] uploads for one texture: `t` (an
-/// [`external_texture`] holding title levels `t.first_mip..`), its console
+/// [`external_texture_chain`] holding title levels `t.first_mip..`), its console
 /// `layout`, its title memory `tiled` as laid out from its start (the levels
 /// below `t.first_mip` may be absent) and its slices.
 pub(crate) struct ExternalUpload<'a> {
@@ -3643,7 +3647,7 @@ fn upload_one(item: &ExternalUpload<'_>, batch: &mut StagingBatch, stream: &mut 
 }
 
 /// mac: copies, on the GPU, title levels `[from, mips)` of every slice from
-/// `old` into `new` (both [`external_texture`]s of one description): the
+/// `old` into `new` (both [`external_texture_chain`]s of one description): the
 /// levels a change of a larp handle keeps.
 pub(crate) fn copy_external_levels(old: &MetalTexture, new: &MetalTexture, from: u32, slices: u32, stream: &mut super::Stream) {
     let level = |n: u32, k: u32| (n >> k).max(1);
@@ -6423,12 +6427,12 @@ mod tests {
         let before = EXTERNAL_BYTES.load(Ordering::Acquire);
         let copies = copy_bytes();
         let name = (crate::larp_mips::HANDLE | 7) as usize;
-        let t = external_texture(name, &desc, 1).expect("an external texture");
+        let t = external_texture_chain(name, &desc, 1, 0).expect("an external texture");
         assert_eq!((t.width, t.height, t.mips, t.first_mip, t.memory), (32, 32, 3, 1, name));
         assert!(EXTERNAL_BYTES.load(Ordering::Acquire) > before, "counted as external bytes");
         assert_eq!(copy_bytes(), copies, "not charged to the copy cap");
         assert!(t.take_dirty_inner(1, true).is_none(), "never refreshed from title memory");
-        assert!(external_texture(name, &desc, 4).is_none(), "no levels from past the last");
+        assert!(external_texture_chain(name, &desc, 4, 0).is_none(), "no levels from past the last");
         m.release(t.handle);
     }
 }

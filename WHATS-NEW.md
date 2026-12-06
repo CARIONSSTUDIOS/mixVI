@@ -6,6 +6,8 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 ## MIXVI on M4 (6 December 2026)
 
+larp's lights and shadows: 13 of the title's lighting and shadow programs (irradiance-cache shading, cluster and tiled local lights, hair shadow masks, the sky-probe fallback and others) are now translated whole-wave by default. Rooms that were dark on the bank route, such as the couch room and the diner, are lit. [Reproduction](docs/reproduce-mixvi.md#larps-lights-and-shadows)
+
 larp's stream pager now replaces the title's on the Mac, by default with the texture system. On the 420-second bank route, peak Metal allocation fell from 11,459 to 8,374 MiB and the title's mapped memory from 8,883 to 1,908 MiB. The run had no GPU errors, out-of-memory errors or hangs. [Reproduction and measurements](docs/reproduce-mixvi.md#larps-stream-pager)
 
 larp's streamed-texture system now runs on the Mac behind `VICTORY_LARP_MIPS=1`, off by default. The title hands out handles in place of memory for its streamed texture levels, and their levels live in Metal textures. A 420-second bank route completed without GPU errors or out-of-memory errors, and the captures showed no torn clothing in the scenes reached. Memory is not lower yet: that also needs larp's stream pager. The shader converter now skips bounds checks and coherent views by default, which cut late-prologue GPU time by 12–19%. [Reproduction and measurements](docs/reproduce-mixvi.md#larps-streamed-texture-system-opt-in)

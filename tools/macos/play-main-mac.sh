@@ -202,12 +202,7 @@ if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -lt 34359738368 ]; then
   fi
 fi
 d VICTORY_ALPHA_LIGHT 0;          d VICTORY_RAY_SKIP activate,shadow
-# The whole-wave walk orders one-wave LDS in these programs: ours, then larp's
-# lights and shadows (larp by_hash WHOLE: CS_GenerateShadowMasks_HairOnly,
-# CS_IrradianceCache_Shade(Secondary), CS_ClusterLightsWorldSpace,
-# TV_Tiled_LocalLights, CS_DeferredFallbacksAlpha_SkyProbe, ptfx lightAtlas,
-# projected decals, opaque tiling and others; docs/reproduce-mixvi.md).
-d VICTORY_HALVES_WHOLE_WAVE_LDS 03e3e26783a5799b,fd8393c7f4e0e3da,7168dd781ca7efb9,d2b169b82f67ec5b,edb8e66237fc38e6,049459e0c78e0d50,11276d0c8bbe180a,0a5ecfee6b79e13b,c4183d3cbee28e8e,e4a9f58e3acfcf7b,136986812880cead,8dd8d739047fe557,ce2378e5e8711aad,2561af9577c47289,b7953a05b189dfc1,d3e5b737ea7cc150,a53a7977fe762268,be14e72d86362031,2cc4c197ee29e291,6f225b641c5b0708
+d VICTORY_HALVES_WHOLE_WAVE_LDS 03e3e26783a5799b,fd8393c7f4e0e3da,7168dd781ca7efb9,d2b169b82f67ec5b,edb8e66237fc38e6,049459e0c78e0d50,11276d0c8bbe180a
 d VICTORY_NULL_PAGE 1
 d VICTORY_METAL_BC_CASTS 1
 d VICTORY_NO_DEPTH_WRITE edc1cad8ffb79bc9

@@ -293,7 +293,7 @@ Neither run recorded GPU errors, an out-of-memory error or a hang, and the chara
 
 ### larp's lights and shadows
 
-larp marks 20 of the title's lighting and shadow programs whose console waves must be computed whole on a host of 32-lane waves (larp's `by_hash` `WHOLE`). One wave there is a tile or a probe, and each half-wave on its own computes half-tile results. `play-main-mac.sh` adds larp's 13 wave-wide and console-branches programs to `VICTORY_HALVES_WHOLE_WAVE_LDS`, MIXVI's list of programs whose whole-wave walk orders the wave's group memory. They are hair shadow masks, irradiance-cache shading and its secondary pass, world-space cluster lights, tiled local lights, the deferred sky-probe fallback, the particle light atlas, projected decal resolve, density readback gathering, shader-bin offsets, diffusion gathering and opaque tiling. larp's six lane-pairs programs (the tiled shadow passes) need a form MIXVI's translator does not have.
+larp marks 20 of the title's lighting and shadow programs whose console waves must be computed whole on a host of 32-lane waves (larp's `by_hash` `WHOLE`). One wave there is a tile or a probe, and each half-wave on its own computes half-tile results. Adding larp's 13 wave-wide and console-branches programs to `VICTORY_HALVES_WHOLE_WAVE_LDS` (not a default: see below), MIXVI's list of programs whose whole-wave walk orders the wave's group memory. They are hair shadow masks, irradiance-cache shading and its secondary pass, world-space cluster lights, tiled local lights, the deferred sky-probe fallback, the particle light atlas, projected decal resolve, density readback gathering, shader-bin offsets, diffusion gathering and opaque tiling. larp's six lane-pairs programs (the tiled shadow passes) need a form MIXVI's translator does not have.
 
 Bank route, 16 GB M4, 420 s, with larp's texture system and pager:
 
@@ -305,6 +305,8 @@ Bank route, 16 GB M4, 420 s, with larp's texture system and pager:
 | Longest gap after +70 s | 810 ms | 720 ms |
 
 In the same scenes, the couch room and the diner were lit where they had been dark: the room's indirect light and the diner's interior behind the waitress. Neither run recorded GPU errors or an out-of-memory error.
+
+Watching the run live, the phone screen did not light up and characters' hair did not appear. So the 13 are off by default again while the programs that break hair and the phone are found. `CS_GenerateShadowMasks_HairOnly` (`0a5ecfee6b79e13b`) and the projected decal and light-atlas programs are the first suspects. To try the list, add the 13 hashes after the default ones in `VICTORY_HALVES_WHOLE_WAVE_LDS`.
 
 ### Restart from the opening
 

@@ -26,7 +26,9 @@ use std::sync::{Arc, Mutex};
 use crate::larp_mips::{Event, Mips, Range};
 use crate::resource::ResourceDesc;
 
-use super::texture::{ExternalUpload, MetalTexture, Staging, copy_external_levels, external_texture, retire_remade, upload_externals};
+use super::texture::{
+    ExternalUpload, MetalTexture, Staging, copy_external_levels, external_texture, external_texture_whole, retire_remade, upload_externals,
+};
 
 /// D3D12's 3D dimension, as resource descriptions carry it.
 const TEXTURE_3D: u32 = 4;
@@ -197,6 +199,53 @@ const DRAIN_BYTES: u64 = 256 << 20;
 
 static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SUPERSEDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a handle's texture is made once at its whole chain and later
+/// changes upload only the levels they bring into it (`VICTORY_LARP_MIPS_IN_PLACE=1`).
+/// Off: every change makes a texture of the levels from its first on and
+/// copies the levels it keeps from the one shown.
+pub(crate) fn in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LARP_MIPS_IN_PLACE"))
+}
+
+/// Whether `t` is a texture of `desc`'s shape, which a change may upload into
+/// as it is; else it is replaced as before.
+fn same_shape(t: &MetalTexture, desc: &ResourceDesc) -> bool {
+    // A volume's `depth_or_layers` is its depth, everything else's is its
+    // array size (as `external` makes them).
+    let depth_or_layers = match desc.dimension {
+        TEXTURE_3D => u32::from(desc.depth_or_array_size),
+        _ => u32::from(desc.depth_or_array_size).max(1),
+    };
+    t.first_mip() == 0
+        && t.mips == crate::resource::mip_count(desc)
+        && t.console_format == desc.format
+        && t.width == desc.width as u32
+        && t.height == desc.height.max(1)
+        && t.depth_or_layers == depth_or_layers
+        && t.target == super::texture::gpu_target(desc)
+}
+
+/// The bytes of title levels `[from, to)` of `layout`, every slice.
+fn levels_bytes(layout: &victory_formats::texture::Layout, from: u32, to: u32, slices: u32) -> u64 {
+    let element = u64::from(layout.desc.element_bytes);
+    let mut bytes = 0u64;
+    for mip in from..to {
+        let Some(info) = layout.mips.get(mip as usize) else { continue };
+        bytes += u64::from(info.width) * element * u64::from(info.height) * u64::from(layout.subresource_depth(mip)) * u64::from(slices);
+    }
+    bytes
+}
+
+/// The texture a change of a handle goes into.
+enum Fit {
+    /// The texture the handle already shows: its levels arrive in place.
+    Kept(Arc<MetalTexture>),
+    /// A texture made for this change.
+    Made(Box<MetalTexture>),
+}
 
 /// Makes and uploads the textures of the changes complete since the last
 /// call, into `stream`, up to [`DRAIN_BYTES`]; the handles show them from now
@@ -205,8 +254,10 @@ pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
     if !on() {
         return Vec::new();
     }
+    let in_place = in_place();
     let mut staging = Vec::new();
     let mut retired = Vec::new();
+    let mut requeued: Vec<Arc<MetalTexture>> = Vec::new();
     with(|s| {
         // The last completed change of each handle, in completion order.
         let mut latest: Vec<(u64, u32)> = Vec::new();
@@ -217,75 +268,132 @@ pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
             }
             latest.push((handle, first));
         }
+        // What each change takes: the texture it goes into, the levels to
+        // upload (the texture's own, so title levels where its level 0 is
+        // title level 0), and the texture a new one copies its kept levels
+        // from.
+        struct Job {
+            handle: u64,
+            first: u32,
+            levels: (u32, u32),
+            kept: Option<Arc<MetalTexture>>,
+            into: Fit,
+        }
+        let mut jobs: Vec<Job> = Vec::new();
+        // Changes that bring no level the handle's texture lacks: nothing to
+        // upload, only their staging to let go.
+        let mut nothing: Vec<u64> = Vec::new();
         let mut bytes = 0u64;
         let mut rest = Vec::new();
-        let mut made: Vec<(u64, MetalTexture, u32)> = Vec::new();
         for (handle, first) in latest {
             if bytes >= DRAIN_BYTES {
                 rest.push((handle, first));
                 continue;
             }
             let Some(h) = s.handles.get(&handle) else { continue };
-            if h.layout.is_none() {
+            let Some(layout) = h.layout.as_ref() else { continue };
+            let kept = h.shown.clone();
+            // A handle's texture, made once, takes the new levels as they
+            // come; one of another shape is replaced as before.
+            let reuse = if in_place { kept.clone().filter(|t| same_shape(t, &h.desc)) } else { None };
+            if let Some(t) = reuse {
+                let Some(levels) = crate::larp_mips::levels_to_upload(first, t.loaded_from()) else {
+                    nothing.push(handle);
+                    continue;
+                };
+                let n = 2 * levels_bytes(layout, levels.0, levels.1, h.slices);
+                bytes += n;
+                jobs.push(Job { handle, first, levels, kept: None, into: Fit::Kept(t) });
                 continue;
             }
-            let Some(t) = external_texture(handle as usize, &h.desc, first) else {
-                tracing::debug!(handle = format_args!("{handle:#x}"), first, "larp mips: no Metal texture for a change");
-                continue;
+            let (t, levels) = match (&kept, in_place) {
+                (None, true) => {
+                    // Its first change: the whole chain, of which this change
+                    // is the tail from `first` on.
+                    let Some(t) = external_texture_whole(handle as usize, &h.desc, first) else {
+                        tracing::debug!(handle = format_args!("{handle:#x}"), first, "larp mips: no Metal texture for a change");
+                        continue;
+                    };
+                    let levels = (first, t.mips);
+                    (t, levels)
+                }
+                _ => {
+                    let Some(t) = external_texture(handle as usize, &h.desc, first) else {
+                        tracing::debug!(handle = format_args!("{handle:#x}"), first, "larp mips: no Metal texture for a change");
+                        continue;
+                    };
+                    // Levels below the old first are new; those from it on are
+                    // kept and copied from the texture shown.
+                    let new_to = match &kept {
+                        Some(o) if o.first_mip() > first => o.first_mip() - first,
+                        Some(_) => 0,
+                        None => t.mips,
+                    };
+                    (t, (0, new_to))
+                }
             };
-            bytes += 2 * t.footprint_bytes();
-            made.push((handle, t, first));
+            let n = 2 * t.footprint_bytes();
+            bytes += n;
+            jobs.push(Job { handle, first, levels, kept: kept.clone(), into: Fit::Made(Box::new(t)) });
         }
-        // What each texture takes: levels new since the texture shown (from
-        // the staging), and the levels it keeps (copied from that texture).
-        let plan: Vec<(u32, u32, Option<Arc<MetalTexture>>)> = made
-            .iter()
-            .map(|(handle, t, first)| {
-                let old = s.handles.get(handle).and_then(|h| h.shown.clone());
-                let new_to = match &old {
-                    // Levels below the old first are new; those from it on are kept.
-                    Some(o) if o.first_mip() > *first => o.first_mip() - first,
-                    Some(_) => 0,
-                    None => t.mips,
-                };
-                (0, new_to, old)
-            })
-            .collect();
         // One staging batch for every texture of this drain.
-        let items: Vec<ExternalUpload<'_>> = made
+        let items: Vec<ExternalUpload<'_>> = jobs
             .iter()
-            .zip(&plan)
-            .filter(|(_, (from, to, _))| to > from)
-            .filter_map(|((handle, t, _), (from, to, _))| {
-                let h = s.handles.get(handle)?;
+            .filter(|job| job.levels.1 > job.levels.0)
+            .filter_map(|job| {
+                let h = s.handles.get(&job.handle)?;
+                let texture = match &job.into {
+                    Fit::Kept(t) => t.as_ref(),
+                    Fit::Made(t) => t.as_ref(),
+                };
                 Some(ExternalUpload {
-                    texture: t,
+                    texture,
                     layout: h.layout.as_ref()?,
                     tiled: h.staging.as_deref()?,
                     slices: h.slices,
-                    levels: (*from, *to),
+                    levels: job.levels,
                 })
             })
             .collect();
         let (st, _done) = upload_externals(&items, stream);
         drop(items);
         staging.extend(st);
-        for ((handle, t, first), (_, _, old)) in made.into_iter().zip(plan) {
-            let Some(h) = s.handles.get_mut(&handle) else { continue };
-            if let Some(old) = &old {
-                copy_external_levels(old, &t, first, h.slices, stream);
+        for job in jobs {
+            let Some(h) = s.handles.get_mut(&job.handle) else { continue };
+            match job.into {
+                Fit::Kept(t) => {
+                    t.note_loaded_from(job.first);
+                    IN_PLACE.fetch_add(u64::from(job.levels.1 - job.levels.0), Ordering::Relaxed);
+                    requeued.push(t);
+                }
+                Fit::Made(t) => {
+                    if let Some(old) = &job.kept {
+                        copy_external_levels(old, &t, job.first, h.slices, stream);
+                    }
+                    MADE.fetch_add(1, Ordering::Relaxed);
+                    if let Some(old) = h.shown.replace(Arc::new(*t)) {
+                        retired.push(old);
+                    }
+                }
             }
-            MADE.fetch_add(1, Ordering::Relaxed);
-            if !h.cpu_read && !s.loaded.contains(&handle) {
+            if !h.cpu_read && !s.loaded.contains(&job.handle) {
                 h.staging = None;
             }
-            if let Some(old) = h.shown.replace(Arc::new(t)) {
-                retired.push(old);
+        }
+        for handle in nothing {
+            if let Some(h) = s.handles.get_mut(&handle)
+                && !h.cpu_read
+                && !s.loaded.contains(&handle)
+            {
+                h.staging = None;
             }
         }
         s.ready = rest;
         report(s);
     });
+    for t in requeued {
+        crate::descriptor::metal::requeue_texture(&t);
+    }
     for old in retired {
         retire(old, true);
     }
@@ -312,6 +420,7 @@ fn report(s: &State) {
         waiting = s.ready.len(),
         read_buffers = s.mips.open_buffers(),
         textures_made = MADE.load(Ordering::Relaxed),
+        levels_in_place = IN_PLACE.load(Ordering::Relaxed),
         superseded = SUPERSEDED.load(Ordering::Relaxed),
         texture_mib = super::texture::EXTERNAL_BYTES.load(Ordering::Relaxed) >> 20,
         staging_mib,
@@ -497,3 +606,4 @@ mod tests {
         m.release(buffer.handle);
     }
 }
+

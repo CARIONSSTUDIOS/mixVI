@@ -339,6 +339,99 @@ impl Mips {
     }
 }
 
+/// The levels a change of a handle adds to its texture: `[from, to)`, the
+/// levels from the change's `first` up to the finest level `loaded_from` the
+/// texture holds yet (a chain's own length where it holds none). None where
+/// the change brings no level finer than those: the title's range keeps what
+/// it had.
+///
+/// This is what lets a handle's texture be made once at its whole chain and
+/// be filled in place: the levels of a chain arrive coarsest first, so each
+/// change contributes the part of the range from its first up to the level
+/// the one before it brought, and no level is uploaded twice.
+pub fn levels_to_upload(first: u32, loaded_from: u32) -> Option<(u32, u32)> {
+    (first < loaded_from).then_some((first, loaded_from))
+}
+
+/// The levels `[start, start + count)` of a copy that a view of title levels
+/// `[level, level + levels)` shows, where the copy's level 0 is title level
+/// `first_mip` and it holds nothing finer than title level `loaded_from`.
+///
+/// A view of levels the copy holds none of starts at the finest one it does
+/// (so LOD 0 reads texels rather than none): the tail of a low-detail copy
+/// (`first_mip`), or the levels that have arrived into a handle's
+/// whole-chain texture (`loaded_from`, whose level 0 is title level 0).
+pub fn view_levels(level: u32, levels: u32, first_mip: u32, loaded_from: u32, mips: u32) -> (u32, u32) {
+    if (first_mip == 0 && loaded_from == 0) || mips == 0 {
+        return (level, levels.max(1));
+    }
+    let start = level
+        .saturating_sub(first_mip)
+        .max(first_mip.max(loaded_from).saturating_sub(first_mip))
+        .min(mips - 1);
+    let end = level
+        .saturating_add(levels.max(1))
+        .saturating_sub(first_mip)
+        .max(start + 1)
+        .min(mips);
+    (start, end - start)
+}
+
+#[cfg(test)]
+mod levels {
+    use super::*;
+
+    /// What a change adds to a handle's whole-chain texture: the levels from
+    /// its first up to the finest one the texture holds.
+    #[test]
+    fn a_change_adds_the_levels_its_texture_lacks() {
+        // The first change of a handle brings the coarsest levels only.
+        assert_eq!(levels_to_upload(3, 6), Some((3, 6)), "its first change brings its own");
+        // A change that brings one level finer.
+        assert_eq!(levels_to_upload(2, 3), Some((2, 3)));
+        // The finest change: level 0.
+        assert_eq!(levels_to_upload(0, 1), Some((0, 1)));
+        // A change that brings nothing finer than the texture holds.
+        assert_eq!(levels_to_upload(2, 2), None);
+        assert_eq!(levels_to_upload(4, 2), None);
+    }
+
+    /// The levels of a chain are each uploaded once, in the order the title
+    /// streams them (coarsest first), and the texture ends up holding all.
+    #[test]
+    fn every_level_of_a_chain_is_added_once() {
+        let mut loaded = 6;
+        let mut added = Vec::new();
+        for first in [3, 2, 0] {
+            if let Some((from, to)) = levels_to_upload(first, loaded) {
+                added.extend(from..to);
+                loaded = loaded.min(first);
+            }
+        }
+        assert_eq!(added, vec![3, 4, 5, 2, 0, 1], "each level once, none twice");
+        assert_eq!(loaded, 0, "the whole chain is in the one texture");
+    }
+
+    #[test]
+    fn a_views_levels_start_at_the_finest_level_a_handle_texture_holds() {
+        // A handle's whole chain: levels 2.. added so far, 6 in the chain.
+        assert_eq!(view_levels(0, 1, 0, 2, 6), (2, 1), "a view of level 0 reads level 2");
+        assert_eq!(view_levels(0, 6, 0, 2, 6), (2, 4), "a view of the chain keeps its tail");
+        assert_eq!(view_levels(3, 2, 0, 2, 6), (3, 2), "a level it holds is its own level");
+        assert_eq!(view_levels(5, 3, 0, 2, 6), (5, 1), "and stops at the last");
+        // Once level 0 arrives, every level is its own.
+        assert_eq!(view_levels(0, 6, 0, 0, 6), (0, 6));
+        assert_eq!(view_levels(2, 3, 0, 0, 6), (2, 3));
+        // A low-detail copy (first_mip > 0) reads as it did: views shift onto
+        // the tail it keeps, and never past it.
+        assert_eq!(view_levels(0, 1, 2, 0, 2), (0, 1));
+        assert_eq!(view_levels(1, 3, 2, 0, 2), (0, 2));
+        assert_eq!(view_levels(2, 1, 2, 0, 2), (0, 1));
+        assert_eq!(view_levels(3, 1, 2, 0, 2), (1, 1));
+        assert_eq!(view_levels(0, 1, 0, 0, 0), (0, 1), "a texture with no levels");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

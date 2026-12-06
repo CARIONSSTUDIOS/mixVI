@@ -1616,9 +1616,12 @@ impl MetalHeap {
     /// Marks every slot that names `t` to be made again from its record by
     /// the next `sync_forgotten`, and leaves its entry as it is: the slot
     /// keeps showing `t` until then, where [`MetalHeap::strip_texture`] puts
-    /// a stand-in. For a copy replaced in the texture cache by one of the
-    /// same key (`VICTORY_METAL_TEXTURE_VIEWED_MIPS=1`): the slot finds the
-    /// new copy and lets go of `t`.
+    /// a stand-in. Two callers, one per switch: a copy replaced in the
+    /// texture cache by one of the same key
+    /// (`VICTORY_METAL_TEXTURE_VIEWED_MIPS=1`), where the slot finds the new
+    /// copy; and a handle's texture whose levels grew in place
+    /// (`VICTORY_LARP_MIPS_IN_PLACE=1`, `crate::metal::larp_textures`), the
+    /// same texture viewed from a finer level.
     pub(crate) fn requeue_texture(&self, t: &Arc<crate::metal::texture::MetalTexture>) -> usize {
         let mut again = Vec::new();
         for stripe in self.slot_locks.iter() {
@@ -1792,19 +1795,6 @@ pub(crate) fn audit_textures() -> [u64; 5] {
     out
 }
 
-/// [`MetalHeap::requeue_texture`] on every live heap. Not while this thread
-/// holds a stripe (its caller runs between a sync and the uploads).
-pub(crate) fn requeue_texture(t: &Arc<crate::metal::texture::MetalTexture>) -> usize {
-    if STRIPES_HELD.with(|c| c.get()) != 0 {
-        return 0;
-    }
-    let heaps: Vec<Arc<MetalHeap>> = {
-        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        live.as_ref().map(|m| m.values().filter_map(std::sync::Weak::upgrade).collect()).unwrap_or_default()
-    };
-    heaps.iter().map(|h| h.requeue_texture(t)).sum()
-}
-
 thread_local! {
     /// How many `slot_locks` stripes this thread holds while it resolves
     /// entries (`texture_of` can replace a texture mid-write).
@@ -1812,6 +1802,8 @@ thread_local! {
 }
 /// Strips asked for while this thread held a stripe: done once it lets go.
 static PENDING_STRIPS: Mutex<Vec<(Arc<crate::metal::texture::MetalTexture>, bool)>> = Mutex::new(Vec::new());
+/// Re-queues asked for while this thread held a stripe, as [`PENDING_STRIPS`].
+static PENDING_REQUEUES: Mutex<Vec<Arc<crate::metal::texture::MetalTexture>>> = Mutex::new(Vec::new());
 
 /// Marks a stripe held by this thread. Stripping visits every stripe, so a
 /// strip asked for under a held stripe (`write_view_in_stripe` -> `entry` ->
@@ -1840,6 +1832,10 @@ impl Drop for StripeHeld {
             for (t, requeue) in pending {
                 strip_texture_requeue(&t, requeue);
             }
+            let requeues = std::mem::take(&mut *PENDING_REQUEUES.lock().unwrap_or_else(|e| e.into_inner()));
+            for t in requeues {
+                requeue_texture(&t);
+            }
         }
     }
 }
@@ -1866,6 +1862,29 @@ pub(crate) fn strip_texture_requeue(t: &Arc<crate::metal::texture::MetalTexture>
             memory = format_args!("{:#x}", t.memory),
             "metal textures: a freed texture left its slots to be made again"
         );
+    }
+}
+
+/// [`MetalHeap::requeue_texture`] on every live heap: like
+/// [`strip_texture_requeue`] without emptying the slots, every slot that names
+/// `t` is marked to be made again, so the next `sync_forgotten` re-mirrors it
+/// while a draw in between keeps the picture it holds. Two callers, one per
+/// switch: a sampled copy replaced by one of the same key
+/// (`VICTORY_METAL_TEXTURE_VIEWED_MIPS=1`) and a handle's texture whose levels
+/// arrive in place (`VICTORY_LARP_MIPS_IN_PLACE=1`), which takes the finer
+/// ones without its slots ever pointing at nothing. Asked for while this
+/// thread holds a stripe, it is queued and runs when the last stripe is let go.
+pub(crate) fn requeue_texture(t: &Arc<crate::metal::texture::MetalTexture>) {
+    if STRIPES_HELD.with(|c| c.get()) != 0 {
+        PENDING_REQUEUES.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
+        return;
+    }
+    let heaps: Vec<Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.as_ref().map(|m| m.values().filter_map(std::sync::Weak::upgrade).collect()).unwrap_or_default()
+    };
+    for heap in &heaps {
+        heap.requeue_texture(t);
     }
 }
 
@@ -2694,8 +2713,9 @@ fn texture_entry(
         };
         let clamp = f32::from_bits(raw);
         // `ResourceMinLODClamp` is in title mip space, whereas the Metal view's
-        // mip 0 corresponds to title mip `level.max(t.first_mip())`.
-        let view_base = level.max(t.first_mip());
+        // mip 0 corresponds to title mip `level.max(t.first_mip())` — or a
+        // handle's finest uploaded level where that is coarser.
+        let view_base = t.view_base(level);
         if clamp.is_finite() && clamp > 0.0 {
             (clamp - view_base as f32).max(0.0).to_bits()
         } else {

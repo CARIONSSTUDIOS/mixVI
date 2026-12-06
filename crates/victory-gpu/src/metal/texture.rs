@@ -172,6 +172,14 @@ pub(crate) struct MetalTexture {
     /// the cache's cap, keeps only the smaller mips and its views name them
     /// (`VICTORY_METAL_TEXTURE_LOW_KB`).
     first_mip: u32,
+    /// The finest title mip level a handle's whole-chain texture holds
+    /// ([`external_texture_whole`]): its levels come and go in place, so its
+    /// level 0 is title level 0 while nothing finer than this has been
+    /// uploaded yet. Views of those levels start here, as a low-detail
+    /// copy's start at `first_mip` ([`crate::larp_mips::view_levels`]). `0`
+    /// for every copy that is not a handle's, and for a handle's once its
+    /// level 0 has landed.
+    loaded_from: AtomicU32,
     /// What a copy of the whole chain would count against the cap
     /// (`est_bytes` is what this copy holds now): it says when a low-detail
     /// copy may be upgraded.
@@ -2770,6 +2778,7 @@ fn make_with_mip_policy(
                 material_polled: AtomicU64::new(u64::MAX),
                 est_bytes: 0,
                 first_mip: 0,
+                loaded_from: AtomicU32::new(0),
                 full_bytes: 0,
                 needed: AtomicBool::new(!SPECULATIVE.with(|c| c.get())),
                 out: AtomicBool::new(false),
@@ -3025,6 +3034,7 @@ fn make_with_mip_policy(
         material_polled: AtomicU64::new(u64::MAX),
         est_bytes: real_est_bytes,
         first_mip,
+        loaded_from: AtomicU32::new(0),
         full_bytes,
         needed: AtomicBool::new(!SPECULATIVE.with(|c| c.get())),
         out: AtomicBool::new(false),
@@ -3083,6 +3093,30 @@ impl MetalTexture {
     #[inline]
     pub(crate) fn first_mip(&self) -> u32 {
         self.first_mip
+    }
+
+    /// The finest title mip level a handle's whole-chain texture holds (`0`
+    /// once its level 0 has landed, and for every other copy).
+    #[inline]
+    pub(crate) fn loaded_from(&self) -> u32 {
+        self.loaded_from.load(Ordering::Acquire)
+    }
+
+    /// Records that a change brought levels from `first` on into this
+    /// texture: it holds them from the lower of the two numbers on (levels
+    /// arrive finest-last, so this only ever moves towards 0).
+    pub(crate) fn note_loaded_from(&self, first: u32) {
+        let had = self.loaded_from();
+        if first < had {
+            self.loaded_from.store(first, Ordering::Release);
+        }
+    }
+
+    /// The title mip level a view of `level` shows first: a level the copy
+    /// does not hold starts at the finest one it does.
+    #[inline]
+    pub(crate) fn view_base(&self, level: u32) -> u32 {
+        level.max(self.first_mip).max(self.loaded_from())
     }
 
     /// Read the current console backing and detile a mip into the Metal
@@ -3344,6 +3378,29 @@ pub(crate) static EXTERNAL_BYTES: AtomicU64 = AtomicU64::new(0);
 /// `name` (a handle, not an address) is its memory for the maps. `None`
 /// where Metal has no texture of the description.
 pub(crate) fn external_texture(name: usize, desc: &ResourceDesc, first: u32) -> Option<MetalTexture> {
+    external(name, desc, first, false)
+}
+
+/// mac: a handle's texture made once at the whole chain of `desc`, holding
+/// title levels `loaded_from..` so far: a later change of the handle uploads
+/// the levels it brings into this same texture ([`MetalTexture::loaded_from`])
+/// instead of making another one and copying the levels it keeps
+/// (`VICTORY_LARP_MIPS_IN_PLACE`).
+pub(crate) fn external_texture_whole(name: usize, desc: &ResourceDesc, loaded_from: u32) -> Option<MetalTexture> {
+    external(name, desc, loaded_from, true)
+}
+
+/// mac: whether `desc` is a texture the GPU draws or writes into (a render
+/// target, or one shaders write): made a target and never refreshed from
+/// title memory.
+pub(crate) fn gpu_target(desc: &ResourceDesc) -> bool {
+    desc.flags & (RENDER_TARGET | UNORDERED) != 0
+}
+
+/// mac: a texture of `desc` for larp's streamed-texture port: levels `first..`
+/// where `whole` is false (level 0 of the texture is title level `first`),
+/// else the whole chain with `first` as the finest level uploaded so far.
+fn external(name: usize, desc: &ResourceDesc, first: u32, whole: bool) -> Option<MetalTexture> {
     let m = super::metal()?;
     let raw_format = storage_pixel(desc);
     if raw_format == mtl::INVALID {
@@ -3356,7 +3413,7 @@ pub(crate) fn external_texture(name: usize, desc: &ResourceDesc, first: u32) -> 
     // A texture the GPU draws or writes into (a phone's screen the title
     // renders its interface to): made a target, which MIXVI never refreshes
     // from title memory either. Refused before, it showed black.
-    let target = desc.flags & (RENDER_TARGET | UNORDERED) != 0;
+    let target = gpu_target(desc);
     let format = raw_format;
     let layers = if desc.dimension == TEXTURE_3D { 1 } else { u32::from(desc.depth_or_array_size).max(1) };
     let kind = match desc.dimension {
@@ -3376,9 +3433,9 @@ pub(crate) fn external_texture(name: usize, desc: &ResourceDesc, first: u32) -> 
         return None;
     }
     let depth = if desc.dimension == TEXTURE_3D { u32::from(desc.depth_or_array_size) } else { 1 };
-    let level = |n: u32| (n >> first).max(1);
+    let level = |n: u32| if whole { n } else { (n >> first).max(1) };
     let (width, height, tex_depth, levels) =
-        (level(desc.width as u32), level(desc.height.max(1)), level(depth), mips - first);
+        (level(desc.width as u32), level(desc.height.max(1)), level(depth), if whole { mips } else { mips - first });
     let (made, bytes) = m.texture_sized(TextureArgs {
         kind,
         format,
@@ -3427,7 +3484,8 @@ pub(crate) fn external_texture(name: usize, desc: &ResourceDesc, first: u32) -> 
         last_used: AtomicU64::new(crate::frame::current()),
         material_polled: AtomicU64::new(u64::MAX),
         est_bytes: bytes,
-        first_mip: first,
+        first_mip: if whole { 0 } else { first },
+        loaded_from: AtomicU32::new(if whole { first } else { 0 }),
         full_bytes: bytes,
         needed: AtomicBool::new(true),
         out: AtomicBool::new(false),
@@ -3724,20 +3782,13 @@ fn sampled_sum(at: usize, len: usize, sparse: bool) -> u64 {
 }
 
 impl MetalTexture {
-    /// The copy's levels `[level, level + levels)` names: the same range for a
-    /// copy of the whole chain, else shifted onto the smaller mips it keeps
-    /// (`VICTORY_METAL_TEXTURE_LOW_KB`).
+    /// The levels `[start, start + count)` of a copy that a view of title
+    /// levels `[level, level + levels)` shows: the same range for a copy of a
+    /// whole chain, else shifted onto the levels it holds — the smaller mips
+    /// a low-detail copy keeps (`first_mip`), or the levels uploaded so far
+    /// into a handle's whole chain (`loaded_from`).
     fn copy_levels(&self, level: u32, levels: u32) -> (u32, u32) {
-        if self.first_mip == 0 || self.mips == 0 {
-            return (level, levels.max(1));
-        }
-        let start = level.saturating_sub(self.first_mip).min(self.mips - 1);
-        let end = level
-            .saturating_add(levels.max(1))
-            .saturating_sub(self.first_mip)
-            .max(start + 1)
-            .min(self.mips);
-        (start, end - start)
+        crate::larp_mips::view_levels(level, levels, self.first_mip, self.loaded_from(), self.mips)
     }
 
     /// A view of it in `format` (a Metal pixel format) as `kind`, over
@@ -3889,6 +3940,7 @@ impl MetalTexture {
                         material_polled: AtomicU64::new(u64::MAX),
                         est_bytes: bytes,
                         first_mip: 0,
+                        loaded_from: AtomicU32::new(0),
                         full_bytes: bytes,
                         needed: AtomicBool::new(true),
                         out: AtomicBool::new(false),

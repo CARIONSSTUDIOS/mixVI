@@ -567,8 +567,6 @@ impl State {
         // buffers in the arena would be outside any wrap, and their draws
         // empty, without it.
         crate::title_memory_committed(at, len);
-        // A hand-out's pages show new memory.
-        crate::title_memory_remapped(at, len);
         true
     }
 
@@ -586,6 +584,13 @@ impl State {
         // pages go once the GPU work queued so far has finished
         // ([`sweep`]). Waiting here, under the title's pager lock, hung the
         // title until its watchdog ended it (6 December).
+        // What they showed goes first: pending texture copy-backs into them
+        // are called off and MIXVI's copies of them forget them, as when the
+        // runtime unmaps memory. Without it a copy-back could land in pages
+        // freed meanwhile, faulting while it held its lock, and the next
+        // hand-out (under the title's pager lock) waited on that lock for
+        // good (the title hung at +290 s, 6 December).
+        crate::title_memory_remapped(at, len);
         if let Some(token) = crate::metal_memory_unmapping_physical(at, len) {
             pending().push((at, len, token));
             let _ = started;

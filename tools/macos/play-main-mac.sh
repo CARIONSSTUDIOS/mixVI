@@ -130,6 +130,12 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
   if [ -f "$code_patches" ]; then
     d VICTORY_CODE_PATCHES "Z:$(printf '%s' "$code_patches" | sed 's,/,\\,g')"
   fi
+  # The shader converter without bounds checks or globally coherent views
+  # (tools/macos/metal-bridge.sh): two opening replays on a 16 GB M4 cut
+  # GPU time in the late prologue by 12% and 19% with no GPU errors and no
+  # visible difference (docs/reproduce-mixvi.md). Their own cache folder.
+  d VICTORY_METAL_IR_NO_BOUNDS 1
+  d VICTORY_METAL_IR_NOT_COHERENT 1
   # Preserve full resolution for textures the frame actually samples; limit
   # speculative copies to make room for sampled textures and smaller mips.
   mac_memory_bytes="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"

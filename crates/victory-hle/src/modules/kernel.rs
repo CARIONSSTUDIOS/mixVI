@@ -411,6 +411,14 @@ struct Start {
     parameter: *mut c_void,
 }
 
+/// Whether a thread that started at `start` starts at ours: every thread the
+/// title makes through this module's `CreateThread` does, and the title
+/// suspends those as it suspends the rest of its own.
+#[cfg(any(windows, test))]
+fn made_by_us(start: usize) -> bool {
+    start == start_with_class as *const () as usize
+}
+
 /// A title thread's start: the class first, then the title's routine.
 #[cfg(any(windows, test))]
 unsafe extern "system" fn start_with_class(start: *mut c_void) -> u32 {
@@ -614,7 +622,9 @@ mod host {
 
     pub(super) fn suspend_thread(thread: *mut c_void) -> u32 {
         let start = start_address(thread);
-        if !victory_loader::in_title_image(start) {
+        // A thread created through our `CreateThread` reports our start
+        // routine, not the title's: it is the title's all the same.
+        if !(super::made_by_us(start) || victory_loader::in_title_image(start)) {
             static SPARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SPARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
@@ -761,6 +771,15 @@ mod tests {
         // SAFETY: the box `create_thread` makes for the new thread.
         assert_eq!(unsafe { start_with_class(start.cast()) }, 7);
         assert_eq!(RAN.load(Ordering::SeqCst), 0x1234);
+    }
+
+    /// A thread made through our `CreateThread` starts at our own routine,
+    /// which is how a suspend of it is still the title's to ask for.
+    #[test]
+    fn a_thread_we_created_starts_at_our_routine() {
+        assert!(made_by_us(start_with_class as *const () as usize));
+        assert!(!made_by_us(0));
+        assert!(!made_by_us(start_with_class as *const () as usize + 0x10));
     }
 
     /// A thread of ours (started outside any title image) is not stopped

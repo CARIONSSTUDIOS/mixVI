@@ -745,6 +745,7 @@ impl Lanes {
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        in_flight::hold(&job.request, false);
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
@@ -1072,7 +1073,54 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    in_flight::hold(&request, true);
     queue(this, Command::Read(QueuedRead::new(request)));
+}
+
+/// mac: the destinations of requests enqueued and not finished, for larp's
+/// allocator of streamed memory (`VICTORY_LARP_MIPS=1`), which does not hand
+/// a block out again while a read still writes it (larp's
+/// `destination_in_flight`). Off, nothing is kept.
+pub mod in_flight {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock};
+
+    use super::{PAGE_DESTINATION, Request};
+
+    static HELD: Mutex<BTreeMap<usize, (usize, u32)>> = Mutex::new(BTreeMap::new());
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_LARP_MIPS").as_deref() == Ok("1"))
+    }
+
+    /// `request` is enqueued (`on`) or finished.
+    pub(super) fn hold(request: &Request, on_queue: bool) {
+        if !on() || request.options & PAGE_DESTINATION != 0 || request.destination.is_null() {
+            return;
+        }
+        let (at, len) = (request.destination as usize, request.destination_size as usize);
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if on_queue {
+            let e = held.entry(at).or_insert((len, 0));
+            e.0 = e.0.max(len);
+            e.1 += 1;
+        } else if let Some(e) = held.get_mut(&at) {
+            e.1 -= 1;
+            if e.1 == 0 {
+                held.remove(&at);
+            }
+        }
+    }
+
+    /// Whether a request enqueued and not finished writes `[at, at + len)`.
+    pub fn destination_in_flight(at: usize, len: usize) -> bool {
+        on() && HELD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .range(..at + len)
+            .any(|(&start, &(n, _))| start + n > at)
+    }
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {

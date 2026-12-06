@@ -6,6 +6,8 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 ## MIXVI on M4 (6 December 2026)
 
+larp's streamed-texture system now runs on the Mac behind `VICTORY_LARP_MIPS=1`, off by default. The title hands out handles in place of memory for its streamed texture levels, and their levels live in Metal textures. A 420-second bank route completed without GPU errors or out-of-memory errors, and the captures showed no torn clothing in the scenes reached. Memory is not lower yet: that also needs larp's stream pager. The shader converter now skips bounds checks and coherent views by default, which cut late-prologue GPU time by 12–19%. [Reproduction and measurements](docs/reproduce-mixvi.md#larps-streamed-texture-system-opt-in)
+
 Collaborator PRs 50, 51, 52, 64, 65 and 66, plus the fix commit of PR 53, are merged. A combined 420-second bank-route replay recorded zero GPU errors and no out-of-memory error. Peak sampled Metal allocation was 11,956 MiB, and the longest gap was 399 ms.
 
 Two pieces of larp, a GPL-3.0 Windows fork of VIctory, now run on the Mac. Its per-program code patches cover the water reflection's tile list, the waterline transmission, tiled local lights, character cut-out shaders and the heap defrag scan. Its DirectStorage store, widened here to every read, keeps finished reads on the internal SSD. With a warm store, 96% of the route's requests came from the SSD, and the read stage fell from 8.47 to 0.25 busy-seconds per second. The standard launcher turns both on when it can. FPS is still GPU-bound at about 10–17. [Reproduction and measurements](docs/reproduce-mixvi.md#larps-code-patches-and-the-directstorage-store)

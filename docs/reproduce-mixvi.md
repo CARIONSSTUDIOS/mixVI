@@ -244,6 +244,33 @@ All three runs recorded zero GPU errors and no out-of-memory error. 19 of the 24
 
 An earlier pair measured 54.4 / 70.6 / 60.3 against 51.7 / 69.1 / 53.3 ms. With the options as defaults, the 420 s bank route drew 7,125 frames, against about 6,150 in the runs before. It recorded no GPU errors or out-of-memory error, a longest gap of 609 ms, a 11,459 MiB peak and a 1,647 MiB swap peak. Characters' broken clothing shows with and without the options.
 
+### larp's streamed-texture system (opt-in)
+
+`VICTORY_LARP_MIPS=1` replaces the title's mip-streaming functions with larp's (`apps/victory/src/larp_mips_hooks.rs`, from larp's `apps/larp/src/mips.rs`). The title then hands out a handle where it kept a range of its memory for a texture's streamed levels. Each change of a handle's levels becomes a Metal texture of ours (`crates/victory-gpu/src/metal/larp_textures.rs`): new levels are detiled and uploaded at the next texture refresh, and kept levels are copied on the GPU from the texture shown before. larp's replacement of the stream pager is not ported, so the title keeps its own pager for other streamed memory.
+
+The table of the replaced functions holds the title's own instructions, so it stays out of the repository. Write it once and build with it:
+
+```sh
+python3 -I tools/macos/larp-mips-table.py <larp source folder> ~/Library/Caches/MIXVI/larp/mips-table.rs
+export VICTORY_LARP_MIPS_TABLE=$HOME/Library/Caches/MIXVI/larp/mips-table.rs   # at build time
+VICTORY_LARP_MIPS=1 tools/macos/play-main-mac.sh <game executable>
+```
+
+`VICTORY_LARP_MIPS=verify` only compares the 25 functions and call sites with the executable. A `larp mips (5 s)` line reports handles, textures made and memory.
+
+Bank route, 16 GB M4, 420 s, after the fixes below:
+
+| | Main | `VICTORY_LARP_MIPS=1` |
+| --- | ---: | ---: |
+| FPS by window | 13.9–17.2 | 9.9–17.0 |
+| Longest gap after +70 s | 609 ms | 538 ms |
+| Peak sampled Metal allocation | 11,459 MiB | 11,709 MiB |
+| Peak swap | 1,647 MiB | 2,548 MiB |
+| MIXVI texture copies / larp textures | 1,707 / 0 MiB | 37 / 1,711 MiB |
+| Title sections mapped | 8,883 MiB | 9,656 MiB |
+
+Neither run recorded GPU errors or an out-of-memory error. About 57,000 handles were handed out and 251,000 textures made. In the captures, characters' clothing showed no torn patches in the scenes reached. Texture memory moved from MIXVI's copies to larp's textures, and the title's own memory did not shrink: that saving needs larp's stream pager too. Three earlier runs found and fixed out-of-memory failures: a texture per completed change in one refresh, a staging chunk per texture (26 GB for a burst of 8,700 loaded textures), and per-handle CPU staging kept for the handle's life (8.4 GB). It stays off by default.
+
 ### Restart from the opening
 
 The title autosaves during replays, so a later launch resumes mid-story. Move your own save folder, `drive_c/users/crossover/AppData/Local/victory/data/<title id>/saves` in the play prefix, aside once under a new name. Before each later opening comparison, remove only the `saves` folder the previous test run created.

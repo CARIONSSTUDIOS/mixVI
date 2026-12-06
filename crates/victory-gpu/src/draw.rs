@@ -305,7 +305,7 @@ fn root_view(list: &HostList, address: u64, srv: bool, uav: bool) -> Option<u64>
         if uav {
             // A host root descriptor: no heap view, so its writes are not
             // marked.
-            shadow.gpu_writes(list, address, len, false);
+            shadow.shader_writes(list, address, len, false);
         }
         return Some(gpu);
     }
@@ -1177,7 +1177,7 @@ impl State {
                     if let (Some(shadow), Some((_, map))) = (shadow, &self.memory) {
                         let len = shadow.left(*address).min(1 << 20);
                         shadow.refresh(list, *address, len);
-                        shadow.gpu_writes(list, *address, len, false);
+                        shadow.shader_writes(list, *address, len, false);
                         map.precise(*address, len);
                     }
                 }
@@ -1290,7 +1290,7 @@ impl State {
             // Writes through the view are marked wherever they land in the
             // copy; else declared for 1 MiB.
             let len = if shadow.marked() { shadow.left(address) } else { shadow.left(address).min(1 << 20) };
-            shadow.gpu_writes(list, address, len, true);
+            shadow.shader_writes(list, address, len, true);
         }
         let copy = std::sync::Arc::as_ptr(&shadow) as usize;
         if let Some(&index) = self.root_slots.get(&(key, copy, uav)) {
@@ -2722,7 +2722,7 @@ fn readable(list: &HostList, u: &UsedResource, view: &View, marked: bool) {
         };
         shadow.refresh(list, refresh_at, refresh_len);
         if uav {
-            shadow.gpu_writes(list, address, len, marked);
+            shadow.shader_writes(list, address, len, marked);
         } else if u.kind == ResourceType::Srv && crate::descriptor::host::three_channel_srv(view) {
             for widened in
                 crate::shadow::widened_in(address as usize, (address + len) as usize)

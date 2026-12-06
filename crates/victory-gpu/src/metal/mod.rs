@@ -970,6 +970,12 @@ impl Metal {
                 completed = self.completed(),
                 "metal frame summary"
             );
+            // from Hydra 68ab1499: what `VICTORY_GPU_RO_SKIP` left out of the
+            // shader write declarations and what `VICTORY_GPU_RO_CHECK` saw.
+            match crate::gpu_ro::report(frames).as_str() {
+                "" => {}
+                gpu_ro => tracing::info!("metal frame summary gpu-ro{gpu_ro}"),
+            }
             p.report_gaps(frame);
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
         }

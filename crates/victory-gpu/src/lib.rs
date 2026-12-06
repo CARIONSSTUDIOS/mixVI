@@ -91,6 +91,9 @@ mod mask_count;
 mod render_size;
 // mac: `VICTORY_EXPOSURE_REALTIME`; plain std, so its tests run everywhere.
 mod exposure_rate;
+// from Hydra 68ab1499: `VICTORY_GPU_RO_SKIP`; plain std, so its tests run
+// everywhere.
+mod gpu_ro;
 #[cfg(windows)]
 pub mod external;
 pub mod fence;
@@ -360,6 +363,9 @@ pub use alias_physical::{
 pub use physical_runs::gpu_mode as physical_gpu_mode;
 // mac: `VICTORY_MEMORY_KINDS`.
 pub use memory_kinds::{on as memory_kinds, region as memory_kind_region};
+// from Hydra 68ab1499: `VICTORY_GPU_RO_SKIP`, fed by the title's console GPU
+// page protection (`victory_hle::modules::xmem`).
+pub use gpu_ro::{title_memory_gpu_freed, title_memory_gpu_readonly, title_memory_gpu_writable};
 #[cfg(windows)]
 pub use watch::{
     Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,

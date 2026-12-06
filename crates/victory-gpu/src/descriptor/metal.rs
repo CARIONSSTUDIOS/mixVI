@@ -3326,6 +3326,10 @@ pub(crate) fn static_sampler_table(samplers: &[victory_shader::emit::root::RootS
     Some(gpu)
 }
 
+/// Metal's `lodBias` range: S4.6, as D3D12's MipLODBias is `[-16, 15.99]`.
+const MIN_LOD_BIAS: f32 = -16.0;
+const MAX_LOD_BIAS: f32 = 15.99;
+
 /// A D3D12 sampler description as Metal's.
 fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
     let filter = w[0];
@@ -3356,6 +3360,12 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
     let lod_min = if lod_min_f.is_finite() { lod_min_f.max(0.0) } else { 0.0 };
     let lod_max_f = f32::from_bits(w[12]);
     let lod_max = if lod_max_f.is_finite() { lod_max_f.max(lod_min) } else { f32::MAX };
+    // D3D12's MipLODBias word as Metal's `lodBias` (macOS 26): S4.6, so
+    // [-16, 15.99], the range D3D12 gives the same field. Metal's samplers
+    // were made with no bias at all before, so every deliberate blur or
+    // sharpen in the title's own samplers was dropped.
+    let bias_f = f32::from_bits(w[4]);
+    let lod_bias = if bias_f.is_finite() { bias_f.clamp(MIN_LOD_BIAS, MAX_LOD_BIAS) } else { 0.0 };
     SamplerArgs {
         min: if anisotropic { 1 } else { linear(4) },
         mag: if anisotropic { 1 } else { linear(2) },
@@ -3369,6 +3379,7 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
         lod_min: u64::from(lod_min.to_bits()),
         lod_max: u64::from(lod_max.to_bits()),
         border,
+        lod_bias: u64::from(lod_bias.to_bits()),
         normalized: 1,
         ..Default::default()
     }
@@ -4369,6 +4380,16 @@ mod tests {
         let inverted = sampler_args(&[0x15, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 4.0f32.to_bits(), 2.0f32.to_bits()]);
         assert_eq!(f32::from_bits(inverted.lod_min as u32), 4.0);
         assert_eq!(f32::from_bits(inverted.lod_max as u32), 4.0);
+        // The title's MipLODBias word (4) is Metal's `lodBias`: none by
+        // default, a negative one kept (sharper), out-of-range clamped to
+        // Metal's S4.6 range and a non-finite word dropped.
+        let bias = |b: f32| f32::from_bits(sampler_args(&[0x15, 1, 1, 1, b.to_bits(), 1, 0, 0, 0, 0, 0, 0, 0]).lod_bias as u32);
+        assert_eq!(bias(0.0), 0.0);
+        assert_eq!(bias(-0.85), -0.85);
+        assert_eq!(bias(2.5), 2.5);
+        assert_eq!(bias(-40.0), MIN_LOD_BIAS);
+        assert_eq!(bias(40.0), MAX_LOD_BIAS);
+        assert_eq!(bias(f32::NAN), 0.0);
     }
 
     #[test]

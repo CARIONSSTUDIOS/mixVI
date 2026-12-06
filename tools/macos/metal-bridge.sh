@@ -5136,8 +5136,8 @@ static NTSTATUS make_texture(void *p)
 }
 
 // 10: a sampler that heaps can hold. Filters, address modes and the compare
-// function are MTLSampler* values; LOD clamps are float bits.
-struct sampler_args { u64 min, mag, mip, u, v, w, compare, anisotropy, lod_min, lod_max, border, normalized, ok, handle, resource_id; };
+// function are MTLSampler* values; the LOD clamps and the bias are float bits.
+struct sampler_args { u64 min, mag, mip, u, v, w, compare, anisotropy, lod_min, lod_max, border, lod_bias, normalized, ok, handle, resource_id; };
 static NTSTATUS make_sampler(void *p)
 {
     struct sampler_args *a = p;
@@ -5158,6 +5158,14 @@ static NTSTATUS make_sampler(void *p)
         memcpy(&lod_max, &bits, 4);
         d.lodMinClamp = lod_min;
         d.lodMaxClamp = lod_max;
+        // The title's own MipLODBias, which Metal carries from macOS 26
+        // (S4.6, [-16, 15.999], default 0). Older systems drop it.
+        if (@available(macOS 26.0, *)) {
+            uint32_t bias_bits = (uint32_t)a->lod_bias;
+            float lod_bias;
+            memcpy(&lod_bias, &bias_bits, 4);
+            d.lodBias = lod_bias;
+        }
         d.borderColor = (MTLSamplerBorderColor)a->border;
         d.normalizedCoordinates = a->normalized != 0;
         d.supportArgumentBuffers = YES;

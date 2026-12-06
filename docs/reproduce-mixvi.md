@@ -230,6 +230,20 @@ Measured on the 16 GB M4 bank route (420 s, Series S profile, raised wired limit
 
 All three runs recorded zero GPU errors and no out-of-memory error. 19 of the 24 code patches applied on the route, and the same 195 programs were refused as without them. FPS stays GPU-bound and varies by run. The store removes the read bottleneck, and the first store run reached the prison scenes earlier on the timed route. One route fills about 14 GB of store.
 
+### Shader converter without bounds checks or coherent views
+
+`play-main-mac.sh` sets `VICTORY_METAL_IR_NO_BOUNDS=1` and `VICTORY_METAL_IR_NOT_COHERENT=1` (`tools/macos/metal-bridge.sh`). The converted libraries then skip resource bounds checks and globally coherent views, and they get a cache folder of their own. Set either to `0` to compare.
+
+| Opening, 16 GB M4, 250 s | Default converter | Both options |
+| --- | ---: | ---: |
+| GPU ms per frame, +70–103 / +125–160 / +160–250 s | 47.8 / 68.2 / 62.4 | 48.9 / 69.9 / 50.8 |
+| Frames | 3,608 | 3,862 |
+| Longest gap after +70 s | 900 ms | 501 ms |
+| Peak sampled Metal allocation | 12,002 MiB | 11,634 MiB |
+| Peak swap | 2,249 MiB | 1,785 MiB |
+
+An earlier pair measured 54.4 / 70.6 / 60.3 against 51.7 / 69.1 / 53.3 ms. With the options as defaults, the 420 s bank route drew 7,125 frames, against about 6,150 in the runs before. It recorded no GPU errors or out-of-memory error, a longest gap of 609 ms, a 11,459 MiB peak and a 1,647 MiB swap peak. Characters' broken clothing shows with and without the options.
+
 ### Restart from the opening
 
 The title autosaves during replays, so a later launch resumes mid-story. Move your own save folder, `drive_c/users/crossover/AppData/Local/victory/data/<title id>/saves` in the play prefix, aside once under a new name. Before each later opening comparison, remove only the `saves` folder the previous test run created.

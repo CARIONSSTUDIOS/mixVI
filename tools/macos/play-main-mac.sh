@@ -136,6 +136,15 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
   # visible difference (docs/reproduce-mixvi.md). Their own cache folder.
   d VICTORY_METAL_IR_NO_BOUNDS 1
   d VICTORY_METAL_IR_NOT_COHERENT 1
+  # larp's streamed-texture system (docs/reproduce-mixvi.md): on whenever the
+  # table of the title's mip functions was written from a larp source with
+  # tools/macos/larp-mips-table.py (it holds the title's code, so it stays
+  # outside the repository). The build reads it (crates/victory-game/build.rs).
+  mips_table="$HOME/Library/Caches/MIXVI/larp/mips-table.rs"
+  if [ -f "$mips_table" ]; then
+    export VICTORY_LARP_MIPS_TABLE="${VICTORY_LARP_MIPS_TABLE-$mips_table}"
+    d VICTORY_LARP_MIPS 1
+  fi
   # Preserve full resolution for textures the frame actually samples; limit
   # speculative copies to make room for sampled textures and smaller mips.
   mac_memory_bytes="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"

@@ -1138,7 +1138,7 @@ static id<MTLTexture> offscreen(CGSize size)
 // first present at or after it. Off unless both are set. The clock is the
 // first present, not the launch: a run that loads for a minute has its 60 s
 // shot at the same point of the story whatever the loading was.
-#define MAX_SHOTS 32
+#define MAX_SHOTS 1024
 static char shots_dir[PATH_MAX];
 static double shots_at[MAX_SHOTS];
 static int shot_count;

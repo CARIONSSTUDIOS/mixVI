@@ -3228,6 +3228,41 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
     }
 }
 
+/// mac: `VICTORY_MIP_BIAS_LOG=1`, log only: what the title's samplers carry
+/// in their bias word, which Metal honours from macOS 26 and the bridge now
+/// passes (`sampler_args`). It says whether the title asks for a bias at all,
+/// so a run with and without it tells whether the plumbing can change the
+/// picture. Logged once for each of the first eight values and then at every
+/// thousandth non-zero sampler; nothing changes in what is drawn.
+fn note_bias(bits: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: OnceLock<bool> = OnceLock::new();
+    static SAMPLERS: AtomicU64 = AtomicU64::new(0);
+    static BIASED: AtomicU64 = AtomicU64::new(0);
+    static SEEN: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_MIP_BIAS_LOG").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    let total = SAMPLERS.fetch_add(1, Relaxed) + 1;
+    if bits == 0 {
+        return;
+    }
+    let biased = BIASED.fetch_add(1, Relaxed) + 1;
+    let seen = SEEN.get_or_init(|| Mutex::new(Vec::new()));
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 8 && !seen.contains(&bits) {
+        seen.push(bits);
+        tracing::info!(
+            bias = f32::from_bits(bits),
+            distinct = seen.len(),
+            "VICTORY_MIP_BIAS_LOG: a bias the title's samplers ask for (MipLODBias, now Metal's lodBias)"
+        );
+    }
+    if biased == 1 || biased % 1000 == 0 {
+        tracing::info!(biased, total, "VICTORY_MIP_BIAS_LOG: samplers with a non-zero bias");
+    }
+}
+
 /// Metal sampler states by D3D12 description, made once each.
 static SAMPLERS: RwLock<Option<Samplers>> = RwLock::new(None);
 
@@ -3235,6 +3270,7 @@ static SAMPLERS: RwLock<Option<Samplers>> = RwLock::new(None);
 /// address U V W, LOD bias, anisotropy, compare, border RGBA, LOD min and
 /// max): the Metal sampler's id, and its LOD bias in the metadata.
 fn sampler_entry(words: [u32; 13]) -> Entry {
+    note_bias(words[4]);
     if let Some(&(_, id)) = SAMPLERS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&words)) {
         return Entry { gpu: id, view: 0, metadata: u64::from(words[4]) };
     }

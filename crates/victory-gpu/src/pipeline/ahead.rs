@@ -118,7 +118,10 @@ mod queue {
             for i in 0..n {
                 let spawned = std::thread::Builder::new()
                     .name(format!("victory-translate-{i}"))
-                    .spawn(work);
+                    .spawn(move || {
+                        victory_core::thread_qos::mark(victory_core::thread_qos::Role::Shader);
+                        work()
+                    });
                 if let Err(e) = spawned {
                     tracing::warn!(error = %e, "no shader translator");
                 }

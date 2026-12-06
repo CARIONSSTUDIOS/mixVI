@@ -95,6 +95,14 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
     windows_dll="$(printf '%s' "$metal_dll" | sed 's,/,\\,g')"
     export VICTORY_METAL_DLL="Z:${windows_dll}"
   fi
+  # VICTORY_THREAD_QOS asks for a class through this library; the switch
+  # reports itself and does nothing without it, so it is optional.
+  qos_dll="$metal_root/x86_64-windows/victory_thread.dll"
+  qos_so="$metal_root/x86_64-unix/victory_thread.so"
+  if [ -z "${VICTORY_THREAD_QOS_DLL:-}" ] && [ -f "$qos_dll" ] && [ -f "$qos_so" ]; then
+    windows_dll="$(printf '%s' "$qos_dll" | sed 's,/,\\,g')"
+    export VICTORY_THREAD_QOS_DLL="Z:${windows_dll}"
+  fi
   export WINEDLLPATH="$metal_root${WINEDLLPATH:+:$WINEDLLPATH}"
   if [ -z "${VICTORY_MSC_LIB:-}" ]; then
     for wine_root in "$repo_root/target/wine-cx" "$HOME/Library/Caches/victory-macos/target/wine-cx"; do

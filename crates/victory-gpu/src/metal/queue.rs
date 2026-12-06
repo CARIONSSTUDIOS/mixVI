@@ -822,6 +822,7 @@ fn workers() {
     STARTED.get_or_init(|| {
         trace_stalls();
         let _ = std::thread::Builder::new().name("victory metal submit".into()).spawn(|| {
+            victory_core::thread_qos::mark(victory_core::thread_qos::Role::Frame);
             let Some(m) = super::metal() else { return };
             let recheck = crate::switch::on("VICTORY_METAL_SUBMIT_RECHECK");
             let mut recovered = 0u32;
@@ -1036,6 +1037,7 @@ fn workers() {
             }
         });
         let _ = std::thread::Builder::new().name("victory metal completion".into()).spawn(|| {
+            victory_core::thread_qos::mark(victory_core::thread_qos::Role::Frame);
             let Some(m) = super::metal() else { return };
             loop {
                 let next = {

@@ -87,6 +87,17 @@ pub fn run(
         }
         None => println!("build          unknown ({hash})"),
     }
+    // mac: `VICTORY_THREAD_QOS=1` asks the host for the better cores for the
+    // title's threads and the ones that make a frame, and for the efficiency
+    // cores for compiling and writing.
+    println!(
+        "thread qos     {}",
+        if victory_core::thread_qos::enabled() {
+            "on: title and frame threads USER_INTERACTIVE, compiles and writers UTILITY"
+        } else {
+            "off (threads keep the class they start with; VICTORY_THREAD_QOS=1 turns it on)"
+        }
+    );
     // Rosetta cannot resume these when they fault partway (#14, #50).
     let masked = victory_loader::masked::masked_stores(&prepared.info, &original);
     println!("masked stores  {}", victory_loader::masked::summary(&masked));

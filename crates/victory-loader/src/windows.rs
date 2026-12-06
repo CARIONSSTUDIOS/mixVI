@@ -411,6 +411,11 @@ impl LoadedImage {
             .name("title-main".into())
             .stack_size(stack)
             .spawn(move || {
+                // mac: the title's main thread runs the frame loop, so it is
+                // the first thread to ask the host for a class
+                // (`VICTORY_THREAD_QOS`). Before any title code, because the
+                // title's own `SetThreadPriority` would close the door.
+                victory_core::thread_qos::mark(victory_core::thread_qos::Role::Title);
                 for (name, dll) in &dlls {
                     // SAFETY: forwarded from the caller of `spawn_main`.
                     unsafe { dll.attach() }.with_context(|| format!("attaching {name}"))?;

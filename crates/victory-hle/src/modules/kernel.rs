@@ -383,6 +383,45 @@ pub extern "system" fn SuspendThread(thread: *mut c_void) -> u32 {
     host::suspend_thread(thread)
 }
 
+/// `CreateThread`: a title thread asks the host for the title's quality-of-
+/// service class before it runs any title code (`VICTORY_THREAD_QOS`, off by
+/// default).
+///
+/// The class can only be asked for from inside the thread, and only until the
+/// title sets a priority on it: after `SetThreadPriority`, Wine has set the
+/// thread's Mach policies and the class is refused for good (docs/macos.md).
+/// So the thread is created with [`start_with_class`] as its start routine,
+/// which asks first and then runs the title's. Without the switch the host's
+/// own `CreateThread` is used and nothing changes.
+pub extern "system" fn CreateThread(
+    attributes: *mut c_void,
+    stack: usize,
+    start: Option<unsafe extern "system" fn(*mut c_void) -> u32>,
+    parameter: *mut c_void,
+    flags: u32,
+    id: *mut u32,
+) -> *mut c_void {
+    host::create_thread(attributes, stack, start, parameter, flags, id)
+}
+
+/// What [`start_with_class`] runs once the thread's class is asked for.
+#[cfg(any(windows, test))]
+struct Start {
+    routine: unsafe extern "system" fn(*mut c_void) -> u32,
+    parameter: *mut c_void,
+}
+
+/// A title thread's start: the class first, then the title's routine.
+#[cfg(any(windows, test))]
+unsafe extern "system" fn start_with_class(start: *mut c_void) -> u32 {
+    // SAFETY: `create_thread` hands over a `Box<Start>` it made for this
+    // thread alone.
+    let start = unsafe { Box::from_raw(start.cast::<Start>()) };
+    victory_core::thread_qos::mark(victory_core::thread_qos::Role::Title);
+    // SAFETY: the title's own start routine and the argument it passed.
+    unsafe { (start.routine)(start.parameter) }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -416,6 +455,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SuspendThread),
+            hle_export!(CreateThread),
         ],
     }
 }
@@ -436,7 +476,7 @@ mod host {
         DisableThreadLibraryCalls, GetModuleFileNameA, GetModuleFileNameW, GetModuleHandleA,
         GetModuleHandleW, GetProcAddress, LoadLibraryExA, LoadLibraryExW,
     };
-    use windows_sys::Win32::System::Threading::TerminateProcess;
+    use windows_sys::Win32::System::Threading::{CreateThread, TerminateProcess};
 
     use crate::modules::files::host;
 
@@ -584,6 +624,39 @@ mod host {
         }
         host!("kernel32.dll", "SuspendThread": extern "system" fn(*mut c_void) -> u32)(thread)
     }
+
+    /// `CreateThread`: the thread asks for its class first when the switch is
+    /// on, through [`start_with_class`](super::start_with_class).
+    pub(super) fn create_thread(
+        attributes: *mut c_void,
+        stack: usize,
+        start: Option<unsafe extern "system" fn(*mut c_void) -> u32>,
+        parameter: *mut c_void,
+        flags: u32,
+        id: *mut u32,
+    ) -> *mut c_void {
+        let Some(routine) = start.filter(|_| victory_core::thread_qos::enabled()) else {
+            // SAFETY: forwarding the title's own arguments.
+            return unsafe { CreateThread(attributes.cast(), stack, start, parameter, flags, id) };
+        };
+        let start = Box::into_raw(Box::new(super::Start { routine, parameter }));
+        // SAFETY: as above, with a start routine of ours and the box it runs.
+        let thread = unsafe {
+            CreateThread(
+                attributes.cast(),
+                stack,
+                Some(super::start_with_class),
+                start.cast(),
+                flags,
+                id,
+            )
+        };
+        if thread.is_null() {
+            // SAFETY: the new thread never started, so nothing else frees it.
+            drop(unsafe { Box::from_raw(start) });
+        }
+        thread
+    }
 }
 
 #[cfg(not(windows))]
@@ -653,11 +726,42 @@ mod host {
     pub(super) fn suspend_thread(_: *mut c_void) -> u32 {
         0
     }
+
+    pub(super) fn create_thread(
+        _: *mut c_void,
+        _: usize,
+        _: Option<unsafe extern "system" fn(*mut c_void) -> u32>,
+        _: *mut c_void,
+        _: u32,
+        _: *mut u32,
+    ) -> *mut c_void {
+        std::ptr::null_mut()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
+
+    /// A title thread runs the title's routine itself, with its own argument,
+    /// whichever class it was asked for.
+    #[test]
+    fn a_title_thread_runs_the_titles_routine() {
+        static RAN: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "system" fn routine(parameter: *mut c_void) -> u32 {
+            RAN.store(parameter as usize as u64, Ordering::SeqCst);
+            7
+        }
+        let start = Box::into_raw(Box::new(Start {
+            routine,
+            parameter: 0x1234 as *mut c_void,
+        }));
+        // SAFETY: the box `create_thread` makes for the new thread.
+        assert_eq!(unsafe { start_with_class(start.cast()) }, 7);
+        assert_eq!(RAN.load(Ordering::SeqCst), 0x1234);
+    }
 
     /// A thread of ours (started outside any title image) is not stopped
     /// when the title asks to suspend it.

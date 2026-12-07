@@ -86,33 +86,70 @@ which a console build does not have to have.
 
 ## The layout
 
-One table, pad input to key or mouse button. The title decides what a pad input
-means in context, so one key can reach different actions on foot, in a car and
-in a menu.
+Two layers over one pad: **on foot** (the base) and **driving**, which replaces
+only the rows that clash. The title reads only a pad, and on a GTA-style pad the
+car's throttle and brake are the triggers, not the left stick. So `W` has to
+send the left stick on foot and the right trigger in a car, and nothing in the
+title tells us which one we are in (`~/MIXVI-runs/kbm/game-controls.md` §3).
 
-| Pad input | Default | What it lands on |
+Keys follow the consensus of six PC titles in the genre (GTA V, RDR2, Watch
+Dogs 2, Cyberpunk 2077, Mafia DE, Sleeping Dogs; `layout-research.md`). Pad
+buttons follow the GTA V console layout. The title's own bindings are packed in
+an archive we cannot read, so every row is one line of `[input]` and the manual
+check confirms or moves it.
+
+On foot:
+
+| Key or button | Pad input | Action (GTA console convention) |
 |---|---|---|
-| left stick | W A S D | walk, steer, throttle |
-| right stick | mouse | look and aim; I J K L kept as the alternative |
-| left trigger | right mouse button | aim; brake and reverse |
-| right trigger | left mouse button | fire; throttle |
-| A | Space, Shift | jump; sprint held; handbrake; confirm |
-| B | E | interact, melee empty-handed; back in menus |
-| X | F | enter and leave a vehicle |
-| Y | C | camera, switch weapon |
-| left shoulder | Q | cover; look behind |
-| right shoulder | R | reload; horn |
-| left stick click | Ctrl | crouch, stealth |
-| right stick click | V | melee takedown |
-| d-pad up | Up arrow | phone |
-| d-pad down, left, right | Down, Left, Right arrows | radio, map zoom, indicator |
-| View | Tab | weapon wheel; map |
-| Menu | Esc, P | pause; map |
-| (menus) | arrows, Enter, Backspace | no pointer; Esc releases the capture |
+| W A S D | left stick | walk, strafe |
+| mouse | right stick | look, aim |
+| right mouse button | left trigger | aim |
+| left mouse button | right trigger | fire, punch |
+| Shift | A | sprint |
+| Space | X | jump, climb |
+| R | B | reload, melee |
+| F | Y | enter or leave a vehicle (also flips the layer) |
+| E | d-pad right | interact (context prompts) |
+| Q | right shoulder | cover |
+| Tab (held) | left shoulder | weapon wheel |
+| Ctrl | left stick click | crouch, stealth |
+| C | right stick click | look behind |
+| V | View | camera |
+| Up arrow | d-pad up | phone |
+| Down, Left arrows | d-pad down, left | |
+| Esc, P | Menu | pause, map (pointer released on Esc) |
+| Enter, Backspace, arrows | A, B, d-pad | menus |
 
-Conflicts are the title's to resolve, and they are the usual ones: A is jump,
-sprint, throttle and confirm; B is interact in the world and back in a menu; Esc
-is both the pause menu and the release of the cursor.
+Driving (only these rows change; the rest stay as on foot):
+
+| Key or button | Pad input | Action |
+|---|---|---|
+| W | right trigger | throttle |
+| S | left trigger | brake, reverse |
+| A D | left stick X | steer |
+| Space | right shoulder | handbrake |
+| Shift, Ctrl | left stick up, down | lean on a bike, pitch in the air |
+| left and right mouse buttons | left shoulder | drive-by aim and fire |
+| E | left stick click | horn |
+| Q | d-pad left | radio |
+| H | d-pad right | headlights |
+
+Switching:
+
+- `F` sends Y and flips the layer when it is released. The research's warning is
+  that this alone drifts out of step (a locked door, being pulled out of a car,
+  a cutscene), so:
+- `` ` `` (the key under Esc) flips the layer without sending anything, to resync.
+- The layer shows in the window title (`On foot` or `Driving`) and in one log
+  line per flip, so a wrong layer is visible at once.
+- Later, if one interactive run shows the title sets trigger rumble only in a
+  car (`game-controls.md` §3), the layer can follow that signal by itself. Not
+  in this plan.
+
+Why not send both the stick and the trigger on `W`: on foot the right trigger
+fires, so walking forward would shoot; in a car the stick up leans a bike and
+pitches a car in the air.
 
 ## Mouse look
 
@@ -138,6 +175,10 @@ is both the pause menu and the release of the cursor.
 - Curve: linear. The title already applies its own stick acceleration and
   possibly aim assist, and a curve on top compounds both. Add `mouse_curve` only
   if the manual check says aiming is twitchy.
+- Dead zone: the title ignores small stick deflections (Rockstar titles use about
+  0.15 to 0.22), which would swallow slow mouse moves. Any non-zero stick value
+  is lifted past `mouse_deadzone` (default 0.15, radial), so the slowest mouse
+  move still turns the view. The manual check tunes it.
 - Capture: hide the pointer for the window (`WM_SETCURSOR` returns 1 after
   `SetCursor(null)`, not `ShowCursor`, so no counter is left unbalanced), clip it
   to the window (`ClipCursor` on the foreground window's client rect). Cmd-Tab
@@ -162,6 +203,10 @@ layout = 'pc'
 mouse = 'raw'
 # 1.0 is full stick deflection from 60 px of motion between two polls.
 mouse_sensitivity = 1.0
+# Lifts any non-zero mouse deflection past the title's own stick dead zone.
+mouse_deadzone = 0.15
+# One line per key, e.g. "W" = "LeftStickUp"; "drive.W" = "RightTrigger".
+# [input.keys]
 # 'pad': a connected pad takes over, as today. 'both': both drive one pad.
 when_pad = 'pad'
 ```
@@ -184,6 +229,10 @@ Host tests, `cargo test --workspace` on the Mac, no game and no Wine:
   input; `'console'` reproduces today's table row for row;
 - the fold: right mouse button reaches the left trigger, left the right trigger,
   Shift reaches A, two keys reach one pad input;
+- the layers: on foot W is stick up and no trigger; driving W is the right
+  trigger and no stick; F flips on release, `` ` `` flips without a pad input,
+  rows the driving layer does not name fall through to on foot;
+- the dead zone lift: 1 px of motion gives at least 0.15, 0 px gives 0;
 - motion to stick: 30 px in one poll at 1.0 is 0.5; both axes give length 1 after
   the radial clamp; no motion gives 0; the `dy` sign; the accumulator survives
   picks and clears on hand-out; the cursor mode drops a 400 px jump;
@@ -201,8 +250,9 @@ this plan ran nothing):
    click in the window recaptures without firing;
 4. Cmd-Tab away and back: pointer visible, nothing stuck, motion from before the
    switch not applied after it; recapture on click;
-5. F enters and leaves a vehicle; W and S drive, Space is the handbrake, E the
-   horn, C looks behind;
+5. F enters a car and the window title says `Driving`; W, S, A and D drive,
+   Space is the handbrake, E the horn, the mouse buttons shoot from the window;
+   F again leaves and says `On foot`; a refused entry is fixed with `` ` ``;
 6. a real pad connected: the keyboard and mouse do nothing and the pad plays as
    before; with `when_pad = 'both'` both work;
 7. sensitivity: a known sweep turns a known angle, so 1.0 is either kept or one

@@ -255,6 +255,24 @@ pub(crate) fn whole_wave() -> bool {
     })
 }
 
+/// Whether multi-wave64 compute shaders (`threads > 64`, multiple of 64) run
+/// each 64-lane console wave in a single 32-thread host SIMD group (each host
+/// thread executing console lanes `n` and `n + 32`,
+/// `victory_shader::emit::Options::paired_waves`): `VICTORY_PAIRED_WAVES=1` (or `0`
+/// to disable). Exact with zero threadgroup barriers or shared-memory hand-overs.
+pub(crate) fn paired_waves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_PAIRED_WAVES").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "VICTORY_PAIRED_WAVES=1: multi-wave64 compute shaders pair console lanes n and n+32 in one 32-lane host wave"
+            );
+        }
+        on
+    })
+}
+
 /// Whether the program `container` keeps the LDS part of
 /// `VICTORY_HALVES_WHOLE_WAVE=1` (the walk opening the code round unsynced
 /// one-wave LDS, which barriers then order; `notes/far-ray.md`):

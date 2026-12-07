@@ -605,6 +605,24 @@ static int barrier_mode_get(void)
     return m;
 }
 
+// `VICTORY_METAL_NARROW_CLAMP_BARRIER=1`: the barrier the indirect clamp batch
+// puts before itself orders buffers only, not `MTLBarrierScopeTextures` as
+// well. The batch reads the title's argument and count buffers and writes this
+// submission's scratch; clamping a draw or dispatch's arguments never reads or
+// rewrites a texture, so the wide scope made every clamp wait on texture caches
+// it does not touch (macbox-gdk 8edfffc). The barrier after the batch is
+// already buffers-only. Off by default.
+static int narrow_clamp_barrier_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METAL_NARROW_CLAMP_BARRIER");
+        on = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+        if (on) fprintf(stderr, "victory_metal: narrow clamp pre-barrier on (buffers only)\n");
+    }
+    return on;
+}
+
 // Opt-in GPU time per pipeline (`VICTORY_METAL_PASS_TIMING=1`, or
 // `VICTORY_GPU_PASS_STATS=1` through `init_args::pass_stats`): Instruments
 // cannot attach its Metal layer to this x86_64 Wine process, so the bridge
@@ -4353,6 +4371,10 @@ static NTSTATUS submit(void *p)
 // Whether a barrier is owed before the work that follows: something ran since
 // the last one, or `VICTORY_BARRIER_NO_DIRTY_SKIP` says to run anyway.
 #define BARRIER_OWED(dirty) ((dirty) || (bmode & BARRIER_FORCE_DIRTY))
+// The barrier a clamp batch puts before itself: buffers only with
+// `VICTORY_METAL_NARROW_CLAMP_BARRIER=1`, every domain otherwise.
+#define CLAMP_BARRIER do { if (narrow_clamp_barrier_on()) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]; \
+            else [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]; } while (0)
 // A sampled encoder opened, and a draw or dispatch it runs: the program that
 // runs first in an encoder would otherwise take the whole encoder's GPU time
 // (`pt_collect` splits it by these).
@@ -4586,7 +4608,7 @@ static NTSTATUS submit(void *p)
                                 si += sl;
                             }
                             if (BARRIER_OWED(compute_dirty)) {
-                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                CLAMP_BARRIER;
                                 compute_dirty = 0;
                             }
                             if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
@@ -4887,7 +4909,7 @@ static NTSTATUS submit(void *p)
                         }
                         COMPUTE
                         if (BARRIER_OWED(compute_dirty)) {
-                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                            CLAMP_BARRIER;
                             compute_dirty = 0;
                         }
                         if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
@@ -5588,6 +5610,7 @@ static NTSTATUS submit(void *p)
 #undef C_BOFF2
 #undef C_DISPATCH
 #undef C_IDISPATCH
+#undef CLAMP_BARRIER
 #undef RESET_RENDER_CACHE
 #undef END_COMPUTE
 #undef END_BLIT

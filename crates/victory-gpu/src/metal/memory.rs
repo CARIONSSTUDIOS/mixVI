@@ -2641,6 +2641,17 @@ fn sweep(frame: u64, m: &super::Metal) {
     // (`VICTORY_METAL_TRIM_SPANS_ALWAYS`). The rest of it stays behind the
     // pressure: `evict_idle` over every wrap is what costs the 60-70 ms.
     let retire_always = settings.is_some_and(|_| super::budget::trim_spans_always());
+    // What the span set holds against what the machine may give it
+    // (`super::budget::span_budget`: a share of the physical memory the bridge
+    // reported, not of a device budget the heaps and the copies keep the wraps
+    // away from). Over it, the coldest spans leave the residency set whatever
+    // the pressure says, which is what lets their pages go: `c8-a` ended on
+    // 1,785 MiB of them with the device 8,704 MiB under its budget.
+    let span_bytes = owned_span_bytes();
+    let over_span_budget = super::budget::spans_over(span_bytes, super::budget::span_budget());
+    if over_span_budget != 0 {
+        trim_spans_to_the_budget(frame, settings, span_bytes, over_span_budget);
+    }
     if !under_pressure {
         if retire_always {
             retire_spans(frame, settings);
@@ -2772,6 +2783,65 @@ fn relax(frame: u64, settings: Option<super::budget::Settings>) {
         && let Some(s) = settings
     {
         super::pages::age(frame, s.idle);
+    }
+}
+
+/// The bytes of the owned span buffers the set holds: the one number
+/// `super::budget::span_budget` is measured against, and the one the memory
+/// breakdown prints as `owned_spans_mib` beside `root_spans_mib` (which is
+/// part of it).
+fn owned_span_bytes() -> u64 {
+    let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+    spans.iter().filter(|(_, w)| w.owned).map(|(_, w)| w.len as u64).sum()
+}
+
+/// Takes the coldest span buffers out of the GPU's residency set while the span
+/// set is over the machine's share of it, then retires the ones a page window
+/// does not name (`super::budget::span_budget`).
+///
+/// This is the change the pressure gate hid. The retirement below only ever
+/// considered a span that had already left the set, and only `choose` took one
+/// out — under a pressure that needs three quarters of a GiB of the *device*
+/// budget, which the heaps, the copies and the wraps over the title's own pages
+/// keep this Mac 8,704 MiB away from. So the set grew with the world and stayed
+/// (`c8-a`: 174 MiB in the first second, 1,490 at its widest, 1,785 at the
+/// end). A span is another Metal buffer over pages a wrap already carries, so
+/// leaving the set costs a page-table entry, not a byte of upload: the draw
+/// that reaches it again takes it back in, and a retired one is made again the
+/// same way it was made the first time (`span`, no copy).
+fn trim_spans_to_the_budget(
+    frame: u64,
+    settings: Option<super::budget::Settings>,
+    span_bytes: u64,
+    over: u64,
+) {
+    let Some(s) = settings else { return };
+    let budget = super::budget::span_budget();
+    let idle = s.idle.max(super::budget::MIN_AGE);
+    let pinned: std::collections::HashSet<super::Handle> = {
+        let state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state.as_ref().map(|s| s.counts.keys().copied().collect()).unwrap_or_default()
+    };
+    let candidates = super::budget::candidates(&|h| pinned.contains(&h));
+    let take = super::budget::spans_to_take(frame, idle, over, &candidates);
+    let (taken, taken_bytes) = if take.is_empty() { (0, 0) } else { super::budget::taken(&take) };
+    // The ones just taken out are what the retirement may now let go: a span
+    // whose pages a page table still names stays, as it always has, unless
+    // `VICTORY_METAL_TRIM_RESIDENT_SPANS` says otherwise.
+    let resident = super::budget::trim_resident_spans();
+    let (retired, retired_bytes, _roots) =
+        trace_reap(frame, "span budget retirement", || trim_idle_spans(frame, idle, true, false, resident));
+    if taken != 0 || retired != 0 {
+        tracing::info!(
+            spans_mib = span_bytes >> 20,
+            budget_mib = budget >> 20,
+            over_mib = over >> 20,
+            taken,
+            taken_mib = taken_bytes >> 20,
+            retired,
+            retired_mib = retired_bytes >> 20,
+            "metal span budget: cold span buffers left the residency set"
+        );
     }
 }
 

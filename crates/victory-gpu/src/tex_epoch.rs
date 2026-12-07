@@ -34,6 +34,35 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// to the next epoch, and a lookup asks by its own page.
 const PAGE: usize = 64 << 10;
 
+/// Whether a cached copy over memory that changed hands is dropped
+/// (`VICTORY_TEX_CACHE_ALIAS`, on unless it reads `0`).
+///
+/// The copy cache answers a view by the console address and shape it names
+/// (`TexKey`), not by an owner, so a copy made for one owner of a range answers
+/// the next owner's view there: defect 16's family, a sailboat painting where a
+/// wall clock should be, a whole room of the previous room's surfaces where this
+/// one's are. Dropping that copy is the cache's correctness rather than one of
+/// this module's experiments, so it is on by default; a run turns it off only to
+/// compare, which is what the night runs did while it still had a switch of its
+/// own.
+pub(crate) fn cache_alias() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on_unless_off("VICTORY_TEX_CACHE_ALIAS"))
+}
+
+/// What `changed_hands` does with a range that changed hands, from the two
+/// switches' answers: whether the copies cached over the range are dropped, and
+/// whether every page of it moves to the next epoch.
+///
+/// The one thing this says is that they are independent. Turning the epoch
+/// experiment off must not turn the cache's correctness off with it, and that is
+/// what it used to do: both hung on `VICTORY_TEX_EPOCH`, so a run without it
+/// served the previous owner of a range's picture — the copy cache is
+/// unconditional, and had no invalidation at all.
+pub(crate) fn changed_hands_plan(epoch: bool, cache_alias: bool) -> (bool, bool) {
+    (cache_alias, epoch)
+}
+
 /// The epoch of every page of console memory that has changed hands.
 static PAGES: RwLock<Option<Pages>> = RwLock::new(None);
 
@@ -132,24 +161,57 @@ pub(crate) fn note_refused(n: u64) {
 
 /// How many copies were dropped where the memory changed hands.
 pub(crate) fn note_copies_dropped(n: u64) {
-    if n != 0 && on() {
+    if n != 0 && (on() || cache_alias_stats()) {
         COPIES_DROPPED.fetch_add(n, Relaxed);
     }
 }
 
+/// Whether each window prints what the copy cache's aliasing rule dropped
+/// (`VICTORY_TEX_CACHE_ALIAS_STATS=1`, off by default).
+///
+/// The one number that says whether defect 16's family is live in a run at all:
+/// a copy cache that is invalidated constantly is serving the next owner of a
+/// range the previous owner's picture every time the console reuses memory, and
+/// one that drops nothing cannot be serving a wrong picture this way. With
+/// `VICTORY_TEX_EPOCH` off there is no epoch line to read it from, and a run
+/// should not have to turn a retired-experiment's whole epoch table on (and its
+/// texture-retiring with it) to see it.
+pub(crate) fn cache_alias_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_TEX_CACHE_ALIAS_STATS");
+        if on {
+            tracing::info!(
+                "VICTORY_TEX_CACHE_ALIAS_STATS=1: each window prints how many cached copies the \
+                 copy cache dropped where the memory under them changed hands"
+            );
+        }
+        on
+    })
+}
+
 /// The window's counts, and the start of a new window.
 pub(crate) fn log(frames: f64) {
-    if !on() {
+    let (epoch, stats) = (on(), cache_alias_stats());
+    if !epoch && !stats {
         return;
     }
     let [bumped, refused, dropped] = [&EPOCHS_BUMPED, &REFUSED_STALE, &COPIES_DROPPED].map(|c| c.swap(0, Relaxed));
-    tracing::info!(
-        frames = format_args!("{frames:.0}"),
-        epochs_bumped = bumped,
-        refused_stale = refused,
-        copies_dropped = dropped,
-        "tex epoch"
-    );
+    if epoch {
+        tracing::info!(
+            frames = format_args!("{frames:.0}"),
+            epochs_bumped = bumped,
+            refused_stale = refused,
+            copies_dropped = dropped,
+            "tex epoch"
+        );
+    } else {
+        tracing::info!(
+            frames = format_args!("{frames:.0}"),
+            copies_dropped = dropped,
+            "tex cache alias"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -216,5 +278,17 @@ mod tests {
         assert!(stale(0, second), "and so does one from before any change");
         assert!(!stale(second, second), "the current owner's stays");
         assert!(!stale(second, first), "an entry is never ahead of what asks for it");
+    }
+
+    /// Dropping the copies over a range that changed hands is the cache's
+    /// correctness, not the epoch experiment: a run that turns `VICTORY_TEX_EPOCH`
+    /// off still drops them, and only `VICTORY_TEX_CACHE_ALIAS=0` stops that.
+    #[test]
+    fn copies_are_dropped_even_with_the_epoch_experiment_off() {
+        // A run that names neither: the copies go, the epochs stay.
+        assert_eq!(changed_hands_plan(false, true), (true, false));
+        // A run comparing the cache rule off, with the epochs on.
+        assert_eq!(changed_hands_plan(true, false), (false, true));
+        assert_eq!(changed_hands_plan(true, true), (true, true));
     }
 }

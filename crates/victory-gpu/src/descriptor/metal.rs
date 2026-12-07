@@ -1459,7 +1459,7 @@ impl MetalHeap {
             view.as_deref(),
             Some(super::View::Unordered(..)) | Some(super::View::Placed(true, ..))
         );
-        let (keeps, other) = if meta.deferred && !writable && keep_stale() {
+        let (keeps, other, refused_other) = if meta.deferred && !writable && keep_stale() {
             let bit = 1u64 << (idx_u & 63);
             // SAFETY: inside our entries.
             let prev = unsafe { self.entries.add(idx_u).read() };
@@ -1483,27 +1483,42 @@ impl MetalHeap {
                 meta.deferred_memory,
                 shows,
             );
-            let keeps = self.depth_bits[idx_u >> 6].load(Ordering::Relaxed) & bit == 0
+            // The keep the slot's own picture would get: the narrowing above
+            // removes only the case where it is not, which is what the frame
+            // line counts as a refused one.
+            let would_keep = self.depth_bits[idx_u >> 6].load(Ordering::Relaxed) & bit == 0
                 && self.texback_bits[idx_u >> 6].load(Ordering::Relaxed) & bit == 0
                 && crate::keep_stale::keeps_last_picture(
                     had_tex,
                     prev.view != 0 && prev.view != prev_null,
                     prev_null,
                     null_view,
-                    own,
+                    true,
                 );
-            (keeps, other)
+            (would_keep && own, other, would_keep && !own)
         } else {
-            (false, false)
+            (false, false, false)
         };
         let (entry, new_tex) = if keeps {
             KEPT_STALE.fetch_add(1, Ordering::Relaxed);
+            // Of those, the ones kept because that picture is the texture the
+            // view names (`slots_kept_same`): every keep with `VICTORY_GHOST_FIX`
+            // on, and the rest of the KEEP_STALE case a run turned it off for.
+            if !other {
+                KEPT_SAME.fetch_add(1, Ordering::Relaxed);
+            }
             // The entry keeps the old picture's view, and its texture stays in
             // the slot's own map (`same_tex` below), so nothing is taken out.
             // SAFETY: inside our entries.
             let kept = unsafe { self.entries.add(idx_u).read() };
             (kept, stripe.get(&index).cloned())
         } else {
+            // A picture the slot could have kept were it the slot's own
+            // texture, refused because it is another resource's
+            // (`slots_refused_other`): the slots this rule changes.
+            if refused_other {
+                REFUSED_OTHER.fetch_add(1, Ordering::Relaxed);
+            }
             if let Some(why) = meta.stand_in {
                 stood_in(why);
             }
@@ -2358,6 +2373,17 @@ pub(crate) use crate::keep_stale::ghost_fix;
 static KEPT_STALE: AtomicU64 = AtomicU64::new(0);
 static STOOD_IN: AtomicU64 = AtomicU64::new(0);
 
+/// Of [`KEPT_STALE`], the slots whose picture is the texture their view now
+/// names (`crate::keep_stale::same_texture`): the case `VICTORY_METAL_KEEP_STALE`
+/// was written for, and the one the black pops of a camera cut need.
+static KEPT_SAME: AtomicU64 = AtomicU64::new(0);
+/// Slots whose picture was another texture's and is not kept
+/// (`crate::keep_stale::refuse_rebound`, `VICTORY_GHOST_FIX` on by default):
+/// the slots this rule changes. They take the stand-in, and the draw that
+/// samples one makes that texture before it encodes, or reads zeros as D3D12
+/// would where it cannot be made.
+static REFUSED_OTHER: AtomicU64 = AtomicU64::new(0);
+
 /// Slots a draw named in its root table while they held a stand-in
 /// ([`MetalHeap::stands_in`]), and how many of those still held one after the
 /// make the draw's own recording does (`sync_indices(.., create = true)`).
@@ -2492,6 +2518,14 @@ pub(crate) fn stale_stats() -> (u64, u64, crate::standin_why::WhyCounts) {
     )
 }
 
+/// What the window's slots without a new picture were: `(kept_same,
+/// refused_other)`, the slots it kept because the picture is the texture their
+/// view names, and the slots whose picture was another texture's and was
+/// dropped (`VICTORY_GHOST_FIX`).
+pub(crate) fn kept_stats() -> (u64, u64) {
+    (KEPT_SAME.swap(0, Ordering::Relaxed), REFUSED_OTHER.swap(0, Ordering::Relaxed))
+}
+
 /// Wrap instance `wrap_id` is gone: every slot still made from it is null
 /// until made again (a typed view's texture buffer and the wrap's GPU
 /// addresses are gone), but for the slots that showed a texture of their own,
@@ -2530,6 +2564,10 @@ fn forget_uses(wrap_id: u64) {
                     && (h.tex_bits[slot >> 6].load(Ordering::Relaxed) & (1u64 << (slot & 63))) != 0;
                 if keeps {
                     KEPT_STALE.fetch_add(1, Ordering::Relaxed);
+                    // The record still names the memory the picture is of (its
+                    // wrap went, not the view): counted as the slot's own
+                    // picture, never as another texture's.
+                    KEPT_SAME.fetch_add(1, Ordering::Relaxed);
                     h.note_stand(slot, None);
                 } else {
                     stood_in(StandIn::WrapGone);

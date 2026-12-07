@@ -582,6 +582,7 @@ pub(crate) fn forget_at(memory: u64) {
     }
     crate::descriptor::metal::forget_deferred_target_memory(mem);
     mipswap::forget_address(mem);
+    crate::texcache_stats::evicted(evicted.len() as u64);
     for t in evicted {
         let was_target = t.target;
         crate::descriptor::metal::strip_texture_requeue(&t, false);
@@ -1933,6 +1934,15 @@ pub(crate) fn cull_frames() -> u64 {
 /// without the usage this resource needs does not answer, as in
 /// [`texture_of`].
 pub(crate) fn cached(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
+    crate::texcache_stats::lookup();
+    let found = cached_lookup(memory, desc);
+    if found.is_none() {
+        crate::texcache_stats::miss();
+    }
+    found
+}
+
+fn cached_lookup(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     let exact_key = tex_key(memory, desc, false)?;
     let target_key = tex_key(memory, desc, true)?;
     let needed = usage_for(desc);
@@ -2152,6 +2162,7 @@ fn cull_copies(frame: u64) {
         trace_reap(frame, "demoted texture copies", || forget_copies_batch(&demoted, true));
     }
     if freed != 0 {
+        crate::texcache_stats::evicted(freed);
         trace_reap(frame, "texture cull refusal reset", clear_refused_keys);
         RETRY_AT.store(0, Ordering::Release);
         tracing::debug!(
@@ -2459,6 +2470,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         return shown;
     }
     let is_target_desc = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0;
+    crate::texcache_stats::lookup();
     let exact_key = tex_key(memory, desc, false)?;
     let target_key = tex_key(memory, desc, true)?;
     let raw_swizzle = desc_swizzle(desc);
@@ -2591,6 +2603,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
                 TARGETS_DEDUPED.fetch_add(1, Ordering::Relaxed);
             }
         }
+        crate::texcache_stats::miss();
         let Some(made) = make(memory, desc, more, alias_pool) else {
             drop(guard);
             if spec && !waiting_after_refusal() && WAS_REFUSED.with(|c| c.get()) {
@@ -2598,6 +2611,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             }
             return None;
         };
+        crate::texcache_stats::made(made.est_bytes);
         if !is_target_desc {
             note_copy_over_target(memory, desc);
         }
@@ -4487,7 +4501,11 @@ impl MetalTexture {
     }
 
     fn detile_dirty(&self, dw: &DirtyWork, cmds: &mut Vec<UploadCmd>, batch: &mut StagingBatch) {
+        let started = crate::texcache_stats::detile_start();
         self.detile_dirty_inner(Some(&dw.tex), dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch);
+        // The title bytes this detile read: its copy spans, which is what the
+        // CPU turned from tiled memory into a texture's rows.
+        crate::texcache_stats::detiled(started, dw.copy.iter().map(|&(a, b)| (b - a) as u64).sum());
     }
 
     #[allow(clippy::too_many_arguments)]

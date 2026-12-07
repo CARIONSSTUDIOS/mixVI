@@ -159,6 +159,11 @@ pub(crate) mod metal_residency;
 /// (`VICTORY_METAL_UPLOAD_MB`); plain std, so its rules' tests run anywhere.
 #[cfg(any(windows, test))]
 pub(crate) mod metal_upload;
+/// mac: what the texture copy cache did in a window
+/// (`VICTORY_TEXCACHE_STATS`, off by default); plain std, so its tests run
+/// anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod texcache_stats;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]

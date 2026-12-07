@@ -189,27 +189,6 @@ pub(crate) fn halves_order() -> bool {
     })
 }
 
-/// After notmytempo's `FAST_MATH` (ryriiiigh, `fork/victory-shader-speed.patch`):
-/// whether the float lowering leaves out what a known operand makes
-/// unnecessary (`victory_shader::emit::Options::fast_math`): the signed-zero
-/// fix-up of a minimum or maximum of one value twice or with a constant that
-/// is no zero, the flush of the other operand where that constant beats every
-/// denormal, and the zero tests of a legacy multiply with a constant, of a
-/// square, or of a positive constant times a value converted from an integer.
-/// Only with `VICTORY_FAST_MATH=1`. The same results, bit for bit.
-pub(crate) fn fast_math() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("VICTORY_FAST_MATH").ok().as_deref(), false);
-        if on {
-            tracing::info!(
-                "VICTORY_FAST_MATH=1: minimum, maximum and legacy multiply leave out the fix-ups a known operand makes unnecessary"
-            );
-        }
-        on
-    })
-}
-
 /// After notmytempo's `FAST_EXCHANGE` (ryriiiigh, `fork/victory-shader-speed.patch`,
 /// the fused pair exchange): whether, with `VICTORY_HALVES_WHOLE_WAVE=1`, a
 /// first-lane read under a narrowed EXEC is handed over across the 32-lane
@@ -223,24 +202,6 @@ pub(crate) fn fast_first() -> bool {
         if on {
             tracing::info!(
                 "VICTORY_HALVES_FAST_FIRST=1: a first-lane read under a narrowed EXEC is handed over across the halves at one barrier"
-            );
-        }
-        on
-    })
-}
-
-/// Whether the console's flush of 32-bit denormals is left out where the
-/// value cannot be one (`victory_shader::emit::Options::fast_flush`): the
-/// result of a minimum, maximum or median, after an output modifier, a
-/// flushed value clamped, a converted integer, a constant. Only with
-/// `VICTORY_FAST_FLUSH=1`. The same results, bit for bit.
-pub(crate) fn fast_flush() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("VICTORY_FAST_FLUSH").ok().as_deref(), false);
-        if on {
-            tracing::info!(
-                "VICTORY_FAST_FLUSH=1: values that cannot be denormals are not flushed again"
             );
         }
         on

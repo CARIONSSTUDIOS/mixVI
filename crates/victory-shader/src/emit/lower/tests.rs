@@ -220,7 +220,8 @@ fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
 /// first, a bitcast per operand to read its bits, an `and` with the mask and
 /// a compare each, the `or` of the two answers, the select to zero and the
 /// bitcast back. A multiply of values the block has tested already reuses
-/// those tests, and a value on both sides needs one test and no `or`.
+/// those tests, and a square is the plain product (its product is already
+/// the +0 the legacy rule would give, `lower/fast_math.rs`).
 #[test]
 fn v_mul_legacy_f32_tests_a_value_once_in_a_block() {
     // VOP3 `op vdst, src0, src1`, of v_mul_legacy_f32 (0x107), v_mul_f32
@@ -243,8 +244,8 @@ fn v_mul_legacy_f32_tests_a_value_once_in_a_block() {
         ]
     };
     assert_eq!(count(&twice(0x107)) - count(&twice(0x108)), 10, "twice");
-    // One value on both sides: one test answers for both, and there is no
-    // `or`.
+    // One value on both sides: no test at all, and no `or`, so the square
+    // costs what the plain product does.
     let alone = |op: u32| {
         [
             vop3(0x103, 10, 257, 258), // v10 = v1 + v2
@@ -252,7 +253,7 @@ fn v_mul_legacy_f32_tests_a_value_once_in_a_block() {
             vop3(0x103, 0, 256, 259),  // v0 = v0 + v3
         ]
     };
-    assert_eq!(count(&alone(0x107)) - count(&alone(0x108)), 4, "alone");
+    assert_eq!(count(&alone(0x107)), count(&alone(0x108)), "alone");
 }
 
 /// A minimum or maximum flushes each operand once, reuses a flush the block

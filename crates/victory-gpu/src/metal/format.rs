@@ -160,6 +160,23 @@ pub(crate) fn pixel(dxgi: u32) -> u64 {
     }
 }
 
+/// Whether `storage` (a Metal pixel format) is the `R32UINT` backing this
+/// host makes for a title texture of console format `console` (a DXGI number)
+/// at `R9G9B9E5_SHAREDEXP` (67, [`pixel`]'s [`mtl::RGB9E5_FLOAT`]).
+///
+/// Such a copy holds the title's shared-exponent texels as their 32 bits.
+/// Metal decodes them in the texture unit only through a view in
+/// [`mtl::RGB9E5_FLOAT`]: a view in the copy's own `R32UINT` format reads them
+/// as unsigned integers, and a shader that declares a float sample of them
+/// reads those integers' bits as floats. Sampled views ask for this
+/// (`descriptor::metal`), so a copy made from a 67-format title texture must
+/// be recognised even when the handle that names it has since been pointed at
+/// another resource: what the copy was made from says so, not what the record
+/// says now (`MetalTexture::console_format`).
+pub(crate) fn rgb9e5_storage(storage: u64, console: u32) -> bool {
+    storage == mtl::R32_UINT && crate::resource::pc_format(console) == 67
+}
+
 /// Whether `mtl` (a Metal pixel format) has a depth component.
 /// The `MTLVertexFormat` of an input element's DXGI format, if Metal's
 /// vertex fetch reads it.
@@ -312,6 +329,31 @@ mod tests {
         assert!(has_depth(pixel(20)) && has_stencil(pixel(20)));
         assert!(has_depth(pixel(55)) && !has_stencil(pixel(55)));
         assert!(!has_depth(pixel(28)));
+    }
+
+    /// A title R9G9B9E5 texture is stored as R32UINT (Apple GPUs do not let a
+    /// shader write RGB9E5), so the sampled view in RGB9E5Float is what
+    /// decodes it. What says the copy is one is its own `R32UINT` format and
+    /// the console format it was made from: a title R32_UINT texture (42) at
+    /// the same storage is its own, not a packed one.
+    #[test]
+    fn an_r32uint_copy_is_rgb9e5_only_where_the_title_made_it_one() {
+        use mtl::*;
+        assert_eq!(pixel(67), RGB9E5_FLOAT, "the format's own Metal form");
+        assert!(
+            rgb9e5_storage(R32_UINT, 67),
+            "the backing of a title R9G9B9E5 texture: viewed as RGB9E5Float"
+        );
+        assert!(
+            !rgb9e5_storage(R32_UINT, 42),
+            "a title R32_UINT texture: read as the integers it holds"
+        );
+        assert!(!rgb9e5_storage(R32_UINT, 0), "no format, no packed texels");
+        assert!(
+            !rgb9e5_storage(RGB9E5_FLOAT, 67),
+            "multisampled ones keep RGB9E5 itself: nothing to view"
+        );
+        assert!(!rgb9e5_storage(R16_FLOAT, 54), "another 32-bit family");
     }
 
     #[test]

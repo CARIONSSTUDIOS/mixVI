@@ -459,6 +459,32 @@ impl Metal {
         if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
     }
 
+    /// Reserves a command buffer slot on the Metal queue in strict FIFO order
+    /// (`[cb enqueue]` + `++last_serial`) for parallel lock-free encoding via
+    /// [`Metal::submit_words_enqueued`].
+    pub(crate) fn begin_submit(&self) -> Option<(u64, u64)> {
+        let mut a = bridge::BeginSubmitArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::BeginSubmit, &mut a) };
+        (a.ok != 0 && a.handle != 0).then_some((a.handle, a.serial))
+    }
+
+    /// Encodes `words` into a pre-enqueued command buffer from
+    /// [`Metal::begin_submit`] without holding `submit_lock`, and commits it.
+    pub(crate) fn submit_words_enqueued(&self, words: &[u64], cb_handle: u64, serial: u64) -> Result<u64, u64> {
+        let mut a = SubmitArgs {
+            stream: words.as_ptr() as u64,
+            words: words.len() as u64,
+            serial,
+            cb_handle,
+            ..Default::default()
+        };
+        // SAFETY: the words and the argument bytes they point at outlive the call;
+        // `cb_handle` is consumed by `submit`.
+        unsafe { self.bridge.call(Call::Submit, &mut a) };
+        if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+    }
+
     /// The last serial the GPU finished (one atomic load).
     pub(crate) fn completed(&self) -> u64 {
         COMPLETED.load(Ordering::Acquire)

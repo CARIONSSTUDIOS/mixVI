@@ -4230,7 +4230,31 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
-struct submit_args { u64 stream, words, ok, serial, bad; };
+struct submit_args { u64 stream, words, ok, serial, bad, cb_handle; };
+struct begin_submit_args { u64 ok, handle, serial; };
+
+static NTSTATUS begin_submit(void *p)
+{
+    struct begin_submit_args *a = p;
+    @autoreleasepool {
+        if (!queue) return 0;
+        pthread_mutex_lock(&submit_lock);
+        u64 serial = ++last_serial;
+        id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+        if (!cb) {
+            --last_serial;
+            pthread_mutex_unlock(&submit_lock);
+            return 0;
+        }
+        [cb enqueue];
+        if (serial > 1) [cb encodeWaitForEvent:chain_event value:serial - 1];
+        pthread_mutex_unlock(&submit_lock);
+        a->handle = hand_out(cb);
+        a->serial = serial;
+        a->ok = 1;
+    }
+    return 0;
+}
 static NTSTATUS submit(void *p)
 {
     static _Thread_local int submit_qos_set = 0;
@@ -4294,12 +4318,21 @@ static NTSTATUS submit(void *p)
         }
         // Reserve serial, enqueue in FIFO order, chain on `chain_event`, and claim
         // scratch/TLAB ring slots under `submit_lock`, then unlock for encoding.
+        // If `a->cb_handle` is provided (from `begin_submit`), adopt the pre-enqueued CB.
+        id<MTLCommandBuffer> commands = a->cb_handle
+            ? CFBridgingRelease((void *)(uintptr_t)a->cb_handle)
+            : nil;
         pthread_mutex_lock(&submit_lock);
         u64 ts1 = st_on ? now_ns() : 0;
-        u64 serial = ++last_serial;
-        id<MTLCommandBuffer> commands = [queue commandBufferWithUnretainedReferences];
-        [commands enqueue];
-        if (serial > 1) [commands encodeWaitForEvent:chain_event value:serial - 1];
+        u64 serial = 0;
+        if (commands) {
+            serial = a->serial;
+        } else {
+            serial = ++last_serial;
+            commands = [queue commandBufferWithUnretainedReferences];
+            [commands enqueue];
+            if (serial > 1) [commands encodeWaitForEvent:chain_event value:serial - 1];
+        }
         if (labels_enabled()) commands.label = [NSString stringWithFormat:@"cb#%llu", serial];
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1, rect_slot = -1, depth_slot = -1;
@@ -4307,7 +4340,7 @@ static NTSTATUS submit(void *p)
         u64 last_mesh_offset = 0, last_mesh_records = 0;
         u64 done_serial = (indirect || tlab_bytes || rect_scratch_bytes || sync_depth_max_bytes || (scratch_live && (serial & 15) == 0))
             ? event.signaledValue : 0;
-        if (done_serial) scratch_trim(serial - 1, done_serial);
+        if (done_serial) scratch_trim(last_serial, done_serial);
         id<MTLBuffer> rect_scratch = rect_scratch_bytes > 0
             ? acquire_scratch(rect_ring_buf, rect_ring_serial, RECT_SLOTS, rect_scratch_bytes, done_serial, 0, &rect_slot)
             : nil;
@@ -6082,6 +6115,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     make_aliasable,
     make_linear_texture,
     flush_archives,
+    begin_submit,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

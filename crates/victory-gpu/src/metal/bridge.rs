@@ -53,6 +53,7 @@ pub(crate) enum Call {
     MakeAliasable = 18,
     LinearTexture = 19,
     FlushArchives = 20,
+    BeginSubmit = 21,
 }
 
 /// The allocations behind `count` handles (a slice in this process's memory)
@@ -326,6 +327,15 @@ pub(crate) struct SubmitArgs {
     pub(crate) ok: u64,
     pub(crate) serial: u64,
     pub(crate) bad: u64,
+    pub(crate) cb_handle: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct BeginSubmitArgs {
+    pub(crate) ok: u64,
+    pub(crate) handle: u64,
+    pub(crate) serial: u64,
 }
 
 #[repr(C)]

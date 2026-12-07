@@ -172,6 +172,24 @@ const SMALL_MAC_IDLE: u64 = 100;
 /// the title goes to swap.
 pub(crate) const HEADROOM: u64 = 512 << 20;
 
+/// On 16 GB Macs (`physical <= 16 GiB`), Metal's `recommendedMaxWorkingSetSize`
+/// (~11.8 GiB) leaves only ~4.2 GiB for macOS, Wine, and Rosetta, so macOS
+/// starts swap-thrashing once GPU allocations cross ~10.0 GiB — well before
+/// `working_set - HEADROOM` (~11.3 GiB) triggers residency eviction. Reserve
+/// 6.5 GiB for the OS + Wine + Rosetta on <=16 GB Macs so sweeps start trimming
+/// gently at ~8.75 GiB and keep `device_mib` below the swap cliff.
+const TIGHT_MAC: u64 = 16 << 30;
+const TIGHT_MAC_OS_RESERVE: u64 = 6_656 << 20;
+
+fn default_budget(physical: u64, working_set: u64) -> u64 {
+    let ws_budget = working_set.saturating_sub(HEADROOM);
+    if physical != 0 && physical <= TIGHT_MAC {
+        ws_budget.min(physical.saturating_sub(TIGHT_MAC_OS_RESERVE))
+    } else {
+        ws_budget
+    }
+}
+
 static SETTINGS: OnceLock<Option<Settings>> = OnceLock::new();
 /// Whether the Mac is a small one: what the switches left unset default to.
 static SMALL: OnceLock<bool> = OnceLock::new();
@@ -208,7 +226,7 @@ pub(crate) fn announce(physical: u64, working_set: u64) {
             // against it and the wraps yield to them.
             None => {
                 if small {
-                    working_set.saturating_sub(HEADROOM)
+                    default_budget(physical, working_set)
                 } else {
                     0
                 }
@@ -760,9 +778,13 @@ mod tests {
         assert!(!small(64 << 30));
         assert!(!small(0), "unknown memory keeps every allocation resident, as before");
         // The working set less the headroom left to the rest of the device,
-        // which on this Mac is 13.3 GiB.
+        // which on an 18 GB Mac is 13.3 GiB.
         let working_set = 13_320_007_324_u64;
         assert_eq!((working_set.saturating_sub(HEADROOM)) >> 20, 12_190);
+        assert_eq!(default_budget(18 << 30, working_set) >> 20, 12_190);
+        // On a 16 GB Mac (working set ~11.8 GiB), reserve 6.5 GiB for macOS +
+        // Wine + Rosetta so eviction starts before macOS swaps (~10 GiB).
+        assert_eq!(default_budget(16 << 30, 12_124 << 20) >> 20, 9_728);
         assert_eq!(HEADROOM, 512 << 20);
     }
 }

@@ -798,6 +798,9 @@ pub(crate) struct RasterState {
     /// stale one rejects strands before the pixel program runs.
     pub(crate) depth_attachment: Option<DepthAttachment>,
     pub(crate) depth_writer: Option<u64>,
+    /// Whether this draw's pipeline had its depth compare made Always by
+    /// `VICTORY_HAIR_DEPTH_ALWAYS` (`crate::hair_probe`).
+    pub(crate) depth_always: bool,
     /// The formats the pass actually attaches (0: none), and their size.
     pub(crate) attached: [u64; 8],
     pub(crate) size: (u32, u32),
@@ -970,6 +973,10 @@ struct RasterWindow {
     last: Option<String>,
     states: u64,
     draws: u64,
+    /// Draws whose pipeline had its depth compare made Always
+    /// (`VICTORY_HAIR_DEPTH_ALWAYS`), counted so a run says the switch reached
+    /// the draws and not only the pipelines.
+    always: u64,
 }
 
 /// The object records `t71` held when the window's first strand draw was
@@ -1011,6 +1018,7 @@ static RASTER: Mutex<RasterWindow> = Mutex::new(RasterWindow {
     last: None,
     states: 0,
     draws: 0,
+    always: 0,
 });
 
 /// mac (`VICTORY_VISHAIR_PROBE`): one draw of the strand hair, as its pipeline
@@ -1024,14 +1032,19 @@ pub(crate) fn note_raster(state: &RasterState) {
     }
     let line = raster_line(state);
     let mut w = RASTER.lock().unwrap_or_else(|e| e.into_inner());
-    w.note(line);
+    w.note(line, state.depth_always);
 }
 
 impl RasterWindow {
-    /// One draw under `line`: the first state is kept, every draw counted, and
-    /// a state unlike the one before it counted as a state of its own.
-    fn note(&mut self, line: String) {
+    /// One draw under `line`, with the depth compare switched to Always or not:
+    /// the first state is kept, every draw counted, a state unlike the one
+    /// before it counted as a state of its own, and the switched ones counted
+    /// apart.
+    fn note(&mut self, line: String, always: bool) {
         self.draws += 1;
+        if always {
+            self.always += 1;
+        }
         if self.last.as_deref() != Some(line.as_str()) {
             self.states += 1;
             self.last = Some(line.clone());
@@ -1042,16 +1055,17 @@ impl RasterWindow {
     }
 }
 
-/// The window's strand-draw state, its draw count and its distinct states,
-/// taking them for the line.
+/// The window's strand-draw state, its draw count, its distinct states and the
+/// draws the depth switch touched, taking them for the line.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn take_raster() -> (String, u64, u64) {
+pub(crate) fn take_raster() -> (String, u64, u64, u64) {
     let mut w = RASTER.lock().unwrap_or_else(|e| e.into_inner());
     let first = w.first.take().unwrap_or_else(|| "-".to_string());
-    let taken = (first, w.draws, w.states);
+    let taken = (first, w.draws, w.states, w.always);
     w.last = None;
     w.draws = 0;
     w.states = 0;
+    w.always = 0;
     taken
 }
 
@@ -1150,7 +1164,7 @@ pub(crate) fn report(frame: u64) {
     let sample = sample_out().unwrap_or_else(|| "-".to_string());
     let snapshot = snapshot_line();
     let strand_snapshot = strand_snapshot_line();
-    let (raster, raster_draws, raster_states) = take_raster();
+    let (raster, raster_draws, raster_states, raster_always) = take_raster();
     if on() {
         WANT.lock().unwrap_or_else(|e| e.into_inner()).want();
         WANT_STRAND.lock().unwrap_or_else(|e| e.into_inner()).want();
@@ -1174,6 +1188,7 @@ pub(crate) fn report(frame: u64) {
         strand_draws = raster_draws,
         strand_states = raster_states,
         strand_state = raster,
+        strand_depth_always = raster_always,
         strand_snapshot = strand_snapshot,
         "hair locks held taken in the bitmap buffer, lanes that gave up waiting for one in the \
          window, passes the fix isolated, what the title asked to be cleared and whether the port \
@@ -1301,6 +1316,7 @@ mod tests {
             depth_write: 0,
             depth_attachment: None,
             depth_writer: None,
+            depth_always: false,
             attached: [103, 0, 0, 0, 0, 0, 0, 0],
             size: (1066, 600),
             sample_mask: None,
@@ -1418,25 +1434,33 @@ mod tests {
         let mut w = RasterWindow::default();
         // The same state three times: three draws, one state.
         for _ in 0..3 {
-            w.note("a".into());
+            w.note("a".into(), false);
         }
         assert_eq!((w.draws, w.states), (3, 1));
         assert_eq!(w.first.as_deref(), Some("a"), "the window keeps the first");
+        assert_eq!(w.always, 0, "no depth switch on these");
         // A second state, then the first again: two changes, three states.
-        w.note("b".into());
-        w.note("a".into());
+        w.note("b".into(), true);
+        w.note("a".into(), false);
         assert_eq!((w.draws, w.states), (5, 3));
+        assert_eq!(w.always, 1, "the one draw the depth switch touched");
         assert_eq!(w.first.as_deref(), Some("a"), "and only the first");
     }
 
     #[test]
     fn a_window_takes_its_state_and_starts_again() {
-        note_raster(&state());
-        let (line, draws, states) = take_raster();
-        let _ = (line, draws, states);
-        let (line, draws, states) = take_raster();
+        // `note_raster` is quiet while the probe is off, which a test cannot
+        // turn on, so the take itself is what is pinned here: a window that
+        // left a state gives it up once, then reads empty.
+        let mut w = RASTER.lock().unwrap_or_else(|e| e.into_inner());
+        w.note(raster_line(&state()), false);
+        drop(w);
+        let (line, draws, states, always) = take_raster();
+        assert_eq!((draws, states, always), (1, 1, 0), "one draw, no depth switch");
+        assert!(line.contains("rt=103/103"), "{line}");
+        let (line, draws, states, always) = take_raster();
         assert_eq!(line, "-", "nothing of this window's own left");
-        assert_eq!((draws, states), (0, 0));
+        assert_eq!((draws, states, always), (0, 0, 0));
     }
 
     #[test]

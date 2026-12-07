@@ -138,6 +138,45 @@ pub(crate) fn draws_hair(hash: &str) -> bool {
     program(hash).is_some_and(|p| p == PIXEL || p == VERTEX)
 }
 
+/// `MTLCompareFunctionAlways`: a depth test every pixel passes.
+pub(crate) const COMPARE_ALWAYS: u64 = 7;
+
+/// `VICTORY_HAIR_DEPTH_ALWAYS=1`, off by default: the strand hair's pixel
+/// program tests depth Always instead of the compare the title's pipeline set,
+/// with the depth write left as the title set it. A depth reject then shows up
+/// as hair that comes back, which is what says whether the missing strands are
+/// lost at the depth test - the draws run with `compare=6` (Metal's
+/// `GreaterEqual`, reversed Z) and the write on, so a stale or half-res depth
+/// attachment would reject them silently.
+///
+/// The test is only the pixel program's: a pipeline whose pixel stage is
+/// another program keeps the title's compare, and so does every compute
+/// pipeline (`depth_always_compare`).
+pub(crate) fn depth_always() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_HAIR_DEPTH_ALWAYS");
+        if on {
+            tracing::info!(
+                "VICTORY_HAIR_DEPTH_ALWAYS=1: a pipeline whose pixel program is \
+                 {PIXEL:016x} (the strand hair's) tests depth Always, with its write as the \
+                 title set it"
+            );
+        }
+        on
+    })
+}
+
+/// The compare a pipeline whose pixel stage is `pixel` is made with: the
+/// title's `compare`, or Always for the strand hair's pixel program while
+/// `VICTORY_HAIR_DEPTH_ALWAYS` is on. `None` when the title's compare stands,
+/// which is every other program, every run without the switch, and a pipeline
+/// the title already made Always.
+pub(crate) fn depth_always_compare(pixel: Option<&str>, compare: u64, always: bool) -> Option<u64> {
+    let strand = pixel.and_then(program) == Some(PIXEL);
+    (always && strand && compare != COMPARE_ALWAYS).then_some(COMPARE_ALWAYS)
+}
+
 /// Whether a program is the pass that turns the strand data into u10.
 pub(crate) fn is_vis(hash: &str) -> bool {
     program(hash) == Some(VIS)
@@ -511,6 +550,28 @@ pub(crate) fn report(frame: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_depth_switch_reaches_the_strand_hair_and_no_other_pipeline() {
+        let hair = format!("{PIXEL:016x}");
+        // On: the strand hair's own pixel program tests Always, and its write
+        // is not this rule's to change.
+        assert_eq!(depth_always_compare(Some(&hair), 6, true), Some(COMPARE_ALWAYS));
+        // Every other program keeps the compare the title set: the vertex
+        // stage of the same draw, another pixel program, and a pipeline with
+        // no pixel stage at all (compute, or a vertex-only draw).
+        for other in [format!("{VERTEX:016x}"), format!("{VIS:016x}"), "5d2c3a1f9e770b14".into()] {
+            assert_eq!(depth_always_compare(Some(&other), 6, true), None, "{other}");
+        }
+        assert_eq!(depth_always_compare(None, 6, true), None, "no pixel stage");
+        // Off: nothing is touched, the strand hair's included.
+        assert_eq!(depth_always_compare(Some(&hair), 6, false), None, "off by default");
+        // A compare the title already made Always is not a change to count.
+        assert_eq!(depth_always_compare(Some(&hair), COMPARE_ALWAYS, true), None);
+        // And the compare it replaces is the one the run printed for these
+        // draws: Metal's GreaterEqual, 6, with the write on.
+        assert_eq!(depth_always_compare(Some(&hair), 6, true), Some(7));
+    }
 
     #[test]
     fn a_short_buffer_is_one_piece_and_a_long_one_covers_head_and_tail() {

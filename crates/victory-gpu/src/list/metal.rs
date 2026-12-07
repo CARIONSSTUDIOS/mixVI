@@ -879,6 +879,7 @@ impl Recording {
             depth_write: p.depth_args.write,
             depth_attachment,
             depth_writer,
+            depth_always: p.depth_always,
             attached,
             size,
             sample_mask: self.sample_mask,

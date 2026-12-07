@@ -1020,6 +1020,9 @@ fn workers() {
         let _ = std::thread::Builder::new().name("victory metal submit".into()).spawn(|| {
             victory_core::thread_qos::mark(victory_core::thread_qos::Role::Frame);
             SUBMIT_THREAD.store(stall_watch::thread(), Ordering::Relaxed);
+            // The one thread that is not the title's: its sites are the
+            // encode, the commit and the detile (`stall_watch::report`).
+            stall_watch::note_worker();
             let Some(m) = super::metal() else { return };
             let recheck = crate::switch::on("VICTORY_METAL_SUBMIT_RECHECK");
             let mut recovered = 0u32;

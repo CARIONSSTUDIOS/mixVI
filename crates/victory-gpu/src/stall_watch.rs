@@ -19,10 +19,21 @@
 //! the lock a stall happened in from one run, with nothing logged anywhere
 //! unless the frame counter has already stopped.
 //!
+//! What "stuck now" cannot say is where a frame's own time goes, which is the
+//! question a build that misses 30 fps has: a thread that spends 8 ms in a site
+//! every frame is never stuck in it. So a [`Mark`] also adds its lifetime to
+//! the counters of its site ([`Counters`]), split by the kind of thread it ran
+//! on (the title's, or the submit worker's), and [`report`] prints the window's
+//! totals every 5 s ([`line`]) under the same `VICTORY_PERF_STATS=1` that
+//! carries `crate::pass_stats`. A site that a thread enters inside another
+//! (`pump` in `execute`) says which one on the line, so nobody adds the rows up
+//! twice. With the switch off a mark costs one load of a `OnceLock` and nothing
+//! else.
+//!
 //! The rules are plain std, so their tests run everywhere.
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -148,6 +159,53 @@ impl Site {
     }
 }
 
+/// The kind of thread a [`Mark`] ran on: the title's own, or the submit
+/// worker's. Most sites are one or the other by construction (`wrap`,
+/// `unwrap` and `execute` on the title, `encode`, `commit` and `detile` on the
+/// worker); the ones they share are the waits, and whose wait it was is the
+/// question a frame that misses its budget turns on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A thread that is not the submit worker: the title's frame thread, or
+    /// one of its workers threading through a wrap or a resolve.
+    Title,
+    /// The submit worker, which encodes and commits the frame's command
+    /// buffers ([`note_worker`]).
+    Worker,
+}
+
+impl Kind {
+    /// How many there are: one per row of the counters.
+    const COUNT: usize = 2;
+
+    /// The kind at `index` in the counters.
+    fn at(index: usize) -> Self {
+        if index == Kind::Worker.index() { Self::Worker } else { Self::Title }
+    }
+
+    /// This kind's row in the counters.
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+thread_local! {
+    /// Whether this thread is the submit worker ([`note_worker`]).
+    static WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Records that the calling thread is the submit worker, the one that encodes
+/// and commits the frame's command buffers: `metal::queue` calls this where it
+/// publishes its thread's id. A thread is one kind for its whole life.
+pub(crate) fn note_worker() {
+    WORKER.with(|worker| worker.set(true));
+}
+
+/// The kind of thread this is.
+fn kind() -> Kind {
+    if WORKER.with(|worker| worker.get()) { Kind::Worker } else { Kind::Title }
+}
+
 /// A lock of ours that a stall can be *in* without any site naming it: a
 /// thread waiting for it sits in another thread's site, so the report says who
 /// holds it and where that thread was when it took it.
@@ -251,10 +309,31 @@ fn current_site() -> Site {
 }
 
 /// Whether `VICTORY_METAL_STALL_DIAGNOSTICS=1`, the switch the stall line and
-/// this module share: neither does anything without it.
+/// this module share, or `VICTORY_PERF_STATS=1`, which asks for the sites'
+/// totals ([`report`]): the marks are kept for either.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_STALL_DIAGNOSTICS"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_STALL_DIAGNOSTICS") || perf())
+}
+
+/// Whether `VICTORY_PERF_STATS=1`, the one switch a timing run sets
+/// (`crate::pass_stats::on` reads it too): the site totals are printed every
+/// 5 s beside the frame summary's other lines.
+fn perf() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_PERF_STATS");
+        if on {
+            tracing::info!(
+                "VICTORY_PERF_STATS=1: every site a thread is marked in is totalled per site and \
+                 per kind of thread, and printed every 5 s as `site time: frames=N \
+                 <site>=<ms a frame>/<marks a frame> covered=<ms of the listed rows>`; `w:` is \
+                 the submit worker's own time and `<` names the site a row ran inside \
+                 (`pump<execute`), whose row already counts it"
+            );
+        }
+        on
+    })
 }
 
 /// The sites one thread entered, outermost first: entering `Site::Pump` inside
@@ -330,8 +409,20 @@ pub(crate) fn enter(site: Site) -> Mark {
     }
     let index = slot();
     let now = Instant::now();
-    if let Some((_, stack)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(index) {
-        stack.enter(site, now);
+    let outer = {
+        let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        match slots.get_mut(index) {
+            Some((_, stack)) => {
+                let outer = stack.current().map_or(Site::Idle, |(site, _)| site);
+                stack.enter(site, now);
+                outer
+            }
+            None => Site::Idle,
+        }
+    };
+    // A site a thread enters inside another: what its row says it is in.
+    if outer != Site::Idle {
+        COUNTERS.nested(site, outer);
     }
     Mark { index: Some(index) }
 }
@@ -344,12 +435,204 @@ pub(crate) struct Mark {
 
 impl Drop for Mark {
     fn drop(&mut self) {
-        if let Some(index) = self.index
-            && let Some((_, stack)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(index)
+        let Some(index) = self.index else { return };
+        let now = Instant::now();
+        let left = {
+            let mut slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            match slots.get_mut(index) {
+                Some((_, stack)) => {
+                    let left =
+                        stack.current().map(|(site, since)| (site, now.saturating_duration_since(since)));
+                    stack.leave();
+                    left
+                }
+                None => None,
+            }
+        };
+        // The mark's whole life, not the time its thread is still in it: what
+        // a frame's own time is made of.
+        if let Some((site, held)) = left
+            && site != Site::Idle
         {
-            stack.leave();
+            COUNTERS.note(site, kind(), held);
         }
     }
+}
+
+/// A window's counters: for each site and each kind of thread the time the
+/// marks in it came to and how many there were, and the site each nested one was
+/// found inside. Atomics rather than a lock, and no allocation: a mark writes
+/// here as it drops, on the frame path.
+struct Counters {
+    nanos: [[AtomicU64; SITES.len()]; Kind::COUNT],
+    marks: [[AtomicU64; SITES.len()]; Kind::COUNT],
+    inside: [AtomicU8; SITES.len()],
+}
+
+impl Counters {
+    /// Nothing counted yet.
+    const fn new() -> Self {
+        Self {
+            nanos: [const { [const { AtomicU64::new(0) }; SITES.len()] }; Kind::COUNT],
+            marks: [const { [const { AtomicU64::new(0) }; SITES.len()] }; Kind::COUNT],
+            inside: [const { AtomicU8::new(0) }; SITES.len()],
+        }
+    }
+
+    /// One mark of `held` at `site` on a thread of `kind`: two atomics.
+    fn note(&self, site: Site, kind: Kind, held: Duration) {
+        let place = usize::from(site.index());
+        self.nanos[kind.index()][place].fetch_add(held.as_nanos() as u64, Ordering::Relaxed);
+        self.marks[kind.index()][place].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `site` was entered while `parent` was running: that one's row is what
+    /// counts its time.
+    fn nested(&self, site: Site, parent: Site) {
+        self.inside[usize::from(site.index())].store(parent.index(), Ordering::Relaxed);
+    }
+
+    /// The window as it stands, and this window over: what the 5 s line reads.
+    fn take(&self) -> Totals {
+        let mut totals = Totals::zeroed();
+        for kind in 0..Kind::COUNT {
+            for site in 0..SITES.len() {
+                totals.nanos[kind][site] = self.nanos[kind][site].swap(0, Ordering::Relaxed);
+                totals.marks[kind][site] = self.marks[kind][site].swap(0, Ordering::Relaxed);
+            }
+        }
+        // Where a site nests is a fact about the code, not about this window:
+        // kept, so a window that ran the site inside nothing still says it.
+        for (place, inside) in totals.inside.iter_mut().enumerate() {
+            *inside = self.inside[place].load(Ordering::Relaxed);
+        }
+        totals
+    }
+}
+
+/// Every mark of the process writes these, one row per site and kind.
+static COUNTERS: Counters = Counters::new();
+
+/// A window's totals, as [`line`] reads them.
+#[derive(Clone, PartialEq, Eq)]
+struct Totals {
+    nanos: [[u64; SITES.len()]; Kind::COUNT],
+    marks: [[u64; SITES.len()]; Kind::COUNT],
+    /// The site at each site's place, as [`Counters::inside`] left it, or
+    /// [`Site::Idle`] where it has not been seen inside one.
+    inside: [u8; SITES.len()],
+}
+
+impl Totals {
+    /// Nothing counted.
+    fn zeroed() -> Self {
+        Self {
+            nanos: [[0; SITES.len()]; Kind::COUNT],
+            marks: [[0; SITES.len()]; Kind::COUNT],
+            inside: [0; SITES.len()],
+        }
+    }
+
+    /// The site `site` ran inside, where one saw it do so.
+    fn parent(&self, site: Site) -> Option<Site> {
+        match Site::at(self.inside[usize::from(site.index())]) {
+            Site::Idle => None,
+            parent => Some(parent),
+        }
+    }
+
+    /// One row per site and kind the window ran, most time first: the marks of
+    /// one site on one kind of thread are one row.
+    fn rows(&self) -> Vec<Row> {
+        let mut rows: Vec<Row> = Vec::new();
+        for counters in 0..Kind::COUNT {
+            let kind = Kind::at(counters);
+            for site in SITES {
+                let place = usize::from(site.index());
+                let marks = self.marks[counters][place];
+                if site == Site::Idle || marks == 0 {
+                    continue;
+                }
+                rows.push(Row {
+                    site,
+                    kind,
+                    nanos: self.nanos[counters][place],
+                    marks,
+                    inside: self.parent(site),
+                });
+            }
+        }
+        rows.sort_by(|a, b| {
+            b.nanos.cmp(&a.nanos).then(b.marks.cmp(&a.marks)).then_with(|| a.label().cmp(&b.label()))
+        });
+        rows
+    }
+}
+
+/// One site's time in a window on one kind of thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Row {
+    site: Site,
+    kind: Kind,
+    nanos: u64,
+    marks: u64,
+    /// The site this one ran inside, whose row already counts it.
+    inside: Option<Site>,
+}
+
+impl Row {
+    /// The row's name on the line: `w:` for the submit worker's own time, and
+    /// `<parent` for a site that ran inside another.
+    fn label(&self) -> String {
+        let mut label = String::new();
+        if self.kind == Kind::Worker {
+            label.push_str("w:");
+        }
+        label.push_str(self.site.name());
+        if let Some(inside) = self.inside {
+            label.push('<');
+            label.push_str(inside.name());
+        }
+        label
+    }
+}
+
+/// Rows the site line lists.
+const TOP: usize = 8;
+
+/// The window's line: what each site cost a frame and how many marks of it a
+/// frame had, most time first, and what the listed rows come to. `frames` is
+/// what the window ran, so every number is per frame. A site nesting in another
+/// keeps its own ms, which is also in that one's: `covered` therefore says where
+/// the listed rows stop, not how much of the frame they account for.
+fn line(totals: &Totals, frames: f64) -> String {
+    let frames = frames.max(1.0);
+    let rows = totals.rows();
+    let listed = rows.len().min(TOP);
+    let covered: u64 = rows.iter().take(listed).map(|row| row.nanos).sum();
+    let per_frame = |nanos: u64| nanos as f64 / 1e6 / frames;
+    let mut line = format!("site time: frames={}", frames.round() as u64);
+    for row in rows.iter().take(listed) {
+        line.push_str(&format!(
+            "  {}={:.2}/{:.2}",
+            row.label(),
+            per_frame(row.nanos),
+            row.marks as f64 / frames
+        ));
+    }
+    line.push_str(&format!("  covered={:.2}", per_frame(covered)));
+    line
+}
+
+/// Prints the window's site line and starts the counters over
+/// (`VICTORY_PERF_STATS`): called from the Metal backend's 5 s frame summary,
+/// beside the per-program GPU time.
+pub(crate) fn report(frames: f64) {
+    if !perf() {
+        return;
+    }
+    let text = line(&COUNTERS.take(), frames);
+    tracing::info!("{text}");
 }
 
 /// Every thread that has been in one site for at least `limit`, longest first,
@@ -385,10 +668,123 @@ fn held_out(current: Option<(Site, Instant)>, now: Instant, limit: Duration) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Lock, SITES, Site, Stack, held_out, hold, holder};
+    use super::{
+        COUNTERS, Counters, Kind, Lock, SITES, Site, Stack, Totals, enter, held_out, hold, holder,
+        line, on,
+    };
     use std::time::{Duration, Instant};
 
     const TWO_SECONDS: Duration = Duration::from_secs(2);
+
+    /// `count` marks at `site` on a `kind` thread, each of them `each` long.
+    fn marks(counters: &Counters, site: Site, kind: Kind, count: u32, each: Duration) {
+        for _ in 0..count {
+            counters.note(site, kind, each);
+        }
+    }
+
+    /// The row of a site on a kind of thread, as `Totals` keeps it.
+    fn cell(totals: &Totals, site: Site, kind: Kind) -> (u64, u64) {
+        let place = usize::from(site.index());
+        (totals.nanos[kind.index()][place], totals.marks[kind.index()][place])
+    }
+
+    #[test]
+    fn a_window_totals_each_site_and_kind_and_then_starts_over() {
+        let counters = Counters::new();
+        marks(&counters, Site::Encode, Kind::Worker, 2, Duration::from_millis(15));
+        marks(&counters, Site::Pump, Kind::Title, 1, Duration::from_millis(5));
+        marks(&counters, Site::Pump, Kind::Worker, 1, Duration::from_millis(3));
+        let window = counters.take();
+        assert_eq!(cell(&window, Site::Encode, Kind::Worker), (30_000_000, 2));
+        assert_eq!(cell(&window, Site::Pump, Kind::Title), (5_000_000, 1));
+        assert_eq!(cell(&window, Site::Pump, Kind::Worker), (3_000_000, 1));
+        assert_eq!(cell(&window, Site::Complete, Kind::Title), (0, 0));
+        // The line has read the window: the next one starts at nothing.
+        let next = counters.take();
+        assert!(next.nanos.iter().all(|kind| kind.iter().all(|&nanos| nanos == 0)));
+        assert!(next.marks.iter().all(|kind| kind.iter().all(|&marks| marks == 0)));
+    }
+
+    #[test]
+    fn the_line_is_ms_and_marks_a_frame_most_time_first() {
+        let counters = Counters::new();
+        counters.nested(Site::Complete, Site::Execute);
+        marks(&counters, Site::Encode, Kind::Worker, 6, Duration::from_millis(5));
+        marks(&counters, Site::Execute, Kind::Title, 3, Duration::from_millis(12));
+        marks(&counters, Site::Complete, Kind::Title, 3, Duration::from_micros(500));
+        assert_eq!(
+            line(&counters.take(), 3.0),
+            "site time: frames=3  execute=12.00/1.00  w:encode=10.00/2.00  \
+             complete<execute=0.50/1.00  covered=22.50"
+        );
+    }
+
+    #[test]
+    fn one_site_on_two_kinds_of_thread_is_two_rows() {
+        let counters = Counters::new();
+        marks(&counters, Site::Pump, Kind::Title, 1, Duration::from_millis(7));
+        marks(&counters, Site::Pump, Kind::Worker, 2, Duration::from_millis(4));
+        assert_eq!(
+            line(&counters.take(), 1.0),
+            "site time: frames=1  w:pump=8.00/2.00  pump=7.00/1.00  covered=15.00"
+        );
+    }
+
+    #[test]
+    fn where_a_site_nests_outlives_the_window_it_was_seen_in() {
+        let counters = Counters::new();
+        counters.nested(Site::Pump, Site::Execute);
+        marks(&counters, Site::Pump, Kind::Title, 1, Duration::from_millis(3));
+        assert!(line(&counters.take(), 1.0).contains("pump<execute=3.00/1.00"));
+        // Where a site nests is a fact about the code: a window that ran no
+        // pump still says the one it runs in.
+        assert_eq!(counters.take().parent(Site::Pump), Some(Site::Execute));
+    }
+
+    #[test]
+    fn only_the_top_eight_rows_are_listed() {
+        let counters = Counters::new();
+        let sites = [
+            Site::Execute,
+            Site::Complete,
+            Site::DrainBitmap,
+            Site::SyncHeaps,
+            Site::UploadViewed,
+            Site::UploadLock,
+            Site::State,
+            Site::Pump,
+            Site::Present,
+            Site::PresentCap,
+        ];
+        for (place, site) in sites.iter().enumerate() {
+            marks(&counters, *site, Kind::Title, 1, Duration::from_millis(10 - place as u64));
+        }
+        let listed = line(&counters.take(), 1.0);
+        // Ten sites, the slowest eight listed, and `covered` is those eight:
+        // 10+9+8+7+6+5+4+3.
+        assert!(listed.ends_with("pump=3.00/1.00  covered=52.00"), "{listed}");
+        assert!(!listed.contains("present"), "{listed}");
+    }
+
+    #[test]
+    fn a_window_with_nothing_is_only_its_cover() {
+        assert_eq!(line(&Totals::zeroed(), 0.0), "site time: frames=1  covered=0.00");
+        assert_eq!(line(&Totals::zeroed(), 150.0), "site time: frames=150  covered=0.00");
+    }
+
+    #[test]
+    fn a_mark_with_the_switch_off_totals_nothing() {
+        // `enter` names no slot without either switch, so nothing reaches the
+        // counters: the whole cost of a mark when off. Skipped in a run that
+        // sets one of them.
+        if on() {
+            return;
+        }
+        drop(enter(Site::Pump));
+        let totals = COUNTERS.take();
+        assert!(totals.marks.iter().all(|kind| kind.iter().all(|&marks| marks == 0)));
+    }
 
     #[test]
     fn a_site_under_the_limit_is_not_reported() {

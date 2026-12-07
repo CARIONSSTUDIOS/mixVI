@@ -1142,6 +1142,10 @@ impl Metal {
             if crate::pass_stats::on() {
                 self.report_pass_stats(frames);
             }
+            // mac: where the window's CPU time went, by the sites each thread
+            // is marked in (`VICTORY_PERF_STATS`): what `stall_watch` totals as
+            // the marks drop, per site and per kind of thread.
+            crate::stall_watch::report(frames);
             // mac: the programs the window's `slots_stood_in_sampled_stuck`
             // is made of (`VICTORY_STANDIN_BY_PROGRAM`): a draw named a slot
             // holding a stand-in and its own make did not repair it, so this

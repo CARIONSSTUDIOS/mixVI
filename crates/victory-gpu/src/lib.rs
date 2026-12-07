@@ -122,6 +122,10 @@ mod exposure_rate;
 // std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod exposure_chain;
+// mac: `VICTORY_METAL_WRITABLE_SUN_MASK`, the storage a packed colour target
+// needs for a shader write; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod packed_color;
 // from Hydra 68ab1499: `VICTORY_GPU_RO_SKIP`; plain std, so its tests run
 // everywhere.
 mod gpu_ro;

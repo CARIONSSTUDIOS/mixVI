@@ -662,6 +662,87 @@ fn widths_text(seeds: &WidthSeeds, objects: Option<&[u8]>, strands: Option<&[u8]
     out
 }
 
+/// One window's strand draws' own counts: what the title asked each draw to
+/// launch. The scalp question this answers is whether a strand draw launches
+/// the strands its object record says exist - the frame line's `strand_state`
+/// `strands=` and [`widths_line`]'s `n=` against this line's `inst=`. A draw
+/// that asks for fewer instances than the record names draws only part of the
+/// hair, whatever the ribbons' width and whatever the records' tails say.
+#[derive(Debug, Default)]
+pub(crate) struct DrawCounts {
+    /// Strand draws the window encoded, record-table ones included.
+    pub(crate) draws: u64,
+    /// The least and the most vertices one of them asked for.
+    pub(crate) verts: Option<(u32, u32)>,
+    /// And the least and the most instances.
+    pub(crate) instances: Option<(u32, u32)>,
+    /// Draws issued from a record table: their arguments are title memory and
+    /// are read on the GPU at submission, so their counts are in neither span
+    /// here - this count is all the line says about them.
+    pub(crate) indirect: u64,
+}
+
+/// The window's strand draws' counts, as [`take_counts`] gives them up.
+static COUNTS: Mutex<DrawCounts> = Mutex::new(DrawCounts {
+    draws: 0,
+    verts: None,
+    instances: None,
+    indirect: 0,
+});
+
+/// mac (`VICTORY_VISHAIR_PROBE`): one strand draw's counts, as the title asked
+/// for them. `indirect` is a draw whose arguments are a record table's.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn note_counts(vertices: u32, instances: u32, indirect: bool) {
+    if !on() {
+        return;
+    }
+    let mut c = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    c.draws += 1;
+    if indirect {
+        c.indirect += 1;
+        return;
+    }
+    let widen = |span: Option<(u32, u32)>, v: u32| match span {
+        Some((low, high)) => Some((low.min(v), high.max(v))),
+        None => Some((v, v)),
+    };
+    let verts = widen(c.verts, vertices);
+    let instances = widen(c.instances, instances);
+    c.verts = verts;
+    c.instances = instances;
+}
+
+/// [`take_counts`]'s reading of a window: `-` when it encoded no strand draw,
+/// else what the least and the most of them asked for.
+pub(crate) fn counts_text(counts: &DrawCounts) -> String {
+    if counts.draws == 0 {
+        return "-".to_string();
+    }
+    let span = |span: Option<(u32, u32)>| match span {
+        Some((low, high)) => format!("{low}..{high}"),
+        None => "-".to_string(),
+    };
+    let indirect = match counts.indirect {
+        0 => String::new(),
+        n => format!(" indirect={n}"),
+    };
+    format!(
+        "draws={} verts={} inst={}{indirect}",
+        counts.draws,
+        span(counts.verts),
+        span(counts.instances),
+    )
+}
+
+/// The window's strand draws' counts for its line, and the next window's.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn take_counts() -> String {
+    let mut c = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    let taken = std::mem::take(&mut *c);
+    counts_text(&taken)
+}
+
 /// One `CS_VisHair` dispatch as the window's line prints it: what the port
 /// launches (`groups` of `group_size`, or, from a record table, the record's
 /// own counts read at encode time) against what the shader's own bytes say the
@@ -1507,6 +1588,9 @@ pub(crate) fn report(frame: u64) {
     // mac: what the strand records and the draws' own constants say the
     // ribbon width is (`widths_line`).
     let strand_widths = widths_line();
+    // mac (`VICTORY_VISHAIR_PROBE`): what the window's strand draws asked to
+    // launch, against what their records say the work is (`take_counts`).
+    let strand_counts = take_counts();
     // mac (`VICTORY_CONSERVATIVE_EMULATE`): the window's draws that were encoded
     // a second time as their triangles' edges, for the pipelines that asked for
     // conservative rasterization (`crate::conservative`).
@@ -1536,6 +1620,7 @@ pub(crate) fn report(frame: u64) {
         strand_state = raster,
         strand_depth_always = raster_always,
         strand_widths,
+        strand_counts,
         cons_emulated,
         strand_snapshot = strand_snapshot,
         "hair locks held taken in the bitmap buffer, lanes that gave up waiting for one in the \
@@ -1999,6 +2084,37 @@ mod tests {
         assert!(copies_strands(true, true), "the vis-hair probe, a hair draw");
         assert!(!copies_strands(false, true), "off: nothing is copied");
         assert!(!copies_strands(true, false), "another draw reads other slots");
+    }
+
+    #[test]
+    fn a_window_s_strand_counts_are_what_its_draws_asked_for() {
+        // The two numbers the scalp question compares: what a draw launches
+        // (`inst=`) against the strands its record names (`strands=`).
+        let mut counts = DrawCounts {
+            draws: 0,
+            verts: None,
+            instances: None,
+            indirect: 0,
+        };
+        assert_eq!(counts_text(&counts), "-", "a window without a strand draw");
+        counts.draws = 3;
+        counts.verts = Some((178, 178));
+        counts.instances = Some((67, 5579));
+        assert_eq!(counts_text(&counts), "draws=3 verts=178..178 inst=67..5579");
+        // A draw issued from a record table has no counts of its own here: it
+        // is counted apart rather than read twice.
+        counts.indirect = 2;
+        let line = counts_text(&counts);
+        assert!(line.ends_with(" indirect=2"), "{line}");
+        let steps_only = DrawCounts {
+            draws: 2,
+            verts: None,
+            instances: None,
+            indirect: 2,
+        };
+        assert_eq!(counts_text(&steps_only), "draws=2 verts=- inst=- indirect=2");
+        let none = DrawCounts::default();
+        assert_eq!(counts_text(&none), "-", "no draw, no counts");
     }
 
     #[test]

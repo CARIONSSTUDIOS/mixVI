@@ -519,12 +519,14 @@ fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     f(state.get_or_insert_with(State::default))
 }
 
-/// One graphics draw's stages, and what it asked for.
-pub(crate) fn note_draw<'a>(stages: impl Iterator<Item = &'a str>, vertices: u64, instances: u64) {
+/// One graphics draw, and what it asked for: `hair` is whether any of its
+/// stages is one of the hair's, the stage scan being the caller's
+/// (`crate::list::metal`'s `hair_draw`, which the vis-hair probe's counts come
+/// from too).
+pub(crate) fn note_draw_hair(hair: bool, vertices: u64, instances: u64) {
     if !on() {
         return;
     }
-    let hair = stages.into_iter().any(draws_hair);
     with_state(|state| state.note_draw(hair, vertices, instances));
 }
 

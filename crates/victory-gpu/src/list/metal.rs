@@ -4822,15 +4822,18 @@ fn table_reach() -> u32 {
     })
 }
 
-/// mac: one graphics draw's counts for the hair probe
-/// (`crate::hair_probe`, `VICTORY_HAIR_PROBE`): whether any of its stages is
-/// one of the hair's, and what it asked for.
+/// mac: one graphics draw's counts for the two strand-hair probes: whether any
+/// of its stages is one of the hair's (`crate::hair_probe`, and the same test
+/// the vis-hair line's `strand_counts` needs), and what it asked for.
 fn hair_draw(p: &crate::pipeline::metal::MetalPipeline, vertices: u32, instances: u32) {
-    crate::hair_probe::note_draw(
-        p.stages.iter().map(|(shader, _)| shader.hash.as_str()),
-        u64::from(vertices),
-        u64::from(instances),
-    );
+    let hair = p.stages.iter().any(|(shader, _)| crate::hair_probe::draws_hair(&shader.hash));
+    // mac (`VICTORY_VISHAIR_PROBE`): the same draws' counts for the frame
+    // line's `strand_counts`, which compares what a draw launches with the
+    // strands its object record says exist (`crate::vishair`).
+    if hair {
+        crate::vishair::note_counts(vertices, instances, false);
+    }
+    crate::hair_probe::note_draw_hair(hair, u64::from(vertices), u64::from(instances));
 }
 
 /// mac: one hair draw issued from a record table (`crate::hair_probe`): the
@@ -4843,6 +4846,9 @@ fn hair_indirect(
     count: Option<u64>,
 ) {
     if p.stages.iter().any(|(shader, _)| crate::hair_probe::draws_hair(&shader.hash)) {
+        // mac (`VICTORY_VISHAIR_PROBE`): counted apart, since these draws'
+        // counts are read on the GPU (`crate::vishair::DrawCounts`).
+        crate::vishair::note_counts(0, 0, true);
         crate::hair_probe::note_records(
             records as *const u8,
             stride,

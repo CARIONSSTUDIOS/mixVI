@@ -18,6 +18,8 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use crate::config::Layout;
+
 // The pad's buttons, by the bit `gameinput` reports them with: the title maps
 // each bit to one of its own pad buttons.
 pub const MENU: u32 = 0x1;
@@ -204,6 +206,15 @@ pub fn rows(layer: Layer) -> Vec<(&'static str, PadInput)> {
     rows
 }
 
+/// The pad inputs the mouse sends in the `pc` layout besides its buttons: its
+/// motion turns the right stick, and no key does.
+const MOUSE_TURNS: [PadInput; 4] = [
+    stick(Axis::RightY, 1),
+    stick(Axis::RightX, -1),
+    stick(Axis::RightY, -1),
+    stick(Axis::RightX, 1),
+];
+
 /// What a key cap says for the row `name`: a mouse button as `LMB`, a letter
 /// as itself. `None` for a name no cap says (a row `[input.keys]` added), so
 /// that icon keeps the title's own picture.
@@ -241,12 +252,25 @@ pub fn cap_name(name: &str) -> Option<&'static str> {
     Some(cap)
 }
 
-/// The key caps `layer` has, one per pad input: the first row of the layer
-/// that names an input wins, as the fold sends both. Empty when the prompts
-/// belong to a pad, which keeps its own pictures.
+/// The key caps `layer` has in the `pc` layout, one per pad input: the first
+/// row of the layer that names an input wins, as the fold sends both, and the
+/// mouse sits on the right stick, which no key turns. Empty when the prompts
+/// belong to a pad, which keeps its own pictures, and in the `console` layout,
+/// whose keys are not these.
 #[must_use]
 pub fn labels(device: Device, layer: Layer) -> Vec<(PadInput, &'static str)> {
-    if device == Device::Pad {
+    labels_in(layout(), device, layer)
+}
+
+/// What the cap of `input` says in `layer`, or `None` where the layer has no
+/// key for it or the prompts belong to a pad: that icon keeps its picture.
+#[must_use]
+pub fn label(device: Device, layer: Layer, input: PadInput) -> Option<&'static str> {
+    label_in(layout(), device, layer, input)
+}
+
+fn labels_in(layout: Layout, device: Device, layer: Layer) -> Vec<(PadInput, &'static str)> {
+    if device == Device::Pad || layout == Layout::Console {
         return Vec::new();
     }
     let mut found: Vec<(PadInput, &'static str)> = Vec::new();
@@ -258,23 +282,36 @@ pub fn labels(device: Device, layer: Layer) -> Vec<(PadInput, &'static str)> {
             found.push((input, cap));
         }
     }
+    for input in MOUSE_TURNS {
+        if !found.iter().any(|&(seen, _)| seen == input) {
+            found.push((input, "Mouse"));
+        }
+    }
     found
 }
 
-/// What the cap of `input` says in `layer`, or `None` where the layer has no
-/// key for it or the prompts belong to a pad: that icon keeps its picture.
-#[must_use]
-pub fn label(device: Device, layer: Layer, input: PadInput) -> Option<&'static str> {
-    labels(device, layer)
+fn label_in(layout: Layout, device: Device, layer: Layer, input: PadInput) -> Option<&'static str> {
+    labels_in(layout, device, layer)
         .into_iter()
         .find(|&(seen, _)| seen == input)
         .map(|(_, cap)| cap)
 }
 
+/// The layout in force, written by `gameinput` from `[input] layout`.
+static LAYOUT: AtomicU8 = AtomicU8::new(0);
 /// The layer in force, written by `gameinput` where it flips.
 static LAYER: AtomicU8 = AtomicU8::new(0);
 /// The device the prompts belong to, written by `gameinput` where it sees one.
 static DEVICE: AtomicU8 = AtomicU8::new(0);
+
+/// The layout in force: `pc` unless `gameinput` was handed the `console` one.
+#[must_use]
+pub fn layout() -> Layout {
+    match LAYOUT.load(Ordering::Relaxed) {
+        1 => Layout::Console,
+        _ => Layout::Pc,
+    }
+}
 
 /// The layer in force, for a redraw that cannot take `gameinput`'s lock.
 #[must_use]
@@ -292,6 +329,11 @@ pub fn device() -> Device {
         1 => Device::Pad,
         _ => Device::Keys,
     }
+}
+
+/// Records the layout in force.
+pub fn set_layout(layout: Layout) {
+    LAYOUT.store(u8::from(layout == Layout::Console), Ordering::Relaxed);
 }
 
 /// Records the layer in force.
@@ -410,12 +452,56 @@ mod tests {
 
     #[test]
     fn a_layer_that_has_no_key_for_an_input_leaves_its_picture_alone() {
-        // The console layout's right stick (I J K L) is not the pc layer's.
+        // A button no row sends; and in the console layout, whose keys (I J K
+        // L on the right stick) are not the pc layer's at all.
+        assert_eq!(label(Device::Keys, Layer::OnFoot, button(0x4000)), None);
         assert_eq!(
-            label(Device::Keys, Layer::OnFoot, stick(super::Axis::RightY, 1)),
+            super::labels_in(
+                crate::config::Layout::Console,
+                Device::Keys,
+                Layer::OnFoot
+            ),
+            []
+        );
+        assert_eq!(
+            super::label_in(
+                crate::config::Layout::Console,
+                Device::Keys,
+                Layer::OnFoot,
+                button(A)
+            ),
             None
         );
-        assert_eq!(label(Device::Keys, Layer::OnFoot, button(0x4000)), None);
+    }
+
+    /// No key turns the right stick: the mouse does, so its caps say `Mouse` in
+    /// both layers, and the pad's own stick icons stop saying anything.
+    #[test]
+    fn the_mouse_turns_the_right_stick() {
+        for layer in [Layer::OnFoot, Layer::Driving] {
+            for input in [
+                stick(super::Axis::RightY, 1),
+                stick(super::Axis::RightY, -1),
+                stick(super::Axis::RightX, -1),
+                stick(super::Axis::RightX, 1),
+            ] {
+                assert_eq!(
+                    super::label_in(crate::config::Layout::Pc, Device::Keys, layer, input),
+                    Some("Mouse"),
+                    "{layer:?} {input:?}"
+                );
+            }
+            // The click is a key, so it says that key.
+            assert_eq!(
+                super::label_in(
+                    crate::config::Layout::Pc,
+                    Device::Keys,
+                    layer,
+                    button(super::RIGHT_STICK)
+                ),
+                Some("C")
+            );
+        }
     }
 
     #[test]

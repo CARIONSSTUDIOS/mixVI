@@ -104,6 +104,9 @@ pub fn use_input(input: &VictoryInput) {
         input.mouse == victory_core::config::Mouse::Cursor,
         Ordering::Relaxed,
     );
+    // The prompts' key caps are the pc layout's; the console one keeps the
+    // title's own pictures.
+    victory_core::input::set_layout(input.layout);
     let _ = SETTINGS.set(input.clone());
 }
 

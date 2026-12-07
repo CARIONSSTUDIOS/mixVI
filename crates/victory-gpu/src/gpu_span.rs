@@ -15,10 +15,15 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Intervals the ring holds between two drains: at ~10 command buffers a
-/// frame and a report every 5 s, a few hundred at most, and a drain that
-/// finds it full loses the oldest ones instead ([`Span::lost`]).
-pub(crate) const SLOTS: usize = 2048;
+/// Intervals the ring holds between two drains. A drain runs once per 5 s
+/// report ([`crate::metal`]'s `REPORT`), and a window holds one interval per
+/// command buffer committed in it: at the 30 fps cap and
+/// `VICTORY_METAL_EARLY_COMMIT`'s ~52 buffers a frame that is ~7,800 — the
+/// ring used to hold 2,048, so a drain kept the last quarter of a window and
+/// `gpu_busy_ms` read 10 ms a frame where the buffers' own sum said 32.4.
+/// This holds such a window eight times over. A drain that still finds it
+/// full loses the oldest ones ([`Span::lost`]) and says so in the report.
+pub(crate) const SLOTS: usize = 65_536;
 
 /// The count of intervals recorded so far (the library publishes it after
 /// the pair it names).
@@ -147,17 +152,51 @@ mod tests {
         assert_eq!(merged(&[(70, 80), (10, 20), (60, 70), (0, 5)]), (35, 3));
     }
 
+    /// [`HEAD`], [`READ`] and [`RING`] are the process's, not a test's: one
+    /// test at a time, and it starts from an empty ring.
+    fn ring() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain();
+        guard
+    }
+
+    /// What the library does: write the pair, then publish the count.
+    fn record(start: u64, end: u64) {
+        let index = HEAD.load(Ordering::Relaxed) + 1;
+        let at = (index - 1) % SLOTS as u64;
+        let at = at as usize * 2;
+        RING[at].store(start, Ordering::Relaxed);
+        RING[at + 1].store(end, Ordering::Relaxed);
+        HEAD.store(index, Ordering::Release);
+    }
+
+    #[test]
+    fn a_window_of_command_buffers_fits_the_ring() {
+        let _ring = ring();
+        // The old ring's size: 5 s of ~52 command buffers a frame at the
+        // 30 fps cap (some 7,800 intervals) overflows it.
+        const OLD_SLOTS: usize = 2048;
+        const WINDOW: u64 = 7_800;
+        // One command buffer's GPU time, and the gap to the next: back to
+        // back, so the window is one merged interval.
+        const EACH: u64 = 100_000;
+        assert!(WINDOW as usize > OLD_SLOTS);
+        for i in 0..WINDOW {
+            record(i * EACH, (i + 1) * EACH);
+        }
+        let span = drain();
+        // Nothing of the window is lost, so `gpu_busy_ms` is the window's
+        // whole GPU time rather than the last `OLD_SLOTS` intervals' share.
+        assert_eq!(span.lost, 0);
+        assert_eq!(span.spans, 1);
+        assert_eq!(span.busy_ns, WINDOW * EACH);
+        assert_eq!(span.longest_ns, EACH);
+    }
+
     #[test]
     fn the_ring_is_drained_and_merged() {
-        // What the library does: write the pair, then publish the count.
-        fn record(start: u64, end: u64) {
-            let index = HEAD.load(Ordering::Relaxed) + 1;
-            let at = (index - 1) % SLOTS as u64;
-            let at = at as usize * 2;
-            RING[at].store(start, Ordering::Relaxed);
-            RING[at + 1].store(end, Ordering::Relaxed);
-            HEAD.store(index, Ordering::Release);
-        }
+        let _ring = ring();
         record(1_000, 2_000);
         record(1_500, 3_000);
         record(5_000, 6_000);

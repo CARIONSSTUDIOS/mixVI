@@ -468,7 +468,14 @@ struct State {
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner())
+    let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    // The stall report names whoever holds this, and the site they took it in:
+    // a thread waiting for the allocator is in another thread's site, so no
+    // site line can name its holder (`VICTORY_METAL_STALL_DIAGNOSTICS=1`). It
+    // is held across the hand-backs a title thread wraps and unwraps, so this
+    // is where a frame waiting for `BUILDING` says who holds it.
+    let _held = crate::stall_watch::hold(crate::stall_watch::Lock::LarpPager);
+    g
 }
 
 impl State {

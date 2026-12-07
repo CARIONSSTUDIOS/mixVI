@@ -366,8 +366,8 @@ fn trace_stalls() {
         // thread that stays stuck does not fill the log.
         let mut named: Vec<(u32, &'static str)> = Vec::new();
         let mut said_nothing_of_ours = false;
-        // Whether the holder of a lock of ours was already named this stall.
-        let mut said_held = false;
+        // Whether each lock of ours has had its holder named this stall.
+        let mut said_held = [false; crate::stall_watch::Lock::COUNT];
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let frame = crate::frame::current();
@@ -377,7 +377,7 @@ fn trace_stalls() {
                 reported = false;
                 named.clear();
                 said_nothing_of_ours = false;
-                said_held = false;
+                said_held = [false; crate::stall_watch::Lock::COUNT];
             }
             if frame == 0 || last_progress.elapsed() < crate::stall_watch::LIMIT {
                 continue;
@@ -395,22 +395,24 @@ fn trace_stalls() {
                     "a thread has been in this site since before the frame counter stopped"
                 );
             }
-            // Who holds a lock of ours, said once: a thread waiting for one of
-            // them waits inside the holder's site, so the lines above cannot
-            // name it. The site on the line is the one the holder was in when
-            // it took the lock, which is where it still is.
-            if !said_held
-                && let Some((thread, site, held)) = crate::stall_watch::holder(crate::stall_watch::Lock::LarpState)
-            {
-                said_held = true;
-                tracing::warn!(
-                    frame,
-                    thread,
-                    site,
-                    lock = crate::stall_watch::Lock::LarpState.name(),
-                    held_ms = held.as_millis() as u64,
-                    "a lock of ours has been held since before the frame counter stopped"
-                );
+            // Who holds a lock of ours, said once each: a thread waiting for
+            // one of them waits inside the holder's site, so the lines above
+            // cannot name it. The site on the line is the one the holder was in
+            // when it took the lock, which is where it still is.
+            for lock in crate::stall_watch::Lock::ALL {
+                let row = lock as usize;
+                if std::mem::replace(&mut said_held[row], true)
+                    && let Some((thread, site, held)) = crate::stall_watch::holder(lock)
+                {
+                    tracing::warn!(
+                        frame,
+                        thread,
+                        site,
+                        lock = lock.name(),
+                        held_ms = held.as_millis() as u64,
+                        "a lock of ours has been held since before the frame counter stopped"
+                    );
+                }
             }
             // Said only once a phase has had long enough to be over the limit
             // and still be running, so that it cannot contradict a site named

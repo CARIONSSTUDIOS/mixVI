@@ -159,18 +159,30 @@ pub(crate) enum Lock {
     /// recording thread that waits for it holds `memory::BUILDING` for read,
     /// which is the cycle `c6-a` froze in.
     LarpState,
+    /// larp's allocator of streamed memory (`larp_pager::STATE`, and the
+    /// pending pages beside it). It is held while the allocator hands pages
+    /// back to the title, which wraps and unwraps them and so takes
+    /// `memory::BUILDING` for write; the drain's 5 s line takes it, which is
+    /// how the cycle `c7-a` froze in met the one above.
+    LarpPager,
 }
 
 impl Lock {
+    /// How many there are: one per row of the tables below, and one per lock
+    /// in [`Lock::ALL`] (which does not compile if the two part).
+    pub(crate) const COUNT: usize = 2;
+
+    /// Every lock, for a report that names the holder of each.
+    pub(crate) const ALL: [Self; Self::COUNT] = [Self::LarpState, Self::LarpPager];
+
     /// The name the stall line prints.
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::LarpState => "larp_state",
+            Self::LarpPager => "larp_pager",
         }
     }
 
-    /// How many there are: one per row of the tables below.
-    const COUNT: usize = 1;
 }
 
 /// Who holds each [`Lock`], 0 for nobody, the site that thread was in when it
@@ -437,6 +449,21 @@ mod tests {
             assert_eq!(Site::at(place as u8), site);
         }
         assert_eq!(Site::at(u8::MAX), Site::Idle);
+    }
+
+    #[test]
+    fn every_lock_has_its_own_name_and_its_own_row() {
+        // `hold` keeps a lock's owner at the lock's place in the tables, so the
+        // places and the locks have to be one to one.
+        for (row, &lock) in Lock::ALL.iter().enumerate() {
+            assert_eq!(lock as usize, row);
+        }
+        let mut names: Vec<&str> = Lock::ALL.iter().map(|lock| lock.name()).collect();
+        let count = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), count);
+        assert_eq!(Lock::COUNT, Lock::ALL.len());
     }
 
     #[test]

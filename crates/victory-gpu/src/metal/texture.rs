@@ -921,6 +921,7 @@ pub(crate) fn add_grave_bytes(bytes: u64) {
 
 pub(crate) fn sub_grave_bytes(bytes: u64) {
     let _ = GRAVE_COPY_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| Some(c.saturating_sub(bytes)));
+    room_opened();
 }
 
 pub(crate) fn grave_copy_bytes() -> u64 {
@@ -966,6 +967,144 @@ const REFUSED_FRAMES: u64 = 2;
 /// heap scan moves on to the rest of the heap instead of stalling on one slot.
 const REFUSED_COOLOFF: u64 = 30;
 static REFUSED_KEYS: Mutex<Option<HashMap<TexKey, u64>>> = Mutex::new(None);
+/// Copies given back to the copy budget since the run started: the one thing a
+/// miss that made nothing rested on that can lift its refusal, and the token
+/// [`crate::tex_neg`] answers by (`resolve_neg`).
+static ROOM: AtomicU64 = AtomicU64::new(0);
+/// Answers kept for misses that made nothing, and the asks that used them
+/// (`crate::tex_neg`, `resolve_neg` on the frame line).
+static NEG: Mutex<Option<crate::tex_neg::Neg<(TexKey, u64, u64)>>> = Mutex::new(None);
+/// Whether [`NEG`] has nothing in it: a miss pays one load, not a lock, until
+/// the first make brings nothing.
+static NEG_EMPTY: AtomicBool = AtomicBool::new(true);
+/// Misses that asked the kept answers, the ones it answered, and the lookups
+/// that went on to make at all (`resolve_miss`, the count the site's ms are
+/// read against).
+static NEG_ASKED: AtomicU64 = AtomicU64::new(0);
+static NEG_ANSWERED: AtomicU64 = AtomicU64::new(0);
+static MISSES: AtomicU64 = AtomicU64::new(0);
+/// Records answered without a key, a lock or a make because their descriptor
+/// names no texture at all (`resolve_null`).
+static NULL_FAST: AtomicU64 = AtomicU64::new(0);
+/// Keys the kept answers are held for, past which the lapsed ones go.
+const NEG_CAP: usize = 4096;
+/// Frames one is kept for when nothing it rested on moves: what no token of
+/// ours names (a device allocation that failed under pressure) is asked again
+/// after this, and one second at 30 fps is the `REFUSED_COOLOFF` beside it.
+const NEG_FRAMES: u64 = 30;
+
+/// [`ROOM`], moved: bytes a copy's departure gives back to the budget, which
+/// is what can lift a refusal.
+fn room_opened() {
+    ROOM.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A cheap fingerprint of a key: the bucket its kept answer sits in
+/// ([`crate::tex_neg`] compares the key itself, so two keys in one bucket cost
+/// a slot, not an answer). Cheap on purpose — the copy cache hashes the same
+/// key with the map's own hasher, and a second one of those would cost more
+/// than the lock and the make the answer saves.
+fn tex_fingerprint(key: &TexKey) -> u64 {
+    const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h = key.address;
+    for word in [
+        u64::from(key.dimension),
+        key.width,
+        u64::from(key.height),
+        u64::from(key.depth_or_array),
+        u64::from(key.mips),
+        u64::from(key.samples),
+        u64::from(key.swizzle),
+        key.element.0,
+        key.element.1,
+        u64::from(key.depth),
+        key.class,
+        key.epoch,
+    ] {
+        h = (h.rotate_left(5) ^ word).wrapping_mul(MIX);
+    }
+    h
+}
+
+/// Whether a miss that brought nothing keeps its answer (`VICTORY_METAL_TEX_NEG`,
+/// on unless it reads `0`). Off is the path before it — every ask takes the
+/// write lock and makes again — which is what a run compares against.
+fn tex_neg_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on_unless_off("VICTORY_METAL_TEX_NEG");
+        if !on {
+            tracing::info!("VICTORY_METAL_TEX_NEG=0: a miss that brought nothing is not remembered");
+        }
+        on
+    })
+}
+
+/// What the miss for `key` answered last time, if nothing it rested on has
+/// moved: `Some(refused)` is "answer it the same way, without the lock or the
+/// make".
+fn neg_answered(key: (TexKey, u64, u64)) -> Option<bool> {
+    if NEG_EMPTY.load(Ordering::Relaxed) || !tex_neg_on() {
+        return None;
+    }
+    let token = crate::tex_neg::Token { room: ROOM.load(Ordering::Relaxed) };
+    let now = crate::frame::current();
+    let answers = NEG.lock().unwrap_or_else(|e| e.into_inner());
+    let answered = answers
+        .as_ref()
+        .and_then(|answers| answers.answered(key, tex_fingerprint(&key.0), token, now));
+    if answered.is_some() {
+        NEG_ANSWERED.fetch_add(1, Ordering::Relaxed);
+    }
+    answered
+}
+
+/// The make for `key` brought nothing, `refused` if it was the copy budget that
+/// stopped it: keep that answer for as long as it holds.
+fn neg_brought_nothing(key: (TexKey, u64, u64), refused: bool) {
+    if !tex_neg_on() {
+        return;
+    }
+    let token = crate::tex_neg::Token { room: ROOM.load(Ordering::Relaxed) };
+    let now = crate::frame::current();
+    NEG_ASKED.fetch_add(1, Ordering::Relaxed);
+    let mut answers = NEG.lock().unwrap_or_else(|e| e.into_inner());
+    answers
+        .get_or_insert_with(|| crate::tex_neg::Neg::new(NEG_CAP))
+        .brought_nothing(key, tex_fingerprint(&key.0), token, refused, now, NEG_FRAMES);
+    NEG_EMPTY.store(false, Ordering::Relaxed);
+}
+
+/// A make for `key` worked: the answer kept for it is not one any more.
+fn neg_answer_stood(key: (TexKey, u64, u64)) {
+    if NEG_EMPTY.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut answers = NEG.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(answers) = answers.as_mut() {
+        answers.answer_stood(key, tex_fingerprint(&key.0));
+    }
+}
+
+/// What the kept answers did since the last call: `answered/asked` (a miss
+/// answered without the write lock and the make, of the misses that made
+/// nothing) and how many keys they hold, for the frame line's `resolve_neg`,
+/// and the lookups that went on to make at all (`resolve_miss`).
+pub(crate) fn neg_counts() -> (u64, u64, usize, u64) {
+    let held = NEG.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |a| a.len());
+    (
+        NEG_ANSWERED.swap(0, Ordering::Relaxed),
+        NEG_ASKED.swap(0, Ordering::Relaxed),
+        held,
+        MISSES.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// Records answered without a key, a lock or a make since the last call
+/// (`resolve_null`): their descriptor names no texture at all.
+pub(crate) fn take_null_fast() -> u64 {
+    NULL_FAST.swap(0, Ordering::Relaxed)
+}
 /// Low-detail copies made, and low-detail copies upgraded to the whole chain.
 static LOW_MADE: AtomicU64 = AtomicU64::new(0);
 static LOW_UPGRADED: AtomicU64 = AtomicU64::new(0);
@@ -1441,10 +1580,26 @@ fn note_refused(mips: u32, desc: &ResourceDesc, full_bytes: u64, hold: bool) {
     }
 }
 
+/// A refusal answered from the kept answer (`crate::tex_neg`): no make ran, so
+/// nothing has noted the room it needed. Counted as the refusal it is, and the
+/// sweep that frees room is asked for — a key answered "no" without ever asking
+/// for room would never be made (`cull` reads these flags).
+fn note_refused_again(spec: bool) {
+    REFUSED.fetch_add(1, Ordering::Relaxed);
+    if spec {
+        REFUSED_SPARE.fetch_add(1, Ordering::Relaxed);
+        PRESSURE_SPARE.store(true, Ordering::Release);
+    } else {
+        REFUSED_NEEDED.fetch_add(1, Ordering::Relaxed);
+        PRESSURE_NEEDED.store(true, Ordering::Release);
+    }
+}
+
 /// Gives back the bytes of a sampled copy leaving [`TEXTURES`].
 fn unreserve(t: &MetalTexture) {
     if !t.target {
         let _ = COPY_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| Some(c.saturating_sub(t.est_bytes)));
+        room_opened();
     }
 }
 
@@ -2709,71 +2864,33 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         return shown;
     }
     crate::texcache_stats::lookup();
-    let exact_key = tex_key(memory, desc, false)?;
+    // mac: a record whose descriptor names no texture key at all (a buffer's
+    // dimension, an element size Metal does not know) is answered here, before
+    // any lock and without a make (`resolve_null`). A null *descriptor* never
+    // reaches this function: `texture()` returns at `resource::texture_memory`
+    // for it, and the slot records `StandIn::MakeNull` without a lookup.
+    let Some(exact_key) = tex_key(memory, desc, false) else {
+        NULL_FAST.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
     let target_key = tex_key(memory, desc, true)?;
     let raw_swizzle = desc_swizzle(desc);
     let needed = usage_for(desc);
-    // Read-only fast path: parallel heap-sync threads avoid serializing on TEXTURES.
-    {
-        let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(m) = map.as_ref()
-            && let Some(t) = m
-                .get(&exact_key)
-                .or_else(|| (exact_key != target_key).then(|| m.get(&target_key).filter(|t| t.target)).flatten())
-            && needed & !t.usage == 0
-        {
-            if is_target_desc {
-                t.gpu_written.store(true, Ordering::Relaxed);
-            }
-            if refused_sampled(
-                is_target_desc,
-                crate::sampled_off::Kind::of_target(t.target),
-                t,
-            ) {
-                return None;
-            }
-            note_view_shows_target(desc, t);
-            note_target_deduped(t, raw_swizzle);
-            note_used(t);
-            return Some(t.clone());
-        }
-    }
     let key = if is_target_desc { target_key } else { exact_key };
-    let spec = SPECULATIVE.with(|c| c.get());
-    if spec && is_speculative_cooled(&key) {
-        WAS_REFUSED.with(|c| c.set(true));
-        return None;
-    }
-    let console_size = if is_target_desc { target_console_size(desc) } else { 0 };
-    // Phase 1: check map, upgrade matching non-target copy, and evict any
-    // overlapping placed targets BEFORE allocating so their heap pages can be
-    // marked aliasable (`makeAliasable`) and immediately reused by the new target.
-    let mut alias_pool = false;
-    let mut aliased_evicted: Vec<Arc<MetalTexture>> = Vec::new();
-    let mut stale_evicted: Vec<Arc<MetalTexture>> = Vec::new();
+    // Read-only fast path: parallel heap-sync threads avoid serializing on TEXTURES.
+    // mac: the usage a copy under this key already has, which a make widens to
+    // (`more`), is read here as well, so the miss path needs no lock of its own
+    // to learn it. It is the copy just read when this key is the exact one,
+    // which it is for both kinds of descriptor (a target's two keys are one).
     let mut more = 0u64;
     {
-        let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
-        let map = map.get_or_insert_with(HashMap::new);
-        if !is_target_desc
-            && exact_key != target_key
-            && let Some(t) = map.get(&target_key).filter(|t| t.target)
-            && needed & !t.usage == 0
-        {
-            if refused_sampled(
-                is_target_desc,
-                crate::sampled_off::Kind::of_target(t.target),
-                t,
-            ) {
-                return None;
-            }
-            note_view_shows_target(desc, t);
-            note_target_deduped(t, raw_swizzle);
-            note_used(t);
-            return Some(t.clone());
-        }
-        if let Some(t) = map.get(&key) {
-            if needed & !t.usage == 0 {
+        let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = map.as_ref() {
+            let direct = m.get(&exact_key);
+            if let Some(t) = direct
+                .or_else(|| (exact_key != target_key).then(|| m.get(&target_key).filter(|t| t.target)).flatten())
+                && needed & !t.usage == 0
+            {
                 if is_target_desc {
                     t.gpu_written.store(true, Ordering::Relaxed);
                 }
@@ -2789,8 +2906,31 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
                 note_used(t);
                 return Some(t.clone());
             }
-            more = t.usage;
+            more = direct.map_or(0, |t| t.usage);
         }
+    }
+    let spec = SPECULATIVE.with(|c| c.get());
+    if spec && is_speculative_cooled(&key) {
+        WAS_REFUSED.with(|c| c.set(true));
+        return None;
+    }
+    let console_size = if is_target_desc { target_console_size(desc) } else { 0 };
+    // Phase 1: evict any overlapping placed targets BEFORE allocating so their
+    // heap pages can be marked aliasable (`makeAliasable`) and immediately
+    // reused by the new target, and retire the copies of an owner this memory
+    // has left (`VICTORY_TEX_EPOCH`).
+    //
+    // mac: nothing else here changes the map, so a miss with neither of those
+    // to do takes no write lock of its own any more — the lock a miss takes is
+    // the insert's, in phase 2, which re-checks for a copy another thread made
+    // meanwhile.
+    let mut alias_pool = false;
+    let mut aliased_evicted: Vec<Arc<MetalTexture>> = Vec::new();
+    let mut stale_evicted: Vec<Arc<MetalTexture>> = Vec::new();
+    let alias_evicts = is_target_desc && !is_speculative() && rt_alias_on() && console_size > 0;
+    if crate::tex_epoch::on() || alias_evicts {
+        let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        let map = map.get_or_insert_with(HashMap::new);
         // mac (`VICTORY_TEX_EPOCH`): the textures made for the owner this
         // memory had before it changed hands are not this lookup's, and this
         // miss is where they retire.
@@ -2799,7 +2939,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             stale_evicted = evicted;
             crate::tex_epoch::note_refused(refused);
         }
-        if is_target_desc && !is_speculative() && rt_alias_on() && console_size > 0 {
+        if alias_evicts {
             let overlap_keys = take_overlapping_target_keys(memory, console_size, key);
             if !overlap_keys.is_empty() {
                 alias_pool = true;
@@ -2838,17 +2978,75 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         }
     }
 
+    // mac: a miss that brought nothing the same way last time — a format Metal
+    // cannot make, a copy refused at the budget — costs a hit instead of a
+    // make (`crate::tex_neg`). It is asked here, after phase 1, so the copies
+    // of an owner this memory has left (`VICTORY_TEX_EPOCH`) and a placed
+    // target's space still go the frame they would have. The key carries the
+    // address, the shape, the class and the owner of the memory, and the usage
+    // the make was asked for; the token carries what the make asked that no key
+    // holds.
+    if let Some(refused) = neg_answered((key, needed, more)) {
+        // The slot the caller keeps is the one the last make left it: a
+        // refusal is `StandIn::Refused` (deferred, and asked again), anything
+        // else `MakeFailed`, and `WAS_REFUSED` is how the caller tells them
+        // apart.
+        if refused {
+            WAS_REFUSED.with(|c| c.set(true));
+            // The make that would have noted it did not run, and the sweep
+            // that frees the room a refusal waits for is asked for here.
+            note_refused_again(spec);
+            if spec && !waiting_after_refusal() {
+                cool_speculative(key);
+            }
+        }
+        return None;
+    }
+
     // Phase 2: allocate and insert (re-checking under write lock in case a
     // concurrent thread created the same key while we stripped aliased targets).
     let mut replaced: Vec<Arc<MetalTexture>> = Vec::new();
     let t = {
         let mut guard = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
         let map = guard.get_or_insert_with(HashMap::new);
+        // mac: a copy another thread made while this miss was being decided —
+        // or, for a sampled view, the texture of the target it is a view of —
+        // answers the miss here, with the same checks and notes phase 1 made
+        // while it held a lock of its own.
+        if !is_target_desc
+            && exact_key != target_key
+            && let Some(t) = map.get(&target_key).filter(|t| t.target)
+            && needed & !t.usage == 0
+        {
+            if refused_sampled(
+                is_target_desc,
+                crate::sampled_off::Kind::of_target(t.target),
+                t,
+            ) {
+                return None;
+            }
+            note_view_shows_target(desc, t);
+            note_target_deduped(t, raw_swizzle);
+            note_used(t);
+            return Some(t.clone());
+        }
         if let Some(t) = map.get(&key) {
             if needed & !t.usage == 0 {
                 if is_target_desc {
                     t.gpu_written.store(true, Ordering::Relaxed);
                 }
+                // mac: a sampled view of a texture `VICTORY_SAMPLED_OFF` does
+                // not serve is refused here as it is in the read-only fast
+                // path: this is the answer a copy another thread made gives
+                // this thread too, so it takes the same checks.
+                if refused_sampled(
+                    is_target_desc,
+                    crate::sampled_off::Kind::of_target(t.target),
+                    t,
+                ) {
+                    return None;
+                }
+                note_view_shows_target(desc, t);
                 note_target_deduped(t, raw_swizzle);
                 note_used(t);
                 return Some(t.clone());
@@ -2883,11 +3081,21 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             }
         }
         crate::texcache_stats::miss();
+        MISSES.fetch_add(1, Ordering::Relaxed);
         let Some(made) = make(memory, desc, more, alias_pool) else {
             drop(guard);
-            if spec && !waiting_after_refusal() && WAS_REFUSED.with(|c| c.get()) {
+            // mac: `WAS_REFUSED` is the thread's and is sticky, so the answer
+            // kept below is what this call leaves the caller reading: the
+            // slot it keeps is `StandIn::Refused` for a `true` here and
+            // `MakeFailed` for a `false`, and replaying it has to leave the
+            // same one.
+            let refused = WAS_REFUSED.with(|c| c.get());
+            if spec && !waiting_after_refusal() && refused {
                 cool_speculative(key);
             }
+            // mac: the answer, with what it rested on, is kept so the same
+            // miss next frame costs a hit (`crate::tex_neg`).
+            neg_brought_nothing((key, needed, more), refused);
             return None;
         };
         crate::texcache_stats::made(made.est_bytes);
@@ -2897,6 +3105,9 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         let t = Arc::new(made);
         gputrace::ev(&t, "created", format_args!("by a lookup, view_mip={:?} speculative={spec}", viewedmips::first_for_make().1));
         let inserted_old = map.insert(key, t.clone());
+        // mac: a make that worked takes the old no away — the copy can leave
+        // the cache again later, and a miss then is a miss.
+        neg_answer_stood((key, needed, more));
         if let Some(old) = inserted_old {
             gputrace::ev(&old, "replaced", format_args!("by a lookup that needs more usage, new obj={:#x}", t.handle));
             unreserve(&old);
@@ -3440,6 +3651,7 @@ fn make_with_mip_policy(
     let Some((made, bytes)) = made else {
         if !target {
             let _ = COPY_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| Some(c.saturating_sub(est_bytes)));
+            room_opened();
         }
         return None;
     };

@@ -207,6 +207,74 @@ struct Motion {
     buttons: Vec<KeyState>,
 }
 
+/// A few pixels of mouse movement are a real input, a smaller jitter is not.
+const MOVED: f32 = 3.0;
+
+/// The device that last sent a real input. What it decides is which prompts
+/// the screen shows: pick up the pad and they are pad buttons again, touch the
+/// mouse and they are keys (`docs/plans/keyboard-mouse.md`, "Last used device
+/// wins"). This replaces the `when_pad` setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Active {
+    /// Nothing has been touched yet.
+    #[default]
+    Nothing,
+    /// The keyboard or the mouse.
+    Keys,
+    /// A real pad.
+    Pad,
+}
+
+impl Active {
+    /// What phase 2's key pictures are for; `None` before a first input.
+    fn name(self) -> Option<&'static str> {
+        match self {
+            Active::Nothing => None,
+            Active::Keys => Some("keyboard and mouse"),
+            Active::Pad => Some("pad"),
+        }
+    }
+
+    /// One poll: whether the keys or the mouse saw a real input, and whether a
+    /// pad did. `Some(device)` when the device in use changed.
+    fn step(&mut self, keys: bool, pad: bool) -> Option<Active> {
+        let used = if keys {
+            Active::Keys
+        } else if pad {
+            Active::Pad
+        } else {
+            return None;
+        };
+        if *self == used {
+            return None;
+        }
+        *self = used;
+        Some(used)
+    }
+}
+
+/// Whether `pad` is off rest: a button, a trigger, or a stick past the dead
+/// zone a title applies anyway.
+fn used(pad: &PadState) -> bool {
+    pad.buttons != 0
+        || pad.left_trigger > 0.1
+        || pad.right_trigger > 0.1
+        || [pad.left_x, pad.left_y, pad.right_x, pad.right_y]
+            .iter()
+            .any(|axis| axis.abs() > 0.1)
+}
+
+/// macOS port: the device the screen's prompts belong to, from `last_device`;
+/// one line per change is logged beside it.
+static LAST_DEVICE: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// macOS port: the device that last sent a real input, which the prompts
+/// belong to: `Some("keyboard and mouse")`, `Some("pad")`, or `None` before
+/// the first one. Phase 2 draws key pictures while this says the keys.
+pub fn last_device() -> Option<&'static str> {
+    *lock(&LAST_DEVICE)
+}
+
 /// The virtual keys of `keys`, the form the layout folds.
 fn held_keys(keys: &[KeyState]) -> Vec<u8> {
     keys.iter().map(|k| k.virtual_key).collect()
@@ -509,6 +577,8 @@ struct State {
     look: mouse::Look,
     /// macOS port: whether the pointer is captured, and what frees it.
     pointer: mouse::Pointer,
+    /// macOS port: the device the prompts belong to.
+    active: Active,
 }
 
 pub struct Hub {
@@ -562,6 +632,7 @@ impl Hub {
                     mouse::Look::new(input.mouse_sensitivity, input.mouse_deadzone)
                 },
                 pointer: mouse::Pointer::default(),
+                active: Active::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -710,6 +781,8 @@ impl State {
             self.seen_input = [false; PADS];
         }
         self.mac.dead_zones(&mut pads);
+        // A pad has sent a real input on this poll.
+        let pad_used = pads.iter().flatten().any(used);
         // macOS port: the pointer. Esc frees it, so the pause menu has one;
         // losing the window's focus frees it; a click in the window takes it
         // back. Off it, no motion reaches the view.
@@ -745,6 +818,15 @@ impl State {
         // The mouse's buttons are the layout's; the keyboard's own reading
         // carries none of them.
         held.extend(buttons.iter().map(|button| button.virtual_key));
+        // Which device the prompts belong to now, and one line per change.
+        let moved = self.pointer.captured() && dx.hypot(dy) >= MOVED;
+        if let Some(active) = self.active.step(!held.is_empty() || moved, pad_used) {
+            tracing::info!(
+                device = active.name().unwrap_or_default(),
+                "input prompts belong to this device"
+            );
+            *lock(&LAST_DEVICE) = active.name();
+        }
         // macOS port: `F` on its release, or `` ` `` on its press.
         if let Some(layer) = self.flip.step(&held) {
             show_layer(layer);
@@ -2323,6 +2405,66 @@ mod tests {
         let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(r).right_x, 0.0);
         release(r);
+    }
+
+    /// The prompts belong to the device that last sent a real input.
+    #[test]
+    fn the_last_used_device_follows_the_input() {
+        let mut active = Active::default();
+        assert_eq!(active.step(false, false), None, "nothing touched yet");
+        assert_eq!(active.name(), None);
+        assert_eq!(active.step(true, false), Some(Active::Keys));
+        assert_eq!(active.step(true, true), None, "already the keys");
+        assert_eq!(active.step(false, true), Some(Active::Pad));
+        assert_eq!(active.step(false, true), None);
+        // A key and a pad at once: the keys, as a mouse move and a pad are.
+        assert_eq!(active.step(true, true), Some(Active::Keys));
+        assert_eq!(Active::Keys.name(), Some("keyboard and mouse"));
+        assert_eq!(Active::Pad.name(), Some("pad"));
+    }
+
+    /// A pad takes the prompts from the keys on its first input and gives them
+    /// back on theirs; a still stick and a still mouse change nothing.
+    #[test]
+    fn a_pad_and_the_keys_hand_the_prompts_back_and_forth() {
+        let (hub, host) = fake();
+        host.lock().unwrap().keys = vec![key(b'W')];
+        hub.poll();
+        assert_eq!(hub.state().active, Active::Keys);
+        host.lock().unwrap().keys.clear();
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        hub.poll();
+        assert_eq!(hub.state().active, Active::Pad);
+        // A stick that does not leave the dead zone is no input.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            left_x: 0.05,
+            ..Default::default()
+        });
+        hub.poll();
+        assert_eq!(hub.state().active, Active::Pad);
+        // The mouse's motion is.
+        host.lock().unwrap().pads[0] = None;
+        host.lock().unwrap().mouse = Some(Motion {
+            dx: 5.0,
+            dy: 0.0,
+            buttons: Vec::new(),
+        });
+        hub.poll();
+        assert_eq!(hub.state().active, Active::Keys);
+        // And the mouse's buttons are too, after a pad has taken the prompts.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        host.lock().unwrap().mouse = Some(Motion::default());
+        hub.poll();
+        assert_eq!(hub.state().active, Active::Pad);
+        host.lock().unwrap().mouse = Some(holding(&[keys::LEFT_BUTTON]));
+        hub.poll();
+        assert_eq!(hub.state().active, Active::Keys);
     }
 
     /// The stand-in's title carries the input layer beside the title's own

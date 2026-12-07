@@ -393,7 +393,9 @@ impl Stream {
 
     /// Begins a render pass on up to 8 colour targets (their clear colours
     /// beside them), a depth and a stencil target; `size` and `samples` (and
-    /// `layers`) matter when it has no target.
+    /// `layers`) matter when it has no target. Returns the word the command
+    /// starts at, which is what [`Stream::patch_word`] names an attachment's
+    /// actions by (`crate::dead_store`).
     pub(crate) fn pass(
         &mut self,
         colors: &[(Attachment, [f32; 4])],
@@ -402,7 +404,7 @@ impl Stream {
         size: (u32, u32),
         samples: u32,
         layers: u32,
-    ) {
+    ) -> usize {
         let mut o = [0u64; 52];
         for (i, (a, c)) in colors.iter().take(8).enumerate() {
             o[5 * i..5 * i + 5].copy_from_slice(&[a.texture, a.place(), a.actions(), pair(c[0], c[1]), pair(c[2], c[3])]);
@@ -414,7 +416,18 @@ impl Stream {
             o[44..48].copy_from_slice(&[a.texture, a.place(), a.actions(), u64::from(clear)]);
         }
         o[48..52].copy_from_slice(&[u64::from(size.0), u64::from(size.1), u64::from(samples), u64::from(layers)]);
+        let at = self.words.len();
         self.push(Kind::Pass, &o);
+        at
+    }
+
+    /// Rewrites word `at` of the stream, which must still be unsealed: an
+    /// attachment's actions, when `crate::dead_store` proves its store or its
+    /// load is dead.
+    pub(crate) fn patch_word(&mut self, at: usize, value: u64) {
+        if let Some(word) = self.words.get_mut(at) {
+            *word = value;
+        }
     }
 
     pub(crate) fn end_pass(&mut self) {

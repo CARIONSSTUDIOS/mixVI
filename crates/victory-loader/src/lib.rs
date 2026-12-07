@@ -54,6 +54,8 @@ pub use tls::title_tls_index;
 #[cfg(windows)]
 mod clzero;
 #[cfg(windows)]
+mod exccount;
+#[cfg(windows)]
 pub use clzero::translate_clear_loops;
 #[cfg(windows)]
 mod insertq;
@@ -69,6 +71,8 @@ pub use crash::{
     locate, log_crash, log_crashes_to, nop_clwb_loops, note_title_output, report_crashes,
     report_unhandled,
 };
+#[cfg(windows)]
+pub use exccount::start as count_exceptions;
 #[cfg(windows)]
 pub use patch::patch_code;
 pub use prepare::{PrepareError, PreparedImage, prepare};

@@ -147,8 +147,15 @@ pub fn run(
     } else {
         println!("clwb loops     left as they are");
     }
+    // clzero clears a console cache line and Rosetta has no clzero: every
+    // pass of the title's six clear loops is an illegal-instruction
+    // exception through the handler, and they are the whole exception load
+    // of a run (measured: 8.6 M in 300 s, ~30,000 a second, 99% of every
+    // exception the process takes, in the threads that clear memory). So
+    // they are translated before the title starts, and
+    // `VICTORY_NATIVE_CLEAR_LOOPS=0` leaves them as they are.
     #[cfg(windows)]
-    if std::env::var("VICTORY_NATIVE_CLEAR_LOOPS").as_deref() == Ok("1")
+    if std::env::var("VICTORY_NATIVE_CLEAR_LOOPS").as_deref() != Ok("0")
         && let Some(build) = known
     {
         let count = victory_loader::translate_clear_loops(image.base() as usize, image.info(), build.clear_line_loops);
@@ -436,6 +443,11 @@ pub fn run(
         return Ok(0);
     }
     victory_loader::report_crashes();
+    // The exceptions the run takes, by code, address and thread
+    // (VICTORY_EXCEPTION_COUNT=<seconds>); off unless asked for.
+    if let Some(line) = victory_loader::count_exceptions() {
+        println!("{line}");
+    }
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
     if guard_lookup {

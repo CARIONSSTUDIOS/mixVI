@@ -1108,11 +1108,23 @@ pub(crate) fn texture(handle: u64) -> Option<Arc<MetalTexture>> {
 }
 
 /// This file's tests drive the one handle state the process has --- `pending`
-/// is every handle's backlog, not a test's --- so they run one at a time.
+/// is every handle's backlog, not a test's --- so they run one at a time, and
+/// the burst change bound is on as they take the lock.
+///
+/// [`burst_fix`] caches the process's first read, and [`drain`] is what reads
+/// it: a test that drained before setting `VICTORY_LARP_BURST_FIX` would leave
+/// the switch off for every test after it in the same binary, and which test
+/// drains first is not something a test can know (libtest orders by name, a
+/// filter runs a subset, the default runs several at once). Set here, the
+/// switch is on before any test's first drain.
 #[cfg(all(test, windows))]
 fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    let one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the lock is held, so no other test here is between setting a
+    // switch and reading one.
+    unsafe { std::env::set_var("VICTORY_LARP_BURST_FIX", "1") };
+    one
 }
 
 #[cfg(all(test, windows))]
@@ -1185,14 +1197,6 @@ mod burst {
     /// `c5-a` 41,053).
     const HANDLES: usize = 40_000;
 
-    /// This module's tests drive the one handle state the process has ---
-    /// `pending` is every handle's backlog, not this test's --- so they run one
-    /// at a time.
-    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     /// The 14 words of a 16 x 16 two-level texture description: one
     /// [`hand_out`] knows the console layout of, small enough that 40,000 of
     /// them are a few MiB of staging.
@@ -1216,14 +1220,29 @@ mod burst {
         handle
     }
 
+    /// The burst change bound is on before any drain of this binary reads it,
+    /// whichever test ran first: [`burst_fix`] caches the process's first read,
+    /// so a drain that came before the switch was set leaves it off here, and
+    /// the burst test below then measures the unbounded drain.
+    #[test]
+    fn the_burst_bound_is_on_before_any_drain_reads_it() {
+        let _one = one_at_a_time();
+        assert!(
+            burst_fix(),
+            "the burst change bound is off: `burst_fix` caches the process's first read, and a drain \
+             read it before this file's tests set `VICTORY_LARP_BURST_FIX`"
+        );
+    }
+
     #[test]
     fn a_scenes_burst_of_handles_is_drained_in_bounded_work() {
         let _one = one_at_a_time();
-        // SAFETY: set before the switches are first read; nothing else in this
+        // SAFETY: set before the port is first read; nothing else in this
         // binary hands a handle out.
         unsafe { std::env::set_var("VICTORY_LARP_MIPS", "1") };
-        // SAFETY: as above.
-        unsafe { std::env::set_var("VICTORY_LARP_BURST_FIX", "1") };
+        // The lock above turned the burst change bound on before any drain of
+        // this binary read it, whichever test ran first;
+        // `the_burst_bound_is_on_before_any_drain_reads_it` is that test.
         assert!(burst_fix());
         let words = words();
         let size = crate::resource::texture_layout(&desc_of(&words))

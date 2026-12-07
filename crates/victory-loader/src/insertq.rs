@@ -206,6 +206,66 @@ mod tests {
         [dst[0] & !(mask << at) | (src[0] & mask) << at, dst[1]]
     }
 
+    /// `INSERTQ` as AMD documents it: the low `length` bits of the source
+    /// (0 meaning 64) land at bit `index` of the destination's low
+    /// quadword, over whatever was there, and every other bit of the
+    /// quadword stays. A field that runs past bit 63 loses what runs past
+    /// it. Bit by bit, so it shares no arithmetic with the masks the
+    /// translation is built from.
+    fn documented(dst: [u64; 2], src: [u64; 2], bits: u8, at: u8) -> [u64; 2] {
+        let bits = if bits == 0 { 64 } else { bits };
+        let mut low = dst[0];
+        for bit in 0..bits {
+            let to = u32::from(at) + u32::from(bit);
+            let Some(shift) = (to < 64).then_some(to) else { break };
+            let value = (src[0] >> bit) & 1;
+            low = low & !(1 << shift) | value << shift;
+        }
+        [low, dst[1]]
+    }
+
+    /// The masks the translation emits are the instruction's own field
+    /// placement: every length, every index, values at both ends and a
+    /// pseudo-random sweep, against the bit-by-bit reference.
+    #[test]
+    fn the_translation_places_the_field_as_documented() {
+        let mut values = vec![
+            ([0, 0x5555], [0, 0xaaaa]),
+            ([u64::MAX, 0], [u64::MAX, u64::MAX]),
+            ([0, u64::MAX], [u64::MAX, 0]),
+            ([0x1111_2222_3333_4444, 0x5555_6666_7777_8888], [0xaaaa_bbbb_cccc_dddd, 0xeeee_ffff_0000_1234]),
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..16 {
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            values.push(([next(), next()], [next(), next()]));
+        }
+        for bits in 0..64 {
+            for at in 0..64 {
+                let i = Insertq { len: 0, dst: 0, src: 1, bits, at };
+                let (field, keep) = masks(i);
+                for (dst, src) in &values {
+                    // What the emitted sequence computes: the source's low
+                    // quadword shifted up by the index and taken through the
+                    // field mask (`psllq`, `pand`), over the destination's
+                    // through the keep mask (`pand`, `por`).
+                    let before = [dst[0], dst[1]];
+                    let made = [
+                        dst[0] & keep[0] | (src[0] << at) & field[0],
+                        dst[1] & keep[1] | (src[1] << at) & field[1],
+                    ];
+                    assert_eq!(made, documented(before, *src, bits, at), "length {bits}, index {at}");
+                    assert_eq!(made, expected(before, *src, bits, at), "length {bits}, index {at}");
+                }
+            }
+        }
+    }
+
     /// `movdqu xmm<r>, [reg]` / `movdqu [reg], xmm<r>` with `reg` one of
     /// rcx (1), rdx (2), r8 (8).
     fn movdqu(load: bool, xmm: u8, base: u8) -> Vec<u8> {
@@ -235,7 +295,9 @@ mod tests {
         // (dst, src, length, index) as at the title's sites, and the same
         // register as both operands.
         for (dst, src, bits, at) in
-            [(0u8, 1u8, 16u8, 16u8), (14, 13, 16, 16), (9, 7, 8, 0), (8, 7, 24, 0), (4, 5, 16, 48), (0, 0, 8, 8), (1, 1, 8, 24), (2, 3, 0, 0)]
+            [(0u8, 1u8, 16u8, 16u8), (14, 13, 16, 16), (9, 7, 8, 0), (8, 7, 24, 0), (4, 5, 16, 48), (0, 0, 8, 8), (1, 1, 8, 24), (2, 3, 0, 0),
+             // the field at the end of the quadword, and past it
+             (0, 1, 1, 63), (2, 3, 40, 40), (4, 5, 0, 63)]
         {
             let t = (0..8).find(|&r| r != dst && r != src).unwrap();
             // Win64 arguments: rcx -> src, rdx -> dst (in and out), r8 ->

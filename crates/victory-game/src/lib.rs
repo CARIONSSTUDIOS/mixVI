@@ -24,6 +24,9 @@ pub struct KnownBuild {
     pub clear_line_loops: &'static [u32],
     /// SSE4a `insertq` sites (register operands, immediate fields).
     pub insertq_sites: &'static [u32],
+    /// `monitorx` and `mwaitx` sites: the waits on a shared word, two loops
+    /// of two sites each.
+    pub wait_sites: &'static [u32],
     /// Turns off the title's hang watchdog (`VICTORY_NO_HANG_WATCHDOG=1`):
     /// once a second it crashes the title on purpose if a registered
     /// thread's heartbeat is older than its limit, or the main thread has
@@ -51,6 +54,10 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
         0x27c8f2, 0x27e9f1, 0x2e7ff1, 0x7f1ac9, 0x7f1b29, 0x7f1b38, 0x7f1b44, 0xf75fb3, 0xf762b7, 0xf765b5,
         0xf768b0, 0x269dcb2, 0x32bc150, 0x43d440e, 0x43d491b, 0x455bac7, 0x5084782, 0x546d4a2, 0x55b1811,
     ],
+    // `monitorx` at 0x4fb0bd7 and 0x4fb0d21, `mwaitx` at 0x4fb0c00 and
+    // 0x4fb0d52: the arm and the wait of the two loops, which the loader
+    // tells apart by their bytes.
+    wait_sites: &[0x4fb0bd7, 0x4fb0c00, 0x4fb0d21, 0x4fb0d52],
     // Each jump to the crash path made a two-byte NOP: after the heartbeat
     // comparison, and where each of the loop's two forms counts down its
     // 30 checks without a finished frame.

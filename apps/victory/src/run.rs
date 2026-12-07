@@ -185,6 +185,20 @@ pub fn run(
         let count = victory_loader::translate_insertq(image.base() as usize, image.info(), build.insertq_sites);
         println!("insertq        {count} of {} translated to SSE2", build.insertq_sites.len());
     }
+    // Rosetta has no `monitorx`/`mwaitx` either, so every pass of the two
+    // loops that wait on a shared word is an exception (measured: 596 a
+    // second, all that was left after the clear loops and `insertq`). Each
+    // site becomes a no-op or a `pause` in place, which is what the
+    // instructions do for this title: their `mwaitx` asks for no wait and
+    // both loops already hand the CPU over every pass. On unless
+    // `VICTORY_NATIVE_WAITS=0`.
+    #[cfg(windows)]
+    if std::env::var("VICTORY_NATIVE_WAITS").as_deref() != Ok("0")
+        && let Some(build) = known
+    {
+        let count = victory_loader::translate_waits(image.base() as usize, image.info(), build.wait_sites);
+        println!("waits          {count} of {} translated to a no-op and a pause", build.wait_sites.len());
+    }
     // The title's hang watchdog off, for world loads from slow storage.
     #[cfg(windows)]
     if std::env::var_os("VICTORY_NO_HANG_WATCHDOG").is_some_and(|v| v != "0") {

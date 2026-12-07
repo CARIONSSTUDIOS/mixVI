@@ -218,10 +218,14 @@ pub(crate) struct Segment {
     uploads: Vec<Arc<super::Upload>>,
     /// The wraps and spans its commands name, kept alive while it lives.
     pub(crate) pins: crate::metal::memory::Pins,
-    /// `memory::move_epoch()` captured before the first command in this segment
-    /// was recorded (0: no commands yet). When unchanged at submission and
-    /// `!pins.had_miss`, no title address in `stream` could have moved.
-    pub(crate) move_epoch: u64,
+    /// `memory::epochs()` captured before the first command in this segment was
+    /// recorded (`unmap_epoch == 0`: no commands yet). Checked through
+    /// `memory::segment_valid` at submission: only unmapping one of `pins`'
+    /// own wraps (or growing one right at a clipped root view) forces
+    /// re-resolution, unless `VICTORY_METAL_FINE_EPOCHS=0` asks for the whole
+    /// comparison, where any of either does.
+    pub(crate) unmap_epoch: u64,
+    pub(crate) grow_epoch: u64,
 }
 
 impl Segment {
@@ -423,9 +427,11 @@ pub(crate) struct Recording {
     /// Bitmask of vertex buffer slots already emitted in the open render pass.
     pass_vb_valid: u32,
     /// Epoch-validated per-segment wrap & root-view translation caches (cleared
-    /// on segment close or `move_epoch` change so every hit is already pinned
-    /// in `self.current.pins`).
-    cache_epoch: u64,
+    /// on segment close or `unmap_epoch` change so every hit is already pinned
+    /// in `self.current.pins`; a `grow_epoch` change clears only the root-view
+    /// entries, whose spans an adjacent wrap can extend).
+    cache_unmap_epoch: u64,
+    cache_grow_epoch: u64,
     caches: Option<Box<RecordingCaches>>,
 }
 
@@ -512,6 +518,12 @@ impl RecordingCaches {
         })
     }
 
+    fn clear_roots(&mut self) {
+        for entry in &mut self.root_entries {
+            entry.stamp = 0;
+        }
+    }
+
     fn clear(&mut self) {
         self.stamp = self.stamp.wrapping_add(1);
         if self.stamp == 0 {
@@ -566,15 +578,25 @@ fn with(this: This, f: impl FnOnce(&mut Recording)) {
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
     let r = r.get_or_insert_with(new_recording);
-    let epoch = crate::metal::memory::move_epoch();
-    if r.current.move_epoch == 0 {
-        r.current.move_epoch = epoch;
-        r.cache_epoch = epoch;
-    } else if r.cache_epoch != epoch {
+    let (unmap_epoch, grow_epoch) = crate::metal::memory::epochs();
+    if r.current.unmap_epoch == 0 {
+        r.current.unmap_epoch = unmap_epoch;
+        r.current.grow_epoch = grow_epoch;
+        r.cache_unmap_epoch = unmap_epoch;
+        r.cache_grow_epoch = grow_epoch;
+    } else if r.cache_unmap_epoch != unmap_epoch {
         if let Some(c) = r.caches.as_mut() {
             c.clear();
         }
-        r.cache_epoch = epoch;
+        r.cache_unmap_epoch = unmap_epoch;
+        r.cache_grow_epoch = grow_epoch;
+    } else if r.cache_grow_epoch != grow_epoch {
+        // Only a root view's span can be extended by a wrap arriving next to
+        // it; a wrap translation is good for the life of its wrap.
+        if let Some(c) = r.caches.as_mut() {
+            c.clear_roots();
+        }
+        r.cache_grow_epoch = grow_epoch;
     }
     // Pin directly into `r.current.pins` so wraps already pinned by this
     // segment never touch `PIN_STATE` again.
@@ -1089,7 +1111,8 @@ impl Recording {
         if let Some(c) = self.caches.as_mut() {
             c.clear();
         }
-        self.cache_epoch = 0;
+        self.cache_unmap_epoch = 0;
+        self.cache_grow_epoch = 0;
         // mac (`VICTORY_TINY_DISPATCH_OPT`): the next segment's stream starts
         // empty, so a position remembered in this one would compare equal to it
         // by accident.

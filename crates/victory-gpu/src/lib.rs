@@ -208,6 +208,12 @@ pub(crate) mod texcache_stats;
 /// plain std, so its rule's tests run anywhere.
 #[cfg(any(windows, test))]
 pub(crate) mod pending_writes;
+/// mac: which wrap changed under a recorded command segment, so a segment
+/// re-resolves only the memory one of its own wraps moved
+/// (`crate::metal::memory`'s `UNMAP_EPOCH` and `GROW_EPOCH`); plain std, so its
+/// rules' tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod epoch_rings;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]

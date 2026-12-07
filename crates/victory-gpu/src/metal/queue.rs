@@ -565,6 +565,14 @@ fn read(address: u64, bytes: u8) -> Option<u64> {
 /// Memory reads by held work's waits since the last frame summary.
 static READS: AtomicU64 = AtomicU64::new(0);
 
+/// Segments the pump resolved afresh, and segments it submitted with the
+/// addresses they recorded, since the last frame summary: the frame's cuts
+/// line reads them as `resolved=` and `kept=`. Before the per-wrap epochs
+/// (`VICTORY_METAL_FINE_EPOCHS`), any wrap change anywhere resolved every
+/// segment recorded before it.
+static RESOLVED_SEGS: AtomicU64 = AtomicU64::new(0);
+static KEPT_SEGS: AtomicU64 = AtomicU64::new(0);
+
 fn enqueue_submit(mut job: SubmitJob) {
     workers();
     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
@@ -727,7 +735,7 @@ fn pump(s: &mut State, at: Cut) -> u32 {
         let mut o = Owed::default();
         let mut any_commands = false;
         let mut pending_barrier = false;
-        // Hold `BUILDING.read()` across `move_epoch` / address resolution AND
+        // Hold `BUILDING.read()` across the epoch check / address resolution AND
         // `enqueue_submit` so any concurrent `unwrap_deferred` (which takes
         // `BUILDING.write()` before sampling `pending_token()`) is guaranteed to
         // capture a token >= this batch's `seq`.
@@ -753,14 +761,19 @@ fn pump(s: &mut State, at: Cut) -> u32 {
                     batch_words.extend_from_slice(prelude.sealed());
                 }
                 // The title addresses it names, where they are mapped now;
-                // skip re-resolution when no active mapping changed since recording
-                // (segment.pins already holds every wrap resolved at recording time).
-                let resolved = if segment.move_epoch != 0
-                    && !segment.pins.had_miss
-                    && segment.move_epoch == super::memory::move_epoch()
-                {
+                // skip re-resolution when none of this segment's pinned wraps
+                // was unmapped since recording (and no clipped root view saw an
+                // adjacent wrap arrive): `segment.pins` already holds every wrap
+                // resolved at recording time.
+                let resolved = if super::memory::segment_valid(
+                    &segment.pins,
+                    segment.unmap_epoch,
+                    segment.grow_epoch,
+                ) {
+                    KEPT_SEGS.fetch_add(1, Ordering::Relaxed);
                     None
                 } else {
+                    RESOLVED_SEGS.fetch_add(1, Ordering::Relaxed);
                     let (res, resolved_pins) = super::memory::collecting(|| {
                         segment.stream.resolved(|va, len, root_view| {
                             if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) }
@@ -1074,6 +1087,14 @@ pub(super) fn report_cuts(frame: u64, frames: f64) {
     // carry its counts into the next one.
     let (searches, examined) = pending_writes::take_counted();
     let reads = READS.swap(0, Ordering::Relaxed);
+    // Wrap changes and what they forced: a segment re-resolves its title
+    // addresses only when one of its own wraps went (or a wrap arrived where a
+    // root view of it stopped), so `kept` against `segs` is the share the
+    // per-wrap epochs spare, and `moves` is how often the old whole-epoch
+    // compare would have re-resolved every one of them.
+    let (unmaps, grows) = super::memory::take_epoch_notes();
+    let resolved_segs = RESOLVED_SEGS.swap(0, Ordering::Relaxed);
+    let kept_segs = KEPT_SEGS.swap(0, Ordering::Relaxed);
     // From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola
     // Shuliak): pieces the completion thread's held-work poll gave. It ran
     // every 50 ms before this, so a held head waited a tick; now 1 ms while
@@ -1115,6 +1136,16 @@ pub(super) fn report_cuts(frame: u64, frames: f64) {
             examined as f64 / frames
         ),
         wait_reads = format_args!("{:.1}", reads as f64 / frames),
+        // Wrap removals and adjacent wraps a frame, and the segments they made
+        // the pump resolve again: `resolved` + `kept` is the frame's `segs`.
+        moves = format_args!(
+            "unmap={:.1} grow={:.1} ({})",
+            unmaps as f64 / frames,
+            grows as f64 / frames,
+            super::memory::epochs_mode()
+        ),
+        resolved = format_args!("{:.1}", resolved_segs as f64 / frames),
+        kept = format_args!("{:.1}", kept_segs as f64 / frames),
         "metal cb cuts a frame: what gave each piece, and what it left held"
     );
 }

@@ -632,6 +632,32 @@ impl MetalHeap {
         }
     }
 
+    /// The resource id slot `index` holds — a texture's or a texture buffer's
+    /// — `0` when it holds none (an id of 0 faults the GPU where a D3D12 null
+    /// view reads 0, so a slot a draw reads should never be 0). What the ray
+    /// probe's line names (`crate::ray_probe`), because a slot's texture and
+    /// buffer fields cannot: both kinds of view are renamed to an id here.
+    #[inline]
+    pub(crate) fn bound_view(&self, index: u32) -> u64 {
+        if index >= self.count {
+            return 0;
+        }
+        // SAFETY: inside our entries.
+        unsafe { self.entries.add(index as usize).read() }.view
+    }
+
+    /// Whether slot `index` holds the port's null because its record names no
+    /// view at all: the title never wrote that descriptor (or wrote zeros, a
+    /// null view on the console), so the slot keeps [`unwritten`] — nothing of
+    /// the title's — and every read through it is 0, as a D3D12 null view
+    /// reads. Distinct from [`Self::stands_in`], which cannot answer this: a
+    /// buffer slot keeps no null of the kind that compares, so a buffer slot
+    /// that resolved and one that never did both answer no there.
+    #[inline]
+    pub(crate) fn no_record(&self, index: u32) -> bool {
+        index < self.count && self.keys[index as usize].load(Ordering::Acquire) == 0
+    }
+
     /// Whether slot `index` names a texture whose copy was not made, or was
     /// freed (`VICTORY_METAL_TEXTURE_CULL`): it holds a stand-in until a draw
     /// that samples it makes the copy.

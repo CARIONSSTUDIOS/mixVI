@@ -50,6 +50,18 @@
 //! the title's own answer instead of a guess, and the bound `fmt=` beside it
 //! says whether the port gave it that plane.
 //!
+//! A **buffer** slot needs the rest of that treatment and had none of it: its
+//! record is four words and not ten, so `record=` used to print `-` for it and
+//! every texture field of the line (`0x0 m0 f0 fmt=0/0`) is zero by
+//! construction, which reads as a slot the port could not decode. `buf=` now
+//! decodes the record's range (`off=`, `size=`, the element format, stride and
+//! rawness), `view=` and `addr=` name what the port bound — a resource id and
+//! the title address the view translates to, both `0` when it bound nothing —
+//! and `null=yes` says the slot holds the port's null because the record names
+//! no view at all. `standin=` cannot answer that last one for a buffer: a
+//! buffer slot keeps no null of the kind it compares, so a buffer slot that
+//! resolved and one the title never wrote both read `standin=no`.
+//!
 //! Plain std, so its rules' tests run everywhere. Off, nothing here is called
 //! but the switch's own read.
 
@@ -111,6 +123,12 @@ pub(crate) struct Input {
     pub slot: u8,
     pub word: u32,
     pub index: u32,
+    /// The descriptor's size in dwords as the container's own metadata lists
+    /// it: four for a **buffer** view, eight for a texture one. The one field
+    /// that says which kind a slot is before any of the others are read — a
+    /// buffer slot's texture fields are all zero, which reads as a slot the
+    /// port could not decode but is only its shape.
+    pub dwords: u8,
     /// The shape of the Metal texture the slot holds (`0x0` for a buffer
     /// view, which has none).
     pub width: u32,
@@ -125,10 +143,30 @@ pub(crate) struct Input {
     pub console_format: u32,
     pub metal_format: u64,
     /// The view description the title wrote for this slot, word for word
-    /// (`None` for a record-less view, and for a buffer view, whose record
-    /// `out=` names): word 0 the format, 1 the view dimension, 2 the component
-    /// mapping, 5 the mip count, and the union from word 4.
+    /// (`None` for a slot whose record names no view of the title's): word 0
+    /// the format, 1 the view dimension, 2 the component mapping, 5 the mip
+    /// count, and the union from word 4 — a **buffer** view's range where a
+    /// texture's extents are (`buf=` says what those words decode to, since
+    /// every texture field of the line is zero for a buffer by construction).
     pub record: Option<[u32; 10]>,
+    /// For a slot whose record is a buffer view: the range it names, as
+    /// `descriptor::metal::buffer_range` decodes it. `None` for a texture
+    /// view and for a record that names no view.
+    pub buffer: Option<Buf>,
+    /// The resource id the slot holds — a texture's or a texture buffer's — as
+    /// `0` when it holds none: an id of 0 faults the GPU where D3D12's null
+    /// view reads 0.
+    pub view: u64,
+    /// The title address the slot's view was translated to, `0` when its
+    /// memory is not wrapped: the address a byte-addressed read through the
+    /// slot reaches, which for a buffer view is where its data is.
+    pub addr: u64,
+    /// Whether the slot holds the port's null because its record names no
+    /// view at all (the title never wrote the descriptor, or wrote zeros):
+    /// then nothing of the title's is bound there and every read is 0, as a
+    /// D3D12 null view reads. `stands_in` cannot say this (a buffer slot keeps
+    /// no null of the kind it compares), so the line says it outright.
+    pub no_record: bool,
     /// For a slot that holds a depth-stencil texture (`fmt=` 260 or 261): the
     /// plane its record asks for, `Some(true)` the stencil, `Some(false)` the
     /// depth one. `None` for every other slot.
@@ -156,6 +194,40 @@ pub(crate) struct Input {
     /// What the words of a buffer the program writes hold, as the last
     /// dispatch left them. `None` when the slot is not a buffer this can read.
     pub out: Option<Out>,
+}
+
+/// A buffer view's range as its record names it (`buf=`), so that a slot whose
+/// record is a buffer — a slot the texture fields of the line cannot describe
+/// at all — says what the title asked for: where in the buffer the view
+/// starts, how much of it it names, and the element format, stride and rawness
+/// that decide what a 4-byte read through it means.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Buf {
+    /// Bytes from the buffer's start that the view's first element is at.
+    pub offset: u64,
+    /// Bytes of the view, of which a read past it is out of bounds (D3D12's
+    /// out-of-bounds read of a structured or typed buffer returns 0).
+    pub size: u64,
+    /// The view's element format (`DXGI_FORMAT`, 0 for a raw view).
+    pub format: u32,
+    /// The element stride in bytes (0 for a typed view).
+    pub stride: u32,
+    /// Whether the view is raw: four bytes an element, no format.
+    pub raw: bool,
+}
+
+impl std::fmt::Display for Buf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "off={} size={}B fmt={} stride={} raw={}",
+            self.offset,
+            self.size,
+            self.format,
+            self.stride,
+            if self.raw { 1 } else { 0 }
+        )
+    }
 }
 
 /// One buffer the program writes, scanned (`out=`): the words it read, the
@@ -218,12 +290,13 @@ impl std::fmt::Display for Input {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} {} s{} w{} i{} {}x{} m{} f{} fmt={}/{} ",
+            "{} {} s{} w{} i{} dw{} {}x{} m{} f{} fmt={}/{} ",
             self.register,
             self.kind,
             self.slot,
             self.word,
             self.index,
+            self.dwords,
             self.width,
             self.height,
             self.mips,
@@ -244,12 +317,19 @@ impl std::fmt::Display for Input {
         }
         write!(
             f,
-            "plane={} mem={:#x} twins={} span={} placed={} target={} depth={} standin={}{} kept={} out={}",
+            "plane={} buf={} view={} addr={:#x} null={} mem={:#x} twins={} span={} placed={} target={} depth={} standin={}{} kept={} out={}",
             match self.plane {
                 None => "-",
                 Some(true) => "stencil",
                 Some(false) => "depth",
             },
+            match &self.buffer {
+                None => "-".to_string(),
+                Some(buf) => buf.to_string(),
+            },
+            self.view,
+            self.addr,
+            yes(self.no_record),
             self.memory,
             self.twins,
             yes(self.span),
@@ -411,6 +491,7 @@ mod tests {
             slot: 0,
             word: 168,
             index: 21,
+            dwords: 8,
             width: 2048,
             height: 1024,
             mips: 5,
@@ -427,7 +508,7 @@ mod tests {
     #[test]
     fn an_input_names_its_register_its_table_place_and_what_it_holds() {
         let line = input().to_string();
-        assert!(line.starts_with("t221 Srv s0 w168 i21 2048x1024 m5 f0 fmt=67/53"), "{line}");
+        assert!(line.starts_with("t221 Srv s0 w168 i21 dw8 2048x1024 m5 f0 fmt=67/53"), "{line}");
         assert!(line.contains("mem=0x1c1a0000 twins=2 span=yes"), "{line}");
         assert!(line.ends_with("kept=- out=-"), "{line}");
     }
@@ -445,12 +526,57 @@ mod tests {
         );
         i.plane = Some(false);
         assert!(i.to_string().contains("plane=depth"), "{i}");
-        // A slot the port cannot ask a plane of: a buffer view's record is not
-        // printed (its `out=` names it), and a texture that is not
-        // depth/stencil has no plane to ask for.
+        // A texture that is not depth/stencil has no plane to ask for, and a
+        // slot whose record names no view has no record to print.
         i.record = None;
         i.plane = None;
-        assert!(i.to_string().contains("fmt=67/53 record=- plane=- mem="), "{i}");
+        assert!(i.to_string().contains("fmt=67/53 record=- plane=- buf=- view=0 addr=0x0 null=no mem="), "{i}");
+    }
+
+    #[test]
+    fn a_buffer_slot_names_its_record_its_range_and_what_was_bound() {
+        // The screen probes' ray activation reads two slots whose every texture
+        // field is zero: they are **buffer** views (`dwords=4` in the
+        // container's own metadata), the pass's 4-byte mask words. A line with
+        // no record, no range and no bound resource read as a slot the port
+        // resolved to nothing, and one run chased it as a picture fault. It
+        // must name all three.
+        let mut i = input();
+        i.register = "t123".into();
+        i.word = 400;
+        i.index = 338882;
+        i.slot = 0;
+        i.dwords = 4;
+        // A buffer's shape is its record's, not a texture's: no extents.
+        (i.width, i.height, i.mips, i.console_format, i.metal_format) = (0, 0, 0, 0, 0);
+        (i.memory, i.twins, i.span) = (0, 0, false);
+        // `R32_UINT`, one element an element, a typed view of 16,384 bytes.
+        i.record = Some([42, 1, 0, 0, 0, 0, 4096, 0, 0, 0]);
+        i.buffer = Some(Buf { offset: 0, size: 0x4000, format: 42, stride: 0, raw: false });
+        (i.view, i.addr) = (1_234, 0x4000_0000_1000_0000);
+        let line = i.to_string();
+        assert!(line.starts_with("t123 Srv s0 w400 i338882 dw4 0x0 m0 f0 fmt=0/0"), "{line}");
+        assert!(line.contains("record=42,1,0,0,0,0,4096,0,0,0"), "{line}");
+        assert!(line.contains("buf=off=0 size=16384B fmt=42 stride=0 raw=0"), "{line}");
+        assert!(line.contains("view=1234 addr=0x4000000010000000 null=no"), "{line}");
+        // A slot whose record names no view at all says so, and shows what the
+        // port bound for it: the null, at no address.
+        i.record = None;
+        i.buffer = None;
+        i.no_record = true;
+        (i.view, i.addr) = (2_000, 0);
+        let line = i.to_string();
+        assert!(line.contains("record=- plane=- buf=- view=2000 addr=0x0 null=yes"), "{line}");
+    }
+
+    #[test]
+    fn a_buffers_range_reads_as_the_words_that_make_it_up() {
+        let typed = Buf { offset: 64, size: 0x1000, format: 41, stride: 0, raw: false };
+        assert_eq!(typed.to_string(), "off=64 size=4096B fmt=41 stride=0 raw=0");
+        // A structured view: the stride is the element size and there is no
+        // format to read the words as.
+        let structured = Buf { stride: 12, raw: true, ..Buf::default() };
+        assert_eq!(structured.to_string(), "off=0 size=0B fmt=0 stride=12 raw=1");
     }
 
     #[test]

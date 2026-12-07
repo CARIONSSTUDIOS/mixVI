@@ -4917,18 +4917,60 @@ fn strand_bytes(at: u64) -> Option<(*const u8, u64)> {
 /// mac (`VICTORY_RAY_PROBE`): the view description a descriptor holds, as the
 /// title wrote it — a shader or an unordered view's ten words, or a placed
 /// view's first ten. `None` for a view with none (the resource's own
-/// description) and for a buffer view, whose record the line's `out=` already
-/// names field by field.
+/// description) and for a slot whose record names no view at all.
+///
+/// A **buffer** view's record comes along too, ten words and all: its first
+/// word is the element format and its second the view dimension, which is the
+/// only place a run can read what a slot whose texture fields are all zero
+/// asked for. (`buf=` decodes that range; a buffer's shape says nothing about
+/// width, height, mips or a texture format, so those fields are zero by
+/// construction, not because the slot is empty.)
 fn view_record(view: Option<&crate::descriptor::View>) -> Option<[u32; 10]> {
-    let words = match view? {
-        crate::descriptor::View::Shader(_, desc) => (*desc)?,
-        crate::descriptor::View::Unordered(_, _, desc) => (*desc)?,
+    match view? {
+        crate::descriptor::View::Shader(_, desc) => *desc,
+        crate::descriptor::View::Unordered(_, _, desc) => *desc,
         crate::descriptor::View::Placed(_, resource, desc) if resource[0] != 1 => {
-            desc[..10].try_into().ok()?
+            desc[..10].try_into().ok()
+        }
+        _ => None,
+    }
+}
+
+/// mac (`VICTORY_RAY_PROBE`): the range a buffer view's record names, for a
+/// slot whose record is a buffer — the fields `out=` names for a buffer the
+/// pass writes, which a shader-resource buffer had no line for until now, so a
+/// slot the pass reads as 4-byte words said nothing about them at all.
+///
+/// `None` for a texture view, for a record that names no view, and for a
+/// buffer whose resource has gone.
+fn buffer_slot(view: Option<&crate::descriptor::View>) -> Option<crate::ray_probe::Buf> {
+    let (d, unordered, len) = match view? {
+        crate::descriptor::View::Shader(resource, desc) => {
+            (*desc.as_ref()?, false, crate::resource::buffer_bytes(*resource as This)?.1)
+        }
+        crate::descriptor::View::Unordered(resource, _, desc) => {
+            (*desc.as_ref()?, true, crate::resource::buffer_bytes(*resource as This)?.1)
+        }
+        // A buffer the title placed in memory itself: the record's first ten
+        // words, the size its resource description gives, as `entry` reads it.
+        crate::descriptor::View::Placed(unordered, resource, desc) if resource[0] == 1 => {
+            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            (desc[..10].try_into().ok()?, *unordered, len)
         }
         _ => return None,
     };
-    (words[1] != 1).then_some(words)
+    if d[1] != 1 {
+        return None;
+    }
+    let (offset, size) = crate::descriptor::metal::buffer_range(&d, unordered, len);
+    let stride = if unordered { 5 } else { 7 };
+    Some(crate::ray_probe::Buf {
+        offset,
+        size,
+        format: d[0],
+        stride: d[stride],
+        raw: d[8] & 1 != 0,
+    })
 }
 
 /// mac (`VICTORY_RAY_PROBE`): one descriptor of the screen probes' ray
@@ -4967,6 +5009,7 @@ fn ray_input(
         slot: u.slot,
         word: u.table_offset_dwords,
         index,
+        dwords: u.dwords,
         width: texture.as_ref().map_or(0, |t| t.width),
         height: texture.as_ref().map_or(0, |t| t.height),
         mips: texture.as_ref().map_or(0, |t| t.mips),
@@ -4975,6 +5018,10 @@ fn ray_input(
         metal_format: texture.as_ref().map_or(0, |t| t.format),
         record,
         plane: depth_stencil.then(|| crate::stencil_probe::view_asks_stencil(record.as_ref())),
+        buffer: buffer_slot(view.as_deref()),
+        view: twin.bound_view(index),
+        addr: twin.address_at(index),
+        no_record: twin.no_record(index),
         memory: texture.as_ref().map_or(0, |t| t.memory as u64),
         twins,
         span,

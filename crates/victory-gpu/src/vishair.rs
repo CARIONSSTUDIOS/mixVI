@@ -753,6 +753,25 @@ pub(crate) fn strand_snapshot_line() -> String {
     )
 }
 
+/// The depth attachment a strand draw's pass binds, as the port holds it: the
+/// Metal texture, the format it is viewed in, its size and sample count, and
+/// the title memory behind it. Strand draws test depth with a compare and
+/// write it, so a depth texture of the wrong size or contents - a half-res
+/// copy, a stale buffer, a view of the wrong level - rejects them before the
+/// pixel program's own gates are reached.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct DepthAttachment {
+    /// The `MTLTexture`'s id (its handle), the one a run's own lines print.
+    pub(crate) handle: u64,
+    /// `MTLPixelFormat`.
+    pub(crate) format: u64,
+    /// The view's size, not the whole chain's.
+    pub(crate) size: (u32, u32),
+    pub(crate) samples: u32,
+    /// The title memory the texture covers (`metal::texture::MetalTexture`).
+    pub(crate) memory: usize,
+}
+
 /// The state the port gives the strand hair's draws (`PS_HairStrandVBuffer`,
 /// the raster path's visibility buffer), beside the state the pass they land
 /// in actually attaches: what a run reads to say whether the draw wrote into
@@ -773,6 +792,15 @@ pub(crate) struct RasterState {
     /// the pipeline has no depth state at all.
     pub(crate) depth_compare: u64,
     pub(crate) depth_write: u64,
+    /// The depth attachment the pass binds for the draw - what that depth
+    /// state reads against - and the program that last wrote it with a depth
+    /// write ([`note_depth_writer`]). A depth texture of another size or a
+    /// stale one rejects strands before the pixel program runs.
+    pub(crate) depth_attachment: Option<DepthAttachment>,
+    pub(crate) depth_writer: Option<u64>,
+    /// Whether this draw's pipeline had its depth compare made Always by
+    /// `VICTORY_HAIR_DEPTH_ALWAYS` (`crate::hair_probe`).
+    pub(crate) depth_always: bool,
     /// The formats the pass actually attaches (0: none), and their size.
     pub(crate) attached: [u64; 8],
     pub(crate) size: (u32, u32),
@@ -809,6 +837,61 @@ fn formats(of: &[u64; 8]) -> String {
     if set.is_empty() { "-".to_string() } else { set.join(",") }
 }
 
+/// The depth attachment as the line prints it: the Metal texture, its format,
+/// size, sample count and title memory, whether that size is the colour
+/// target's, and the program that last wrote it (`-` when nothing did, or when
+/// the port saw no depth write since it last looked).
+fn depth_line(d: Option<DepthAttachment>, writer: Option<u64>, colour: (u32, u32)) -> String {
+    let Some(d) = d else { return "-".to_string() };
+    // The size against the colour target's: a half-res depth is a copy of the
+    // scene's, and a strand whose depth was written at full res tests against
+    // texels that never held it.
+    let size = if d.size == colour {
+        "matches"
+    } else if d.size.0.saturating_mul(2) == colour.0 && d.size.1.saturating_mul(2) == colour.1 {
+        "HALF"
+    } else if d.size.0 < colour.0 || d.size.1 < colour.1 {
+        "smaller"
+    } else {
+        "bigger"
+    };
+    let writer = writer.map_or_else(|| "-".to_string(), |p| format!("{p:016x}"));
+    format!(
+        "{:#x} f{} {}x{} x{} mem={:#x} {size} last={writer}",
+        d.handle, d.format, d.size.0, d.size.1, d.samples, d.memory
+    )
+}
+
+/// The texture a depth-writing draw last wrote through, and its program: the
+/// title texture the pass bound (`descriptor::RtvRecord::resource`) and the
+/// pixel program's hash as a number. Two relaxed stores a draw, and nothing at
+/// all while the probe is off.
+static DEPTH_WRITER: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// mac (`VICTORY_VISHAIR_PROBE`): a draw of `program` writes depth through the
+/// texture `resource`, so a strand draw after it knows what its depth holds.
+/// A depth clear is not a draw: one after the last such draw leaves this
+/// naming the draw before it, and a copy or a dispatch that writes depth is
+/// not seen at all. Called only while the probe is on (`on` at the call site,
+/// which is what keeps it off the hot path).
+pub(crate) fn note_depth_writer(resource: usize, program: u64) {
+    if program == 0 {
+        return;
+    }
+    DEPTH_WRITER[0].store(resource as u64, Ordering::Relaxed);
+    DEPTH_WRITER[1].store(program, Ordering::Relaxed);
+}
+
+/// The program that last wrote depth through `resource`: `None` when nothing
+/// did, or when the last one was through another texture. The two words are
+/// read apart, so a draw landing between them pairs one texture with the next
+/// draw's program - a probe's answer, not a value anything acts on.
+pub(crate) fn depth_writer(resource: usize) -> Option<u64> {
+    let wrote = DEPTH_WRITER[0].load(Ordering::Relaxed);
+    let program = DEPTH_WRITER[1].load(Ordering::Relaxed);
+    (wrote == resource as u64 && program != 0).then_some(program)
+}
+
 /// One strand draw's state as the window's line prints it. The first field is
 /// the format the pipeline was made for over the one the pass attaches: they
 /// differ for a target the port backed with another format, which is a draw
@@ -842,7 +925,8 @@ pub(crate) fn raster_line(s: &RasterState) -> String {
     let mask = s.sample_mask.map_or_else(|| "-".to_string(), |m| format!("{m:#x}"));
     let mut out = format!(
         "rt={}/{} {}x{} {} writes={writes:#x} blend={blend} samples={} a2c={} depth={depth} \
-         quad_mask={mask} vp={vp} sc={sc} cull={} wind={} fill={} bias={},{},{} clip={}",
+         depth_att={} quad_mask={mask} vp={vp} sc={sc} cull={} wind={} fill={} \
+         bias={},{},{} clip={}",
         formats(&s.made),
         formats(&s.attached),
         s.size.0,
@@ -856,6 +940,7 @@ pub(crate) fn raster_line(s: &RasterState) -> String {
         },
         s.samples,
         u8::from(s.alpha_to_coverage),
+        depth_line(s.depth_attachment, s.depth_writer, s.size),
         s.cull,
         s.winding,
         s.fill,
@@ -888,6 +973,10 @@ struct RasterWindow {
     last: Option<String>,
     states: u64,
     draws: u64,
+    /// Draws whose pipeline had its depth compare made Always
+    /// (`VICTORY_HAIR_DEPTH_ALWAYS`), counted so a run says the switch reached
+    /// the draws and not only the pipelines.
+    always: u64,
 }
 
 /// The object records `t71` held when the window's first strand draw was
@@ -929,6 +1018,7 @@ static RASTER: Mutex<RasterWindow> = Mutex::new(RasterWindow {
     last: None,
     states: 0,
     draws: 0,
+    always: 0,
 });
 
 /// mac (`VICTORY_VISHAIR_PROBE`): one draw of the strand hair, as its pipeline
@@ -942,14 +1032,19 @@ pub(crate) fn note_raster(state: &RasterState) {
     }
     let line = raster_line(state);
     let mut w = RASTER.lock().unwrap_or_else(|e| e.into_inner());
-    w.note(line);
+    w.note(line, state.depth_always);
 }
 
 impl RasterWindow {
-    /// One draw under `line`: the first state is kept, every draw counted, and
-    /// a state unlike the one before it counted as a state of its own.
-    fn note(&mut self, line: String) {
+    /// One draw under `line`, with the depth compare switched to Always or not:
+    /// the first state is kept, every draw counted, a state unlike the one
+    /// before it counted as a state of its own, and the switched ones counted
+    /// apart.
+    fn note(&mut self, line: String, always: bool) {
         self.draws += 1;
+        if always {
+            self.always += 1;
+        }
         if self.last.as_deref() != Some(line.as_str()) {
             self.states += 1;
             self.last = Some(line.clone());
@@ -960,16 +1055,17 @@ impl RasterWindow {
     }
 }
 
-/// The window's strand-draw state, its draw count and its distinct states,
-/// taking them for the line.
+/// The window's strand-draw state, its draw count, its distinct states and the
+/// draws the depth switch touched, taking them for the line.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn take_raster() -> (String, u64, u64) {
+pub(crate) fn take_raster() -> (String, u64, u64, u64) {
     let mut w = RASTER.lock().unwrap_or_else(|e| e.into_inner());
     let first = w.first.take().unwrap_or_else(|| "-".to_string());
-    let taken = (first, w.draws, w.states);
+    let taken = (first, w.draws, w.states, w.always);
     w.last = None;
     w.draws = 0;
     w.states = 0;
+    w.always = 0;
     taken
 }
 
@@ -1068,7 +1164,7 @@ pub(crate) fn report(frame: u64) {
     let sample = sample_out().unwrap_or_else(|| "-".to_string());
     let snapshot = snapshot_line();
     let strand_snapshot = strand_snapshot_line();
-    let (raster, raster_draws, raster_states) = take_raster();
+    let (raster, raster_draws, raster_states, raster_always) = take_raster();
     if on() {
         WANT.lock().unwrap_or_else(|e| e.into_inner()).want();
         WANT_STRAND.lock().unwrap_or_else(|e| e.into_inner()).want();
@@ -1092,6 +1188,7 @@ pub(crate) fn report(frame: u64) {
         strand_draws = raster_draws,
         strand_states = raster_states,
         strand_state = raster,
+        strand_depth_always = raster_always,
         strand_snapshot = strand_snapshot,
         "hair locks held taken in the bitmap buffer, lanes that gave up waiting for one in the \
          window, passes the fix isolated, what the title asked to be cleared and whether the port \
@@ -1217,6 +1314,9 @@ mod tests {
             alpha_to_coverage: false,
             depth_compare: 0,
             depth_write: 0,
+            depth_attachment: None,
+            depth_writer: None,
+            depth_always: false,
             attached: [103, 0, 0, 0, 0, 0, 0, 0],
             size: (1066, 600),
             sample_mask: None,
@@ -1257,6 +1357,49 @@ mod tests {
     }
 
     #[test]
+    fn the_depth_attachment_says_what_size_it_is_beside_the_colour_target() {
+        // The strand draws' own depth, at the colour target's size: what the
+        // scene pass wrote, and what the strands test against.
+        let mut s = state();
+        s.depth_attachment = Some(DepthAttachment {
+            handle: 0x7f8a_2c00,
+            format: 252,
+            size: (1066, 600),
+            samples: 1,
+            memory: 0x10d2_0000,
+        });
+        s.depth_writer = Some(0x5d2c_3a1f_9e77_0b14);
+        let line = raster_line(&s);
+        assert!(
+            line.contains(
+                "depth_att=0x7f8a2c00 f252 1066x600 x1 mem=0x10d20000 matches last=5d2c3a1f9e770b14"
+            ),
+            "{line}"
+        );
+        // A depth a quarter of the target's is a copy of the scene's, not the
+        // depth the scene drew into.
+        s.depth_attachment.as_mut().expect("a depth").size = (533, 300);
+        s.depth_writer = None;
+        let half = raster_line(&s);
+        assert!(half.contains("533x300 x1 mem=0x10d20000 HALF last=-"), "{half}");
+        // A pass with no depth attachment at all.
+        s.depth_attachment = None;
+        assert!(raster_line(&s).contains("depth_att=-"), "{}", raster_line(&s));
+    }
+
+    #[test]
+    fn a_depth_writer_names_the_program_that_wrote_that_texture_only() {
+        // Nothing wrote this frame's depth through the texture yet.
+        assert_eq!(depth_writer(0x1234), None);
+        // A draw of the scene's program writes depth through it.
+        note_depth_writer(0x1234, 0x0000_0000_5d2c_3a1f);
+        assert_eq!(depth_writer(0x1234), Some(0x5d2c_3a1f), "the last writer");
+        // Another texture's draw is not this one's writer.
+        note_depth_writer(0x5678, 0x0000_0000_2d0c_ace6);
+        assert_eq!(depth_writer(0x1234), None, "another depth texture took the record");
+    }
+
+    #[test]
     fn a_quad_mask_of_zero_and_a_depth_state_are_both_printed() {
         let mut s = state();
         s.sample_mask = Some(0);
@@ -1291,25 +1434,33 @@ mod tests {
         let mut w = RasterWindow::default();
         // The same state three times: three draws, one state.
         for _ in 0..3 {
-            w.note("a".into());
+            w.note("a".into(), false);
         }
         assert_eq!((w.draws, w.states), (3, 1));
         assert_eq!(w.first.as_deref(), Some("a"), "the window keeps the first");
+        assert_eq!(w.always, 0, "no depth switch on these");
         // A second state, then the first again: two changes, three states.
-        w.note("b".into());
-        w.note("a".into());
+        w.note("b".into(), true);
+        w.note("a".into(), false);
         assert_eq!((w.draws, w.states), (5, 3));
+        assert_eq!(w.always, 1, "the one draw the depth switch touched");
         assert_eq!(w.first.as_deref(), Some("a"), "and only the first");
     }
 
     #[test]
     fn a_window_takes_its_state_and_starts_again() {
-        note_raster(&state());
-        let (line, draws, states) = take_raster();
-        let _ = (line, draws, states);
-        let (line, draws, states) = take_raster();
+        // `note_raster` is quiet while the probe is off, which a test cannot
+        // turn on, so the take itself is what is pinned here: a window that
+        // left a state gives it up once, then reads empty.
+        let mut w = RASTER.lock().unwrap_or_else(|e| e.into_inner());
+        w.note(raster_line(&state()), false);
+        drop(w);
+        let (line, draws, states, always) = take_raster();
+        assert_eq!((draws, states, always), (1, 1, 0), "one draw, no depth switch");
+        assert!(line.contains("rt=103/103"), "{line}");
+        let (line, draws, states, always) = take_raster();
         assert_eq!(line, "-", "nothing of this window's own left");
-        assert_eq!((draws, states), (0, 0));
+        assert_eq!((draws, states, always), (0, 0, 0));
     }
 
     #[test]

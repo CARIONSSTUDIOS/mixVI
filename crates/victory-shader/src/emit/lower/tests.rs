@@ -215,6 +215,113 @@ fn lowers_valu(body: &[u32]) -> Result<(), crate::ShaderError> {
     lower_valu(body).map(|_| ())
 }
 
+/// A multiply that flushes denormals tests each operand's exponent field
+/// once, and only once: eight instructions over a plain multiply for the
+/// first, a bitcast per operand to read its bits, an `and` with the mask and
+/// a compare each, the `or` of the two answers, the select to zero and the
+/// bitcast back. A multiply of values the block has tested already reuses
+/// those tests, and a value on both sides needs one test and no `or`.
+#[test]
+fn v_mul_legacy_f32_tests_a_value_once_in_a_block() {
+    // VOP3 `op vdst, src0, src1`, of v_mul_legacy_f32 (0x107), v_mul_f32
+    // (0x108) and v_add_f32 (0x103), where 256 + n is vn.
+    let vop3 = |op: u32, vdst: u32, s0: u32, s1: u32| -> [u32; 2] {
+        [0x35 << 26 | op << 16 | vdst, s0 | s1 << 9]
+    };
+    let count = |body: &[[u32; 2]]| {
+        let words: Vec<u32> = body.concat();
+        lower_valu(&words).unwrap().shape.instructions
+    };
+    // Two multiplies of one pair of sums, added together so both are read.
+    let twice = |op: u32| {
+        [
+            vop3(0x103, 10, 257, 258), // v10 = v1 + v2
+            vop3(0x103, 11, 259, 260), // v11 = v3 + v4
+            vop3(op, 0, 266, 267),     // v0 = v10 * v11
+            vop3(op, 9, 266, 267),     // v9 = v10 * v11
+            vop3(0x103, 0, 256, 265),  // v0 = v0 + v9
+        ]
+    };
+    assert_eq!(count(&twice(0x107)) - count(&twice(0x108)), 10, "twice");
+    // One value on both sides: one test answers for both, and there is no
+    // `or`.
+    let alone = |op: u32| {
+        [
+            vop3(0x103, 10, 257, 258), // v10 = v1 + v2
+            vop3(op, 0, 266, 266),     // v0 = v10 * v10
+            vop3(0x103, 0, 256, 259),  // v0 = v0 + v3
+        ]
+    };
+    assert_eq!(count(&alone(0x107)) - count(&alone(0x108)), 4, "alone");
+}
+
+/// A minimum or maximum flushes each operand once, reuses a flush the block
+/// already made for a value, and makes none for a value that cannot be a
+/// denormal: the result of a maximum or minimum of flushed operands is one of
+/// them, a NaN, or the fix-up's zero. So `v_max3_f32` flushes its first
+/// result no more, nor does `min(max(x, 0), 1)` the inner maximum's.
+#[test]
+fn a_minimum_or_maximum_flushes_a_value_once() {
+    // VOP3 `op vdst, src0, src1[, src2]`, where 256 + n is vn and the float
+    // operations are v_add_f32 (0x103), v_min_f32 (0x10F), v_max_f32 (0x110),
+    // v_min3_f32 (0x151), v_max3_f32 (0x154) and v_med3_f32 (0x157).
+    let vop3 = |op: u32, vdst: u32, s0: u32, s1: u32| -> [u32; 2] {
+        [0x35 << 26 | op << 16 | vdst, s0 | s1 << 9]
+    };
+    let vop3p = |op: u32, vdst: u32, s: [u32; 3]| -> [u32; 2] {
+        [0x35 << 26 | op << 16 | vdst, s[0] | s[1] << 9 | s[2] << 18]
+    };
+    let count = |body: &[[u32; 2]]| {
+        let words: Vec<u32> = body.concat();
+        lower_valu(&words).unwrap().shape.instructions
+    };
+    let sums = [
+        vop3(0x103, 10, 257, 258), // v10 = v1 + v2
+        vop3(0x103, 11, 259, 260), // v11 = v3 + v4
+        vop3(0x103, 12, 261, 262), // v12 = v5 + v6
+        vop3(0x103, 13, 263, 264), // v13 = v7 + v8
+    ];
+    // Two operations on one shared operand, then their sum so both are read.
+    let shared = |op: u32| {
+        let mut body: Vec<[u32; 2]> = sums.to_vec();
+        body.extend([
+            vop3(op, 0, 266, 267),    // v0 = op(v10, v11)
+            vop3(op, 9, 266, 269),    // v9 = op(v10, v12)
+            vop3(0x103, 0, 256, 265), // v0 = v0 + v9
+        ]);
+        body
+    };
+    // The same two with no operand in common: four flushes.
+    let apart = |op: u32| {
+        let mut body: Vec<[u32; 2]> = sums.to_vec();
+        body.extend([
+            vop3(op, 0, 266, 267),    // v0 = op(v10, v11)
+            vop3(op, 9, 268, 269),    // v9 = op(v12, v13)
+            vop3(0x103, 0, 256, 265), // v0 = v0 + v9
+        ]);
+        body
+    };
+    // One operation of three, added to a fourth sum so all of them are read.
+    let three = |op: u32| {
+        let mut body: Vec<[u32; 2]> = sums[..3].to_vec();
+        body.push(vop3p(op, 0, [266, 267, 268])); // v0 = op(v10, v11, v12)
+        body.push(vop3(0x103, 0, 256, 264));      // v0 = v0 + v8
+        body
+    };
+    // Two maxima over the same two adds: the shared operand is flushed once.
+    assert_eq!(count(&shared(0x110)) - count(&shared(0x103)), 34, "maxima sharing an operand");
+    assert_eq!(count(&apart(0x110)) - count(&apart(0x103)), 40, "maxima apart");
+    // A minimum's zero fix-up reuses the value it tested, one instruction
+    // less than a maximum's.
+    assert_eq!(count(&shared(0x10F)) - count(&shared(0x103)), 32, "minima sharing an operand");
+    assert_eq!(count(&apart(0x10F)) - count(&apart(0x103)), 38, "minima apart");
+    // The maximum of three is two maxima: the first one's result is flushed
+    // no more (the count is the whole program's).
+    assert_eq!(count(&three(0x154)), 67, "max3");
+    assert_eq!(count(&three(0x151)), 65, "min3");
+    assert_eq!(count(&three(0x157)), 95, "med3");
+}
+
 #[test]
 fn vop3_conversion_modifiers_affect_the_lowering() {
     for (op, first, second, modifier) in [

@@ -76,11 +76,60 @@ impl Host {
 fn max_min(h: Host, max: bool, a: u32, b: u32) -> u32 {
     let (a, b) = (ftz(a), ftz(b));
     let r = h.max_min(max, a, b);
-    if (a | b) & MAGNITUDE == 0 {
+    // Both operands are zeros when their or holds nothing but sign bits,
+    // which the lowering finds by shifting it left past them.
+    if (a | b) << 1 == 0 {
         if max { a & b } else { a | b }
     } else {
         r
     }
+}
+
+/// `Lower::med3` as it writes it: the three operands flushed, then
+/// `max(min(a,b), min(max(a,b), c))`, and the smallest of them where one is
+/// a NaN.
+fn med3(h: Host, a: u32, b: u32, c: u32) -> u32 {
+    let (lo, hi) = (max_min(h, false, a, b), max_min(h, true, a, b));
+    let median = max_min(h, true, lo, max_min(h, false, hi, c));
+    let least = max_min(h, false, lo, c);
+    if [a, b, c].iter().any(|&x| is_nan(ftz(x))) {
+        least
+    } else {
+        median
+    }
+}
+
+/// Whether `x` is below `y` in the console's order of them (neither a NaN):
+/// the numbers as they are, -0 below +0.
+fn below(x: u32, y: u32) -> bool {
+    let (p, q) = (f32::from_bits(x), f32::from_bits(y));
+    if p == q { x >> 31 > y >> 31 } else { p < q }
+}
+
+/// RDNA2's `v_med3_f32`: the middle of three with -0 below +0, and the
+/// smallest of them where a NaN is among them.
+fn med3_want(a: u32, b: u32, c: u32) -> u32 {
+    let v = [ftz(a), ftz(b), ftz(c)];
+    let mut rest: Vec<u32> = v.iter().copied().filter(|&x| !is_nan(x)).collect();
+    if rest.len() < 3 {
+        return match rest.len() {
+            0 => 0x7FC0_0000,
+            _ => {
+                rest.sort_by(|x, y| match (below(*x, *y), below(*y, *x)) {
+                    (true, _) => std::cmp::Ordering::Less,
+                    (_, true) => std::cmp::Ordering::Greater,
+                    _ => std::cmp::Ordering::Equal,
+                });
+                rest[0]
+            }
+        };
+    }
+    rest.sort_by(|x, y| match (below(*x, *y), below(*y, *x)) {
+        (true, _) => std::cmp::Ordering::Less,
+        (_, true) => std::cmp::Ordering::Greater,
+        _ => std::cmp::Ordering::Equal,
+    });
+    rest[1]
 }
 
 /// `Lower::legacy_mul` as it is without the switch.
@@ -165,6 +214,85 @@ fn a_minimum_or_maximum_with_a_known_operand_gives_the_same_bits() {
         }
     }
     assert!(cases > 4000, "{cases}");
+}
+
+/// RDNA2's `v_max_f32`/`v_min_f32`: of the flushed operands the larger (the
+/// smaller), the number where the other is a NaN, and -0 below +0.
+fn max_min_want(max: bool, a: u32, b: u32) -> u32 {
+    let (a, b) = (ftz(a), ftz(b));
+    match (is_nan(a), is_nan(b)) {
+        (true, _) => b,
+        (_, true) => a,
+        _ if (a | b) << 1 == 0 => {
+            if max { a & b } else { a | b }
+        }
+        _ => {
+            if below(a, b) != max { a } else { b }
+        }
+    }
+}
+
+/// The lowering's minimum and maximum are the hardware's over the edge
+/// values, with either host's choice of two equal ones.
+#[test]
+fn a_minimum_or_maximum_is_the_hardware_minimum_or_maximum() {
+    let mut cases = 0;
+    for h in HOSTS {
+        for max in [false, true] {
+            for &a in &edges() {
+                for &b in &edges() {
+                    let (got, want) = (max_min(h, max, a, b), max_min_want(max, a, b));
+                    if is_nan(want) {
+                        assert!(is_nan(got), "{h:?} max={max} {a:#x} {b:#x}: {got:#x}");
+                    } else {
+                        assert_eq!(got, want, "{h:?} max={max} {a:#x} {b:#x}");
+                    }
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert!(cases > 10_000, "{cases}");
+}
+
+/// The lowering's median is the hardware's over the edge values: zeros of
+/// either sign, denormals, infinities, quiet and signalling NaNs, and equal
+/// operands.
+#[test]
+fn a_median_of_three_is_the_hardware_median() {
+    let mut cases = 0;
+    for h in HOSTS {
+        for &a in &edges() {
+            for &b in &edges() {
+                for &c in &edges() {
+                    let (got, want) = (med3(h, a, b, c), med3_want(a, b, c));
+                    if is_nan(want) {
+                        // All three NaNs: the payload is the host's choice.
+                        assert!(is_nan(got), "{h:?} {a:#x} {b:#x} {c:#x}: {got:#x}");
+                    } else {
+                        assert_eq!(got, want, "{h:?} {a:#x} {b:#x} {c:#x}");
+                    }
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert!(cases > 100_000, "{cases}");
+}
+
+/// The shift that finds two zeros finds the same ones as the mask of both
+/// magnitudes: nothing but sign bits is nothing left after one shift.
+#[test]
+fn the_zeros_of_a_minimum_or_maximum_are_found_by_one_shift() {
+    for &a in &edges() {
+        for &b in &edges() {
+            assert_eq!(
+                (a | b) << 1 == 0,
+                (a | b) & MAGNITUDE == 0,
+                "{a:#x} {b:#x}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -419,20 +547,38 @@ fn the_flush_test_programs_are_what_their_comments_say() {
     );
 }
 
+/// A value the lowering knows to be no denormal is not flushed. What the
+/// program's own instructions say about it (a minimum or maximum of flushed
+/// operands gives one of them, a NaN or the fix-up's zero) needs no switch;
+/// a value converted from an integer, and a constant, are the switch's
+/// (`Mac::fast_flush`).
 #[test]
 fn values_known_flushed_are_not_flushed_again() {
     let both = Mac { fast_math: true, ..flush() };
+    // `v_max3_f32` is two maxima: the first one's result is flushed in
+    // neither translation, with or without a switch.
+    let off = lowered(&V_MAX3_V1_V2_V3, Mac::default());
+    for mac in [flush(), fast(), both] {
+        assert_eq!(
+            lowered(&V_MAX3_V1_V2_V3, mac).shape.instructions,
+            off.shape.instructions
+        );
+    }
+    // The switch's own: a converted integer, and a constant (the flush of
+    // `0` or `1.0` is the constant).
     for (what, body) in [
-        ("max3", V_MAX3_V1_V2_V3.to_vec()),
-        ("min of a max", vec![vop2(V_MAX_F32, 0, ZERO, 1), vop2(V_MIN_F32, 0, ONE, 0)]),
         ("max of a converted u32", vec![CVT_V2_V1, vop2(V_MAX_F32, 0, vg(1), 2)]),
+        ("min of a max with 0 and 1", vec![vop2(V_MAX_F32, 0, ZERO, 1), vop2(V_MIN_F32, 0, ONE, 0)]),
     ] {
         let off = lowered(&body, Mac::default());
         let on = lowered(&body, flush());
-        assert!(on.shape.instructions < off.shape.instructions, "{what}: {} -> {}", off.shape.instructions, on.shape.instructions);
-        let fast = lowered(&body, fast());
-        let all = lowered(&body, both);
-        assert!(all.shape.instructions <= fast.shape.instructions.min(on.shape.instructions), "{what}");
+        assert!(
+            on.shape.instructions < off.shape.instructions,
+            "{what}: {} -> {}",
+            off.shape.instructions,
+            on.shape.instructions
+        );
+        assert!(lowered(&body, both).shape.instructions <= on.shape.instructions, "{what}");
     }
     // Nothing known: the translation without the switch.
     let body = [vop2(V_MAX_F32, 0, vg(2), 1)];

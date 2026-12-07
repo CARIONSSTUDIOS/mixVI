@@ -120,6 +120,10 @@ pub mod fence;
 mod heap_worker;
 #[cfg(any(windows, test))]
 mod flights;
+// mac: `VICTORY_BARRIER_*`, the hazard localizer's switches; plain std, so its
+// tests run everywhere.
+#[cfg(any(windows, test))]
+mod barrier_all;
 // mac: `VICTORY_FLICKER_WATCH`; plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod flicker;

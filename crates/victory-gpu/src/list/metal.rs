@@ -3184,6 +3184,17 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
         let list = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         for b in list {
             if b.flags & BEGIN_ONLY != 0 {
+                // mac (`VICTORY_BARRIER_EVERY_DISPATCH`): the first half of a
+                // split barrier is still the guest saying what it will read and
+                // write; encode it rather than wait for the second half.
+                if !crate::barrier_all::every_dispatch() {
+                    continue;
+                }
+                need_barrier = true;
+                global_barrier |= b.first.is_null();
+                if !b.first.is_null() {
+                    touched.push(b.first);
+                }
                 continue;
             }
             if b.kind != 0 {
@@ -3205,7 +3216,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             }
             let before = ((b.second >> 32) as u32) & 0x01ff_ffff;
             let after = (b.last as u32) & 0x01ff_ffff;
-            if pure_read(before) && pure_read(after) {
+            // mac (`VICTORY_BARRIER_NO_RO_SKIP`): two read-only states order
+            // nothing on paper; a resource read while an earlier write to it is
+            // still in flight is exactly the flash this localizer exists for.
+            if pure_read(before) && pure_read(after) && !crate::barrier_all::no_ro_skip() {
                 continue;
             }
             need_barrier = true;

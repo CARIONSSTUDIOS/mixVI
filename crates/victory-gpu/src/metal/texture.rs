@@ -2648,15 +2648,43 @@ pub(crate) fn promote_bake_copy(
     Some(new)
 }
 
+/// mac (`VICTORY_SAMPLED_OFF`): whether a sampled view of this texture is not
+/// served it, so that the slot binds its 1x1 stand-in instead. `alias` and
+/// `epoch`'s reports leave three ways a sampled view gets pixels — a copy of
+/// title memory, a render target's own texture, a streamed handle's — that no
+/// counter separates for one surface (defect 16: a wall clock showing the
+/// outdoor sky). Unset, this is one `OnceLock` read and a `false`.
+fn refused_sampled(is_target_desc: bool, kind: crate::sampled_off::Kind, t: &MetalTexture) -> bool {
+    if is_target_desc {
+        return false;
+    }
+    let texels = crate::sampled_off::texels(t.width, t.height, t.depth_or_layers, t.mips);
+    if !crate::sampled_off::refuses(kind, texels) {
+        return false;
+    }
+    crate::sampled_off::note(t.memory, t.width, t.height, t.mips, kind);
+    WAS_REFUSED.with(|c| c.set(true));
+    true
+}
+
 fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     // A recording thread's whole wait on the frame path is here: the texture
     // map, larp's handle state and the slot it rebuilds (stall_watch).
     let _at = crate::stall_watch::enter(crate::stall_watch::Site::Resolve);
+    let is_target_desc = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0;
     // mac: a handle of larp's streamed-texture port stands where the title's
     // memory was: its texture, or none until its first change is complete.
     if crate::larp_mips::is_handle(memory as u64) {
         let shown = super::larp_textures::texture(memory as u64);
         super::larp_textures::note_view(memory as u64, desc, shown.as_deref());
+        // mac (`VICTORY_SAMPLED_OFF`): a sampled view of a streamed handle's
+        // texture is not served it, so a run says whether a surface's picture
+        // comes from a handle (`crate::sampled_off`).
+        if let Some(t) = shown.as_deref()
+            && refused_sampled(is_target_desc, crate::sampled_off::Kind::Streamed, t)
+        {
+            return None;
+        }
         if shown.is_none() {
             // Not made yet (its reads are landing): the slot keeps its
             // stand-in and a later draw asks again, as for a copy refused at
@@ -2666,7 +2694,6 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         }
         return shown;
     }
-    let is_target_desc = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0;
     crate::texcache_stats::lookup();
     let exact_key = tex_key(memory, desc, false)?;
     let target_key = tex_key(memory, desc, true)?;
@@ -2683,6 +2710,13 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         {
             if is_target_desc {
                 t.gpu_written.store(true, Ordering::Relaxed);
+            }
+            if refused_sampled(
+                is_target_desc,
+                crate::sampled_off::Kind::of_target(t.target),
+                t,
+            ) {
+                return None;
             }
             note_view_shows_target(desc, t);
             note_target_deduped(t, raw_swizzle);
@@ -2712,6 +2746,13 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             && let Some(t) = map.get(&target_key).filter(|t| t.target)
             && needed & !t.usage == 0
         {
+            if refused_sampled(
+                is_target_desc,
+                crate::sampled_off::Kind::of_target(t.target),
+                t,
+            ) {
+                return None;
+            }
             note_view_shows_target(desc, t);
             note_target_deduped(t, raw_swizzle);
             note_used(t);
@@ -2721,6 +2762,13 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             if needed & !t.usage == 0 {
                 if is_target_desc {
                     t.gpu_written.store(true, Ordering::Relaxed);
+                }
+                if refused_sampled(
+                    is_target_desc,
+                    crate::sampled_off::Kind::of_target(t.target),
+                    t,
+                ) {
+                    return None;
                 }
                 note_view_shows_target(desc, t);
                 note_target_deduped(t, raw_swizzle);

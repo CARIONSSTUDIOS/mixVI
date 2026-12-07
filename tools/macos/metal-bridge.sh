@@ -56,6 +56,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #include <string.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1280,12 +1281,23 @@ static id<MTLTexture> offscreen(CGSize size)
     return offscreen_target[slot];
 }
 
-// Screenshots (`VICTORY_SHOTS=<folder>`, `VICTORY_SHOT_TIMES=60,120`): the
-// final presented image (after MetalFX, with the UI plane) written as a PNG
-// that many seconds after the first presented frame, each taken once, on the
-// first present at or after it. Off unless both are set. The clock is the
-// first present, not the launch: a run that loads for a minute has its 60 s
-// shot at the same point of the story whatever the loading was.
+// Screenshots (`VICTORY_SHOTS=<folder>`, with `VICTORY_SHOT_TIMES=60,120`
+// and/or `VICTORY_SHOT_GAME=300,600`): the final presented image (after
+// MetalFX, with the UI plane) written as a PNG, each time taken once, on the
+// first present at or after it. Off unless a folder and a list are set.
+//
+// - `VICTORY_SHOT_TIMES` counts seconds after the first presented frame. The
+//   clock is the first present, not the launch, so a run that loads for a
+//   minute has its 60 s shot at the same point of the story whatever the
+//   loading was. Two runs at different frame rates still drift apart with it,
+//   since the route waits out a load while wall time does not.
+// - `VICTORY_SHOT_GAME` counts *game* seconds: the title's own timestep,
+//   `min(real frame time, clamp)` summed over the presents, the clamp being
+//   `VICTORY_TIME_STEP_MAX`'s (1/15 s without it) as `victory-loader`'s
+//   `time_step` snaps it. That is the clock an input script's `clock game`
+//   counts in, so the same reading is the same point of the route whatever the
+//   frame rate and whatever the loading took: the two runs of an A/B test reach
+//   the same place. Their shots are `game-<game s>-frame-<n>.png`.
 #define MAX_SHOTS 1024
 static char shots_dir[PATH_MAX];
 static double shots_at[MAX_SHOTS];
@@ -1293,6 +1305,12 @@ static int shot_count;
 static int shots_ready = -1;
 static int shot_next;
 static u64 first_present_ns;
+static double games_at[MAX_SHOTS];
+static int game_count;
+static int game_next;
+// The game clock as it stands, and the last present it counted.
+static double game_now;
+static u64 game_last_ns;
 
 // `mkdir -p`, for a folder outside Git that need not exist yet.
 static void make_folders(const char *path)
@@ -1308,50 +1326,123 @@ static void make_folders(const char *path)
     mkdir(copy, 0755);
 }
 
-static void shots_init(void)
+/// The longest step the title's clamped timers take in a frame, in seconds:
+/// `VICTORY_TIME_STEP_MAX` if it asks for one, else the title's own 1/15 s.
+/// The constants are the ones `victory-loader`'s `time_step` can point the
+/// title's two loads at, and its value is taken to the nearest of them.
+static double game_clamp(void)
 {
-    const char *dir = getenv("VICTORY_SHOTS");
-    const char *times = getenv("VICTORY_SHOT_TIMES");
-    if (!dir || !dir[0] || !times || !times[0]) return;
-    snprintf(shots_dir, sizeof(shots_dir), "%s", dir);
-    const char *p = times;
-    while (*p && shot_count < MAX_SHOTS) {
+    static const double stock = 1.0 / 15.0;
+    static const double longer[9] = {0.1, 0.125, 0.2, 0.25, 1.0 / 3.0, 0.5, 0.75, 1.0, 2.0};
+    const char *v = getenv("VICTORY_TIME_STEP_MAX");
+    if (!v) return stock;
+    char *end = NULL;
+    double asked = strtod(v, &end);
+    if (end == v || !(asked > stock && asked <= 2.0)) return stock;
+    int best = 0;
+    for (int i = 1; i < 9; i++) {
+        if (fabs(longer[i] - asked) < fabs(longer[best] - asked)) best = i;
+    }
+    return longer[best];
+}
+
+/// `list` (`60,120.5`) into `out`, in rising order so a shot can never hold up
+/// a later one. Answers how many there are.
+static int shots_parse(const char *list, double *out)
+{
+    int count = 0;
+    if (!list) return 0;
+    const char *p = list;
+    while (*p && count < MAX_SHOTS) {
         char *end = NULL;
         double seconds = strtod(p, &end);
         if (end == p) break;
-        if (seconds >= 0.0) shots_at[shot_count++] = seconds;
+        if (seconds >= 0.0) out[count++] = seconds;
         p = (*end == ',') ? end + 1 : end;
     }
-    // Taken in time order, so a shot can never hold up a later one.
-    for (int i = 1; i < shot_count; i++) {
-        double v = shots_at[i];
+    for (int i = 1; i < count; i++) {
+        double v = out[i];
         int j = i - 1;
-        while (j >= 0 && shots_at[j] > v) {
-            shots_at[j + 1] = shots_at[j];
+        while (j >= 0 && out[j] > v) {
+            out[j + 1] = out[j];
             j--;
         }
-        shots_at[j + 1] = v;
+        out[j + 1] = v;
     }
-    make_folders(shots_dir);
-    fprintf(stderr, "victory_metal: shots to %s: %d times from %.0f s since the first presented frame\n",
-            shots_dir, shot_count, shot_count ? shots_at[0] : 0.0);
+    return count;
 }
 
-// The shot due at `now`, as an index into `shots_at`, or -1.
-static int shot_due(u64 now)
+static void shots_init(void)
 {
-    if (shots_ready < 0) {
-        shots_ready = 1;
-        shots_init();
+    const char *dir = getenv("VICTORY_SHOTS");
+    if (!dir || !dir[0]) return;
+    snprintf(shots_dir, sizeof(shots_dir), "%s", dir);
+    shot_count = shots_parse(getenv("VICTORY_SHOT_TIMES"), shots_at);
+    game_count = shots_parse(getenv("VICTORY_SHOT_GAME"), games_at);
+    if (!shot_count && !game_count) return;
+    make_folders(shots_dir);
+    if (shot_count) {
+        fprintf(stderr, "victory_metal: shots to %s: %d times from %.0f s since the first presented frame\n",
+                shots_dir, shot_count, shots_at[0]);
     }
-    if (shot_next >= shot_count || !first_present_ns) return -1;
-    if ((double)(now - first_present_ns) < shots_at[shot_next] * 1e9) return -1;
-    return shot_next++;
+}
+
+/// The switch lists read once, on the first present.
+static void shots_once(void)
+{
+    if (shots_ready >= 0) return;
+    shots_ready = 1;
+    shots_init();
+}
+
+/// One present's worth of the game clock: the least of its real gap and the
+/// title's longest step, as the title's clamped timers take it. `min(present -
+/// last present, clamp)` per present is the same clock an input script's
+/// `clock game` sums (`gameinput_script`), to within the frame it is read on.
+static void game_advance(u64 now)
+{
+    shots_once();
+    if (!game_count) return;
+    static double clamp = -1.0;
+    if (clamp < 0.0) {
+        clamp = game_clamp();
+        fprintf(stderr, "victory_metal: %d shots on the game clock, whose step is capped at %.3f s\n",
+                game_count, clamp);
+    }
+    if (game_last_ns) {
+        double gap = (double)(now - game_last_ns) * 1e-9;
+        game_now += gap < clamp ? gap : clamp;
+    }
+    game_last_ns = now;
+}
+
+#define SHOT_NONE 0
+#define SHOT_TIME 1
+#define SHOT_GAME 2
+
+/// The shot due at `now`: `SHOT_TIME` or `SHOT_GAME` with `cell` set to its
+/// index in `shots_at` or in `games_at`, or `SHOT_NONE`.
+static int shot_due(u64 now, int *cell)
+{
+    shots_once();
+    if (!first_present_ns) return SHOT_NONE;
+    if (shot_next < shot_count && (double)(now - first_present_ns) >= shots_at[shot_next] * 1e9) {
+        *cell = shot_next++;
+        return SHOT_TIME;
+    }
+    if (game_next < game_count && game_now >= games_at[game_next]) {
+        *cell = game_next++;
+        return SHOT_GAME;
+    }
+    return SHOT_NONE;
 }
 
 // Writes `height` rows of `pitch` bytes as a PNG: 8-bit BGRA rows to an
-// RGBA bitmap, then AppKit's PNG encoder.
-static void save_shot(int index, u64 frame, NSUInteger width, NSUInteger height, const void *bytes, size_t pitch)
+// RGBA bitmap, then AppKit's PNG encoder. `kind` is the clock the moment `at`
+// is of ("shot" for a wall second, "game" for a game second) and the title's
+// frame number goes after it.
+static void save_shot(const char *kind, double at, u64 frame, NSUInteger width, NSUInteger height,
+                      const void *bytes, size_t pitch)
 {
     @autoreleasepool {
         NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
@@ -1366,8 +1457,8 @@ static void save_shot(int index, u64 frame, NSUInteger width, NSUInteger height,
                          bytesPerRow:(NSInteger)width * 4
                         bitsPerPixel:32];
         char path[PATH_MAX];
-        snprintf(path, sizeof(path), "%s/shot-%04d-frame-%06llu.png",
-                 shots_dir, (int)shots_at[index], (unsigned long long)frame);
+        snprintf(path, sizeof(path), "%s/%s-%04d-frame-%06llu.png",
+                 shots_dir, kind, (int)at, (unsigned long long)frame);
         if (!rep) {
             fprintf(stderr, "victory_metal: shot not saved: no bitmap for %s\n", path);
             return;
@@ -1388,9 +1479,11 @@ static void save_shot(int index, u64 frame, NSUInteger width, NSUInteger height,
             fprintf(stderr, "victory_metal: shot not saved: %s\n", path);
             return;
         }
-        fprintf(stderr, "victory_metal: shot saved %s (%lux%lu, %lu bytes) at frame %llu, %.1f s after the first presented frame\n",
+        int on_game = strcmp(kind, "game") == 0;
+        fprintf(stderr, "victory_metal: shot saved %s (%lux%lu, %lu bytes) at frame %llu, %.1f s after the first presented frame%s%0.1f%s\n",
                 path, (unsigned long)width, (unsigned long)height, (unsigned long)png.length,
-                (unsigned long long)frame, (double)(now_ns() - first_present_ns) / 1e9);
+                (unsigned long long)frame, (double)(now_ns() - first_present_ns) / 1e9,
+                on_game ? ", " : "", at, on_game ? " game s" : "");
     }
 }
 
@@ -1989,8 +2082,19 @@ static NTSTATUS present(void *p)
         // PNG when the GPU is done with it.
         id<MTLBuffer> shot_buffer = nil;
         size_t shot_pitch = 0;
-        int shot = shot_due(now_ns());
-        if (shot >= 0) {
+        const char *shot_kind = NULL;
+        double shot_at = 0.0;
+        game_advance(now_ns());
+        int shot_cell = 0;
+        int shot = shot_due(now_ns(), &shot_cell);
+        if (shot == SHOT_TIME) {
+            shot_kind = "shot";
+            shot_at = shots_at[shot_cell];
+        } else if (shot == SHOT_GAME) {
+            shot_kind = "game";
+            shot_at = games_at[shot_cell];
+        }
+        if (shot != SHOT_NONE) {
             shot_pitch = ((size_t)target.width * 4 + 255) & ~(size_t)255;
             shot_buffer = [device newBufferWithLength:shot_pitch * target.height
                                               options:MTLResourceStorageModeShared];
@@ -2021,7 +2125,8 @@ static NTSTATUS present(void *p)
                     fprintf(stderr, "victory_metal: present command buffer failed: code %ld, %s\n",
                             (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
             } else if (shot_buffer && done.status == MTLCommandBufferStatusCompleted) {
-                save_shot(shot, shot_frame, target.width, target.height, shot_buffer.contents, shot_pitch);
+                save_shot(shot_kind, shot_at, shot_frame, target.width, target.height,
+                          shot_buffer.contents, shot_pitch);
             }
             if (headless()) dispatch_semaphore_signal(in_flight);
         }];

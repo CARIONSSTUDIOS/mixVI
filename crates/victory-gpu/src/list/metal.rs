@@ -392,6 +392,9 @@ pub(crate) struct Recording {
     pass_sref_dirty: bool,
     /// Bitmask of vertex buffer slots already emitted in the open render pass.
     pass_vb_valid: u32,
+    /// True when a barrier that breaks `K_PASS` indirect-clamp lookahead
+    /// (any non-texture-only barrier) was emitted inside the open render pass.
+    pass_saw_ind_barrier: bool,
     /// Epoch-validated per-segment wrap & root-view translation caches (cleared
     /// on segment close or `move_epoch` change so every hit is already pinned
     /// in `self.current.pins`).
@@ -570,6 +573,16 @@ impl Recording {
         self.pass_blend_dirty = true;
         self.pass_sref_dirty = true;
         self.pass_vb_valid = 0;
+        self.pass_saw_ind_barrier = false;
+    }
+
+    /// Closes an open render pass before an indirect draw if a barrier that
+    /// blocks `K_PASS` indirect-clamp hoisting ran inside the pass, so the
+    /// reopened pass clamps the indirect arguments after the barrier.
+    fn prepare_render_indirect(&mut self) {
+        if self.pass_saw_ind_barrier {
+            self.end_pass();
+        }
     }
 
     #[track_caller]
@@ -2683,7 +2696,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             }
         }
         if need_barrier {
-            r.current.stream.barrier_scoped(if global_barrier || scope == 0 { 3 } else { scope });
+            let effective_scope = if global_barrier || scope == 0 { 3 } else { scope };
+            if r.pass.is_some() && effective_scope != 2 {
+                r.pass_saw_ind_barrier = true;
+            }
+            r.current.stream.barrier_scoped(effective_scope);
             if std::mem::take(&mut r.current.preskin_batch) {
                 // Keep the guest barrier, including render ordering, and end the
                 // compute encoder once the parallel skinning batch reaches it.
@@ -3040,6 +3057,7 @@ impl Recording {
             self.alpha_light(p);
             return true;
         }
+        self.prepare_render_indirect();
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
         // expand 3-corner rects into 6-vertex triangles on the GPU before the pass.
         if (kind == 0 || kind == 1)

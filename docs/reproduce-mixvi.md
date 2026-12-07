@@ -64,7 +64,7 @@ Set `VICTORY_METAL_UPGRADE_UNSEEN=1` to let low-detail texture copies be made wh
 
 `tools/macos/play-main-mac.sh` starts the build that measured **29.4-29.9 fps median, 24 low
 (5th percentile)** on the opening route (diner, cell, dorm, corridors, office, store; 600 s), on an
-M5 Pro with 24 GB, on 2026-12-07. The title caps itself at 30 fps. Build the thread QoS library once
+M5 Pro with 24 GB, on 2026-12-07, with `VICTORY_MIXVI_PROFILE=1` as in "Run the standard profile" (ray tracing fully on). The title caps itself at 30 fps. Build the thread QoS library once
 (`sh tools/macos/thread-qos.sh target/metal tools/macos/gnullvm-cc.sh`) or `VICTORY_THREAD_QOS` does
 nothing. The 6 GB texture cache is only the default on Macs with 20 GB or more. Measure with
 `python3 tools/macos/bench/logparse.py <game.log> --window 60:560 --json`.

@@ -1,7 +1,7 @@
 //! mac: shaders translated ahead of the pipeline workers, and the pipelines
 //! started early put in the order an earlier run first drew with them
-//! (`VICTORY_TRANSLATE_WORKERS=<n>` and `VICTORY_PIPELINE_FIRST_USE_ORDER=1`,
-//! both off by default).
+//! (`VICTORY_PIPELINE_FIRST_USE_ORDER=1`, off by default, and
+//! `VICTORY_TRANSLATE_WORKERS=<n>`, on by default at [`default_for`]).
 //!
 //! A pipeline worker ([`super::make`]) translates a pipeline's shaders and
 //! then has Metal compile them. How many there are is set by what the
@@ -20,6 +20,16 @@
 //! workers do, and one that finds it translated goes on to Metal at once.
 //! So the compiles at once stay what [`super::small`] allows.
 //!
+//! They are on by default, because leaving the translation to the workers
+//! makes the frame rate the pipeline rate: in the cold run of `c7-warm` the
+//! title thread spent its whole 500 ms per-frame budget
+//! ([`super::make`]) for 75 s at 2 fps, frames 1656 to 1841, while the two
+//! workers made 19 pipelines a second between translations, and 1,360 draws
+//! were dropped at their first use for a pipeline not made yet. The pool
+//! takes the translation off the two workers, so that they go from one
+//! shader to Metal without a pause, and it runs on the processors they leave
+//! (15 of this Mac's 18; eight is what it starts).
+//!
 //! The order: pipelines an earlier run drew with are started when the title
 //! creates them ([`super::make::early`]), in the order it creates them,
 //! which is not the order it draws with them. The early list is saved in
@@ -27,29 +37,59 @@
 //! started early are made in that order, and what the opening draws first is
 //! there first when nothing is in the caches.
 //!
-//! shortcut: the number of translators is the user's; nothing here looks at
-//! how busy the title's own threads are.
+//! shortcut: nothing here looks at how busy the title's own threads are; the
+//! translators sit on the efficiency cores with them ([`BY_DEFAULT`]).
 
 use std::sync::OnceLock;
 
 /// The most translators a run gets.
 const MOST: usize = 16;
 
-/// Translators beside the pipeline workers (`VICTORY_TRANSLATE_WORKERS`), 0
-/// unless set: every shader is then translated by the worker that makes its
-/// pipeline, as before.
+/// The most translators a run starts by itself ([`default_for`]). They ask
+/// for the class of the efficiency cores, where the title's own background
+/// threads are too, and the workers they feed are two or three: eight keeps
+/// them fed without asking for every one of those cores.
+const BY_DEFAULT: usize = 8;
+
+/// Translators beside the pipeline workers (`VICTORY_TRANSLATE_WORKERS`):
+/// those [`default_for`] gives unless the switch says otherwise, and none if
+/// it says `0` (every shader is then translated by the worker that makes its
+/// pipeline, as it was).
 pub(crate) fn translators() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
-        let n = parse(std::env::var("VICTORY_TRANSLATE_WORKERS").ok().as_deref());
-        if n != 0 {
-            tracing::info!(
-                translators = n,
-                "VICTORY_TRANSLATE_WORKERS: shaders are translated ahead of the pipeline workers"
-            );
-        }
+        let n = chosen(
+            std::env::var("VICTORY_TRANSLATE_WORKERS").ok().as_deref(),
+            std::thread::available_parallelism().map_or(0, |n| n.get()),
+            super::small::limits(),
+        );
+        tracing::info!(
+            translators = n,
+            "shaders are translated ahead of the pipeline workers \
+             (VICTORY_TRANSLATE_WORKERS; 0: by the workers themselves, as before)"
+        );
         n
     })
+}
+
+/// The translators a run starts: as many as the switch names, else those the
+/// processors and the pipeline workers allow.
+fn chosen(value: Option<&str>, cores: usize, pipelines: super::small::Limits) -> usize {
+    if value.is_some() {
+        return parse(value);
+    }
+    default_for(cores, pipelines)
+}
+
+/// The translators a run starts when the switch says nothing: the processors
+/// the pipeline workers leave, at most [`BY_DEFAULT`]. The workers are few
+/// because of what Metal's compiles cost in memory ([`super::small`]), and on
+/// a shader cache that has none of a run's translations their time goes on our
+/// translator instead of on Metal, so what a frame waits for is behind it.
+fn default_for(cores: usize, pipelines: super::small::Limits) -> usize {
+    cores
+        .saturating_sub(pipelines.workers + pipelines.screen)
+        .min(BY_DEFAULT)
 }
 
 /// The translators a switch value stands for: none if it is unset or not a
@@ -175,6 +215,30 @@ mod tests {
         assert_eq!(parse(Some("0")), 0);
         assert_eq!(parse(Some(" 6 ")), 6);
         assert_eq!(parse(Some("100")), MOST);
+    }
+
+    /// The switch still decides when it is set, `0` included.
+    #[test]
+    fn the_switch_overrides_the_default() {
+        let mac = super::super::small::Limits { workers: 2, screen: 1 };
+        assert_eq!(chosen(Some("0"), 18, mac), 0, "off: the workers translate");
+        assert_eq!(chosen(Some("3"), 18, mac), 3);
+    }
+
+    /// Unset, a run translates on the processors the pipeline workers leave:
+    /// the two that make this Mac's pipelines do not translate as well.
+    #[test]
+    fn a_cold_run_translates_beside_the_pipeline_workers() {
+        let small = super::super::small::Limits { workers: 2, screen: 1 };
+        assert_eq!(default_for(18, small), BY_DEFAULT, "the 18-processor Mac of the runs");
+        assert_eq!(default_for(6, small), 3, "a four-core Mac that is a small one");
+        assert_eq!(default_for(3, small), 0, "no processor left over");
+        assert_eq!(default_for(2, small), 0);
+        assert_eq!(default_for(0, small), 0);
+        let large = super::super::small::Limits { workers: 8, screen: 2 };
+        assert_eq!(default_for(12, large), 2);
+        assert_eq!(default_for(32, large), BY_DEFAULT, "never more than the cap");
+        assert!(default_for(usize::MAX, small) == BY_DEFAULT);
     }
 
     /// An entry goes after the ones of its place or an earlier one, and one

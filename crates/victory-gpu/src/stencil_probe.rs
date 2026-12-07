@@ -69,6 +69,12 @@ pub(crate) const KEPT_PLANES: usize = 4;
 /// Values one line names, most common first.
 pub(crate) const TOP: usize = 4;
 
+/// What the read-back buffer is filled with before the copy: a plane that never
+/// landed reads as this one value from end to end, which no copy of a real
+/// stencil plane makes (it would mean every texel holds 205), so the line can
+/// say `copy=no` rather than an all-zero plane that reads like "no stencil".
+pub(crate) const SENTINEL: u8 = 0xcd;
+
 /// Whether the probe is on (`VICTORY_STENCIL_PROBE=1`).
 pub(crate) fn probe_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -204,19 +210,28 @@ impl fmt::Display for Tally {
 
 /// One plane, as the window prints it: the descriptor the pass reads it
 /// through and what its stencil holds. An all-zero plane is the answer that
-/// binding the stencil would change nothing.
+/// binding the stencil would change nothing, so the line also says whether the
+/// copy landed at all ([`SENTINEL`]): a copy that never landed reads as zeros
+/// too, and the two mean opposite things.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Plane {
-    /// `t213 Srv i7 1280x720 fmt=19/260`: the register the pass reads, the
-    /// heap index of the slot, the plane's size and the slot's console and
-    /// Metal formats.
+    /// `t213 Srv i7 1280x720 fmt=19/260 rows=204/720`: the register the pass
+    /// reads, the heap index of the slot, the plane's size and the slot's
+    /// console and Metal formats, and the rows read of the plane's own.
     pub label: String,
     pub tally: Tally,
+    /// Whether the copy landed: false when every byte read is still the fill
+    /// [`SENTINEL`], which no copy made.
+    pub landed: bool,
 }
 
 impl fmt::Display for Plane {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.label, self.tally)
+        write!(f, "{} {}", self.label, self.tally)?;
+        if !self.landed {
+            f.write_str(" copy=no")?;
+        }
+        Ok(())
     }
 }
 
@@ -357,10 +372,11 @@ impl Read {
         // segment that recorded the copy has finished; the rows read are inside
         // it.
         let bytes = unsafe { std::slice::from_raw_parts(self.data as *const u8, self.len) };
-        Plane {
-            label: self.label.clone(),
-            tally: Tally::of_rows(bytes, self.pitch, self.rows, self.width),
-        }
+        let tally = Tally::of_rows(bytes, self.pitch, self.rows, self.width);
+        // Every byte read still the fill says no copy landed: the buffer's rows
+        // were never written.
+        let landed = !(tally.bytes > 0 && tally.distinct == 1 && tally.top[0] == (SENTINEL, tally.bytes));
+        Plane { label: self.label.clone(), tally, landed }
     }
 }
 
@@ -402,13 +418,16 @@ pub(crate) fn record(
         metal.release(mirror.handle);
         return None;
     };
+    // SAFETY: the buffer's persistent mapping, `len` bytes of it, which is the
+    // allocation's own length.
+    unsafe { std::ptr::write_bytes(buffer.cpu as *mut u8, SENTINEL, len) };
     stream.barrier();
     stream.sync_depth(5, stencil.handle, mirror.handle, width, height);
     stream.barrier();
     stream.download(mirror.handle, 0, 0, [0, 0, 0], [width, rows, 1], buffer.handle, 0, pitch, pitch * u64::from(rows));
     stream.barrier();
     Some(Read {
-        label,
+        label: format!("{label} rows={rows}/{height}"),
         mirror: mirror.handle,
         buffer: buffer.handle,
         data: buffer.cpu,
@@ -446,7 +465,7 @@ mod tests {
     }
 
     fn plane(label: &str) -> Plane {
-        Plane { label: label.into(), tally: Tally::default() }
+        Plane { label: label.into(), tally: Tally::default(), landed: true }
     }
 
     #[test]
@@ -488,16 +507,35 @@ mod tests {
     }
 
     #[test]
-    fn a_plane_names_its_descriptor_its_slot_its_size_and_its_formats() {
+    fn a_plane_names_its_descriptor_its_size_its_formats_and_what_it_holds() {
         let plane = Plane {
-            label: "t213 Srv i7 1280x720 fmt=19/260".into(),
-            tally: Tally { bytes: 262_144, nonzero: 180_334, distinct: 3, top: [(255, 179_000), (1, 1_200), (128, 134), (0, 0)] },
+            label: "t213 Srv i7 1280x720 fmt=19/260 rows=204/720".into(),
+            tally: Tally {
+                bytes: 261_120,
+                nonzero: 180_334,
+                distinct: 3,
+                top: [(255, 179_000), (1, 1_200), (128, 134), (0, 0)],
+            },
+            landed: true,
         };
         assert_eq!(
             plane.to_string(),
-            "t213 Srv i7 1280x720 fmt=19/260 bytes=262144 nonzero=180334 distinct=3 \
-             top=255:179000,1:1200,128:134"
+            "t213 Srv i7 1280x720 fmt=19/260 rows=204/720 bytes=261120 nonzero=180334 \
+             distinct=3 top=255:179000,1:1200,128:134"
         );
+    }
+
+    #[test]
+    fn a_copy_that_never_landed_says_so_and_is_not_an_all_zero_plane() {
+        // What the fill reads as: no copy, not a plane of 205s.
+        let fill = [SENTINEL; 4];
+        let tally = Tally::of_rows(&fill, 4, 1, 4);
+        let missed = Plane { label: "t213 Srv i7 1280x720 fmt=19/260 rows=204/720".into(), tally, landed: false };
+        assert!(missed.to_string().ends_with("copy=no"), "{missed}");
+        let zeros = Tally::of_rows(&[0u8; 4], 4, 1, 4);
+        let empty = Plane { tally: zeros, landed: true, ..missed.clone() };
+        assert!(!empty.to_string().contains("copy=no"), "an all-zero plane landed: {empty}");
+        assert!(empty.to_string().contains("nonzero=0 distinct=1 top=0:4"), "{empty}");
     }
 
     #[test]

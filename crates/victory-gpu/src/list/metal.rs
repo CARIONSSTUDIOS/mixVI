@@ -846,6 +846,11 @@ impl Recording {
     /// plane (its `.g` is a constant 0), so the plane is what says whether
     /// binding the stencil instead would give the shader anything at all.
     /// Nothing is bound differently and nothing is written back.
+    ///
+    /// Only ever reached for a compute stage (the `ray` line's), where the
+    /// compute and blit encoders this records are the ones a dispatch opens and
+    /// reopens itself; a render pass would be ended under the commands that
+    /// still mean to use it.
     fn stencil_plane(
         &mut self,
         u: &victory_shader::UsedResource,

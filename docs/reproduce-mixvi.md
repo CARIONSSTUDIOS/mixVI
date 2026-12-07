@@ -83,6 +83,8 @@ The window still exists, and it must stay *shown*: the title ends its own proces
 
 `VICTORY_SHOTS=<folder>` with `VICTORY_SHOT_TIMES=60,120` writes the final presented image (after MetalFX, with the UI plane over it) as a PNG, that many seconds **after the first presented frame** in the log, not after the launch, so a slow load does not move the shot. Each time is taken once, on the first present at or after it, and each shot logs its frame number and path.
 
+`VICTORY_SHOT_GAME=300,600` instead writes the shot that many **game** seconds in: the title's own timestep, `min(real frame time, VICTORY_TIME_STEP_MAX)` summed over the presents, which is the clock an input script's `clock game` counts in. Two runs then reach the same point of the route whatever their frame rate and whatever the loading took, where wall seconds drift apart (the route waits out a load, the wall clock does not: two runs of one route were 5 to 10 game seconds apart by 485 s). Their files are named `game-<game s>-frame-<n>.png` against the wall clock's `shot-<wall s>-frame-<n>.png`, and both carry the title's frame number. `tools/macos/bench/run.sh --shots-at 300,600` is the same list through the runner.
+
 ```sh
 tools/macos/bench/run.sh --seconds 600 --window 60:590 --shots 30 \
   -- ~/Development/gta6-game/game_scarlett_master.exe --console series-s
@@ -100,6 +102,21 @@ tools/macos/bench/batch.sh --runs 3 --seconds 600 --shots 30 --trial "VICTORY_ME
 ```
 
 It runs control, trial, control, trial ... and prints each arm's median together with the spread of the control runs, which changes nothing and therefore measures the noise of that batch on that Mac. A difference smaller than that spread is reported as `no proven difference`. Reprint a batch with `python3 tools/macos/bench/summary.py --batch <run id prefix>`, and check the parser and the row with `tools/macos/bench/tests/test-report.sh`.
+
+### A/B: two runs of one route, the same moments
+
+Run the same scripted route twice with `VICTORY_INPUT_SCRIPT` and `--shots-at`, then put the two shot folders side by side:
+
+```sh
+VICTORY_INPUT_SCRIPT=~/MIXVI-runs/record/explore.txt \
+  tools/macos/bench/run.sh --seconds 600 --shots-at 60,120,300,600 --label ab-a \
+  -- ~/Development/gta6-game/game_scarlett_master.exe --console series-s
+# ... the same for arm B into ~/MIXVI-runs/ab-b ...
+python3 tools/macos/bench/abdiff.py ~/MIXVI-runs/ab-a/shots ~/MIXVI-runs/ab-b/shots \
+  --out ~/MIXVI-runs/ab-a-vs-b
+```
+
+`abdiff.py` pairs the shots by game second when both folders have them, and otherwise by the nearest frame number, which is what today's `shot-` folders allow. Per pair it writes `<pair>-side.png` (A left, B right) and `<pair>-diff.png` (the difference, multiplied by `--gain`, 4 by default), and `report.md` lists every pair largest change first with the mean absolute difference of the luma, PSNR and SSIM, so the biggest changes are read first. `--pair wall` pairs equal wall seconds instead, which shows what the clock costs: the same two runs at the same wall second were 214 frames apart by 500 s. Check the tool with `tools/macos/bench/tests/test-abdiff.sh`, which makes known colours and asserts the scores; it needs `ffmpeg` and `ffprobe`.
 
 ## Repeat a bounded opening test
 

@@ -290,6 +290,11 @@ mod hot_pages;
 // Its rules are plain std, so their tests run everywhere.
 #[cfg(any(windows, test))]
 mod texback;
+// mac: the owner of a range of title memory, so a texture made for the owner
+// before it is not served to the one after (`VICTORY_TEX_EPOCH`); plain std, so
+// its rules' tests run everywhere.
+#[cfg(any(windows, test))]
+mod tex_epoch;
 #[cfg(windows)]
 mod texture;
 // mac: stage 2's tile plan (`VICTORY_ALIAS_PHYSICAL`); plain std, so its

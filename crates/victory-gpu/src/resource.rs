@@ -1618,6 +1618,15 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// mac (`VICTORY_TEX_EPOCH`): the console memory a texture covers — where it
+/// starts and the bytes of its layout. `None` for a buffer, a null handle, and
+/// a description with no layout.
+pub(crate) fn console_range(this: This) -> Option<(usize, usize)> {
+    let (memory, desc) = texture_memory(this)?;
+    let size = texture_layout(&desc).map_or(0, |t| t.size as usize);
+    (size != 0).then_some((memory as usize, size))
+}
+
 /// A texture's description as words (the layout of placed views'
 /// resource descriptions); `None` for buffers.
 pub(crate) fn texture_desc(this: This) -> Option<[u32; 14]> {
@@ -2912,7 +2921,7 @@ pub(crate) extern "system" fn create_placed(
     }
     object::add_ref(heap);
     let backing = Backing::Placed { heap, offset };
-    hand_out_resource(
+    let made = hand_out_resource(
         desc,
         h.desc.properties,
         h.desc.flags,
@@ -2921,7 +2930,27 @@ pub(crate) extern "system" fn create_placed(
         clear,
         iid,
         out,
-    )
+    );
+    // mac (`VICTORY_TEX_EPOCH`): a placed resource made over memory a texture
+    // of the title's is cached at means the memory changed hands.
+    if made == S_OK
+        && let Some(size) = footprint(&desc).map(|info| info.size as usize)
+    {
+        // SAFETY: placement checked the range lies inside the heap.
+        let address = unsafe { h.memory.ptr.as_ptr().add(offset as usize) } as usize;
+        placed_changed_hands(address, size);
+    }
+    made
+}
+
+/// mac (`VICTORY_TEX_EPOCH`): the resource placed at `address` covers `size`
+/// bytes of title memory, a change of hands if a texture is cached there
+/// (`crate::metal::texture::placed_over_cached`).
+fn placed_changed_hands(address: usize, size: usize) {
+    #[cfg(windows)]
+    crate::metal::texture::placed_over_cached(address, size);
+    #[cfg(not(windows))]
+    let _ = (address, size);
 }
 
 extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {

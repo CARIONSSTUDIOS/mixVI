@@ -972,6 +972,9 @@ impl Metal {
             // mac: which way one surface comes to show another resource's
             // picture (`VICTORY_ALIAS_BLAME`).
             crate::alias_blame::log(frames);
+            // mac: the owner of a range of title memory, and the textures made
+            // for the one before it (`VICTORY_TEX_EPOCH`).
+            crate::tex_epoch::log(frames);
             // mac: what the screen probes' ray activation reads, and what the
             // port bound for it, once a window (`VICTORY_RAY_PROBE`).
             crate::ray_probe::report(frames);

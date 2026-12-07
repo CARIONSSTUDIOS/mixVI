@@ -2970,6 +2970,13 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             if b.kind != 0 {
                 // Aliasing (1) or UAV (2) barrier.
                 need_barrier = true;
+                if b.kind == 1 {
+                    // mac (`VICTORY_TEX_EPOCH`): an aliasing barrier is the
+                    // console saying this memory changed hands — the resource
+                    // it says held it, and the one it says holds it now.
+                    crate::metal::texture::changed_hands_of(b.first);
+                    crate::metal::texture::changed_hands_of(b.second as This);
+                }
                 if b.kind == 1 || b.first.is_null() {
                     global_barrier = true;
                 } else {

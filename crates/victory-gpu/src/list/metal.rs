@@ -1450,10 +1450,12 @@ impl Recording {
         // picture through (`VICTORY_STANDIN_BY_PROGRAM`'s kept-stale line).
         let kept_stale_counted = crate::keep_stale::count_on();
         // mac: whether this draw's stages include the hair's, whose strand
-        // buffers the line fingerprints (`crate::hair_probe`); once a stage,
-        // and nothing at all with the switch off.
-        let hair = crate::hair_probe::on()
-            && p.stages.iter().any(|(shader, _)| crate::hair_probe::draws_hair(&shader.hash));
+        // buffers the line fingerprints (`crate::hair_probe`). The strand
+        // draws are the same for both probes: the vis-hair probe reads the
+        // records these draws read (`crate::vishair`), so the stage scan is
+        // kept and each switch decides separately.
+        let hair_program = p.stages.iter().any(|(shader, _)| crate::hair_probe::draws_hair(&shader.hash));
+        let hair = crate::hair_probe::on() && hair_program;
         // mac (`VICTORY_VISHAIR_CLEAR`, `VICTORY_VISHAIR_PROBE`): whether this
         // stage is the hair's visibility pass, whose output slot is `u10`.
         let vis = crate::vishair::counting() && crate::vishair::is_vis(&shader.hash);
@@ -1565,10 +1567,9 @@ impl Recording {
                     // its two half floats out of - the strand's own width and
                     // the ribbon's seed - copied once a window for the frame
                     // line's `strand_widths` (`crate::vishair`).
-                    if hair
+                    if crate::vishair::wants_strands(hair_program)
                         && u.kind == victory_shader::native::ResourceType::Srv
                         && u.lower_bound == 73
-                        && crate::vishair::wants_strands()
                         && let Some((bytes, len)) = strand_bytes(at)
                     {
                         // SAFETY: a title buffer is wrapped in place and the

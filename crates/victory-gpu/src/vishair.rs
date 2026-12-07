@@ -188,11 +188,13 @@ pub(crate) enum Write {
     Value,
     /// A fill or clear kernel over title memory (a buffer `ClearUnorderedAccessView`).
     Fill,
+    /// A discard of a texture in that memory (`DiscardResource`, a no-op here).
+    Discard,
 }
 
 impl Write {
     /// Every kind, for the window's line.
-    pub(crate) const ALL: [Write; 3] = [Write::Copy, Write::Value, Write::Fill];
+    pub(crate) const ALL: [Write; 4] = [Write::Copy, Write::Value, Write::Fill, Write::Discard];
 
     /// How the line names it.
     pub(crate) fn name(self) -> &'static str {
@@ -200,15 +202,16 @@ impl Write {
             Write::Copy => "copy",
             Write::Value => "value",
             Write::Fill => "fill",
+            Write::Discard => "discard",
         }
     }
 }
 
 /// Writes of a kind over a live render target's span in the window.
-static OVER_TARGET: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static OVER_TARGET: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Writes of a kind over the pass's own output span in the window.
-static OVER_OUT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static OVER_OUT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Title memory of the pass's output texture, learned from the slot a dispatch
 /// binds ([`note_out`]): what [`note_write`] matches against and what the
@@ -240,6 +243,19 @@ pub(crate) fn note_clear_out(memory: usize, len: usize) {
     if out.is_some_and(|(start, end)| crate::alias_blame::overlaps(memory, len, (start, end))) {
         CLEARS_OUT.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// mac (`VICTORY_VISHAIR_PROBE`): a `DiscardResource` of `resource`, counted
+/// when the texture's memory is inside a live render target's span. The region
+/// is not read: the line counts discards, not their rectangles.
+#[cfg(windows)]
+pub(crate) fn note_discard(resource: crate::object::This) {
+    if !counting() {
+        return;
+    }
+    let Some((memory, _)) = crate::resource::texture_memory(resource) else { return };
+    let Some((_, _, size)) = crate::resource::title_texture(resource) else { return };
+    note_write(Write::Discard, memory as usize, size);
 }
 
 /// A write of `kind` into title memory `[memory, memory + len)`, counted when

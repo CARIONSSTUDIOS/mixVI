@@ -45,6 +45,9 @@ pub struct Settings {
 
 pub use super::plain::{At, WORLD_DRAWS};
 
+/// A record seen closed: its bytes (if any) and the states it changes.
+type Closed = (Option<Arc<Vec<u8>>>, Arc<Vec<Change>>);
+
 impl Settings {
     /// From `VICTORY_RECORD`, `VICTORY_RECORD_AT` (seconds, `f<frame>`, or
     /// `w<frames after the world's first>`), `VICTORY_RECORD_FRAMES` and
@@ -305,7 +308,7 @@ struct ListInner {
     whole: bool,
     bytes: Vec<u8>,
     changes: Vec<Change>,
-    closed: Option<(Option<Arc<Vec<u8>>>, Arc<Vec<Change>>)>,
+    closed: Option<Closed>,
 }
 
 impl ListState {
@@ -319,7 +322,7 @@ impl ListState {
     /// The recording closed last: its commands if it was recorded whole,
     /// and the states it changes. None if it was not seen closed since its
     /// reset.
-    pub(super) fn closed(&self) -> Option<(Option<Arc<Vec<u8>>>, Arc<Vec<Change>>)> {
+    pub(super) fn closed(&self) -> Option<Closed> {
         lock(&self.inner).closed.clone()
     }
 }
@@ -604,8 +607,8 @@ impl Recorder {
         };
         let subs = gpu::subresources(&desc);
         let is_buffer = desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
-        // SAFETY: a live buffer.
         let va = if is_buffer {
+            // SAFETY: a live buffer.
             unsafe { object.GetGPUVirtualAddress() }
         } else {
             0

@@ -40,6 +40,7 @@ const ORDER: Mac = Mac {
     whole_wave_no_lds: false,
     code_table_loads: false,
     cross_page_reads: false,
+    smem_page_reuse: false,
     metal_read_feedback: false,
     metal_bvh_read_feedback_only: false,
     wave32_mask_joins: false,
@@ -512,7 +513,7 @@ fn step(g: &mut Group, n: usize, quads: &[Quad; 64]) {
         }
         2..=9 => {
             let round = (w.pc as u32 - 2) / 2;
-            let sets = w.pc % 2 == 0;
+            let sets = w.pc.is_multiple_of(2);
             for l in lanes {
                 let i = l - w.first;
                 let has = quads[l].class_at == Some(round);

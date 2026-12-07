@@ -575,6 +575,7 @@ impl TargetDump {
             return;
         }
         // The segment has completed, and owns the shared buffer until Drop.
+        // SAFETY: the buffer is this segment's until it drops, and the slice is used within.
         let bytes = unsafe { std::slice::from_raw_parts(self.buffer.cpu as *const u8, self.len) };
         if let Some(frame) = self.path.file_stem().and_then(|name| name.to_str())
             .and_then(|name| name.strip_prefix("primary-probe-traversal-frame"))
@@ -1021,6 +1022,7 @@ impl Recording {
                 "20b78ee12ecdb57d" => "sun-cascade-checkerboard-pppc",
                 "d7db57731ada919b" => "sun-cascade-alpha-pppc",
                 "f133e35efed2a48a" => "sun-cascade-alpha-checkerboard-pppc",
+                "fa0bd10a35bfef3c" => "sun-misc-alpha-pppc",
                 _ => return,
             }
         } else if matches!(hash, "f133e35efed2a48a" | "ce79e9eba7ae0348") {
@@ -1323,8 +1325,8 @@ impl Recording {
         let Some(layout) = self.probe_constants_bytes(1, (0, 1424)) else { return };
         let Some(indices) = layout.get(0x218..0x220) else { return };
         let Some((start, end, step, heap)) = self.heap_spans[0] else { return };
-        let indices: BTreeSet<_> = indices.chunks_exact(4)
-            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap())).collect();
+        let indices: BTreeSet<_> = indices.as_chunks::<4>().0.iter()
+            .map(|bytes| u32::from_le_bytes(*bytes)).collect();
         for index in indices {
             let Some(address) = start.checked_add(u64::from(index) * step).filter(|at| *at < end) else { continue };
             let title = crate::descriptor::view(address);
@@ -1373,7 +1375,7 @@ impl Recording {
             const STRIDE: usize = 136;
             let mut data = vec![0; bytes.min(128 << 10) as usize];
             if crate::host::read_into(address as *const u8, &mut data) {
-                for (record, words) in data.chunks_exact(STRIDE).enumerate() {
+                for (record, words) in data.as_chunks::<STRIDE>().0.iter().enumerate() {
                     let ty = words[0] & 3;
                     let offset = match ty {
                         2 => 4,
@@ -2200,6 +2202,8 @@ impl Recording {
         self.probe_indirect_arguments(frame, stage, records_address, records, stride, max, count);
     }
 
+    // The record and its span are the probe's separate facts.
+    #[allow(clippy::too_many_arguments)]
     fn probe_indirect_arguments(
         &mut self,
         frame: u64,
@@ -2513,7 +2517,8 @@ impl Recording {
     }
 
     fn probe_indirect_resolve_inputs(&mut self, frame: u64, origin: [u32; 2], hash: &str) {
-        let (stage, bindings, constants, buffers): (_, &[(u8, u32)], _, &[(u8, u32)]) = match hash {
+        type Ranges = &'static [(u8, u32)];
+        let (stage, bindings, constants, buffers): (_, Ranges, _, Ranges) = match hash {
             SCREEN_PROBE_RESOLVE => ("indirect-resolve1-input", &[
                 (0, 448), (0, 464), (0, 640), (0, 688), (1, 32), (1, 40), (1, 56), (1, 72), (1, 88), (1, 112),
             ], (0, 960), &[(0, 304)]),
@@ -4468,6 +4473,8 @@ impl Recording {
         self.probe_depth_view_region(texture, view, (w, h), folder, name, stencil, None);
     }
 
+    // The view and where it is read are the probe's separate facts.
+    #[allow(clippy::too_many_arguments)]
     fn probe_depth_view_region(
         &mut self,
         texture: Arc<MetalTexture>,

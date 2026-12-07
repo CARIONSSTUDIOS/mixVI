@@ -36,6 +36,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64};
 use super::{Flight, KIND_DECLARED, KIND_HEAPS, KIND_MARKED, Planned, join, line, programs, touches};
 use crate::host::lander;
 
+/// A shadow's copied spans of title memory.
+type CopiedSpans = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
+
 /// What a texture's range meets in a flight's plan ([`class`]). The first
 /// two may go ahead; the others wait.
 const PROGRAMS: usize = 0;
@@ -366,7 +369,7 @@ pub(super) fn landed(seq: u64) {
 /// pages its title-memory programs wrote (`by_table`, `memory::bind`).
 pub(crate) fn verify_landed(
     value: u64,
-    copies: &[(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)],
+    copies: &[CopiedSpans],
     extra: &[(usize, usize)],
     by_table: &[usize],
 ) {

@@ -615,7 +615,7 @@ pub(crate) fn name_complete_holding(address: u64, len: u64) {
 }
 
 fn name_holding_range(address: u64, len: u64, complete: bool) {
-    if address < 0x10000 || address >= TOP {
+    if !(0x10000..TOP).contains(&address) {
         return;
     }
     let first_covered = is_page_covered(address);
@@ -920,8 +920,8 @@ fn drain_bitmap_inner(recover: bool) -> u64 {
         }
     };
     let current_owners = recover.then(owners);
-    for blk in 1..=n_blocks {
-        let region = u64::from(BLOCK_REGION[blk].load(Ordering::Acquire)) << 28;
+    for (blk, block_region) in BLOCK_REGION.iter().enumerate().skip(1).take(n_blocks) {
+        let region = u64::from(block_region.load(Ordering::Acquire)) << 28;
         let base_word = blk * WORDS_PER_BLOCK;
         let mut run: Option<(usize, usize)> = None;
         for w in 0..WORDS_PER_BLOCK {
@@ -968,7 +968,7 @@ fn drain_bitmap_inner(recover: bool) -> u64 {
     if recovered != 0 {
         static RECOVERY_BATCH: AtomicU64 = AtomicU64::new(0);
         let batch = RECOVERY_BATCH.fetch_add(1, Ordering::Relaxed);
-        if batch < 16 || batch % 64 == 0 {
+        if batch < 16 || batch.is_multiple_of(64) {
             tracing::info!(frame = crate::frame::current(), batch, missed = misses.len(), recovered,
                 "metal restored title pages requested by shaders");
         }

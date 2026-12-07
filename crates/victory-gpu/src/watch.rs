@@ -2091,11 +2091,11 @@ pub(crate) fn notify_written(at: usize, len: usize) -> usize {
     let held = |g: &Guards| {
         g.holders.range(first..last).next().is_some() || g.alias_of.range(first..last).next().is_some()
     };
-    if crate::nmt_copies::locks() && !held(&*guards_read()) {
+    if crate::nmt_copies::locks() && !held(&guards_read()) {
         return 0;
     }
     let mut g = guards();
-    if !held(&*g) {
+    if !held(&g) {
         return 0;
     }
     let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();

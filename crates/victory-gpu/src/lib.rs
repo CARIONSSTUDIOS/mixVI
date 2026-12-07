@@ -48,6 +48,13 @@ mod alias_plan;
 mod batch;
 #[cfg(windows)]
 mod bindless;
+// mac: larp's streamed-texture handles (`VICTORY_LARP_MIPS`).
+pub mod larp_mips;
+#[cfg(windows)]
+pub mod larp_layer;
+// mac: larp's allocator of streamed memory (`VICTORY_LARP_MIPS=1`).
+#[cfg(windows)]
+pub mod larp_pager;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(any(windows, test))]
@@ -104,6 +111,10 @@ mod hold;
 mod host;
 #[cfg(windows)]
 mod indirect;
+// mac: float clear values for integer render targets (D3D11.3 5.2.3.1);
+// plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod int_clear;
 pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;
@@ -301,6 +312,13 @@ pub fn metal_memory_unmapping(at: usize, len: usize) {
     }
 }
 
+/// Whether the GPU work queued before `token` (from
+/// [`metal_memory_unmapping_physical`]) has finished.
+#[cfg(windows)]
+pub fn metal_token_finished(token: u64) -> bool {
+    metal::queue::token_finished(token)
+}
+
 /// Defers the GPU wait when unmapping an XMem view backed by a `MetalPhysicalHeap`.
 #[cfg(windows)]
 pub fn metal_memory_unmapping_physical(at: usize, len: usize) -> Option<u64> {
@@ -343,6 +361,21 @@ pub use watch::{
     Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,
     title_memory_remapped, writing as kernel_will_write,
 };
+
+/// mac: whether `[at, at + len)` is a read buffer of larp's streamed-texture
+/// handles (`VICTORY_LARP_MIPS=1`): a storage request's destination that is
+/// ours, not title memory.
+#[cfg(windows)]
+pub fn larp_read_buffer(at: usize, len: usize) -> bool {
+    metal::larp_textures::is_read_buffer(at, len)
+}
+
+/// mac: a storage request into a read buffer of larp's handles has ended
+/// (`ok`: it succeeded).
+#[cfg(windows)]
+pub fn larp_landed(at: usize, len: usize, ok: bool) {
+    metal::larp_textures::landed(at, len, ok);
+}
 
 /// [`shader_cache::under_wine`], asked once: it looks `wine_get_version` up
 /// in ntdll, which takes Wine's loader lock, and draws ask it per descriptor,

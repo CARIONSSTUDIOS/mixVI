@@ -182,6 +182,9 @@ impl NativeProgram {
     /// the console does at pipeline creation for that format).
     pub fn patched_code(&self) -> Vec<u8> {
         let mut code = self.code.clone();
+        // Stretches swapped for other code (`VICTORY_CODE_PATCHES`, mac);
+        // none unless a table is given.
+        crate::code_patches::apply(&mut code);
         if let StageIo::Ps { patches, .. } = &self.io {
             for p in patches {
                 let at = p.offset as usize * 4;

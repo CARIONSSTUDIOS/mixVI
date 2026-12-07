@@ -529,6 +529,14 @@ pub struct Structured {
     /// copy, a spill read back or a mask operation of tracked masks, or a
     /// join all of whose edges bring one mask ([`Lanes::join_arguments`]).
     pub joined: Map<Value, Bool>,
+    /// From larp (GIMZZY build): blocks whose closing branch the whole wave
+    /// takes together ([`structure_wide`]): its `when` is still the lane's
+    /// own bit; the wave goes by all of them.
+    pub wide: HashSet<usize>,
+    /// From larp: per block closed by a branch on a lane mask, whether the
+    /// console takes it when some lane's `when` holds (`true`) or when every
+    /// lane's does (`false`).
+    pub wave_any: Vec<Option<bool>>,
 }
 
 impl Structured {
@@ -552,6 +560,22 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// surviving lane does (see [`Structured::discards`]).
 pub fn killing(program: &Program) -> Result<Structured, ShaderError> {
     structure_as(program, false, &[])
+}
+
+/// From larp (GIMZZY build): [`structure`], with the branches that close the
+/// blocks of `wide` kept as the console has them: one decision for the whole
+/// wave (`s_cbranch_execz` and `vccz`: taken when no lane's bit is set;
+/// `execnz` and `vccnz`: when some lane's is; SCC of a mask operation
+/// likewise, [`Structured::wave_any`]), which every lane follows. A lane then
+/// learns nothing about its own bit from the way it went, so past such a
+/// branch EXEC stays a guard on every vector instruction, as it is on the
+/// console. The edges of such a branch carry no per-lane condition, as those
+/// of [`structure_lockstep`]'s do.
+pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Structured, ShaderError> {
+    let marks: Vec<bool> = (0..program.blocks.len()).map(|b| wide.contains(&b)).collect();
+    let mut st = structure_as(program, true, &marks)?;
+    st.wide = wide.clone();
+    Ok(st)
 }
 
 /// Builds the per-lane form of `program` when `lockstep_branches[q]` marks
@@ -633,6 +657,12 @@ struct Lanes<'a> {
     /// Blocks whose closing branch is lowered as a group-lockstep branch
     /// (`structure_lockstep`): its edges carry no per-lane condition.
     lockstep_branches: Vec<bool>,
+    /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is
+    /// (`s_cmp_eq` of two masks: "no lane differs"); the others are set when
+    /// some lane's is.
+    scc_every: HashSet<Value>,
+    /// See [`Structured::wave_any`].
+    wave_any: Vec<Option<bool>>,
 }
 
 /// What [`Lanes::join_arguments`] works out for one join argument.
@@ -721,6 +751,8 @@ impl<'a> Lanes<'a> {
             phi_joins: Vec::new(),
             late: None,
             lockstep_branches: Vec::new(),
+            scc_every: HashSet::new(),
+            wave_any: vec![None; blocks.len()],
         };
         for block in blocks {
             if let Exit::Branch { taken, not_taken } = block.exit
@@ -793,6 +825,8 @@ impl<'a> Lanes<'a> {
         self.masks.clear();
         self.other.clear();
         self.scc_lane.clear();
+        self.scc_every.clear();
+        self.wave_any.fill(None);
         self.joins.clear();
         self.first.fill(Bool::FALSE);
         self.when.fill(None);
@@ -900,6 +934,7 @@ impl<'a> Lanes<'a> {
                     }
                 }
                 self.when[b] = Some(w);
+                self.wave_any[b] = self.wave_kind(last);
             }
         }
         execs
@@ -1036,6 +1071,8 @@ impl<'a> Lanes<'a> {
             guards,
             reach: cond.to_vec(),
             joined,
+            wide: HashSet::new(),
+            wave_any: self.wave_any,
         })
     }
 
@@ -1495,6 +1532,9 @@ impl<'a> Lanes<'a> {
                         ne
                     };
                     self.scc_lane.insert(scc, m);
+                    if rest.starts_with("eq") {
+                        self.scc_every.insert(scc);
+                    }
                 }
             }
             Fields::Valu(v) => {
@@ -1616,6 +1656,27 @@ impl<'a> Lanes<'a> {
     }
 
     /// The per-lane condition under which a block's closing branch is taken.
+    /// From larp: how the console decides the branch `inst` on a lane mask,
+    /// in terms of the lanes' own `when` ([`Self::branch`]): taken when some
+    /// lane's holds (`true`) or when every lane's does (`false`).
+    /// `execnz`/`vccnz` ask for some set bit, `execz`/`vccz` for none; SCC of
+    /// a mask operation is "some lane's bit is set", SCC of `s_cmp_eq` of two
+    /// masks is "every lane's is" ([`Self::scc_every`]), and `scc0` branches
+    /// on the opposite. None for a branch on a scalar condition.
+    fn wave_kind(&self, inst: &Inst) -> Option<bool> {
+        match inst.name() {
+            "s_cbranch_execnz" | "s_cbranch_vccnz" => Some(true),
+            "s_cbranch_execz" | "s_cbranch_vccz" => Some(false),
+            n @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
+                let scc = inst.read(Reg::Scc)?;
+                self.scc_lane.get(&scc)?;
+                let every = self.scc_every.contains(&scc);
+                Some((n == "s_cbranch_scc1") != every)
+            }
+            _ => None,
+        }
+    }
+
     fn branch(&mut self, inst: &Inst) -> Bool {
         let exec = self.exec(inst);
         match inst.name() {

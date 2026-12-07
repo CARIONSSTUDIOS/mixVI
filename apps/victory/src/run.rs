@@ -294,6 +294,41 @@ pub fn run(
             Err(why) => println!("map evict      not applied: {why}"),
         }
     }
+    // mac: larp's streamed-texture port (crate::larp_mips); stage one only
+    // compares its table with the image.
+    if let Ok(mode) = std::env::var("VICTORY_LARP_MIPS")
+        && !mode.is_empty()
+        && mode != "0"
+    {
+        match crate::larp_mips::verify(&hash, image.base()) {
+            Ok(n) if mode == "1" => {
+                // larp's stream pager first (its table is built in when
+                // VICTORY_LARP_PAGER_TABLE named it), then the mip functions.
+                let pager = crate::larp_pager_hooks::stream_pager(&hash, image.base(), None);
+                match crate::larp_mips_hooks::install(&hash, image.base()) {
+                    Ok(()) => println!(
+                        "larp mips      on: {n} functions and call sites replaced; streamed levels live in Metal textures of ours; stream pager {}",
+                        match &pager {
+                            Ok(()) => "replaced by larp's allocator".to_string(),
+                            Err(why) => format!("the title's ({why})"),
+                        }
+                    ),
+                    Err(why) => println!("larp mips      on, but not installed: {why}"),
+                }
+            }
+            Ok(n) => println!("larp mips      {mode}: all {n} functions and call sites match the table (nothing replaced)"),
+            Err(why) => println!("larp mips      {mode}: not usable: {why}"),
+        }
+    }
+    // From larp (GIMZZY build): the rain height map's build reads the height
+    // range its depth was drawn with (crate::larp_rain_hooks); on whenever
+    // the table is built in, `VICTORY_LARP_RAIN=0` leaves the title's.
+    if std::env::var("VICTORY_LARP_RAIN").map_or(true, |v| v.trim() != "0") {
+        match crate::larp_rain_hooks::rain_height_range(&hash, image.base()) {
+            Ok(()) => println!("larp rain      on: the rain height map reads the range its depth was drawn with"),
+            Err(why) => println!("larp rain      off: {why}"),
+        }
+    }
     // macOS port: on a Series S the title's upscaler choice returns its own
     // upscaler (type 6), not FSR 4, whose passes show nothing here
     // (victory_loader::upscaler_patch); `VICTORY_UPSCALER_PATCH=0` leaves it.
@@ -376,6 +411,9 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // The title's Bink exports go through the movie skipper when
+    // VICTORY_SKIP_BINK asks for it (bound as before otherwise).
+    let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -418,6 +456,8 @@ pub fn run(
             Err(why) => println!("pool watch     not started: {why}"),
         }
     }
+    #[cfg(windows)]
+    victory_hle::modules::audio::mute::start();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
     let late = LateDlls {
@@ -649,6 +689,9 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                // As at startup: Bink imports of DLLs loaded later too
+                // (VICTORY_SKIP_BINK; bound as before otherwise).
+                let resolver = victory_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",

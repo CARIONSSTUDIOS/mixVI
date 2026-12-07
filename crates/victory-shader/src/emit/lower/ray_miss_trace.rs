@@ -5,7 +5,7 @@ use super::{Bin, Inst, Lower, Reg, V, pred};
 impl Lower<'_> {
     pub(super) fn trace_ray_miss(&mut self, inst: &Inst, b: usize, i: usize, residue: Option<u32>) {
         let site = inst.machine.offset;
-        let tap = residue.and_then(|_| match site {
+        let tap = residue.and(match site {
             0x1538 | 0x1554 | 0x15a4 | 0x1648 | 0x16ec | 0x1730 => Some((0x11f0, Reg::S(66))),
             0x1c9c | 0x1cb8 | 0x1ce8 | 0x1d74 | 0x1e1c | 0x1e60 => Some((0x1960, Reg::S(61))),
             _ => None,

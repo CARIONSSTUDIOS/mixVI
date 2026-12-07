@@ -22,10 +22,13 @@ use crate::structure::{Atom, Bool, LaneExit, Map, Set, Structured};
 
 mod barriers;
 mod atomics;
+mod ballot;
 mod buffer;
 mod bvh;
 mod code_table;
 mod pages;
+mod smem_pages;
+use smem_pages::SmemPage;
 mod exchange;
 mod f64_cvt;
 mod f64_sum;
@@ -36,6 +39,9 @@ mod probe_allocation_trace;
 mod phone_emissive_probe;
 mod inject_trace;
 mod halves;
+mod lane_pairs;
+pub(super) use lane_pairs::with_lane_pairs;
+use lane_pairs::LANE_PAIRS;
 mod host16;
 mod known;
 pub(crate) mod lds_order;
@@ -145,6 +151,9 @@ pub(crate) struct Lowered {
     /// Written quad reads and quad swaps (`quad_swap`).
     #[cfg(test)]
     pub quad_calls: [usize; 2],
+    /// Written block indices of `dx.op.waveActiveBallot` calls.
+    #[cfg(test)]
+    pub wave_ballot_blocks: Vec<usize>,
     /// Written typed-buffer calls, for structural tests of the dynamic path.
     #[cfg(test)]
     pub typed_buffer_calls: TypedBufferCalls,
@@ -263,7 +272,8 @@ pub(crate) fn take_mark_sites() -> [u32; 7] {
     MARK_SITES.with(|m| m.replace([0; 7]))
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+// Only the tests lower without kept work or a lockstep plan.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     lower_with(parts, None, None)
 }
@@ -282,10 +292,13 @@ pub(crate) fn lower_with(
         let fresh = FRESH_KEPT.get().then(exchange::Kept::default);
         #[cfg(test)]
         let kept = fresh.as_ref().unwrap_or(&kept);
+        // The attempt is given the kept work by reference in either build.
+        #[cfg(not(test))]
+        let kept = &kept;
         // Tests: the marks census counts the last attempt's marks.
         #[cfg(test)]
         MARK_SITES.set([0; 7]);
-        match Lower::new(parts, &bad, keep, &kept, lockstep).run() {
+        match Lower::new(parts, &bad, keep, kept, lockstep).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 #[cfg(test)]
@@ -514,6 +527,11 @@ struct Lower<'a> {
     mask_ok: bool,
     /// Ballots of masks read as data, by low dword: (low, high).
     ballots: Map<Value, (V, V)>,
+    /// Single-half host-wave ballots for `EXEC` masks in `self.halves` (used
+    /// by intra-half cross-lane ops `dpp`, `ds_swizzle_b32`, `ds_bpermute_b32`
+    /// so ballots run in `EXEC`'s defining block, never inside a structurised
+    /// branch).
+    half_ballots: Map<Value, V>,
     /// Masks whose ballot is being built: a mask whose lane bit needs its
     /// own value as a number (an opaque mask keyed by a dword it shares
     /// with another) would otherwise recurse until the stack overflows.
@@ -531,6 +549,9 @@ struct Lower<'a> {
     code_table: Option<(V, u32, u32)>,
     /// The null pair's view in the page table ([`Lower::memory_null`]).
     memory_null: Option<V>,
+    /// Scalar title-memory lookups to reuse in their block
+    /// (`Mac::smem_page_reuse`), by base registers and coherence.
+    smem_pages: Vec<SmemPage>,
     /// Reads that cross a page (`pages`).
     pages: pages::Pages,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
@@ -907,7 +928,10 @@ impl<'a> Lower<'a> {
                     )
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
-            }) || {
+            }) || LANE_PAIRS.get()
+                // (larp: a branch the wave takes together asks the wave)
+                || !x.st.wide.is_empty()
+                || {
                 // Masks held as numbers or constant lane sets: the lane
                 // tests its own bit by its console lane.
                 let whens = x.st.exits.iter().filter_map(|e| match *e {
@@ -1148,6 +1172,7 @@ impl<'a> Lower<'a> {
             },
             mask_ok: false,
             ballots: Map::default(),
+            half_ballots: Map::default(),
             balloting: Set::default(),
             def_block: p
                 .blocks
@@ -1166,6 +1191,7 @@ impl<'a> Lower<'a> {
             section_out: Set::default(),
             code_table: None,
             memory_null: None,
+            smem_pages: Vec::new(),
             pages: Default::default(),
             counters: HashMap::new(),
             abort: None,
@@ -1918,6 +1944,11 @@ impl<'a> Lower<'a> {
         }
         self.fill_phis()?;
         self.early_depth_flag();
+        if LANE_PAIRS.get() {
+            self.s
+                .pair_lanes(1 | 8)
+                .map_err(|w| unsupported(0, w))?;
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -2000,6 +2031,8 @@ impl<'a> Lower<'a> {
             #[cfg(test)]
             quad_calls: ["dx.op.quadReadLaneAt.i32", "dx.op.quadOp.i32"]
                 .map(|f| self.s.m.written_calls(f)),
+            #[cfg(test)]
+            wave_ballot_blocks: self.s.m.written_call_blocks("dx.op.waveActiveBallot"),
             #[cfg(test)]
             typed_buffer_calls: TypedBufferCalls {
                 loads: [
@@ -3444,22 +3477,6 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The bit of lane `lane` in the mask `lo`, `hi`.
-    fn lane_bit_of(&mut self, at: usize, lane: V, lo: V, hi: V) -> V {
-        let (k31, k32, one, z) = (
-            self.s.m.i32(31),
-            self.s.m.i32(32),
-            self.s.m.i32(1),
-            self.s.m.i32(0),
-        );
-        let low = self.s.m.cmp(at, pred::IULT, lane, k32);
-        let word = self.s.m.select(at, low, lo, hi);
-        let sh = self.s.m.bin(at, Bin::And, lane, k31);
-        let t = self.s.m.bin(at, Bin::LShr, word, sh);
-        let t = self.s.m.bin(at, Bin::And, t, one);
-        self.s.m.cmp(at, pred::NE, t, z)
-    }
-
     /// The bit position of byte LDS address `a` + `offset` in its dword.
     fn lds_shift(&mut self, a: V, offset: u32) -> V {
         let c = self.cur;
@@ -3863,21 +3880,6 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// `inst`'s `EXEC` as both dwords of a ballot taken in the block that
-    /// writes it (see [`MaskData`]), where every lane of the wave still runs.
-    /// A ballot inside a structurised branch is not exact under D3DMetal: it
-    /// counts lanes that never entered the branch, even of a condition that
-    /// only they fail (the compiler folds the branch condition to `true`
-    /// inside it).
-    fn exec_ballot(&mut self, inst: &Inst) -> Option<(V, V)> {
-        let lo = self.mask_dword(inst.read(Reg::S(EXEC))?).ok()?;
-        let hi = match inst.read(Reg::S(EXEC + 1)) {
-            Some(h) => self.mask_dword(h).ok()?,
-            None => self.s.m.i32(0),
-        };
-        Some((lo, hi))
-    }
-
     /// Whether `src` is active under `inst`'s `EXEC` mask: the bit of the
     /// mask's ballot where it is written, else (`guard` for straight-line
     /// narrowing, plus the host wave's live lanes for branch-structurised
@@ -3900,12 +3902,15 @@ impl<'a> Lower<'a> {
             let picked = self.quad_pick(active_i32, src, pattern);
             return Some(self.s.m.cmp(c, pred::NE, picked, zero));
         }
-        if !mesh_quad
-            && self.console_lanes
-            && !self.halves
-            && let Some((lo, hi)) = self.exec_ballot(inst)
-        {
-            return Some(self.lane_bit_of(c, src, lo, hi));
+        if !mesh_quad && self.console_lanes {
+            let exec = if self.halves {
+                self.exec_half_ballot(inst)
+            } else {
+                self.exec_ballot(inst)
+            };
+            if let Some((lo, hi)) = exec {
+                return Some(self.lane_bit_of(c, src, lo, hi));
+            }
         }
         let bit = guard.unwrap_or_else(|| self.s.m.bool(true));
         let i32t = self.s.t.i32;
@@ -4055,8 +4060,12 @@ impl<'a> Lower<'a> {
                 within_half
             };
             let r = self.read_lane(x, lane);
-            let exec = if self.console_lanes && !self.halves {
-                self.exec_ballot(inst)
+            let exec = if self.console_lanes {
+                if self.halves {
+                    self.exec_half_ballot(inst)
+                } else {
+                    self.exec_ballot(inst)
+                }
             } else {
                 None
             };
@@ -5400,6 +5409,7 @@ impl<'a> Lower<'a> {
             l.i32_of(v)
         };
         let (lo, hi) = (word(self, 0)?, word(self, 1)?);
+        let base_regs = (lo, hi);
         // The base's high dword holds address bits 32-47.
         let mask = self.s.m.i32(0xFFFF);
         let hi = self.s.m.bin(self.cur, Bin::And, hi, mask);
@@ -5413,7 +5423,11 @@ impl<'a> Lower<'a> {
             (lo, hi) = self.add64(lo, hi, x, negative);
         }
         let coherent = cache.glc || self.device_sync;
-        let (h, off) = self.memory(lo, hi, 4 * count, false, coherent, None);
+        let (h, off) = if self.x.mac.smem_page_reuse && !self.x.mac.metal_read_feedback {
+            self.memory_smem_reuse(base_regs, lo, hi, 4 * count, coherent)
+        } else {
+            self.memory(lo, hi, 4 * count, false, coherent, None)
+        };
         for k in 0..count {
             let four = self.s.m.i32(4 * k);
             let at = self.s.m.bin(self.cur, Bin::Add, off, four);
@@ -11119,7 +11133,7 @@ impl<'a> Lower<'a> {
         // compiler crashes on (found by Ahmet-Dedeler, Marvisak/VIctory#1128).
         // Compilers emit an element's stores together; hosts expect that.
         let mut ready = Vec::with_capacity(stores.len());
-        let phone = self.phone_probe_export(&e)?;
+        let phone = self.phone_probe_export(e)?;
         for (id, col, value, half) in stores {
             if let Some(channels) = phone {
                 elements(self, primitive)[id].usage |= 1 << col;
@@ -11249,8 +11263,10 @@ impl<'a> Lower<'a> {
                 not_taken,
             } => {
                 // A negated condition branches the other way round.
-                let (cond, taken, not_taken) =
-                    if let Some(&gb) = self.lockstep.and_then(|l| l.branches.get(&b)) {
+                let (cond, taken, not_taken) = if self.x.st.wide.contains(&b) {
+                    let c = self.wave_wide(b, when).map_err(|w| unsupported(offset, w))?;
+                    (c, taken, not_taken)
+                } else if let Some(&gb) = self.lockstep.and_then(|l| l.branches.get(&b)) {
                         let stay = self
                             .lockstep_stay(gb)
                             .map_err(|w| unsupported(offset, w))?;

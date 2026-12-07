@@ -5,6 +5,12 @@
 
 mod census;
 mod inspect;
+mod larp_mips;
+#[cfg(windows)]
+mod larp_mips_hooks;
+#[cfg(windows)]
+mod larp_pager_hooks;
+mod larp_rain_hooks;
 #[cfg(windows)]
 mod prebuild;
 mod replay;
@@ -131,7 +137,7 @@ enum Command {
     },
     /// Run a captured frame's GPU work again without the title, with what
     /// it costs and experiments on it (docs/replay.md).
-    Replay(replay::Replay),
+    Replay(Box<replay::Replay>),
     /// Show the resolved configuration and check it.
     Config,
     /// Check the host D3D12 device for mesh shaders and shader model 6.6.
@@ -241,7 +247,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Replay(options) => replay::run(options),
+        Command::Replay(options) => replay::run(*options),
         Command::Config => show_config(),
         Command::GpuCheck => gpu_check(),
     }

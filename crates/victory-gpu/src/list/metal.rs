@@ -47,6 +47,16 @@ mod bvh;
 mod probe;
 pub(crate) use probe::gather_store_trace_origin;
 
+/// A render target or depth view: the attachment, its Metal texture, the
+/// view's size and level, and the title's format.
+type AttachmentView = (Attachment, Arc<MetalTexture>, (u32, u32), u32, u64);
+
+/// A colour attachment's Metal texture, level and format.
+type ColorMeta = (Attachment, Arc<MetalTexture>, u32, u64);
+
+/// The rectangle expansion a draw asks for, if it asks for one.
+type Expand = Option<(u32, u32, Option<(u64, bool, i32)>)>;
+
 /// Expanded vertex buffer for a rectangle-list draw with an input layout:
 /// filled at submission time via `crate::primitive::expand_rects` so updates
 /// written by the title between recording and submission are seen.
@@ -64,6 +74,7 @@ pub(crate) struct RectExpand {
 
 // SAFETY: `dst_ptr` points into the Metal shared buffer `handle`, owned here.
 unsafe impl Send for RectExpand {}
+// SAFETY: as for `Send`: it points into the Metal shared buffer `handle`, owned here.
 unsafe impl Sync for RectExpand {}
 
 impl Drop for RectExpand {
@@ -100,6 +111,7 @@ pub(crate) struct BufferUpload {
 
 // SAFETY: `dst_ptr` points into the Metal shared buffer `handle`, owned here.
 unsafe impl Send for BufferUpload {}
+// SAFETY: as for `Send`: it points into the Metal shared buffer `handle`, owned here.
 unsafe impl Sync for BufferUpload {}
 
 impl Drop for BufferUpload {
@@ -123,6 +135,7 @@ pub(crate) struct BufferDownload {
 
 // SAFETY: `src_ptr` points into the Metal shared buffer `handle`, owned here.
 unsafe impl Send for BufferDownload {}
+// SAFETY: as for `Send`: it points into the Metal shared buffer `handle`, owned here.
 unsafe impl Sync for BufferDownload {}
 
 impl Drop for BufferDownload {
@@ -222,7 +235,7 @@ impl Segment {
                 let idx_stride = if wide { 4 } else { 2 };
                 let mut raw_idx = vec![0u8; count.saturating_mul(idx_stride)];
                 if crate::host::read_into(idx_va as *const u8, &mut raw_idx) {
-                    let max_vtx = if r.stride > 0 { r.src_size / r.stride } else { 0 };
+                    let max_vtx = r.src_size.checked_div(r.stride).unwrap_or(0);
                     for i in 0..count {
                         let raw = if wide {
                             u32::from_le_bytes(raw_idx[i * 4..i * 4 + 4].try_into().unwrap()) as i64
@@ -571,10 +584,8 @@ impl Recording {
                 return Some(p);
             }
             if let Some(p) = caches.wrap_sets[set_idx][1].lookup(stamp, va, end_need) {
-                let e = caches.wrap_sets[set_idx][1];
-                caches.wrap_sets[set_idx][1] = caches.wrap_sets[set_idx][0];
-                caches.wrap_sets[set_idx][0] = e;
-                caches.wrap_mru = e;
+                caches.wrap_sets[set_idx].swap(0, 1);
+                caches.wrap_mru = caches.wrap_sets[set_idx][0];
                 return Some(p);
             }
         }
@@ -1047,17 +1058,16 @@ impl Recording {
                                     let byte = base + u.index as usize * 4;
                                     if u.dword == victory_shader::emit::ROOT_VIEW_OFFSET {
                                         arg_fixes.push(ArgFix::WrapOffset { byte, va: address });
-                                    } else if u.dword == victory_shader::emit::ROOT_SRV_VIEW
-                                        || u.dword == victory_shader::emit::ROOT_UAV_VIEW
+                                    } else if (u.dword == victory_shader::emit::ROOT_SRV_VIEW
+                                        || u.dword == victory_shader::emit::ROOT_UAV_VIEW)
+                                        && let Some(first) = self.view_twin().and_then(|tw| tw.pair_first())
                                     {
-                                        if let Some(first) = self.view_twin().and_then(|tw| tw.pair_first()) {
-                                            arg_fixes.push(ArgFix::PairIndex {
-                                                byte,
-                                                va: address,
-                                                first,
-                                                uav: u.dword == victory_shader::emit::ROOT_UAV_VIEW,
-                                            });
-                                        }
+                                        arg_fixes.push(ArgFix::PairIndex {
+                                            byte,
+                                            va: address,
+                                            first,
+                                            uav: u.dword == victory_shader::emit::ROOT_UAV_VIEW,
+                                        });
                                     }
                                 }
                             }
@@ -1400,7 +1410,7 @@ impl Recording {
             return true;
         }
         self.end_pass();
-        let mut color_meta: Vec<Option<(Attachment, Arc<MetalTexture>, u32, u64)>> = Vec::with_capacity(self.colors.len());
+        let mut color_meta: Vec<Option<ColorMeta>> = Vec::with_capacity(self.colors.len());
         let mut size = (0, 0);
         let mut layers = u32::MAX;
         let mut back_colors = Vec::new();
@@ -1562,7 +1572,7 @@ impl Recording {
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
     fn bind_draw_rects(
         &mut self,
-        expand: Option<(u32, u32, Option<(u64, bool, i32)>)>,
+        expand: Expand,
         mesh_group_word: Option<u32>,
     ) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
         let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
@@ -1574,8 +1584,8 @@ impl Recording {
             stages.resize_with(n_stages, || (RenderStage::Vertex, Vec::new(), Vec::new()));
         }
         let mut ok_stages = true;
-        for i in 0..n_stages {
-            let stage = match p.stages[i].1 {
+        for (i, stage_arg) in p.stages.iter().enumerate() {
+            let stage = match stage_arg.1 {
                 Visibility::Pixel => RenderStage::Fragment,
                 Visibility::Mesh => RenderStage::Mesh,
                 // The converter's geometry emulation runs the vertex
@@ -1934,12 +1944,12 @@ fn view_level_and_slice(words: &[u32; 7], depth: bool) -> (u32, u32) {
 /// texture has not (a pass with one faults the GPU).
 static OUT_OF_RANGE_VIEWS: AtomicU64 = AtomicU64::new(0);
 
-fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTexture>, (u32, u32), u32, u64)> {
+fn attachment(r: &RtvRecord, depth: bool) -> Option<AttachmentView> {
     let (_, words) = r.key();
     attachment_from(r.resource, words, depth)
 }
 
-fn attachment_from(resource: This, words: [u32; 7], depth: bool) -> Option<(Attachment, Arc<MetalTexture>, (u32, u32), u32, u64)> {
+fn attachment_from(resource: This, words: [u32; 7], depth: bool) -> Option<AttachmentView> {
     let t = crate::metal::texture::texture(resource)?;
     let (described, format) = (words[0] != 0, words[1]);
     // Probe level first so 3D depth-plane count uses that mip's depth.
@@ -2578,6 +2588,32 @@ extern "system" fn barrier_groups(this: This, _count: u32, _groups: *const u8) {
     barrier(this, 0, std::ptr::null());
 }
 
+/// The width of each channel of an integer view format, for its clear
+/// values; 32 for formats that aren't 8-, 16- or 10:10:10:2-bit integers.
+fn integer_channel_bits(view_format: u64) -> [u32; 4] {
+    match view_format {
+        format::mtl::R8_UINT | format::mtl::RG8_UINT | format::mtl::RGBA8_UINT | format::mtl::R8_SINT
+        | format::mtl::RG8_SINT | format::mtl::RGBA8_SINT => [8; 4],
+        format::mtl::R16_UINT | format::mtl::RG16_UINT | format::mtl::RGBA16_UINT | format::mtl::R16_SINT
+        | format::mtl::RG16_SINT | format::mtl::RGBA16_SINT => [16; 4],
+        format::mtl::RGB10A2_UINT => [10, 10, 10, 2],
+        _ => [32; 4],
+    }
+}
+
+/// The words a partial clear writes for `colour` in a view of `view_format`:
+/// the float's bits for float and normalized formats (`type_off` 0), and for
+/// unsigned (1) and signed (2) integers the closest value in each channel's
+/// range (D3D11.3 5.2.3.1, [`crate::int_clear`]).
+fn clear_words(view_format: u64, type_off: u64, colour: [f32; 4]) -> [u32; 4] {
+    let bits = integer_channel_bits(view_format);
+    match type_off {
+        1 => std::array::from_fn(|i| crate::int_clear::unsigned(colour[i], bits[i])),
+        2 => std::array::from_fn(|i| crate::int_clear::signed(colour[i], bits[i]) as u32),
+        _ => colour.map(f32::to_bits),
+    }
+}
+
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const super::Rect) {
     let Some(record) = crate::descriptor::rtv_record(handle) else { return };
     // SAFETY: four floats.
@@ -2622,11 +2658,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                         | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
                         _ => 0,
                     };
-                    let vals = match type_off {
-                        1 => colour.map(|c| c as u32),
-                        2 => colour.map(|c| (c as i32) as u32),
-                        _ => colour.map(f32::to_bits),
-                    };
+                    let vals = clear_words(view_format, type_off, colour);
                     let z_param = if kind == crate::metal::texture::kind::THREE {
                         u64::from(slice_count) | (u64::from(first) << 32)
                     } else {
@@ -3058,13 +3090,21 @@ extern "system" fn execute_indirect(this: This, signature: This, max: u32, recor
     });
 }
 
-/// Resolves and unordered clears: dropped for now, counted.
+// Resolves and unordered clears: dropped for now, counted.
 
 /// A copy location's Metal texture, with the level and slice of
 /// subresource `index` and the title's format; none for a stencil plane.
-fn texture_at(resource: This, index: u32) -> Option<(Arc<MetalTexture>, u32, u32, u32)> {
+fn texture_at(t: Arc<MetalTexture>, resource: This, index: u32) -> Option<(Arc<MetalTexture>, u32, u32, u32)> {
     let (_, desc) = crate::resource::texture_memory(resource)?;
-    let t = crate::metal::texture::texture(resource)?;
+    if t.first_mip() != 0 {
+        // `VICTORY_METAL_TEXTURE_VIEWED_MIPS=1` (nothing without it): the
+        // copy could not be made whole for this, and the level may be one it
+        // does not hold (counted and said, `tex_viewed_gpu`).
+        let level = index % crate::resource::mip_count(&desc).max(1);
+        if level < t.first_mip() || !crate::metal::texture::scaled_mip_copies() {
+            crate::metal::texture::viewedmips::gpu_lacks(&t, level);
+        }
+    }
     if crate::metal::texture::scaled_mip_copies() {
         let layers = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
         let mapped = copy_subresource(index, crate::resource::mip_count(&desc), t.first_mip(), t.mips, layers);
@@ -3156,7 +3196,60 @@ impl Recording {
             return None;
         }
         let full = crate::metal::texture::promote_bake_copy(&current, &desc)?;
+        // `VICTORY_METAL_TEXTURE_VIEWED_MIPS=1`: its key is made whole from
+        // now on (nothing else: it is whole).
+        let _ = crate::metal::texture::viewedmips::whole_for_gpu(&full);
         Some((full, desc.format))
+    }
+
+    /// The Metal texture a GPU copy reads or writes for `resource`. With
+    /// `VICTORY_METAL_TEXTURE_VIEWED_MIPS=1` (as before without it) one that
+    /// holds fewer mips than the title's is made whole first: a copy names
+    /// title levels, and what it writes cannot be had again from title
+    /// memory when a view later asks for more (`viewedmips::whole_for_gpu`).
+    /// The whole copy has the old one's content before the copy recorded
+    /// after this: title memory uploaded, or what the GPU wrote into the old
+    /// one copied level by level.
+    fn copy_texture(&mut self, resource: This) -> Option<Arc<MetalTexture>> {
+        let t = crate::metal::texture::texture(resource)?;
+        let Some((whole, carry)) = crate::metal::texture::viewedmips::whole_for_gpu(&t) else {
+            return Some(t);
+        };
+        if Arc::ptr_eq(&whole, &t) {
+            return Some(t);
+        }
+        self.end_pass();
+        if carry {
+            let layers = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
+            let s = &mut self.current.stream;
+            s.barrier();
+            for level in 0..t.mips {
+                let to_level = level + t.first_mip();
+                if to_level >= whole.mips {
+                    break;
+                }
+                let size = level_size(&t, level);
+                for slice in 0..layers {
+                    s.copy_texture_region((t.handle, level, slice), [0; 3], size, (whole.handle, to_level, slice), [0; 3], false);
+                }
+            }
+            s.barrier();
+            whole.gpu_wrote();
+            self.current.keep.extend([t, whole.clone()]);
+        } else {
+            self.fresh(&whole);
+        }
+        Some(whole)
+    }
+
+    /// `VICTORY_METAL_TEXTURE_GPU_TRACE`: a texture-to-texture copy's ends.
+    fn trace_copy(from: &MetalTexture, level: u32, to: &MetalTexture, to_level: u32, to_slice: u32, how: &str) {
+        use crate::metal::texture::gputrace;
+        if !gputrace::on() {
+            return;
+        }
+        gputrace::mark(to, "gpu-copy-dst", format_args!("level={to_level} slice={to_slice} {how}, from level={level} of {}", gputrace::state(from)));
+        gputrace::mark(from, "gpu-copy-src", format_args!("level={level} {how}, into level={to_level} of {}", gputrace::state(to)));
     }
 
     /// Brings copy source `t` up to date with what the title wrote into its
@@ -3191,13 +3284,16 @@ impl Recording {
         let plain = |t: &MetalTexture| !format::has_depth(t.format) && !format::has_stencil(t.format);
         match (src.kind == FOOTPRINT, dst.kind == FOOTPRINT) {
             (false, false) => {
-                let Some((from, level, slice, from_format)) = texture_at(src.resource, src.footprint.offset as u32) else {
+                let from = self.copy_texture(src.resource).and_then(|t| texture_at(t, src.resource, src.footprint.offset as u32));
+                let Some((from, level, slice, from_format)) = from else {
                     return false;
                 };
                 let promoted = Self::complete_bake_destination(dst, at, level_size(&from, level), source_box, from_format);
                 let refresh_promoted = promoted.is_some();
-                let dest = promoted.map(|(t, dxgi)| (t, 0, 0, dxgi))
-                    .or_else(|| texture_at(dst.resource, dst.footprint.offset as u32));
+                let dest = match promoted {
+                    Some((t, dxgi)) => Some((t, 0, 0, dxgi)),
+                    None => self.copy_texture(dst.resource).and_then(|t| texture_at(t, dst.resource, dst.footprint.offset as u32)),
+                };
                 let Some((to, to_level, to_slice, to_format)) = dest else {
                     return false;
                 };
@@ -3268,6 +3364,7 @@ impl Recording {
                     let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer(bytes.next_multiple_of(1 << 16))) else {
                         return false;
                     };
+                    Self::trace_copy(&from, level, &to, to_level, to_slice, "through a buffer (uncompressed and block-compressed)");
                     self.end_pass();
                     self.fresh(&from);
                     if refresh_promoted {
@@ -3317,6 +3414,7 @@ impl Recording {
                         }
                     }
                 };
+                Self::trace_copy(&from, level, &to, to_level, to_slice, "texture to texture");
                 self.end_pass();
                 self.fresh(&from);
                 self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
@@ -3344,7 +3442,8 @@ impl Recording {
                 true
             }
             (true, false) => {
-                let Some((to, level, slice, _)) = texture_at(dst.resource, dst.footprint.offset as u32) else { return false };
+                let to = self.copy_texture(dst.resource).and_then(|t| texture_at(t, dst.resource, dst.footprint.offset as u32));
+                let Some((to, level, slice, _)) = to else { return false };
                 if to.expanded_packed_color() {
                     return Self::unsupported_packed_color_copy();
                 }
@@ -3358,6 +3457,10 @@ impl Recording {
                 let Some((offset, bytes, pitch, image)) = footprint_span(f, origin, size) else { return false };
                 if !plain(&to) {
                     return false;
+                }
+                if crate::metal::texture::gputrace::on() {
+                    crate::metal::texture::gputrace::mark(&to, "gpu-copy-dst",
+                        format_args!("level={level} slice={slice} at={at:?} size={size:?} from a buffer"));
                 }
                 let place = crate::metal::memory::translate(base as u64 + offset, bytes);
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
@@ -3389,7 +3492,8 @@ impl Recording {
                 true
             }
             (false, true) => {
-                let Some((from, level, slice, _)) = texture_at(src.resource, src.footprint.offset as u32) else { return false };
+                let from = self.copy_texture(src.resource).and_then(|t| texture_at(t, src.resource, src.footprint.offset as u32));
+                let Some((from, level, slice, _)) = from else { return false };
                 if from.expanded_packed_color() {
                     return Self::unsupported_packed_color_copy();
                 }
@@ -3447,7 +3551,7 @@ impl Recording {
 
     /// `CopyResource` of two textures: every level and slice the two share.
     fn copy_whole(&mut self, dst: This, src: This) -> bool {
-        let (Some(from), Some(to)) = (crate::metal::texture::texture(src), crate::metal::texture::texture(dst)) else {
+        let (Some(from), Some(to)) = (self.copy_texture(src), self.copy_texture(dst)) else {
             return false;
         };
         let layers = if from.kind == 7 { 1 } else { from.depth_or_layers.min(to.depth_or_layers) };
@@ -3911,11 +4015,49 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
+/// Slots past each table slot a draw reads whose deferred copies it makes
+/// too (`VICTORY_METAL_TABLE_REACH`, default 16; 0 or 1 makes only the slot
+/// itself): a shader indexes a table's texture array at offsets the host
+/// cannot see (`VICTORY_METAL_TEXTURE_CULL`).
+fn table_reach() -> u32 {
+    static REACH: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *REACH.get_or_init(|| {
+        std::env::var("VICTORY_METAL_TABLE_REACH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use super::super::CopyLocation;
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
+    #[test]
+    fn partial_clears_of_integer_views_take_the_closest_value_in_each_channel() {
+        use super::clear_words;
+        use crate::metal::format::mtl;
+        assert_eq!(clear_words(mtl::RGBA8_UINT, 1, [300.0, 1.5, -1.0, f32::INFINITY]), [255, 2, 0, 255]);
+        assert_eq!(clear_words(mtl::RGBA8_SINT, 2, [-1.0, 200.0, -200.0, 1.5]), [-1i32 as u32, 127, -128i32 as u32, 2]);
+        assert_eq!(clear_words(mtl::RGB10A2_UINT, 1, [2000.0, 0.5, 2.5, 7.0]), [1023, 0, 2, 3]);
+        assert_eq!(clear_words(mtl::RG16_SINT, 2, [-40000.0, 40000.0, -1.5, 0.0]), [-32768i32 as u32, 32767, -2i32 as u32, 0]);
+        assert_eq!(clear_words(mtl::R32_UINT, 1, [f32::INFINITY, f32::NAN, 2.5, 0.0]), [u32::MAX, 0, 2, 0]);
+        assert_eq!(
+            clear_words(mtl::RGBA32_SINT, 2, [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -2.5]),
+            [0, i32::MIN as u32, i32::MAX as u32, -2i32 as u32]
+        );
+        // Float formats keep the float's bits.
+        assert_eq!(clear_words(mtl::RGBA16_FLOAT, 0, [1.0, -0.5, 2.5, 0.0]), [1.0f32, -0.5, 2.5, 0.0].map(f32::to_bits));
+        // Every integer view format's channel widths.
+        let eight = [mtl::R8_UINT, mtl::RG8_UINT, mtl::RGBA8_UINT, mtl::R8_SINT, mtl::RG8_SINT, mtl::RGBA8_SINT];
+        let sixteen = [mtl::R16_UINT, mtl::RG16_UINT, mtl::RGBA16_UINT, mtl::R16_SINT, mtl::RG16_SINT, mtl::RGBA16_SINT];
+        let thirty_two = [mtl::R32_UINT, mtl::RG32_UINT, mtl::RGBA32_UINT, mtl::R32_SINT, mtl::RG32_SINT, mtl::RGBA32_SINT];
+        for (formats, bits) in [(&eight, 8), (&sixteen, 16), (&thirty_two, 32)] {
+            for &f in formats {
+                assert_eq!(integer_channel_bits(f), [bits; 4], "format {f}");
+            }
+        }
+        assert_eq!(integer_channel_bits(mtl::RGB10A2_UINT), [10, 10, 10, 2]);
+    }
+
 
     #[test]
     fn copy_indices_keep_title_array_stride_when_top_mips_are_dropped() {
@@ -4234,20 +4376,9 @@ mod tests {
         assert_eq!(m.errors(), 0);
         // SAFETY: GPU finished; 16 dwords written.
         let words = unsafe { std::slice::from_raw_parts(buf.cpu as *const u32, 16) };
-        for i in 0..16 {
-            assert_eq!(words[i], if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
+        for (i, word) in words.iter().enumerate().take(16) {
+            assert_eq!(*word, if i % 2 == 0 { 0x11223344 } else { 0x55667788 }, "word {i}");
         }
         m.release(buf.handle);
     }
-}
-
-/// Slots past each table slot a draw reads whose deferred copies it makes
-/// too (`VICTORY_METAL_TABLE_REACH`, default 16; 0 or 1 makes only the slot
-/// itself): a shader indexes a table's texture array at offsets the host
-/// cannot see (`VICTORY_METAL_TEXTURE_CULL`).
-fn table_reach() -> u32 {
-    static REACH: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *REACH.get_or_init(|| {
-        std::env::var("VICTORY_METAL_TABLE_REACH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16)
-    })
 }

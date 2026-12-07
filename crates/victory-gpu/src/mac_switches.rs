@@ -326,6 +326,29 @@ fn whole_wave_lds_rule() -> &'static Option<Vec<String>> {
     })
 }
 
+/// From larp (GIMZZY build), `by_hash::WHOLE`'s `Rule::LanePairs`: the
+/// tiled cascade-shadow programs, each console wave a tile whose wave-wide
+/// values (the tile's depth range, its ballots) a 32-lane half alone gets
+/// wrong. Translated as the console runs them with two console lanes to a
+/// host thread (`victory_shader::emit::Options::lane_pairs`).
+const LARP_LANE_PAIRS: [&str; 6] = [
+    "f133e35efed2a48a", // CS_ShadowRenderTiledCascadesAlphaCBPPPC
+    "20b78ee12ecdb57d", // CS_ShadowRenderTiledCascadesCBPPPC
+    "ce79e9eba7ae0348", // CS_ShadowRenderTiledCascadesPPPC
+    "fa0bd10a35bfef3c", // CS_ShadowRenderTiledMiscAlphaPPPC
+    "922e1d0ee1e19a85", // CS_ShadowRenderTiledCascadesAlphaCB
+    "be6ce5d849d51127", // CS_ShadowRenderTiledCascadesCB
+];
+
+/// Whether the program `container` gets larp's lane pairs: one of
+/// [`LARP_LANE_PAIRS`], on by default (`VICTORY_LARP_LANE_PAIRS=0` turns
+/// it off, for comparisons).
+pub(crate) fn lane_pairs_for(container: &[u8]) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LARP_LANE_PAIRS").map_or(true, |v| v.trim() != "0"))
+        && LARP_LANE_PAIRS.contains(&&blake3::hash(container).to_hex()[..16])
+}
+
 /// `VICTORY_HALVES_WHOLE_WAVE_LDS`'s rule: `None` is every program (unset,
 /// empty or unreadable: today's behaviour), `Some` the programs listed
 /// (`0`: none).
@@ -1689,6 +1712,27 @@ fn alias_physical_rule(value: Option<&str>) -> (AliasPhysical, bool) {
     }
 }
 
+/// Whether `victory_shader::emit::walk` and `lockstep` follow scalar copies,
+/// trivial phis and restored SGPR spills when checking whether an EXEC skip
+/// can be opened (`!Options::no_scalar_origins`). On by default for every
+/// wave64 compute shader; `VICTORY_METAL_PPPC_SCALAR_ORIGINS=0` disables it
+/// as an escape hatch.
+pub(crate) fn scalar_origins() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(
+            std::env::var("VICTORY_METAL_PPPC_SCALAR_ORIGINS").ok().as_deref(),
+            true,
+        );
+        if !on {
+            tracing::info!(
+                "VICTORY_METAL_PPPC_SCALAR_ORIGINS=0: scalar-origin skip opening disabled"
+            );
+        }
+        on
+    })
+}
+
 /// A switch's state: `0` off, `1` on, anything else (and unset) `default`.
 fn setting(value: Option<&str>, default: bool) -> bool {
     match value {
@@ -2212,5 +2256,12 @@ pub(crate) mod tests {
         three.update(b"atomic lock helpers");
         three.update(b"atomic lock keys");
         assert_eq!(of(&build, 7), *three.finalize().as_bytes());
+    }
+
+    #[test]
+    fn scalar_origins_defaults_on_with_zero_escape_hatch() {
+        assert!(setting(None, true));
+        assert!(setting(Some("1"), true));
+        assert!(!setting(Some("0"), true));
     }
 }

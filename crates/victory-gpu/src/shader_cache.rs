@@ -23,6 +23,11 @@ use victory_pipeline::{Cache, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
 use victory_shader::{HwStage, RootType};
 
+mod reuse;
+
+/// A made shader and its pixel-shader twin, or why it was not made.
+type Made = Result<(HostShader, Option<HostShader>), String>;
+
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -30,10 +35,14 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 /// Keeps translated shaders in a folder of `dir` from now on: the folder
 /// of this translator, `None` if it cannot be opened.
 pub fn use_shader_cache(dir: PathBuf) -> Option<PathBuf> {
-    let dir = dir.join(&blake3::Hash::from(*build()).to_hex()[..16]);
+    let root = dir;
+    let dir = root.join(&blake3::Hash::from(*build()).to_hex()[..16]);
     match Cache::open(&dir) {
         Ok(cache) => {
             tracing::info!(dir = %dir.display(), "shader cache");
+            // mac: earlier translators' folders, if their translations are
+            // to be used until this one's are made.
+            reuse::opened(&root, &dir, build());
             let _ = CACHE.set(cache);
             Some(dir)
         }
@@ -65,7 +74,27 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        key(victory_shader::SOURCE_HASH, ENCODING, limit, host_wave32())
+        let base = key(victory_shader::SOURCE_HASH, ENCODING, limit, host_wave32());
+        // A table of code patches in use (`VICTORY_CODE_PATCHES`, mac) keys
+        // every translation by its identity; none, nothing changes.
+        match victory_shader::code_patches::load() {
+            Ok(Some(table)) => {
+                tracing::info!(
+                    patches = table.patches.len(),
+                    "VICTORY_CODE_PATCHES: stretches of programs' code swapped before translation"
+                );
+                let mut h = blake3::Hasher::new();
+                h.update(&base);
+                h.update(b"code patches");
+                h.update(&table.identity);
+                *h.finalize().as_bytes()
+            }
+            Ok(None) => base,
+            Err(error) => {
+                tracing::warn!(%error, "VICTORY_CODE_PATCHES: the table is not used");
+                base
+            }
+        }
     })
 }
 
@@ -384,6 +413,43 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         options_build(locks, [rounds, umax], bias, narrow, local)
     };
+    let key = settings_key(build, options);
+    if key == *build {
+        return build;
+    }
+    // A handful of combinations in a run: each key kept once, for good.
+    static KEYS: Mutex<Vec<&'static [u8; 32]>> = Mutex::new(Vec::new());
+    let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(kept) = keys.iter().find(|k| ***k == key) {
+        return kept;
+    }
+    let kept: &'static [u8; 32] = Box::leak(Box::new(key));
+    keys.push(kept);
+    kept
+}
+
+/// [`translation_build`]'s key over the translator build `base` instead of
+/// this one ([`build`]): what a translator built from other sources keyed
+/// the translations it made with `options` by, as long as it keyed the
+/// settings as this one does (mac, `reuse`).
+fn translation_key(base: &[u8; 32], options: victory_shader::emit::Options) -> [u8; 32] {
+    let locks = options.atomic_locks;
+    let bias = options.bias_as_gradients;
+    let narrow = options.narrow_waves;
+    let rounds = locks && options.atomic_lock_rounds;
+    let umax = rounds && options.atomic_umax;
+    let local = [options.halves_local, options.halves_shared_lds];
+    let build = if !locks && !bias && !narrow && local == [false; 2] {
+        *base
+    } else {
+        options_key(base, locks, [rounds, umax], bias, narrow, local)
+    };
+    settings_key(&build, options)
+}
+
+/// The settings of `options` that [`options_build`] does not cover, over
+/// `build` ([`translation_build`]).
+fn settings_key(build: &[u8; 32], options: victory_shader::emit::Options) -> [u8; 32] {
     // The Mac line's settings, over whichever of those it is.
     let key = crate::mac_switches::key(
         build,
@@ -400,6 +466,16 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"halves across");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And scalar loads reusing a same-page lookup (`VICTORY_SMEM_PAGE_REUSE=1`);
+    // off, nothing.
+    let key = if options.smem_page_reuse {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"smem page reuse");
         *h.finalize().as_bytes()
     } else {
         key
@@ -631,10 +707,19 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     } else {
         key
     };
-    let key = if options.pppc_scalar_origins {
+    // From larp: two console lanes to a host thread (per program).
+    let key = if options.lane_pairs {
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"pppc scalar origins");
+        h.update(b"larp lane pairs");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if options.no_scalar_origins {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"no scalar origins");
         *h.finalize().as_bytes()
     } else {
         key
@@ -725,26 +810,14 @@ pub(crate) fn translation_build(options: victory_shader::emit::Options) -> &'sta
     // in the shader, as before, nothing.
     let key = marks_key(key, options);
     // Metal omits view-mark writes (`view_marks: false`), which gets its own cache key.
-    let key = if !options.view_marks {
+    if !options.view_marks {
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"no view marks");
         *h.finalize().as_bytes()
     } else {
         key
-    };
-    if key == *build {
-        return build;
     }
-    // A handful of combinations in a run: each key kept once, for good.
-    static KEYS: Mutex<Vec<&'static [u8; 32]>> = Mutex::new(Vec::new());
-    let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(kept) = keys.iter().find(|k| ***k == key) {
-        return kept;
-    }
-    let kept: &'static [u8; 32] = Box::leak(Box::new(key));
-    keys.push(kept);
-    kept
 }
 
 /// How the BVH builder's own forms are translated under
@@ -809,6 +882,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         halves_whole_wave_no_lds: false,
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
+        smem_page_reuse: crate::switch::on("VICTORY_SMEM_PAGE_REUSE"),
         metal_read_feedback: crate::metal::pages::read_feedback_on(),
         metal_bvh_read_feedback_only: crate::metal::pages::bvh_read_feedback_only(),
         wave32_mask_joins: crate::metal::on() && *WAVE32_MASK_JOINS.get_or_init(|| {
@@ -820,7 +894,9 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         gather_store_trace: None,
         phone_emissive_probe: victory_shader::emit::PhoneEmissiveProbe::Off,
         pppc_wave64: false,
-        pppc_scalar_origins: false,
+        // Per program (`host_shader_with`, larp's lane pairs).
+        lane_pairs: false,
+        no_scalar_origins: !crate::mac_switches::scalar_origins(),
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
         frame_seconds_at: None,
         // Only for the BVH builder's pipelines, which ask for it
@@ -886,7 +962,6 @@ pub(crate) fn host_shader_with(
 ) -> (Result<HostShader, String>, bool) {
     static SHADOW_LOCKSTEP: OnceLock<bool> = OnceLock::new();
     static PPPC_WAVE64: OnceLock<bool> = OnceLock::new();
-    static PPPC_SCALAR_ORIGINS: OnceLock<bool> = OnceLock::new();
     let mut options = options;
     if phone_emissive_probe() != victory_shader::emit::PhoneEmissiveProbe::Off {
         let probe = phone_emissive_probe_for(&blake3::hash(container).to_hex()[..16]);
@@ -906,21 +981,9 @@ pub(crate) fn host_shader_with(
     {
         options.pppc_wave64 = true;
     }
-    if crate::metal::on()
-        && *PPPC_SCALAR_ORIGINS.get_or_init(|| crate::switch::on("VICTORY_METAL_PPPC_SCALAR_ORIGINS"))
-    {
-        let hash = blake3::hash(container).to_hex();
-        options.pppc_scalar_origins = matches!(
-            &hash[..16],
-            crate::pipeline::metal::PPPC_CHECKERBOARD
-                | "56f3bf2d9388e5a7"
-                | "ce79e9eba7ae0348"
-                | "466ec41d3f9d24c0"
-        );
-        if options.pppc_scalar_origins {
-            tracing::debug!(hash = &hash[..16], "metal PPPC scalar origins enabled");
-        }
-    }
+    // From larp (GIMZZY build): its six tiled cascade-shadow programs as
+    // the console runs them, two console lanes to a host thread.
+    options.lane_pairs = crate::mac_switches::lane_pairs_for(container);
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
     // The whole-wave switch's LDS part, if a list leaves this program out.
@@ -936,7 +999,15 @@ pub(crate) fn host_shader_with(
         |c: &[u8]| victory_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
     let build = translation_build(options);
     match CACHE.get() {
-        Some(cache) => cached(cache, build, container, translate),
+        Some(cache) => {
+            // mac: an earlier translator's translation, used now and made
+            // again behind the run (`VICTORY_SHADER_CACHE_REUSE=1`).
+            if let Some(shader) = reuse::earlier(cache, build, container, options) {
+                HITS.fetch_add(1, Ordering::Relaxed);
+                return (Ok(shader), true);
+            }
+            cached(cache, build, container, translate)
+        }
         None => (translate(container), false),
     }
 }
@@ -984,7 +1055,7 @@ fn linked_key(
 struct TranslateLinked<F> {
     translate: F,
     ran: AtomicBool,
-    made: Mutex<Option<Result<(HostShader, Option<HostShader>), String>>>,
+    made: Mutex<Option<Made>>,
 }
 
 #[cfg(any(windows, test))]
@@ -1745,6 +1816,19 @@ mod tests {
         }
     }
 
+    /// The entries' encoding as it is under [`MAGIC`]: entries an earlier
+    /// translator build wrote are read by this build's `decode` when
+    /// `VICTORY_SHADER_CACHE_REUSE` is on (mac, `reuse`), and only the magic
+    /// tells them apart. A change that fails this changes the encoding: give
+    /// it a new magic, then its new hashes here.
+    #[test]
+    fn the_encoding_under_its_magic_is_as_earlier_builds_wrote_it() {
+        assert_eq!(MAGIC, b"VSH2");
+        let hash = |made| blake3::hash(&encode(&made)).to_hex()[..16].to_owned();
+        assert_eq!(hash(Ok(shader())), "811fe6a10967a941");
+        assert_eq!(hash(Err("unsupported".to_owned())), "14423db16e88a0ac");
+    }
+
     #[test]
     fn translations_come_back_from_the_cache() {
         let dir = tempfile::tempdir().unwrap();
@@ -1910,8 +1994,8 @@ mod tests {
             Ok((ms.clone(), Some(ps.clone())))
         };
         let key_a = linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 0);
-        assert_eq!(cached_linked(&cache, &key_a, translate).1, false);
-        assert_eq!(cached_linked(&cache, &key_a, translate).1, true);
+        assert!(!cached_linked(&cache, &key_a, translate).1);
+        assert!(cached_linked(&cache, &key_a, translate).1);
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 1));
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], None, 0));

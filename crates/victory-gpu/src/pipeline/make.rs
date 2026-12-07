@@ -23,7 +23,7 @@
 //! is lost.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -54,6 +54,9 @@ pub(crate) struct Pending {
     /// whether a draw has used it yet.
     pub(crate) key: String,
     used: AtomicBool,
+    /// Its place in an earlier run's order of first use, if it was started
+    /// early (mac, `VICTORY_PIPELINE_FIRST_USE_ORDER`); `usize::MAX`: none.
+    place: AtomicUsize,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -92,6 +95,23 @@ impl Pending {
             metal: OnceLock::new(),
             skipped_shader,
             used: AtomicBool::new(false),
+            place: AtomicUsize::new(usize::MAX),
+        }
+    }
+
+    /// Translates its shaders unless it is made already: what a translator
+    /// does ahead of the workers (mac, [`super::ahead`]). A shader another
+    /// thread is translating is waited for.
+    pub(super) fn translate(&self) {
+        if self.made.get().is_some() {
+            return;
+        }
+        for s in &self.shaders {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.translated().is_some()))
+                .is_err()
+            {
+                tracing::error!(shader = ?s, "a shader's translation ahead of its pipeline panicked");
+            }
         }
     }
 
@@ -236,6 +256,48 @@ fn graphics_budget() -> Duration {
     }))
 }
 
+/// How many pipelines must a frame draw with for the first time before the
+/// tight graphics budget stops applying to it (`VICTORY_GRAPHICS_BURST`, 0:
+/// off). A cut's first frame brings a whole shot's materials at once, and the
+/// 25 ms budget then drops most of their draws: at 8 to 20 fps the shot fills
+/// in over the next frames instead, which reads as surfaces changing.
+fn burst_threshold() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_GRAPHICS_BURST")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// Pipelines a draw or dispatch drew with for the first time in `frame`.
+static FIRST_USES: AtomicU64 = AtomicU64::new(0);
+/// The frame [`FIRST_USES`] counts for.
+static FIRST_USES_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// A draw or dispatch with `p` for the first time: counts towards the frame's
+/// burst, which decides the wait budget ([`burst_threshold`]).
+fn note_first_use(frame: u64) -> u64 {
+    if FIRST_USES_FRAME.swap(frame, Ordering::Relaxed) != frame {
+        FIRST_USES.store(1, Ordering::Relaxed);
+        return 1;
+    }
+    FIRST_USES.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// The wait `p` may take while frame `frame` has budget left: [`BUDGET`], or
+/// the tighter [`graphics_budget`] for a graphics pipeline once the title has
+/// been playing a while (`frame >= 300`) and this frame is not a burst of
+/// first uses (`burst`, 0: never a burst).
+fn budget_for(graphics: bool, frame: u64, first_uses: u64, burst: u64) -> Duration {
+    if graphics && frame >= 300 && (burst == 0 || first_uses < burst) {
+        graphics_budget()
+    } else {
+        BUDGET
+    }
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -250,9 +312,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // Listed for an early start in later runs from its first use, made or
     // not: one a run never got made is the one it should start early.
     if !p.used.swap(true, Ordering::Relaxed) {
+        // Counted in either build: the frame's burst decides the budget.
+        #[cfg(feature = "diagnostics")]
+        let uses = note_first_use(crate::frame::current());
+        #[cfg(not(feature = "diagnostics"))]
+        note_first_use(crate::frame::current());
         super::library::note_used(&p.key);
         #[cfg(feature = "diagnostics")]
-        log("used", &p.key, String::new);
+        log("used", &p.key, || uses.to_string());
     }
     if p.made.get().is_none() {
         start(p, true);
@@ -342,8 +409,28 @@ pub(crate) fn early(p: &Arc<Pending>) {
     super::library::note_created(&p.key);
     if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+        // mac: made in the order an earlier run first drew with them.
+        if super::ahead::first_use_order()
+            && let Some(place) = super::library::early_place(&p.key)
+        {
+            p.place.store(place, Ordering::Relaxed);
+        }
         start(p, false);
     }
+}
+
+/// Puts `p` in the queue `queue` (`now`: the one draws wait for): at its
+/// end, or, among the pipelines started early and with
+/// `VICTORY_PIPELINE_FIRST_USE_ORDER`, at its place in an earlier run's
+/// order of first use (mac, [`super::ahead`]).
+pub(super) fn put(queue: &mut VecDeque<Arc<Pending>>, p: Arc<Pending>, now: bool) {
+    let place = p.place.load(Ordering::Relaxed);
+    if now || place == usize::MAX {
+        queue.push_back(p);
+        return;
+    }
+    let at = super::ahead::slot(queue.len(), |i| queue[i].place.load(Ordering::Relaxed), place);
+    queue.insert(at, p);
 }
 
 /// Waits for `p` while frame `frame` has budget left.
@@ -356,11 +443,12 @@ fn wait(p: &Pending, frame: u64) {
     if FRAME.swap(frame, Ordering::Relaxed) != frame {
         WAITED_US.store(0, Ordering::Relaxed);
     }
-    let budget = if p.graphics.is_some() && frame >= 300 {
-        graphics_budget()
-    } else {
-        BUDGET
-    };
+    let budget = budget_for(
+        p.graphics.is_some(),
+        frame,
+        FIRST_USES.load(Ordering::Relaxed),
+        burst_threshold(),
+    );
     let left = budget.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
     if left.is_zero() {
         return;
@@ -466,8 +554,11 @@ fn queue(p: Arc<Pending>, now: bool) {
         }
         return;
     }
+    // mac: its shaders translated ahead of the workers, if the run has
+    // translators (`VICTORY_TRANSLATE_WORKERS`).
+    super::ahead::offer(&p, now);
     let (lock, work) = &QUEUES[kind];
-    lock.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!now)].push_back(p);
+    put(&mut lock.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!now)], p, now);
     work.notify_one();
 }
 
@@ -541,6 +632,28 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A graphics pipeline waits the tight gameplay budget, unless the frame
+    /// is a burst of first uses and the switch is on.
+    #[test]
+    fn a_burst_of_first_uses_waits_the_long_budget() {
+        let tight = graphics_budget();
+        assert_eq!(budget_for(true, 400, 3, 8), tight, "a few first uses: the gameplay budget");
+        assert_eq!(budget_for(true, 400, 8, 8), BUDGET, "the shot's first frame");
+        assert_eq!(budget_for(true, 400, 99, 0), tight, "off by default");
+        assert_eq!(budget_for(true, 299, 99, 8), BUDGET, "before gameplay a graphics pipeline waits long");
+        assert_eq!(budget_for(false, 400, 99, 8), BUDGET, "a compute pipeline always waits long");
+    }
+
+    /// A frame's first uses are counted once per frame, and count again in the
+    /// next one.
+    #[test]
+    fn first_uses_are_counted_per_frame() {
+        let f = 987_654;
+        assert_eq!(note_first_use(f), 1);
+        assert_eq!(note_first_use(f), 2);
+        assert_eq!(note_first_use(f + 1), 1, "the next frame starts over");
+    }
 
     /// An early start is queued once; a draw waiting for it puts it ahead,
     /// once, unless a worker has taken it.

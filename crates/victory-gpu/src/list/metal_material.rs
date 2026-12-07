@@ -278,7 +278,8 @@ impl Recording {
         let texture = heap.tex_at(index);
         let resource = texture.as_ref().map(|texture| texture.resource_id);
         let frame = crate::frame::current();
-        static SEEN: Mutex<(u64, BTreeSet<(u32, Option<u64>)>)> = Mutex::new((0, BTreeSet::new()));
+        type Seen = (u64, BTreeSet<(u32, Option<u64>)>);
+        static SEEN: Mutex<Seen> = Mutex::new((0, BTreeSet::new()));
         let mut seen = SEEN.lock().unwrap_or_else(|error| error.into_inner());
         if seen.0 != frame {
             seen.0 = frame;
@@ -404,6 +405,10 @@ impl Recording {
         for &(index, _) in slots.iter() {
             if let Some(texture) = heap.tex_at(index) {
                 crate::metal::texture::note_sampled(&texture);
+                if crate::metal::texture::gputrace::materials() {
+                    crate::metal::texture::gputrace::mark_state(&texture, "material",
+                        format_args!("kind={} slot={index} shader={hash}", layout.kind));
+                }
                 if poll_body || (poll_primary && Some(index) == primary_index)
                     || head_detail.is_some_and(|indices| indices.contains(&index))
                 {
@@ -411,6 +416,8 @@ impl Recording {
                 }
                 self.current.keep.push(texture);
                 ready += 1;
+            } else if crate::metal::texture::gputrace::materials() {
+                crate::metal::texture::gputrace::slot_without_texture(layout.kind, hash, index, heap.deferred_at(index));
             }
         }
         static LOGGED_CHARACTER: AtomicU64 = AtomicU64::new(0);

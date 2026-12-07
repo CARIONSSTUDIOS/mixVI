@@ -15,6 +15,8 @@ pub(crate) mod queue;
 pub(crate) mod stream;
 pub(crate) mod texcache;
 pub(crate) mod texture;
+// mac: larp's streamed-texture handles' textures (`VICTORY_LARP_MIPS=1`).
+pub(crate) mod larp_textures;
 #[cfg(test)]
 mod tests;
 
@@ -485,7 +487,7 @@ impl Metal {
     pub(crate) fn texture_sized(&self, mut desc: TextureArgs) -> Option<(Object, u64)> {
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Texture, &mut desc) };
-        (desc.ok != 0).then(|| (Object { handle: desc.handle, resource_id: desc.resource_id }, desc.bytes))
+        (desc.ok != 0).then_some((Object { handle: desc.handle, resource_id: desc.resource_id }, desc.bytes))
     }
 
     /// A view of a texture (another format, type, levels, slices or
@@ -502,6 +504,8 @@ impl Metal {
 
     /// A zero-copy 2D linear texture backed directly by wrapped buffer `buffer`
     /// at byte `offset` with `row_bytes` stride.
+    // Named as the texture's description names them, as the other Metal calls are.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn linear_texture(
         &self,
         buffer: Handle,
@@ -789,6 +793,7 @@ impl Metal {
             let tc = texcache::stats();
             let targets_deferred_slots = crate::descriptor::metal::deferred_target_slots();
             let set = self.residency();
+            let (shadows, shadows_bytes, shadow_blocks_bytes) = crate::descriptor::metal::shadow_stats();
             let device_budget = budget::settings().map_or(0, |s| s.budget);
             let (page_windows, pages_unnamed) = pages::counts();
             let (wraps_unnamed, wraps_unnamed_bytes, wraps_renamed, residency_candidates) = memory::eviction_counts();
@@ -803,6 +808,9 @@ impl Metal {
             let evicted_mib = set.evicted_bytes >> 20;
             let outside_other_mib =
                 outside_mib.saturating_sub(evicted_mib).saturating_sub(set.scratch_bytes >> 20);
+            // Which mips the copies' views can reach (one pass over the
+            // copies, as `low_detail` makes).
+            let mips = texture::mipswap::census();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
             // mac: the indirect light stand-in's passes, when they run here
@@ -851,6 +859,17 @@ impl Metal {
                 textures_upgraded = texture::low_copies_made().1,
                 zc_linear = texture::zero_copy_linear_count(),
                 up_cnt = ?texture::take_upload_counts(),
+                tex_verify = ?texture::verify::counts(),
+                tex_upload_fails = ?texture::verify::upload_fails(),
+                tex_mip_spare = ?mips.spare,
+                tex_mip_wanted = ?mips.wanted,
+                tex_low_whole = ?mips.low_whole,
+                tex_mip_swap = ?texture::mipswap::counts(),
+                tex_viewed_made = ?texture::viewedmips::made_counts(),
+                tex_viewed_raise = ?texture::viewedmips::raise_counts(),
+                tex_viewed_gpu = ?texture::viewedmips::gpu_counts(),
+                tex_viewed_lacking = ?texture::viewedmips::lacking(),
+                tex_slot_audit = ?crate::descriptor::metal::audit_textures(),
                 texcache_hits = tc.hits,
                 texcache_misses = tc.misses,
                 texcache_writes = tc.writes,
@@ -895,6 +914,9 @@ impl Metal {
                 own_textures = set.textures,
                 own_buffers_mib = set.buf_bytes >> 20,
                 own_buffers = set.buffers,
+                shadows,
+                shadows_mib = shadows_bytes >> 20,
+                shadow_blocks_mib = shadow_blocks_bytes >> 20,
                 pipelines = ?crate::pipeline::metal::made(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),

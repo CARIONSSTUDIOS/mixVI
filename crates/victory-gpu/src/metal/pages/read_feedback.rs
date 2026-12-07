@@ -53,11 +53,11 @@ pub(super) fn drain(buffer: &Ours) {
         return;
     }
     let (added, kept, missed) = read_marks(buffer, frame);
-    if frame % 120 == 0 {
+    if frame.is_multiple_of(120) {
         tracing::info!(frame, added, kept, missed, live = owners().read_windows.len(),
             "metal shader read page feedback");
     }
-    if frame % 16 == 0 {
+    if frame.is_multiple_of(16) {
         expire(frame);
     }
 }

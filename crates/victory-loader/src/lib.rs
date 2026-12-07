@@ -46,7 +46,11 @@ mod threads;
 #[cfg(windows)]
 mod thunks;
 #[cfg(windows)]
+pub mod detour;
+#[cfg(windows)]
 mod tls;
+#[cfg(windows)]
+pub use tls::title_tls_index;
 #[cfg(windows)]
 mod clzero;
 #[cfg(windows)]

@@ -442,6 +442,9 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     let seen = Mutex::new(HashSet::new());
     // Containers already cached, translated now, refused now.
     let counts = [const { AtomicUsize::new(0) }; 3];
+    // Code patches applied (`VICTORY_CODE_PATCHES`): "<patch> <program>".
+    let patched = Mutex::new(std::collections::BTreeSet::new());
+    let paired = Mutex::new(std::collections::BTreeSet::new());
     for root in &paths {
         for entry in walkdir::WalkDir::new(root)
             .into_iter()
@@ -472,8 +475,25 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                     continue;
                                 }
                                 let one = std::time::Instant::now();
+                                let _ = victory_shader::code_patches::take_applied();
+                                let _ = victory_shader::emit::take_lane_pairs();
                                 let (done, cached) =
                                     victory_gpu::shader_cache::host_shader(container);
+                                // larp's lane pairs: which programs took the form, and
+                                // why any asked for it were refused.
+                                match victory_shader::emit::take_lane_pairs() {
+                                    (0, None) => {}
+                                    (0, Some(why)) => {
+                                        lock(&paired).insert(format!("{} refused ({why})", &hash.to_hex()[..16]));
+                                    }
+                                    _ => {
+                                        lock(&paired).insert(format!("{} paired", &hash.to_hex()[..16]));
+                                    }
+                                }
+                                for name in victory_shader::code_patches::take_applied() {
+                                    lock(&patched).insert(format!("{name} {}", &hash.to_hex()[..16]));
+                                }
+                                extract(&hash.to_hex()[..16], container, done.as_ref().ok().map(|h| h.dxil.as_slice()));
                                 let k = if cached {
                                     0
                                 } else if done.is_ok() {
@@ -528,6 +548,22 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         cached + translated + refused,
         started.elapsed().as_secs_f64()
     );
+    let patched = patched.into_inner().unwrap_or_else(|e| e.into_inner());
+    if !patched.is_empty() {
+        println!(
+            "code patches {} applied: {}",
+            patched.len(),
+            patched.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
+    let paired = paired.into_inner().unwrap_or_else(|e| e.into_inner());
+    if !paired.is_empty() {
+        println!(
+            "lane pairs   {}: {}",
+            paired.len(),
+            paired.into_iter().collect::<Vec<_>>().join(", ")
+        );
+    }
     if pipelines {
         crate::prebuild::run(&paths, threads)?;
     }
@@ -1005,6 +1041,31 @@ fn thread_count(jobs: Option<usize>) -> usize {
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `VICTORY_SHADER_EXTRACT=<hash prefix>[,...]` with
+/// `VICTORY_SHADER_EXTRACT_DIR=<folder>`: writes the title container and the
+/// emitted DXIL of each matching program during the warm-up, so a costly or
+/// wrongly rendered shader can be disassembled. The files are the title's
+/// own data: keep the folder outside the repository.
+fn extract(hash: &str, container: &[u8], dxil: Option<&[u8]>) {
+    static WANTED: std::sync::OnceLock<Option<(Vec<String>, PathBuf)>> = std::sync::OnceLock::new();
+    let Some((wanted, dir)) = WANTED.get_or_init(|| {
+        let list = std::env::var("VICTORY_SHADER_EXTRACT").ok()?;
+        let dir = PathBuf::from(std::env::var_os("VICTORY_SHADER_EXTRACT_DIR")?);
+        Some((list.split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect(), dir))
+    }) else {
+        return;
+    };
+    if !wanted.iter().any(|w| hash.starts_with(w.as_str())) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join(format!("{hash}.container")), container);
+    if let Some(dxil) = dxil {
+        let _ = std::fs::write(dir.join(format!("{hash}.dxil")), dxil);
+    }
+    tracing::info!(hash, dxil = dxil.is_some(), "shader extracted");
 }
 
 #[cfg(test)]

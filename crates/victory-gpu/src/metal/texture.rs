@@ -29,6 +29,15 @@ use super::{Handle, Object, Stream, TextureArgs, ViewArgs};
 use crate::object::This;
 use crate::resource::ResourceDesc;
 
+pub(crate) mod gputrace;
+pub(crate) mod mipswap;
+pub(crate) mod viewedmips;
+pub(crate) mod verify;
+
+/// What a dirty check found made: clean flags, spans copied and zeroed, and
+/// the bytes it counted.
+type DirtyTake = (bool, bool, Vec<(usize, usize)>, Vec<(usize, usize)>, u64);
+
 /// `D3D12_RESOURCE_FLAGS` the texture's uses come from.
 const RENDER_TARGET: u32 = 1;
 const DEPTH_FLAG: u32 = 2;
@@ -189,6 +198,10 @@ pub(crate) struct MetalTexture {
     /// Lowest mip level viewed by any SRV (or 0 once copied/default-viewed;
     /// `u8::MAX` before any view). Mips finer than this are skipped until viewed.
     min_viewed_mip: AtomicU8,
+    /// The frame `min_viewed_mip` last fell in (the frame the copy was made
+    /// in until a view names a mip): how long the finest viewed mip has stood
+    /// (`mipswap`).
+    mip_viewed_frame: AtomicU64,
     /// Set when a new SRV lowers `min_viewed_mip` after initial upload so the
     /// newly exposed finer mips upload without waiting for a memory write.
     needs_mip_upload: AtomicBool,
@@ -217,6 +230,10 @@ pub(crate) struct MetalTexture {
     /// Backing `MTLBuffer` handle for true zero-copy 2D linear textures (`0` for
     /// private heap textures), kept resident for the lifetime of this texture.
     linear_parent: Handle,
+    /// The description a sampled copy was made from: what
+    /// `VICTORY_METAL_TEXTURE_VIEWED_MIPS=1` makes its replacement from
+    /// (`viewedmips`). None for what is not made from one.
+    made_desc: Option<ResourceDesc>,
 }
 
 #[derive(Default)]
@@ -236,6 +253,7 @@ unsafe impl Sync for MetalTexture {}
 
 impl Drop for MetalTexture {
     fn drop(&mut self) {
+        gputrace::ev(self, "destroyed", format_args!("the copy object went"));
         if let Ok(mut views) = self.views.write() {
             for (_, v) in views.drain() {
                 if v.handle != 0 {
@@ -472,6 +490,7 @@ pub(crate) fn forget_at(memory: u64) {
         if let (Some(m), Some(keys)) = (map.as_mut(), keys) {
             for k in keys {
                 if let Some(t) = m.remove(&k) {
+                    gputrace::ev(&t, "forgotten", format_args!("its address was freed or written over by the title"));
                     if t.target {
                         remove_target_span(k);
                     }
@@ -482,6 +501,7 @@ pub(crate) fn forget_at(memory: u64) {
         }
     }
     crate::descriptor::metal::forget_deferred_target_memory(mem);
+    mipswap::forget_address(mem);
     let m = super::metal();
     for t in evicted {
         let was_target = t.target;
@@ -560,9 +580,10 @@ pub(crate) fn evict_idle_targets(frame: u64) -> u64 {
 
 /// What the copy cache of the title's textures may hold:
 /// `VICTORY_METAL_TEXTURE_CACHE_MB` bytes, and how much of it may be textures
-/// no live descriptor slot views (a quarter of it). Below 32 GB of memory the
-/// cache defaults to 1 GiB, where the title's wraps already take much of the
-/// device's working set; on a larger Mac it is 3 GiB, as before.
+/// no live descriptor slot views ([`copy_pool_watermarks`]). Below 32 GB of
+/// memory the cache defaults to 2,304 MiB, where the title's wraps already
+/// take much of the device's working set; on a larger Mac it is 3 GiB, as
+/// before.
 fn cache_limits() -> (u64, u64, u64) {
     static LIMITS: OnceLock<(u64, u64, u64)> = OnceLock::new();
     *LIMITS.get_or_init(|| {
@@ -577,16 +598,35 @@ fn cache_limits() -> (u64, u64, u64) {
                 }
             }
         };
-        let unused_high = (total / 4).min(256 << 20);
-        let unused_low = unused_high / 4;
+        let pool_mib = match std::env::var("VICTORY_METAL_COPY_POOL_MB").ok().as_deref() {
+            Some(value) => value.trim().parse::<u64>().ok(),
+            None => None,
+        };
+        let (unused_high, unused_low) = copy_pool_watermarks(total, pool_mib);
         tracing::info!(
             total_mib = total >> 20,
             unused_mib = unused_high >> 20,
             small,
-            "metal textures: the copy cache's size (VICTORY_METAL_TEXTURE_CACHE_MB)"
+            "metal textures: the copy cache's size (VICTORY_METAL_TEXTURE_CACHE_MB) and the copies no \
+             draw views it keeps behind a sweep (VICTORY_METAL_COPY_POOL_MB)"
         );
         (total, unused_high, unused_low)
     })
+}
+
+/// The most of the copy cache may hold copies no live descriptor slot views,
+/// and the low-water mark their sweep takes them down to: a quarter of the cap,
+/// at most 256 MiB, as before. `override_mib` (`VICTORY_METAL_COPY_POOL_MB`)
+/// says how much an unreferenced copy may hold instead: `0` keeps none of them
+/// past a sweep, and a value past the cap is the cap. What it buys back is
+/// device memory and room under the cap for copies a draw does sample: an
+/// unreferenced copy costs both until it is sampled again.
+fn copy_pool_watermarks(total: u64, override_mib: Option<u64>) -> (u64, u64) {
+    let high = match override_mib {
+        Some(mib) => (mib << 20).min(total),
+        None => (total / 4).min(256 << 20),
+    };
+    (high, high / 4)
 }
 
 /// Bytes of sampled copies (not targets) in [`TEXTURES`]: reserved by
@@ -870,7 +910,7 @@ fn low_detail_bytes() -> u64 {
     *BYTES.get_or_init(|| {
         let default_kib = if crate::metal_residency::small_mac() { 256 } else { 512 };
         let kib = match std::env::var("VICTORY_METAL_TEXTURE_LOW_KB").ok().as_deref() {
-            Some(value) => value.trim().parse::<u64>().map_or(0, |k| k),
+            Some(value) => value.trim().parse::<u64>().unwrap_or(0),
             None => default_kib,
         };
         tracing::info!(
@@ -1091,7 +1131,7 @@ fn note_refused(mips: u32, desc: &ResourceDesc, full_bytes: u64, hold: bool) {
     // The first refusal, and then one every so many, say why: run jd-21's
     // 275,280 came with no low copy made, and the state says which limit
     // they hit.
-    if n == 1 || n % 50_000 == 0 {
+    if n == 1 || n.is_multiple_of(50_000) {
         tracing::warn!(
             refusals = n,
             speculative = spec,
@@ -1338,6 +1378,14 @@ pub(crate) fn note_viewed_mip(t: &Arc<MetalTexture>, level: u32) {
     }
     let lvl = level.min(255) as u8;
     let prev = t.min_viewed_mip.fetch_min(lvl, Ordering::AcqRel);
+    if lvl < prev {
+        t.mip_viewed_frame.store(crate::frame::current(), Ordering::Relaxed);
+        // `VICTORY_METAL_TEXTURE_VIEWED_MIPS=1`: a finer mip than the copy
+        // holds is named, and the copy is brought up in place.
+        if u32::from(lvl) < t.first_mip {
+            viewedmips::want(t);
+        }
+    }
     if prev != u8::MAX && lvl < prev && t.tried.load(Ordering::Acquire) {
         t.needs_mip_upload.store(true, Ordering::Release);
         t.checked.store(u64::MAX, Ordering::Relaxed);
@@ -1457,12 +1505,19 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         let mut q = UNTRIED.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *q)
     };
+    refresh_list(todo, frame, stream)
+}
+
+/// The uploads `todo`'s copies need that have seen none, or whose views
+/// name a mip not uploaded yet.
+fn refresh_list(todo: Vec<Arc<MetalTexture>>, frame: u64, stream: &mut Stream) -> Vec<Staging> {
     let mut work: Vec<DirtyWork> = Vec::new();
     for t in todo {
-        if (!t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire)) && !t.gpu_written.load(Ordering::Relaxed) {
-            if let Some(dw) = t.take_dirty(frame) {
-                work.push(dw);
-            }
+        if (!t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire))
+            && !t.gpu_written.load(Ordering::Relaxed)
+            && let Some(dw) = t.take_dirty(frame)
+        {
+            work.push(dw);
         }
     }
     if work.is_empty() {
@@ -1620,7 +1675,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 (i, w)
             })
             .collect();
-        order.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        order.sort_unstable_by_key(|a| std::cmp::Reverse(a.1));
         let mut buckets: Vec<Vec<&DirtyWork>> = (0..workers).map(|_| Vec::new()).collect();
         let mut loads = vec![0u64; workers];
         for (idx, weight) in order {
@@ -1701,7 +1756,7 @@ fn pixel(desc: &ResourceDesc) -> u64 {
     let host = crate::resource::pc_format(desc.format);
     if desc.flags & DEPTH_FLAG != 0 {
         return match host {
-            39 | 40 | 41 => mtl::DEPTH32_FLOAT,
+            39..=41 => mtl::DEPTH32_FLOAT,
             53 | 55 | 56 => mtl::DEPTH16_UNORM,
             19..=22 | 44..=47 => mtl::DEPTH32_FLOAT_STENCIL8,
             f => format::pixel(f),
@@ -1871,7 +1926,9 @@ fn cull_copies(frame: u64) {
     let total_high = if cap == 0 { cache_limits().0 } else { cap };
     // A low-detail copy a draw is sampling is made whole again while the cap
     // has room for it (`VICTORY_METAL_TEXTURE_LOW_KB`).
-    trace_reap(frame, "low-mip upgrades", || upgrade_low(frame));
+    // (`VICTORY_METAL_TEXTURE_MIP_SWAP=1`: up to the finest mip its views
+    // name, with room taken from mips no view names, `mipswap`.)
+    trace_reap(frame, "low-mip upgrades", || if mipswap::on() { mipswap::sweep(frame) } else { upgrade_low(frame) });
     // A copy was refused: reclaim dead unreferenced copies (`live_slots == 0`)
     // first so loading-screen leftovers do not hold the cache above `full_mib`,
     // then evict live speculative or idle copies down to the relevant margin.
@@ -2038,6 +2095,16 @@ const UPGRADE_AGE: u64 = 120;
 /// does not churn the cache.
 const UPGRADES_PER_SWEEP: usize = 8;
 
+/// Whether [`upgrade_low`] may take a copy out to be made whole again: a
+/// low-detail copy of a whole chain (`first_mip` 0 is a copy of the whole
+/// chain) that the GPU has not written. A copy the GPU wrote holds what a draw
+/// or a copy into a retained mip put there, and a fresh one is filled from
+/// title memory, which never held those levels, so making it whole would throw
+/// them away ([`promote_bake_copy`] keeps such a copy for the same reason).
+fn upgradable(target: bool, first_mip: u32, full_bytes: u64, est_bytes: u64, gpu_written: bool) -> bool {
+    !target && first_mip != 0 && full_bytes > est_bytes && !gpu_written
+}
+
 /// Makes low-detail copies a draw sampled recently whole again while the
 /// cache's cap has room for the full copy: the copy is taken out of
 /// [`TEXTURES`], its slots emptied, and the next draw that samples one makes
@@ -2056,7 +2123,13 @@ fn upgrade_low(frame: u64) {
         let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
         let Some(map) = map.as_ref() else { return };
         for t in map.values() {
-            if t.target || t.first_mip == 0 || t.full_bytes <= t.est_bytes {
+            if !upgradable(
+                t.target,
+                t.first_mip,
+                t.full_bytes,
+                t.est_bytes,
+                t.gpu_written.load(Ordering::Relaxed),
+            ) {
                 continue;
             }
             // A copy no draw sampled stays coarse: making it whole would fill
@@ -2158,6 +2231,7 @@ fn forget_scanned_copies(ptrs: &std::collections::HashSet<usize>) {
     let mut removed = Vec::new();
     for key in keys {
         if let Some(old) = map.remove(&key) {
+            gputrace::ev(&old, "forgotten", format_args!("taken out of the cache (cull, sweep or upgrade)"));
             removed.push((old.memory, key));
             unreserve(&old);
         }
@@ -2192,6 +2266,7 @@ fn forget_indexed_copies(batch: &[Arc<MetalTexture>], ptrs: &std::collections::H
     // Otherwise a replacement of the same key can lose its address entry.
     for key in keys {
         if let Some(old) = textures.remove(&key) {
+            gputrace::ev(&old, "forgotten", format_args!("taken out of the cache (cull, sweep or upgrade)"));
             unreserve(&old);
             if let Some(index) = by.as_mut()
                 && let Some(entries) = index.get_mut(&old.memory)
@@ -2252,6 +2327,8 @@ pub(crate) fn promote_bake_copy(
         let new = Arc::new(made);
         let old = textures.insert(key, new.clone()).unwrap();
         unreserve(&old);
+        gputrace::mark(&old, "replaced", format_args!("a compression's destination made whole, new obj={:#x}", new.handle));
+        gputrace::ev(&new, "created", format_args!("whole, for a compression's destination"));
         (new, old)
     };
     crate::descriptor::metal::strip_texture_requeue(&old, true);
@@ -2265,6 +2342,20 @@ pub(crate) fn promote_bake_copy(
 }
 
 fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
+    // mac: a handle of larp's streamed-texture port stands where the title's
+    // memory was: its texture, or none until its first change is complete.
+    if crate::larp_mips::is_handle(memory as u64) {
+        let shown = super::larp_textures::texture(memory as u64);
+        super::larp_textures::note_view(memory as u64, desc, shown.as_deref());
+        if shown.is_none() {
+            // Not made yet (its reads are landing): the slot keeps its
+            // stand-in and a later draw asks again, as for a copy refused at
+            // the cap. Without it the slot stayed null for good (hair and a
+            // phone's screen missing, 6 December).
+            WAS_REFUSED.with(|c| c.set(true));
+        }
+        return shown;
+    }
     let is_target_desc = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0;
     let exact_key = tex_key(memory, desc, false)?;
     let target_key = tex_key(memory, desc, true)?;
@@ -2407,8 +2498,10 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             return None;
         };
         let t = Arc::new(made);
+        gputrace::ev(&t, "created", format_args!("by a lookup, view_mip={:?} speculative={spec}", viewedmips::first_for_make().1));
         let inserted_old = map.insert(key, t.clone());
         if let Some(old) = inserted_old {
+            gputrace::ev(&old, "replaced", format_args!("by a lookup that needs more usage, new obj={:#x}", t.handle));
             unreserve(&old);
             static LOG_REMAKE: AtomicU64 = AtomicU64::new(0);
             if LOG_REMAKE.fetch_add(1, Ordering::Relaxed) < 5 {
@@ -2666,6 +2759,7 @@ fn make_with_mip_policy(
                 tracked_bit: AtomicU32::new(u32::MAX),
                 tried: AtomicBool::new(true),
                 min_viewed_mip: AtomicU8::new(u8::MAX),
+                mip_viewed_frame: AtomicU64::new(crate::frame::current()),
                 needs_mip_upload: AtomicBool::new(false),
                 checked: AtomicU64::new(u64::MAX),
                 sum: AtomicU64::new(0),
@@ -2689,6 +2783,7 @@ fn make_with_mip_policy(
                 false_dirty_streak: AtomicU8::new(0),
                 next_dirty_check: AtomicU64::new(0),
                 linear_parent,
+                made_desc: None,
             });
         }
     }
@@ -2714,70 +2809,118 @@ fn make_with_mip_policy(
     // nothing a draw names stays a blank stand-in while any of its mips fits
     // (`VICTORY_METAL_TEXTURE_CACHE_MB`, `VICTORY_METAL_TEXTURE_LOW_KB`).
     let (mut first_mip, mut est_bytes) = (0u32, full_bytes);
-    if !target {
-        if !try_reserve(full_bytes, false) {
-            if require_full_mips {
-                return None;
-            }
-            let budget = low_detail_bytes();
-            let mut tried_low = false;
-            // A small texture whose whole chain already fits the low-detail
-            // per-texture budget, or any 1-mip texture up to 8 MiB (e.g.
-            // 128x256x8 RGBA8_SRGB skin/LUT arrays which have no smaller mip
-            // to drop to and would otherwise stay pitch-black stand-ins), may
-            // use the low-detail room directly.
-            let one_mip_ok = mips == 1 && full_bytes <= (8 << 20);
-            let mut reserved = if (budget != 0 && full_bytes <= budget) || one_mip_ok {
-                tried_low = true;
-                try_reserve(full_bytes, true)
-            } else {
-                false
-            };
-            if !reserved {
-                let mut k = 1u32;
-                while budget != 0 && k < mips {
-                    let bytes = layout.as_ref().map_or(0, |l| copy_bytes_from(l, k, slices, mips));
-                    if bytes != 0 && bytes <= budget {
-                        tried_low = true;
-                        if try_reserve(bytes, true) {
-                            (first_mip, est_bytes) = (k, bytes);
-                            reserved = true;
-                            break;
-                        }
-                    }
-                    k += 1;
+    // `VICTORY_METAL_TEXTURE_MIP_SWAP=1`: a copy a sweep took out to be made
+    // from the finest mip its views name is made from that mip, under the
+    // limit a low-detail copy has (mip 0: the whole chain, for a copy whose
+    // views named it). Without room for that, as any other copy.
+    let mut planned = false;
+    // `VICTORY_METAL_TEXTURE_VIEWED_MIPS=1`: the mip the slot's view starts
+    // at (`floor`: no finer mip is held, whatever fits), or the one a copy
+    // brought up in place is to start at (`forced`: that or nothing).
+    let (forced, viewed) = if target || require_full_mips { (None, None) } else { viewedmips::first_for_make() };
+    // Whole where the GPU read or wrote the key's copy before, by level
+    // (`viewedmips::whole_for_gpu`).
+    let sticky = viewed.is_some_and(|k| k != 0) && viewedmips::gpu_key(memory, desc);
+    let viewed = if sticky { Some(0) } else { viewed };
+    let mut floor = 0u32;
+    if let Some((k, sampled)) = forced {
+        let k = k.min(mips.saturating_sub(1));
+        let bytes = layout.as_ref().map_or(0, |l| copy_bytes_from(l, k, slices, mips));
+        let cap = copy_cap();
+        // What no draw sampled grows under the spare room's limit only.
+        let fits = sampled || cap == 0 || total_copy_bytes().saturating_add(bytes) <= cap - cap / 8;
+        if bytes == 0 || !fits || !try_reserve(bytes, false) {
+            return None;
+        }
+        (first_mip, est_bytes) = (k, bytes);
+        planned = true;
+    } else if !target
+        && !require_full_mips
+        && let Some(l) = layout.as_ref()
+    {
+        // A planned mip is the finest any view of the copy named before it
+        // was taken out: the finer of it and this slot's.
+        let plan = mipswap::hint(memory, desc).filter(|&k| k < mips);
+        let from = match (viewed.map(|k| k.min(mips.saturating_sub(1))), plan) {
+            (Some(v), Some(k)) => Some(v.min(k)),
+            (v, k) => v.or(k),
+        };
+        if let Some(k) = from.filter(|&k| k != 0 || plan.is_some()) {
+            floor = if viewed.is_some() { k } else { 0 };
+            let bytes = copy_bytes_from(l, k, slices, mips);
+            // A slot's own copy under the limit any whole copy has, a
+            // planned one under a low-detail copy's.
+            if bytes != 0 && try_reserve(bytes, viewed.is_none()) {
+                (first_mip, est_bytes) = (k, bytes);
+                planned = true;
+                if plan.is_some() {
+                    mipswap::made();
                 }
             }
-            if !reserved && mips > 1 && !SPECULATIVE.with(|c| c.get()) {
-                // For a directly drawn texture whose coarsest mip still exceeds
-                // `low_detail_bytes`, fall back to that coarsest mip under `cap`
-                // rather than leaving it a blank stand-in.
-                let k = mips - 1;
+        }
+    }
+    if !planned && !target && !try_reserve(full_bytes, false) {
+        if require_full_mips {
+            return None;
+        }
+        let budget = low_detail_bytes();
+        let mut tried_low = false;
+        // A small texture whose whole chain already fits the low-detail
+        // per-texture budget, or any 1-mip texture up to 8 MiB (e.g.
+        // 128x256x8 RGBA8_SRGB skin/LUT arrays which have no smaller mip
+        // to drop to and would otherwise stay pitch-black stand-ins), may
+        // use the low-detail room directly.
+        let one_mip_ok = mips == 1 && full_bytes <= (8 << 20);
+        let mut reserved = if floor == 0 && ((budget != 0 && full_bytes <= budget) || one_mip_ok) {
+            tried_low = true;
+            try_reserve(full_bytes, true)
+        } else {
+            false
+        };
+        if !reserved {
+            let mut k = floor.max(1);
+            while budget != 0 && k < mips {
                 let bytes = layout.as_ref().map_or(0, |l| copy_bytes_from(l, k, slices, mips));
-                if bytes != 0 && try_reserve(bytes, true) {
-                    (first_mip, est_bytes) = (k, bytes);
-                    reserved = true;
+                if bytes != 0 && bytes <= budget {
+                    tried_low = true;
+                    if try_reserve(bytes, true) {
+                        (first_mip, est_bytes) = (k, bytes);
+                        reserved = true;
+                        break;
+                    }
                 }
+                k += 1;
             }
-            if !reserved {
-                // Neither the whole chain nor any of its smaller mips fits: the
-                // slot keeps its stand-in until idle copies are freed. Hold new
-                // copies off only when the relevant budget is actually full
-                // (a needed copy at `cap`, or a low-detail candidate rejected
-                // by `copy_limit(true)`), not when a single oversized 1-mip
-                // texture exceeds `low_detail_bytes` while low-detail room
-                // remains for other slots in the heap.
-                let spec = SPECULATIVE.with(|c| c.get());
-                let oversized_single_mip = mips == 1 && full_bytes > budget;
-                let hold = !spec
-                    || (tried_low && !oversized_single_mip)
-                    || total_copy_bytes().saturating_add(4096) > copy_limit(true);
-                note_refused(mips, desc, full_bytes, hold);
-                return None;
+        }
+        if !reserved && mips > 1 && !SPECULATIVE.with(|c| c.get()) {
+            // For a directly drawn texture whose coarsest mip still exceeds
+            // `low_detail_bytes`, fall back to that coarsest mip under `cap`
+            // rather than leaving it a blank stand-in.
+            let k = mips - 1;
+            let bytes = layout.as_ref().map_or(0, |l| copy_bytes_from(l, k, slices, mips));
+            if bytes != 0 && try_reserve(bytes, true) {
+                (first_mip, est_bytes) = (k, bytes);
+                reserved = true;
             }
-            if first_mip != 0 {
-                LOW_MADE.fetch_add(1, Ordering::Relaxed);
-            }
+        }
+        if !reserved {
+            // Neither the whole chain nor any of its smaller mips fits: the
+            // slot keeps its stand-in until idle copies are freed. Hold new
+            // copies off only when the relevant budget is actually full
+            // (a needed copy at `cap`, or a low-detail candidate rejected
+            // by `copy_limit(true)`), not when a single oversized 1-mip
+            // texture exceeds `low_detail_bytes` while low-detail room
+            // remains for other slots in the heap.
+            let spec = SPECULATIVE.with(|c| c.get());
+            let oversized_single_mip = mips == 1 && full_bytes > budget;
+            let hold = !spec
+                || (tried_low && !oversized_single_mip)
+                || total_copy_bytes().saturating_add(4096) > copy_limit(true);
+            note_refused(mips, desc, full_bytes, hold);
+            return None;
+        }
+        if first_mip != 0 {
+            LOW_MADE.fetch_add(1, Ordering::Relaxed);
         }
     }
     let level = |n: u32, k: u32| (n >> k).max(1);
@@ -2845,6 +2988,9 @@ fn make_with_mip_policy(
         crate::metal_residency::register_texture(made.handle, bytes);
     }
     let spans = layout.as_ref().map(|l| subresource_spans(l, slices, first_mip, tex_levels)).unwrap_or_default();
+    if !target {
+        viewedmips::made(first_mip, forced.is_some() || viewed.is_some());
+    }
     Some(MetalTexture {
         handle: made.handle,
         resource_id: made.resource_id,
@@ -2868,6 +3014,7 @@ fn make_with_mip_policy(
         tracked_bit: AtomicU32::new(u32::MAX),
         tried: AtomicBool::new(false),
         min_viewed_mip: AtomicU8::new(u8::MAX),
+        mip_viewed_frame: AtomicU64::new(crate::frame::current()),
         needs_mip_upload: AtomicBool::new(false),
         checked: AtomicU64::new(u64::MAX),
         sum: AtomicU64::new(0),
@@ -2891,6 +3038,7 @@ fn make_with_mip_policy(
         false_dirty_streak: AtomicU8::new(0),
         next_dirty_check: AtomicU64::new(0),
         linear_parent: 0,
+        made_desc: (!target).then_some(*desc),
     })
 }
 
@@ -2916,6 +3064,19 @@ impl MetalTexture {
         } else {
             requested
         }
+    }
+
+    /// For the slot audit (`VICTORY_METAL_TEXTURE_GPU_TRACE`): whether it
+    /// was uploaded, whether the GPU wrote it, the frame a draw last used
+    /// it, and whether its views have named a finer mip than it holds.
+    pub(crate) fn audit_state(&self) -> (bool, bool, u64, bool) {
+        let viewed = self.min_viewed_mip.load(Ordering::Relaxed);
+        (
+            self.tried.load(Ordering::Relaxed),
+            self.gpu_written.load(Ordering::Relaxed),
+            self.last_used.load(Ordering::Relaxed),
+            viewed != u8::MAX && u32::from(viewed) < self.first_mip,
+        )
     }
 
     /// The title mip level that is this copy's level 0 (`0` for a whole chain).
@@ -3072,10 +3233,10 @@ impl StagingChunk {
     fn acquire(min_bytes: usize) -> Option<Self> {
         let std_chunk = chunk_bytes();
         let size = if min_bytes <= std_chunk {
-            if let Some(raw) = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-                if raw.len >= min_bytes {
-                    return Some(Self { raw: Some(raw) });
-                }
+            if let Some(raw) = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).pop()
+                && raw.len >= min_bytes
+            {
+                return Some(Self { raw: Some(raw) });
             }
             std_chunk
         } else {
@@ -3161,12 +3322,217 @@ impl StagingBatch {
     }
 
     fn finish(mut self) -> Option<Staging> {
-        if let Some((chunk, used)) = self.current.take() {
-            if used > 0 {
-                self.done.push(chunk);
-            }
+        if let Some((chunk, used)) = self.current.take()
+            && used > 0
+        {
+            self.done.push(chunk);
         }
         (!self.done.is_empty()).then_some(Staging { _chunks: self.done })
+    }
+}
+
+/// mac: bytes of the textures larp's streamed-texture port fills itself
+/// ([`external_texture`]), counted apart from [`COPY_BYTES`]: they stand
+/// for title memory the title no longer holds, so the copy cap does not
+/// refuse them.
+pub(crate) static EXTERNAL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// mac: a texture of `desc` holding title levels `first..` that larp's
+/// streamed-texture port (`crate::larp_mips`) fills by its own uploads and
+/// copies. Made like a sampled copy but never refreshed from title memory:
+/// it has no layout ([`MetalTexture::take_dirty_inner`] stops there), and
+/// `name` (a handle, not an address) is its memory for the maps. `None`
+/// where Metal has no texture of the description.
+pub(crate) fn external_texture(name: usize, desc: &ResourceDesc, first: u32) -> Option<MetalTexture> {
+    let m = super::metal()?;
+    let raw_format = storage_pixel(desc);
+    if raw_format == mtl::INVALID {
+        return None;
+    }
+    let samples = desc.sample_count.max(1);
+    if samples != 1 || desc.flags & DEPTH_FLAG != 0 {
+        return None;
+    }
+    // A texture the GPU draws or writes into (a phone's screen the title
+    // renders its interface to): made a target, which MIXVI never refreshes
+    // from title memory either. Refused before, it showed black.
+    let target = desc.flags & (RENDER_TARGET | UNORDERED) != 0;
+    let format = raw_format;
+    let layers = if desc.dimension == TEXTURE_3D { 1 } else { u32::from(desc.depth_or_array_size).max(1) };
+    let kind = match desc.dimension {
+        TEXTURE_1D if layers > 1 => kind::TWO_ARRAY,
+        TEXTURE_1D => kind::TWO,
+        TEXTURE_2D if layers > 1 => kind::TWO_ARRAY,
+        TEXTURE_2D => kind::TWO,
+        TEXTURE_3D => kind::THREE,
+        _ => return None,
+    };
+    let mut usage = usage_for(desc) | if target && format::shader_writable(format) { 2 } else { 0 };
+    if !format::shader_writable(format) {
+        usage &= !2;
+    }
+    let mips = crate::resource::mip_count(desc);
+    if first >= mips {
+        return None;
+    }
+    let depth = if desc.dimension == TEXTURE_3D { u32::from(desc.depth_or_array_size) } else { 1 };
+    let level = |n: u32| (n >> first).max(1);
+    let (width, height, tex_depth, levels) =
+        (level(desc.width as u32), level(desc.height.max(1)), level(depth), mips - first);
+    let (made, bytes) = m.texture_sized(TextureArgs {
+        kind,
+        format,
+        width: u64::from(width),
+        height: u64::from(height),
+        depth: u64::from(tex_depth),
+        layers: u64::from(layers),
+        levels: u64::from(levels),
+        samples: 1,
+        usage,
+        storage: 2,
+        ..Default::default()
+    })?;
+    EXTERNAL_BYTES.fetch_add(bytes, Ordering::AcqRel);
+    Some(MetalTexture {
+        handle: made.handle,
+        resource_id: made.resource_id,
+        format,
+        console_format: desc.format,
+        kind,
+        width,
+        height,
+        depth_or_layers: if desc.dimension == TEXTURE_3D { tex_depth } else { layers },
+        mips: levels,
+        samples: 1,
+        target,
+        gpu_written: AtomicBool::new(target),
+        usage,
+        memory: name,
+        layout: None,
+        spans: Vec::new(),
+        state: Mutex::new(RefreshState::default()),
+        tracked: Mutex::new(None),
+        tracked_state: AtomicU8::new(0),
+        tracked_bit: AtomicU32::new(u32::MAX),
+        tried: AtomicBool::new(true),
+        min_viewed_mip: AtomicU8::new(u8::MAX),
+        mip_viewed_frame: AtomicU64::new(crate::frame::current()),
+        made_desc: None,
+        needs_mip_upload: AtomicBool::new(false),
+        checked: AtomicU64::new(u64::MAX),
+        sum: AtomicU64::new(0),
+        uploading: AtomicBool::new(false),
+        listed: AtomicBool::new(false),
+        live_slots: AtomicUsize::new(0),
+        last_used: AtomicU64::new(crate::frame::current()),
+        material_polled: AtomicU64::new(u64::MAX),
+        est_bytes: bytes,
+        first_mip: first,
+        full_bytes: bytes,
+        needed: AtomicBool::new(true),
+        out: AtomicBool::new(false),
+        views: RwLock::new(HashMap::new()),
+        twin: OnceLock::new(),
+        written: AtomicU64::new(u64::MAX),
+        orig_swizzle: desc_swizzle(desc),
+        deduped: AtomicBool::new(false),
+        console_size: 0,
+        skip_texcache: AtomicBool::new(true),
+        false_dirty_streak: AtomicU8::new(0),
+        next_dirty_check: AtomicU64::new(0),
+        linear_parent: 0,
+    })
+}
+
+impl MetalTexture {
+    /// mac: its estimated GPU footprint, as the cache budgets count it.
+    pub(crate) fn footprint_bytes(&self) -> u64 {
+        self.est_bytes
+    }
+}
+
+/// mac: what [`upload_externals`] uploads for one texture: `t` (an
+/// [`external_texture`] holding title levels `t.first_mip..`), its console
+/// `layout`, its title memory `tiled` as laid out from its start (the levels
+/// below `t.first_mip` may be absent) and its slices.
+pub(crate) struct ExternalUpload<'a> {
+    pub(crate) texture: &'a MetalTexture,
+    pub(crate) layout: &'a victory_formats::texture::Layout,
+    pub(crate) tiled: &'a [u8],
+    pub(crate) slices: u32,
+    /// The texture's own levels to upload, `[from, to)` (0 is its first).
+    pub(crate) levels: (u32, u32),
+}
+
+/// mac: uploads every level of each texture, detiled, through one staging
+/// batch (a batch per texture took a chunk per texture: a burst of thousands
+/// of small loaded textures asked for tens of GB of staging). Returns the
+/// staging to keep until the GPU has copied from it and, per texture,
+/// whether all its levels went.
+pub(crate) fn upload_externals(items: &[ExternalUpload<'_>], stream: &mut super::Stream) -> (Option<Staging>, Vec<bool>) {
+    let mut batch = StagingBatch::default();
+    let done = items.iter().map(|item| upload_one(item, &mut batch, stream)).collect();
+    (batch.finish(), done)
+}
+
+fn upload_one(item: &ExternalUpload<'_>, batch: &mut StagingBatch, stream: &mut super::Stream) -> bool {
+    let (t, layout) = (item.texture, item.layout);
+    let element = u64::from(layout.desc.element_bytes);
+    let level = |n: u32, k: u32| (n >> k).max(1);
+    for slice in 0..item.slices {
+        for mip in item.levels.0..item.levels.1.min(t.mips) {
+            let lmip = t.first_mip + mip;
+            let Some(info) = layout.mips.get(lmip as usize) else { return false };
+            let row = u64::from(info.width) * element;
+            let image = row * u64::from(info.height);
+            let depth = layout.subresource_depth(lmip);
+            let sub_bytes = (image * u64::from(depth)) as usize;
+            if sub_bytes == 0 {
+                continue;
+            }
+            let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else { return false };
+            // SAFETY: `batch.alloc(sub_bytes)` returned a unique slice of at least `sub_bytes`.
+            let linear = unsafe { std::slice::from_raw_parts_mut(ptr, sub_bytes) };
+            if let Err(e) = layout.detile(item.tiled, lmip, slice, linear, row as usize, image as usize) {
+                batch.rewind(saved);
+                tracing::debug!(?e, mip = lmip, slice, "larp mips: a level not detiled");
+                return false;
+            }
+            stream.upload(
+                handle,
+                offset,
+                row,
+                image,
+                t.handle,
+                mip,
+                slice,
+                [0; 3],
+                [level(t.width, mip), level(t.height, mip), depth],
+            );
+        }
+    }
+    true
+}
+
+/// mac: copies, on the GPU, title levels `[from, mips)` of every slice from
+/// `old` into `new` (both [`external_texture`]s of one description): the
+/// levels a change of a larp handle keeps.
+pub(crate) fn copy_external_levels(old: &MetalTexture, new: &MetalTexture, from: u32, slices: u32, stream: &mut super::Stream) {
+    let level = |n: u32, k: u32| (n >> k).max(1);
+    let end = old.first_mip + old.mips;
+    for title in from.max(old.first_mip).max(new.first_mip)..end.min(new.first_mip + new.mips) {
+        let (src, dst) = (title - old.first_mip, title - new.first_mip);
+        let depth = if old.kind == kind::THREE { level(old.depth_or_layers, src) } else { 1 };
+        for slice in 0..slices {
+            stream.copy_texture_region(
+                (old.handle, src, slice),
+                [0; 3],
+                [level(old.width, src), level(old.height, src), depth],
+                (new.handle, dst, slice),
+                [0; 3],
+                false,
+            );
+        }
     }
 }
 
@@ -3250,8 +3616,8 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
     let mut h3 = 0x517c_c1b7_2722_0a95u64;
     let mut nz = 0u64;
-    let mut blocks = bytes.chunks_exact(32);
-    for b in &mut blocks {
+    let (blocks, rest) = bytes.as_chunks::<32>();
+    for b in blocks {
         let w0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
         let w1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
         let w2 = u64::from_le_bytes(b[16..24].try_into().unwrap());
@@ -3263,13 +3629,13 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
         h3 = (h3 ^ w3).wrapping_mul(PRIME);
     }
     let mut h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME) ^ h2.rotate_left(31)).wrapping_mul(PRIME) ^ h3.rotate_left(47);
-    let mut tail = blocks.remainder().chunks_exact(8);
-    for c in &mut tail {
-        let w = u64::from_le_bytes(c.try_into().unwrap());
+    let (tail, left) = rest.as_chunks::<8>();
+    for c in tail {
+        let w = u64::from_le_bytes(*c);
         nz |= w;
         h = (h ^ w).wrapping_mul(PRIME);
     }
-    for &b in tail.remainder() {
+    for &b in left {
         nz |= u64::from(b);
         h = (h ^ u64::from(b)).wrapping_mul(PRIME);
     }
@@ -3512,6 +3878,7 @@ impl MetalTexture {
                         tracked_bit: AtomicU32::new(u32::MAX),
                         tried: AtomicBool::new(true),
                         min_viewed_mip: AtomicU8::new(0),
+                        mip_viewed_frame: AtomicU64::new(crate::frame::current()),
                         needs_mip_upload: AtomicBool::new(false),
                         checked: AtomicU64::new(u64::MAX),
                         sum: AtomicU64::new(0),
@@ -3535,6 +3902,7 @@ impl MetalTexture {
                         false_dirty_streak: AtomicU8::new(0),
                         next_dirty_check: AtomicU64::new(0),
                         linear_parent: 0,
+                        made_desc: None,
                     }));
                 }
                 let shared = {
@@ -3755,7 +4123,9 @@ impl MetalTexture {
     /// stale CPU memory is never uploaded over it (matching D3D12's `host_written`).
     pub(crate) fn gpu_wrote(&self) {
         self.written.store(crate::frame::current(), Ordering::Relaxed);
-        self.gpu_written.store(true, Ordering::Relaxed);
+        if !self.gpu_written.swap(true, Ordering::Relaxed) {
+            gputrace::mark(self, "gpu-written", format_args!("first GPU write, tried before={}", self.tried.load(Ordering::Relaxed)));
+        }
         self.tried.store(true, Ordering::Relaxed);
         trace_phone_surface(self, "gpu-copy-destination");
     }
@@ -3813,7 +4183,7 @@ impl MetalTexture {
         Some(DirtyWork { tex: self.clone(), tracked, tried, copy, zero, sum })
     }
 
-    fn take_dirty_inner(&self, frame: u64, force_check: bool) -> Option<(bool, bool, Vec<(usize, usize)>, Vec<(usize, usize)>, u64)> {
+    fn take_dirty_inner(&self, frame: u64, force_check: bool) -> Option<DirtyTake> {
         if self.target || self.gpu_written.load(Ordering::Relaxed) {
             return None;
         }
@@ -3838,7 +4208,7 @@ impl MetalTexture {
         if self.ensure_tracked() {
             let reported = self.tracked_state.load(Ordering::Acquire) == REPORTED_TRACKING;
             let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(t) = g.as_ref() else { return None };
+            let t = g.as_ref()?;
             if !tried || mip_needed || !t.clean() {
                 let (copy, zero) = t.take_split(track_start, track_end);
                 if copy.is_empty() && zero.is_empty() && !mip_needed && (tried || reported) {
@@ -3928,6 +4298,8 @@ impl MetalTexture {
         let mut changed_pages: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut plan: Vec<(usize, Band)> = Vec::new();
         let mut first_upload_subs: Vec<usize> = Vec::new();
+        // The finest mip the plan below took as viewed (tracked memory).
+        let mut planned_from = 0u32;
         static CLEAR_UNMAPPED: OnceLock<bool> = OnceLock::new();
         let clear_unmapped = is_tracked && *CLEAR_UNMAPPED.get_or_init(|| {
             crate::switch::on("VICTORY_METAL_CLEAR_UNMAPPED_MIPS")
@@ -3968,6 +4340,7 @@ impl MetalTexture {
                 let v = self.min_viewed_mip.load(Ordering::Acquire);
                 if v == u8::MAX || u32::from(v) >= lmips { 0 } else { u32::from(v) }
             };
+            planned_from = min_mip;
             // On re-uploads, hash each touched 64 KiB page slice belonging to this
             // texture first so false-dirty, shared-page and unchanged re-faults
             // skip detiling and GPU blits altogether.
@@ -4028,6 +4401,19 @@ impl MetalTexture {
                 let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
                 let lmip = first + mip;
                 if lmip < min_mip || lmip >= lmips {
+                    // `VICTORY_METAL_TEXTURE_VIEWED_MIP_FIX=1`: a mip no view
+                    // names is skipped, but the pages taken for it count as
+                    // seen from here on. One uploaded all the same (a
+                    // material poll uploads every mip) would keep its old
+                    // texels when a view names it later: no page of it is
+                    // changed any more. Forgetting its upload has it staged
+                    // whole then.
+                    if lmip < lmips && st.hashes[sub] != 0 && verify::viewed_mip_fix() {
+                        let (a, b) = span(sub);
+                        if overlaps(&real_changed, a, b) {
+                            st.hashes[sub] = 0;
+                        }
+                    }
                     continue;
                 }
                 let (a, b) = span(sub);
@@ -4132,6 +4518,7 @@ impl MetalTexture {
                 }
             }
             self.tried.store(true, Ordering::Relaxed);
+            self.viewed_since_plan(planned_from);
             self.sum.store(sum, Ordering::Relaxed);
             self.uploading.store(false, Ordering::Release);
             TILED.with(|buf| {
@@ -4314,6 +4701,9 @@ impl MetalTexture {
             let level = |n: u32, mip: u32| (n >> mip).max(1);
             let mut uploaded_any = false;
             let mut failed_subs: Vec<usize> = Vec::new();
+            // No staging memory for a subresource (or for the ones planned
+            // after it, which the loop then leaves).
+            let mut staging_failed = false;
             let total_full_subs = slices.saturating_mul(lmips) as usize;
             let collect_for_cache = cache_write.is_some()
                 && first == 0
@@ -4345,6 +4735,8 @@ impl MetalTexture {
                         let Some((handle, offset, ptr, saved)) = batch.alloc(band_bytes) else {
                             #[cfg(test)]
                             TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
+                            verify::failed(true);
+                            staging_failed = true;
                             failed_subs.push(sub);
                             continue;
                         };
@@ -4357,6 +4749,7 @@ impl MetalTexture {
                             tracing::debug!(?e, mip = lmip, slice, "metal: texture rows not detiled");
                             #[cfg(test)]
                             TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
+                            verify::failed(false);
                             failed_subs.push(sub);
                             continue;
                         }
@@ -4391,6 +4784,7 @@ impl MetalTexture {
                             buf: 0, offset: 0, row, image, tex: self.handle, mip, slice,
                             origin: [0; 3], size: [mip_w, mip_h, depth],
                         }, block_h, cmds, batch) {
+                            verify::failed(true);
                             failed_subs.push(sub);
                             self.needs_mip_upload.store(true, Ordering::Release);
                             continue;
@@ -4418,6 +4812,8 @@ impl MetalTexture {
                 let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else {
                     #[cfg(test)]
                     TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
+                    verify::failed(true);
+                    staging_failed = true;
                     failed_subs.push(sub);
                     break;
                 };
@@ -4445,6 +4841,7 @@ impl MetalTexture {
                     tracing::debug!(?e, mip = lmip, slice, "metal: texture not detiled");
                     #[cfg(test)]
                     TEST_DETILE_FAILS.fetch_add(1, Ordering::Relaxed);
+                    verify::failed(false);
                     failed_subs.push(sub);
                     continue;
                 }
@@ -4513,13 +4910,38 @@ impl MetalTexture {
                     }
                 }
                 // Commit changed page hashes unless an overlapping subresource failed.
+                // With the retry, none: the subresources the loop left when
+                // staging ran out are not in `failed_subs`, and a page counted
+                // as uploaded would not plan them again.
+                let retry = staging_failed && verify::retry_failed();
                 for &(pi, olo, ohi, h) in &changed_pages {
-                    let failed = failed_subs.iter().any(|&sub| {
+                    let failed = retry || failed_subs.iter().any(|&sub| {
                         let (a, b) = span(sub);
                         olo < b && a < ohi
                     });
                     st.page_hashes[pi] = if failed { 0 } else { h };
                 }
+            }
+            // `VICTORY_METAL_TEXTURE_RETRY_FAILED=1`: the copy is marked tried
+            // below and its pages were taken, so without this nothing looks at
+            // it again until the title writes its memory once more: a texture
+            // streamed in once keeps the mips that found no staging memory
+            // unwritten (whatever the pooled Metal texture held) for good.
+            // Asked again as a newly viewed mip is, at the next check, with
+            // the pages this check took put back.
+            if staging_failed && verify::retry_failed() {
+                self.needs_mip_upload.store(true, Ordering::Release);
+                if is_tracked {
+                    let g = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(t) = g.as_ref() {
+                        t.retry(copy);
+                        t.retry(zero);
+                    }
+                }
+            }
+            if uploaded_any {
+                verify::uploaded(self);
+                gputrace::ev(self, "cpu-upload", format_args!("title memory uploaded, first upload={} from mip {}", !tried, self.min_viewed_mip.load(Ordering::Relaxed)));
             }
             #[cfg(test)]
             if uploaded_any {
@@ -4534,8 +4956,24 @@ impl MetalTexture {
             }
         });
         self.tried.store(true, Ordering::Relaxed);
+        self.viewed_since_plan(planned_from);
         self.sum.store(sum, Ordering::Relaxed);
         self.uploading.store(false, Ordering::Release);
+    }
+
+    /// `VICTORY_METAL_TEXTURE_VIEWED_MIP_FIX=1`: a view that named a finer mip
+    /// while the first upload was being staged asked for nothing
+    /// ([`note_viewed_mip`] queues an upload only for a copy already tried),
+    /// and the upload had planned from the coarser mip: the finer ones would
+    /// stay unwritten until the title writes the memory again. Called once
+    /// the copy counts as tried (a view from then on queues its own).
+    fn viewed_since_plan(&self, planned_from: u32) {
+        if planned_from != 0
+            && u32::from(self.min_viewed_mip.load(Ordering::Acquire)) < planned_from
+            && verify::viewed_mip_fix()
+        {
+            self.needs_mip_upload.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -4599,6 +5037,21 @@ mod tests {
         let mut spans = vec![(16, 24), (40, 48), (8, 12), (8, 14), (11, 16), (42, 46), (50, 56)];
         merge_read_spans(&mut spans);
         assert_eq!(spans, vec![(8, 24), (40, 48), (50, 56)]);
+    }
+
+    #[test]
+    fn the_copy_pool_holds_a_quarter_of_the_cap_up_to_256_mib_unless_told_otherwise() {
+        // A small Mac's 2,304 MiB cap and a large one's 3 GiB both take the
+        // 256 MiB ceiling; a cap under 1 GiB takes its quarter.
+        assert_eq!(copy_pool_watermarks(2304 << 20, None), (256 << 20, 64 << 20));
+        assert_eq!(copy_pool_watermarks(3 << 30, None), (256 << 20, 64 << 20));
+        assert_eq!(copy_pool_watermarks(512 << 20, None), (128 << 20, 32 << 20));
+        // The switch says how much an unreferenced copy may hold, and the sweep
+        // takes the pool down to a quarter of it: none, past a sweep, or the
+        // whole cache.
+        assert_eq!(copy_pool_watermarks(2304 << 20, Some(64)), (64 << 20, 16 << 20));
+        assert_eq!(copy_pool_watermarks(2304 << 20, Some(0)), (0, 0));
+        assert_eq!(copy_pool_watermarks(2304 << 20, Some(4096)), (2304 << 20, 576 << 20));
     }
 
     #[test]
@@ -4766,6 +5219,7 @@ mod tests {
         // SAFETY: reserve the entire layout and commit only the upper half.
         let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE) };
         assert!(!base.is_null());
+        // SAFETY: committing the reservation above, from its upper half on.
         let mapped = unsafe { VirtualAlloc(base.byte_add(split), len - split, MEM_COMMIT, PAGE_READWRITE) };
         assert!(!mapped.is_null());
         // SAFETY: the committed half is ours and writable.
@@ -4840,7 +5294,7 @@ mod tests {
         assert_eq!(metal.errors(), errors);
         // SAFETY: the GPU has completed the download to the BYTES-byte buffer.
         let actual = unsafe { std::slice::from_raw_parts(readback.cpu as *const u8, BYTES as usize) };
-        assert!(actual.chunks_exact(ROW as usize).all(|row| row[..(SIDE as usize * 2)].iter().all(|&b| b == 0x56)));
+        assert!(actual.as_chunks::<{ ROW as usize }>().0.iter().all(|row| row[..(SIDE as usize * 2)].iter().all(|&b| b == 0x56)));
         metal.release(readback.handle);
         drop((staging, texture));
         // SAFETY: the reservation is ours and the GPU completed both submissions.
@@ -4955,6 +5409,20 @@ mod tests {
         unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
     }
 
+    /// A low-detail copy the GPU has written is not made whole again: a fresh
+    /// copy is filled from title memory, which never held the levels the GPU
+    /// wrote (hand port of BareMetalVI 109c54b7).
+    #[test]
+    fn a_gpu_written_low_detail_copy_is_not_made_whole_again() {
+        // A copy of a 1 MiB chain that keeps the smaller mips (64 KiB).
+        assert!(upgradable(false, 4, 1 << 20, 64 << 10, false));
+        assert!(!upgradable(false, 4, 1 << 20, 64 << 10, true), "the GPU wrote it");
+        // The rest of what the sweep leaves alone.
+        assert!(!upgradable(true, 4, 1 << 20, 64 << 10, false), "a target");
+        assert!(!upgradable(false, 0, 1 << 20, 64 << 10, false), "the whole chain");
+        assert!(!upgradable(false, 4, 64 << 10, 64 << 10, false), "nothing to gain");
+    }
+
     #[test]
     fn a_linear_view_stays_available_at_the_sampled_copy_cap() {
         if super::super::metal().is_none() {
@@ -4993,6 +5461,7 @@ mod tests {
         desc.mip_levels = 0;
         let layout = crate::resource::texture_layout(&desc).expect("BC3 layout");
         let len = (layout.planes[0].layout.size as usize).next_multiple_of(1 << 16);
+        // SAFETY: address space for the test, writable throughout.
         let memory = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
         assert!(!memory.is_null());
 
@@ -5013,6 +5482,7 @@ mod tests {
         forget_copy(&full);
         drop(full);
         drop(reduced);
+        // SAFETY: the allocation above, released once.
         unsafe { VirtualFree(memory, 0, MEM_RELEASE) };
     }
 
@@ -5506,6 +5976,7 @@ mod tests {
 
         // SAFETY: GPU finished; inspect texel (0, 0) of both readbacks.
         let got1 = unsafe { u16::from_le_bytes(*(out1.cpu as *const [u8; 2])) };
+        // SAFETY: as above, of the second readback.
         let got2 = unsafe { u16::from_le_bytes(*(out2.cpu as *const [u8; 2])) };
         assert_eq!(got1, 0x1234, "d1 preserved its own texels across shared twin handoff");
         assert_eq!(got2, 0x5678, "d2 wrote and preserved its own texels");
@@ -5563,6 +6034,7 @@ mod tests {
             if round == 7 {
                 // SAFETY: GPU finished; check first pixel of A (red=255, green=0) and B (red=0, green=1.0 half).
                 let pa = unsafe { *(out_a.cpu as *const [u8; 4]) };
+                // SAFETY: as above, of B's readback.
                 let pb = unsafe { *(out_b.cpu as *const [u16; 4]) };
                 assert_eq!(pa[0], 255, "A rendered red");
                 assert_eq!(pa[1], 0, "A had zero green");
@@ -5798,5 +6270,25 @@ mod tests {
             unsafe { VirtualFree(p.cast(), 0, MEM_RELEASE) };
         }
         reset_for_test();
+    }
+
+    #[test]
+    fn an_external_texture_holds_its_levels_from_first_and_is_never_refreshed() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED an_external_texture_holds_its_levels_from_first_and_is_never_refreshed: no Metal bridge");
+            return;
+        };
+        let res = crate::resource::test_texture_mips(64, 64, 28, 1, 4);
+        let (_, desc) = crate::resource::texture_memory(res).expect("texture desc");
+        let before = EXTERNAL_BYTES.load(Ordering::Acquire);
+        let copies = copy_bytes();
+        let name = (crate::larp_mips::HANDLE | 7) as usize;
+        let t = external_texture(name, &desc, 1).expect("an external texture");
+        assert_eq!((t.width, t.height, t.mips, t.first_mip, t.memory), (32, 32, 3, 1, name));
+        assert!(EXTERNAL_BYTES.load(Ordering::Acquire) > before, "counted as external bytes");
+        assert_eq!(copy_bytes(), copies, "not charged to the copy cap");
+        assert!(t.take_dirty_inner(1, true).is_none(), "never refreshed from title memory");
+        assert!(external_texture(name, &desc, 4).is_none(), "no levels from past the last");
+        m.release(t.handle);
     }
 }

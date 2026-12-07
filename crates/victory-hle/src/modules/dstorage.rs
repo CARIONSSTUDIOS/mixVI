@@ -32,6 +32,7 @@ use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing
 use crate::{HleModule, hle_export};
 
 mod read_cache;
+mod store;
 #[cfg(feature = "diagnostics")]
 mod request_trace;
 
@@ -147,7 +148,21 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let read_cache = read_cache::ReadCache::for_source(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name, read_cache });
+    // The decoded-result store's name for the file (`VICTORY_DSTORAGE_STORE`).
+    let store_id = store::FileId::of(&name, &file);
+    // SAFETY: the title passes a NUL-terminated path.
+    let wide_path = unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        let mut v = std::slice::from_raw_parts(path, len).to_vec();
+        v.push(0);
+        v
+    };
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File { file, path: name, read_cache, wide_path, id, store_id },
+    );
     put(out, file)
 }
 
@@ -248,8 +263,20 @@ extern "system" fn create_queue(
 /// Grand Theft Auto VI asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     tracing::info!(size, "dstorage: staging buffer size");
+    // mac (`VICTORY_DSTORAGE_STAGING_MB=<n>`, off by default): the bytes of
+    // reads in flight may reach `n` MiB when that is more than the title
+    // asked for. Here staging is only an accounting limit (each read has its
+    // own buffer), so a larger one lets more reads run at once.
+    let floor = std::env::var("VICTORY_DSTORAGE_STAGING_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(0, |mb| mb << 20);
+    let staging = u64::from(size).max(floor);
+    if staging != u64::from(size) {
+        tracing::info!(staging_mib = staging >> 20, "dstorage: staging limit raised (VICTORY_DSTORAGE_STAGING_MB)");
+    }
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = u64::from(size);
+        scheduler.lock().staging = staging;
     }
     S_OK
 }
@@ -280,6 +307,12 @@ struct File {
     /// As the title named it (diagnostics).
     path: String,
     read_cache: Option<&'static read_cache::ReadCache>,
+    /// The title's path as passed, NUL-terminated, and a unique id, for the
+    /// workers' own handles (`VICTORY_DSTORAGE_HANDLE_PER_WORKER=1`).
+    wide_path: Vec<u16>,
+    id: u64,
+    /// The decoded-result store's name for it (`VICTORY_DSTORAGE_STORE`).
+    store_id: Option<store::FileId>,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -365,6 +398,10 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// mac: a read the staging buffer has no room for does not hold back the
+    /// reads behind it ([`skip_unstartable_on`],
+    /// `VICTORY_DSTORAGE_SKIP_UNSTARTABLE=1`).
+    skip_unstartable: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
@@ -410,6 +447,27 @@ fn order_on() -> bool {
         on
     })
 }
+
+/// mac: `VICTORY_DSTORAGE_SKIP_UNSTARTABLE=1` (off by default): when the
+/// next read of the chosen queue does not fit the staging buffer, start the
+/// next queue's read that does rather than leave every worker waiting, and
+/// refuse only when none fits.
+fn skip_unstartable_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DSTORAGE_SKIP_UNSTARTABLE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "VICTORY_DSTORAGE_SKIP_UNSTARTABLE=1: a read the staging buffer has no room for no longer holds back the reads behind it"
+            );
+        }
+        on
+    })
+}
+
+/// [`skip_unstartable_on`]: times a read is passed over before the reads
+/// behind it wait for it, so a big read cannot starve behind small ones.
+const SKIP_LIMIT: u32 = 8;
 
 /// Whether a queue created with `options` submits itself half full;
 /// `honoured`: [`options_on`].
@@ -480,6 +538,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
+                    skip_unstartable: skip_unstartable_on(),
                     clock: [0; 3],
                     now: 0,
                     lane_now: [0; 3],
@@ -610,16 +669,18 @@ impl Lanes {
             .filter(|(_, l)| l.class == class)
             .filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id)))
             .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let (&seq, &queued) = lane.reads.first_key_value()?;
-        let request = queued.request;
-        let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
+        let Some(id) = self.pick(id) else {
             self.starved = true;
             self.refused += 1;
             return None;
-        }
-        lane.reads.pop_first();
+        };
+        let lane = self.lanes.get_mut(&id)?;
+        // With `VICTORY_DSTORAGE_SKIP_UNSTARTABLE` the read started may be
+        // another lane's: its own class takes the credit.
+        let class = lane.class;
+        let (seq, queued) = lane.reads.pop_first()?;
+        let request = queued.request;
+        let staging = staging_bytes(&request);
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -637,7 +698,54 @@ impl Lanes {
         })
     }
 
+    /// mac: the lane whose next read to start: `preferred`'s when it fits the
+    /// staging buffer, else (with `VICTORY_DSTORAGE_SKIP_UNSTARTABLE`) the
+    /// first lane of the others in preference order (class virtual time,
+    /// then lane clock) whose read fits. A read passed over [`SKIP_LIMIT`]
+    /// times is no longer passed over (`None`: the others wait for it), so
+    /// a big read cannot starve behind the small ones.
+    fn pick(&mut self, preferred: u64) -> Option<u64> {
+        let (staged, limit) = (self.staged, self.staging);
+        let fits = |staging: u64| staged == 0 || staged + staging <= limit;
+        let head = self.lanes.get(&preferred)?.reads.values().next()?;
+        if fits(staging_bytes(&head.request)) {
+            return Some(preferred);
+        }
+        if !self.skip_unstartable {
+            return None;
+        }
+        let mut order: Vec<(u64, usize, u64, u64, u64)> = self
+            .lanes
+            .iter()
+            .filter(|(_, l)| !l.reads.is_empty())
+            .filter_map(|(&id, l)| {
+                let seq = *l.reads.keys().next()?;
+                Some((self.clock[l.class], l.class, l.clock, seq, id))
+            })
+            .collect();
+        order.sort_unstable();
+        let mut start = None;
+        for (index, &(_, _, _, _, id)) in order.iter().enumerate() {
+            let queued = self.lanes.get(&id)?.reads.values().next()?;
+            if fits(staging_bytes(&queued.request)) {
+                start = Some((index, id));
+                break;
+            }
+            if queued.skipped >= SKIP_LIMIT {
+                return None;
+            }
+        }
+        let (index, start) = start?;
+        // The reads passed over were all left out for one that fits.
+        for &(_, _, _, _, id) in &order[..index] {
+            let queued = self.lanes.get_mut(&id)?.reads.values_mut().next()?;
+            queued.skipped += 1;
+        }
+        Some(start)
+    }
+
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+        in_flight::hold(&job.request, false);
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
@@ -885,6 +993,10 @@ enum Command {
 #[derive(Clone, Copy)]
 struct QueuedRead {
     request: Request,
+    /// mac: times another read started in its place
+    /// ([`skip_unstartable_on`]); past [`SKIP_LIMIT`] it is no longer
+    /// passed over.
+    skipped: u32,
     #[cfg(feature = "diagnostics")]
     timing: Option<request_trace::Timing>,
 }
@@ -893,6 +1005,7 @@ impl QueuedRead {
     fn new(request: Request) -> Self {
         Self {
             request,
+            skipped: 0,
             #[cfg(feature = "diagnostics")]
             timing: request_trace::Timing::read(&request),
         }
@@ -960,7 +1073,54 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     let Some(&request) = (unsafe { request.as_ref() }) else {
         return;
     };
+    in_flight::hold(&request, true);
     queue(this, Command::Read(QueuedRead::new(request)));
+}
+
+/// mac: the destinations of requests enqueued and not finished, for larp's
+/// allocator of streamed memory (`VICTORY_LARP_MIPS=1`), which does not hand
+/// a block out again while a read still writes it (larp's
+/// `destination_in_flight`). Off, nothing is kept.
+pub mod in_flight {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock};
+
+    use super::{PAGE_DESTINATION, Request};
+
+    static HELD: Mutex<BTreeMap<usize, (usize, u32)>> = Mutex::new(BTreeMap::new());
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_LARP_MIPS").as_deref() == Ok("1"))
+    }
+
+    /// `request` is enqueued (`on`) or finished.
+    pub(super) fn hold(request: &Request, on_queue: bool) {
+        if !on() || request.options & PAGE_DESTINATION != 0 || request.destination.is_null() {
+            return;
+        }
+        let (at, len) = (request.destination as usize, request.destination_size as usize);
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if on_queue {
+            let e = held.entry(at).or_insert((len, 0));
+            e.0 = e.0.max(len);
+            e.1 += 1;
+        } else if let Some(e) = held.get_mut(&at) {
+            e.1 -= 1;
+            if e.1 == 0 {
+                held.remove(&at);
+            }
+        }
+    }
+
+    /// Whether a request enqueued and not finished writes `[at, at + len)`.
+    pub fn destination_in_flight(at: usize, len: usize) -> bool {
+        on() && HELD
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .range(..at + len)
+            .any(|(&start, &(n, _))| start + n > at)
+    }
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1070,6 +1230,94 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// Worker time by stage (`VICTORY_DSTORAGE_STAGE_STATS=1`, off by default):
+/// reads, zlib inflates and BCPack decodes, in nanoseconds and destination
+/// bytes, summed over every worker and logged about every five seconds, to
+/// show which stage keeps the streaming workers busy.
+mod stage_stats {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    pub(super) const READ: usize = 0;
+    pub(super) const INFLATE: usize = 1;
+    pub(super) const BCPACK: usize = 2;
+    const NAMES: [&str; 3] = ["read", "inflate", "bcpack"];
+    static NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static BYTES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static COUNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_DSTORAGE_STAGE_STATS").is_ok_and(|v| v == "1"))
+    }
+
+    /// How many reads begin within 64 KiB after the end of one of the last
+    /// 64 reads of the same file (merging candidates), and how many in all.
+    static NEAR: AtomicU64 = AtomicU64::new(0);
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    static RECENT: std::sync::Mutex<Option<std::collections::HashMap<u64, std::collections::VecDeque<u64>>>> =
+        std::sync::Mutex::new(None);
+
+    pub(super) fn note_offset(file: u64, offset: u64, len: u64) {
+        let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        let ends = recent.get_or_insert_with(Default::default).entry(file).or_default();
+        if ends.iter().any(|&end| offset >= end && offset - end <= 64 << 10) {
+            NEAR.fetch_add(1, Ordering::Relaxed);
+        }
+        ALL.fetch_add(1, Ordering::Relaxed);
+        ends.push_back(offset + len);
+        if ends.len() > 64 {
+            ends.pop_front();
+        }
+    }
+
+    fn start() -> &'static Instant {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now)
+    }
+
+    /// Times `f` as stage `stage` over `bytes` bytes when the stats are on.
+    pub(super) fn time<T>(stage: usize, bytes: usize, f: impl FnOnce() -> T) -> T {
+        if !on() {
+            return f();
+        }
+        let begun = Instant::now();
+        let out = f();
+        NS[stage].fetch_add(begun.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        BYTES[stage].fetch_add(bytes as u64, Ordering::Relaxed);
+        COUNT[stage].fetch_add(1, Ordering::Relaxed);
+        report();
+        out
+    }
+
+    fn report() {
+        let now = start().elapsed().as_millis() as u64;
+        let last = LAST_MS.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < 5000
+            || LAST_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+        {
+            return;
+        }
+        let window = now.saturating_sub(last).max(1) as f64 / 1000.0;
+        let take = |a: &[AtomicU64; 3]| [0, 1, 2].map(|i| a[i].swap(0, Ordering::Relaxed));
+        let (ns, bytes, count) = (take(&NS), take(&BYTES), take(&COUNT));
+        let (near, all) = (NEAR.swap(0, Ordering::Relaxed), ALL.swap(0, Ordering::Relaxed));
+        tracing::info!(near, all, "dstorage reads starting within 64 KiB after a recent read of the same file");
+        for i in 0..3 {
+            tracing::info!(
+                stage = NAMES[i],
+                busy_s_per_s = format_args!("{:.2}", ns[i] as f64 / 1e9 / window),
+                mib_per_s = format_args!("{:.1}", bytes[i] as f64 / 1048576.0 / window),
+                requests = count[i],
+                us_per_request = ns[i].checked_div(count[i]).map_or(0, |v| v / 1000),
+                "dstorage worker stage time"
+            );
+        }
+    }
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
 fn execute(
     request: &Request,
@@ -1103,39 +1351,81 @@ fn execute(
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| {
+        let wanted = store::wanted(request, store_file_id(request));
+        if let Some(stored) = wanted.as_ref().and_then(store::Wanted::get) {
+            let bytes = stored.bytes();
+            let n = bytes.len().min(size);
+            return into_destination(request, size, |out| {
+                out[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
+            })
+            .map_err(|hr| fail(hr, "copying from the store"));
+        }
+        let mut kept = None;
+        into_destination(request, size, |out| {
             read_into(
                 request, out,
                 #[cfg(feature = "diagnostics")]
                 file_timing,
-            ).map(|()| size)
-        }).map_err(|hr| fail(hr, "copying"));
+            )?;
+            if let Some(wanted) = &wanted {
+                kept = wanted.keep(&out[..size]);
+            }
+            Ok(size)
+        }).map_err(|hr| fail(hr, "copying"))?;
+        if let (Some(wanted), Some(kept)) = (wanted, kept) {
+            wanted.put(kept);
+        }
+        return Ok(());
     }
     let tables = if bc != 0 {
         Some(bcpack_tables()?)
     } else {
         None
     };
-    let source = read_source(
+    // The store: a request from a file it holds is written from there,
+    // through the same destination path as a decode.
+    let wanted = store::wanted(request, store_file_id(request));
+    if let Some(stored) = wanted.as_ref().and_then(store::Wanted::get) {
+        let bytes = stored.bytes();
+        let n = bytes.len().min(size);
+        into_destination(request, size, |out| {
+            out[..n].copy_from_slice(&bytes[..n]);
+            Ok(n)
+        })?;
+        return Ok(());
+    }
+    let source = stage_stats::time(stage_stats::READ, request.source_size as usize, || read_source(
         request,
         #[cfg(feature = "diagnostics")]
         file_timing,
-    ).map_err(|hr| fail(hr, "reading the source"))?;
+    )).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        let n = stage_stats::time(stage_stats::INFLATE, packed.len(), || inflate(&source, &mut packed))
+            .map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Cow::Owned(packed)
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    let mut kept = None;
+    into_destination(request, size, |out| {
+        let n = match tables {
+            Some(tables) => stage_stats::time(stage_stats::BCPACK, out.len(), || bcpack::decode(bc, &source, out, tables))
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+            None => stage_stats::time(stage_stats::INFLATE, out.len(), || inflate(&source, out)).map_err(|hr| fail(hr, "zlib")),
+        }?;
+        if let Some(wanted) = &wanted {
+            kept = wanted.keep(&out[..n]);
+        }
+        Ok(n)
     })?;
+    if let (Some(wanted), Some(kept)) = (wanted, kept) {
+        wanted.put(kept);
+    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1143,6 +1433,20 @@ fn execute(
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// The store's name for a request's file (none for a memory source or
+/// without a store).
+fn store_file_id(request: &Request) -> Option<&store::FileId> {
+    if request.options & MEMORY_SOURCE != 0 {
+        return None;
+    }
+    // SAFETY: a file object we created; the title keeps it open until the
+    // request completes.
+    unsafe { &*request.source.cast::<Instance<File>>() }
+        .state
+        .store_id
+        .as_ref()
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -1235,6 +1539,59 @@ fn read_file(file: &std::fs::File, offset: u64, out: &mut [u8], done: &mut usize
     Ok(())
 }
 
+/// mac (`VICTORY_DSTORAGE_HANDLE_PER_WORKER=1`, off by default): each
+/// worker reads a DirectStorage file through a handle of its own, opened on
+/// its first read of that file. Every worker otherwise reads one shared
+/// handle per archive, and Wine serializes I/O on a handle: with ten workers
+/// a 5 KB read averaged about 2 ms, with twenty about 14 ms. A file the
+/// worker cannot open again is read through the shared handle as before.
+mod worker_handles {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::os::windows::io::FromRawHandle;
+    use std::sync::OnceLock;
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("VICTORY_DSTORAGE_HANDLE_PER_WORKER").is_ok_and(|v| v == "1");
+            if on {
+                tracing::info!("VICTORY_DSTORAGE_HANDLE_PER_WORKER=1: each DirectStorage worker reads through its own file handles");
+            }
+            on
+        })
+    }
+
+    thread_local! {
+        static HANDLES: RefCell<HashMap<u64, Option<std::fs::File>>> = RefCell::new(HashMap::new());
+    }
+
+    /// Runs `f` with this thread's handle to file `id` (opened from
+    /// `wide_path` on first use), or `None` where it could not be opened.
+    pub(super) fn with<T>(id: u64, wide_path: &[u16], f: impl FnOnce(Option<&std::fs::File>) -> T) -> T {
+        HANDLES.with(|handles| {
+            let mut handles = handles.borrow_mut();
+            let entry = handles.entry(id).or_insert_with(|| {
+                const GENERIC_READ: u32 = 0x8000_0000;
+                const FILE_SHARE_READ: u32 = 1;
+                const OPEN_EXISTING: u32 = 3;
+                let handle = super::super::files::CreateFileW(
+                    wide_path.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                );
+                // SAFETY: a handle we just opened and nobody else owns.
+                (handle as isize != -1).then(|| unsafe { std::fs::File::from_raw_handle(handle) })
+            });
+            f(entry.as_ref())
+        })
+    }
+}
+
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(
     request: &Request,
@@ -1250,6 +1607,9 @@ fn read_into(
     }
     // SAFETY: a file object we created; the title keeps it open.
     let source = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    if stage_stats::on() {
+        stage_stats::note_offset(source.id, request.offset, out.len() as u64);
+    }
     let started = std::time::Instant::now();
     let mut done = 0;
     let cached = source.read_cache.is_some_and(|cache| {
@@ -1268,7 +1628,13 @@ fn read_into(
     } else {
         // A partial SSD read may have written a prefix. Retry the entire request.
         done = 0;
-        read_file(&source.file, request.offset, out, &mut done)
+        if worker_handles::on() {
+            worker_handles::with(source.id, &source.wide_path, |own| {
+                read_file(own.unwrap_or(&source.file), request.offset, out, &mut done)
+            })
+        } else {
+            read_file(&source.file, request.offset, out, &mut done)
+        }
     };
     let elapsed = started.elapsed();
     READING.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
@@ -1315,11 +1681,19 @@ fn into_destination(
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first.
-        let _writing = victory_gpu::kernel_will_write(request.destination as usize, len);
+        let at = request.destination as usize;
+        // mac: a read buffer of larp's streamed-texture handles is ours, not
+        // title memory: no guard to open, and its end is said to the handles.
+        let handle_buffer = victory_gpu::larp_read_buffer(at, len);
+        let _writing = (!handle_buffer).then(|| victory_gpu::kernel_will_write(at, len));
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        return fill(out).map(drop);
+        let done = fill(out).map(drop);
+        if handle_buffer {
+            victory_gpu::larp_landed(at, len, done.is_ok());
+        }
+        return done;
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let count = (offset + len).div_ceil(PAGE);
@@ -1564,6 +1938,39 @@ mod tests {
     }
 
     #[test]
+    fn worker_handles_read_the_same_bytes_from_every_thread() {
+        let dir = std::env::temp_dir().join(format!("victory-dstorage-workers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("archive.bin");
+        let bytes: Vec<u8> = (0..300_000u32).map(|i| (i * 13 + 5) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let threads: Vec<_> = (0..8u64)
+            .map(|t| {
+                let (wide, bytes) = (wide.clone(), bytes.clone());
+                std::thread::spawn(move || {
+                    for k in 0..50u64 {
+                        let offset = ((t * 37_000 + k * 4_099) % 290_000) as usize;
+                        let mut out = vec![0u8; 5_000];
+                        let mut done = 0;
+                        worker_handles::with(777, &wide, |own| {
+                            let own = own.expect("this thread's own handle");
+                            read_file(own, offset as u64, &mut out, &mut done).expect("read");
+                        });
+                        assert_eq!(out, bytes[offset..offset + 5_000], "thread {t} at {offset}");
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let missing: Vec<u16> = dir.join("no-such-archive.bin").as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        assert!(worker_handles::with(778, &missing, |own| own.is_none()), "an unopenable file falls back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn raw_and_zlib_reads_from_a_file() {
         let plain = pattern(300_000);
         let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
@@ -1689,6 +2096,7 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
+            skip_unstartable: false,
             clock: [0; 3],
             now: 0,
             lane_now: [0; 3],
@@ -1753,6 +2161,58 @@ mod tests {
         assert!(l.start().is_none());
         l.finish(&second, Ok(()));
         assert!(l.start().is_some());
+    }
+
+    /// Staging mostly held by a running read, a read behind it that does not
+    /// fit, and `small` reads in another queue that do: what
+    /// `VICTORY_DSTORAGE_SKIP_UNSTARTABLE=1` changes.
+    fn skip_setup(skip: bool, small: usize) -> (Lanes, Job) {
+        let mut l = lanes(100);
+        l.skip_unstartable = skip;
+        for id in 0..3 {
+            l.lanes.insert(id, Lane::new(0, 64));
+        }
+        read(&mut l, 2, ZLIB, 60); // runs, holding 60 of the 100 bytes
+        l.submit(2);
+        let running = l.start().unwrap();
+        read(&mut l, 0, ZLIB, 60); // first in its class: 60 + 60 > 100
+        l.submit(0);
+        for _ in 0..small {
+            read(&mut l, 1, ZLIB, 10);
+        }
+        l.submit(1);
+        (l, running)
+    }
+
+    #[test]
+    fn a_read_that_does_not_fit_steps_aside_for_one_that_does() {
+        let (mut l, _running) = skip_setup(true, 1);
+        let job = l.start().unwrap(); // lane 0's 60-byte read came first
+        assert_eq!((job.lane, job.staging), (1, 10));
+        assert_eq!(l.lanes[&0].reads.len(), 1, "the big read still waits");
+        assert_eq!((l.refused, l.starved), (0, false), "something started");
+    }
+
+    #[test]
+    fn a_read_passed_over_eight_times_holds_the_staging_buffer() {
+        let (mut l, running) = skip_setup(true, SKIP_LIMIT as usize + 1);
+        for _ in 0..SKIP_LIMIT {
+            let job = l.start().unwrap();
+            assert_eq!(job.lane, 1);
+            l.finish(&job, Ok(()));
+        }
+        assert!(l.start().is_none(), "no more stepping aside");
+        assert_eq!((l.refused, l.starved), (1, true));
+        l.finish(&running, Ok(()));
+        let job = l.start().unwrap();
+        assert_eq!((job.lane, job.staging), (0, 60));
+    }
+
+    #[test]
+    fn without_the_switch_a_read_that_does_not_fit_holds_the_staging_buffer() {
+        let (mut l, _running) = skip_setup(false, 1);
+        assert!(l.start().is_none());
+        assert_eq!((l.refused, l.starved), (1, true));
     }
 
     #[test]

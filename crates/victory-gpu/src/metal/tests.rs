@@ -31,11 +31,15 @@ impl Memory {
         Memory { at: at.cast(), len }
     }
 
+    // The pages are the GPU's: its writes and the test's reads never
+    // overlap in time, so one shape serves both.
+    #[allow(clippy::mut_from_ref)]
     fn bytes(&self) -> &mut [u8] {
         // SAFETY: our committed pages; tests read them only when the GPU is done.
         unsafe { std::slice::from_raw_parts_mut(self.at, self.len) }
     }
 
+    #[allow(clippy::mut_from_ref)]
     fn words(&self) -> &mut [u32] {
         // SAFETY: as `bytes`; the allocation is page-aligned.
         unsafe { std::slice::from_raw_parts_mut(self.at.cast(), self.len / 4) }
@@ -292,7 +296,7 @@ fn wave32_shadow_neighbor_reads_on_metal() {
         let serial = m.submit(&mut s).expect("submit");
         assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
         assert_eq!(m.errors(), 0);
-        for (lane, values) in data.words()[..64].chunks_exact(2).enumerate() {
+        for (lane, values) in data.words()[..64].as_chunks::<2>().0.iter().enumerate() {
             let lane = lane as u32;
             let nearest = match lane {
                 0..8 => 0x3008 + lane,
@@ -300,7 +304,7 @@ fn wave32_shadow_neighbor_reads_on_metal() {
                 _ => 0xbeef0000 + lane,
             };
             let opposite = if lane < 16 { 0x3010 + lane } else { 0xcafe0000 + lane };
-            assert_eq!(values, [nearest, opposite], "lockstep={wave32_lockstep} lane={lane}");
+            assert_eq!(*values, [nearest, opposite], "lockstep={wave32_lockstep} lane={lane}");
         }
         m.release(pipeline.handle);
     }
@@ -419,14 +423,14 @@ fn wave64_checkerboard_depth_extrema_reach_both_halves() {
     let serial = m.submit(&mut stream).expect("submit");
     assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
     assert_eq!(m.errors(), 0);
-    for (lane, pair) in data.words()[..256].chunks_exact(2).enumerate() {
+    for (lane, pair) in data.words()[..256].as_chunks::<2>().0.iter().enumerate() {
         let wave = (lane & !63) as f32;
         let expected = if lane % 2 == 1 {
             [(wave + 1.0).to_bits(), (wave + 63.0).to_bits()]
         } else {
             [0xdeadbeef; 2]
         };
-        assert_eq!(pair, expected, "flat thread {lane}");
+        assert_eq!(*pair, expected, "flat thread {lane}");
     }
     m.release(pipeline.handle);
     for h in [wh.handle, wd.handle] {
@@ -1529,8 +1533,8 @@ fn the_ambient_estimate_lights_an_image_through_its_metal_passes() {
     let lit = 0x001c_0000u32; // R11G11B10 of (0, 0.5, 0)
     let mut s = Stream::default();
     let mut keep = Vec::new();
-    let radiance = ambient_texture(&m, RG11B10_FLOAT, size, 1 | 0x10, &vec![lit; 64 * 36], &mut s, &mut keep);
-    let light = ambient_texture(&m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
+    let radiance = ambient_texture(m, RG11B10_FLOAT, size, 1 | 0x10, &vec![lit; 64 * 36], &mut s, &mut keep);
+    let light = ambient_texture(m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
     // The keep, the mean, then the raise with no depth: the slow mean alone.
     let bytes = ambient_constants(size, true);
     s.ambient(0, 0, radiance.handle, 0, [set::CX / 8, set::CY / 4, 1], &bytes);
@@ -1574,8 +1578,8 @@ fn the_ambient_estimate_keeps_a_nan_texel_out_of_its_light_on_metal() {
     texels[77] = 0x003e_0000; // green +inf
     let mut s = Stream::default();
     let mut keep = Vec::new();
-    let radiance = ambient_texture(&m, RG11B10_FLOAT, size, 1 | 0x10, &texels, &mut s, &mut keep);
-    let light = ambient_texture(&m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
+    let radiance = ambient_texture(m, RG11B10_FLOAT, size, 1 | 0x10, &texels, &mut s, &mut keep);
+    let light = ambient_texture(m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
     let bytes = ambient_constants(size, true);
     s.ambient(0, 0, radiance.handle, 0, [set::CX / 8, set::CY / 4, 1], &bytes);
     s.ambient(1, 0, 0, 0, [1, 1, 1], &bytes);
@@ -1619,14 +1623,14 @@ fn the_ambient_estimate_reads_the_depth_image_on_metal() {
     let lit = 0x001c_0000u32; // R11G11B10 of (0, 0.5, 0)
     let mut s = Stream::default();
     let mut keep = Vec::new();
-    let radiance = ambient_texture(&m, RG11B10_FLOAT, size, 1 | 0x10, &vec![lit; 64 * 36], &mut s, &mut keep);
-    let flat = ambient_texture(&m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
-    let shaded = ambient_texture(&m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
+    let radiance = ambient_texture(m, RG11B10_FLOAT, size, 1 | 0x10, &vec![lit; 64 * 36], &mut s, &mut keep);
+    let flat = ambient_texture(m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
+    let shaded = ambient_texture(m, R32_UINT, size, 1 | 0x10 | 2, &vec![0u32; 64 * 36], &mut s, &mut keep);
     // A depth image of the light's size, half way to the near plane, with a
     // step much nearer down its middle: a corner where less light reaches.
     let (near, far) = (0.5f32.to_bits(), 0.02f32.to_bits());
     let wall: Vec<u32> = (0..64 * 36).map(|i| if i % 64 < 32 { near } else { far }).collect();
-    let depth = ambient_texture(&m, DEPTH32_FLOAT_STENCIL8, size, 1 | 0x10 | 4, &wall, &mut s, &mut keep);
+    let depth = ambient_texture(m, DEPTH32_FLOAT_STENCIL8, size, 1 | 0x10 | 4, &wall, &mut s, &mut keep);
     let flat_bytes = ambient_constants(size, true);
     s.ambient(0, 0, radiance.handle, 0, [set::CX / 8, set::CY / 4, 1], &flat_bytes);
     s.ambient(1, 0, 0, 0, [1, 1, 1], &flat_bytes);
@@ -1810,4 +1814,78 @@ fn mixed_depth_plane_round_trip_preserves_stencil_and_clipped_region() {
     for object in [ds.handle, depth.handle, stencil.handle, stencil_copy.handle, out.handle] {
         m.release(object);
     }
+}
+
+/// D3D11.3 functional spec 5.2.3.1: a render target of a UINT or SINT format
+/// cleared with floating point values takes "the closest value" (round to
+/// nearest even, as 3.2.2 says for integer targets, clamped to the format's
+/// range); NaN clears to 0, as 5.2.3.3 states for `ClearView`. This covers the
+/// full-target clear, which the bridge makes with the pass's load action.
+#[test]
+fn integer_render_targets_clear_to_the_closest_value() {
+    let Some(m) = bridge("integer_render_targets_clear_to_the_closest_value") else { return };
+    let cases: [(u64, [f32; 4], [u32; 4]); 6] = [
+        (format::mtl::RGBA32_UINT, [f32::INFINITY, f32::NAN, -1.0, 2.5], [u32::MAX, 0, 0, 2]),
+        (
+            format::mtl::RGBA32_SINT,
+            [f32::NEG_INFINITY, f32::INFINITY, -2.5, f32::NAN],
+            [i32::MIN as u32, i32::MAX as u32, -2i32 as u32, 0],
+        ),
+        (format::mtl::RGBA8_UINT, [300.0, 1.5, 0.5, 254.5], [255, 2, 0, 254]),
+        (format::mtl::RGBA8_SINT, [-1.0, 200.0, -200.0, 1.5], [-1i32 as u32, 127, -128i32 as u32, 2]),
+        (format::mtl::RGBA16_SINT, [-40000.0, 40000.0, -1.5, f32::NAN], [-32768i32 as u32, 32767, -2i32 as u32, 0]),
+        (format::mtl::RGB10A2_UINT, [2000.0, 0.5, 2.5, 7.0], [1023, 0, 2, 3]),
+    ];
+    let memory = Memory::new(1 << 16);
+    let out = m.wrap(memory.at, memory.len).expect("wrap");
+    let mut wrong = Vec::new();
+    for (fmt, colour, want) in cases {
+        let target = m
+            .texture(TextureArgs { kind: 2, format: fmt, width: 1, height: 1, usage: 1 | 4, storage: 0, ..Default::default() })
+            .expect("integer target");
+        let mut s = Stream::default();
+        let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+        s.pass(&[(attachment, colour)], None, None, (1, 1), 1, 1);
+        s.end_pass();
+        // One texel, a row of the format's own width.
+        let row = match fmt {
+            format::mtl::RGBA8_UINT | format::mtl::RGBA8_SINT | format::mtl::RGB10A2_UINT => 4,
+            format::mtl::RGBA16_SINT => 8,
+            _ => 16,
+        };
+        s.download(target.handle, 0, 0, [0; 3], [1, 1, 1], out.handle, 0, row, row);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        // Each channel as a 32-bit word, signed channels sign-extended.
+        let got: [u32; 4] = match fmt {
+            format::mtl::RGBA8_UINT | format::mtl::RGBA8_SINT => {
+                let b = memory.bytes();
+                if fmt == format::mtl::RGBA8_SINT {
+                    std::array::from_fn(|i| i32::from(b[i] as i8) as u32)
+                } else {
+                    std::array::from_fn(|i| u32::from(b[i]))
+                }
+            }
+            format::mtl::RGBA16_SINT => {
+                let b = memory.bytes();
+                std::array::from_fn(|i| i32::from(i16::from_le_bytes([b[2 * i], b[2 * i + 1]])) as u32)
+            }
+            format::mtl::RGB10A2_UINT => {
+                let b = memory.bytes();
+                let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                [w & 0x3ff, w >> 10 & 0x3ff, w >> 20 & 0x3ff, w >> 30]
+            }
+            _ => {
+                let b = memory.bytes();
+                std::array::from_fn(|i| u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]))
+            }
+        };
+        m.release(target.handle);
+        if got != want {
+            wrong.push(format!("format {fmt} cleared with {colour:?}: got {got:x?}, want {want:x?}"));
+        }
+    }
+    m.release(out.handle);
+    assert!(wrong.is_empty(), "{}", wrong.join("; "));
 }

@@ -22,6 +22,10 @@
 
 use super::View;
 
+/// A cached shape and its number, and a shape by its id.
+type ShapeNumEntry = Option<(u64, Shape, u32)>;
+type ShapeByIdEntry = Option<(u32, Shape)>;
+
 /// Where the kind sits in a record's `generation` word.
 pub(super) const KIND_SHIFT: u32 = 30;
 /// Table generations stay below the kind bits (and above 0).
@@ -41,7 +45,7 @@ const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
 /// A view of placed memory without its address: whether it is unordered
 /// access, the resource description, and the view's words but the two that
 /// hold the address (10 and 11).
-type Shape = (bool, [u32; 14], [u32; 14]);
+pub(super) type Shape = (bool, [u32; 14], [u32; 14]);
 
 #[inline]
 fn hash_shape(s: &Shape) -> u64 {
@@ -68,12 +72,12 @@ impl std::hash::Hasher for ShapeHasher {
     fn write(&mut self, bytes: &[u8]) {
         const K: u64 = 0x517c_c1b7_2722_0a95;
         let mut h = self.0;
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
-            let v = u64::from_ne_bytes(c.try_into().unwrap());
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for c in chunks {
+            let v = u64::from_ne_bytes(*c);
             h = (h.rotate_left(5) ^ v).wrapping_mul(K);
         }
-        for &b in chunks.remainder() {
+        for &b in remainder {
             h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
         }
         self.0 = h;
@@ -104,9 +108,9 @@ static SHAPE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 
 const TLS_CACHE_LEN: usize = 128;
 thread_local! {
-    static SHAPE_NUM_CACHE: std::cell::RefCell<Box<[Option<(u64, Shape, u32)>; TLS_CACHE_LEN]>> =
+    static SHAPE_NUM_CACHE: std::cell::RefCell<Box<[ShapeNumEntry; TLS_CACHE_LEN]>> =
         std::cell::RefCell::new(Box::new([None; TLS_CACHE_LEN]));
-    static SHAPE_BY_ID_CACHE: std::cell::RefCell<Box<[Option<(u32, Shape)>; TLS_CACHE_LEN]>> =
+    static SHAPE_BY_ID_CACHE: std::cell::RefCell<Box<[ShapeByIdEntry; TLS_CACHE_LEN]>> =
         std::cell::RefCell::new(Box::new([None; TLS_CACHE_LEN]));
 }
 
@@ -224,33 +228,59 @@ pub(super) fn words(view: &View, placed: bool) -> Option<[u32; 2]> {
     }
 }
 
+/// The `(address, size)` of an inline [`CONSTANT`] record; `None` for other kinds.
+#[inline]
+pub(super) fn constant_parts(i: u32, generation: u32) -> Option<(u64, u32)> {
+    if kind(generation) != CONSTANT {
+        return None;
+    }
+    let payload = payload(i, generation);
+    let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
+    let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
+    Some((payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size))
+}
+
+/// The `(shape_id, address)` of an inline [`PLACED`] record; `None` for other kinds.
+#[inline]
+pub(super) fn placed_parts(i: u32, generation: u32) -> Option<(u32, u64)> {
+    if kind(generation) != PLACED {
+        return None;
+    }
+    let payload = payload(i, generation);
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let id = (payload >> PLACED_ADDRESS_BITS) as u32;
+    Some((id, address))
+}
+
+/// Looks up immutable placed-view shape `id` via the thread-local direct-mapped cache.
+#[inline]
+pub(super) fn shape_by_id(id: u32) -> Option<Shape> {
+    let slot = (id as usize) & (TLS_CACHE_LEN - 1);
+    let cached = SHAPE_BY_ID_CACHE.with(|c| match c.borrow()[slot] {
+        Some((cid, s)) if cid == id => Some(s),
+        _ => None,
+    });
+    if let Some(s) = cached {
+        return Some(s);
+    }
+    let s = {
+        let shapes = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner());
+        *shapes.list.get(id as usize)?
+    };
+    SHAPE_BY_ID_CACHE.with(|c| {
+        c.borrow_mut()[slot] = Some((id, s));
+    });
+    Some(s)
+}
+
 /// The view the record words `i` and `generation` of kind [`CONSTANT`] or
 /// [`PLACED`] name; `None` for another kind, or a shape not made here.
 pub(super) fn view_of(i: u32, generation: u32) -> Option<View> {
     match kind(generation) {
         CONSTANT => Some(constant_of(i, generation)),
         PLACED => {
-            let payload = payload(i, generation);
-            let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-            let id = (payload >> PLACED_ADDRESS_BITS) as u32;
-            let slot = (id as usize) & (TLS_CACHE_LEN - 1);
-            let shape = SHAPE_BY_ID_CACHE.with(|c| match c.borrow()[slot] {
-                Some((cid, s)) if cid == id => Some(s),
-                _ => None,
-            });
-            let (unordered, resource, rest) = match shape {
-                Some(s) => s,
-                None => {
-                    let s = {
-                        let shapes = SHAPE_TABLE.read().unwrap_or_else(|e| e.into_inner());
-                        *shapes.list.get(id as usize)?
-                    };
-                    SHAPE_BY_ID_CACHE.with(|c| {
-                        c.borrow_mut()[slot] = Some((id, s));
-                    });
-                    s
-                }
-            };
+            let (id, address) = placed_parts(i, generation)?;
+            let (unordered, resource, rest) = shape_by_id(id)?;
             let mut desc = [0u32; 16];
             desc[..10].copy_from_slice(&rest[..10]);
             (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);

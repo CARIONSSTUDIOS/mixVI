@@ -12,6 +12,8 @@ use crate::structure::Map;
 /// Mac: the clean-up passes over a finished module (from notmytempo), off
 /// unless `emit::Options::shader_clean` asks for them.
 pub(crate) mod opt;
+// From larp (GIMZZY build): two console lanes to a host thread.
+mod pairs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -1875,6 +1877,28 @@ fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
         Op::Gep(_, p, idx) => {
             f(*p);
             idx.iter().copied().for_each(f);
+        }
+    }
+}
+
+/// Calls `f` with every value `op` reads, mutably, in operand order.
+fn map_operands(op: &mut Op, mut f: impl FnMut(&mut V)) {
+    match op {
+        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+            f(a);
+            f(b);
+        }
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => f(v),
+        Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
+            f(a);
+            f(b);
+            f(c);
+        }
+        Op::Call(_, args) => args.iter_mut().for_each(f),
+        Op::Phi(inc) => inc.iter_mut().for_each(|x| f(&mut x.0)),
+        Op::Gep(_, p, idx) => {
+            f(p);
+            idx.iter_mut().for_each(f);
         }
     }
 }

@@ -337,6 +337,41 @@ impl Shader {
         }
     }
 
+    /// From larp (GIMZZY build): a compute shader written for waves of 64
+    /// lanes, rewritten for host waves of 32 whose threads each carry console
+    /// lanes `n` and `n + 32` ([`super::bitcode`]'s lane pairs): it then
+    /// requires waves of 32 and declares half the console's threads, in one
+    /// row (a width that is a multiple of the wave size, so the host fills
+    /// its waves). A group of several console waves gets one dword of group
+    /// memory, from which its host waves take their console wave's number
+    /// behind a group barrier of `mode` in the entry block.
+    pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
+        let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let group = match (threads, self.wave_size, self.mesh.as_ref()) {
+            (Some(g), Some(64), None)
+                if g.is_multiple_of(64) && self.lds_dwords == 0 && self.lds.is_none() =>
+            {
+                g
+            }
+            _ => {
+                return Err(
+                    "lane pairs: not a compute program of whole 64-lane waves without group memory",
+                );
+            }
+        };
+        let counter = if group > 64 {
+            self.lds_dwords = 1;
+            Some((self.lds(), 0, mode))
+        } else {
+            None
+        };
+        self.m.pair_lanes(counter)?;
+        self.threads = Some([group / 2, 1, 1]);
+        self.wave_size = Some(32);
+        self.flags |= flags::WAVE_OPS;
+        Ok(())
+    }
+
     /// The thread-group shared memory: `[lds_dwords x i32]` in address
     /// space 3.
     pub fn lds(&mut self) -> V {

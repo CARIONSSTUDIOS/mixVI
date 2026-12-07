@@ -2700,6 +2700,9 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     }
 }
 
+/// A cache entry: the address, its end, the buffer's start and its length.
+type HoldEntry = (u64, u64, u64, u64);
+
 /// The innermost title buffer `(start, len)` holding `[address, address + len)`.
 pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
     let end = address.checked_add(len.max(1))?;
@@ -2707,7 +2710,7 @@ pub(crate) fn buffer_holding(address: u64, len: u64) -> Option<(u64, u64)> {
     thread_local! {
         // Direct-mapped cache of `(addr, end, found_start, found_len)` where
         // `found_len == u64::MAX` caches a miss.
-        static HOLD_CACHE: std::cell::RefCell<(u64, [(u64, u64, u64, u64); 256])> =
+        static HOLD_CACHE: std::cell::RefCell<(u64, [HoldEntry; 256])> =
             const { std::cell::RefCell::new((0, [(0, 0, 0, 0); 256])) };
     }
     let slot = (address.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ end) as usize & 255;
@@ -3891,7 +3894,10 @@ pub(crate) mod tests {
             "pages and read marks kept"
         );
         assert!(words[first..end].iter().all(|&w| w == 0), "every lock free");
-        assert_eq!(words[end..], [0xA5A5_A5A5], "the give-up count kept");
+        assert!(
+            words[end..].iter().all(|&w| w == 0xA5A5_A5A5),
+            "the give-up count and the verify read marks past it kept"
+        );
         words[first + 7] = 1;
         assert_eq!(free_locks(&mut words), 1, "one lock left taken");
         assert_eq!(free_locks(&mut words), 0, "none the second time");

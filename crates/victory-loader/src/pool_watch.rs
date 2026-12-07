@@ -614,7 +614,7 @@ pub fn watch(base: u64, pools: bool, slot: Option<usize>) -> Result<(), &'static
             let mut previous_state = None;
             let mut second = 0u64;
             let (interval, samples_per_second) = if trace { (100, 10) } else { (1000, 1) };
-            for tick in 1u64.. {
+            for tick in 1u64..=u64::MAX {
                 std::thread::sleep(std::time::Duration::from_millis(interval));
                 let coarse = tick.is_multiple_of(samples_per_second);
                 if let Some(slot) = slot {

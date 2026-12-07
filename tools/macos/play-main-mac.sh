@@ -53,6 +53,17 @@ if [ "${VICTORY_MIXVI_PROFILE:-0}" = 1 ]; then
   d VICTORY_METAL_PIPELINE_MISS_LOG 1
 fi
 
+# Headless: `VICTORY_HEADLESS=1` renders into an offscreen target under the
+# native Metal backend, so a run needs no window on the screen, takes no
+# focus and never enters fullscreen. It implies no Game Mode, which is what
+# would otherwise make the window fullscreen and hold the display.
+# Screenshots (`VICTORY_SHOTS=<folder>`, `VICTORY_SHOT_TIMES=60,120`) work the
+# same way with or without it; both are off unless set.
+if [ -n "${VICTORY_HEADLESS:-}" ] && [ "${VICTORY_HEADLESS}" != 0 ]; then
+  export VICTORY_GAME_MODE=0
+  echo "play-main-mac.sh: headless: offscreen present, no window, no Game Mode" >&2
+fi
+
 # Native Metal is an explicit backend choice. Load this checkout's Wine stub
 # and x86_64 unix library, Apple's converter, and the external MIXVI cache;
 # otherwise the game falls back to a missing bridge and misses the prebuilt
@@ -99,6 +110,52 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
     exit 1
   fi
   d VICTORY_METAL_CACHE "$HOME/Library/Caches/MIXVI/Radicle"
+  # Finished DirectStorage reads kept on the internal SSD and served from
+  # there the next time (from larp; docs/reproduce-mixvi.md): 96% of a
+  # replayed route's requests, the read stage 8.47 -> 0.25 busy-s per s
+  # (16 GB M4, 6 December). Only with room for it: 24 GB free, or a store
+  # already made. VICTORY_DSTORAGE_STORE= turns it off.
+  dstorage_store="$HOME/Library/Caches/MIXVI/dstorage-store"
+  free_kb="$(df -k "$HOME" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+  if [ -d "$dstorage_store" ] || [ "${free_kb:-0}" -ge 25165824 ]; then
+    d VICTORY_DSTORAGE_STORE "Z:$(printf '%s' "$dstorage_store" | sed 's,/,\\,g')"
+    # One replayed route fills about 14 GB; with room, 32 GB holds two or
+    # more before the store starts over (95% full at a start).
+    [ "${free_kb:-0}" -lt 41943040 ] || d VICTORY_DSTORAGE_STORE_GB 32
+  fi
+  # larp's code patches, when a table was written from a larp source with
+  # tools/macos/larp-code-patches.py (it holds the title's code, so it stays
+  # outside the repository).
+  code_patches="$HOME/Library/Caches/MIXVI/larp/code-patches.txt"
+  if [ -f "$code_patches" ]; then
+    d VICTORY_CODE_PATCHES "Z:$(printf '%s' "$code_patches" | sed 's,/,\\,g')"
+  fi
+  # The shader converter without bounds checks or globally coherent views
+  # (tools/macos/metal-bridge.sh): two opening replays on a 16 GB M4 cut
+  # GPU time in the late prologue by 12% and 19% with no GPU errors and no
+  # visible difference (docs/reproduce-mixvi.md). Their own cache folder.
+  d VICTORY_METAL_IR_NO_BOUNDS 1
+  d VICTORY_METAL_IR_NOT_COHERENT 1
+  # larp's streamed-texture system (docs/reproduce-mixvi.md): on whenever the
+  # table of the title's mip functions was written from a larp source with
+  # tools/macos/larp-mips-table.py (it holds the title's code, so it stays
+  # outside the repository). The build reads it (crates/victory-game/build.rs).
+  mips_table="$HOME/Library/Caches/MIXVI/larp/mips-table.rs"
+  if [ -f "$mips_table" ]; then
+    export VICTORY_LARP_MIPS_TABLE="${VICTORY_LARP_MIPS_TABLE-$mips_table}"
+    d VICTORY_LARP_MIPS 1
+    # And larp's allocator in place of the title's stream pager, with its
+    # table (tools/macos/larp-pager-table.py): the title's stream pool is no
+    # longer mapped whole (docs/reproduce-mixvi.md).
+    pager_table="$HOME/Library/Caches/MIXVI/larp/pager-table.rs"
+    [ ! -f "$pager_table" ] || export VICTORY_LARP_PAGER_TABLE="${VICTORY_LARP_PAGER_TABLE-$pager_table}"
+  fi
+  # larp's rain height-range fix, with its table
+  # (tools/macos/larp-rain-table.py): the rain height map reads the range
+  # its depth was drawn with, so the ground fog no longer jumps for a frame
+  # (docs/reproduce-mixvi.md).
+  rain_table="$HOME/Library/Caches/MIXVI/larp/rain-table.rs"
+  [ ! -f "$rain_table" ] || export VICTORY_LARP_RAIN_TABLE="${VICTORY_LARP_RAIN_TABLE-$rain_table}"
   # Preserve full resolution for textures the frame actually samples; limit
   # speculative copies to make room for sampled textures and smaller mips.
   mac_memory_bytes="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"

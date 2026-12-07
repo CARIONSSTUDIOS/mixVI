@@ -29,6 +29,9 @@ use super::wire::{
     self, ALL, Cmd, Content, Delta, Loc, MISSING, NONE, Place, Slot, Va, ZERO, slot,
 };
 
+/// A heap and the slots of it that the frame reaches.
+type HeapSlots = (Arc<Heap>, Vec<(u32, u32, Slot)>);
+
 type Fault = Box<dyn std::error::Error + Send + Sync>;
 
 /// A read-back buffer contents go through, and how many there are at the
@@ -185,7 +188,7 @@ pub(super) fn present(
         Stage::Waiting => {
             let seconds = r.began.elapsed().as_secs_f64();
             let asked = plain::due(r.settings.at, presents, world, seconds);
-            let by_file = asked.is_none() && phase.seen % 16 == 0 && triggered(r);
+            let by_file = asked.is_none() && phase.seen.is_multiple_of(16) && triggered(r);
             if let Some(target) = asked.or(by_file.then_some(0)) {
                 tracing::info!(
                     presents,
@@ -379,7 +382,7 @@ struct Capture {
     frame: u32,
     states: States,
     idle: HashSet<u32>,
-    heaps: Vec<(Arc<Heap>, Vec<(u32, u32, Slot)>)>,
+    heaps: Vec<HeapSlots>,
     contents: Vec<Content>,
     buffers: Vec<CpuBuffer>,
     known: HashSet<u32>,

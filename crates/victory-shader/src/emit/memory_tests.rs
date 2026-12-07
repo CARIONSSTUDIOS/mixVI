@@ -356,7 +356,26 @@ fn page_table(view: u32, null: u32) -> Vec<u32> {
 
 #[test]
 fn title_memory_is_read_and_written_at_computed_addresses() {
-    let shader = program(lower::Mac::default());
+    // Also with scalar loads reusing a same-page lookup: the program's
+    // s_loads from s[0:1] share a page, the pointers' targets do not.
+    for reuse in [false, true] {
+        computed_address_reads_and_writes(lower::Mac { smem_page_reuse: reuse, ..Default::default() });
+    }
+}
+
+/// The scalar loads from one base in one block share a lookup: the reuse
+/// build walks the page table fewer times (each walk reads the level-1
+/// table through the page-table view; a reuse reads it only on the
+/// different-page branch, so the emitted code differs).
+#[test]
+fn scalar_loads_from_one_base_share_a_page_lookup() {
+    let plain = program(lower::Mac::default());
+    let reuse = program(lower::Mac { smem_page_reuse: true, ..Default::default() });
+    assert_ne!(plain.dxil, reuse.dxil, "the reuse path was taken");
+}
+
+fn computed_address_reads_and_writes(mac: lower::Mac) {
+    let shader = program(mac);
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -1984,10 +2003,14 @@ fn runs_across_two_copies_read_both() {
     let pointer = TITLE + PAGE - 8;
     let last = first.len();
     let mut ran = 0;
-    for (cross, wide) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (cross, wide, reuse) in [
+        (false, false, false), (true, false, false), (false, true, false), (true, true, false),
+        (false, false, true), (true, false, true), (true, true, true),
+    ] {
         let shader = four_dwords_at_a_pointer(lower::Mac {
             cross_page_reads: cross,
             wide_loads: wide,
+            smem_page_reuse: reuse,
             ..Default::default()
         });
         let want = if cross {

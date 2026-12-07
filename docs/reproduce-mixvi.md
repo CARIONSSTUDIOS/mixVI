@@ -44,6 +44,8 @@ The first launch of each MIXVI build and profile opens a preparation window and 
 
 For a cold test, set `VICTORY_PREWARM_REBUILD=1` so the launcher attempts every distinct shader in the pack and resolves the queued pipelines into a fresh native Metal archive. Set `VICTORY_PREWARM_BUILD_ROOT` to an absolute path outside the repository to place new cache builds on a volume with room for the generated files.
 
+If preparation stops with fewer resolved pipelines than it queued, retain the first `unresolved native Metal record` lines and the final counts. To test whether the refusals recur, set `VICTORY_METAL_PREBUILD_RETRY=1` and relaunch with the same graphics settings. Failed records get one serial retry after the parallel pass. The launcher still requires every queued record to resolve before starting the game. A warm M4 prebuild with the switch enabled resolved all 27,146 queued records on the first pass. The M5 Pro report in issue #38 needs a repeat with this setting.
+
 The opening visual trial used `VICTORY_METAL_CULL_ON_REFUSAL=1` for early texture-cache cleanup and `VICTORY_METAL_PPPC_SCALAR_ORIGINS=1` for four tiled sun-shadow shaders. Both are opt-in. Record the settings and compare them against the normal renderer on the same scene.
 
 The game opens in macOS fullscreen through Launch Services. Check the Metal HUD for Game Mode and leave the game in the foreground for measurements. If the app stops before printing a runtime log, check for a macOS file-access dialog for MIXVI. For a deliberately windowed comparison, set `VICTORY_GAME_MODE=0` for every run in that comparison and record it. For manual controller testing, set `VICTORY_KEYS=` to disable scheduled Enter presses and leave `VICTORY_HOST_PADS` at its profile default.
@@ -57,6 +59,32 @@ On Macs with at least 20 GB and under 32 GB of unified memory, set `VICTORY_META
 ### Optional upgrade of low-detail copies
 
 Set `VICTORY_METAL_UPGRADE_UNSEEN=1` to let low-detail texture copies be made whole while the cache has room, including those no draw was seen to sample. It is off by default and changes nothing unless set. It only uses room the cache already allows, so it is most useful with the larger cache above.
+
+## Headless runs, screenshots and the benchmark
+
+`VICTORY_HEADLESS=1` presents the frame into an offscreen target under the native Metal backend: nothing is on the screen, the run takes no focus and Game Mode is forced off. The drawable size, the MetalFX target and the number of frames the GPU may hold (three, as a layer's three drawables) are unchanged, so the frame pacing of a headless run is the one a windowed run gets: over the same 300 s bound and window on this Mac, 19.76 fps headless against 19.65 windowed, `p50 33.3 ms` each in the 30 fps scenes. It is off by default; `VICTORY_GAME_MODE` keeps its own default otherwise. The screenshots and the benchmark require nothing of it, and a windowed comparison is `VICTORY_HEADLESS=0`.
+
+The window still exists, and it must stay *shown*: the title ends its own process (`ExitProcess(0)` with no runtime log line, so the launcher looks like it exited 0) at the frame where it leaves its splash and makes a new swapchain, if its window is ordered out or at zero alpha. Headless therefore keeps the window opaque and moves it off every display, with the app an accessory that ignores the mouse, so nothing shows and nothing can be clicked. If a run stops within a minute at about frame 863, that is the window, not the title.
+
+`VICTORY_SHOTS=<folder>` with `VICTORY_SHOT_TIMES=60,120` writes the final presented image (after MetalFX, with the UI plane over it) as a PNG, that many seconds **after the first presented frame** in the log, not after the launch, so a slow load does not move the shot. Each time is taken once, on the first present at or after it, and each shot logs its frame number and path.
+
+```sh
+tools/macos/bench/run.sh --seconds 600 --window 60:590 --shots 30 \
+  -- ~/Development/gta6-game/game_scarlett_master.exe --console series-s
+```
+
+One bounded run, one row. The runner holds `~/Library/Caches/victory-macos/game.lock` with `/usr/bin/lockf`, so only one game runs on the Mac and a queued run waits instead of failing. It drops every inherited `VICTORY_*` except `VICTORY_GAME_DIR`, `VICTORY_CONFIG`, `VICTORY_METAL_BRIDGE_DIR`, `VICTORY_MSC_LIB`, `WINEPREFIX`, `WINE` (add more with `--keep`), sets the measured profile, and writes the commit, the dirty flag, every live switch, the chip, macOS, Wine, the Toolkit version and the cache sizes into the head of the run's log. Swap and memory pressure are sampled every 10 s. The row goes to `~/MIXVI-reports/results.tsv` and the log, samples and screenshots to `~/MIXVI-runs/<run>/`: nothing lands in the checkout.
+
+The frame numbers come from the lines the log already prints, measured inside `--window`: `metal frame summary` for the passes in each five-second window and `metal present intervals` for their percentiles. `median_fps` is the median of the windows' median interval, `low5_fps` the median of their 95th percentiles, `low1_fps` the worst interval of the window; a field the run never printed is `-`.
+
+For a comparison, let the batch define the floor:
+
+```sh
+tools/macos/bench/batch.sh --runs 3 --seconds 600 --shots 30 --trial "VICTORY_METAL_WRAP_BUDGET_MB=12288" \
+  -- ~/Development/gta6-game/game_scarlett_master.exe --console series-s
+```
+
+It runs control, trial, control, trial ... and prints each arm's median together with the spread of the control runs, which changes nothing and therefore measures the noise of that batch on that Mac. A difference smaller than that spread is reported as `no proven difference`. Reprint a batch with `python3 tools/macos/bench/summary.py --batch <run id prefix>`, and check the parser and the row with `tools/macos/bench/tests/test-report.sh`.
 
 ## Repeat a bounded opening test
 
@@ -75,13 +103,13 @@ export VICTORY_METAL_PPPC_WAVE64=1
 export VICTORY_METAL_PPPC_SCALAR_ORIGINS=0
 ```
 
-Use the base profile first. Add the overrides before warming both runs only when comparing against a log that uses them. Some local tests also read an SSD mirror or a range cache built from completed reads of the same title. Record the drive and cache state in your results. See the [local range-cache recipe](../CONTINUE-WITH-AI.md#ssd-cache-for-observed-archive-reads) if testing that path.
+Use the base profile first. Add the overrides before warming both runs only when comparing against a log that uses them. Some local tests also read an SSD mirror or a range cache built from completed reads of the same title. Record the drive and cache state in your results. See the local range-cache recipe if testing that path.
 
 ### Reproduce the 16 GB memory failure
 
 Start with the restored profile on the same title build, using ordinary prewarm and a warm pipeline archive. Keep the same story state, input settings and graphics settings in both runs. The recorded memory comparison used windowed mode, `VICTORY_KEYS=menu:Enter:4`, `VICTORY_METAL_TRACE_PRESENT_MS=155`, and the profile defaults for host controllers. For the trial, add only `VICTORY_METAL_TRIM_IDLE_ROOT_SPANS=1`. Watch for `metal retired cold span buffers` and the first `kIOGPUCommandBufferCallbackErrorOutOfMemory`. Stop at that first error and record the preceding frame summary. The launcher may still report zero `gpu_errors` in that summary because the Metal error arrives asynchronously.
 
-On the 16 GB M4, the restored reference reached the prison window. The root-trim trial reclaimed 264 buffers during its run, including 261 root-only buffers, and still hit the first Metal out-of-memory error around +127 s. Its last complete sample showed 11,840 MiB of Metal allocation. The longest present gap after +70 s was 1,411 ms. Treat that run as a reproduced failure. Compare memory and frame pacing through the same prison shot before extending a candidate to the [bank flashback route](../CONTINUE-WITH-AI.md#extended-prologue-test).
+On the 16 GB M4, the restored reference reached the prison window. The root-trim trial reclaimed 264 buffers during its run, including 261 root-only buffers, and still hit the first Metal out-of-memory error around +127 s. Its last complete sample showed 11,840 MiB of Metal allocation. The longest present gap after +70 s was 1,411 ms. Treat that run as a reproduced failure. Compare memory and frame pacing through the same prison shot before extending a candidate to the bank flashback route.
 
 For the headroom comparison, keep `VICTORY_METAL_TRIM_IDLE_ROOT_SPANS=1` in both runs. On this M4, add `VICTORY_METAL_WRAP_BUDGET_MB=11100` to the trial only. This requests earlier residency cleanup while keeping the draw settings fixed. Confirm `working_set_mib=12124` and `budget_mib=11100` in the launch log before comparing this configuration. The trial completed 205 s with no Metal command errors and a peak Metal allocation of 11,128 MiB. It reached 7.11 FPS over +126–152 s, and its longest gap after +70 s was 1,519 ms. The cell wall and bunk appeared by +200 s. The clothing still showed triangular gaps. Initial system swap was about 474 MiB, compared with 1,656 MiB in the root-trim failure. Repeat with comparable starting conditions and check the bank sequence before recommending this target for normal play.
 
@@ -133,10 +161,192 @@ Replay `vimac-rebuilt-memory-bank-compact-srv-motion-20261205-035635` averaged 1
 
 A follow-up with the same settings and `VICTORY_METAL_LOW_MIP_POOL=1` finished 800 seconds at prison gate A106 with zero Metal command errors. It peaked at 11,748 MiB and had a 985 ms longest gameplay gap. Diner and prison-cut FPS were 5.11 and 6.90, with missing body parts visible at the prison gate. Keep the separate low-mip heaps disabled for the repeat. This run ended before the flashback, so its peak describes the opening and prison route only.
 
+### GPU wired-memory limit and the flashback
+
+Each bank replay with the default macOS GPU limit stopped at its first Metal out-of-memory error as the outdoor flashback loaded. At the failure, the bridge logged `device 12.0 GiB allocated of 11.8 GiB working set`. Under `VICTORY_METAL_TRACE_SPAN_CREATIONS=1`, 99% or more of owned Metal span bytes lie over pages whose wraps are still named (`owned_span_named_wrap_mib`). Metal counts those pages twice, about 1.1–1.9 GiB on this route. Only about 85 MiB of spans come from runs crossing a 32 MiB physical section (`section_boundary_only_span_mib`), so larger sections do not remove them.
+
+The same 800-second replay was repeated with only the GPU limit raised, using `sudo sysctl iogpu.wired_limit_mb=13824`. The setting resets at reboot, and `sudo sysctl iogpu.wired_limit_mb=0` restores the default. Both runs used the 11,100 MiB soft target, compact buffer SRVs, single-pass buffer metadata and warm caches:
+
+| M4, 16 GB | Default limit | 13,824 MiB limit |
+| --- | ---: | ---: |
+| First Metal OOM | +424 s, flashback entry | none in 800 s |
+| Peak sampled Metal allocation | 12,284 MiB | 13,223 MiB |
+| Longest gap after +70 s | 2,194 ms | 988 ms |
+| Gaps of at least 999 ms | 4 | 0 |
+| System swap, start to peak | 2,050 to 3,993 MiB | 1,880 to 3,314 MiB |
+| Late prison FPS | 12.38 | 12.88 |
+| Flashback FPS | 5.27 before the OOM | 5.62 while loading, 10.52 after |
+
+The raised-limit run passed the prison office and reached a later boat flashback. The HUD reported about 15.5 GB of app memory. Faces in the office still showed stepped banding at the edges and overexposure. The default-limit failure remains open until span memory stops being counted twice. Use the raised limit only for comparison runs, and record it.
+
+### Sparse title arena trial
+
+An opt-in trial put one sparse Metal buffer behind each direct title reservation. It mapped the buffer's 64 KiB pages onto placement-heap sections as the title mapped them, so runs across sections needed no second no-copy buffer. Native fixtures passed with the switch on: a GPU write across two sections landed in both, typed views resolved to a section, unmapping released the pages, and the descriptor, list, memory and alias suites matched the results with the switch off. In the game, the title's two 16 GiB reservations exceed Metal's buffer limit and were split into 4 GiB arenas. With the arenas in the residency set, the first submissions failed with `residency set 43.1 GiB in 296 allocations`, because the set charges a sparse buffer its whole virtual length. Without them, shader reads through GPU addresses returned zeros and the opening showed only particles and lights. The trial was removed. The patch is kept locally. Sparse buffers cannot remove the double count on this route.
+
+### GPU time per pipeline
+
+Instruments does not attach its Metal layer to the x86-64 Wine process under Rosetta 2, so `tools/macos/profile/` records no title GPU work on this host. Set `VICTORY_METAL_PASS_TIMING=1` and `VICTORY_METAL_PROFILE_LABELS=1`. Every five seconds, the bridge prints `pass time/frame` and the top pipelines by GPU time. The `metal pipeline identity` lines map compute ids to shader hashes. In the opening replay, the totals were 48 ms per frame in the diner and 63–66 ms in the prison, matching `gpu_ms`. The costliest compute shader, `6d7fe7745ab9c6d8`, took up to 6.9 ms per frame. The 15 costliest pipelines covered only about 25 ms, so GPU time is spread over many passes. The opening averaged about 1,700 dispatches and 554 compute memory barriers per frame.
+
+### Deferred compute barrier trial
+
+A bridge-only trial emitted each compute barrier just before the next dispatch in the same encoder. It dropped barriers that an encoder closed first, because the encoder's fence already orders the following work. The Metal and list fixtures had the same results with the trial on and off. Two 250-second opening replays used the raised GPU limit and per-pass timing, starting from a fresh save:
+
+| Opening, M4 | Control | Deferred barriers |
+| --- | ---: | ---: |
+| Compute barriers per frame | 555.6 | 514.6 |
+| FPS +73–103 s | 13.56 | 14.04 |
+| FPS +128–153 s | 13.35 | 13.44 |
+| FPS +158–189 s | 10.31 | 10.12 |
+| FPS +194–249 s | 13.22 | 13.23 |
+| Longest gap after +70 s | 468 ms | 541 ms |
+| Peak sampled Metal allocation | 11,188 MiB | 11,261 MiB |
+
+Both runs recorded zero GPU errors and no out-of-memory error. The trial removed about 7% of barriers without a measurable change in FPS or GPU time, so it was not kept. Frame time is set by 50–75 ms of GPU shader work spread across many passes.
+
+### larp's code patches and the DirectStorage store
+
+Two pieces of larp (a GPL-3.0 Windows fork of VIctory, GIMZZY build) run on the Mac. The standard launcher turns both on when it can.
+
+**Code patches** (`VICTORY_CODE_PATCHES=<file>`). larp swaps stretches of single programs' console code before translation, for wave64 code with no exact form on 32-lane waves. Examples are the water tile list's slot election, which drew black blocks in the water reflection, the waterline transmission programs, tiled local lights, the character cut-out shaders and the GPU heap defrag scan. The table holds the title's instruction words, so it never enters the repository. Write it once from your copy of the larp source:
+
+```sh
+python3 -I tools/macos/larp-code-patches.py <larp source folder> ~/Library/Caches/MIXVI/larp/code-patches.txt
+```
+
+`play-main-mac.sh` passes the file when it exists. The translation cache keys on the table, so the first launch after a new table translates every shader again (about 5 minutes on M4). The prewarm log's `code patches N applied:` line names the programs that matched.
+
+**DirectStorage store** (`VICTORY_DSTORAGE_STORE=<Windows path of a folder>`). Every finished read from a file is kept in the folder, in `data.bin` and `index.bin`. The same request later is served from the internal SSD instead of the game's archive on the external drive. `VICTORY_DSTORAGE_STORE_GB` caps it: 16 GB by default, and 32 GB from `play-main-mac.sh` when the disk has 40 GB free. The store stops adding entries at the cap, and a store found 95% full at a start begins again empty (there is no eviction of single entries). A replayed bank route with a 32 GB cap kept the 16.4 GB store, grew it to 20.6 GB and served 94% of requests from it. `VICTORY_DSTORAGE_STORE_KINDS=bcpack` keeps only BCPack requests, as larp does. `play-main-mac.sh` uses `~/Library/Caches/MIXVI/dstorage-store` when that folder exists or the disk has 24 GB free. Set `VICTORY_DSTORAGE_STORE=` to turn it off. A `dstorage store (10 s)` line reports what it served and stored.
+
+Measured on the 16 GB M4 bank route (420 s, Series S profile, raised wired limit):
+
+| Bank route, M4 | Merged main | Patches + store, first run | Patches + store, warm store |
+| --- | ---: | ---: | ---: |
+| Requests served from the store | – | 62% (filling an empty store) | 96% (447,133) |
+| Read stage, busy s per s | 8.47 | 7–8 (misses only) | 0.25 |
+| FPS by window | 11.9 / 7.1 / 9.9 / 13.3 / 13.4 / 4.3 | 13.7 / 11.2 / 12.2 / 16.9 / 14.2 / 13.0 | 11.6 / 9.0 / 10.6 / 11.1 / 12.9 / 11.9 |
+| Longest gap after +70 s | 688 ms | 497 ms | 774 ms |
+| Peak sampled Metal allocation | 11,630 MiB | 11,866 MiB | 12,266 MiB |
+| Peak swap | 2,335 MiB | 2,332 MiB | 2,284 MiB |
+
+All three runs recorded zero GPU errors and no out-of-memory error. 19 of the 24 code patches applied on the route, and the same 195 programs were refused as without them. FPS stays GPU-bound and varies by run. The store removes the read bottleneck, and the first store run reached the prison scenes earlier on the timed route. One route fills about 14 GB of store.
+
+### Shader converter without bounds checks or coherent views
+
+`play-main-mac.sh` sets `VICTORY_METAL_IR_NO_BOUNDS=1` and `VICTORY_METAL_IR_NOT_COHERENT=1` (`tools/macos/metal-bridge.sh`). The converted libraries then skip resource bounds checks and globally coherent views, and they get a cache folder of their own. Set either to `0` to compare.
+
+| Opening, 16 GB M4, 250 s | Default converter | Both options |
+| --- | ---: | ---: |
+| GPU ms per frame, +70–103 / +125–160 / +160–250 s | 47.8 / 68.2 / 62.4 | 48.9 / 69.9 / 50.8 |
+| Frames | 3,608 | 3,862 |
+| Longest gap after +70 s | 900 ms | 501 ms |
+| Peak sampled Metal allocation | 12,002 MiB | 11,634 MiB |
+| Peak swap | 2,249 MiB | 1,785 MiB |
+
+An earlier pair measured 54.4 / 70.6 / 60.3 against 51.7 / 69.1 / 53.3 ms. With the options as defaults, the 420 s bank route drew 7,125 frames, against about 6,150 in the runs before. It recorded no GPU errors or out-of-memory error, a longest gap of 609 ms, a 11,459 MiB peak and a 1,647 MiB swap peak. Characters' broken clothing shows with and without the options.
+
+### larp's streamed-texture system
+
+`play-main-mac.sh` turns larp's streamed-texture system on whenever the table below exists (`VICTORY_LARP_MIPS=0` turns it off). It replaces the title's mip-streaming functions with larp's (`apps/victory/src/larp_mips_hooks.rs`, from larp's `apps/larp/src/mips.rs`). The title then hands out a handle where it kept a range of its memory for a texture's streamed levels. Each change of a handle's levels becomes a Metal texture of ours (`crates/victory-gpu/src/metal/larp_textures.rs`): new levels are detiled and uploaded at the next texture refresh, and kept levels are copied on the GPU from the texture shown before. larp's replacement of the stream pager is not ported, so the title keeps its own pager for other streamed memory.
+
+The table of the replaced functions holds the title's own instructions, so it stays out of the repository. Write it once and build with it:
+
+```sh
+python3 -I tools/macos/larp-mips-table.py <larp source folder> ~/Library/Caches/MIXVI/larp/mips-table.rs
+export VICTORY_LARP_MIPS_TABLE=$HOME/Library/Caches/MIXVI/larp/mips-table.rs   # at build time
+VICTORY_LARP_MIPS=1 tools/macos/play-main-mac.sh <game executable>
+```
+
+`VICTORY_LARP_MIPS=verify` only compares the 25 functions and call sites with the executable. A `larp mips (5 s)` line reports handles, textures made and memory.
+
+Bank route, 16 GB M4, 420 s, after the fixes below:
+
+| | Main | `VICTORY_LARP_MIPS=1` |
+| --- | ---: | ---: |
+| FPS by window | 13.9–17.2 | 9.9–17.0 |
+| Longest gap after +70 s | 609 ms | 538 ms |
+| Peak sampled Metal allocation | 11,459 MiB | 11,709 MiB |
+| Peak swap | 1,647 MiB | 2,548 MiB |
+| MIXVI texture copies / larp textures | 1,707 / 0 MiB | 37 / 1,711 MiB |
+| Title sections mapped | 8,883 MiB | 9,656 MiB |
+
+Neither run recorded GPU errors or an out-of-memory error. About 57,000 handles were handed out and 251,000 textures made. In the captures, characters' clothing showed no torn patches in the scenes reached. Texture memory moved from MIXVI's copies to larp's textures, and the title's own memory did not shrink: that saving needs larp's stream pager too. Three earlier runs found and fixed out-of-memory failures: a texture per completed change in one refresh, a staging chunk per texture (26 GB for a burst of 8,700 loaded textures), and per-handle CPU staging kept for the handle's life (8.4 GB). It is on by default whenever the table is present.
+
+### larp's stream pager
+
+With larp's streamed-texture system on, `play-main-mac.sh` also replaces the title's streaming pager with larp's allocator (`crates/victory-gpu/src/larp_pager.rs`, `apps/victory/src/larp_pager_hooks.rs`) whenever its table exists. On the console the pager maps the whole stream pool, 63,632 pages or 3,977 MiB as a Series S, under its windows at the graphics init, so MIXVI backed all of it with Metal heaps. larp's allocator publishes one arena of plain title memory as both windows instead. It commits pages only where it hands memory out, and texture levels take none of it because they live under handles. Each commit is wrapped for the GPU. A block given back has its wraps removed without a wait, and its pages are freed once the GPU work queued before that has finished. A hand-out of such pages takes them as they are. DirectStorage keeps the destinations of requests in flight, so a block a read still writes is not handed out again. Write the table once:
+
+```sh
+python3 -I tools/macos/larp-pager-table.py <larp source folder> ~/Library/Caches/MIXVI/larp/pager-table.rs
+```
+
+Bank route, 16 GB M4, 420 s, with the texture system:
+
+| | Main | larp pager + textures |
+| --- | ---: | ---: |
+| Peak sampled Metal allocation | 11,459 MiB | 8,374 MiB |
+| Title sections mapped | 8,883 MiB | 1,908 MiB |
+| Swap, start to peak | 876 to 1,647 MiB | 881 to 1,690 MiB |
+| FPS by window | 13.9–17.2 | 9.8–15.7 |
+| Longest gap after +70 s | 609 ms | 810 ms |
+
+Neither run recorded GPU errors, an out-of-memory error or a hang, and the characters rendered whole. The first working run peaked at 7,152 MiB with a 976 MiB swap peak, but it unwrapped given-back pages with a wait for the GPU under the title's pager lock. A later run hung there until the title's watchdog ended it (+197 s). Keeping the pages committed instead let reused blocks show their old owner's bytes, so characters' meshes broke into shards. The deferred release above fixes both. One pager run showed a "COULDN'T AUTOSAVE" screen after reaching the beach. Later runs did not reach that point, so it is not settled whether main does the same there.
+
+### larp's lights and shadows
+
+larp marks 20 of the title's lighting and shadow programs whose console waves must be computed whole on a host of 32-lane waves (larp's `by_hash` `WHOLE`). One wave there is a tile or a probe, and each half-wave on its own computes half-tile results. Adding larp's 13 wave-wide and console-branches programs to `VICTORY_HALVES_WHOLE_WAVE_LDS` (not a default: see below), MIXVI's list of programs whose whole-wave walk orders the wave's group memory. They are hair shadow masks, irradiance-cache shading and its secondary pass, world-space cluster lights, tiled local lights, the deferred sky-probe fallback, the particle light atlas, projected decal resolve, density readback gathering, shader-bin offsets, diffusion gathering and opaque tiling. larp's six lane-pairs programs, the tiled cascade-shadow passes, have their own form (next section).
+
+Bank route, 16 GB M4, 420 s, with larp's texture system and pager:
+
+| | Without the 13 | With them |
+| --- | ---: | ---: |
+| FPS by window | 14.3 / 11.5 / 13.3 / 15.7 / 11.9 / 9.8 | 13.8 / 11.1 / 13.5 / 18.1 / 12.7 / 8.7 |
+| Peak sampled Metal allocation | 8,374 MiB | 8,202 MiB |
+| Peak swap | 1,690 MiB | 1,433 MiB |
+| Longest gap after +70 s | 810 ms | 720 ms |
+
+In the same scenes, the couch room and the diner were lit where they had been dark: the room's indirect light and the diner's interior behind the waitress. Neither run recorded GPU errors or an out-of-memory error.
+
+Watching the run live, the phone screen did not light up and characters' hair did not appear. So the 13 are off by default again while the programs that break hair and the phone are found. `CS_GenerateShadowMasks_HairOnly` (`0a5ecfee6b79e13b`) and the projected decal and light-atlas programs are the first suspects. To try the list, add the 13 hashes after the default ones in `VICTORY_HALVES_WHOLE_WAVE_LDS`.
+
+### larp's lane pairs for tiled shadows
+
+larp translates the six tiled cascade-shadow programs (`CS_ShadowRenderTiledCascades*` and `CS_ShadowRenderTiledMiscAlphaPPPC`, larp's `Rule::LanePairs`) as the console runs them, with every host thread carrying two console lanes. Each console wave is one 8 x 8 tile whose depth range and votes are wave-wide. Split into two 32-lane waves, each half gets its own. Paired, one 32-lane host wave holds the whole console wave, so nothing crosses between host waves. MIXVI now has the same form: the structurizer keeps each branch on a lane mask as the wave's one decision (`structure::structure_wide`), the lowering lowers the program for 64-lane waves with those branches as wave votes, and larp's pass (`emit/bitcode/pairs.rs`) rewrites the module for 32-lane waves (`Shader::pair_lanes`). It is on by default for those six programs (`crates/victory-gpu/src/mac_switches.rs`). `VICTORY_LARP_LANE_PAIRS=0` turns it off. A program the pairing refuses keeps its other forms. `victory translate --cache` prints a `lane pairs` line naming each of the six as paired or refused, when the translation is fresh.
+
+Fresh build, every cache made again (shaders, pipelines, textures), opening route from the arrest, 16 GB M4, 250 s, with larp's texture system, pager, rain fix and lane pairs, against the same route on main before them:
+
+| | Main (before) | Fresh build with larp |
+| --- | ---: | ---: |
+| Peak sampled Metal allocation | 12,002 MiB | 6,595 MiB |
+| Swap, start to peak | 736 to 2,249 MiB | 544 to 544 MiB |
+| Peak process memory (RSS) | 7.2 GB | 3.5 GB |
+| App memory in the overlay | 14.3 GB | 10.1 to 11.3 GB |
+| FPS by window | 9.6 / 7.6 / 15.2 / 13.4 | 14.4 / 11.2 / 12.8 / 15.3 |
+| Longest gap after +70 s | 900 ms | 548 ms |
+
+All six programs paired, 25,694 programs translated (the 195 refused are containers without a program, as before) and 27,146 native Metal pipeline states resolved. Neither run recorded GPU errors, an out-of-memory error or a hang on this route. Characters' hair was present in every capture, from the car-stealing scene to the couch room. The phone scene was not on this route, so the phone screen is not confirmed yet.
+
+The same build carries three fixes to the ported texture system. A slot whose handle has no texture yet is made again when the texture arrives. A released handle's texture stays in its slots until the title writes them again, as larp lets it linger: hair was gone for a moment at each hand-over before. Handle textures that the GPU draws into, such as the phone's screen, are made targets instead of being refused. And larp's pager calls off texture copy-backs into pages it gives back before freeing them, against one cause of the hang at +290 s seen earlier.
+
+The pager can still hang. The same fresh build on the bank route, which also started at the arrest, ran cleanly to about +175 s (peak Metal 6,597 MiB, swap flat at 544 MiB, longest gap 289 ms) and then stopped making progress: DirectStorage served nothing more, and the title's watchdog ended it about 30 seconds later with its write to address 0. This intermittent hang with larp's pager is the main open problem.
+
+### larp's rain height range
+
+In rain the title draws a top-down depth map around the camera and turns it into the world heights that the fog march and the weathering read. The build reads the height range from the rain phase when the render thread records it, and by then the next tick may have written the next frame's range, so the ground fog jumps for a frame whenever the range changes. larp copies the range at the phase's prepare, where the view is copied, and points the build's two reads at the copy (`apps/victory/src/larp_rain_hooks.rs`). Its table holds the title's code, so write it once outside the checkout; `play-main-mac.sh` builds it in whenever it exists, and `VICTORY_LARP_RAIN=0` leaves the title's reads:
+
+```sh
+python3 -I tools/macos/larp-rain-table.py <larp source folder> ~/Library/Caches/MIXVI/larp/rain-table.rs
+```
+
+The game prints `larp rain      on` at the start when the hooks are placed.
+
+### Restart from the opening
+
+The title autosaves during replays, so a later launch resumes mid-story. Move your own save folder, `drive_c/users/crossover/AppData/Local/victory/data/<title id>/saves` in the play prefix, aside once under a new name. Before each later opening comparison, remove only the `saves` folder the previous test run created.
+
 ## Check and report the result
 
 - Record the commit from `git rev-parse HEAD` and whether the source contains local edits. Include the Mac chip, unified memory, macOS build, Toolkit version, title build, game drive, cache warm state and any launcher overrides.
 - Check separately for `native Metal backend enabled`, the 1066×600 scene request with the render-scale patch applied, and `MetalFX spatial enabled` with a 1920×1080 output. The MetalFX HUD reports the size of the texture passed to MetalFX. It can show 1280×720 while the title uses 1066×600 scene buffers. Compare the shader cache directory between prewarm and play. Report the shader hits and misses plus the number of pipelines resolved and skipped. A previous M4 warmup resolved all 27,146 queued pipelines from 28,164 records. The remaining 1,018 records were skipped. Counts can change with the source and title.
 - Count frames over the same elapsed-time window using the `frame` field of `metal frame summary`. To record long gaps, set `VICTORY_METAL_TRACE_PRESENT_MS=155` for both runs. Report the longest present interval, peak `device_mib`, GPU error count and separately sampled process RSS and system swap. `sysctl vm.swapusage` measures system swap. Keep the log on the same type of storage for both runs.
-- Compare the phone, faces, clothing, cell wall and bunk, window exposure, and ceiling lighting at equivalent shots. The opening has reached the cell on M4, with intermittent missing assets and uneven lighting. The bank flashback can still exhaust Metal memory on the 16 GB machine. See the [test history](../CONTINUE-WITH-AI.md) for individual runs.
+- Compare the phone, faces, clothing, cell wall and bunk, window exposure, and ceiling lighting at equivalent shots. The opening has reached the cell on M4, with intermittent missing assets and uneven lighting. The bank flashback can still exhaust Metal memory on the 16 GB machine. See the test history for individual runs.
 - Share sanitized settings and numeric results. Keep game files, shader and archive caches, dumps, screenshots, local saves, full logs, and artwork outside Git.

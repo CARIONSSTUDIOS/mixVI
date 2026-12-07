@@ -298,12 +298,12 @@ pub(crate) fn walked_with_restored(
     let origins = restored.map(|map| scalar_origins(p, map)).unwrap_or_default();
     let mut blocks = p.blocks.clone();
     let mut left = Vec::new();
-    for b in 0..n {
+    for (b, block) in blocks.iter_mut().enumerate() {
         if let Some((next, inside, join)) = skip(p, b, &origins)
             && inside.iter().zip(wanted).any(|(i, w)| *i && *w)
         {
             // (the branch instruction stays until its EXEC has its new name)
-            blocks[b].exit = Exit::Jump(next);
+            block.exit = Exit::Jump(next);
             left.push((b, inside, join));
         }
     }

@@ -881,6 +881,9 @@ impl Metal {
             // says what the frame is missing and not only how much
             // (`VICTORY_STANDIN_BY_PROGRAM`).
             let stand_in_stuck_by_program = crate::standin_by_program::by_program_line(4);
+            // mac: and how many draws each program ran this window, so a run
+            // says whether a program draws at all (`VICTORY_DRAWS_BY_PROGRAM`).
+            let draws_by_program = crate::standin_by_program::draws_line(6);
             // mac: of the makes that brought nothing, the ones whose record
             // names a title texture at all (the only ones a retry can repair,
             // `VICTORY_METAL_STANDIN_FIX`), and that retry's ask/landed/dropped
@@ -1060,6 +1063,10 @@ impl Metal {
                     programs = ?stand_in_stuck_by_program,
                     "metal stand-in stuck by program"
                 );
+            }
+            // mac: what the window drew, by program (`VICTORY_DRAWS_BY_PROGRAM`).
+            if crate::standin_by_program::draws_on() {
+                tracing::info!(frame, programs = ?draws_by_program, "metal draws by program");
             }
             p.report_gaps(frame);
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));

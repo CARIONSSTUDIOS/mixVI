@@ -1,6 +1,7 @@
-//! mac: which programs' draws named a descriptor slot that still held a 1x1
-//! stand-in after the make the draw's own recording did
-//! (`VICTORY_STANDIN_BY_PROGRAM=1`, off by default).
+//! mac: the frame line's counts by program — which programs' draws named a
+//! descriptor slot that still held a 1x1 stand-in after the make the draw's
+//! own recording did (`VICTORY_STANDIN_BY_PROGRAM=1`), and how many draws each
+//! program ran at all (`VICTORY_DRAWS_BY_PROGRAM=1`); both off by default.
 //!
 //! `slots_stood_in_sampled_stuck` on the frame line
 //! ([`crate::descriptor::metal::sampled_stand_in_stats`]) counts content a
@@ -97,35 +98,65 @@ impl Tally {
 }
 
 static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
+/// The window's draws by program ([`note_draw`]).
+static DRAWS: Mutex<Option<Tally>> = Mutex::new(None);
 
-/// A draw of `program` named a slot holding a stand-in that its own make did
-/// not repair. A no-op unless [`on`].
-pub(crate) fn note(program: u64) {
-    if !on() {
-        return;
-    }
-    TALLY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(|| Tally::new(KEPT))
-        .note(program);
-}
-
-/// [`note`] for a program named by the title's hex string.
-pub(crate) fn note_hash(program: &str) {
-    if !on() {
-        return;
-    }
-    if let Ok(program) = u64::from_str_radix(program, 16) {
-        note(program);
-    }
+/// A draw of the program the title names `program` named a slot holding a
+/// stand-in that its own make did not repair. A no-op unless [`on`].
+pub(crate) fn note(program: &str) {
+    note_in(&TALLY, on(), program);
 }
 
 /// The top `n` programs since the last call, and how many draws a program
 /// dropped for want of room had. Empty (and nothing dropped) until something
 /// is noted, so a window with none reads `-`.
 pub(crate) fn take(n: usize) -> (Vec<(u64, u64)>, u64) {
-    match TALLY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    take_in(&TALLY, n)
+}
+
+/// Whether the draws of the window are counted by program
+/// (`VICTORY_DRAWS_BY_PROGRAM=1`).
+pub(crate) fn draws_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_DRAWS_BY_PROGRAM");
+        if on {
+            tracing::info!(
+                "VICTORY_DRAWS_BY_PROGRAM=1: the frame line counts the window's draws by the program \
+                 that ran, largest first"
+            );
+        }
+        on
+    })
+}
+
+/// One graphics draw of the program the title names `program`, its pixel
+/// program where the pipeline has one: the number that says whether a program
+/// draws at all, which no line of the frame's says today
+/// (`VICTORY_DRAWS_BY_PROGRAM`).
+pub(crate) fn note_draw(program: &str) {
+    note_in(&DRAWS, draws_on(), program);
+}
+
+/// The window's draws by program, largest first, for the frame line.
+pub(crate) fn draws_line(n: usize) -> ByProgram {
+    let (top, dropped) = take_in(&DRAWS, n);
+    ByProgram(top, dropped)
+}
+
+fn note_in(slot: &'static Mutex<Option<Tally>>, enabled: bool, program: &str) {
+    if !enabled {
+        return;
+    }
+    let Ok(program) = u64::from_str_radix(program, 16) else { return };
+    slot.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(|| Tally::new(KEPT))
+        .note(program);
+}
+
+fn take_in(slot: &'static Mutex<Option<Tally>>, n: usize) -> (Vec<(u64, u64)>, u64) {
+    match slot.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         Some(tally) => tally.ranked(n),
         None => (Vec::new(), 0),
     }
@@ -217,6 +248,24 @@ mod tests {
         assert_eq!(t.ranked(4), (Vec::new(), 0), "one window's counts, not the run's");
         t.note(0xa);
         assert_eq!(t.ranked(4), (vec![(0xa, 1)], 0));
+    }
+
+    #[test]
+    fn the_two_tallies_are_apart() {
+        static ONE: Mutex<Option<Tally>> = Mutex::new(None);
+        static TWO: Mutex<Option<Tally>> = Mutex::new(None);
+        note_in(&ONE, true, "a");
+        note_in(&TWO, true, "b");
+        note_in(&TWO, true, "b");
+        assert_eq!(take_in(&ONE, 4), (vec![(0xa, 1)], 0), "a draw is not a stand-in");
+        assert_eq!(take_in(&TWO, 4), (vec![(0xb, 2)], 0));
+    }
+
+    #[test]
+    fn a_tally_with_its_switch_off_counts_nothing() {
+        static OFF: Mutex<Option<Tally>> = Mutex::new(None);
+        note_in(&OFF, false, "a");
+        assert_eq!(take_in(&OFF, 4), (Vec::new(), 0));
     }
 
     #[test]

@@ -1235,7 +1235,7 @@ impl Recording {
                                 .rev()
                                 .find(|(_, v)| *v == Visibility::Pixel)
                                 .map_or(shader, |(s, _)| s);
-                            crate::standin_by_program::note_hash(&named.hash);
+                            crate::standin_by_program::note(&named.hash);
                         }
                     }
                     // A draw reads this slot now, even where its record has not
@@ -1625,6 +1625,14 @@ impl Recording {
             dropped(self.pipeline as This, crate::dropstat::Why::Pipeline);
             return None;
         };
+        // mac: one count per draw of it, by the pixel program where there is
+        // one, so a run says whether a program draws at all
+        // (`VICTORY_DRAWS_BY_PROGRAM`). Every graphics draw of this list comes
+        // through here, mesh draws included.
+        let drawn = p.stages.iter().rev().find(|(_, v)| *v == Visibility::Pixel).or(p.stages.first());
+        if let Some((shader, _)) = drawn {
+            crate::standin_by_program::note_draw(&shader.hash);
+        }
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();

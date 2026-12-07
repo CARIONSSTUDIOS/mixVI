@@ -2509,7 +2509,7 @@ fn sweep(frame: u64, m: &super::Metal) {
     // 60-70 ms/frame on the Metal submit thread plus constant residency commits.
     let under_pressure = if let Some(s) = settings {
         set.refused != 0
-            || (s.budget != 0 && set.allocated.saturating_add(768 << 20) >= s.budget)
+            || (s.budget != 0 && set.allocated.saturating_add(256 << 20) >= s.budget)
             || (s.max_allocs != 0 && set.members.saturating_add(256) >= s.max_allocs)
     } else {
         false

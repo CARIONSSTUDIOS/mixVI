@@ -121,6 +121,22 @@ pub(super) fn left(presents: u64) -> Option<Duration> {
     waits().left(presents, Instant::now(), budget()?)
 }
 
+/// How much of `left` a frame holds for a pipeline (`VICTORY_PIPELINE_WAIT_TAKEN=1`):
+/// all of it while a worker is making it, and a step of the frame's `tight`
+/// budget while none is. A pipeline no worker has taken is behind everything
+/// those workers have, so no wait can bring it and the frame is held for
+/// nothing; the run draws with it a frame or two later instead. Measured on
+/// `c7-warm`: the title thread spent its whole 500 ms budget a frame for 75 s
+/// at 2 fps while 2,498 pipelines were queued. The rule lives here, beside the
+/// other waits, because a rule here is one the host's tests can run.
+pub(super) fn hold_for(left: Duration, making: bool, taken_only: bool, tight: Duration) -> Duration {
+    if taken_only && !making {
+        left.min(tight)
+    } else {
+        left
+    }
+}
+
 /// A screen pass was queued.
 pub(super) fn queued() {
     let mut waits = waits();
@@ -179,6 +195,19 @@ mod tests {
         assert_eq!(parse(Some("20")), Some(Duration::from_secs(20)));
         assert_eq!(parse(Some("600")), Some(LONGEST));
         assert!(DEFAULT <= LONGEST && LONGEST < Duration::from_secs(30));
+    }
+
+    /// With `VICTORY_PIPELINE_WAIT_TAKEN` the long budget is held only while a
+    /// worker is making the pipeline; without it the frame waits as it did.
+    #[test]
+    fn the_long_budget_is_held_only_for_a_pipeline_a_worker_has_taken() {
+        let long = Duration::from_millis(500);
+        let tight = Duration::from_millis(25);
+        assert_eq!(hold_for(long, true, true, tight), long, "a worker is making it");
+        assert_eq!(hold_for(long, false, true, tight), tight, "nothing is making it");
+        assert_eq!(hold_for(long, false, false, tight), long, "off: the frame waits as it did");
+        assert_eq!(hold_for(long, true, false, tight), long);
+        assert_eq!(hold_for(tight, false, true, tight), tight, "never more than what is left");
     }
 
     /// Every wait before the same present ends at the same time on the

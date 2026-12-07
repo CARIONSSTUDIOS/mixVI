@@ -2727,6 +2727,17 @@ fn forget_uses(wrap_id: u64) {
             if word & WRAP_MASK == wrap_id {
                 h.slot_wraps[slot].store(0, Ordering::Relaxed);
                 h.keys[slot].store(FORGOTTEN_KEY, Ordering::Release);
+                // The slot's view stride goes with the view it named: a
+                // translated shader reads a buffer view's stride out of the
+                // table whatever the entry holds, so a word left behind walks
+                // the stand-in below (or the picture a slot keeps) at the dead
+                // view's stride -- 4 bytes a texel for a typed view, a
+                // structured one's own. Cleared before the entry, so a sync on
+                // another thread reads the two together.
+                if let Some(strides) = &h.strides {
+                    // SAFETY: the stride table holds a dword per slot.
+                    unsafe { strides.at.cast::<u32>().add(slot).write(0) };
+                }
                 // mac: a slot that shows a texture of its own keeps that
                 // picture (`VICTORY_METAL_KEEP_STALE`) until its record names
                 // a live wrap again; the stand-in below reads as black, which
@@ -5216,6 +5227,41 @@ mod tests {
         // SAFETY: inside the entries.
         let after = unsafe { placed.entries.add(2).read() };
         assert_eq!((after.gpu, after.view, after.metadata), (0, 7, 0), "slot forgotten after moving twin");
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_slot_whose_wrap_goes_keeps_no_view_stride() {
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED a_slot_whose_wrap_goes_keeps_no_view_stride: no Metal bridge");
+            return;
+        }
+        // SAFETY: a fresh allocation of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        let Some(h) = MetalHeap::new(false, 8) else {
+            panic!("Metal bridge required");
+        };
+        let mut meta = SlotMeta::default();
+        let e = buffer(at + 128, 1024, &mut meta);
+        assert_ne!(meta.wrap_id, 0);
+        // SAFETY: inside the entries.
+        unsafe { h.entries.add(2).write(e) };
+        h.keys[2].store(99, Ordering::Release);
+        h.slot_wraps[2].store(meta.wrap_id, Ordering::Relaxed);
+        h.note_use_chunk(meta.wrap_id, 2 >> WRAP_CHUNK_SHIFT);
+        let strides = h.strides.as_ref().expect("the view-stride table");
+        // SAFETY: inside the table, a dword per slot.
+        let set_stride = |i: usize, word: u32| unsafe { strides.at.cast::<u32>().add(i).write(word) };
+        // SAFETY: inside the table, a dword per slot.
+        let stride = |i: usize| unsafe { strides.at.cast::<u32>().add(i).read() };
+        // A raw buffer view's word, as a sync writes it.
+        set_stride(2, 4);
+        assert_eq!(stride(2), 4);
+        crate::metal::memory::unwrap(at as usize, 0);
+        assert_eq!(h.keys[2].load(Ordering::Acquire), FORGOTTEN_KEY, "the slot is made again when next named");
+        assert_eq!(stride(2), 0, "the stride went with the view");
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }

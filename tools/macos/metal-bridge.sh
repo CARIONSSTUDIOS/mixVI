@@ -4439,8 +4439,8 @@ static NTSTATUS submit(void *p)
                                 sk++;
                             } else if (skind == K_DISPATCH && sl == 12) {
                                 // Barrier-free compute dispatch: safe to look past.
-                            } else if (skind == K_BARRIER && sl == 2 && (w[si + 1] & 0x14) == 0x10) {
-                                // Barrier without INDIRECT_ARGUMENT (bit 2) cannot write an indirect arg buffer.
+                            } else if (skind == K_BARRIER && sl == 2 && (w[si + 1] & 0x13) == 0x12) {
+                                // Texture-only barrier cannot write an INDIRECT_ARGUMENT buffer.
                             } else {
                                 break;
                             }
@@ -4478,8 +4478,8 @@ static NTSTATUS submit(void *p)
                                     sk++;
                                 } else if (skind == K_DISPATCH && sl == 12) {
                                     // Barrier-free compute dispatch: keep scanning.
-                                } else if (skind == K_BARRIER && sl == 2 && (w[si + 1] & 0x14) == 0x10) {
-                                    // Barrier without INDIRECT_ARGUMENT (bit 2) cannot write an indirect arg buffer.
+                                } else if (skind == K_BARRIER && sl == 2 && (w[si + 1] & 0x13) == 0x12) {
+                                    // Texture-only barrier cannot write an INDIRECT_ARGUMENT buffer.
                                 } else {
                                     break;
                                 }
@@ -4664,7 +4664,7 @@ static NTSTATUS submit(void *p)
                             if (!clamped_at[k] && w[i + 5] && w[i + 2]) n_jobs++;
                             k++;
                         } else if (sk == K_BARRIER) {
-                            if (!(l == 2 && (w[i + 1] & 0x14) == 0x10)) break;
+                            if (((h >> 32) & 3u) != 2u) break;
                         } else if (sk == K_DISPATCH || sk == K_COPY || sk == K_FILL || sk == K_UPLOAD
                                    || sk == K_DOWNLOAD || sk == K_COPY_TEXTURE || sk == K_SYNC_DEPTH
                                    || sk == K_AMBIENT || sk == K_CLEAR_UAV) {
@@ -4705,7 +4705,7 @@ static NTSTATUS submit(void *p)
                                 }
                                 k++;
                             } else if (sk == K_BARRIER) {
-                                if (!(l == 2 && (w[i + 1] & 0x14) == 0x10)) break;
+                                if (((h >> 32) & 3u) != 2u) break;
                             } else if (sk == K_DISPATCH || sk == K_COPY || sk == K_FILL || sk == K_UPLOAD
                                        || sk == K_DOWNLOAD || sk == K_COPY_TEXTURE || sk == K_SYNC_DEPTH
                                        || sk == K_AMBIENT || sk == K_CLEAR_UAV) {

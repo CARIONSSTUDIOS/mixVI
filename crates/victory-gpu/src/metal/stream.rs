@@ -257,13 +257,12 @@ impl Stream {
     }
 
     pub(crate) fn barrier(&mut self) {
-        self.barrier_scoped(7);
+        self.barrier_scoped(3);
     }
 
-    /// `scope` bitmask: bit 0 = buffers, bit 1 = textures, bit 2 = may affect INDIRECT_ARGUMENT buffers.
     pub(crate) fn barrier_scoped(&mut self, scope: u8) {
-        let sc = u64::from(scope & 7);
-        let sc = if (sc & 3) == 0 { sc | 3 } else { sc };
+        let sc = u64::from(scope & 3);
+        let sc = if sc == 0 { 3 } else { sc };
         if self.last_barrier {
             // Merge scope into the immediately preceding scoped barrier if present.
             if self.last_op >= 1 && self.words.len() == self.last_op + 1 {

@@ -2482,7 +2482,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
     };
     let mut global_barrier = count == 0 || barriers.is_null();
     let mut need_barrier = global_barrier;
-    let mut scope: u8 = if global_barrier { 7 } else { 0 };
+    let mut scope: u8 = if global_barrier { 3 } else { 0 };
     if count > 0 && !barriers.is_null() {
         const BEGIN_ONLY: u32 = 1;
         const UAV: u32 = 0x8;
@@ -2502,12 +2502,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 need_barrier = true;
                 if b.kind == 1 || b.first.is_null() {
                     global_barrier = true;
-                    scope = 7;
+                    scope = 3;
                 } else {
                     push_touched(b.first);
                     if crate::resource::buffer_bytes(b.first).is_some() {
-                        // UAV barrier on a buffer could precede an indirect read.
-                        scope |= 1 | 4;
+                        scope |= 1;
                     } else {
                         scope |= 2;
                     }
@@ -2522,18 +2521,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             need_barrier = true;
             if b.first.is_null() {
                 global_barrier = true;
-                scope = 7;
+                scope = 3;
                 continue;
             }
             push_touched(b.first);
             if crate::resource::buffer_bytes(b.first).is_some() {
-                // Bit 2 (4) marks transitions that can make an INDIRECT_ARGUMENT (0x200)
-                // or COMMON (0) buffer visible to ExecuteIndirect.
-                if after == 0 || (after & 0x200) != 0 {
-                    scope |= 1 | 4;
-                } else {
-                    scope |= 1;
-                }
+                scope |= 1;
             } else {
                 scope |= 2;
             }
@@ -2602,7 +2595,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             }
         }
         if need_barrier {
-            r.current.stream.barrier_scoped(if global_barrier || (scope & 3) == 0 { 7 } else { scope });
+            r.current.stream.barrier_scoped(if global_barrier || scope == 0 { 3 } else { scope });
             if std::mem::take(&mut r.current.preskin_batch) {
                 // Keep the guest barrier, including render ordering, and end the
                 // compute encoder once the parallel skinning batch reaches it.

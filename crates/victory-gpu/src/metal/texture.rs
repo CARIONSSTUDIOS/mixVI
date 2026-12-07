@@ -471,6 +471,84 @@ pub(crate) fn changed_hands(memory: usize, size: usize) {
         return;
     }
     crate::tex_epoch::bump(memory, size);
+    drop_copies_overlapping(memory, size);
+}
+
+/// Drops the **copies** whose console spans overlap `start .. start + size`:
+/// what they hold is the previous owner's picture, and a copy a render target's
+/// description has viewed is `gpu_written`, so it never reads title memory again
+/// ([`MetalTexture::take_dirty_inner`]) — the next sample must detile a new one.
+/// Render targets are left alone: theirs is the picture being changed. The slots
+/// that named a dropped copy are stripped and it is retired, as [`forget_at`]
+/// leaves them, so no draw reads a resource id on its way out.
+fn drop_copies_overlapping(start: usize, size: usize) {
+    let mut evicted = Vec::new();
+    {
+        let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = map.as_mut() else {
+            return;
+        };
+        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(index) = by.as_mut() else {
+            return;
+        };
+        let mut over: Vec<TexKey> = Vec::new();
+        for keys in index.values() {
+            for &k in keys {
+                let Some(t) = m.get(&k) else { continue };
+                // A copy covers its layout's bytes from `memory`: the range
+                // test needs no walk over its subresources. One whose layout is
+                // unknown is taken to cover nothing here.
+                let end = t
+                    .layout
+                    .as_ref()
+                    .map_or(t.memory, |l| t.memory.saturating_add(l.size as usize));
+                if !t.target && crate::alias_blame::overlaps(start, size, (t.memory, end)) {
+                    over.push(k);
+                }
+            }
+        }
+        for k in over {
+            let Some(t) = m.remove(&k) else { continue };
+            let address = t.memory;
+            if let Some(keys) = index.get_mut(&address) {
+                keys.retain(|x| *x != k);
+                if keys.is_empty() {
+                    index.remove(&address);
+                }
+            }
+            gputrace::ev(
+                &t,
+                "forgotten",
+                format_args!("its memory changed hands (VICTORY_TEX_EPOCH)"),
+            );
+            unreserve(&t);
+            evicted.push(t);
+        }
+    }
+    let n = evicted.len() as u64;
+    PENDING_COPY_STRIPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(evicted);
+    crate::tex_epoch::note_copies_dropped(n);
+}
+
+/// Copies whose memory changed hands and whose slots are yet to be stripped.
+/// A strip visits every stripe, and a placement is made while the title's
+/// placed-view path holds `PLACED_TEXTURES`, so a thread holding a stripe must
+/// not take them here: [`drain_copy_strips`] runs in [`cull`], once a frame,
+/// where no title lock is held.
+static PENDING_COPY_STRIPS: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
+
+/// Strips the slots of the copies [`drop_copies_overlapping`] dropped, so they
+/// ask for a texture of the new owner on their next bind, and retires them.
+pub(crate) fn drain_copy_strips() {
+    let pending = std::mem::take(&mut *PENDING_COPY_STRIPS.lock().unwrap_or_else(|e| e.into_inner()));
+    for t in pending {
+        crate::descriptor::metal::strip_texture_requeue(&t, true);
+        retire_remade(t);
+    }
 }
 
 /// [`changed_hands`] for the console memory behind `resource`: an aliasing
@@ -2106,6 +2184,7 @@ pub(crate) fn irradiance_backings(memory: usize, desc: &ResourceDesc) -> Vec<(Ha
 pub(crate) fn cull(frame: u64) {
     use super::memory::trace_reap;
 
+    drain_copy_strips();
     trace_reap(frame, "remade textures", drain_remade);
     trace_reap(frame, "idle targets", || evict_idle_targets(frame));
     trace_reap(frame, "staging textures", trim_staging_pool);

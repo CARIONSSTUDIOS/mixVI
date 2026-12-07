@@ -2081,6 +2081,7 @@ mod tests {
     #[test]
     fn console_protections_say_whether_shaders_may_write() {
         use GpuProtection::{Clear, Keep, ReadOnly};
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
         // Read-only GPU bits alone: read-only, whatever the host bits.
         assert_eq!(classify_gpu_protection(PAGE_GRAPHICS_READONLY), ReadOnly);
         assert_eq!(classify_gpu_protection(PAGE_READWRITE | PAGE_GRAPHICS_EXECUTE), ReadOnly);

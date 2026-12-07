@@ -3803,6 +3803,28 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
     if nz == 0 { 1 } else { h | 4 }
 }
 
+/// Opt-in (`VICTORY_METAL_CLEAN_VERIFY=1`, off by default): fast-path
+/// zero-page re-verification during Metal texture upload checks.
+fn clean_verify_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_METAL_CLEAN_VERIFY");
+        if on {
+            tracing::info!("VICTORY_METAL_CLEAN_VERIFY=1: fast-path zero-page texture verification");
+        }
+        on
+    })
+}
+
+#[inline]
+fn verify_page_hash(bytes: &[u8], previous: u64, fast: bool) -> u64 {
+    static ZERO: [u8; crate::watch::PAGE] = [0; crate::watch::PAGE];
+    if fast && previous == 1 && ZERO.get(..bytes.len()) == Some(bytes) {
+        return 1;
+    }
+    hash_bytes(bytes)
+}
+
 fn all_pages_unmapped(unmapped: &BTreeSet<usize>, a0: usize, b0: usize) -> bool {
     if a0 >= b0 {
         return true;
@@ -4520,6 +4542,7 @@ impl MetalTexture {
                 dirty_pis.sort_unstable();
                 dirty_pis.dedup();
                 if !dirty_pis.is_empty() {
+                    let fast_verify = clean_verify_on();
                     ensure_tiled(&mut tiled_vec);
                     let tiled = &mut tiled_vec[..len];
                     for pi in dirty_pis {
@@ -4537,7 +4560,7 @@ impl MetalTexture {
                                 off_hi - off_lo,
                                 false,
                             );
-                            hash_bytes(&tiled[off_lo..off_hi])
+                            verify_page_hash(&tiled[off_lo..off_hi], st.page_hashes[pi], fast_verify)
                         };
                         if st.page_hashes[pi] == new_hash {
                             continue;
@@ -5276,6 +5299,25 @@ mod tests {
         drop(replacement);
         // SAFETY: the test owns these pages and no GPU command reads them.
         unsafe { VirtualFree(address as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn clean_page_verification_preserves_the_full_hash() {
+        let page = crate::watch::PAGE;
+        for n in (0..=96).chain([4095, 4096, 4097, page - 1, page, page + 1]) {
+            let mut data = vec![0u8; n];
+            assert_eq!(verify_page_hash(&data, 1, true), hash_bytes(&data));
+            for i in [0, n / 2, n.saturating_sub(1)] {
+                if i < n {
+                    data[i] = 128;
+                    let expected = hash_bytes(&data);
+                    assert_ne!(expected, 1);
+                    assert_eq!(verify_page_hash(&data, 1, true), expected);
+                    assert_eq!(verify_page_hash(&data, expected, true), expected);
+                    data[i] = 0;
+                }
+            }
+        }
     }
 
     #[test]

@@ -112,6 +112,13 @@ enum SubmitJob {
         stream: super::Stream,
         staging: Vec<super::texture::Staging>,
     },
+    /// `VICTORY_METAL_ASYNC_UPLOAD=1`: the frame's detile, in the place the
+    /// [`Self::Uploads`] job used to take (see [`upload_viewed`]). The worker
+    /// runs it and commits what it made before it pops anything else.
+    Refresh {
+        seq: u64,
+        frame: u64,
+    },
     Signal {
         fence: usize,
         value: u64,
@@ -131,7 +138,7 @@ impl SubmitJob {
     fn phase(&self) -> u8 {
         match self {
             Self::Batch { .. } => 2,
-            Self::Uploads { .. } => 3,
+            Self::Uploads { .. } | Self::Refresh { .. } => 3,
             Self::Signal { .. } => 4,
             Self::Present { .. } => 5,
             Self::Sync(_) => 6,
@@ -394,7 +401,7 @@ fn enqueue_submit(mut job: SubmitJob) {
     workers();
     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
     match &mut job {
-        SubmitJob::Batch { seq, .. } | SubmitJob::Uploads { seq, .. } => {
+        SubmitJob::Batch { seq, .. } | SubmitJob::Uploads { seq, .. } | SubmitJob::Refresh { seq, .. } => {
             *seq = ENQUEUED_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         }
         SubmitJob::Present { timing: Some(timing), .. } => timing.queue(),
@@ -719,6 +726,9 @@ static SYNC_HEAPS_NS: AtomicU64 = AtomicU64::new(0);
 static PUMP_NS: AtomicU64 = AtomicU64::new(0);
 static ENCODE_NS: AtomicU64 = AtomicU64::new(0);
 static REAP_NS: AtomicU64 = AtomicU64::new(0);
+/// CPU time in the submit worker's [`SubmitJob::Refresh`] detile
+/// (`VICTORY_METAL_ASYNC_UPLOAD=1`).
+static UPLOAD_JOB_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Command buffers committed to Metal's one queue, and the segments they
 /// encoded, since the last frame summary: the frame line's buffers a frame and
@@ -739,7 +749,10 @@ pub(super) fn buffer_counts(clear: bool) -> (u64, u64) {
 }
 
 /// Upload, completion, heap sync, queue pump, encode and reap CPU time
-/// accumulated since the last summary.
+/// accumulated since the last summary. `UPLOAD_NS` is the render thread's
+/// `upload_viewed()`; under `VICTORY_METAL_ASYNC_UPLOAD=1` the detile's time
+/// is [`UPLOAD_JOB_NS`] on the submit worker instead, so the two add up to
+/// what `upload_ms` used to be.
 pub(super) fn phase_ns(clear: bool) -> [u64; 6] {
     [&UPLOAD_NS, &COMPLETE_NS, &SYNC_HEAPS_NS, &PUMP_NS, &ENCODE_NS, &REAP_NS].map(|counter| {
         if clear {
@@ -750,13 +763,26 @@ pub(super) fn phase_ns(clear: bool) -> [u64; 6] {
     })
 }
 
+/// CPU time the submit worker spent detiling a frame's viewed textures
+/// (`VICTORY_METAL_ASYNC_UPLOAD=1`), cleared when `clear`.
+pub(super) fn upload_job_ns(clear: bool) -> u64 {
+    if clear {
+        UPLOAD_JOB_NS.swap(0, Ordering::Relaxed)
+    } else {
+        UPLOAD_JOB_NS.load(Ordering::Relaxed)
+    }
+}
+
 /// Once a frame, before the frame's first submission and outside the
 /// queues' lock: the uploads the textures heaps view need, submitted first.
 /// On later submissions in the same frame, also uploads any newly bound
 /// untried CPU-fed textures so mid-frame `sync_heaps` does not leave them
 /// blank for a frame.
 /// Serializes `upload_viewed()` so a concurrent `execute()` thread waits until
-/// the frame's `SubmitJob::Uploads` is enqueued before submitting its batch.
+/// the frame's uploads are on the submit queue before submitting its batch.
+/// `VICTORY_METAL_ASYNC_UPLOAD=1` takes it on the submit worker instead, for
+/// the frame's full refresh ([`crate::metal_async_upload`]): a job here, the
+/// detile and its commit there.
 static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
 
 fn upload_viewed() {
@@ -776,18 +802,49 @@ fn upload_viewed() {
     // their first upload is among this submission's, and those the GPU has
     // uploaded take the old ones' slots.
     super::texture::viewedmips::step(frame);
-    if !full
-        && !super::texture::has_untried()
-        && !super::texture::has_material_polls()
-        && !super::texture::viewedmips::has_work()
-        && !super::larp_textures::pending()
-    {
-        return;
-    }
+    let pending = super::texture::has_untried()
+        || super::texture::has_material_polls()
+        || super::texture::viewedmips::has_work()
+        || super::larp_textures::pending();
+    use crate::metal_async_upload::{self, Route};
+    let full_on_worker = match metal_async_upload::route(full, pending, metal_async_upload::on()) {
+        Route::Nothing => return,
+        Route::Worker => true,
+        Route::Inline => false,
+    };
     if super::metal().is_none() {
         return;
     }
+    if full_on_worker {
+        // Detiled and committed on the submit worker, in the queue's own
+        // order: nothing enqueued after this job can reach the GPU first
+        // (`crate::metal_async_upload`).
+        //
+        // `BUILDING.read()` across the enqueue, as `pump` holds it across its
+        // own (`submit_chunk`): a deferred unmap takes `BUILDING.write()`
+        // before it samples `pending_token()`, so it captures a token at or
+        // after this job's, and cannot free the title's pages while the
+        // worker's copy is still to read them.
+        let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        enqueue_submit(SubmitJob::Refresh { seq: 0, frame });
+        return;
+    }
     let started = std::time::Instant::now();
+    let (uploads, staging) = collect_uploads(frame, full);
+    UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if uploads.is_empty() {
+        return;
+    }
+    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+}
+
+/// The uploads frame `frame`'s viewed textures need, detiled into a stream of
+/// their own, and the staging memory to keep until the GPU has run it: the
+/// whole refresh when `full`, else what a mid-frame `sync_heaps` queued since.
+/// Runs on the render thread, or on the submit worker under
+/// `VICTORY_METAL_ASYNC_UPLOAD=1`, so nothing here may assume either: it
+/// takes only the locks it took before, which is the point of `UPLOAD_LOCK`.
+fn collect_uploads(frame: u64, full: bool) -> (super::Stream, Vec<super::texture::Staging>) {
     let mut uploads = super::Stream::default();
     let mut staging = if full {
         super::texture::refresh_viewed(frame, &mut uploads)
@@ -804,11 +861,7 @@ fn upload_viewed() {
         // check left.
         staging.extend(super::texture::verify::run(frame, &mut uploads));
     }
-    UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    if uploads.is_empty() {
-        return;
-    }
-    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+    (uploads, staging)
 }
 
 /// A queue's `Signal`: behind what the queue holds, else once what was
@@ -1035,6 +1088,43 @@ fn workers() {
                                     serial
                                 }
                                 Err(_) => c.last,
+                            }
+                        };
+                        record_committed_token(seq, s);
+                    }
+                    SubmitJob::Refresh { seq, frame } => {
+                        // `VICTORY_METAL_ASYNC_UPLOAD=1`: the frame's detile,
+                        // run and committed here so that nothing enqueued
+                        // behind this job -- the frame's batches above all --
+                        // can reach the GPU before the copies its draws read
+                        // (`crate::metal_async_upload`).
+                        let job_t0 = std::time::Instant::now();
+                        let (mut stream, staging) = {
+                            let _guard = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                            collect_uploads(frame, true)
+                        };
+                        UPLOAD_JOB_NS.fetch_add(job_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        let enc_t0 = std::time::Instant::now();
+                        let res = if stream.is_empty() {
+                            None
+                        } else {
+                            Some(m.submit(&mut stream))
+                        };
+                        ENCODE_NS.fetch_add(enc_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        let s = {
+                            let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+                            match res {
+                                Some(Ok(serial)) => {
+                                    BUFFERS.fetch_add(1, Ordering::Relaxed);
+                                    c.last = c.last.max(serial);
+                                    owe(&mut c.owed, serial, Owed { staging, ..Default::default() });
+                                    OWING.notify_one();
+                                    serial
+                                }
+                                // Nothing to upload, or a stream that did not
+                                // decode: this job's token is the frame's
+                                // last commit, as an empty batch's is.
+                                _ => c.last,
                             }
                         };
                         record_committed_token(seq, s);

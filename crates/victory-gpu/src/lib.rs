@@ -221,6 +221,10 @@ mod waitstats;
 // the first part of a frame while the rest is encoded
 // (`VICTORY_METAL_EARLY_COMMIT`); plain std, so its tests run everywhere.
 mod metal_early;
+// mac: detile a frame's dirty textures on the submit worker instead of on the
+// render thread (`VICTORY_METAL_ASYNC_UPLOAD`); plain std, so its tests run
+// everywhere.
+mod metal_async_upload;
 mod whole_changed;
 mod hot_pages;
 // Its rules are plain std, so their tests run everywhere.

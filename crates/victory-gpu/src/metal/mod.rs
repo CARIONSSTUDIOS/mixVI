@@ -830,6 +830,9 @@ impl Metal {
             let span = crate::gpu_span::drain();
             let [upload_ns, complete_ns, sync_ns, pump_ns, encode_ns, reap_ns] = queue::phase_ns(true);
             let upload_ms = upload_ns as f64 / 1e6 / frames;
+            // The detile `VICTORY_METAL_ASYNC_UPLOAD=1` moved off the render
+            // thread: `upload_ms` above plus this is what it used to be.
+            let upload_job_ms = queue::upload_job_ns(true) as f64 / 1e6 / frames;
             p.queue_phase_ns = [0; 6];
             p.gpu_phase_ns = 0;
             let complete_ms = complete_ns as f64 / 1e6 / frames;
@@ -902,6 +905,7 @@ impl Metal {
                 gpu_longest_ms = format_args!("{:.2}", span.longest_ns as f64 / 1e6),
                 gpu_intervals_lost = span.lost,
                 upload_ms = format_args!("{upload_ms:.1}"),
+                upload_job_ms = format_args!("{upload_job_ms:.1}"),
                 sync_ms = format_args!("{sync_ms:.1}"),
                 pump_ms = format_args!("{pump_ms:.1}"),
                 encode_ms = format_args!("{encode_ms:.1}"),

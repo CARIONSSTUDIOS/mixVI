@@ -135,6 +135,10 @@ mod gpu_span;
 // (`VICTORY_GPU_PASS_STATS`); plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod pass_stats;
+// mac: `VICTORY_TINY_DISPATCH_OPT=1`, the frame's tiny compute idioms
+// recorded as fewer commands and barriers; plain std, so its tests run
+// everywhere.
+mod tiny_dispatch;
 mod hold;
 #[cfg(windows)]
 mod host;

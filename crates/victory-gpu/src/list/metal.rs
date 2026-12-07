@@ -356,6 +356,10 @@ pub(crate) struct Recording {
     heap_spans: [Option<(u64, u64, u64, &'static crate::descriptor::metal::MetalHeap)>; 2],
     /// Reusable scratch buffers for `arguments_into` (avoiding per-draw/dispatch Vec allocs).
     arg_buf: Vec<u8>,
+    /// mac (`VICTORY_TINY_DISPATCH_OPT`): the last `CS_ZeroOperation` this
+    /// list recorded, so a repeat of the same write right after it can be
+    /// left out (`crate::tiny_dispatch::same_zero_write`).
+    tiny_zero: Option<crate::tiny_dispatch::Remembered>,
     /// mac (`VICTORY_VISHAIR_CLEAR`): the texture the hair's visibility pass
     /// writes through `u10`, as the last `arguments_into` resolved that slot;
     /// taken by the dispatch that zeroes it once a frame.
@@ -958,6 +962,10 @@ impl Recording {
             c.clear();
         }
         self.cache_epoch = 0;
+        // mac (`VICTORY_TINY_DISPATCH_OPT`): the next segment's stream starts
+        // empty, so a position remembered in this one would compare equal to it
+        // by accident.
+        self.tiny_zero = None;
         let mut segment = std::mem::take(&mut self.current);
         segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
         segment.uploads = uploads;
@@ -2824,6 +2832,13 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         if held_back(r.pipeline as This) {
             return;
         }
+        // mac (`VICTORY_TINY_DISPATCH_OPT`): a dispatch of no threadgroup
+        // launches none, and D3D12 gives it no side effect, so it is left out
+        // before anything of it is resolved or recorded.
+        if crate::tiny_dispatch::on() && crate::tiny_dispatch::no_work(asked) {
+            crate::tiny_dispatch::note_elided();
+            return;
+        }
         let (mut form, mut groups, mut threads) = (None, asked, [0; 3]);
         // Flag 0x20: counted in threads, not groups (as `draw::State::dispatch_x`).
         if flags & 0x20 != 0 {
@@ -2928,7 +2943,39 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         {
             crate::vishair::note_work(Some(groups), p.threads, None, vis_constants(&r.roots[1]));
         }
+        // mac (`VICTORY_TINY_DISPATCH_OPT`): `CS_ZeroOperation`
+        // (`crate::tiny_dispatch::ZERO`) is a write-only zero fill of
+        // `base * 8 + (group * 64 + lane) * 8` over its group counts, so a
+        // second dispatch with the same pipeline, heaps, arguments and groups
+        // and nothing recorded between the two leaves the buffer exactly as
+        // the first left it.
+        let zero_fill = crate::tiny_dispatch::on()
+            && p.stages.len() == 1
+            && p.stages[0].0.hash == crate::tiny_dispatch::ZERO;
+        let at = r.current.stream.words().len();
+        if zero_fill {
+            let repeated = r.tiny_zero.as_ref().is_some_and(|prev| {
+                crate::tiny_dispatch::same_zero_write(prev, p.handle, heaps, groups, &args, at)
+            });
+            if repeated {
+                crate::tiny_dispatch::note_replaced();
+                r.arg_buf = args;
+                r.arg_fixes = arg_fixes;
+                return;
+            }
+        }
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
+        // mac (`VICTORY_TINY_DISPATCH_OPT`): where that command ended, for
+        // the repeat of it that may follow.
+        if zero_fill {
+            r.tiny_zero = Some(crate::tiny_dispatch::Remembered {
+                pipeline: p.handle,
+                heaps,
+                groups,
+                args: args.clone(),
+                end: r.current.stream.words().len(),
+            });
+        }
         if alone {
             r.current.stream.compute_boundary();
             crate::vishair::note_island();

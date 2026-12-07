@@ -876,6 +876,10 @@ extern "system" fn present(
             dispatched,
             "frame presented (since the last line: draws and dispatches, and those run on the host)"
         );
+        // mac (`VICTORY_TINY_DISPATCH_OPT`): what the tiny idioms' rules left
+        // out since the last line, on this line's cadence — printed under
+        // `VICTORY_PERF_STATS` too, so an A/B reads both sides the same way.
+        crate::tiny_dispatch::report(frame);
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();

@@ -8,9 +8,14 @@
 //! `D3D12_PRIMITIVE_TOPOLOGY_TYPE_RECTANGLE`, so every other rectangle list
 //! was dropped and counted (`crate::dropstat`, `Why::Rects`).
 //!
-//! The rule: a pipeline with an input layout keeps its per-vertex elements
-//! whatever topology it was made with, so the draw expands its rectangles from
-//! the vertices it names (`crate::primitive::expand_rects`).
+//! Two rules keep such a draw:
+//!
+//! - A pipeline with an input layout keeps its per-vertex elements whatever
+//!   topology it was made with, so the draw expands its rectangles from the
+//!   vertices it names (`crate::primitive::expand_rects`).
+//! - A pipeline with no input layout gets a `rectangle_gs` variant made for it
+//!   the first time it is drawn as a rectangle list
+//!   (`crate::pipeline::metal::MetalPipeline::rect_geometry`).
 //!
 //! Both are correctness, so they are on unless `VICTORY_RECT_LIST_FIX` reads
 //! `0`; the switch exists to bring the old drop back for an A/B. The draws the
@@ -35,6 +40,20 @@ pub(crate) fn inputs_kept(has_inputs: bool, rectangle_list: bool, fix: bool) -> 
     has_inputs && (rectangle_list || fix)
 }
 
+/// Whether a `rectangle_gs` variant can be made for a pipeline: a vertex
+/// pipeline with no input layout and no geometry program of its own, whose
+/// pixel program reads no non-provoking vertex values - the `TRIANGLE`
+/// pipelines the title draws as rectangle lists, which drop without one
+/// (`victory_shader::emit::rectangle_gs`, `needs_vertex_deltas`).
+pub(crate) fn gs_possible(
+    fix: bool,
+    vertex: bool,
+    has_inputs: bool,
+    has_geometry: bool,
+    reads_deltas: bool,
+) -> bool {
+    fix && vertex && !has_inputs && !has_geometry && !reads_deltas
+}
 
 #[cfg(test)]
 mod tests {
@@ -50,5 +69,18 @@ mod tests {
         assert!(inputs_kept(true, true, false), "a rectangle list as the title made it");
         assert!(inputs_kept(true, true, true));
         assert!(!inputs_kept(false, true, true), "no input layout: the geometry shader's corner");
+    }
+
+    /// A no-input-layout `TRIANGLE` pipeline gets the `rectangle_gs` variant
+    /// made for it the first time the title draws it as a rectangle list, where
+    /// the port used to drop that draw.
+    #[test]
+    fn a_no_input_layout_pipeline_gets_its_rectangle_geometry_shader() {
+        assert!(gs_possible(true, true, false, false, false), "a vertex pipeline with no layout");
+        assert!(!gs_possible(false, true, false, false, false), "VICTORY_RECT_LIST_FIX=0 drops it");
+        assert!(!gs_possible(true, false, false, false, false), "a mesh pipeline is not one");
+        assert!(!gs_possible(true, true, true, false, false), "an input layout is expanded instead");
+        assert!(!gs_possible(true, true, false, true, false), "its geometry program is there already");
+        assert!(!gs_possible(true, true, false, false, true), "its pixel program reads vertex deltas");
     }
 }

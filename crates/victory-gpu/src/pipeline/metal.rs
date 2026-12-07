@@ -19,8 +19,9 @@
 //! with an input layout, its rectangles are expanded from the vertices the
 //! draw names (`crate::primitive::expand_rects`), whatever topology the title
 //! made the pipeline with; without one, the pipeline gets the geometry shader
-//! for the fourth corner when it is made (`VICTORY_RECT_LIST_FIX`, on unless
-//! `0`, keeps the layout's elements for the first).
+//! for the fourth corner, made when the pipeline is made or, for a `TRIANGLE`
+//! pipeline the title draws as a rectangle list, the first time it is drawn
+//! (`VICTORY_RECT_LIST_FIX`, on unless `0`).
 
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -100,6 +101,22 @@ pub(crate) struct MetalPipeline {
     /// topology other than `RECTANGLES`: the draws a `RECTANGLE_LIST` now
     /// expands and the port used to drop (`VICTORY_RECT_LIST_FIX`).
     rect_inputs_by_fix: bool,
+    /// What the lazy `rectangle_gs` variant is made from, for a
+    /// no-input-layout `TRIANGLE` pipeline the title draws with
+    /// `IASetPrimitiveTopology(RECTANGLE_LIST)` (D3D12.X), and the variant
+    /// once it is made (none if it could not be).
+    rect_gs_src: Option<Box<RectGsSource>>,
+    rect_gs: OnceLock<Option<(Handle, GeometrySizes)>>,
+}
+
+/// A `rectangle_gs` variant to make when the title draws a no-input-layout
+/// `TRIANGLE` pipeline as a rectangle list: the stages it is made with, as
+/// the pipeline was.
+struct RectGsSource {
+    vs_dxil: Vec<u8>,
+    vs_container: Vec<u8>,
+    ps_container: Option<Vec<u8>>,
+    targets: RenderTargets,
 }
 
 const CHECKERBOARD_SHADOW: &str = "5cf00dc39042edaf";
@@ -349,7 +366,8 @@ impl Drop for MetalPipeline {
     // Lists recorded or running may still use it (command buffers keep no
     // references): released frames on (`metal::memory::bury`).
     fn drop(&mut self) {
-        for h in [self.handle, self.depth] {
+        let lazy = self.rect_gs.get().and_then(|gs| gs.map(|(handle, _)| handle)).unwrap_or(0);
+        for h in [self.handle, self.depth, lazy] {
             if h != 0 {
                 crate::metal::memory::bury(h);
             }
@@ -370,11 +388,38 @@ impl MetalPipeline {
         }
     }
 
+    /// The Metal handle and draw sizes a `RECTANGLE_LIST` draw of this
+    /// pipeline runs with: its own geometry program, or the `rectangle_gs`
+    /// variant made for it here the first time it is drawn as one (a
+    /// no-input-layout `TRIANGLE` pipeline, `crate::rect_list::fix`). `None`
+    /// for a pipeline that has neither: the draw drops, counted.
+    pub(crate) fn rect_geometry(&self) -> Option<(Handle, GeometrySizes)> {
+        if let Some(s) = self.geometry {
+            return Some((self.handle, s));
+        }
+        let src = self.rect_gs_src.as_deref()?;
+        *self.rect_gs.get_or_init(|| {
+            let m = crate::metal::metal()?;
+            let gs = victory_shader::emit::rectangle_gs(&src.vs_dxil).ok()?;
+            let p = m
+                .render_pipeline(
+                    Program::Geometry { vertex: &src.vs_container, geometry: &gs },
+                    src.ps_container.as_deref(),
+                    &src.targets,
+                    &[],
+                )
+                .ok()?;
+            MADE[3].fetch_add(1, Ordering::Relaxed);
+            Some((p.handle, p.threads))
+        })
+    }
+
     /// Whether a `RECTANGLE_LIST` draw of this pipeline is one
-    /// `crate::rect_list::fix` draws where the port used to drop it: a
-    /// pipeline with an input layout the title made with another topology.
+    /// `crate::rect_list::fix` draws where the port used to drop it: a pipeline with
+    /// an input layout the title made with another topology, or one
+    /// [`Self::rect_geometry`] makes a `rectangle_gs` variant for.
     pub(crate) fn rect_list_fixed(&self) -> bool {
-        self.rect_inputs_by_fix
+        self.rect_inputs_by_fix || self.rect_gs_src.is_some()
     }
 }
 
@@ -723,6 +768,8 @@ impl MetalPipeline {
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
                     rect_inputs_by_fix: false,
+                    rect_gs_src: None,
+                    rect_gs: OnceLock::new(),
                 })),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
@@ -795,6 +842,25 @@ impl MetalPipeline {
         let Some(containers) = containers else {
             return refuse(2, "container", shaders);
         };
+        // mac (`VICTORY_RECT_LIST_FIX`): a `TRIANGLE` pipeline with no input
+        // layout that the title draws as a rectangle list is given the
+        // geometry shader that adds each rectangle's fourth corner when it is
+        // first drawn as one ([`Self::rect_geometry`]).
+        let rect_gs_src = crate::rect_list::gs_possible(
+            rect_fix,
+            stages[0].1 == Visibility::Vertex,
+            !inputs.is_empty(),
+            geometry.is_some(),
+            host.get(1).is_some_and(|(ps, _)| victory_shader::emit::needs_vertex_deltas(&ps.dxil)),
+        )
+        .then(|| {
+            Box::new(RectGsSource {
+                vs_dxil: host[0].0.dxil.clone(),
+                vs_container: containers[0].clone(),
+                ps_container: containers.get(1).cloned(),
+                targets,
+            })
+        });
         let is_mesh = stages[0].1 == Visibility::Mesh;
         let fragment = (containers.len() > 1).then(|| containers[1].as_slice());
         let first = match &geometry {
@@ -840,6 +906,8 @@ impl MetalPipeline {
             rect_inputs,
             static_samplers,
             rect_inputs_by_fix,
+            rect_gs_src,
+            rect_gs: OnceLock::new(),
         }))
     }
 }

@@ -504,6 +504,17 @@ extern "system" fn stand_in_proc(
         // No window menu from the keyboard (see `window_proc`): here it
         // would stop only this thread, but it takes keys the title wants.
         wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_KEYMENU as usize => return 0,
+        // macOS port: the mouse (`gameinput_mouse.rs`). Raw input arrives on
+        // the window in front, which is this one.
+        wm::WM_INPUT => {
+            crate::modules::gameinput::mouse_input(lparam);
+            // SAFETY: the default handling frees the raw input's buffer.
+            unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+            return 0;
+        }
+        // Captured: the pointer stays hidden, and nothing else is done with
+        // the cursor.
+        wm::WM_SETCURSOR if crate::modules::gameinput::mouse_cursor() => return 1,
         DESTROY_STAND_IN => {
             // SAFETY: our window, on its thread.
             unsafe { wm::DestroyWindow(hwnd) };

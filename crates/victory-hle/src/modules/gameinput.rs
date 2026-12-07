@@ -154,6 +154,20 @@ static TITLE: Mutex<Title> = Mutex::new(Title {
     layer: None,
 });
 
+/// macOS port: `WM_INPUT` on the stand-in window (`lifecycle.rs`): the mouse's
+/// motion since the last poll.
+#[cfg(windows)]
+pub(crate) fn mouse_input(lparam: isize) {
+    mouse::raw_input(lparam);
+}
+
+/// macOS port: `WM_SETCURSOR` on the stand-in window: whether the pointer is
+/// ours to keep hidden (true: answer 1, no default handling).
+#[cfg(windows)]
+pub(crate) fn mouse_cursor() -> bool {
+    mouse::set_cursor()
+}
+
 /// macOS port: the stand-in's title (`lifecycle.rs` shows it).
 pub(crate) fn window_title() -> Vec<u16> {
     lock(&TITLE).shown()
@@ -483,6 +497,8 @@ struct State {
     flip: keys::Flipper,
     /// macOS port: the mouse's motion the title has not read yet.
     look: mouse::Look,
+    /// macOS port: whether the pointer is captured, and what frees it.
+    pointer: mouse::Pointer,
 }
 
 pub struct Hub {
@@ -535,6 +551,7 @@ impl Hub {
                     let input = input();
                     mouse::Look::new(input.mouse_sensitivity, input.mouse_deadzone)
                 },
+                pointer: mouse::Pointer::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -683,12 +700,28 @@ impl State {
             self.seen_input = [false; PADS];
         }
         self.mac.dead_zones(&mut pads);
-        // macOS port: the mouse's motion since the title's last reading. Off
-        // the focus nothing is pending, and what a pointer warp left behind is
-        // dropped rather than applied later.
+        // macOS port: the pointer. Esc frees it, so the pause menu has one;
+        // losing the window's focus frees it; a click in the window takes it
+        // back. Off it, no motion reaches the view.
+        let esc = keys.iter().any(|key| key.virtual_key == 0x1B);
+        let focused = mouse.is_some();
+        // The console layout has no mouse: the pointer stays the window's.
+        let step = if self.keys.pc() {
+            self.pointer.step(focused, esc, false)
+        } else {
+            mouse::Step::Nothing
+        };
+        match step {
+            mouse::Step::Take => mouse::take(),
+            mouse::Step::LetGo => mouse::let_go(),
+            mouse::Step::Nothing => {}
+        }
+        // The motion since the title's last reading. While the pointer is
+        // free nothing is pending, and what a warp left behind is dropped
+        // rather than applied later.
         match mouse {
-            Some(motion) => self.look.add(motion.dx, motion.dy),
-            None => self.look.clear(),
+            Some(motion) if self.pointer.captured() => self.look.add(motion.dx, motion.dy),
+            _ => self.look.clear(),
         }
         let held = held_keys(&keys);
         // macOS port: `F` on its release, or `` ` `` on its press.
@@ -1518,6 +1551,16 @@ mod host {
             let packet = state.dwPacketNumber;
             self.watch.pad(slot, Some((pad, packet)), now());
             self.rearm.pad(slot, Some(Some((pad, packet))), now())
+        }
+
+        fn mouse(&mut self) -> Option<Motion> {
+            // Drained every poll: what a free pointer moved is never applied
+            // when it is taken back.
+            let (dx, dy) = super::mouse::motion();
+            if !focused() {
+                return None;
+            }
+            Some(Motion { dx, dy })
         }
 
         fn keys(&mut self) -> Vec<KeyState> {

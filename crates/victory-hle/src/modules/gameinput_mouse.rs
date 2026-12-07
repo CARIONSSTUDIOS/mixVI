@@ -85,6 +85,119 @@ fn lift((x, y): (f32, f32), deadzone: f32) -> (f32, f32) {
     (x * scale, y * scale)
 }
 
+/// Captures the pointer: hidden, kept in the window, in the middle.
+#[cfg(windows)]
+pub(super) fn take() {
+    host::take();
+}
+
+#[cfg(not(windows))]
+pub(super) fn take() {}
+
+/// Frees the pointer and shows it again.
+#[cfg(windows)]
+pub(super) fn let_go() {
+    host::let_go();
+}
+
+#[cfg(not(windows))]
+pub(super) fn let_go() {}
+
+/// `WM_SETCURSOR`: the pointer is hidden and ours to answer for.
+#[cfg(windows)]
+pub(super) fn set_cursor() -> bool {
+    host::set_cursor()
+}
+
+#[cfg(not(windows))]
+pub(super) fn set_cursor() -> bool {
+    false
+}
+
+/// `WM_INPUT`: the mouse's motion, kept for the next poll.
+#[cfg(windows)]
+pub(super) fn raw_input(lparam: isize) {
+    host::raw_input(lparam);
+}
+
+/// The raw motion since the last call, in pixels.
+#[cfg(windows)]
+pub(super) fn motion() -> (f32, f32) {
+    host::motion()
+}
+
+/// What a poll asks of the pointer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Step {
+    #[default]
+    Nothing,
+    /// Hide the pointer and keep it in the window.
+    Take,
+    /// Show it again and free it.
+    LetGo,
+}
+
+/// Whether the pointer is captured, and what frees it or takes it back. Off
+/// the focus, or after Esc, the pointer is free and a click takes it back,
+/// which is swallowed so it cannot fire.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Pointer {
+    /// Hidden and clipped to the window.
+    captured: bool,
+    /// A click in the window takes it back.
+    waiting: bool,
+    /// The last poll saw the window's focus.
+    focused: bool,
+}
+
+impl Pointer {
+    /// The mouse turns the view only while it is captured.
+    pub(super) fn captured(&self) -> bool {
+        self.captured
+    }
+
+    /// One poll: the window's focus, Esc held, a click in the window.
+    pub(super) fn step(&mut self, focused: bool, esc: bool, click: bool) -> Step {
+        if !focused {
+            let step = self.let_go();
+            // A window that had the focus and lost it waits for a click; one
+            // that never had it takes the pointer as it comes.
+            self.waiting |= self.focused;
+            self.focused = false;
+            return step;
+        }
+        self.focused = true;
+        if esc {
+            self.waiting = true;
+            return self.let_go();
+        }
+        if !self.captured && self.waiting && click {
+            self.waiting = false;
+            return self.take();
+        }
+        if !self.captured && !self.waiting {
+            return self.take();
+        }
+        Step::Nothing
+    }
+
+    fn take(&mut self) -> Step {
+        if self.captured {
+            return Step::Nothing;
+        }
+        self.captured = true;
+        Step::Take
+    }
+
+    fn let_go(&mut self) -> Step {
+        if !self.captured {
+            return Step::Nothing;
+        }
+        self.captured = false;
+        Step::LetGo
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,6 +261,48 @@ mod tests {
         assert_eq!(stick(1.0, 0.0, 1.0, 0.0), (1.0 / FULL, 0.0));
     }
 
+    /// The pointer is taken when the window gets the focus, and kept.
+    #[test]
+    fn the_pointer_is_taken_when_the_window_gets_the_focus() {
+        let mut pointer = Pointer::default();
+        assert!(!pointer.captured());
+        assert_eq!(pointer.step(true, false, false), Step::Take);
+        assert!(pointer.captured());
+        assert_eq!(pointer.step(true, false, false), Step::Nothing);
+        assert!(pointer.captured());
+    }
+
+    /// Esc frees it for the pause menu's pointer, and the click that takes it
+    /// back is the one the caller swallows.
+    #[test]
+    fn esc_frees_the_pointer_until_a_click_takes_it_back() {
+        let mut pointer = Pointer::default();
+        assert_eq!(pointer.step(true, false, false), Step::Take);
+        assert_eq!(pointer.step(true, true, false), Step::LetGo);
+        assert!(!pointer.captured());
+        // Esc held: nothing more.
+        assert_eq!(pointer.step(true, true, false), Step::Nothing);
+        assert_eq!(pointer.step(true, false, false), Step::Nothing);
+        // Only a click brings it back.
+        assert_eq!(pointer.step(true, false, true), Step::Take);
+        assert!(pointer.captured());
+    }
+
+    /// Losing the window's focus frees it; coming back alone does not take it
+    /// back, so Cmd-Tab leaves the pointer free until a click.
+    #[test]
+    fn losing_the_focus_frees_the_pointer_until_a_click_takes_it_back() {
+        let mut pointer = Pointer::default();
+        assert_eq!(pointer.step(true, false, false), Step::Take);
+        assert_eq!(pointer.step(false, false, false), Step::LetGo);
+        assert_eq!(pointer.step(true, false, false), Step::Nothing);
+        assert_eq!(pointer.step(true, false, true), Step::Take);
+        // A window that never had the focus takes it as it comes.
+        let mut fresh = Pointer::default();
+        assert_eq!(fresh.step(false, false, false), Step::Nothing);
+        assert_eq!(fresh.step(true, false, false), Step::Take);
+    }
+
     /// The accumulator: motion adds up until the title reads it.
     #[test]
     fn the_accumulator_adds_up_and_a_reading_spends_it() {
@@ -164,4 +319,167 @@ mod tests {
         look.add(0.0, -30.0);
         assert_eq!(look.stick(), (0.0, 0.5), "clear leaves nothing behind");
     }
+}
+
+/// Raw input, capture and the cursor: the host calls these from the stand-in
+/// window's procedure (`lifecycle.rs`) and from the poll thread.
+#[cfg(windows)]
+mod host {
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::Once;
+
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::Input::{
+        GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+        RIM_TYPEMOUSE, RegisterRawInputDevices,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        ClipCursor, GetClientRect, GetForegroundWindow, IDC_ARROW, LoadCursorW, SetCursor,
+        SetCursorPos,
+    };
+
+    /// The pointer is hidden and clipped, so `WM_SETCURSOR` keeps it that way.
+    static CAPTURED: AtomicBool = AtomicBool::new(false);
+    /// Raw motion since the last poll, in pixels.
+    static RAW_X: AtomicI32 = AtomicI32::new(0);
+    static RAW_Y: AtomicI32 = AtomicI32::new(0);
+
+    /// The motion since the last call; raw input only arrives while the
+    /// window is in front.
+    pub(super) fn motion() -> (f32, f32) {
+        let dx = RAW_X.swap(0, Ordering::Relaxed);
+        let dy = RAW_Y.swap(0, Ordering::Relaxed);
+        (dx as f32, dy as f32)
+    }
+
+    /// Asks the host for the mouse's raw input, with no target window: only
+    /// the window in front receives it, which is the stand-in.
+    pub(super) fn register() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let mouse = RAWINPUTDEVICE {
+                // Generic desktop, mouse.
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: 0,
+                hwndTarget: std::ptr::null_mut(),
+            };
+            // SAFETY: one device, of its own size.
+            let ok = unsafe {
+                RegisterRawInputDevices(&mouse, 1, size_of::<RAWINPUTDEVICE>() as u32)
+            };
+            if ok == 0 {
+                tracing::warn!(
+                    "mouse: raw input was refused; [input] mouse = 'cursor' reads the pointer instead"
+                );
+            } else {
+                tracing::info!(
+                    "mouse: raw input registered; one line when it first reaches us says whether Wine delivers it, and [input] mouse = 'cursor' is the mode to use if none comes"
+                );
+            }
+        });
+    }
+
+    /// `WM_INPUT`: the mouse's motion, kept for the next poll.
+    pub(super) fn raw_input(lparam: isize) {
+        static SEEN: AtomicBool = AtomicBool::new(false);
+        let mut raw = RAWINPUT::default();
+        let mut size = size_of::<RAWINPUT>() as u32;
+        // SAFETY: room for the whole structure, and the header's size for the
+        // API to interpret it.
+        let got = unsafe {
+            GetRawInputData(
+                lparam as HRAWINPUT,
+                RID_INPUT,
+                (&raw mut raw).cast(),
+                &mut size,
+                size_of::<RAWINPUTHEADER>() as u32,
+            )
+        };
+        if got == 0 || got == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE {
+            return;
+        }
+        if !SEEN.swap(true, Ordering::Relaxed) {
+            tracing::info!("mouse: raw input reaches us (WM_INPUT)");
+        }
+        // SAFETY: `dwType` says the union holds a mouse.
+        let mouse = unsafe { raw.data.mouse };
+        RAW_X.fetch_add(mouse.lLastX, Ordering::Relaxed);
+        RAW_Y.fetch_add(mouse.lLastY, Ordering::Relaxed);
+    }
+
+    /// `WM_SETCURSOR`: while captured the pointer stays hidden; true when it
+    /// is ours to answer.
+    pub(super) fn set_cursor() -> bool {
+        if !CAPTURED.load(Ordering::SeqCst) {
+            return false;
+        }
+        // SAFETY: a plain call; a null cursor hides the pointer, and nothing
+        // counts, so nothing is left unbalanced when it comes back.
+        unsafe { SetCursor(std::ptr::null_mut()) };
+        true
+    }
+
+    /// Hides the pointer, keeps it in the window and puts it in the middle.
+    pub(super) fn take() {
+        register();
+        CAPTURED.store(true, Ordering::SeqCst);
+        let Some(window) = foreground() else {
+            return;
+        };
+        // SAFETY: a window we are in front of, and plain calls on it.
+        unsafe {
+            SetCursor(std::ptr::null_mut());
+            let mut client = RECT::default();
+            if GetClientRect(window, &mut client) == 0 {
+                return;
+            }
+            let mut top_left = POINT {
+                x: client.left,
+                y: client.top,
+            };
+            let mut bottom_right = POINT {
+                x: client.right,
+                y: client.bottom,
+            };
+            if ClientToScreen(window, &mut top_left) == 0
+                || ClientToScreen(window, &mut bottom_right) == 0
+            {
+                return;
+            }
+            let rect = RECT {
+                left: top_left.x,
+                top: top_left.y,
+                right: bottom_right.x,
+                bottom: bottom_right.y,
+            };
+            if ClipCursor(&rect) == 0 {
+                tracing::warn!("mouse: the pointer was not clipped to the window");
+            }
+            SetCursorPos(
+                top_left.x + (bottom_right.x - top_left.x) / 2,
+                top_left.y + (bottom_right.y - top_left.y) / 2,
+            );
+        }
+    }
+
+    /// Frees the pointer and shows it again.
+    pub(super) fn let_go() {
+        CAPTURED.store(false, Ordering::SeqCst);
+        // SAFETY: plain calls; a null clip frees the pointer, and the window's
+        // class cursor (the arrow) is set again since hiding it set no state.
+        unsafe {
+            ClipCursor(std::ptr::null());
+            SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
+        }
+    }
+
+    /// The window in front, if it is one of ours.
+    fn foreground() -> Option<windows_sys::Win32::Foundation::HWND> {
+        // SAFETY: a plain query.
+        let window = unsafe { GetForegroundWindow() };
+        (!window.is_null()).then_some(window)
+    }
+
 }

@@ -312,7 +312,7 @@ mod tests {
     /// everywhere; this one pins what the storage format is.
     #[test]
     fn a_packed_colour_target_is_stored_as_rgba8() {
-        assert!(!shader_writable(BGR5A1_UNORM), "packed 16-bit cannot be shader-written");
+        assert!(!shader_writable(mtl::BGR5A1_UNORM), "packed 16-bit cannot be shader-written");
         assert_eq!(writable_color(86, mtl::BGR5A1_UNORM), mtl::RGBA8_UNORM, "the mask's storage");
         assert!(shader_writable(mtl::RGBA8_UNORM), "the storage a shader writes the mask through");
         // Anything else is its own format.

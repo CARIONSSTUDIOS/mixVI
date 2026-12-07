@@ -203,6 +203,9 @@ pub(crate) struct Segment {
     target_dumps: Vec<probe::TargetDump>,
     /// `VICTORY_TEXTURE_BACK` GPU->CPU texture copy-backs tiled into title memory on completion.
     pub(crate) texbacks: Vec<Arc<crate::texback::MetalBack>>,
+    /// mac (`VICTORY_VISHAIR_PROBE`): the hair's visibility output, downloaded
+    /// once a window and counted on completion (never written back).
+    pub(crate) snapshots: Vec<Arc<crate::texback::Snapshot>>,
     /// Title memory ranges written directly on the GPU (`copy_memory`, `t2b`),
     /// notified to `crate::watch` once the segment finishes.
     gpu_writes: Vec<(usize, usize)>,
@@ -353,6 +356,10 @@ pub(crate) struct Recording {
     heap_spans: [Option<(u64, u64, u64, &'static crate::descriptor::metal::MetalHeap)>; 2],
     /// Reusable scratch buffers for `arguments_into` (avoiding per-draw/dispatch Vec allocs).
     arg_buf: Vec<u8>,
+    /// mac (`VICTORY_VISHAIR_CLEAR`): the texture the hair's visibility pass
+    /// writes through `u10`, as the last `arguments_into` resolved that slot;
+    /// taken by the dispatch that zeroes it once a frame.
+    vis_out: Option<Arc<MetalTexture>>,
     stage_args: Vec<(RenderStage, Vec<u8>, ArgFixes)>,
     colors: Vec<Option<RtvRecord>>,
     depth: Option<RtvRecord>,
@@ -780,6 +787,21 @@ impl Recording {
                     .is_some_and(|d| crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == handle)))
     }
 
+    /// mac (`VICTORY_VISHAIR_PROBE`): the hair's visibility output `t`,
+    /// downloaded once a window into a shared buffer and counted when the GPU
+    /// has run the copy. Nothing is written back: a target's memory holds no
+    /// layout the title reads (`texback`), and this only says what the pass
+    /// left in the texture.
+    fn snapshot_out(&mut self, t: &Arc<MetalTexture>) {
+        if !crate::vishair::want_snapshot() {
+            return;
+        }
+        if let Some(snapshot) = crate::texback::record_snapshot(&mut self.current.stream, t) {
+            self.current.keep.push(t.clone());
+            self.current.snapshots.push(snapshot);
+        }
+    }
+
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
         self.flush_pending_clears();
         self.end_pass();
@@ -973,6 +995,7 @@ impl Recording {
         use crate::metal::stream::ArgFix;
         out.clear();
         arg_fixes.clear();
+        self.vis_out = None;
         let (shader, visibility) = &p.stages[stage];
         let Some(translated) = shader.translated() else { return false };
         // mac: the draw's pixel program (or this stage's when it has none),
@@ -1215,6 +1238,9 @@ impl Recording {
         // and nothing at all with the switch off.
         let hair = crate::hair_probe::on()
             && p.stages.iter().any(|(shader, _)| crate::hair_probe::draws_hair(&shader.hash));
+        // mac (`VICTORY_VISHAIR_CLEAR`, `VICTORY_VISHAIR_PROBE`): whether this
+        // stage is the hair's visibility pass, whose output slot is `u10`.
+        let vis = crate::vishair::counting() && crate::vishair::is_vis(&shader.hash);
         let mut dump_reads: Vec<crate::standin_by_program::DumpRead> = Vec::new();
         // mac: the descriptors this stage reads, as the title's converter
         // listed them (`crate::standin_by_program::read_of`): only a slot one
@@ -1283,6 +1309,18 @@ impl Recording {
                         && let Some((bytes, len)) = strand_bytes(at)
                     {
                         crate::hair_probe::note_strand(u.lower_bound, bytes, len);
+                    }
+                    // mac (`VICTORY_VISHAIR_CLEAR`): the hair's visibility pass
+                    // writes its output through `u10`; the slot's own texture is
+                    // what the switch zeroes before the pass runs, and the title
+                    // memory the probe matches writes against.
+                    if vis
+                        && u.kind == victory_shader::native::ResourceType::Uav
+                        && crate::vishair::is_out(u.lower_bound)
+                        && let Some(out) = twin.tex_at(index)
+                    {
+                        crate::vishair::note_out(out.memory, crate::metal::texture::console_bytes(&out));
+                        self.vis_out = Some(out);
                     }
                     // mac: this draw names this slot, so a stand-in in it is
                     // content missing on screen, not a heap entry no draw
@@ -2619,7 +2657,34 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         if let Some((_, dump)) = &sample_capture {
             r.probe_material_resolve_io(dump, true);
         }
+        // mac (`VICTORY_VISHAIR_CLEAR`): zero the hair's visibility output once a
+        // frame, before this frame's first pass writes it. A `umax` onto bytes a
+        // previous frame left can never write a lower value, so an output nobody
+        // seeded shows what was there instead of what this frame drew.
+        let vis_out = r.vis_out.take();
+        if let Some(t) = &vis_out {
+            crate::vishair::clear_out(&mut r.current.stream, t);
+        }
+        // mac (`VICTORY_VISHAIR_FIX`): the hair's visibility pass runs between two
+        // compute boundaries, so the 64-bit atomics it makes into its output are
+        // complete before anything after it in the command buffer can read them.
+        let alone = crate::vishair::alone(
+            p.stages.first().map_or("-", |(shader, _)| shader.hash.as_str()),
+        );
+        if alone {
+            r.current.stream.compute_boundary();
+        }
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
+        if alone {
+            r.current.stream.compute_boundary();
+            crate::vishair::note_island();
+        }
+        // mac (`VICTORY_VISHAIR_PROBE`): once a window, copy what this dispatch
+        // left in the pass's output into a shared buffer and count it when the
+        // GPU has run the copy - what no run has been able to say about `u10`.
+        if let Some(t) = &vis_out {
+            r.snapshot_out(t);
+        }
         if alternate.is_some() {
             tracing::info!(frame = crate::frame::current(), ?groups, "metal checkerboard lockstep comparison dispatched");
         }
@@ -2990,6 +3055,9 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         r.current.stream.fix_place(0, 1, src, bytes);
         r.current.stream.fix_place(2, 3, dst, bytes);
         r.current.gpu_writes.push((dst as usize, bytes as usize));
+        // mac (`VICTORY_VISHAIR_PROBE`): a buffer copy writes title memory, not
+        // a texture: counted when a live render target's span covers it.
+        crate::vishair::note_write(crate::vishair::Write::Copy, dst as usize, bytes as usize);
         r.probe_watched_ray_buffer_copy(dst, src, bytes);
     });
 }
@@ -3093,7 +3161,29 @@ impl Recording {
                 self.probe_material_resolve_io(dump, true);
             }
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
+            // mac (`VICTORY_VISHAIR_CLEAR`, `VICTORY_VISHAIR_PROBE`): as the
+            // direct dispatch above.
+            let vis_out = self.vis_out.take();
+            if let Some(t) = &vis_out {
+                crate::vishair::clear_out(&mut self.current.stream, t);
+            }
+            // mac (`VICTORY_VISHAIR_FIX`): as the direct dispatch above, for the
+            // hair's visibility pass issued from a record table.
+            let alone = crate::vishair::alone(
+                p.stages.first().map_or("-", |(shader, _)| shader.hash.as_str()),
+            );
+            if alone {
+                self.current.stream.compute_boundary();
+            }
             self.current.stream.indirect(what, at, stride, max, counted, widest);
+            if alone {
+                self.current.stream.compute_boundary();
+                crate::vishair::note_island();
+            }
+            // mac (`VICTORY_VISHAIR_PROBE`): as the direct dispatch above.
+            if let Some(t) = &vis_out {
+                self.snapshot_out(t);
+            }
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
             self.probe_sun_indirect(p, records_va, at, stride, max, count_va.zip(counted));
@@ -3855,11 +3945,22 @@ extern "system" fn clear_unordered_float(
 }
 
 fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, count: u32, rects: *const RECT) {
+    use crate::vishair::Clear;
+    // mac (`VICTORY_VISHAIR_PROBE`): what the title asked to be cleared, and
+    // whether this body carried it out - every `return` below has a name, so a
+    // window can say whether the hair's visibility output (`u10`) was asked for
+    // and dropped, instead of only what reached the GPU (`clruav`).
     // SAFETY: four 32-bit values (null tolerated).
-    let Some(&vals) = (unsafe { values.as_ref() }) else { return };
+    let Some(&vals) = (unsafe { values.as_ref() }) else {
+        crate::vishair::note_clear(Clear::UnknownView);
+        return;
+    };
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
-    let Some(view) = crate::descriptor::view(cpu) else { return };
+    let Some(view) = crate::descriptor::view(cpu) else {
+        crate::vishair::note_clear(Clear::UnknownView);
+        return;
+    };
     let (buf_target, tex_target) = match &*view {
         crate::descriptor::View::Unordered(res, _, desc) => match crate::resource::buffer_bytes(*res as This) {
             Some((at, len)) => (Some((at as u64, len, *desc)), None),
@@ -3881,15 +3982,24 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         if let Some((at, len, desc)) = buf_target {
             let (offset, size) = desc.as_ref().map_or((0, len), |d| crate::descriptor::metal::buffer_range(d, true, len));
             if size == 0 {
+                crate::vishair::note_clear(Clear::EmptyRange);
                 return;
             }
             let va = at.saturating_add(offset);
-            let Some(place) = r.translate_cached(va, size) else { return };
+            let Some(place) = r.translate_cached(va, size) else {
+                crate::vishair::note_clear(Clear::EmptyRange);
+                return;
+            };
             let avail = size.min(place.left as u64);
             if avail == 0 {
+                crate::vishair::note_clear(Clear::EmptyRange);
                 return;
             }
             r.end_pass();
+            // mac (`VICTORY_VISHAIR_PROBE`): a buffer clear writes title memory,
+            // not a texture: counted when a live render target's span covers it.
+            crate::vishair::note_clear(Clear::Memory);
+            crate::vishair::note_write(crate::vishair::Write::Fill, va as usize, avail as usize);
             let channels: u32 = desc.as_ref().map_or(1, |d| {
                 if d[1] != 1 || d[8] & 1 != 0 || d[5] != 0 || d[0] == 0 {
                     1
@@ -3924,12 +4034,18 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             r.current.gpu_writes.push((va as usize, avail as usize));
             return;
         }
-        let Some((resource, desc)) = tex_target else { return };
+        let Some((resource, desc)) = tex_target else {
+            crate::vishair::note_clear(Clear::UnknownView);
+            return;
+        };
         let t = match desc.map(|d| d[0]) {
             Some(dxgi) if dxgi != 0 => crate::metal::texture::texture_as(resource, dxgi),
             _ => crate::metal::texture::texture(resource),
         };
-        let Some(t) = t else { return };
+        let Some(t) = t else {
+            crate::vishair::note_clear(Clear::NoTexture);
+            return;
+        };
         r.flush_clears_for(resource);
         r.end_pass();
         crate::metal::texture::note_unordered(&t);
@@ -3953,8 +4069,14 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         };
         let pc = if dxgi == 0 { 0 } else { crate::resource::pc_format(dxgi) };
         let (dst_tex, view_format, int_kind) = if format::has_depth(t.format) || format::has_stencil(t.format) {
-            let Some(twin) = t.depth_twin() else { return };
-            let Some(pt) = twin.planes.get(plane) else { return };
+            let Some(twin) = t.depth_twin() else {
+                crate::vishair::note_clear(Clear::NoTwin);
+                return;
+            };
+            let Some(pt) = twin.planes.get(plane) else {
+                crate::vishair::note_clear(Clear::NoTwin);
+                return;
+            };
             r.use_depth_twin(&t, crate::metal::texture::TWIN, true);
             let vf = if plane == 1 {
                 format::mtl::R8_UINT
@@ -3966,6 +4088,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             (pt.clone(), vf, Some(false))
         } else {
             if !format::shader_writable(t.format) {
+                crate::vishair::note_clear(Clear::NotWritable);
                 return;
             }
             let req = if pc == 0 { format::mtl::INVALID } else { format::pixel(pc) };
@@ -3999,7 +4122,10 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         };
         let view_slices = if view_kind == crate::metal::texture::kind::TWO { 1 } else { slice_count.min(avail_slices).max(1) };
         let (v_sl, v_cnt) = if is_3d { (0, 1) } else { (first_slice, view_slices) };
-        let Some(v) = dst_tex.view((view_format, view_kind, level, 1, v_sl, v_cnt, 0)) else { return };
+        let Some(v) = dst_tex.view((view_format, view_kind, level, 1, v_sl, v_cnt, 0)) else {
+            crate::vishair::note_clear(Clear::NoView);
+            return;
+        };
         let mip_w = (dst_tex.width >> level).max(1);
         let mip_h = (dst_tex.height >> level).max(1);
         let base = match view_kind {
@@ -4064,6 +4190,11 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
                 }
             }
         }
+        // mac (`VICTORY_VISHAIR_PROBE`): the clear kernel ran on a texture - the
+        // case the hair's visibility output would take - and whether that
+        // texture is the pass's own output.
+        crate::vishair::note_clear(Clear::Texture);
+        crate::vishair::note_clear_out(dst_tex.memory, crate::metal::texture::console_bytes(&dst_tex));
         r.current.keep.push(dst_tex);
         if !Arc::ptr_eq(&t, r.current.keep.last().unwrap()) {
             r.current.keep.push(t);
@@ -4075,6 +4206,9 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
         return;
     }
+    // mac (`VICTORY_VISHAIR_PROBE`): a value write into title memory, counted
+    // when a live render target's span covers it.
+    crate::vishair::note_write(crate::vishair::Write::Value, address as usize, bytes);
     with_state(this, |r| r.current.after.push((address, what, bytes)));
 }
 

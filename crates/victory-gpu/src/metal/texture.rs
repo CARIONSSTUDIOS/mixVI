@@ -460,6 +460,27 @@ fn record_target_span(start: usize, size: usize, key: TexKey) {
     }
 }
 
+/// The bytes of title memory `t` covers: `0` for a texture that is not a
+/// target (its console size is only known for those).
+pub(crate) fn console_bytes(t: &MetalTexture) -> usize {
+    t.console_size
+}
+
+/// mac (`VICTORY_VISHAIR_PROBE`): the first live render target's span that
+/// `[memory, memory + len)` overlaps, if one does. A render target is a private
+/// texture here, so a write into title memory a target's span covers is a write
+/// the target's texture never sees ([`crate::vishair::note_write`]).
+pub(crate) fn target_span_overlapping(memory: usize, len: usize) -> Option<(usize, usize)> {
+    if memory == 0 || len == 0 {
+        return None;
+    }
+    let spans = TARGET_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    spans
+        .iter()
+        .find(|&&(s, e, _)| crate::alias_blame::overlaps(memory, len, (s, e)))
+        .map(|&(s, e, _)| (s, e))
+}
+
 fn remove_target_span(key: TexKey) {
     let mut spans = TARGET_SPANS.lock().unwrap_or_else(|e| e.into_inner());
     spans.retain(|&(_, _, k)| k != key);

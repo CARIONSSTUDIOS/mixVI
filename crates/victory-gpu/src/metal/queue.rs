@@ -499,12 +499,21 @@ fn finish_payment(ordered: bool) {
 
 fn pay(owed: Owed) {
     let mut texbacks = Vec::new();
+    let mut snapshots = Vec::new();
     for seg in &owed.segments {
         seg.finish_downloads();
         texbacks.extend_from_slice(&seg.texbacks);
+        snapshots.extend(seg.snapshots.iter().cloned());
     }
     if !texbacks.is_empty() {
         crate::texback::land_all_metal(&texbacks);
+    }
+    // mac (`VICTORY_VISHAIR_PROBE`): the hair's visibility output as the GPU
+    // left it, counted here and nowhere else - the one measurement that says
+    // whether a pass wrote what its reader should see.
+    for snapshot in &snapshots {
+        let (nonzero, texels, mean) = snapshot.count();
+        crate::vishair::note_snapshot(nonzero, texels, mean);
     }
     for (address, what, bytes) in owed.writes {
         what.write(address as *mut u8, bytes);

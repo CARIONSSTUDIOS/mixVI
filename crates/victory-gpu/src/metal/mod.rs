@@ -1097,6 +1097,13 @@ impl Metal {
                     "metal kept stale by program"
                 );
             }
+            // mac: whether the character's strand hair was drawn this window and
+            // what its strand buffers held (`VICTORY_HAIR_PROBE`): one run then
+            // says whether buzzed hair is a draw that did not happen, strand
+            // bytes that were not there, or neither.
+            if crate::hair_probe::on() {
+                crate::hair_probe::report(frame);
+            }
             p.report_gaps(frame);
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
         }

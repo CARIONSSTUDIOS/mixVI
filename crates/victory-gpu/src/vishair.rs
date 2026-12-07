@@ -824,6 +824,11 @@ pub(crate) struct RasterState {
     pub(crate) fill: u64,
     pub(crate) bias: [f32; 3],
     pub(crate) clip: u64,
+    /// Whether the title's rasterizer state asked for conservative
+    /// rasterization, which Metal has not (`crate::conservative`): a ribbon
+    /// thinner than a pixel covers no pixel centre under fill rules, and this
+    /// is the flag that says the console would have covered it anyway.
+    pub(crate) conservative: bool,
 }
 
 /// `a,b` for the targets that are set, `-` for none.
@@ -926,7 +931,7 @@ pub(crate) fn raster_line(s: &RasterState) -> String {
     let mut out = format!(
         "rt={}/{} {}x{} {} writes={writes:#x} blend={blend} samples={} a2c={} depth={depth} \
          depth_att={} quad_mask={mask} vp={vp} sc={sc} cull={} wind={} fill={} \
-         bias={},{},{} clip={}",
+         bias={},{},{} clip={} cons={}",
         formats(&s.made),
         formats(&s.attached),
         s.size.0,
@@ -948,6 +953,7 @@ pub(crate) fn raster_line(s: &RasterState) -> String {
         s.bias[1],
         s.bias[2],
         s.clip,
+        u8::from(s.conservative),
     );
     out.push_str(&match s.record {
         // The record the pixel program dithers every pixel through: `mask` is
@@ -1165,6 +1171,10 @@ pub(crate) fn report(frame: u64) {
     let snapshot = snapshot_line();
     let strand_snapshot = strand_snapshot_line();
     let (raster, raster_draws, raster_states, raster_always) = take_raster();
+    // mac (`VICTORY_CONSERVATIVE_EMULATE`): the window's draws that were encoded
+    // a second time as their triangles' edges, for the pipelines that asked for
+    // conservative rasterization (`crate::conservative`).
+    let cons_emulated = crate::conservative::take_emulated();
     if on() {
         WANT.lock().unwrap_or_else(|e| e.into_inner()).want();
         WANT_STRAND.lock().unwrap_or_else(|e| e.into_inner()).want();
@@ -1189,6 +1199,7 @@ pub(crate) fn report(frame: u64) {
         strand_states = raster_states,
         strand_state = raster,
         strand_depth_always = raster_always,
+        cons_emulated,
         strand_snapshot = strand_snapshot,
         "hair locks held taken in the bitmap buffer, lanes that gave up waiting for one in the \
          window, passes the fix isolated, what the title asked to be cleared and whether the port \
@@ -1328,6 +1339,7 @@ mod tests {
             fill: 0,
             bias: [0.0; 3],
             clip: 0,
+            conservative: false,
         }
     }
 
@@ -1340,6 +1352,17 @@ mod tests {
         assert!(line.contains("samples=1 a2c=0 depth=-"), "{line}");
         assert!(line.contains("quad_mask=-"), "no 0x470: every pixel, {line}");
         assert!(!line.contains("FORMAT-DIFFERS"), "{line}");
+    }
+
+    #[test]
+    fn the_strand_state_says_whether_the_title_asked_for_conservative_raster() {
+        // Off: the draw's rasterizer state asks for nothing the port drops.
+        assert!(raster_line(&state()).contains(" clip=0 cons=0"), "{}", raster_line(&state()));
+        // On: the console would have covered every pixel the ribbon touches,
+        // which is the pass's own state and not the port's.
+        let mut s = state();
+        s.conservative = true;
+        assert!(raster_line(&s).contains(" clip=0 cons=1"), "{}", raster_line(&s));
     }
 
     #[test]

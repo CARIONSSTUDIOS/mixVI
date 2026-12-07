@@ -43,6 +43,12 @@ pub(crate) struct Raster {
     pub(crate) fill: u64,
     pub(crate) bias: [f32; 3],
     pub(crate) clip: u64,
+    /// Whether the title's rasterizer state asks for conservative
+    /// rasterization (`D3D12_RASTERIZER_DESC::ConservativeRaster`,
+    /// `crate::conservative`). Metal has no state for it, so this is a fact
+    /// about the draw and not something a pipeline is made with: the switch
+    /// that acts on it is the second pass.
+    pub(crate) conservative: bool,
 }
 
 /// A title pipeline on Metal.
@@ -484,6 +490,9 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
         fill: u64::from(r.FillMode == D3D12_FILL_MODE_WIREFRAME),
         bias: [r.DepthBias as f32, r.SlopeScaledDepthBias, r.DepthBiasClamp],
         clip: u64::from(!r.DepthClipEnable.as_bool()),
+        // mac: the console's own request, read where the port reads the rest of
+        // the rasterizer state and, until now, dropped (`crate::conservative`).
+        conservative: crate::conservative::requested(r.ConservativeRaster.0),
     };
     Ok((t, depth, depth_on || stencil_on, raster))
 }
@@ -776,6 +785,17 @@ impl MetalPipeline {
         };
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
+        // mac: a pipeline the title made with conservative rasterization, which
+        // Metal has not: named once with the programs it runs, so a run says
+        // which passes asked - the strand hair is not the only pass that can
+        // (`crate::conservative`; at most 64 lines, plus one that stops them).
+        if raster.conservative {
+            let vertex = stages
+                .iter()
+                .find(|(_, v)| *v != Visibility::Pixel)
+                .map(|(s, _)| s.hash.as_str());
+            crate::conservative::note_pipeline(vertex, pixel);
+        }
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
             mesh: is_mesh,

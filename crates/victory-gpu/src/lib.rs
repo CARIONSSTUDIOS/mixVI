@@ -262,6 +262,11 @@ mod standin_by_program;
 // buffers it draws from held its data (`VICTORY_HAIR_PROBE`); plain std, so its
 // tests run everywhere.
 mod hair_probe;
+// mac: the conservative rasterization the title's rasterizer state asks for and
+// Metal has not - the field, the line naming each pipeline that asks, and the
+// switch that draws those triangles as their edges too
+// (`VICTORY_CONSERVATIVE_EMULATE`); plain std, so its tests run everywhere.
+mod conservative;
 // mac: the lock words of the emulated 64-bit image atomics read back on the
 // Metal path, and the hair's visibility pass run in an encoder of its own
 // (`VICTORY_VISHAIR_PROBE`, `VICTORY_VISHAIR_FIX`); plain std, so its tests run

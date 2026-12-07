@@ -818,6 +818,38 @@ static void stats_maybe_report_locked(void)
 
 static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void *)object; }
 
+// App Nap: while this process's window is not frontmost - or while macOS
+// decides it has been idle - it throttles the process's timers and its
+// background threads, which stalls the frame the title is presenting from.
+// `beginActivityWithOptions:` suppresses that for this process only, for as
+// long as the returned activity object lives, and leaves the system's idle
+// sleep and other apps alone (from macbox-gdk 3d4f061). Never
+// `NSAppSleepDisabled`, which is process-global and persists.
+//
+// On by default once a presentation window attaches; `VICTORY_NO_APPNAP=0`
+// turns it off, and `=1` also starts it at init, before any window.
+static id<NSObject> app_nap_activity;
+
+static void app_nap_suppress(int from_init)
+{
+    const char *e = getenv("VICTORY_NO_APPNAP");
+    if (e && (strcmp(e, "0") == 0 || strcmp(e, "off") == 0)) return;
+    if (from_init && (!e || !e[0])) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSActivityOptions opts = NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical;
+        app_nap_activity = [[NSProcessInfo processInfo] beginActivityWithOptions:opts
+                                                                         reason:@"VIctory Metal rendering"];
+        if (app_nap_activity) {
+            fprintf(stderr, "victory_metal: App Nap suppressed for this process "
+                    "(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)%s\n",
+                    from_init ? ", from init" : "");
+        } else {
+            fprintf(stderr, "victory_metal: App Nap: the system gave no activity object\n");
+        }
+    });
+}
+
 // GPU memory and residency summary, reported on GPU errors and refused wraps.
 static void say_memory(const char *when)
 {
@@ -1160,6 +1192,9 @@ static NTSTATUS init(void *p)
                 }
             }
             init_cache();
+            // `VICTORY_NO_APPNAP=1`: before any window, for a title that
+            // spends its first seconds loading while macOS counts it idle.
+            app_nap_suppress(1);
         }
         if (!mfx_initialized) { mfx_init(); mfx_initialized = 1; }
         int all_shards_ok = 1;
@@ -1596,6 +1631,9 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                // A window to present to: the frames are worth keeping the
+                // process awake for.
+                app_nap_suppress(0);
                 NSView *view = (__bridge NSView *)metal_view;
                 NSWindow *window = view.window;
                 if (window) {

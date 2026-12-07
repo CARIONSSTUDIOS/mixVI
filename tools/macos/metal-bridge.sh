@@ -559,6 +559,50 @@ static int labels_enabled(void)
     return profile_labels;
 }
 
+// The hazard localizer: a picture that flashes dark and bright at random is a
+// read-before-write between two passes, so these switches ask for the barriers
+// the port otherwise leaves out and see whether the flashes go.
+//
+//   VICTORY_BARRIER_EVERY_DISPATCH=1  every one of them at once, plus a barrier
+//                                     before every dispatch and render pass and
+//                                     serial dispatch instead of concurrent
+//   VICTORY_BARRIER_NO_RO_SKIP=1      the read-only state transition the guest
+//                                     asks for becomes a real barrier
+//                                     (crates/victory-gpu/src/list/metal.rs)
+//   VICTORY_BARRIER_NO_DIRTY_SKIP=1   no barrier is left out for having only
+//                                     state commands since the one before it
+//                                     (the compute_dirty/render_dirty gates
+//                                     here, `Stream::barrier` on the Rust side)
+//   VICTORY_BARRIER_NO_BATCH=1        the indirect clamp batch stops looking
+//                                     past a dispatch for a barrier-free region
+//
+// All off by default: each costs encoder time, and the picture is unchanged
+// unless one of the rules they override is hiding a hazard.
+enum {
+    BARRIER_FORCE_RO = 1,
+    BARRIER_FORCE_DIRTY = 2,
+    BARRIER_FORCE_BATCH = 4,
+    BARRIER_EVERY = 8,
+};
+static int barrier_mode_get(void)
+{
+    static _Atomic int mode = -1;
+    int m = atomic_load(&mode);
+    if (m >= 0) return m;
+    const char *v;
+    m = 0;
+    v = getenv("VICTORY_BARRIER_EVERY_DISPATCH");
+    if (v && strcmp(v, "0") != 0) m |= BARRIER_FORCE_RO | BARRIER_FORCE_DIRTY | BARRIER_FORCE_BATCH | BARRIER_EVERY;
+    v = getenv("VICTORY_BARRIER_NO_RO_SKIP");
+    if (v && strcmp(v, "0") != 0) m |= BARRIER_FORCE_RO;
+    v = getenv("VICTORY_BARRIER_NO_DIRTY_SKIP");
+    if (v && strcmp(v, "0") != 0) m |= BARRIER_FORCE_DIRTY;
+    v = getenv("VICTORY_BARRIER_NO_BATCH");
+    if (v && strcmp(v, "0") != 0) m |= BARRIER_FORCE_BATCH;
+    atomic_store(&mode, m);
+    return m;
+}
+
 // Opt-in GPU time per pipeline (`VICTORY_METAL_PASS_TIMING=1`, or
 // `VICTORY_GPU_PASS_STATS=1` through `init_args::pass_stats`): Instruments
 // cannot attach its Metal layer to this x86_64 Wine process, so the bridge
@@ -4148,11 +4192,29 @@ static NTSTATUS submit(void *p)
         u64 st_icb = 0, st_icc = 0, st_irb = 0, st_irc = 0;
         u64 st_bc = 0, st_br = 0, st_amb = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0;
         u64 pass_w = 0, pass_h = 0;
+        // The hazard localizer: which barrier-skip rules this run overrides.
+        const int bmode = barrier_mode_get();
+        static _Atomic int barrier_said;
+        if (bmode && !atomic_exchange(&barrier_said, 1)) {
+            fprintf(stderr,
+                    "victory_metal: barrier localizer: every_dispatch=%d no_ro_skip=%d no_dirty_skip=%d "
+                    "no_batch=%d (every barrier the port leaves out is encoded)\n",
+                    (bmode & BARRIER_EVERY) != 0, (bmode & BARRIER_FORCE_RO) != 0,
+                    (bmode & BARRIER_FORCE_DIRTY) != 0, (bmode & BARRIER_FORCE_BATCH) != 0);
+        }
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+// The localizer's barriers (`VICTORY_BARRIER_*`, `barrier_mode_get`): every
+// scope the encoder can order. A compute encoder has no render targets to
+// order, and a render pass's do not move without `MTLBarrierScopeRenderTargets`.
+#define BARRIER_ALL_COMPUTE [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]
+#define BARRIER_ALL_RENDER [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets afterStages:ALL_RENDER beforeStages:ALL_RENDER]
+// Whether a barrier is owed before the work that follows: something ran since
+// the last one, or `VICTORY_BARRIER_NO_DIRTY_SKIP` says to run anyway.
+#define BARRIER_OWED(dirty) ((dirty) || (bmode & BARRIER_FORCE_DIRTY))
 // A sampled encoder opened, and a draw or dispatch it runs: the program that
 // runs first in an encoder would otherwise take the whole encoder's GPU time
 // (`pt_collect` splits it by these).
@@ -4173,14 +4235,14 @@ static NTSTATUS submit(void *p)
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
             if (pt_buf && pt_n < PT_ENCODERS) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
-                cpd.dispatchType = serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
+                cpd.dispatchType = (serial_compute || (bmode & BARRIER_EVERY)) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
                 cpd.sampleBufferAttachments[0].sampleBuffer = pt_buf; \
                 cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * pt_n; \
                 cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * pt_n + 1; \
                 compute = [commands computeCommandEncoderWithDescriptor:cpd]; \
                 PT_START(); \
             } else \
-            compute = [commands computeCommandEncoderWithDispatchType:serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
+            compute = [commands computeCommandEncoderWithDispatchType:(serial_compute || (bmode & BARRIER_EVERY)) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             if (labels_enabled()) compute.label = [NSString stringWithFormat:@"c%llu", first_pipeline(stream, at, stream_words, 0)]; \
             [compute waitForFence:fence]; st_cenc++; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
@@ -4307,8 +4369,10 @@ static NTSTATUS submit(void *p)
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                 if (!clamped_at[sk] && w[si + 5] && w[si + 2]) n_jobs++;
                                 sk++;
-                            } else if (skind == K_DISPATCH && sl == 12) {
-                                // Barrier-free compute dispatch: safe to look past.
+                            } else if (skind == K_DISPATCH && sl == 12 && !(bmode & BARRIER_FORCE_BATCH)) {
+                                // Barrier-free compute dispatch: safe to look past
+                                // (`VICTORY_BARRIER_NO_BATCH` ends the region here,
+                                // and the next indirect starts its own batch).
                             } else {
                                 break;
                             }
@@ -4344,17 +4408,18 @@ static NTSTATUS submit(void *p)
                                         clamped_at[sk] = out_off;
                                     }
                                     sk++;
-                                } else if (skind == K_DISPATCH && sl == 12) {
+                                } else if (skind == K_DISPATCH && sl == 12 && !(bmode & BARRIER_FORCE_BATCH)) {
                                     // Barrier-free compute dispatch: keep scanning.
                                 } else {
                                     break;
                                 }
                                 si += sl;
                             }
-                            if (compute_dirty) {
+                            if (BARRIER_OWED(compute_dirty)) {
                                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                                 compute_dirty = 0;
                             }
+                            if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
                             dispatch_clamp_batch(compute, scratch, jobs_off, ji);
                             st_icb++;
                             if (clamp_no_restart) {
@@ -4391,6 +4456,7 @@ static NTSTATUS submit(void *p)
                         cur_ctlab = 0;
                     }
                     PT_NOTE(o[8], records);
+                    if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
                     for (u64 r = 0; r < records; r++)
                         [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:off + 20 * r
                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
@@ -4460,6 +4526,10 @@ static NTSTATUS submit(void *p)
                     cur_ctlab = 0;
                 }
                 PT_NOTE(o[0], 1);
+                // `VICTORY_BARRIER_EVERY_DISPATCH`: order everything this
+                // dispatch reads against everything the one before it wrote,
+                // whatever the guest did or did not ask for.
+                if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
                 st_disp++;
@@ -4474,15 +4544,16 @@ static NTSTATUS submit(void *p)
                 // Inside a compute encoder or a render pass, a memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
                 // already synchronized via `waitForFence:`).
-                if (compute && compute_dirty) {
+                // `VICTORY_BARRIER_NO_DIRTY_SKIP` encodes it anyway: a rule that
+                // is wrong about what counts as work would otherwise lose the
+                // guest's barrier silently.
+                if (compute && BARRIER_OWED(compute_dirty)) {
                     [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                     st_bc++;
                     compute_dirty = 0;
                 }
-                if (render && render_dirty) {
-                    [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
-                                       afterStages:ALL_RENDER
-                                      beforeStages:ALL_RENDER];
+                if (render && (BARRIER_OWED(render_dirty) || (bmode & BARRIER_EVERY))) {
+                    BARRIER_ALL_RENDER;
                     st_br++;
                     render_dirty = 0;
                 }
@@ -4514,6 +4585,10 @@ static NTSTATUS submit(void *p)
                 break;
             case K_PASS: {
                 if (len != 53) { ok = 0; break; }
+                // `VICTORY_BARRIER_EVERY_DISPATCH`: a pass boundary is an order
+                // between every pass before it and this one, nestled in the
+                // fence the encoder ends with.
+                if ((bmode & BARRIER_EVERY) && render) { BARRIER_ALL_RENDER; }
                 END_BLIT
                 END_RENDER
                 // The pass's indirect draws, clamped in one batched compute dispatch before it starts.
@@ -4560,10 +4635,11 @@ static NTSTATUS submit(void *p)
                             i += l;
                         }
                         COMPUTE
-                        if (compute_dirty) {
+                        if (BARRIER_OWED(compute_dirty)) {
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                             compute_dirty = 0;
                         }
+                        if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
                         dispatch_clamp_batch(compute, scratch, jobs_off, ji);
                         st_irb++;
                         RESET_COMPUTE_CACHE();
@@ -4752,6 +4828,7 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_END_PASS:
+                if ((bmode & BARRIER_EVERY) && render) { BARRIER_ALL_RENDER; }
                 END_RENDER
                 break;
             case K_RENDER_PIPELINE:
@@ -4983,7 +5060,7 @@ static NTSTATUS submit(void *p)
                     __unsafe_unretained id<MTLComputePipelineState> sp = sync_depth_pipeline(pidx);
                     if (!sp) break;
                     COMPUTE
-                    if (compute_dirty) {
+                    if (BARRIER_OWED(compute_dirty)) {
                         // Compute may have written buffers as well as textures, so
                         // a texture-only barrier cannot clear the dirty flag.
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
@@ -5067,7 +5144,7 @@ static NTSTATUS submit(void *p)
                             next_at += 6;
                         }
                         COMPUTE
-                        if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        if (BARRIER_OWED(compute_dirty)) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         [compute setComputePipelineState:sp];
                         RESET_COMPUTE_CACHE();
                         for (int j = 0; j < nb; j++) {
@@ -5166,7 +5243,7 @@ static NTSTATUS submit(void *p)
                     {8, 4, 1}, {256, 1, 1}, {8, 4, 1}, {8, 4, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}
                 };
                 COMPUTE
-                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                if (BARRIER_OWED(compute_dirty)) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 [compute setComputePipelineState:ap];
                 RESET_COMPUTE_CACHE();
                 [compute setBuffer:ambient_cells offset:0 atIndex:0];
@@ -5201,7 +5278,7 @@ static NTSTATUS submit(void *p)
                 if (mode == 0) {
                     if (!ca.w) break;
                     COMPUTE
-                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    if (BARRIER_OWED(compute_dirty)) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                     [compute setComputePipelineState:cp];
                     RESET_COMPUTE_CACHE();
                     [compute setBuffer:OBJ(o[1]) offset:o[2] atIndex:0];
@@ -5216,7 +5293,7 @@ static NTSTATUS submit(void *p)
                     if (!ca.w || !ca.h) break;
                     u64 z = (mode >= 4) ? (ca.slices ? ca.slices : 1) : 1;
                     COMPUTE
-                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    if (BARRIER_OWED(compute_dirty)) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                     [compute setComputePipelineState:cp];
                     RESET_COMPUTE_CACHE();
                     [compute setTexture:OBJ(o[1]) atIndex:0];

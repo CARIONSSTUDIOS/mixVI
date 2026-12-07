@@ -274,7 +274,10 @@ impl Stream {
         // not encoded. The bridge already skips such a barrier when the
         // compute encoder has run nothing since the last one; this keeps the
         // word, its operand and the walk over it out of the stream too.
-        if !self.writes_since && crate::tiny_dispatch::on() {
+        // `VICTORY_BARRIER_NO_DIRTY_SKIP` keeps the word regardless: the test
+        // above is a claim about which commands write, and a wrong one loses
+        // the guest's barrier silently.
+        if !self.writes_since && crate::tiny_dispatch::on() && !crate::barrier_all::no_dirty_skip() {
             crate::tiny_dispatch::note_barrier_skipped();
             return;
         }

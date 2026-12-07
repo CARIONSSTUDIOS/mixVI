@@ -297,6 +297,8 @@ mod halves_ballot_tests;
 #[cfg(test)]
 mod lane_pairs_tests;
 #[cfg(test)]
+mod paired_tests;
+#[cfg(test)]
 mod halves_local_tests;
 #[cfg(test)]
 mod halves_order_tests;

@@ -1030,6 +1030,16 @@ impl MetalHeap {
             return;
         }
         let inline_fast = sync_fast_on();
+        // mac: a strict bind (a program `VICTORY_KEEP_STALE_STRICT` names) is
+        // answered on the thread that made it (`crate::keep_stale::strict_now`
+        // is that thread's), and the split below runs its buckets on rayon's
+        // threads, which would not see it: such a bind takes the serial path,
+        // the same writes in the same order. One bind never holds the 256 slots
+        // the split asks for, so this costs a check.
+        if crate::keep_stale::strict_now() {
+            self.sync_changed_serial(changed, create, inline_fast);
+            return;
+        }
         if changed.len() >= 256 && self.sync_changed_split(changed, create, inline_fast) {
             return;
         }
@@ -1417,7 +1427,11 @@ impl MetalHeap {
             // `VICTORY_GHOST_FIX` narrows that case for every slot, and
             // `VICTORY_KEEP_STALE_STRICT` for the programs it names (the binds
             // under way, `crate::keep_stale::strict_now`).
-            let foreign = crate::keep_stale::foreign(ghost_fix(), meta.deferred_memory, shows);
+            let foreign = crate::keep_stale::foreign(
+                ghost_fix() || crate::keep_stale::strict_now(),
+                meta.deferred_memory,
+                shows,
+            );
             let keeps = self.depth_bits[idx_u >> 6].load(Ordering::Relaxed) & bit == 0
                 && self.texback_bits[idx_u >> 6].load(Ordering::Relaxed) & bit == 0
                 && crate::keep_stale::keeps_last_picture(

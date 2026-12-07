@@ -984,6 +984,11 @@ impl Recording {
             .rev()
             .find(|(_, v)| *v == Visibility::Pixel)
             .map_or(shader, |(s, _)| s);
+        // mac: the program whose binds `VICTORY_KEEP_STALE_STRICT` names, so
+        // that a slot it reads takes the stand-in rather than another
+        // texture's picture (`crate::keep_stale::strict_now`), held while this
+        // stage's slots are made and written below.
+        let _strict = crate::keep_stale::strict_scope(&named.hash);
         if compute {
             self.name_screen_probe_trees(p);
         }

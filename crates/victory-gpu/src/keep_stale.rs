@@ -22,12 +22,32 @@
 //!
 //! Both rules below are the whole of it; the heap supplies the facts.
 //!
+//! `VICTORY_KEEP_STALE_STRICT=<list>` (unset or empty: the rule above,
+//! unchanged) drops the rebound case for the programs the list names: a
+//! container name, as `crate::ray_skip` knows its own programs, matched
+//! against the bytes the title's shader container holds. `1` is the default
+//! list ([`DEFAULT_STRICT`]: the screen probes' chain, the ray-traced shadows,
+//! the reflection hits and the light mixer), a comma list names others. Those
+//! programs read what a slot holds as light — a probe's radiance, a hit's
+//! colour — so another texture's picture is what a temporal resolve then keeps
+//! as its history, and the ghost trails of the corridor and the black clouds of
+//! the common room are what it looks like (`neon-review-rayparts`,
+//! `probes/report.md` §4: the activation's own translation is exact, so what it
+//! reads is all that is left). The slot takes the 1x1 stand-in instead, which
+//! is what D3D12's null view reads as zeros; the make the draw's own recording
+//! asks for still runs before the draw, so the picture is used where it can be
+//! made.
+//!
 //! `VICTORY_STANDIN_BY_PROGRAM=1` also counts, per program, the reads that
 //! named a slot holding a kept picture, split into `same` (the picture is of
 //! the memory the slot's record now names, which is the case keep-stale was
 //! written for) and `other` (a different texture's): [`Tally`], printed by
 //! [`by_program_line`] on its own line. One run then says whether a program
 //! reads another texture's picture at all.
+
+// Used by `crate::descriptor::metal` and `crate::list::metal`, which are only
+// built for Windows.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 /// Whether a heap slot may keep the picture it showed while the view it now
 /// names is not made yet.
@@ -39,7 +59,8 @@
 ///   one this view wants. Equal means the same Metal texture type and format
 ///   kind, which a typed access must find or the GPU faults.
 /// - `foreign`: the picture is another console memory's than the one the view
-///   now names, and `VICTORY_GHOST_FIX` asks for the narrowing.
+///   now names, and `VICTORY_GHOST_FIX` (or `VICTORY_KEEP_STALE_STRICT` for
+///   this bind, [`strict_now`]) asks for the narrowing.
 pub(crate) fn keeps_last_picture(
     had_tex: bool,
     shows_a_texture: bool,
@@ -61,7 +82,8 @@ pub(crate) fn other_texture(names: usize, shows: Option<usize>) -> bool {
 }
 
 /// Whether the picture is dropped rather than kept ([`keeps_last_picture`]'s
-/// `foreign`): `narrows` is `VICTORY_GHOST_FIX`.
+/// `foreign`): `VICTORY_GHOST_FIX` for every slot, or `VICTORY_KEEP_STALE_STRICT`
+/// for the programs it names, while their binds are under [`strict_scope`].
 pub(crate) fn foreign(narrows: bool, names: usize, shows: Option<usize>) -> bool {
     narrows && other_texture(names, shows)
 }
@@ -70,6 +92,132 @@ pub(crate) fn foreign(narrows: bool, names: usize, shows: Option<usize>) -> bool
 pub(crate) fn ghost_fix() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_GHOST_FIX"))
+}
+
+/// The programs `VICTORY_KEEP_STALE_STRICT=1` names, by a part of the name
+/// their shader container holds (`crate::ray_skip`'s own list, and the light
+/// mixer the probes' light ends in): the probe chain's whole, the shadow rays,
+/// and every `CS_Raytracing*` dispatch.
+pub(crate) const DEFAULT_STRICT: [&str; 5] = [
+    "CS_ScreenProbes_",
+    "CS_RaytraceShadows",
+    "CS_TraceShadowRays",
+    "CS_Raytracing",
+    "CS_LightMixer",
+];
+
+/// What `value` of `VICTORY_KEEP_STALE_STRICT` names: `None` when no slot is
+/// narrowed (unset, empty, `0`, `off`), [`DEFAULT_STRICT`] for `1`, `on` or
+/// `all`, else the names it lists (comma separated).
+fn strict_value(value: Option<&str>) -> Option<Vec<String>> {
+    let value = value.map(str::trim).unwrap_or_default();
+    if value.is_empty() || value == "0" || value.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    if matches!(value.to_ascii_lowercase().as_str(), "1" | "on" | "all") {
+        return Some(DEFAULT_STRICT.iter().map(|name| name.to_string()).collect());
+    }
+    let names: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    (!names.is_empty()).then_some(names)
+}
+
+/// The names `VICTORY_KEEP_STALE_STRICT` holds, read once; `None` while it
+/// names none (the default, where nothing below does anything).
+pub(crate) fn strict_list() -> Option<&'static [String]> {
+    static NAMES: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            let value = std::env::var("VICTORY_KEEP_STALE_STRICT").ok();
+            let names = strict_value(value.as_deref());
+            if let Some(names) = &names {
+                tracing::info!(
+                    names = ?names,
+                    "VICTORY_KEEP_STALE_STRICT: these programs read a slot's stand-in rather than a \
+                     picture its record does not name (D3D12's null view); every other program keeps \
+                     the picture the slot showed"
+                );
+            }
+            names
+        })
+        .as_deref()
+}
+
+/// Whether the shader container `container` holds one of `names`: a program is
+/// known by the name in its container, as `crate::ray_skip` knows its own.
+fn matches(names: &[String], container: &[u8]) -> bool {
+    names.iter().any(|name| {
+        let name = name.as_bytes();
+        !name.is_empty() && container.windows(name.len()).any(|bytes| bytes == name)
+    })
+}
+
+/// The programs `VICTORY_KEEP_STALE_STRICT` drops the rebound picture for, by
+/// the hash a run logs.
+static STRICT: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+
+/// The title passed the shader container `container` of `stage` for the first
+/// time, `hash` as logged: remembered when the strict list names a program in
+/// it. Nothing while the list is unset.
+pub(crate) fn note_program(stage: &str, hash: &str, container: &[u8]) {
+    let Some(names) = strict_list() else { return };
+    if stage != "compute" || !matches(names, container) {
+        return;
+    }
+    let mut programs = STRICT.lock().unwrap_or_else(|e| e.into_inner());
+    if programs.get_or_insert_with(std::collections::HashSet::new).insert(hash.to_owned()) {
+        tracing::info!(
+            hash,
+            "VICTORY_KEEP_STALE_STRICT: this program's binds drop a slot's picture where it is \
+             another texture's, rather than keeping it"
+        );
+    }
+}
+
+/// Whether the strict list names the program the title calls `hash`.
+pub(crate) fn strict(hash: &str) -> bool {
+    if strict_list().is_none() {
+        return false;
+    }
+    STRICT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|programs| programs.contains(hash))
+}
+
+std::thread_local! {
+    /// Whether the bind under way is one the strict list names
+    /// ([`strict_scope`]).
+    static STRICT_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the slot writes under way are a bind of a program the strict list
+/// names: the keep rule drops another texture's picture for them.
+pub(crate) fn strict_now() -> bool {
+    STRICT_NOW.with(std::cell::Cell::get)
+}
+
+/// Makes [`strict_now`] answer for the program the title calls `hash` until it
+/// drops, and puts back what it answered before (a stage that returns early
+/// restores it too).
+pub(crate) struct StrictScope(bool);
+
+impl Drop for StrictScope {
+    fn drop(&mut self) {
+        STRICT_NOW.with(|now| now.set(self.0));
+    }
+}
+
+/// The strict answer for `hash`, held while one stage's binds are made
+/// (`list::metal::arguments_into`).
+pub(crate) fn strict_scope(hash: &str) -> StrictScope {
+    let prev = STRICT_NOW.with(|now| now.replace(strict(hash)));
+    StrictScope(prev)
 }
 
 /// Programs [`Tally`] keeps at once, as the stand-in line does: past it a
@@ -256,6 +404,63 @@ mod tests {
         }
     }
 
+    /// The `VICTORY_KEEP_STALE_STRICT` list: unset and `off` name nothing,
+    /// `1` is the default list, and anything else is the names it lists.
+    #[test]
+    fn the_strict_list_names_its_programs() {
+        assert_eq!(strict_value(None), None);
+        assert_eq!(strict_value(Some("")), None);
+        assert_eq!(strict_value(Some("  ")), None);
+        assert_eq!(strict_value(Some("0")), None);
+        assert_eq!(strict_value(Some("OFF")), None);
+        assert_eq!(
+            strict_value(Some("1")),
+            Some(DEFAULT_STRICT.iter().map(|n| n.to_string()).collect::<Vec<_>>())
+        );
+        assert_eq!(strict_value(Some("all")), strict_value(Some("on")));
+        assert_eq!(
+            strict_value(Some(" CS_ScreenProbes_ , CS_LightMixer ")),
+            Some(vec!["CS_ScreenProbes_".to_string(), "CS_LightMixer".to_string()])
+        );
+        assert_eq!(strict_value(Some(" , ")), None, "a list of nothing names nothing");
+    }
+
+    /// A program is known by a part of the name its container holds, as
+    /// `crate::ray_skip` knows its own: the whole probe chain is the default's
+    /// first name, and a program whose name merely starts the same is not.
+    #[test]
+    fn programs_are_known_by_their_container_name() {
+        let names = strict_value(Some("1")).unwrap();
+        let container = |name: &str| {
+            let mut c = vec![0u8; 300];
+            c.extend_from_slice(name.as_bytes());
+            c.extend_from_slice(b"_Wrapped\0\x01\x02");
+            c
+        };
+        for name in [
+            "CS_ScreenProbes_ActivateRays_d60186e6",
+            "CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar_43a82a92",
+            "CS_ScreenProbes_TemporalResolve_ReflectiveCaustics_a911b49c",
+            "CS_RaytraceShadows_Mixed_22f3acbc",
+            "CS_TraceShadowRays_Checkerboard_c568be8a",
+            "CS_RaytracingResolve_a56bfb9c",
+            "CS_LightMixer_1234abcd",
+        ] {
+            assert!(matches(&names, &container(name)), "{name}");
+        }
+        for name in [
+            "CS_RaytraceVBuffer",
+            "CS_RTDistantShadowTrace32_Tiled",
+            "CS_ScreenProbesX",
+            "vs_ScreenProbes_ActivateRays",
+            "CS_LightMix",
+        ] {
+            assert!(!matches(&names, &container(name)), "{name}");
+        }
+        assert!(!matches(&names, b""), "an empty container names nothing");
+        assert!(!matches(&[], &container("CS_ScreenProbes_ActivateRays")), "no names, nothing matches");
+    }
+
     /// The count splits a program's reads by what the kept picture is: the
     /// memory the slot's record names, or another texture's.
     #[test]
@@ -315,6 +520,25 @@ mod tests {
         );
         assert_eq!(format!("{:?}", ByProgram(vec![(0xa, 3, 1)], 7)), "000000000000000a:3/1 dropped:7");
         assert_eq!(format!("{:?}", ByProgram(Vec::new(), 7)), "dropped:7");
+    }
+
+    /// The scope answers for the program it was made for and puts back what
+    /// it answered before, so a stage that returns early narrows nothing.
+    #[test]
+    fn the_strict_scope_answers_for_its_program_and_restores() {
+        STRICT_NOW.with(|now| now.set(false));
+        // The list is unset in a test run, so no program is strict: the scope
+        // narrows nothing and leaves the answer it found.
+        let outer = strict_scope("000000000000000a");
+        assert!(!strict_now());
+        STRICT_NOW.with(|now| now.set(true));
+        {
+            let _inner = strict_scope("000000000000000b");
+            assert!(!strict_now(), "a program the list does not name");
+        }
+        assert!(strict_now(), "the answer before the inner scope");
+        drop(outer);
+        assert!(!strict_now(), "the answer before the outer scope");
     }
 
     /// One run's count is off unless the frame line's by-program switch asks

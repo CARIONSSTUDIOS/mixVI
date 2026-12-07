@@ -113,6 +113,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 // (`crate::ray_skip`; nothing while it is off).
                 #[cfg(windows)]
                 crate::ray_skip::note_program(stage, &full.to_hex()[..16], bytes);
+                // mac: the programs `VICTORY_KEEP_STALE_STRICT` reads a slot's
+                // stand-in for, rather than another texture's picture
+                // (`crate::keep_stale`; nothing while it is unset).
+                #[cfg(windows)]
+                crate::keep_stale::note_program(stage, &full.to_hex()[..16], bytes);
                 // mac: the program `VICTORY_ALPHA_LIGHT` works after
                 // (`crate::alpha_light`; nothing while it is off).
                 #[cfg(windows)]

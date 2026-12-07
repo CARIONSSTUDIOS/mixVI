@@ -28,9 +28,12 @@
 //!   cannot tell which).
 //!
 //! Which passes run is `emit::Options::shader_clean`
-//! (`VICTORY_SHADER_CLEAN=1`, `VICTORY_SHADER_CLEAN_PASSES`), part of the
-//! translation and so of the shader cache's key; off by default, and then
-//! [`Module::optimise`] is never called.
+//! (`VICTORY_SHADER_CLEAN=0`, `VICTORY_SHADER_CLEAN_PASSES`), part of the
+//! translation and so of the shader cache's key. The Mac port asks for every
+//! pass (`victory-gpu`'s `mac_switches::shader_clean`): on this sample they
+//! are 26.7 % of the translation, and they are the same results ([`check`]
+//! over the recorded containers). With the option at 0 [`Module::optimise`]
+//! is never called, which is the translation of the rounds before.
 //!
 //! Mac: ported from notmytempo (ryriiiigh), `emit/bitcode/opt.rs`. Left out
 //! of the port: his `FIRST` bit (a change to his `lower.rs`, not a pass over

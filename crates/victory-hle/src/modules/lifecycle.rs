@@ -33,6 +33,34 @@ static ROUTINES: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// Each constrained-change routine.
 static CONSTRAINED: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 
+/// The stand-in windows on screen, by handle (a static keeps no `HWND`).
+static STAND_INS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn stand_ins() -> MutexGuard<'static, Vec<usize>> {
+    STAND_INS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// macOS port: gives every stand-in the window title `gameinput` composes: the
+/// title's own text and the input layer (`On foot`, `Driving`).
+pub(crate) fn retitle() {
+    let text = crate::modules::gameinput::window_title();
+    for &window in &*stand_ins() {
+        // SAFETY: a stand-in of ours, from any thread; one that has gone just
+        // fails. The title's thread never waits long for the stand-in's.
+        unsafe {
+            wm::SendMessageTimeoutW(
+                window as HWND,
+                wm::WM_SETTEXT,
+                0,
+                text.as_ptr() as isize,
+                wm::SMTO_ABORTIFHUNG,
+                1000,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+}
+
 fn routines() -> MutexGuard<'static, Vec<Registration>> {
     ROUTINES.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -301,12 +329,15 @@ fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, 
         text.push(0);
         (wm::GetClassLongPtrW(title, wm::GCLP_HICON), text)
     };
+    // macOS port: the title's text and the input layer (`gameinput`).
+    crate::modules::gameinput::set_window_text(&text);
+    let shown = crate::modules::gameinput::window_title();
     let (sender, receiver) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("victory-window".into())
         .spawn(move || {
             victory_core::thread_qos::mark(victory_core::thread_qos::Role::Frame);
-            let window = make_stand_in(&text, ex_style, style, (x, y, width, height), icon);
+            let window = make_stand_in(&shown, ex_style, style, (x, y, width, height), icon);
             let _ = sender.send(window as usize);
             if !window.is_null() {
                 pump();
@@ -320,6 +351,7 @@ fn stand_in(title: HWND, ex_style: u32, style: u32, x: i32, y: i32, width: i32, 
         tracing::warn!("no stand-in window; the title's own window is not shown");
         return;
     }
+    stand_ins().push(window as usize);
     // SAFETY: the title's window, on the thread that made it.
     unsafe { wm::SetPropW(title, STAND_IN, window) };
 }
@@ -472,13 +504,28 @@ extern "system" fn stand_in_proc(
         // No window menu from the keyboard (see `window_proc`): here it
         // would stop only this thread, but it takes keys the title wants.
         wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_KEYMENU as usize => return 0,
+        // macOS port: the mouse (`gameinput_mouse.rs`). Raw input arrives on
+        // the window in front, which is this one.
+        wm::WM_INPUT => {
+            crate::modules::gameinput::mouse_input(lparam);
+            // SAFETY: the default handling frees the raw input's buffer.
+            unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+            return 0;
+        }
+        // Captured: the pointer stays hidden, and nothing else is done with
+        // the cursor.
+        wm::WM_SETCURSOR if crate::modules::gameinput::mouse_cursor() => return 1,
         DESTROY_STAND_IN => {
             // SAFETY: our window, on its thread.
             unsafe { wm::DestroyWindow(hwnd) };
             return 0;
         }
         // SAFETY: ends `pump`, the loop of this window's thread.
-        wm::WM_DESTROY => unsafe { wm::PostQuitMessage(0) },
+        wm::WM_DESTROY => {
+            stand_ins().retain(|window| *window != hwnd as usize);
+            // SAFETY: ends `pump`, the loop of this window's thread.
+            unsafe { wm::PostQuitMessage(0) }
+        }
         _ => {}
     }
     // SAFETY: the default handling for our window.
@@ -495,6 +542,24 @@ fn pump() {
             wm::DispatchMessageW(&message);
         }
     }
+}
+
+/// The NUL-terminated wide string the title passes to `WM_SETTEXT`.
+fn read_wide(text: *const u16) -> Vec<u16> {
+    let mut out = Vec::new();
+    if text.is_null() {
+        return out;
+    }
+    for at in 0..4096 {
+        // SAFETY: the title passes a NUL-terminated string; the cap keeps a
+        // bad one from running away.
+        let unit = unsafe { *text.add(at) };
+        if unit == 0 {
+            break;
+        }
+        out.push(unit);
+    }
+    out
 }
 
 /// The stand-in shown for `hwnd`, or null.
@@ -561,18 +626,11 @@ extern "system" fn window_proc(
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         let result = wm::CallWindowProcW(title, hwnd, message, wparam, lparam);
-        // The stand-in shows the title's text. Its thread never waits for
-        // the title's, so this cannot deadlock.
+        // The stand-in shows the title's text and the input layer. Its thread
+        // never waits for the title's, so this cannot deadlock.
         if message == wm::WM_SETTEXT && !window.is_null() {
-            wm::SendMessageTimeoutW(
-                window,
-                wm::WM_SETTEXT,
-                0,
-                lparam,
-                wm::SMTO_ABORTIFHUNG,
-                1000,
-                std::ptr::null_mut(),
-            );
+            crate::modules::gameinput::set_window_text(&read_wide(lparam as *const u16));
+            retitle();
         }
         result
     }

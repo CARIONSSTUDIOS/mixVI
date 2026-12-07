@@ -120,7 +120,46 @@ Run `./setup.sh` from the top of the repository. It checks the Mac, installs the
 
 ## Controls
 
-Pads come from XInput (host slots 0 to 3). While no pad is connected, the keyboard drives one stand-in pad, and only while the game's window has focus (`crates/victory-hle/src/modules/gameinput.rs`, `FALLBACK_BUTTONS` and `fallback`):
+Pads come from XInput (host slots 0 to 3). The keyboard and the mouse drive the same pad the title reads, and only while the game's window has focus (`crates/victory-hle/src/modules/gameinput.rs`, the layout in `gameinput_keys.rs`, the mouse in `gameinput_mouse.rs`). With `[input] layout = 'pc'`, the default in `victory.toml`, the title sees one pad fed by the keyboard, the mouse and any connected controller at once, and these are the keys:
+
+| Key or button | Pad input | On foot |
+|---|---|---|
+| W A S D | left stick | walk, strafe |
+| the mouse | right stick | look, aim |
+| right button | left trigger | aim |
+| left button | right trigger | fire, punch |
+| Shift | A | sprint |
+| Space | X | jump, climb |
+| R | B | reload, melee |
+| F | Y | enter or leave a vehicle, and flips the layer |
+| E | d-pad right | interact |
+| Q | right shoulder | cover |
+| Tab | left shoulder | weapon wheel |
+| Ctrl | left stick click | crouch, stealth |
+| C | right stick click | look behind |
+| V | View | camera |
+| arrows | d-pad | phone, menus |
+| Esc, P | Menu | pause, map (Esc also frees the pointer) |
+| Enter, Backspace | A, B | menus |
+
+In a car only these rows change (`~/MIXVI-runs/kbm/game-controls.md` §3: a car's throttle and brake are the triggers on a GTA-style pad, not the stick):
+
+| Key or button | Pad input | Driving |
+|---|---|---|
+| W / S | right / left trigger | throttle / brake, reverse |
+| A D | left stick left / right | steer |
+| Space | right shoulder | handbrake |
+| Shift, Ctrl | left stick up, down | lean on a bike, pitch in the air |
+| left and right buttons | left shoulder | drive-by aim and fire |
+| E | left stick click | horn |
+| Q / H | d-pad left / right | radio / headlights |
+
+- Nothing in the title says which layer you are in, so `F` flips it on its release and `` ` `` (the key under Esc) flips it without sending anything, to resync after a locked door, a cutscene or being pulled out of a car. The window title says `On foot` or `Driving`, and one log line per flip says `input layer`.
+- The mouse is captured while the game's window has focus: the pointer is hidden and kept in the window, and the motion the title has not read yet turns the right stick, so a still mouse leaves the view still. Esc (the pause menu) and Cmd-Tab free the pointer; a click in the window takes it back and that click does not fire.
+- The device used last decides the prompts (`input prompts belong to this device`, once per change).
+- `[input]` in `victory.toml` moves any row: `"W" = "RightStickUp"`, `"drive.W" = "RightTrigger"`. `mouse_sensitivity` (1.0 is full deflection from 60 px between two reads, and `VICTORY_MOUSE_SENSITIVITY` overrides the file) and `mouse_deadzone` (0.15: lifts a slow move past the title's own stick dead zone) are there too. `mouse = 'cursor'` reads the pointer's distance from the middle of the window instead of raw input, for a Wine that delivers no `WM_INPUT`; the log says `mouse: raw input reaches us` the first time one arrives.
+
+`[input] layout = 'console'` brings back the keys keyboard play had before, row for row, with no mouse and today's two-device enumeration:
 
 | Key | Pad input |
 |---|---|
@@ -146,7 +185,7 @@ Pads come from XInput (host slots 0 to 3). While no pad is connected, the keyboa
 
 Run `./setup.sh` again to add controller support to an older install, then reconnect the controller and restart the game. Setup builds checksum-verified x86_64 SDL2 2.32.10 (controller, joystick and haptic support, without audio, video or rendering) and rebuilds Wine's HID bus. No game files or saves need to change.
 
-Wine's HID bus delegates gamepads to SDL; building it with `--without-sdl` can leave even an Xbox pad invisible to XInput. SDL supplies the controller mappings and macOS GameController support. A controller must first be recognized by macOS. The keyboard stand-in above remains available when no pad is connected.
+Wine's HID bus delegates gamepads to SDL; building it with `--without-sdl` can leave even an Xbox pad invisible to XInput. SDL supplies the controller mappings and macOS GameController support. A controller must first be recognized by macOS. The keyboard and the mouse feed the same pad whether or not one is connected (`[input] layout = 'pc'`), and the `console` layout keeps the stand-in pad for when none is.
 
 This ports [VIctory-macOS #466](https://github.com/pragyaangaur/VIctory-macOS/pull/466), whose author tested buttons, D-pad diagonals, sticks, triggers, rumble and game-menu input with a wired Xbox 360 adapter (045e:028e) on an M1 Max. cgaspart also reports a successful test with a wireless Xbox controller using SDL-enabled Wine. The launcher setting `VICTORY_PAD_RUMBLE=0` disables rumble in play.
 
@@ -390,6 +429,7 @@ None of these changes the default. Each is read from the environment when the ga
 
 | Switch | What it does |
 | --- | --- |
+| `VICTORY_MOUSE_SENSITIVITY=<number>` | The mouse's sensitivity, over `[input] mouse_sensitivity` in `victory.toml` (0.05 to 10; the file's number stays if this is nonsense). 1.0 is full stick deflection from 60 px of motion between two reads of the pad. See "Controls". |
 | `VICTORY_NO_HANG_WATCHDOG=1` | Turns off the title's hang watchdog. Once a second it crashes the title on purpose when a thread's heartbeat is too old or the main thread has not finished a frame for 30 checks, and a world load from slow storage outlasts that (#135). It applies only to the known Series build 1.0.2.1 and only where the original bytes match. |
 | `VICTORY_DSTORAGE_WORKERS=<n>` | Reads with `n` workers (1 to 256) instead of one per core, for storage with a long wait per read such as a network share. |
 | `VICTORY_EVICT_HEAP_UAV=1` | Lets textures viewed for unordered access in shader-visible heaps be given up until a shader writes through a heap, then made again. About 1.5 GB on an 8 GB Mac (#135). |

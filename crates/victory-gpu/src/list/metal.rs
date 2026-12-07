@@ -1256,18 +1256,31 @@ impl Recording {
                     // on sampling black (`slots_stood_in_sampled_stuck`). A
                     // slot whose record has not changed is never mirrored, so
                     // nothing asks for its picture at all: that stand-in is
-                    // the lasting one.
-                    if twin.stands_in(index) {
-                        crate::descriptor::metal::note_sampled_stand_in();
-                        if !twin.needs_mirror(index, at) {
-                            crate::descriptor::metal::note_sampled_after_make();
-                            // Which programs that count is made of, so one
-                            // run can name what it is missing
-                            // (`VICTORY_STANDIN_BY_PROGRAM`), by the draw's
-                            // pixel program: one per draw rather than one per
-                            // stage.
-                            crate::standin_by_program::note(&named.hash);
+                    // the lasting one. A slot whose view is a raw or structured
+                    // buffer holds its stand-in by design — the shader reads
+                    // the data by address — so it is counted apart
+                    // (`buffer_by_design`) rather than as content missing
+                    // (`standin_by_program::stand_in_of`).
+                    match crate::standin_by_program::stand_in_of(
+                        twin.stands_in(index),
+                        twin.buffer_by_design(index),
+                    ) {
+                        crate::standin_by_program::StandInKind::Missing => {
+                            crate::descriptor::metal::note_sampled_stand_in();
+                            if !twin.needs_mirror(index, at) {
+                                crate::descriptor::metal::note_sampled_after_make();
+                                // Which programs that count is made of, so one
+                                // run can name what it is missing
+                                // (`VICTORY_STANDIN_BY_PROGRAM`), by the draw's
+                                // pixel program: one per draw rather than one
+                                // per stage.
+                                crate::standin_by_program::note(&named.hash);
+                            }
                         }
+                        crate::standin_by_program::StandInKind::BufferByDesign => {
+                            crate::descriptor::metal::note_buffer_by_design();
+                        }
+                        crate::standin_by_program::StandInKind::NotAStandIn => {}
                     }
                     // A draw reads this slot now, even where its record has not
                     // changed since it was mirrored: note the copy in use so it
@@ -1343,7 +1356,9 @@ impl Recording {
             if !dirty_heap.is_empty() {
                 twin.sync_indices(&mut dirty_heap, true);
                 for &(idx, _) in &dirty_heap {
-                    if twin.stands_in(idx) {
+                    // A raw or structured buffer's stand-in is by design, and
+                    // was counted as such above (`stand_in_of`).
+                    if twin.stands_in(idx) && !twin.buffer_by_design(idx) {
                         crate::descriptor::metal::note_sampled_after_make();
                     }
                     if let Some(dt) = twin.depth_at(idx) {
@@ -1356,7 +1371,7 @@ impl Recording {
             } else if dirty_len > 0 {
                 twin.sync_indices(&mut dirty_stack[..dirty_len], true);
                 for &(idx, _) in &dirty_stack[..dirty_len] {
-                    if twin.stands_in(idx) {
+                    if twin.stands_in(idx) && !twin.buffer_by_design(idx) {
                         crate::descriptor::metal::note_sampled_after_make();
                     }
                     if let Some(dt) = twin.depth_at(idx) {

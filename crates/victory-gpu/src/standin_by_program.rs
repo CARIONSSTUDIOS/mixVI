@@ -39,6 +39,16 @@
 //! descriptor at all: what it reads cannot be counted against a slot, so it
 //! is counted apart (`unbounded` on the line).
 //!
+//! A slot holding a stand-in is not content missing for every kind of view:
+//! [`crate::descriptor::metal::MetalHeap::stands_in`] is also true of a raw or
+//! structured buffer view, which the host gives a stand-in texture buffer only
+//! so a typed access through it cannot fault, while the shader reads its data
+//! by address (that buffer's reads are `standin=yes` in
+//! `VICTORY_STANDIN_DUMP` and always were). [`stand_in_of`] is the rule that
+//! tells the two apart, and a slot of the by-design kind is counted apart
+//! (`buffer_by_design=` on the frame line) instead of in this tally, so that a
+//! program named here is one drawing with content it has not got.
+//!
 //! `VICTORY_STANDIN_DUMP=<hash>[,<hash>]` prints, for the first draws of a
 //! named program, every descriptor its stages read: the register, the table
 //! word, whether the slot stands in, and what the record is. One run then
@@ -88,6 +98,35 @@ pub(crate) fn read_of(u: &UsedResource) -> Read {
         (_, RootType::Table) => Read::Descriptor { slot: u.slot, word: u.table_offset_dwords },
         (_, RootType::ResourceHeap | RootType::SamplerHeap) => Read::Unbounded { slot: u.slot },
         _ => Read::NotADescriptor,
+    }
+}
+
+/// What a stand-in in a slot a draw named is: the content the frame is
+/// missing, or a stand-in the host gives a slot by design. Read off the slot
+/// ([`crate::descriptor::metal::MetalHeap`]): `stands_in` says it holds a
+/// stand-in at all, `buffer_by_design` that the stand-in is a raw or
+/// structured buffer view's, which is there only so a typed access through the
+/// view cannot fault — the shader reads that data by address, so nothing is
+/// missing for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StandInKind {
+    /// The slot has its content.
+    NotAStandIn,
+    /// A stand-in that is content missing on screen: a texture whose copy was
+    /// not made, or a typed buffer view whose texture buffer could not be made
+    /// (a real miss).
+    Missing,
+    /// A stand-in by design: a raw or structured buffer view's texture buffer
+    /// (`buffer_by_design` on the frame line).
+    BufferByDesign,
+}
+
+/// Which count a slot a draw named goes into.
+pub(crate) fn stand_in_of(stands_in: bool, buffer_by_design: bool) -> StandInKind {
+    match (stands_in, buffer_by_design) {
+        (false, _) => StandInKind::NotAStandIn,
+        (true, true) => StandInKind::BufferByDesign,
+        (true, false) => StandInKind::Missing,
     }
 }
 
@@ -573,6 +612,32 @@ mod tests {
             format!("{:?}", ByProgram(vec![(0xa, 3)], 7, 12)),
             "000000000000000a:3 dropped:7 unbounded:12"
         );
+    }
+
+    #[test]
+    fn asking_for_the_kept_count_names_every_program_the_tally_keeps() {
+        let mut t = Tally::new(KEPT);
+        for program in 0..KEPT as u64 {
+            t.note(program);
+        }
+        let (top, dropped) = t.ranked(KEPT);
+        assert_eq!(top.len(), KEPT, "the line names every program the tally keeps");
+        assert_eq!(dropped, 0);
+    }
+
+    #[test]
+    fn a_stand_in_by_design_is_not_content_missing() {
+        // A slot holding its content is neither kind of stand-in.
+        assert_eq!(stand_in_of(false, false), StandInKind::NotAStandIn);
+        // A texture whose copy was not made, or a typed buffer view whose
+        // texture buffer could not be made: content missing.
+        assert_eq!(stand_in_of(true, false), StandInKind::Missing);
+        // A raw or structured buffer view's stand-in texture buffer, which the
+        // shader never reads as a texture: by design, counted apart.
+        assert_eq!(stand_in_of(true, true), StandInKind::BufferByDesign);
+        // Nothing is by design unless it holds a stand-in at all (a slot whose
+        // view is a buffer keeps the mark across a clear, say).
+        assert_eq!(stand_in_of(false, true), StandInKind::NotAStandIn);
     }
 
     #[test]

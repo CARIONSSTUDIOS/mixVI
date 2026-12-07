@@ -877,10 +877,18 @@ impl Metal {
             // `slots_stood_in` is mostly heap entries no draw reads.
             let (slots_stood_in_sampled, slots_stood_in_sampled_stuck) =
                 crate::descriptor::metal::sampled_stand_in_stats();
+            // mac: and of the slots those draws named, the ones whose stand-in
+            // is by design (a raw or structured buffer view's, whose data the
+            // shader reads by address), which are counted here rather than as
+            // content missing: `slots_stood_in_sampled + buffer_by_design` is
+            // what `slots_stood_in_sampled` counted before this rule.
+            let buffer_by_design = crate::descriptor::metal::buffer_by_design_stats();
             // mac: and which programs named those stuck stand-ins, so a run
             // says what the frame is missing and not only how much
-            // (`VICTORY_STANDIN_BY_PROGRAM`).
-            let stand_in_stuck_by_program = crate::standin_by_program::by_program_line(4);
+            // (`VICTORY_STANDIN_BY_PROGRAM`): every program the tally keeps,
+            // since the ones past the top four are most of the count.
+            let stand_in_stuck_by_program =
+                crate::standin_by_program::by_program_line(crate::standin_by_program::KEPT);
             // mac: and how many draws each program ran this window, so a run
             // says whether a program draws at all (`VICTORY_DRAWS_BY_PROGRAM`).
             let draws_by_program = crate::standin_by_program::draws_line(6);
@@ -1001,6 +1009,7 @@ impl Metal {
                 slots_stood_in_why = ?slots_stood_in_why,
                 slots_stood_in_sampled,
                 slots_stood_in_sampled_stuck,
+                buffer_by_design,
                 make_failed_why = ?make_failed_why,
                 standin_retries = ?standin_retries,
                 targets_forgotten,

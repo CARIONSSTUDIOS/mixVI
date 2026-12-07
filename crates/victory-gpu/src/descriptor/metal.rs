@@ -244,6 +244,11 @@ struct SlotMeta {
     /// Why the slot is left on a stand-in, as a [`StandIn`] (`None`: it is
     /// not), so the frame line can say which reason dominates.
     stand_in: Option<StandIn>,
+    /// True when the slot's view is a raw or structured buffer, which is given
+    /// the stand-in texture buffer by design ([`buffer_view`], [`buffer`]):
+    /// the shader reads its data by address, so a stand-in there is not
+    /// content missing ([`MetalHeap::buffer_by_design`]).
+    buffer_by_design: bool,
     /// Non-zero when this slot views an uncreated GPU target at `memory` that
     /// should wake when that target is created.
     deferred_target_memory: usize,
@@ -284,6 +289,9 @@ pub(crate) struct MetalHeap {
     slot_locks: Box<[Mutex<SlotTextures>]>,
     /// Lock-free bitset mirroring keys in `slot_locks` so non-texture slots skip HashMap lookup.
     tex_bits: Box<[AtomicU64]>,
+    /// The slots whose view is a raw or structured buffer, given a stand-in
+    /// texture buffer by design ([`SlotMeta::buffer_by_design`]).
+    buffer_bits: Box<[AtomicU64]>,
     /// The frame of the last whole scan.
     scanned: AtomicU64,
     /// The frame a heap-direct draw last made every deferred slot
@@ -381,6 +389,7 @@ impl MetalHeap {
             chunk_seen,
             slot_locks: (0..SLOT_LOCKS).map(|_| Mutex::new(HashMap::new())).collect(),
             tex_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            buffer_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             scanned: AtomicU64::new(u64::MAX),
             made_all: AtomicU64::new(u64::MAX),
             retried: AtomicU64::new(u64::MAX),
@@ -617,6 +626,18 @@ impl MetalHeap {
             // SAFETY: inside our entries.
             unsafe { self.entries.add(idx).read() }.view == null
         }
+    }
+
+    /// Whether slot `index` holds its stand-in by design: its view is a raw or
+    /// structured buffer, which is given a stand-in texture buffer only so a
+    /// typed access through it cannot fault, while the shader reads its data
+    /// by address ([`buffer_view`]). A slot that says this is not content
+    /// missing, so the frame line counts it apart from the stand-ins a draw
+    /// samples ([`crate::descriptor::metal::note_buffer_by_design`]).
+    #[inline]
+    pub(crate) fn buffer_by_design(&self, index: u32) -> bool {
+        index < self.count
+            && (self.buffer_bits[index as usize >> 6].load(Ordering::Relaxed) & (1u64 << (index & 63))) != 0
     }
 
     /// Maximum deferred texture slots resolved per frame during speculative
@@ -1156,6 +1177,7 @@ impl MetalHeap {
         }
         self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(0, Ordering::Relaxed);
+        self.buffer_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         // SAFETY: inside our entries.
         unsafe { write_entry(self.entries.add(idx_u), unwritten(self.sampler)) };
         if let Some((_, addresses, _)) = &self.memory {
@@ -1238,6 +1260,10 @@ impl MetalHeap {
         }
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id | uav, Ordering::Relaxed);
+        // This path is for buffers alone (a `View::Constant` and a placed
+        // buffer view that is not typed, which `placed_buf_meta` refuses): the
+        // stand-in texture buffer they take is by design.
+        self.buffer_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = (wrap_id != 0 && !self.chunk_has_wrap(chunk, wrap_id)).then_some((wrap_id, chunk));
         // SAFETY: inside our entries.
@@ -1426,6 +1452,13 @@ impl MetalHeap {
         } else if (self.texback_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).remove(&index);
             self.texback_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+        }
+        // A raw or structured buffer view's stand-in is by design; every other
+        // view's is content the slot has not got (`buffer_by_design`).
+        if meta.buffer_by_design {
+            self.buffer_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
+        } else {
+            self.buffer_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         }
         // SAFETY: inside our entries.
         unsafe { write_entry(self.entries.add(idx_u), entry) };
@@ -2237,6 +2270,27 @@ pub(crate) fn note_sampled_stand_in() {
 /// ([`SAMPLED_AFTER_MAKE`]).
 pub(crate) fn note_sampled_after_make() {
     SAMPLED_AFTER_MAKE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Slot stand-ins a draw named whose stand-in is by design
+/// ([`MetalHeap::buffer_by_design`]): the slot's view is a raw or structured
+/// buffer, whose stand-in texture buffer only keeps a typed access from
+/// faulting while the data is read by address. Left out of the two counts
+/// above and of the by-program tally, and counted here instead, so a frame
+/// line's totals stay checkable against the lines that came before this rule
+/// (`slots_stood_in_sampled + buffer_by_design` is what `slots_stood_in_sampled`
+/// counted, and likewise for `_stuck`).
+static BUFFER_BY_DESIGN: AtomicU64 = AtomicU64::new(0);
+
+/// A draw named a slot whose stand-in is by design ([`BUFFER_BY_DESIGN`]).
+pub(crate) fn note_buffer_by_design() {
+    BUFFER_BY_DESIGN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// How many of the slots the window's draws named held a stand-in that is by
+/// design, since the last call.
+pub(crate) fn buffer_by_design_stats() -> u64 {
+    BUFFER_BY_DESIGN.swap(0, Ordering::Relaxed)
 }
 
 /// `(slots_stood_in_sampled, slots_stood_in_sampled_stuck)` since the last
@@ -3210,6 +3264,9 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
     // A raw or structured view: the console keeps a format in every buffer
     // descriptor, and shaders may issue typed accesses through views described
     // as raw or structured. A stand-in texture buffer prevents a GPU fault.
+    // The shader reads the data by address, so the stand-in is no content
+    // missing ([`MetalHeap::buffer_by_design`]).
+    meta.buffer_by_design = true;
     Entry { view: stand, ..entry }
 }
 
@@ -3631,6 +3688,9 @@ fn cut_waits_on(address: u64, size: u64) -> u64 {
 /// address and size, or null where no wrap holds it.
 fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
     let view = stand_in(0).unwrap_or(0);
+    // A constant buffer is read by address: its stand-in texture buffer is
+    // there for a typed access that cannot fault, not for missing content.
+    meta.buffer_by_design = true;
     match crate::metal::memory::translate(address, size) {
         Some(p) => {
             meta.wrap_id = p.wrap_id;

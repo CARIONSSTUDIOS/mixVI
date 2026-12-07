@@ -16,6 +16,11 @@
 //! libraries recording into title lists. Planned:
 //! `present` (swap chain).
 
+// The frame summary is one `tracing::info!` with a field per count, and its
+// `stringify!` expansion is at the default macro recursion limit: one more
+// field (`buffer_by_design`) needs more than that on the Windows target.
+#![recursion_limit = "256"]
+
 // mac: `VICTORY_AB`, one switch flipped while the game runs; plain std,
 // so its tests run everywhere.
 mod ab;

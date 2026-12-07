@@ -2790,6 +2790,7 @@ fn written_twin(address: u64, desc: &ResourceDesc) -> Option<This> {
             "VICTORY_PLACED_TWIN: a placed view (format, layout, flags, mips) views the title texture written at its memory"
         );
     }
+    crate::alias_blame::note_placed_took_written(address);
     Some(twin)
 }
 

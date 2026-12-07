@@ -417,6 +417,38 @@ fn target_console_size(desc: &ResourceDesc) -> usize {
     crate::resource::texture_layout(desc).map_or(0, |t| t.size as usize)
 }
 
+/// `VICTORY_ALIAS_BLAME`: a copy being made in console memory a live render
+/// target's range covers, counted (`crate::alias_blame`). Off, one read of the
+/// switch and nothing else.
+fn note_copy_over_target(memory: usize, desc: &ResourceDesc) {
+    if !crate::alias_blame::on() {
+        return;
+    }
+    let size = target_console_size(desc);
+    if size == 0 {
+        return;
+    }
+    let spans = TARGET_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(start, end, _)) = spans
+        .iter()
+        .find(|&&(s, e, _)| crate::alias_blame::overlaps(memory, size, (s, e)))
+    {
+        crate::alias_blame::note_copy(memory, size, (start, end));
+    }
+}
+
+/// `VICTORY_ALIAS_BLAME`: a sampled view that resolved to a render target's own
+/// texture at its address (`crate::alias_blame`).
+fn note_view_shows_target(desc: &ResourceDesc, t: &MetalTexture) {
+    let is_target_desc = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0;
+    crate::alias_blame::note_view(
+        crate::alias_blame::shows_a_target(is_target_desc, t.target),
+        t.memory,
+        desc.format,
+        t.format,
+    );
+}
+
 fn record_target_span(start: usize, size: usize, key: TexKey) {
     if start == 0 || size == 0 {
         return;
@@ -437,11 +469,10 @@ fn take_overlapping_target_keys(start: usize, size: usize, exclude: TexKey) -> V
     if start == 0 || size == 0 {
         return Vec::new();
     }
-    let end = start.saturating_add(size);
     let mut spans = TARGET_SPANS.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     spans.retain(|&(s, e, k)| {
-        if k != exclude && s < end && start < e {
+        if k != exclude && crate::alias_blame::overlaps(start, size, (s, e)) {
             out.push(k);
             false
         } else {
@@ -1870,6 +1901,7 @@ pub(crate) fn cached(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalText
         .get(&exact_key)
         .or_else(|| (exact_key != target_key).then(|| m.get(&target_key).filter(|t| t.target)).flatten())?;
     (needed & !t.usage == 0).then(|| {
+        note_view_shows_target(desc, t);
         note_used(t);
         t.clone()
     })
@@ -2402,6 +2434,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             if is_target_desc {
                 t.gpu_written.store(true, Ordering::Relaxed);
             }
+            note_view_shows_target(desc, t);
             note_target_deduped(t, raw_swizzle);
             note_used(t);
             return Some(t.clone());
@@ -2428,6 +2461,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             && let Some(t) = map.get(&target_key).filter(|t| t.target)
             && needed & !t.usage == 0
         {
+            note_view_shows_target(desc, t);
             note_target_deduped(t, raw_swizzle);
             note_used(t);
             return Some(t.clone());
@@ -2437,6 +2471,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
                 if is_target_desc {
                     t.gpu_written.store(true, Ordering::Relaxed);
                 }
+                note_view_shows_target(desc, t);
                 note_target_deduped(t, raw_swizzle);
                 note_used(t);
                 return Some(t.clone());
@@ -2522,6 +2557,9 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             }
             return None;
         };
+        if !is_target_desc {
+            note_copy_over_target(memory, desc);
+        }
         let t = Arc::new(made);
         gputrace::ev(&t, "created", format_args!("by a lookup, view_mip={:?} speculative={spec}", viewedmips::first_for_make().1));
         let inserted_old = map.insert(key, t.clone());

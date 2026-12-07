@@ -919,6 +919,9 @@ impl Metal {
             let mips = texture::mipswap::census();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
+            // mac: which way one surface comes to show another resource's
+            // picture (`VICTORY_ALIAS_BLAME`).
+            crate::alias_blame::log(frames);
             // mac: the indirect light stand-in's passes, when they run here
             // (`VICTORY_AMBIENT=estimate`, or a plain on value under metal).
             crate::ambient_estimate::log(frames);

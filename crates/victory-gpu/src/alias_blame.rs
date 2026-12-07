@@ -1,0 +1,220 @@
+//! mac: `VICTORY_ALIAS_BLAME` (off by default): which way one surface comes to
+//! show another resource's picture, counted and named — defect 16's family (a
+//! sailboat painting and a wall clock showing the outdoor sky).
+//!
+//! The console reuses memory: an address range holds a render target in one
+//! pass and a streamed texture later, with an aliasing barrier between. On
+//! Metal the two are different objects, and three ways exist for the second
+//! resource's view to end up with the first one's picture:
+//!
+//! 1. the keys collided — `metal::texture::TexKey` names an address and a
+//!    shape, not an owner, so a sampled view of the same shape at the same
+//!    address is served the render target's own texture (`texture_of`'s plain
+//!    lookup, its target-key fallback, `cached`), and a placed view of
+//!    automatic layout takes the writer's resource outright
+//!    (`resource::written_twin`, `VICTORY_PLACED_TWIN`);
+//! 2. the copy was never re-checked — an untracked copy is re-checksummed at
+//!    `metal::texture::CHECKS_PER_FRAME` a frame, and `sampled_sum` reads 256
+//!    words of a range that can be 16 MiB;
+//! 3. `VICTORY_METAL_KEEP_STALE` kept the slot's previous picture
+//!    (`crate::keep_stale`, `VICTORY_GHOST_FIX`; already counted as
+//!    `slots_kept_stale`).
+//!
+//! The first two are what this module counts. `views_shown_a_target` climbs if
+//! 1 is on the path, `copies_over_live_target` if 2's precondition is (a copy
+//! made in memory a live render target's range covers), and 3 needs a run with
+//! `VICTORY_GHOST_FIX=1` against one without. Off, nothing here is called but
+//! the switch's own read, and no counter is printed.
+//!
+//! Plain std, so its rules' tests run everywhere.
+
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Sampled views that were served a render target's own Metal texture: the key
+/// collision, from either door.
+static VIEWS_SHOWN_A_TARGET: AtomicU64 = AtomicU64::new(0);
+/// Placed views that took a written title texture's resource
+/// (`resource::written_twin`), the placed door to the same collision.
+static PLACED_TOOK_WRITTEN: AtomicU64 = AtomicU64::new(0);
+/// Copies made in console memory a live render target's range covers: the
+/// aliasing the console does, and the precondition of a copy showing what
+/// another resource left there.
+static COPIES_OVER_LIVE_TARGET: AtomicU64 = AtomicU64::new(0);
+
+/// How many of each are logged in full before only the counts are kept.
+const NAMED: u64 = 16;
+
+/// Whether the `n`th note of a kind (1-based) is logged in full: the first
+/// [`NAMED`] of each, so a run's log names the addresses without filling it.
+fn named(n: u64) -> bool {
+    n <= NAMED
+}
+
+/// Whether `VICTORY_ALIAS_BLAME` is on: `1` only, so that a run says so.
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ALIAS_BLAME"))
+}
+
+/// Whether a view shows a render target's own texture: the view asks for
+/// something that is not a render target, and the texture is one. That is the
+/// collision, whether the lookup found it on the plain key or on the target
+/// key; a render target's own shader-resource view is not one (it names the
+/// same resource and must see what the target holds).
+pub(crate) fn shows_a_target(view_is_a_target: bool, texture_is_a_target: bool) -> bool {
+    !view_is_a_target && texture_is_a_target
+}
+
+/// Whether a console range `start..start + len` overlaps a live render target's
+/// span: half-open, so ranges that only touch do not, as
+/// `metal::texture::take_overlapping_target_keys` reads them.
+pub(crate) fn overlaps(start: usize, len: usize, span: (usize, usize)) -> bool {
+    start != 0 && len != 0 && span.0 < start.saturating_add(len) && start < span.1
+}
+
+/// A sampled view resolved to a render target's texture at `memory`: its own
+/// format, and the Metal format the shown texture is in. A view of the same
+/// resource (a render target read through a shader-resource view, the ordinary
+/// case) names the texture's own format here; the two disagree where the text
+/// memory holds two resources.
+pub(crate) fn note_view(shows_a_target: bool, memory: usize, view_format: u32, shown_format: u64) {
+    if !shows_a_target || !on() {
+        return;
+    }
+    let n = VIEWS_SHOWN_A_TARGET.fetch_add(1, Relaxed) + 1;
+    if named(n) {
+        tracing::info!(
+            memory = format_args!("{memory:#x}"),
+            view_format,
+            shown_format,
+            n,
+            "VICTORY_ALIAS_BLAME: a sampled view shows a render target's own texture at its address"
+        );
+    }
+}
+
+/// A placed view took the resource of the title texture written at `address`
+/// (`resource::written_twin`).
+pub(crate) fn note_placed_took_written(address: u64) {
+    if !on() {
+        return;
+    }
+    let n = PLACED_TOOK_WRITTEN.fetch_add(1, Relaxed) + 1;
+    if named(n) {
+        tracing::info!(
+            memory = format_args!("{address:#x}"),
+            n,
+            "VICTORY_ALIAS_BLAME: a placed view took the title texture written at its memory"
+        );
+    }
+}
+
+/// A copy of `size` bytes is being made at `memory`, inside the console range a
+/// live render target covers.
+pub(crate) fn note_copy(memory: usize, size: usize, span: (usize, usize)) {
+    if !on() {
+        return;
+    }
+    let n = COPIES_OVER_LIVE_TARGET.fetch_add(1, Relaxed) + 1;
+    if named(n) {
+        tracing::info!(
+            memory = format_args!("{memory:#x}"),
+            size,
+            target = format_args!("{:#x}..{:#x}", span.0, span.1),
+            n,
+            "VICTORY_ALIAS_BLAME: a copy is made in memory a live render target covers"
+        );
+    }
+}
+
+/// The window's counts, and the start of a new window.
+pub(crate) fn log(frames: f64) {
+    if !on() {
+        return;
+    }
+    let counts = [
+        &VIEWS_SHOWN_A_TARGET,
+        &PLACED_TOOK_WRITTEN,
+        &COPIES_OVER_LIVE_TARGET,
+    ]
+    .map(|c| c.swap(0, Relaxed));
+    let [views, placed, copies] = counts;
+    tracing::info!(
+        frames = format_args!("{frames:.0}"),
+        views_shown_a_target = views,
+        placed_took_written = placed,
+        copies_over_live_target = copies,
+        "metal alias blame"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The collision: a view that is not a render target's is served one.
+    #[test]
+    fn a_view_of_another_resource_shows_a_target_only_when_it_is_one() {
+        assert!(
+            shows_a_target(false, true),
+            "a sampled view served the target at its address"
+        );
+        assert!(
+            !shows_a_target(true, true),
+            "a render target's own view, which must see its contents"
+        );
+        assert!(
+            !shows_a_target(false, false),
+            "a copy of its own, the ordinary case"
+        );
+        assert!(
+            !shows_a_target(true, false),
+            "a target view served a copy: another fault, not this one"
+        );
+    }
+
+    /// Ranges are half-open: a copy that ends where a target's range starts
+    /// shares no byte with it.
+    #[test]
+    fn ranges_overlap_only_where_they_share_a_byte() {
+        assert!(overlaps(0x1000, 0x1000, (0x1000, 0x2000)), "the same range");
+        assert!(
+            overlaps(0x1800, 0x1000, (0x1000, 0x2000)),
+            "the copy runs off the end"
+        );
+        assert!(
+            overlaps(0x800, 0x1000, (0x1000, 0x2000)),
+            "the copy starts before the target"
+        );
+        assert!(
+            overlaps(0x1200, 0x100, (0x1000, 0x2000)),
+            "the copy inside the target"
+        );
+        assert!(
+            !overlaps(0x2000, 0x1000, (0x1000, 0x2000)),
+            "the copy starts where the target ends"
+        );
+        assert!(
+            !overlaps(0x800, 0x800, (0x1000, 0x2000)),
+            "the copy ends where the target starts"
+        );
+        assert!(!overlaps(0x1000, 0, (0x1000, 0x2000)), "a copy of no bytes");
+        assert!(
+            !overlaps(0, 0x1000, (0x1000, 0x2000)),
+            "a resource at no address"
+        );
+    }
+
+    /// The first `NAMED` notes of a kind are named in full, the rest counted
+    /// only: a run's log carries addresses without being filled by them.
+    #[test]
+    fn the_first_notes_of_a_kind_are_named_and_the_rest_counted() {
+        assert!(named(1), "the first");
+        assert!(named(NAMED), "the last one named");
+        assert!(!named(NAMED + 1), "the first one counted only");
+        assert!(!named(u64::MAX), "and every one after it");
+    }
+}

@@ -62,14 +62,21 @@ impl Lower<'_> {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
         let (ia, ib) = (self.as_int(a), self.as_int(b));
+        // Of two zeros, +0 unless both are -0 (max), -0 unless neither
+        // (min). Both are zeros when the two operands' bits hold nothing but
+        // sign bits, which one shift of their or finds: every other bit is
+        // off exactly when the sign bit drops off the end.
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
-        let magnitude = self.s.m.i32(0x7FFF_FFFF);
-        let either = self.s.m.bin(c, Bin::And, either, magnitude);
+        let one = self.s.m.i32(1);
+        let rest = self.s.m.bin(c, Bin::Shl, either, one);
         let zero = self.s.m.i32(0);
-        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
-        // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
-        let op = if max { Bin::And } else { Bin::Or };
-        let sign = self.s.m.bin(c, op, ia, ib);
+        let zeros = self.s.m.cmp(c, pred::EQ, rest, zero);
+        // The zeros' answer, and for a minimum the tested value itself.
+        let sign = if max {
+            self.s.m.bin(c, Bin::And, ia, ib)
+        } else {
+            either
+        };
         let signed = self.as_float(sign);
         self.s.m.select(c, zeros, signed, r)
     }

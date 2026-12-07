@@ -311,15 +311,15 @@ fn a_minimum_or_maximum_flushes_a_value_once() {
     // Two maxima over the same two adds: the shared operand is flushed once.
     assert_eq!(count(&shared(0x110)) - count(&shared(0x103)), 34, "maxima sharing an operand");
     assert_eq!(count(&apart(0x110)) - count(&apart(0x103)), 40, "maxima apart");
-    // A minimum's zero fix-up is the same three instructions as a maximum's,
-    // and the flush is the same work.
-    assert_eq!(count(&shared(0x10F)) - count(&shared(0x103)), 34, "minima sharing an operand");
-    assert_eq!(count(&apart(0x10F)) - count(&apart(0x103)), 40, "minima apart");
+    // A minimum's zero fix-up reuses the value it tested, one instruction
+    // less than a maximum's.
+    assert_eq!(count(&shared(0x10F)) - count(&shared(0x103)), 32, "minima sharing an operand");
+    assert_eq!(count(&apart(0x10F)) - count(&apart(0x103)), 38, "minima apart");
     // The maximum of three is two maxima: the first one's result is flushed
     // no more (the count is the whole program's).
     assert_eq!(count(&three(0x154)), 67, "max3");
-    assert_eq!(count(&three(0x151)), 67, "min3");
-    assert_eq!(count(&three(0x157)), 98, "med3");
+    assert_eq!(count(&three(0x151)), 65, "min3");
+    assert_eq!(count(&three(0x157)), 95, "med3");
 }
 
 #[test]

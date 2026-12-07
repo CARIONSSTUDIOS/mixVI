@@ -510,6 +510,23 @@ pub fn take_changes(mut latest: Vec<Completed>, most: usize) -> (Vec<Completed>,
     (latest, rest)
 }
 
+/// The handle a releasing texture named, if it named a **loaded** one: the
+/// texture's memory field (`memory`), else its resource object's address
+/// (`address`, 0 when the field already named the handle).
+///
+/// A loaded handle is handed out for one texture placed whole in title memory,
+/// so that texture's `tex_release` is the end of it: either field may hold the
+/// handle (the title keeps the field, and the handle it was placed at is the
+/// resource object's address when the field went back to the title's own
+/// memory), so both are asked, the field first. `loaded` says which handles are
+/// loaded ones: a streamed handle's release is the title's mip drop path, and a
+/// releasing texture never names one of its streamed ranges.
+///
+/// Pure, so the rule has a test without a device.
+pub fn named_loaded_handle(memory: u64, address: u64, loaded: impl Fn(u64) -> bool) -> Option<u64> {
+    [memory, address].into_iter().find(|handle| *handle != 0 && loaded(*handle))
+}
+
 #[cfg(test)]
 mod bursts {
     use super::*;
@@ -735,6 +752,40 @@ mod tests {
         let b = m.hand_out(range(0));
         assert_ne!(a, b, "the slot's generation moved on");
         assert_eq!(m.set_levels(0x1234, 1), Err(Error::Unknown));
+    }
+
+    /// A releasing texture names a loaded handle whatever field holds it, the
+    /// field the title kept first, and names nothing where neither is one: the
+    /// handle that goes with it is the one its memory was placed at.
+    #[test]
+    fn a_releasing_texture_names_the_loaded_handle_it_was_placed_at() {
+        let loaded = |h: u64| h == 7 || h == 9;
+        assert_eq!(named_loaded_handle(7, 0, loaded), Some(7), "the field the title's texture kept");
+        assert_eq!(named_loaded_handle(7, 9, loaded), Some(7), "the field first");
+        assert_eq!(
+            named_loaded_handle(0x1_0000_0000, 9, loaded),
+            Some(9),
+            "the resource object's address, where the field went back to the title's memory"
+        );
+        assert_eq!(named_loaded_handle(0x1_0000_0000, 0x2_0000_0000, loaded), None, "a texture of no loaded handle's");
+        assert_eq!(named_loaded_handle(0, 0, loaded), None, "no memory, no resource object");
+    }
+
+    /// A streamed handle is never one this path names: its release is the
+    /// title's own mip drop, and a texture's release names the handle it was
+    /// placed at, not the streamed ranges that texture never held.
+    #[test]
+    fn a_streamed_handle_is_not_one_a_releasing_texture_takes() {
+        let mut m = Mips::default();
+        let streamed = m.hand_out(range(3));
+        assert!(is_handle(streamed), "it looks like a handle ...");
+        let loaded = |_: u64| false;
+        assert_eq!(named_loaded_handle(streamed, streamed, loaded), None, "... and is not a loaded one");
+        // The loaded set the port keeps is what decides, so a streamed handle
+        // that no loaded handle's set holds is named by nothing.
+        let is_loaded = |h: u64| h == HANDLE | 0x2A;
+        assert_eq!(named_loaded_handle(streamed, 0, is_loaded), None);
+        assert_eq!(named_loaded_handle(HANDLE | 0x2A, 0, is_loaded), Some(HANDLE | 0x2A));
     }
 
     /// `VICTORY_HAIR_FIX=1`: a read made after the change it belongs to has

@@ -214,6 +214,23 @@ fn apply(s: &mut State, events: Vec<Event>) {
     }
 }
 
+/// Whether a loaded texture's handle is released when the title releases the
+/// texture that was placed at it (`VICTORY_LARP_LOADED_RELEASE`, on unless set
+/// to `0`: no loaded handle goes then, the old behaviour, and a handle the
+/// title has finished with keeps its Metal texture and its staging for the run).
+///
+/// A handle of a **loaded** texture is handed out for one texture placed whole
+/// in title memory ([`hand_out_loaded`]), and the title's `tex_release` for
+/// that texture is the end of it: nothing names the handle any more, so nothing
+/// can show its texture. `c8-a` kept every one of them -- 450 at the start,
+/// 35,613 of its 56,261 handles at the end, and the count never fell in nine
+/// minutes while the streamed half rose and fell by thousands -- because
+/// [`field_names`] says which field names the handle and never acted on it.
+pub(crate) fn loaded_release() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on_unless_off("VICTORY_LARP_LOADED_RELEASE"))
+}
+
 /// The handle goes; its texture is retired after the GPU work before it.
 pub(crate) fn release(handle: u64) {
     let old = with(|s| {
@@ -225,6 +242,26 @@ pub(crate) fn release(handle: u64) {
     if let Some(old) = old {
         retire(old, Slots::Leave);
     }
+}
+
+/// The texture the title placed at a loaded handle's memory was released
+/// (`tex_release`): the handle nothing names any more goes with it, and its
+/// Metal texture and its staging with the handle ([`release`]). `memory` is
+/// the field the title's texture kept, `address` its resource object's; what
+/// it returns is the handle the texture named, released or not by the switch.
+///
+/// The handle is counted as named whatever [`loaded_release`] says, so a run
+/// with the switch off still says how often the title finishes with one -- that
+/// is what tells a leak from a resident set.
+pub(crate) fn loaded_texture_released(memory: u64, address: u64) -> Option<u64> {
+    let handle = with(|s| crate::larp_mips::named_loaded_handle(memory, address, |h| s.loaded.contains(&h)))?;
+    LOADED_NAMED.fetch_add(1, Ordering::Relaxed);
+    if !loaded_release() {
+        return Some(handle);
+    }
+    release(handle);
+    LOADED_RELEASED.fetch_add(1, Ordering::Relaxed);
+    Some(handle)
 }
 
 /// What the slots that show a retired texture do.
@@ -327,6 +364,10 @@ static STRIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 static LINGERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Changes uploaded into a handle's own texture, so made nothing (`VICTORY_LARP_MIPS_IN_PLACE`).
 static IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Texture releases that named a loaded handle, and the handles that went with
+/// them ([`loaded_texture_released`]).
+static LOADED_NAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LOADED_RELEASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether a handle's texture is made once at its whole chain and later
 /// changes upload only the levels they bring into it (`VICTORY_LARP_MIPS_IN_PLACE=1`).
@@ -809,6 +850,9 @@ struct Numbers {
     loaded: usize,
     waiting: usize,
     staging_mib: usize,
+    /// Bytes of the textures held for loaded handles: the ones a title's
+    /// texture release takes away ([`loaded_release`]).
+    loaded_texture_mib: usize,
     coarse_handles: usize,
     read_buffers: usize,
 }
@@ -824,6 +868,16 @@ fn numbers(s: &State) -> Option<Numbers> {
     let frames = last.map_or(150.0, |t| (t.elapsed().as_secs_f64() * 30.0).max(1.0));
     *last = Some(std::time::Instant::now());
     let staging_mib: usize = s.handles.values().filter_map(|h| h.staging.as_ref().map(Vec::len)).sum::<usize>() >> 20;
+    // The loaded handles' textures: a resource placed whole in title memory has
+    // one of ours as well, and the title's release of that resource is what may
+    // take it away (`loaded_texture_released`).
+    let loaded_texture_mib: usize = s
+        .handles
+        .iter()
+        .filter(|(handle, _)| s.loaded.contains(handle))
+        .filter_map(|(_, h)| h.shown.as_ref().map(|t| t.footprint_bytes()))
+        .sum::<u64>() as usize
+        >> 20;
     // Handles whose texture holds none of title level 0: the sets a hair card
     // is drawn from. A coarse ask that lands on one of these stays coarse until
     // the title asks for a finer set, so this says whether the state is
@@ -839,6 +893,7 @@ fn numbers(s: &State) -> Option<Numbers> {
         loaded: s.loaded.len(),
         waiting: s.ready.len(),
         staging_mib,
+        loaded_texture_mib,
         coarse_handles,
         read_buffers: s.mips.open_buffers(),
     })
@@ -846,7 +901,7 @@ fn numbers(s: &State) -> Option<Numbers> {
 
 /// A line every 5 s while the port runs, with no lock of ours held.
 fn report(n: Numbers) {
-    let Numbers { frames, handles, loaded, waiting, staging_mib, coarse_handles, read_buffers } = n;
+    let Numbers { frames, handles, loaded, waiting, staging_mib, loaded_texture_mib, coarse_handles, read_buffers } = n;
     // The allocator of streamed memory's line beside it (larp's pager):
     // hand-outs, refusals for the budget or the arena, the title's counter.
     // It takes the pager's state, and the pager takes the memory table's build
@@ -884,6 +939,10 @@ fn report(n: Numbers) {
         slots_stripped = STRIPPED.swap(0, Ordering::Relaxed),
         slots_lingered = LINGERED.swap(0, Ordering::Relaxed),
         texture_mib = super::texture::EXTERNAL_BYTES.load(Ordering::Relaxed) >> 20,
+        loaded_texture_mib,
+        loaded_named = LOADED_NAMED.load(Ordering::Relaxed),
+        loaded_released = LOADED_RELEASED.load(Ordering::Relaxed),
+        loaded_release = u8::from(loaded_release()),
         chain_cap_kib = chain_cap().map_or(-1, |bytes| (bytes >> 10) as i64),
         staging_mib,
         views_shown = VIEWS_SHOWN.swap(0, Ordering::Relaxed),
@@ -1028,6 +1087,14 @@ pub(crate) fn texture(handle: u64) -> Option<Arc<MetalTexture>> {
     with(|s| s.handles.get(&handle).and_then(|h| h.shown.clone()))
 }
 
+/// This file's tests drive the one handle state the process has --- `pending`
+/// is every handle's backlog, not a test's --- so they run one at a time.
+#[cfg(all(test, windows))]
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -1038,6 +1105,7 @@ mod tests {
             println!("SKIPPED a_handles_landed_levels_reach_its_metal_texture_once_its_change_completes: no Metal bridge");
             return;
         };
+        let _one = one_at_a_time();
         // SAFETY: set before the switch is first read; tests here read it alike.
         unsafe { std::env::set_var("VICTORY_LARP_MIPS", "1") };
         let res = crate::resource::test_texture_mips(16, 16, 28, 1, 2);
@@ -1108,7 +1176,7 @@ mod burst {
     /// The 14 words of a 16 x 16 two-level texture description: one
     /// [`hand_out`] knows the console layout of, small enough that 40,000 of
     /// them are a few MiB of staging.
-    fn words() -> [u32; 14] {
+    pub(super) fn words() -> [u32; 14] {
         // dimension TEXTURE_2D, padding, alignment, width 16, height 16,
         // depth_or_array_size 1 and mip_levels 2, format 28, one sample, no
         // quality, console layout 1, no flags, padding.
@@ -1219,5 +1287,48 @@ mod burst {
             // The whole change, not part of it: its levels are all there.
             assert_eq!((t.width, t.height, t.mips), (16, 16, 2), "a handle shows a whole texture");
         }
+    }
+}
+
+/// A loaded texture's handle goes with the texture that was placed at it, and
+/// its Metal texture with the handle ([`loaded_texture_released`]): the bytes
+/// the copy heap held come back and nothing shows the handle again. Needs the
+/// bridge; the rule itself is tested on the host in [`crate::larp_mips`].
+#[cfg(all(test, windows))]
+mod loaded {
+    use super::*;
+
+    #[test]
+    fn a_released_textures_loaded_handle_takes_its_metal_texture_with_it() {
+        let Some(_m) = super::super::metal() else {
+            println!("SKIPPED a_released_textures_loaded_handle_takes_its_metal_texture_with_it: no Metal bridge");
+            return;
+        };
+        let _one = one_at_a_time();
+        // SAFETY: set before the switches are first read; nothing else in this
+        // binary hands a handle out by now.
+        unsafe { std::env::set_var("VICTORY_LARP_MIPS", "1") };
+        let words = super::burst::words();
+        let layout = crate::resource::texture_layout(&desc_of(&words)).expect("a console layout").planes[0].layout.clone();
+        let size = layout.size as usize;
+        // The title's bytes of the texture, whole at its memory at the hand-out.
+        let tiled: Vec<u8> = (0..size).map(|i| (i * 37 % 251) as u8).collect();
+        let handle = hand_out_loaded(words, tiled.as_ptr() as usize, size as u64).expect("a handle");
+        assert!(is_loaded(handle));
+        let mut stream = super::super::Stream::default();
+        let staging = drain(&mut stream, 0);
+        let shown = texture(handle).expect("the loaded handle shows its texture");
+        let bytes = shown.footprint_bytes();
+        assert!(bytes > 0, "a texture of its own");
+        let before = super::super::texture::EXTERNAL_BYTES.load(Ordering::Acquire);
+        // The texture the title placed at the handle is released: the handle
+        // goes with it.
+        assert_eq!(loaded_texture_released(handle, 0), Some(handle));
+        assert!(!is_loaded(handle), "the handle went with its texture");
+        assert!(texture(handle).is_none(), "nothing shows it any more");
+        assert!(super::super::texture::EXTERNAL_BYTES.load(Ordering::Acquire) + bytes <= before, "its bytes went back");
+        // ... and its staging with it, so a CPU read of it finds nothing.
+        assert!(memory_start(handle, 8).is_none());
+        drop(staging);
     }
 }

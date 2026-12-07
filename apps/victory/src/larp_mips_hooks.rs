@@ -1753,7 +1753,8 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
 /// In place of `tex_release(texture)` 0x144FB0460, for every texture: its
 /// resource object and owned memory given up now, the title's lines; and
 /// the layer told that the memory field no longer names a loaded handle
-/// (+0x18 is left as the title leaves it).
+/// (+0x18 is left as the title leaves it), which releases that handle with
+/// the texture ([`layer::loaded_texture_released`]).
 extern "system" fn release(texture: u64) -> u64 {
     let t = at();
     let c = &t.m.calls;
@@ -1762,6 +1763,14 @@ extern "system" fn release(texture: u64) -> u64 {
     // parts block lives through the call.
     unsafe {
         let memory = get::<u64>(tex + 0x18);
+        // The address a loaded handle was placed at, read before the texture's
+        // parts go: its resource object's (`texture_address`), asked only of a
+        // texture `init_loaded` placed (its vtable) whose field does not name
+        // the handle itself. Any other texture names no loaded handle.
+        let placed = match get::<usize>(tex) == t.g(t.m.globals.loaded_vtable) && !layer::is_loaded(memory) {
+            true => texture_address(tex),
+            false => 0,
+        };
         // 0x144FB0465
         if get::<u8>(tex + 0x44) & 0x40 != 0 && memory != 0 {
             unreached(0x1_44FB_0508, "tex_release of a texture with description flag 0x40 and memory");
@@ -1813,10 +1822,13 @@ extern "system" fn release(texture: u64) -> u64 {
         // 0x144FB04BC
         t.call1(c.release_parts, parts.at() as u64);
         put::<u64>(tex + 0x20, 0);
-        if layer::is_loaded(memory) {
-            layer::field_names(memory, false);
-            RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner()).remove(&memory);
-            ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).remove(&memory);
+        // The texture that was placed at a loaded handle is gone, so nothing
+        // names the handle: the layer keeps its plain images of it until now,
+        // and releases the handle with them.
+        if let Some(handle) = layer::loaded_texture_released(memory, placed) {
+            layer::field_names(handle, false);
+            RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner()).remove(&handle);
+            ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).remove(&handle);
         }
     }
     0

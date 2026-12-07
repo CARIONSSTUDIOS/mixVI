@@ -1074,31 +1074,47 @@ impl MetalHeap {
             return;
         }
         let inline_fast = sync_fast_on();
-        if changed.len() >= 256 && self.sync_changed_split(changed, create, inline_fast) {
+        if changed.len() >= 192 && self.sync_changed_split(changed, create, inline_fast) {
             return;
         }
         self.sync_changed_serial(changed, create, inline_fast);
     }
 
-    /// Syncs `changed` in parallel when it holds two or more slot-stripe
-    /// buckets: reports whether it split, leaving the caller's own call to make
-    /// when every slot falls in one bucket anyway.
+    /// Syncs `changed` in parallel across up to 8 stripe-aligned buckets,
+    /// reusing thread-local bucket storage and running the first bucket inline
+    /// on the caller thread to avoid an extra rayon spawn/park roundtrip.
     fn sync_changed_split(&self, changed: &[(u32, u64)], create: bool, inline_fast: bool) -> bool {
-        let mut buckets: [Vec<(u32, u64)>; 4] = Default::default();
+        thread_local! {
+            static BUCKETS: std::cell::RefCell<[Vec<(u32, u64)>; 8]> = const {
+                std::cell::RefCell::new([
+                    Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+                    Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+                ])
+            };
+        }
+        let mut buckets = BUCKETS.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        for b in &mut buckets {
+            b.clear();
+        }
         for &item in changed {
             let sid = (item.0 as usize >> 8) & (SLOT_LOCKS - 1);
-            buckets[sid & 3].push(item);
+            buckets[sid & 7].push(item);
         }
-        if buckets.iter().filter(|b| !b.is_empty()).count() < 2 {
+        let non_empty = buckets.iter().filter(|b| !b.is_empty()).count();
+        if non_empty < 2 {
+            BUCKETS.with(|b| *b.borrow_mut() = buckets);
             return false;
         }
+        let first = buckets.iter().position(|b| !b.is_empty()).unwrap();
         rayon::scope(|s| {
-            for bucket in &buckets {
-                if !bucket.is_empty() {
+            for (bi, bucket) in buckets.iter().enumerate() {
+                if bi != first && !bucket.is_empty() {
                     s.spawn(move |_| self.sync_changed_serial(bucket, create, inline_fast));
                 }
             }
+            self.sync_changed_serial(&buckets[first], create, inline_fast);
         });
+        BUCKETS.with(|b| *b.borrow_mut() = buckets);
         true
     }
 

@@ -4657,12 +4657,14 @@ static NTSTATUS submit(void *p)
         }
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0};
+        u64 cur_ctlab_off = 0, cur_ctlab_len = 0;
+        u64 cur_rtlab_off[4] = {0}, cur_rtlab_len[4] = {0};
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
+        u64 cur_vb[16][3] = {{0}};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         u64 cur_nviewports = 0, cur_nscissors = 0;
-        MTLViewport cur_viewports[16];
-        MTLScissorRect cur_scissors[16];
+        u64 cur_vp_raw[16 * 3], cur_sc_raw[16 * 2];
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         // Concurrent compute encoders allow independent dispatches between
         // explicit K_BARRIERs to overlap across Apple Silicon GPU cores
@@ -4694,8 +4696,8 @@ static NTSTATUS submit(void *p)
         u64 st_icb = 0, st_icc = 0, st_irb = 0, st_irc = 0;
         u64 st_bc = 0, st_br = 0, st_amb = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0;
         u64 pass_w = 0, pass_h = 0;
-#define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
-#define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_nviewports = 0; cur_nscissors = 0; } while (0)
+#define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; cur_ctlab_len = 0; } while (0)
+#define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); memset(cur_rtlab_len, 0, sizeof(cur_rtlab_len)); memset(cur_vb, 0, sizeof(cur_vb)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_nviewports = 0; cur_nscissors = 0; } while (0)
 #define END_COMPUTE if (compute) { [compute updateFence:local_fence]; has_prior_enc = 1; [compute endEncoding]; compute = nil; compute_dirty = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:local_fence]; has_prior_enc = 1; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:local_fence afterStages:ALL_RENDER]; has_prior_enc = 1; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
@@ -4911,14 +4913,20 @@ static NTSTATUS submit(void *p)
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
                 if (tlab_ptr && o[4] && tlab_used + o[4] <= tlab_cap) {
-                    u64 toff = tlab_used;
-                    memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[3], o[4]);
-                    tlab_used += (o[4] + 15) & ~15ull;
-                    if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
-                    else [compute setBufferOffset:toff atIndex:2];
+                    const void *cbytes = (const void *)(uintptr_t)o[3];
+                    if (!(cur_ctlab && cur_ctlab_len == o[4] && memcmp(tlab_ptr + cur_ctlab_off, cbytes, o[4]) == 0)) {
+                        u64 toff = tlab_used;
+                        memcpy(tlab_ptr + toff, cbytes, o[4]);
+                        tlab_used += (o[4] + 15) & ~15ull;
+                        if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
+                        else [compute setBufferOffset:toff atIndex:2];
+                        cur_ctlab_off = toff;
+                        cur_ctlab_len = o[4];
+                    }
                 } else {
                     [compute setBytes:(const void *)(uintptr_t)o[3] length:o[4] atIndex:2];
                     cur_ctlab = 0;
+                    cur_ctlab_len = 0;
                 }
                 PT_NOTE(o[0], 1);
                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
@@ -5246,7 +5254,7 @@ static NTSTATUS submit(void *p)
                 break;
             case K_RASTER:
                 if (len != 8 || !render) { ok = 0; break; }
-                if (!cur_has_raster || memcmp(cur_raster, o, sizeof(cur_raster)) != 0) {
+                if (!cur_has_raster) {
                     memcpy(cur_raster, o, sizeof(cur_raster));
                     cur_has_raster = 1;
                     [render setCullMode:(MTLCullMode)o[0]];
@@ -5254,25 +5262,38 @@ static NTSTATUS submit(void *p)
                     [render setTriangleFillMode:(MTLTriangleFillMode)o[2]];
                     [render setDepthBias:as_float(o[3]) slopeScale:as_float(o[4]) clamp:as_float(o[5])];
                     [render setDepthClipMode:(MTLDepthClipMode)o[6]];
+                } else {
+                    if (cur_raster[0] != o[0]) { cur_raster[0] = o[0]; [render setCullMode:(MTLCullMode)o[0]]; }
+                    if (cur_raster[1] != o[1]) { cur_raster[1] = o[1]; [render setFrontFacingWinding:(MTLWinding)o[1]]; }
+                    if (cur_raster[2] != o[2]) { cur_raster[2] = o[2]; [render setTriangleFillMode:(MTLTriangleFillMode)o[2]]; }
+                    if (cur_raster[3] != o[3] || cur_raster[4] != o[4] || cur_raster[5] != o[5]) {
+                        cur_raster[3] = o[3]; cur_raster[4] = o[4]; cur_raster[5] = o[5];
+                        [render setDepthBias:as_float(o[3]) slopeScale:as_float(o[4]) clamp:as_float(o[5])];
+                    }
+                    if (cur_raster[6] != o[6]) { cur_raster[6] = o[6]; [render setDepthClipMode:(MTLDepthClipMode)o[6]]; }
                 }
                 break;
             case K_VIEWPORTS: {
                 if (len < 2 || !render || len != 2 + 3 * o[0] || o[0] > 16) { ok = 0; break; }
+                size_t raw_bytes = (size_t)(o[0] * 3) * sizeof(u64);
+                if (cur_nviewports == o[0] && memcmp(cur_vp_raw, o + 1, raw_bytes) == 0) break;
+                memcpy(cur_vp_raw, o + 1, raw_bytes);
+                cur_nviewports = o[0];
                 MTLViewport v[16];
                 for (u64 i = 0; i < o[0]; i++) {
                     const u64 *x = o + 1 + 3 * i;
                     v[i] = (MTLViewport){as_float(x[0]), as_float(x[0] >> 32), as_float(x[1]), as_float(x[1] >> 32),
                                          as_float(x[2]), as_float(x[2] >> 32)};
                 }
-                if (cur_nviewports != o[0] || memcmp(cur_viewports, v, o[0] * sizeof(MTLViewport)) != 0) {
-                    memcpy(cur_viewports, v, o[0] * sizeof(MTLViewport));
-                    cur_nviewports = o[0];
-                    [render setViewports:v count:o[0]];
-                }
+                [render setViewports:v count:o[0]];
                 break;
             }
             case K_SCISSORS: {
                 if (len < 2 || !render || len != 2 + 2 * o[0] || o[0] > 16) { ok = 0; break; }
+                size_t raw_bytes = (size_t)(o[0] * 2) * sizeof(u64);
+                if (cur_nscissors == o[0] && memcmp(cur_sc_raw, o + 1, raw_bytes) == 0) break;
+                memcpy(cur_sc_raw, o + 1, raw_bytes);
+                cur_nscissors = o[0];
                 MTLScissorRect r[16];
                 for (u64 i = 0; i < o[0]; i++) {
                     const u64 *x = o + 1 + 2 * i;
@@ -5284,11 +5305,7 @@ static NTSTATUS submit(void *p)
                     if (pass_h && sy + sh > pass_h) sh = pass_h - sy;
                     r[i] = (MTLScissorRect){sx, sy, sw, sh};
                 }
-                if (cur_nscissors != o[0] || memcmp(cur_scissors, r, o[0] * sizeof(MTLScissorRect)) != 0) {
-                    memcpy(cur_scissors, r, o[0] * sizeof(MTLScissorRect));
-                    cur_nscissors = o[0];
-                    [render setScissorRects:r count:o[0]];
-                }
+                [render setScissorRects:r count:o[0]];
                 break;
             }
             case K_BLEND_COLOR:
@@ -5307,49 +5324,63 @@ static NTSTATUS submit(void *p)
                 break;
             case K_ARGS: {
                 if (len != 6 || !render) { ok = 0; break; }
+                u64 stg = o[0];
+                if (stg > 3) { ok = 0; break; }
                 const void *bytes = (const void *)(uintptr_t)o[1];
                 int use_tlab = (tlab_ptr && o[2] && tlab_used + o[2] <= tlab_cap);
+                int tlab_same = (use_tlab && cur_rtlab[stg] && cur_rtlab_len[stg] == o[2]
+                                 && memcmp(tlab_ptr + cur_rtlab_off[stg], bytes, o[2]) == 0);
                 u64 toff = 0;
-                if (use_tlab) {
+                if (use_tlab && !tlab_same) {
                     toff = tlab_used;
                     memcpy(tlab_ptr + toff, bytes, o[2]);
                     tlab_used += (o[2] + 15) & ~15ull;
                 }
-                switch (o[0]) {
+                switch (stg) {
                 case 0:
                     if (o[3] && cur_rh[0][0] != o[3]) { [render setVertexBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[0][0] = o[3]; }
                     if (o[4] && cur_rh[0][1] != o[4]) { [render setVertexBuffer:OBJ(o[4]) offset:0 atIndex:1]; cur_rh[0][1] = o[4]; }
-                    if (use_tlab) {
-                        if (!cur_rtlab[0]) { [render setVertexBuffer:tlab offset:toff atIndex:2]; cur_rtlab[0] = 1; }
-                        else [render setVertexBufferOffset:toff atIndex:2];
-                    } else { [render setVertexBytes:bytes length:o[2] atIndex:2]; cur_rtlab[0] = 0; }
+                    if (!tlab_same) {
+                        if (use_tlab) {
+                            if (!cur_rtlab[0]) { [render setVertexBuffer:tlab offset:toff atIndex:2]; cur_rtlab[0] = 1; }
+                            else [render setVertexBufferOffset:toff atIndex:2];
+                            cur_rtlab_off[0] = toff; cur_rtlab_len[0] = o[2];
+                        } else { [render setVertexBytes:bytes length:o[2] atIndex:2]; cur_rtlab[0] = 0; cur_rtlab_len[0] = 0; }
+                    }
                     break;
                 case 1:
                     if (o[3] && cur_rh[1][0] != o[3]) { [render setFragmentBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[1][0] = o[3]; }
                     if (o[4] && cur_rh[1][1] != o[4]) { [render setFragmentBuffer:OBJ(o[4]) offset:0 atIndex:1]; cur_rh[1][1] = o[4]; }
-                    if (use_tlab) {
-                        if (!cur_rtlab[1]) { [render setFragmentBuffer:tlab offset:toff atIndex:2]; cur_rtlab[1] = 1; }
-                        else [render setFragmentBufferOffset:toff atIndex:2];
-                    } else { [render setFragmentBytes:bytes length:o[2] atIndex:2]; cur_rtlab[1] = 0; }
+                    if (!tlab_same) {
+                        if (use_tlab) {
+                            if (!cur_rtlab[1]) { [render setFragmentBuffer:tlab offset:toff atIndex:2]; cur_rtlab[1] = 1; }
+                            else [render setFragmentBufferOffset:toff atIndex:2];
+                            cur_rtlab_off[1] = toff; cur_rtlab_len[1] = o[2];
+                        } else { [render setFragmentBytes:bytes length:o[2] atIndex:2]; cur_rtlab[1] = 0; cur_rtlab_len[1] = 0; }
+                    }
                     break;
                 case 2:
                     if (o[3] && cur_rh[2][0] != o[3]) { [render setMeshBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[2][0] = o[3]; }
                     if (o[4] && cur_rh[2][1] != o[4]) { [render setMeshBuffer:OBJ(o[4]) offset:0 atIndex:1]; cur_rh[2][1] = o[4]; }
-                    if (use_tlab) {
-                        if (!cur_rtlab[2]) { [render setMeshBuffer:tlab offset:toff atIndex:2]; cur_rtlab[2] = 1; }
-                        else [render setMeshBufferOffset:toff atIndex:2];
-                    } else { [render setMeshBytes:bytes length:o[2] atIndex:2]; cur_rtlab[2] = 0; }
+                    if (!tlab_same) {
+                        if (use_tlab) {
+                            if (!cur_rtlab[2]) { [render setMeshBuffer:tlab offset:toff atIndex:2]; cur_rtlab[2] = 1; }
+                            else [render setMeshBufferOffset:toff atIndex:2];
+                            cur_rtlab_off[2] = toff; cur_rtlab_len[2] = o[2];
+                        } else { [render setMeshBytes:bytes length:o[2] atIndex:2]; cur_rtlab[2] = 0; cur_rtlab_len[2] = 0; }
+                    }
                     break;
                 case 3:
                     if (o[3] && cur_rh[3][0] != o[3]) { [render setObjectBuffer:OBJ(o[3]) offset:0 atIndex:0]; cur_rh[3][0] = o[3]; }
                     if (o[4] && cur_rh[3][1] != o[4]) { [render setObjectBuffer:OBJ(o[4]) offset:0 atIndex:1]; cur_rh[3][1] = o[4]; }
-                    if (use_tlab) {
-                        if (!cur_rtlab[3]) { [render setObjectBuffer:tlab offset:toff atIndex:2]; cur_rtlab[3] = 1; }
-                        else [render setObjectBufferOffset:toff atIndex:2];
-                    } else { [render setObjectBytes:bytes length:o[2] atIndex:2]; cur_rtlab[3] = 0; }
+                    if (!tlab_same) {
+                        if (use_tlab) {
+                            if (!cur_rtlab[3]) { [render setObjectBuffer:tlab offset:toff atIndex:2]; cur_rtlab[3] = 1; }
+                            else [render setObjectBufferOffset:toff atIndex:2];
+                            cur_rtlab_off[3] = toff; cur_rtlab_len[3] = o[2];
+                        } else { [render setObjectBytes:bytes length:o[2] atIndex:2]; cur_rtlab[3] = 0; cur_rtlab_len[3] = 0; }
+                    }
                     break;
-                default:
-                    ok = 0;
                 }
                 break;
             }
@@ -5427,7 +5458,12 @@ static NTSTATUS submit(void *p)
                 if (len < 2 || !render || len != 2 + 4 * o[0]) { ok = 0; break; }
                 for (u64 i = 0; i < o[0]; i++) {
                     const u64 *b = o + 1 + 4 * i;
-                    [render setVertexBuffer:OBJ(b[1]) offset:b[2] attributeStride:b[3] atIndex:6 + b[0]];
+                    u64 slot = b[0];
+                    if (slot < 16) {
+                        if (cur_vb[slot][0] == b[1] && cur_vb[slot][1] == b[2] && cur_vb[slot][2] == b[3]) continue;
+                        cur_vb[slot][0] = b[1]; cur_vb[slot][1] = b[2]; cur_vb[slot][2] = b[3];
+                    }
+                    [render setVertexBuffer:OBJ(b[1]) offset:b[2] attributeStride:b[3] atIndex:6 + slot];
                 }
                 break;
             }
@@ -5741,10 +5777,12 @@ static NTSTATUS submit(void *p)
             case K_EXPAND_RECTS_INDIRECT: {
                 if (len < 9 || !render) { ok = 0; break; }
                 if (rect_scratch && rect_offs && rect_seen < rect_expands) {
+                    u64 rslot = o[0] & 0xffffffffu;
+                    if (rslot < 16) cur_vb[rslot][0] = 0;
                     [render setVertexBuffer:rect_scratch
                                      offset:rect_offs[rect_seen++]
                             attributeStride:(o[3] & 0xffffffffu)
-                                    atIndex:6 + (o[0] & 0xffffffffu)];
+                                    atIndex:6 + rslot];
                     rect_expanded_next = 1;
                 }
                 break;

@@ -305,6 +305,14 @@ def analyze_folder(folder, args):
     # A chunk border is a cut too: the recorder restarted, the picture may be
     # anywhere. It only ends a segment; it is not counted as a cut.
     breaks = sorted(set(borders[1:]) | set(cuts))
+    # A run's load and opening are the same in every arm and would only dilute
+    # what is being compared: `--skip` drops them.
+    n0 = min(len(luma), int(round(args.skip * args.fps)))
+    if n0:
+        del luma[:n0]
+        cuts = [c - n0 for c in cuts if c > n0]
+        breaks = [b - n0 for b in breaks if b > n0]
+        total -= n0 / float(args.fps)
     flashes, flicker = [], 0.0
     for start, end in segments(breaks, len(luma)):
         events, energy = analyze_segment(luma, start, end, args)
@@ -348,12 +356,12 @@ def print_folder(result):
     print(f"| flicker (luma/s) | {result['flicker_per_second']:.1f} |")
     if result["worst"]:
         print()
-        print("| at | frames | held | direction | amplitude | percent |")
-        print("| ---: | --- | ---: | --- | ---: | ---: |")
+        print("| at | frame | held | direction | amplitude | percent |")
+        print("| ---: | ---: | ---: | --- | ---: | ---: |")
         for f in result["worst"]:
             print(
-                f"| {stamp(f['seconds'])} | {f['from']}-{f['to']} "
-                f"| {f['held']} | {'up' if f['up'] else 'down'} "
+                f"| {stamp(f['seconds'])} | {f['frame']} | {f['held']} "
+                f"| {'up' if f['up'] else 'down'} "
                 f"| {f['amplitude']:.1f} | {f['percent']:.0f} % |"
             )
     print()
@@ -394,7 +402,8 @@ def self_test(bench):
             "width": DEFAULT_WIDTH, "fps": DEFAULT_FPS, "percent": DEFAULT_PERCENT,
             "revert": DEFAULT_REVERT, "window": DEFAULT_WINDOW, "floor": DEFAULT_FLOOR,
             "cut_mad": DEFAULT_CUT_MAD, "cut_hold": DEFAULT_CUT_HOLD,
-            "cut_window": DEFAULT_CUT_WINDOW, "cut_level": DEFAULT_CUT_LEVEL, "worst": 10,
+            "cut_window": DEFAULT_CUT_WINDOW, "cut_level": DEFAULT_CUT_LEVEL, "skip": 0.0,
+            "worst": 10,
         }))
 
     gray = "color=c=0x808080:s=160x90:r=30:d=6"
@@ -504,6 +513,9 @@ def main():
     parser.add_argument("--cut-level", type=float, default=DEFAULT_CUT_LEVEL,
                         help="difference over the mean step that makes it content, not level "
                              "(default 1.5)")
+    parser.add_argument("--skip", type=float, default=0.0,
+                        help="drop this many seconds from the start of each folder "
+                             "(a run's load and opening are not the route)")
     parser.add_argument("--worst", type=int, default=10, help="worst flashes to list (default 10)")
     parser.add_argument("--json", metavar="DIR", help="write each folder's numbers to DIR/<name>.json")
     parser.add_argument("--self-test", action="store_true", help="check against synthetic clips")
@@ -524,7 +536,8 @@ def main():
         print_folder(result)
         if args.json:
             os.makedirs(args.json, exist_ok=True)
-            name = os.path.basename(os.path.abspath(folder.rstrip("/"))) or "folder"
+            # The folder and its parent: runs are `c7-a/chunks`, `c6-b/chunks`.
+            name = "-".join(os.path.abspath(folder.rstrip("/")).split(os.sep)[-2:])
             with open(os.path.join(args.json, f"{name}.json"), "w") as f:
                 json.dump(result, f)
     return 0

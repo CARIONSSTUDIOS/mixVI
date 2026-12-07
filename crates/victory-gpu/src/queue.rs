@@ -892,6 +892,9 @@ extern "system" fn present(
         // out since the last line, on this line's cadence — printed under
         // `VICTORY_PERF_STATS` too, so an A/B reads both sides the same way.
         crate::tiny_dispatch::report(frame);
+        // mac (`VICTORY_METAL_MERGE_CLEARS`): what the clear merge left out
+        // since the last line, on the same cadence.
+        crate::clear_merge::report(frame);
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();

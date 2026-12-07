@@ -767,14 +767,73 @@ impl Recording {
         self.current.keep.push(c.tex);
     }
 
+    /// The shape a pending clear can share a render pass in, when it can
+    /// (`VICTORY_METAL_MERGE_CLEARS`, `crate::clear_merge`): a colour clear
+    /// that [`Recording::emit_clear`] would express as one attachment — not a
+    /// depth or stencil target (a pass has one of each), not a 3D texture, and
+    /// not a clear of several layers whose first slice is not 0 (`emit_clear`
+    /// emits one pass per slice for those).
+    fn entry(c: &PendingClear) -> Option<crate::clear_merge::Entry> {
+        Some(crate::clear_merge::Entry {
+            shape: crate::clear_merge::shape_of(&crate::clear_merge::ClearShape {
+                depth: c.depth,
+                three_d: c.tex.kind == crate::metal::texture::kind::THREE,
+                size: c.size,
+                slice_count: c.slice_count,
+                slice: c.a.slice,
+                level: c.a.level,
+            })?,
+            texture: c.tex.handle,
+        })
+    }
+
+    /// One render pass for a run of colour clears of the same shape: one
+    /// attachment each, each with its own clear colour and layer, and one
+    /// `EndPass`. Exact — the clears were already back to back with no command
+    /// between them, and none of them reads or writes another's memory.
+    fn emit_clear_run(&mut self, group: Vec<PendingClear>) {
+        let mut group = group.into_iter();
+        let Some(first) = group.next() else {
+            return;
+        };
+        let rest: Vec<PendingClear> = group.collect();
+        if rest.is_empty() {
+            self.emit_clear(first);
+            return;
+        }
+        let (size, layers) = (first.size, first.slice_count);
+        let mut colors = Vec::with_capacity(1 + rest.len());
+        for c in std::iter::once(first).chain(rest) {
+            let mut a = c.a;
+            a.load = 1;
+            colors.push((a, c.color));
+            self.current.keep.push(c.tex);
+        }
+        let attachments = colors.len() as u64;
+        self.current.stream.pass(&colors, None, None, size, 1, layers);
+        self.current.stream.end_pass();
+        crate::clear_merge::note_merged(attachments - 1, attachments);
+    }
+
     fn flush_pending_clears(&mut self) {
         if self.pending_clears.is_empty() {
             return;
         }
         self.end_pass();
         let pending = std::mem::take(&mut self.pending_clears);
-        for c in pending {
-            self.emit_clear(c);
+        if !crate::clear_merge::on() {
+            for c in pending {
+                self.emit_clear(c);
+            }
+            return;
+        }
+        // mac (`VICTORY_METAL_MERGE_CLEARS`): clears of one shape that this
+        // flush was already emitting back to back go into one render pass.
+        let entries: Vec<_> = pending.iter().map(Self::entry).collect();
+        let mut clears = pending.into_iter();
+        for n in crate::clear_merge::runs(&entries) {
+            let group: Vec<PendingClear> = clears.by_ref().take(n).collect();
+            self.emit_clear_run(group);
         }
     }
 

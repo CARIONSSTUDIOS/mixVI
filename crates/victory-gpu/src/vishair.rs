@@ -620,13 +620,65 @@ pub(crate) fn clear_out(
     true
 }
 
+/// One window's snapshot of one target: a window's line wants one, the draw or
+/// dispatch that can take it arms it, and the end of the pass it was recorded
+/// in lands it. A window keeps wanting until a snapshot is actually recorded,
+/// so an arm whose pass ends without one (a pass whose encoder closes with the
+/// hair's draw still in it, a target whose format the read-back refuses) costs
+/// the window one frame, not the whole window.
+#[derive(Debug)]
+pub(crate) struct Pending {
+    /// A window's line asked for this window's snapshot and none was recorded
+    /// since.
+    wanted: bool,
+    /// A target is armed: the end of its pass downloads it.
+    armed: bool,
+}
+
+impl Pending {
+    const fn new() -> Self {
+        Self { wanted: false, armed: false }
+    }
+
+    /// A window's line: the window wants its snapshot.
+    fn want(&mut self) {
+        self.wanted = true;
+    }
+
+    /// Whether a draw or dispatch may arm the snapshot now - the window wants
+    /// one and nothing is waiting for its pass to end.
+    fn arm(&mut self) -> bool {
+        let arm = self.wanted && !self.armed;
+        self.armed |= arm;
+        arm
+    }
+
+    /// The armed target's pass ended and its download was (`recorded`) or was
+    /// not recorded: the arm goes either way, and only a recorded download
+    /// leaves the window done.
+    fn land(&mut self, recorded: bool) {
+        self.armed = false;
+        if recorded {
+            self.wanted = false;
+        }
+    }
+}
+
 /// Whether the probe still wants this window's snapshot of the output: one a
 /// window, taken by the pass's first dispatch after a window's line has run.
-static WANT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WANT: Mutex<Pending> = Mutex::new(Pending::new());
 
 /// mac (`VICTORY_VISHAIR_PROBE`): whether to download the pass's output now.
-pub(crate) fn want_snapshot() -> bool {
-    on() && WANT.swap(false, Ordering::Relaxed)
+pub(crate) fn arm_snapshot() -> bool {
+    on() && WANT.lock().unwrap_or_else(|e| e.into_inner()).arm()
+}
+
+/// mac (`VICTORY_VISHAIR_PROBE`): the download of the pass's output was
+/// (`recorded`) or was not recorded, so the window knows whether it is done.
+pub(crate) fn land_snapshot(recorded: bool) {
+    if on() {
+        WANT.lock().unwrap_or_else(|e| e.into_inner()).land(recorded);
+    }
 }
 
 /// The last snapshot of the output, as [`note_snapshot`] left it: texels not
@@ -658,13 +710,23 @@ pub(crate) fn snapshot_line() -> String {
 /// Whether the probe still wants this window's snapshot of the strand hair's
 /// own render target: the raster path's visibility buffer, taken by the first
 /// of its draws after a window's line has run.
-static WANT_STRAND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WANT_STRAND: Mutex<Pending> = Mutex::new(Pending::new());
 
-/// mac (`VICTORY_VISHAIR_PROBE`): whether to download the strand hair's own
-/// render target now - the one draw in this path that leaves the hair in a
-/// texture a later pass classifies.
-pub(crate) fn want_strand_snapshot() -> bool {
-    on() && WANT_STRAND.swap(false, Ordering::Relaxed)
+/// mac (`VICTORY_VISHAIR_PROBE`): whether to remember the strand hair's own
+/// render target now, to be downloaded at the end of the pass it was drawn in -
+/// the one draw in this path that leaves the hair in a texture a later pass
+/// classifies. Its own state, separate from the output's: the raster path and
+/// the visibility pass are on in different windows.
+pub(crate) fn arm_strand_snapshot() -> bool {
+    on() && WANT_STRAND.lock().unwrap_or_else(|e| e.into_inner()).arm()
+}
+
+/// mac (`VICTORY_VISHAIR_PROBE`): the target's download was (`recorded`) or was
+/// not recorded, so the window knows whether it is done.
+pub(crate) fn land_strand_snapshot(recorded: bool) {
+    if on() {
+        WANT_STRAND.lock().unwrap_or_else(|e| e.into_inner()).land(recorded);
+    }
 }
 
 /// The last snapshot of the strand hair's target, as [`note_strand_snapshot`]
@@ -1008,8 +1070,8 @@ pub(crate) fn report(frame: u64) {
     let strand_snapshot = strand_snapshot_line();
     let (raster, raster_draws, raster_states) = take_raster();
     if on() {
-        WANT.store(true, Ordering::Relaxed);
-        WANT_STRAND.store(true, Ordering::Relaxed);
+        WANT.lock().unwrap_or_else(|e| e.into_inner()).want();
+        WANT_STRAND.lock().unwrap_or_else(|e| e.into_inner()).want();
         // The next window reads the work of its own first dispatches.
         SAID.store(0, Ordering::Relaxed);
     }
@@ -1344,5 +1406,41 @@ mod tests {
         assert!(indirect.contains("form=indirect args=5x1x1 at encode"), "{indirect}");
         assert!(indirect.contains("launched=320"), "{indirect}");
         assert!(indirect.ends_with("work=-"), "{indirect}");
+    }
+
+    #[test]
+    fn a_window_whose_arm_lost_its_download_still_wants_one() {
+        // c3-a, frames 1720 to 3212: the window line ran, a strand draw armed
+        // the hair's target, and the pass it drew in ended at the frame's
+        // `Reset` with no download recorded - no visibility pass dispatched in
+        // that window to end the pass early and let the next one land the arm.
+        // The window must go on wanting, so the frame's next draw arms again
+        // instead of the line reading one frame's snapshot for five seconds.
+        let mut pending = Pending::new();
+        pending.want();
+        assert!(pending.arm(), "the window's first draw arms its target");
+        pending.land(false);
+        assert!(
+            pending.arm(),
+            "the window still wants a snapshot: nothing was recorded"
+        );
+    }
+
+    #[test]
+    fn a_recorded_download_ends_the_window_and_the_next_one_wants_again() {
+        let mut pending = Pending::new();
+        pending.want();
+        assert!(pending.arm());
+        assert!(!pending.arm(), "one arm at a time, however many draws");
+        pending.land(true);
+        assert!(!pending.arm(), "the window has its snapshot");
+        pending.want();
+        assert!(pending.arm(), "and the next window wants its own");
+    }
+
+    #[test]
+    fn a_quiet_window_arms_nothing() {
+        let mut pending = Pending::new();
+        assert!(!pending.arm(), "no line has run yet");
     }
 }

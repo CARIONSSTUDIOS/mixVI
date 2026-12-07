@@ -121,6 +121,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 // while `VICTORY_RENDER_SIZE_LOG` is off).
                 #[cfg(windows)]
                 crate::render_size::note_program(stage, &full.to_hex()[..16], bytes);
+                // mac: the program the container names, so a run's GPU time
+                // can be reported per program (`crate::pass_stats`; nothing
+                // while `VICTORY_GPU_PASS_STATS` is off).
+                #[cfg(windows)]
+                crate::pass_stats::note_container(&full.to_hex()[..16], bytes);
                 Arc::new(Shader::with_hash(stage, bytes, full))
             })
             .clone()

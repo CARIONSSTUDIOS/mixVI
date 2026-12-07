@@ -146,6 +146,9 @@ fn make() -> Result<Metal, String> {
         unified: 0,
         max_samplers: 0,
         physical_memory: 0,
+        // mac: the library samples its encoders' GPU time, and this names the
+        // programs it goes to (`VICTORY_GPU_PASS_STATS`).
+        pass_stats: u64::from(crate::pass_stats::on()),
         name: [0; 64],
         err: [0; 128],
     };
@@ -1038,9 +1041,48 @@ impl Metal {
                 "" => {}
                 drops => tracing::info!("metal frame summary{drops}"),
             }
+            // mac: which shader programs the window's GPU time went to
+            // (`VICTORY_GPU_PASS_STATS`); one pull of the library's samples.
+            if crate::pass_stats::on() {
+                self.report_pass_stats(frames);
+            }
             p.report_gaps(frame);
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
         }
+    }
+
+    /// Pulls the window's GPU time per pipeline handle from the library and
+    /// prints the programs it went to (`VICTORY_GPU_PASS_STATS`).
+    fn report_pass_stats(&self, frames: f64) {
+        let mut words = vec![0u64; 3 * crate::pass_stats::SLOTS];
+        let mut a = bridge::PassStatsArgs {
+            buffer: words.as_mut_ptr() as u64,
+            capacity: crate::pass_stats::SLOTS as u64,
+            count: 0,
+            lost: 0,
+            unattributed: 0,
+            ns_per_tick: 0,
+            ok: 0,
+            err: [0; 128],
+        };
+        // SAFETY: the entry's struct, and the words it packs the triples into.
+        unsafe { self.bridge.call(Call::PassStats, &mut a) };
+        if a.ok == 0 {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            if WARNED.set(()).is_ok() {
+                tracing::warn!(
+                    error = bridge::text(&a.err),
+                    "VICTORY_GPU_PASS_STATS: the library has no encoder samples"
+                );
+            }
+            return;
+        }
+        let count = (a.count as usize).min(crate::pass_stats::SLOTS);
+        let mut samples: Vec<[u64; 3]> = Vec::with_capacity(count);
+        for triple in words[..3 * count].chunks(3) {
+            samples.push([triple[0], triple[1], triple[2]]);
+        }
+        crate::pass_stats::report(&samples, frames, f64::from_bits(a.ns_per_tick), a.lost, a.unattributed);
     }
 
     /// Puts a Metal layer on the title's window, or on a window of ours

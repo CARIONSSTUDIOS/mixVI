@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 26;
+pub(crate) const ABI: u64 = 27;
 
 /// Pool flag bits packed in [`TextureArgs::exclusive`].
 pub(crate) const TEX_FLAG_EXCLUSIVE: u64 = 1;
@@ -53,6 +53,8 @@ pub(crate) enum Call {
     MakeAliasable = 18,
     LinearTexture = 19,
     FlushArchives = 20,
+    /// The window's GPU time per pipeline handle (`VICTORY_GPU_PASS_STATS`).
+    PassStats = 21,
 }
 
 /// The allocations behind `count` handles (a slice in this process's memory)
@@ -192,7 +194,35 @@ pub(crate) struct InitArgs {
     pub(crate) max_samplers: u64,
     /// The Mac's memory (the PE side cannot ask).
     pub(crate) physical_memory: u64,
+    /// Nonzero: the library samples its encoders' GPU time for
+    /// [`Call::PassStats`] (`VICTORY_GPU_PASS_STATS`). 0: not sampled.
+    pub(crate) pass_stats: u64,
     pub(crate) name: [u8; 64],
+    pub(crate) err: [u8; 128],
+}
+
+/// [`Call::PassStats`]: where the library packs the window's
+/// `(pipeline handle, GPU ticks, invocations)` triples, three words each, and
+/// what the window came to. It converts its counter ticks to nanoseconds
+/// itself (it has the device's two clocks), so the caller only scales.
+#[repr(C)]
+pub(crate) struct PassStatsArgs {
+    /// The caller's words: `capacity` triples.
+    pub(crate) buffer: u64,
+    pub(crate) capacity: u64,
+    /// How many triples were written.
+    pub(crate) count: u64,
+    /// The encoders whose sample pair the counter buffer did not have (a
+    /// dropped command buffer, a sample the driver refused).
+    pub(crate) lost: u64,
+    /// The ticks of the encoders that ran no draw or dispatch of a known
+    /// pipeline: blits, a pass's own clear.
+    pub(crate) unattributed: u64,
+    /// Nanoseconds one counter tick is, as float bits.
+    pub(crate) ns_per_tick: u64,
+    /// 0: this device cannot sample at a stage boundary, or the sampling
+    /// never started.
+    pub(crate) ok: u64,
     pub(crate) err: [u8; 128],
 }
 

@@ -118,6 +118,10 @@ pub mod frame;
 // (`VICTORY_GPU=metal`); plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod gpu_span;
+// mac: which shader programs a frame's GPU time goes to
+// (`VICTORY_GPU_PASS_STATS`); plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod pass_stats;
 mod hold;
 #[cfg(windows)]
 mod host;

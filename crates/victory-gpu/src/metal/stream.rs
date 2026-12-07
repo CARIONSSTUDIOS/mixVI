@@ -9,6 +9,8 @@
 //! addresses are written into the commands when the stream is sealed, so
 //! the area may grow while recording.
 
+use std::sync::OnceLock;
+
 /// A resolved root's handle, its address, offset and size, and its byte.
 type Resolved = (Handle, u64, u64, u64, Option<u32>);
 
@@ -168,6 +170,13 @@ pub(crate) struct Fixup {
     pub(crate) fix: Fix,
 }
 
+/// Whether an unchanged viewport, scissor or vertex buffer is left out
+/// (`VICTORY_METAL_STATE_DEDUP=0` re-sends it, as before).
+fn state_dedup() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on_unless_off("VICTORY_METAL_STATE_DEDUP"))
+}
+
 /// A recorded stream.
 #[derive(Default)]
 pub(crate) struct Stream {
@@ -196,6 +205,8 @@ pub(crate) struct Stream {
     /// nothing, so a barrier recorded after only those orders nothing and is
     /// left out under `VICTORY_TINY_DISPATCH_OPT=1`.
     writes_since: bool,
+    /// Render state already in the open pass's encoder (empty between passes).
+    pass_state: crate::encode_state::PassState,
 }
 
 impl Stream {
@@ -347,19 +358,29 @@ impl Stream {
     }
 
     /// Binds vertex buffers for a pipeline with an input layout: per title
-    /// slot, the buffer, offset and stride.
+    /// slot, the buffer, offset and stride. A slot already bound in the open
+    /// pass to the same three is not bound again.
     pub(crate) fn vertex_buffers(&mut self, buffers: &[(u32, Handle, u64, u32)]) {
+        let dedup = state_dedup();
         let mut words = [0u64; 1 + 4 * 16];
         let n = buffers.len().min(16);
-        words[0] = n as u64;
-        for (i, &(slot, handle, offset, stride)) in buffers[..n].iter().enumerate() {
-            let base = 1 + 4 * i;
+        let mut kept = 0;
+        for &(slot, handle, offset, stride) in &buffers[..n] {
+            if dedup && !self.pass_state.bind(slot, handle, offset, stride) {
+                continue;
+            }
+            let base = 1 + 4 * kept;
             words[base] = u64::from(slot);
             words[base + 1] = handle;
             words[base + 2] = offset;
             words[base + 3] = u64::from(stride);
+            kept += 1;
         }
-        self.push(Kind::VertexBuffers, &words[..1 + 4 * n]);
+        if kept == 0 {
+            return;
+        }
+        words[0] = kept as u64;
+        self.push(Kind::VertexBuffers, &words[..1 + 4 * kept]);
     }
 
     /// Copy between equal formats, or only the float depth plane for a mixed depth pair.
@@ -414,10 +435,12 @@ impl Stream {
             o[44..48].copy_from_slice(&[a.texture, a.place(), a.actions(), u64::from(clear)]);
         }
         o[48..52].copy_from_slice(&[u64::from(size.0), u64::from(size.1), u64::from(samples), u64::from(layers)]);
+        self.pass_state.clear();
         self.push(Kind::Pass, &o);
     }
 
     pub(crate) fn end_pass(&mut self) {
+        self.pass_state.clear();
         self.push(Kind::EndPass, &[]);
     }
 
@@ -439,6 +462,9 @@ impl Stream {
         for v in viewports {
             o.extend([pair(v[0], v[1]), pair(v[2], v[3]), pair(v[4], v[5])]);
         }
+        if state_dedup() && !self.pass_state.viewports(&o) {
+            return;
+        }
         self.push(Kind::Viewports, &o);
     }
 
@@ -447,6 +473,9 @@ impl Stream {
         let mut o = vec![rects.len() as u64];
         for r in rects {
             o.extend([u64::from(r[0]) | u64::from(r[1]) << 32, u64::from(r[2]) | u64::from(r[3]) << 32]);
+        }
+        if state_dedup() && !self.pass_state.scissors(&o) {
+            return;
         }
         self.push(Kind::Scissors, &o);
     }
@@ -619,6 +648,9 @@ impl Stream {
         words[6] = idx_buf;
         words[7] = idx_off;
         words[8..8 + n].copy_from_slice(&elems[..n]);
+        // The bridge binds `rect_scratch` at this slot, so what the slot held
+        // is not what it holds: a later bind of it is always encoded.
+        self.pass_state.moved(slot);
         self.push(Kind::ExpandRectsIndirect, &words[..8 + n]);
     }
 
@@ -822,6 +854,102 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The commands recorded, as (kind, operands).
+    fn frames(s: &Stream) -> Vec<(u64, Vec<u64>)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < s.words().len() {
+            let header = s.words()[i];
+            let n = ((header >> 16) & 0xffff) as usize;
+            assert!(n > 0 && i + n <= s.words().len(), "framed at {i}");
+            out.push((header & 0xffff, s.words()[i + 1..i + n].to_vec()));
+            i += n;
+        }
+        out
+    }
+
+    fn open_pass(s: &mut Stream) {
+        let color = Attachment { texture: 5, ..Default::default() };
+        s.pass(&[(color, [0.0; 4])], None, None, (1280, 720), 1, 1);
+    }
+
+    const VP: [[f32; 6]; 1] = [[0.0, 0.0, 1280.0, 720.0, 0.0, 1.0]];
+    const SC: [[u32; 4]; 1] = [[0, 0, 1280, 720]];
+
+    #[test]
+    fn an_unchanged_viewport_is_not_encoded_twice_in_a_pass() {
+        let mut s = Stream::default();
+        open_pass(&mut s);
+        s.viewports(&VP);
+        s.viewports(&VP);
+        s.viewports(&VP);
+        assert_eq!(s.commands(), 2, "one pass, one viewport set");
+        // A changed value is a different set.
+        s.viewports(&[[0.0, 0.0, 1279.0, 720.0, 0.0, 1.0]]);
+        assert_eq!(s.commands(), 3);
+    }
+
+    #[test]
+    fn an_unchanged_scissor_is_not_encoded_twice_in_a_pass() {
+        let mut s = Stream::default();
+        open_pass(&mut s);
+        s.scissors(&SC);
+        s.scissors(&SC);
+        assert_eq!(s.commands(), 2, "one pass, one scissor set");
+        s.scissors(&[[0, 0, 640, 720]]);
+        assert_eq!(s.commands(), 3);
+    }
+
+    #[test]
+    fn an_unchanged_vertex_buffer_is_not_bound_twice_in_a_pass() {
+        let mut s = Stream::default();
+        open_pass(&mut s);
+        s.vertex_buffers(&[(0, 11, 64, 32), (1, 12, 0, 16)]);
+        s.vertex_buffers(&[(0, 11, 64, 32), (1, 12, 0, 16)]);
+        assert_eq!(s.commands(), 2, "one pass, one bind");
+        // Slot 0 moved: it is bound, and slot 1 is not, so the command holds
+        // the one that changed.
+        s.vertex_buffers(&[(0, 11, 128, 32), (1, 12, 0, 16)]);
+        assert_eq!(s.commands(), 3);
+        let last = frames(&s).pop().expect("a command");
+        assert_eq!(last.0, Kind::VertexBuffers as u64);
+        assert_eq!(last.1, vec![1, 0, 11, 128, 32], "slot 0 alone");
+        // A different stride is a different binding, as is a different buffer.
+        s.vertex_buffers(&[(0, 11, 128, 64)]);
+        s.vertex_buffers(&[(0, 13, 128, 64)]);
+        assert_eq!(s.commands(), 5);
+    }
+
+    #[test]
+    fn a_new_pass_holds_no_state_so_the_same_set_is_encoded_again() {
+        let mut s = Stream::default();
+        open_pass(&mut s);
+        s.viewports(&VP);
+        s.scissors(&SC);
+        s.vertex_buffers(&[(0, 11, 64, 32)]);
+        s.end_pass();
+        assert_eq!(s.commands(), 5);
+        // A second pass opens a new encoder: it holds none of that, so the
+        // same values are encoded again. Dropping them here would leave the
+        // pass with no viewport at all.
+        open_pass(&mut s);
+        s.viewports(&VP);
+        s.scissors(&SC);
+        s.vertex_buffers(&[(0, 11, 64, 32)]);
+        assert_eq!(s.commands(), 9);
+    }
+
+    #[test]
+    fn the_rectangle_expansion_moves_a_slot_so_the_slot_is_bound_again() {
+        let mut s = Stream::default();
+        open_pass(&mut s);
+        s.vertex_buffers(&[(3, 11, 0, 32)]);
+        // The bridge binds its own scratch at slot 3 for the expanded rects.
+        s.expand_rects_indirect(3, 11, 0, 32, 16, 4, None, &[0]);
+        s.vertex_buffers(&[(3, 11, 0, 32)]);
+        assert_eq!(s.commands(), 4, "bind, expand, bind again");
+    }
 
     #[test]
     fn title_addresses_resolve_again_at_submission() {

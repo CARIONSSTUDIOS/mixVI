@@ -176,6 +176,12 @@ mod keep_stale;
 pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;
+/// mac: what the open render pass's encoder already holds, which barrier the
+/// indirect clamp's look-ahead may cross, and whether an indirect dispatch
+/// can read the title's own arguments (macbox-gdk `8dd23d1`); plain std, so
+/// its rules' tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod encode_state;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

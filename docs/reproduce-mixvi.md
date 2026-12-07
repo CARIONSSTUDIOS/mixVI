@@ -60,6 +60,25 @@ On Macs with at least 20 GB and under 32 GB of unified memory, set `VICTORY_META
 
 Set `VICTORY_METAL_UPGRADE_UNSEEN=1` to let low-detail texture copies be made whole while the cache has room, including those no draw was seen to sample. It is off by default and changes nothing unless set. It only uses room the cache already allows, so it is most useful with the larger cache above.
 
+## Reproduce the 29 fps build
+
+Branch `mac-best-29fps` is the build that measured **29.4-29.9 fps median, 24 low (5th percentile)**
+on the opening route (diner, cell, dorm, corridors, office, store; 600 s), on an M5 Pro with 24 GB,
+on 2026-12-07. The title caps itself at 30 fps.
+
+1. Do "Set up once" above on this branch, including the larp tables and the thread QoS library
+   (`sh tools/macos/thread-qos.sh target/metal tools/macos/gnullvm-cc.sh`).
+2. Start it: `tools/macos/play-best.sh "$game_dir/game_scarlett_master.exe"`. The script sets the
+   switches that build was measured with and hands over to `play-main-mac.sh`; each is explained
+   in the script and in `docs/macos.md`.
+3. Measure: `python3 tools/macos/bench/logparse.py <game.log> --window 60:560 --json`.
+
+What it still gets wrong (a visual review against the console video): characters' hair is thin or
+missing, faces get black masks and some scenes smear (both from the ray-traced lighting: local-light
+shadow rays and the screen probes' ray activation), and some rooms overexpose.
+`VICTORY_BVH_BUILDER=0 VICTORY_RAY_SKIP=resolve,activate,shadow` removes the masks and smears and holds
+30 fps, but rooms lose their bounce light and reflections.
+
 ## Headless runs, screenshots and the benchmark
 
 `VICTORY_HEADLESS=1` presents the frame into an offscreen target under the native Metal backend: nothing is on the screen, the run takes no focus and Game Mode is forced off. The drawable size, the MetalFX target and the number of frames the GPU may hold (three, as a layer's three drawables) are unchanged, so the frame pacing of a headless run is the one a windowed run gets: over the same 300 s bound and window on this Mac, 19.76 fps headless against 19.65 windowed, `p50 33.3 ms` each in the 30 fps scenes. It is off by default; `VICTORY_GAME_MODE` keeps its own default otherwise. The screenshots and the benchmark require nothing of it, and a windowed comparison is `VICTORY_HEADLESS=0`.

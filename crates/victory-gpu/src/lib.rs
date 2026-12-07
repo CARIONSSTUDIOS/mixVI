@@ -336,6 +336,10 @@ mod texback;
 // its rules' tests run everywhere.
 #[cfg(any(windows, test))]
 mod tex_epoch;
+// mac: which kinds of texture a sampled view is not served, so one run says
+// where a surface's pixels come from (`VICTORY_SAMPLED_OFF`); plain std, so its
+// rules' tests run everywhere.
+mod sampled_off;
 #[cfg(windows)]
 mod texture;
 // mac: stage 2's tile plan (`VICTORY_ALIAS_PHYSICAL`); plain std, so its

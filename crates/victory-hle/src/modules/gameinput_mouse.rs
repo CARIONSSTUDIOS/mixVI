@@ -122,11 +122,6 @@ pub(super) fn set_cursor() -> bool {
     host::set_cursor()
 }
 
-#[cfg(not(windows))]
-pub(super) fn set_cursor() -> bool {
-    false
-}
-
 /// `WM_INPUT`: the mouse's motion, kept for the next poll.
 #[cfg(windows)]
 pub(super) fn raw_input(lparam: isize) {
@@ -143,6 +138,13 @@ pub(super) fn motion() -> (f32, f32) {
 #[cfg(windows)]
 pub(super) fn cursor_motion() -> (f32, f32) {
     host::cursor_motion()
+}
+
+/// Whether the pointer is captured, which `WM_SETCURSOR` asks on the window's
+/// thread and the poll thread reads too.
+#[cfg(windows)]
+pub(super) fn captured() -> bool {
+    host::captured()
 }
 
 /// What a poll asks of the pointer.
@@ -378,6 +380,11 @@ mod host {
     static RAW_X: AtomicI32 = AtomicI32::new(0);
     static RAW_Y: AtomicI32 = AtomicI32::new(0);
 
+    /// Whether the pointer is captured now.
+    pub(super) fn captured() -> bool {
+        CAPTURED.load(Ordering::SeqCst)
+    }
+
     /// The motion since the last call; raw input only arrives while the
     /// window is in front.
     pub(super) fn motion() -> (f32, f32) {
@@ -456,7 +463,11 @@ mod host {
 
     /// Hides the pointer, keeps it in the window and puts it in the middle.
     pub(super) fn take() {
-        register();
+        // In the cursor mode the pointer is what is read, and raw input stays
+        // unasked for.
+        if !super::super::CURSOR_MODE.load(Ordering::Relaxed) {
+            register();
+        }
         CAPTURED.store(true, Ordering::SeqCst);
         let Some(window) = foreground() else {
             return;

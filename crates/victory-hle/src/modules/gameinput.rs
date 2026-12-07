@@ -177,6 +177,7 @@ pub(crate) fn mouse_cursor() -> bool {
 }
 
 /// macOS port: the stand-in's title (`lifecycle.rs` shows it).
+#[cfg(windows)]
 pub(crate) fn window_title() -> Vec<u16> {
     lock(&TITLE).shown()
 }
@@ -662,6 +663,9 @@ impl Hub {
         let hub = Hub::new(source, pc || one_pad);
         if pc {
             lock(&TITLE).layer = Some(keys::Layer::OnFoot);
+            // The title may have its window already.
+            #[cfg(windows)]
+            crate::modules::lifecycle::retitle();
         }
         hub.state().mac = mac::Mac::from_env();
         // macOS port: the benchmark route, if this run was given one.
@@ -1663,7 +1667,14 @@ mod host {
             // Drained every poll: what a free pointer moved is never applied
             // when it is taken back.
             let (dx, dy) = if super::CURSOR_MODE.load(Ordering::Relaxed) {
-                super::mouse::cursor_motion()
+                // While the pointer is free (the pause menu, or after
+                // Cmd-Tab) it is left where it is, or it could not reach a
+                // menu item.
+                if super::mouse::captured() {
+                    super::mouse::cursor_motion()
+                } else {
+                    (0.0, 0.0)
+                }
             } else {
                 super::mouse::motion()
             };

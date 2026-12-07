@@ -257,9 +257,26 @@ impl Stream {
     }
 
     pub(crate) fn barrier(&mut self) {
-        if !self.last_barrier {
-            self.push(Kind::Barrier, &[]);
+        self.barrier_scoped(3);
+    }
+
+    pub(crate) fn barrier_scoped(&mut self, scope: u8) {
+        let sc = u64::from(scope & 3);
+        let sc = if sc == 0 { 3 } else { sc };
+        if self.last_barrier {
+            // Merge scope into the immediately preceding scoped barrier if present.
+            if self.last_op >= 1 && self.words.len() == self.last_op + 1 {
+                let prev = self.words[self.last_op];
+                if (prev & 0x10) != 0 {
+                    self.words[self.last_op] = prev | sc;
+                    return;
+                }
+            }
+            if self.last_op >= 1 && self.words.len() == self.last_op {
+                return;
+            }
         }
+        self.push(Kind::Barrier, &[0x10 | sc]);
     }
 
     pub(crate) fn compute_boundary(&mut self) {

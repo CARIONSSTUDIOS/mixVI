@@ -4295,6 +4295,7 @@ static NTSTATUS submit(void *p)
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
+        // `compute_dirty` is a 2-bit mask: bit 1 = buffers dirty, bit 2 = textures dirty (3 = both).
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         // Concurrent compute encoders allow independent dispatches between
         // explicit K_BARRIERs to overlap across Apple Silicon GPU cores
@@ -4371,10 +4372,20 @@ static NTSTATUS submit(void *p)
 // Whether a barrier is owed before the work that follows: something ran since
 // the last one, or `VICTORY_BARRIER_NO_DIRTY_SKIP` says to run anyway.
 #define BARRIER_OWED(dirty) ((dirty) || (bmode & BARRIER_FORCE_DIRTY))
-// The barrier a clamp batch puts before itself: buffers only with
+// The barrier a clamp batch puts before itself: buffers only (clearing only bit
+// 1 so any pending texture write stays dirty for the next K_BARRIER) with
 // `VICTORY_METAL_NARROW_CLAMP_BARRIER=1`, every domain otherwise.
-#define CLAMP_BARRIER do { if (narrow_clamp_barrier_on()) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]; \
-            else [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]; } while (0)
+#define CLAMP_PRE_BARRIER do { \
+            if (narrow_clamp_barrier_on()) { \
+                if (BARRIER_OWED(compute_dirty & 1)) { \
+                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]; \
+                    compute_dirty &= ~1; \
+                } \
+            } else if (BARRIER_OWED(compute_dirty)) { \
+                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]; \
+                compute_dirty = 0; \
+            } \
+        } while (0)
 // A sampled encoder opened, and a draw or dispatch it runs: the program that
 // runs first in an encoder would otherwise take the whole encoder's GPU time
 // (`pt_collect` splits it by these).
@@ -4539,7 +4550,7 @@ static NTSTATUS submit(void *p)
                         C_IDISPATCH(OBJ(o[1]), o[2], MTLSizeMake(o[13], o[14], o[15]));
                         st_icu1++;
                         st_icc += 1;
-                        compute_dirty = 1;
+                        compute_dirty = 3;
                         break;
                     }
                     if (clamped_at && clamped_at[k]) {
@@ -4607,10 +4618,7 @@ static NTSTATUS submit(void *p)
                                 }
                                 si += sl;
                             }
-                            if (BARRIER_OWED(compute_dirty)) {
-                                CLAMP_BARRIER;
-                                compute_dirty = 0;
-                            }
+                            CLAMP_PRE_BARRIER;
                             if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
                             dispatch_clamp_batch(compute, scratch, jobs_off, ji);
                             st_icb++;
@@ -4652,7 +4660,7 @@ static NTSTATUS submit(void *p)
                     for (u64 r = 0; r < records; r++)
                         C_IDISPATCH(scratch, off + 20 * r, MTLSizeMake(o[13], o[14], o[15]));
                     st_icc += records;
-                    compute_dirty = 1;
+                    compute_dirty = 3;
                     break;
                 }
                 if (!render) { ok = 0; break; }
@@ -4755,7 +4763,7 @@ static NTSTATUS submit(void *p)
                 if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
                 C_DISPATCH(MTLSizeMake(o[5], o[6], o[7]), MTLSizeMake(o[8], o[9], o[10]));
                 st_disp++;
-                compute_dirty = 1;
+                compute_dirty = 3;
                 break;
             case K_BARRIER:
                 if (len == 2 && o[0] == 1) {
@@ -4805,9 +4813,9 @@ static NTSTATUS submit(void *p)
                     __unsafe_unretained id<MTLComputePipelineState> cp = clear_uav_pipeline(CLEAR_UAV_INLINE_COPY);
                     if (cp) {
                         // The copy reads what ran before it in this encoder.
-                        if (BARRIER_OWED(compute_dirty)) {
+                        if (BARRIER_OWED(compute_dirty & 1)) {
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                            compute_dirty = 0;
+                            compute_dirty &= ~1;
                         }
                         uint32_t nw = (uint32_t)(o[4] >> 2);
                         C_PIPE(cp);
@@ -4821,7 +4829,7 @@ static NTSTATUS submit(void *p)
                         // buffer as it was before the copy).
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         RESET_COMPUTE_CACHE();
-                        compute_dirty = 0;
+                        compute_dirty &= ~1;
                         st_icopy++;
                         break;
                     }
@@ -4836,9 +4844,9 @@ static NTSTATUS submit(void *p)
                     && ((o[1] | o[2]) & 3) == 0) {
                     __unsafe_unretained id<MTLComputePipelineState> fp = clear_uav_pipeline(CLEAR_UAV_INLINE_FILL);
                     if (fp) {
-                        if (BARRIER_OWED(compute_dirty)) {
+                        if (BARRIER_OWED(compute_dirty & 1)) {
                             [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                            compute_dirty = 0;
+                            compute_dirty &= ~1;
                         }
                         uint32_t b = (uint32_t)(o[3] & 0xffu);
                         uint32_t args[2] = { (uint32_t)(o[2] >> 2), b | (b << 8) | (b << 16) | (b << 24) };
@@ -4848,7 +4856,7 @@ static NTSTATUS submit(void *p)
                         C_DISPATCH(MTLSizeMake((args[0] + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1));
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         RESET_COMPUTE_CACHE();
-                        compute_dirty = 0;
+                        compute_dirty &= ~1;
                         st_ifill++;
                         break;
                     }
@@ -4908,10 +4916,7 @@ static NTSTATUS submit(void *p)
                             i += l;
                         }
                         COMPUTE
-                        if (BARRIER_OWED(compute_dirty)) {
-                            CLAMP_BARRIER;
-                            compute_dirty = 0;
-                        }
+                        CLAMP_PRE_BARRIER;
                         if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
                         dispatch_clamp_batch(compute, scratch, jobs_off, ji);
                         st_irb++;
@@ -5610,7 +5615,7 @@ static NTSTATUS submit(void *p)
 #undef C_BOFF2
 #undef C_DISPATCH
 #undef C_IDISPATCH
-#undef CLAMP_BARRIER
+#undef CLAMP_PRE_BARRIER
 #undef RESET_RENDER_CACHE
 #undef END_COMPUTE
 #undef END_BLIT

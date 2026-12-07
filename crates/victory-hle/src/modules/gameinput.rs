@@ -30,6 +30,9 @@ mod mac;
 // macOS port: the `[input]` layout: keys and mouse buttons to pad inputs.
 #[path = "gameinput_keys.rs"]
 mod keys;
+// macOS port: the mouse's motion to the right stick, until the title reads it.
+#[path = "gameinput_mouse.rs"]
+mod mouse;
 // macOS port: `VICTORY_KEYS=menu:<key>`, presses at the start screens by state.
 #[cfg(any(windows, test))]
 #[path = "gameinput_menu.rs"]
@@ -173,6 +176,13 @@ fn show_layer(layer: keys::Layer) {
     crate::modules::lifecycle::retitle();
 }
 
+/// Mouse motion since the last poll, in pixels, screen axes (`dy` down).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Motion {
+    dx: f32,
+    dy: f32,
+}
+
 /// The virtual keys of `keys`, the form the layout folds.
 fn held_keys(keys: &[KeyState]) -> Vec<u8> {
     keys.iter().map(|k| k.virtual_key).collect()
@@ -196,6 +206,11 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    /// Mouse motion since the last call; `None` while the title's window
+    /// lacks focus (nothing is pending then).
+    fn mouse(&mut self) -> Option<Motion> {
+        None
+    }
     /// Scripted diagnostic keys (`VICTORY_KEYS`), independent of focus.
     #[cfg(any(test, feature = "diagnostics"))]
     fn scripted_keys(&mut self) -> Vec<KeyState> {
@@ -225,10 +240,17 @@ fn stand_in(
     layout: &keys::Layout,
     layer: keys::Layer,
     held: &[u8],
+    look: (f32, f32),
     scripted: &[KeyState],
     script: Option<PadState>,
 ) -> PadState {
-    let pad = layout.fold(layer, held);
+    let mut pad = layout.fold(layer, held);
+    // The mouse turns the right stick (`[input] layout = 'pc'`); a key row
+    // that sends it too adds to it.
+    if layout.pc() {
+        pad.right_x = (pad.right_x + look.0).clamp(-1.0, 1.0);
+        pad.right_y = (pad.right_y + look.1).clamp(-1.0, 1.0);
+    }
     #[cfg(any(test, feature = "diagnostics"))]
     let pad = if scripted.is_empty() {
         pad
@@ -459,6 +481,8 @@ struct State {
     keys: keys::Layout,
     /// macOS port: the layer, and the keys that change it.
     flip: keys::Flipper,
+    /// macOS port: the mouse's motion the title has not read yet.
+    look: mouse::Look,
 }
 
 pub struct Hub {
@@ -507,6 +531,10 @@ impl Hub {
                 script: None,
                 keys: keys::Layout::new(&input()),
                 flip: keys::Flipper::default(),
+                look: {
+                    let input = input();
+                    mouse::Look::new(input.mouse_sensitivity, input.mouse_deadzone)
+                },
             }),
             returned: Condvar::new(),
         }));
@@ -556,18 +584,26 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, scripted) = {
+        let (pads, keys, scripted, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             #[cfg(any(test, feature = "diagnostics"))]
             let scripted = source.scripted_keys();
             #[cfg(not(any(test, feature = "diagnostics")))]
             let scripted: [KeyState; 0] = [];
-            (pads, source.keys(), scripted)
+            // Keys first: the focus edge they track (`VICTORY_INPUT_REFOCUS`)
+            // has to be seen before the mouse's buttons are filtered too.
+            let keys = source.keys();
+            (pads, keys, scripted, source.mouse())
         };
-        let events = self
-            .state()
-            .poll(&self.devices, self.one_pad, pads, keys, &scripted);
+        let events = self.state().poll(
+            &self.devices,
+            self.one_pad,
+            pads,
+            keys,
+            mouse,
+            &scripted,
+        );
         self.deliver(events);
     }
 
@@ -613,6 +649,7 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: Option<Motion>,
         scripted: &[KeyState],
     ) -> Vec<Event> {
         let now = now();
@@ -646,12 +683,26 @@ impl State {
             self.seen_input = [false; PADS];
         }
         self.mac.dead_zones(&mut pads);
+        // macOS port: the mouse's motion since the title's last reading. Off
+        // the focus nothing is pending, and what a pointer warp left behind is
+        // dropped rather than applied later.
+        match mouse {
+            Some(motion) => self.look.add(motion.dx, motion.dy),
+            None => self.look.clear(),
+        }
         let held = held_keys(&keys);
         // macOS port: `F` on its release, or `` ` `` on its press.
         if let Some(layer) = self.flip.step(&held) {
             show_layer(layer);
         }
-        let keyboard = stand_in(&self.keys, self.flip.layer(), &held, scripted, script);
+        let keyboard = stand_in(
+            &self.keys,
+            self.flip.layer(),
+            &held,
+            self.look.stick(),
+            scripted,
+            script,
+        );
         if one_pad {
             return self.poll_one_pad(devices, pads, keys, keyboard, now, events);
         }
@@ -699,6 +750,15 @@ impl State {
         self.update(devices, FALLBACK, pad.map(Value::Pad), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
+    }
+
+    /// macOS port: the title took a reading of device `index`. The mouse's
+    /// motion is spent: the next stick is the motion after this one, so a
+    /// still mouse hands a centred stick.
+    fn handed(&mut self, index: usize) {
+        if index == FALLBACK {
+            self.look.clear();
+        }
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
@@ -861,6 +921,7 @@ extern "system" fn current_reading(
         && let Some(index) = handed
     {
         state.mac.handed(index, now());
+        state.handed(index);
     }
     hr
 }
@@ -955,6 +1016,7 @@ extern "system" fn temporal_reading(
     let hr = hand(out, history.iter().rev().find(|r| r.timestamp <= time));
     if hr == S_OK {
         state.mac.handed(index, now());
+        state.handed(index);
     }
     hr
 }
@@ -1693,6 +1755,8 @@ mod tests {
         keys: Vec<KeyState>,
         scripted: Vec<KeyState>,
         rumble: Vec<(usize, u16, u16)>,
+        /// `None` while the window lacks focus.
+        mouse: Option<Motion>,
     }
 
     struct Fake(Arc<Mutex<FakeHost>>);
@@ -1703,6 +1767,9 @@ mod tests {
         }
         fn keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().keys.clone()
+        }
+        fn mouse(&mut self) -> Option<Motion> {
+            self.0.lock().unwrap().mouse
         }
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().scripted.clone()
@@ -2045,6 +2112,64 @@ mod tests {
         for r in order {
             release(r);
         }
+    }
+
+    /// The mouse's motion turns the right stick, stays there until the title
+    /// reads it (a slow frame loses nothing), and the reading spends it (a
+    /// still mouse hands a centred stick).
+    #[test]
+    fn the_mouse_turns_the_right_stick_until_the_title_reads_it() {
+        let (hub, host) = fake();
+        host.lock().unwrap().mouse = Some(Motion { dx: 30.0, dy: 0.0 });
+        hub.poll();
+        // No new motion: what the title has not read may not be lost.
+        host.lock().unwrap().mouse = Some(Motion::default());
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).right_x, 0.5);
+        release(r);
+        // The reading spent it.
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!((pad(r).right_x, pad(r).right_y), (0.0, 0.0));
+        release(r);
+        // A diagonal is no faster than a straight move, and screen down is
+        // stick down.
+        host.lock().unwrap().mouse = Some(Motion {
+            dx: 120.0,
+            dy: 120.0,
+        });
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let (x, y) = (pad(r).right_x, pad(r).right_y);
+        assert!(x.hypot(y) <= 1.0 + 1e-6, "{x} {y}");
+        assert!(x > 0.0 && y < 0.0, "down is down: {x} {y}");
+        release(r);
+    }
+
+    /// Off the focus: no motion, no buttons, and what was pending is dropped.
+    #[test]
+    fn without_the_focus_the_mouse_moves_nothing() {
+        let (hub, host) = fake();
+        host.lock().unwrap().mouse = Some(Motion { dx: 30.0, dy: 0.0 });
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).right_x, 0.5);
+        release(r);
+        // Cmd-Tab away: what was pending goes with the focus.
+        host.lock().unwrap().mouse = Some(Motion { dx: 12.0, dy: 0.0 });
+        hub.poll();
+        host.lock().unwrap().mouse = None;
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r), PadState::default());
+        release(r);
+        // Back, with no motion since: still centred.
+        host.lock().unwrap().mouse = Some(Motion::default());
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).right_x, 0.0);
+        release(r);
     }
 
     /// The stand-in's title carries the input layer beside the title's own

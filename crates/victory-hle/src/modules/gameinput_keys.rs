@@ -281,8 +281,8 @@ fn set(rows: &mut Vec<Row>, row: Row) {
 pub(super) struct Layout {
     on_foot: Vec<Row>,
     driving: Vec<Row>,
-    /// `pc`: two layers, and the mouse turns the right stick.
-    layers: bool,
+    /// `pc`: two layers, and the mouse turning the right stick.
+    pc: bool,
 }
 
 impl Layout {
@@ -294,17 +294,22 @@ impl Layout {
                 Layout {
                     driving: driving_table(&on_foot),
                     on_foot,
-                    layers: true,
+                    pc: true,
                 }
             }
             Configured::Console => Layout {
                 on_foot: rows(&CONSOLE),
                 driving: Vec::new(),
-                layers: false,
+                pc: false,
             },
         };
         layout.overridden(&input.keys);
         layout
+    }
+
+    /// `pc`: two layers, and the mouse on the right stick.
+    pub(super) fn pc(&self) -> bool {
+        self.pc
     }
 
     /// The pad `held` (virtual keys) sends in `layer`.
@@ -353,7 +358,7 @@ impl Layout {
                 input,
             };
             if driving {
-                if !self.layers {
+                if !self.pc {
                     tracing::warn!(
                         key = name,
                         "input.keys: the console layout has one layer; 'drive.' is left out"
@@ -367,7 +372,7 @@ impl Layout {
             let own = DRIVING
                 .iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case(&row.name));
-            if self.layers && !own {
+            if self.pc && !own {
                 set(&mut self.driving, row.clone());
             }
             set(&mut self.on_foot, row);
@@ -403,7 +408,7 @@ pub(super) fn console_fold(keys: &[super::KeyState]) -> PadState {
     static CONSOLE_LAYOUT: std::sync::LazyLock<Layout> = std::sync::LazyLock::new(|| Layout {
         on_foot: rows(&CONSOLE),
         driving: Vec::new(),
-        layers: false,
+        pc: false,
     });
     let held: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
     CONSOLE_LAYOUT.fold(Layer::OnFoot, &held)

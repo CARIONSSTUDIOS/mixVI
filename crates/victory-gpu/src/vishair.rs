@@ -2155,7 +2155,7 @@ mod tests {
         // one over a head (column 3, band 1) with 40, and the one over the
         // ponytail behind it (column 9, band 5) with 7.
         let mut counts = vec![0u64; 16 * 10];
-        counts[1 * 16 + 3] = 40;
+        counts[16 + 3] = 40;
         counts[5 * 16 + 9] = 7;
         let text = blocks_text(&counts, 1066, 600);
         assert_eq!(

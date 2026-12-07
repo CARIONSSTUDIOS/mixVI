@@ -652,6 +652,16 @@ impl Recording {
         Some(p)
     }
 
+    /// The place of a title address a draw's buffer slot names:
+    /// [`Recording::translate_cached`], and, when no wrap holds it, its page
+    /// wrapped from the title's committed memory and the lookup made again
+    /// (`crate::slot_miss`). A vertex slot whose address came back with
+    /// nothing used to be bound over `metal::pages::zeros` and drawn as a
+    /// point; a valid address always reads the title's bytes on D3D12.
+    fn translate_slot(&mut self, va: u64, len: u64) -> Option<crate::metal::memory::Place> {
+        self.translate_cached(va, len).or_else(|| crate::metal::memory::translate_slot(va, len))
+    }
+
     fn translate_root_view_cached(&mut self, va: u64) -> Option<crate::metal::memory::Place> {
         if va == 0 {
             return None;
@@ -2247,18 +2257,19 @@ impl Recording {
                     let v = self.vertex[slot as usize].filter(|v| v.address != 0);
                     let place = v
                         .inspect(|v| crate::metal::pages::name_holding(v.address, u64::from(v.size)))
-                        .and_then(|v| Some((self.translate_cached(v.address, u64::from(v.size))?, v.stride)));
+                        .and_then(|v| Some((self.translate_slot(v.address, u64::from(v.size))?, v.stride)));
                     match (place, v) {
                         (Some((p, stride)), Some(v)) => {
                             fixes[n_fixes] = (k, v.address, u64::from(v.size));
                             n_fixes += 1;
                             (slot, p.handle, p.offset, stride)
                         }
-                        // mac: the slot names title memory and no wrap holds it,
-                        // so the fetch reads zeros and every vertex of this draw
-                        // is the origin. The draw is not dropped, it is drawn as
-                        // nothing, and no count saw it (`crate::dropstat`,
-                        // `VICTORY_DRAW_DROP_STATS=1`).
+                        // mac: the slot names title memory and the port has none
+                        // to read there - the title freed it, or never committed
+                        // it (a miss `crate::slot_miss` could not repair): the
+                        // fetch reads zeros and every vertex of this draw is the
+                        // origin. The draw is not dropped, it is drawn as nothing,
+                        // and `crate::dropstat` counts it (`VICTORY_DRAW_DROP_STATS=1`).
                         (None, Some(_)) => {
                             let key = || crate::pipeline::key_of(pipeline);
                             crate::dropstat::note_zero_vertex_buffer(key);
@@ -2889,7 +2900,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
         crate::metal::pages::name_holding(address, u64::from(size));
         // R16_UINT (57) or R32_UINT (42).
         let wide = format == 42;
-        let Some(place) = r.translate_cached(address, u64::from(size)) else {
+        let Some(place) = r.translate_slot(address, u64::from(size)) else {
             dropped(r.pipeline as This, crate::dropstat::Why::Place);
             return;
         };
@@ -3683,7 +3694,7 @@ impl Recording {
                 let Some((address, size, format)) = self.index else {
                     return why(6, "no index buffer");
                 };
-                let Some(place) = self.translate_cached(address, u64::from(size)) else {
+                let Some(place) = self.translate_slot(address, u64::from(size)) else {
                     return why(5, "index outside wrap");
                 };
                 let wide = format == 42;
@@ -3718,7 +3729,7 @@ impl Recording {
                 let Some(v) = self.vertex[slot as usize].filter(|v| v.address != 0 && v.stride > 0) else {
                     continue;
                 };
-                let Some(place) = self.translate_cached(v.address, u64::from(v.size)) else {
+                let Some(place) = self.translate_slot(v.address, u64::from(v.size)) else {
                     return why(4, "rect vertex outside wrap");
                 };
                 let avail = u64::from(v.size).min(place.left as u64);
@@ -3776,7 +3787,7 @@ impl Recording {
         let index = match kind {
             1 => match self.index {
                 // R32_UINT (42), else R16_UINT.
-                Some((address, size, format)) => match self.translate_cached(address, u64::from(size)) {
+                Some((address, size, format)) => match self.translate_slot(address, u64::from(size)) {
                     Some(p) => Some((p.handle, p.offset, p.gpu, format == 42, address, u64::from(size))),
                     None => return why(5, "index outside wrap"),
                 },

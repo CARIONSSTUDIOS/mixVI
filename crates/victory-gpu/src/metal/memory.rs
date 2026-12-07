@@ -688,6 +688,126 @@ pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
     translate_checked(va, len).map(|(p, _)| p)
 }
 
+/// [`translate`] for a draw's buffer slot: a vertex or index address the
+/// title named. When no wrap holds it and the title has memory committed
+/// under it, that page is wrapped now and the lookup made again
+/// (`crate::slot_miss`): the bytes are there, only the port's wrap for them
+/// is missing (`wrap_committed` saw no commit, or Metal refused the no-copy
+/// buffer of a lazily deferred chunk, [`wrap_lazy_chunk`]).
+///
+/// `VICTORY_VB_WRAP_RETRY=1` makes that repair ([`crate::slot_miss::retry_on`],
+/// off by default); with it off a miss is answered as before and the address
+/// space is not queried. The draw's own list lock is the caller's, not this
+/// one's, and this takes no `BUILDING`: a heap sync holds `BUILDING` for read
+/// and resolves addresses inside it (`descriptor::metal::sync_changed_serial`),
+/// so a `BUILDING.write()` here would wait on the thread that holds it. Only
+/// [`WRAPS`] is taken, for the insert ([`wrap_page_holding`]).
+///
+/// Not taking `BUILDING` is also what `unwrap` takes before it removes a wrap,
+/// so a title free that lands between the commit this reads and the insert is
+/// open to it, exactly as a lazily wrapped chunk's has been since lazy commits
+/// shipped: same window, same exposure, and closing both is one change.
+pub(crate) fn translate_slot(va: u64, len: u64) -> Option<Place> {
+    if let Some(p) = translate(va, len) {
+        return Some(p);
+    }
+    let retry = crate::slot_miss::retry_on();
+    if crate::slot_miss::unheld(false, retry, || committed_page(va)) == crate::slot_miss::Unheld::WrapPage
+        && wrap_page_holding(va)
+    {
+        return translate(va, len);
+    }
+    None
+}
+
+/// Whether the title has memory committed under `va`, within the 64 KiB page
+/// that holds it: a reservation's hole has none, and a no-copy buffer over one
+/// would fault when the GPU read it, so the page the buffer covers is asked
+/// for whole.
+fn committed_page(va: u64) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    const PAGE: usize = 64 << 10;
+    if va == 0 {
+        return false;
+    }
+    let end = ((va as usize) & !(PAGE - 1)).saturating_add(PAGE);
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is a valid value; the query fills it.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a query of our own address space.
+    let found = unsafe { VirtualQuery(va as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    found != 0
+        && info.State == MEM_COMMIT
+        && (info.BaseAddress as usize).saturating_add(info.RegionSize) >= end
+}
+
+/// Wraps the 64 KiB page holding `va` when no wrap overlaps it, and returns
+/// whether it did. This is the wrap the title's commit should have made and
+/// the port has not ([`translate_slot`]): one page, and a page another wrap
+/// already covers is left alone rather than torn down, since a draw records
+/// here and a teardown drains the GPU.
+///
+/// Its check and its insert are both under [`WRAPS`]'s own write lock - the
+/// table `wrap`, [`wrap_lazy_chunk`] and `unwrap` share - so no other wrap
+/// can be inserted, removed or renamed under it, and the re-check after the
+/// buffer is made drops the one made for a page that was wrapped meanwhile.
+/// The Metal buffer is made before the lock is taken (as
+/// [`wrap_lazy_chunk`] does), so readers are not stalled over
+/// `VirtualProtect` and `newBufferWithBytesNoCopy`. `BUILDING` is not taken:
+/// lock order is `BUILDING` -> [`WRAPS`], and a holder of `WRAPS` waits for
+/// nothing.
+fn wrap_page_holding(va: u64) -> bool {
+    const PAGE: usize = 64 << 10;
+    let Some(m) = super::metal() else { return false };
+    let at = (va as usize) & !(PAGE - 1);
+    let end = at.saturating_add(PAGE);
+    // No page at 0: `translate` answers an address of 0 with nothing at all
+    // (an unset slot, not a miss to repair), and a wrap keyed 0 would be found
+    // by no lookup.
+    if at == 0 {
+        return false;
+    }
+    let overlaps = |map: &BTreeMap<usize, Wrap>| {
+        map.range(..end).next_back().is_some_and(|(&s, w)| s.saturating_add(w.len) > at)
+    };
+    if overlaps(&WRAPS.read().unwrap_or_else(|e| e.into_inner())) {
+        return false;
+    }
+    let Some(w) = wrap_writable(m, at, PAGE) else { return false };
+    let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    if overlaps(&map) {
+        drop(map);
+        m.release(w.handle);
+        return false;
+    }
+    let adjacent = map.range(..at).next_back().is_some_and(|(&s, prev)| s + prev.len == at && prev.touched.load(Ordering::Acquire))
+        || map.get(&end).is_some_and(|next| next.touched.load(Ordering::Acquire));
+    let id = super::pages::added(at as u64, PAGE as u64, w.gpu);
+    map.insert(
+        at,
+        Wrap {
+            len: PAGE,
+            handle: w.handle,
+            base_offset: 0,
+            gpu: w.gpu,
+            id,
+            wrap_id: next_wrap_id(),
+            owned: true,
+            root_only: AtomicBool::new(false),
+            touched: AtomicBool::new(false),
+            last_frame: AtomicU64::new(crate::frame::current()),
+            allocation: allocation_base(at),
+        },
+    );
+    WRAPPED.fetch_add(PAGE as u64, Ordering::Relaxed);
+    WRAP_EPOCH.fetch_add(1, Ordering::Release);
+    if adjacent {
+        MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+    drop(map);
+    super::budget::register(w.handle, PAGE as u64);
+    true
+}
+
 /// Resolves a raw or structured SRV with the complete byte range declared
 /// by its descriptor. Large owned spans can omit unrelated boundary pages.
 #[track_caller]

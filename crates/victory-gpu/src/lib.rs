@@ -221,6 +221,11 @@ mod serial_clocks;
 // mac: the lists' slot steps, counted, and `VICTORY_SLOT_STEPS` (`notes/slot-steps.md`).
 #[cfg(any(windows, test))]
 mod slot_steps;
+// mac: a draw's buffer slot whose title address no wrap holds: bind the wrap,
+// wrap the page the title has memory under, or read nothing; plain std, so its
+// tests run everywhere.
+#[cfg(any(windows, test))]
+mod slot_miss;
 // from notmytempo: the copies into host copies, counted, and
 // `VICTORY_NMT_COPIES` (`notes/prep-nmt-copies.md`); plain std, so its tests
 // run everywhere.

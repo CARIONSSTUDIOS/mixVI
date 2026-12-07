@@ -36,6 +36,10 @@ mod ambient_estimate_set;
 mod ambient_set;
 #[cfg(windows)]
 mod alias;
+// mac: `VICTORY_ALIAS_BLAME`, which way one surface comes to show another
+// resource's picture; plain std, so its rules' tests run everywhere.
+#[cfg(any(windows, test))]
+mod alias_blame;
 // mac: `VICTORY_ALPHA_LIGHT=0|<scale>`, off by default.
 #[cfg(windows)]
 mod alpha_light;

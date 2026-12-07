@@ -2755,9 +2755,18 @@ fn texture_entry(
             }
             // The copy was asked for and brought nothing: the slot keeps its
             // stand-in under its own record's key, so nothing asks again
-            // unless the title rewrites the slot.
+            // unless the title rewrites the slot. Where the title texture has
+            // no memory yet (still streaming) the copy may still arrive, so
+            // the slot is asked for again like a refused one
+            // (`VICTORY_METAL_STANDIN_FIX`).
             None => {
                 meta.stand_in = Some(StandIn::MakeFailed);
+                if crate::mac_switches::retry_failed_make(
+                    crate::mac_switches::standin_fix(),
+                    crate::resource::texture_memory(resource).is_some(),
+                ) {
+                    meta.deferred = true;
+                }
                 return None;
             }
         }

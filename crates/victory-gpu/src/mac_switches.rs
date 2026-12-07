@@ -1049,6 +1049,41 @@ fn heap_sync_fast_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
 }
 
+/// Whether a slot whose copy could not be made because the title's texture has
+/// no memory yet is asked for again on a later sync, instead of settling on
+/// its 1x1 stand-in under its own record's key, where nothing asks again and
+/// the picture stays black for good (`StandIn::MakeFailed`). Off unless
+/// `VICTORY_METAL_STANDIN_FIX=1`.
+///
+/// The larp handle path already treats "not made yet" as a refusal, for the
+/// same reason (`metal/texture.rs`: "Without it the slot stayed null for good
+/// (hair and a phone's screen missing, 6 December)").
+pub(crate) fn standin_fix() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = standin_fix_rule(std::env::var("VICTORY_METAL_STANDIN_FIX").ok().as_deref());
+        if on {
+            tracing::info!(
+                "VICTORY_METAL_STANDIN_FIX=1: a slot whose copy brought nothing for want of the title texture's memory is asked for again, instead of settling on its 1x1 stand-in"
+            );
+        }
+        on
+    })
+}
+
+fn standin_fix_rule(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
+/// Whether a make that brought no copy leaves its slot to be asked for again:
+/// only where the copy failed for want of the title texture's memory, which
+/// may still arrive, and the fix is on. A record nothing can make a copy from
+/// never becomes makeable, so it keeps its stand-in without a retry of every
+/// sync that touches its page.
+pub(crate) fn retry_failed_make(fix_on: bool, title_has_memory: bool) -> bool {
+    fix_on && !title_has_memory
+}
+
 /// Whether marked and snapshot copy-backs scan 8 bytes at a time, batch
 /// marked-page tracker and guard locks, and write back only coalesced changed
 /// byte spans (`crate::copy_back_spans`, `crate::shadow::copy_back_fast`).
@@ -1840,7 +1875,8 @@ pub(crate) fn key(
 pub(crate) mod tests {
     use super::{
         AliasPhysical, WithheldCopies, alias_physical_rule, withheld_copies_rule, copy_order, epoch, heap_locks, copy_back_spans_rule, heap_sync_fast_rule, heap_sync_pause,
-        heap_sync_threads, key, overlapping_rule, quick, setting, spans_rule, texture_workers,
+        heap_sync_threads, key, overlapping_rule, quick, setting, spans_rule, standin_fix_rule,
+        retry_failed_make, texture_workers,
         uav_size, whole_wave_lds, writers,
     };
 
@@ -1966,6 +2002,24 @@ pub(crate) mod tests {
         for off in [None, Some(""), Some("0"), Some("2"), Some("on")] {
             assert!(!heap_sync_fast_rule(off), "{off:?}");
         }
+    }
+
+    #[test]
+    fn standin_fix_is_on_only_when_asked_for() {
+        assert!(standin_fix_rule(Some("1")));
+        assert!(standin_fix_rule(Some(" 1 ")));
+        for off in [None, Some(""), Some("0"), Some("2"), Some("on")] {
+            assert!(!standin_fix_rule(off), "{off:?}");
+        }
+    }
+
+    /// A make that brought nothing is asked for again only for a texture whose
+    /// memory has not come yet: anything else was not a copy to wait for.
+    #[test]
+    fn a_failed_make_is_retried_only_for_a_texture_still_to_come() {
+        assert!(retry_failed_make(true, false), "no memory yet, fix on: ask again");
+        assert!(!retry_failed_make(false, false), "fix off: settle on the stand-in");
+        assert!(!retry_failed_make(true, true), "the memory is there: a retry asks the same again");
     }
 
     thread_local! {

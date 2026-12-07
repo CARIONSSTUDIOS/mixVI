@@ -353,6 +353,11 @@ mod texback;
 // its rules' tests run everywhere.
 #[cfg(any(windows, test))]
 mod tex_epoch;
+// mac: a texture miss that brought nothing the same way last time, answered
+// without the write lock and without a second make (`resolve_neg`); plain std,
+// so its rules' tests run everywhere.
+#[cfg(any(windows, test))]
+mod tex_neg;
 // mac: which kinds of texture a sampled view is not served, so one run says
 // where a surface's pixels come from (`VICTORY_SAMPLED_OFF`); plain std, so its
 // rules' tests run everywhere.

@@ -983,6 +983,14 @@ impl Metal {
             // counts.
             let make_failed_why = crate::descriptor::metal::make_failed_stats();
             let standin_retries = crate::descriptor::metal::standin_retry_stats();
+            // mac: and what the `resolve` site's misses did — the ones a kept
+            // answer took (`resolve_neg=<answered>/<asked>`, misses answered
+            // without the write lock and the make, of the misses that made
+            // nothing), how many answers are held, and the records answered
+            // without a key at all (`resolve_null`, whose descriptor names no
+            // texture).
+            let (neg_answered, neg_asked, neg_held, resolve_miss) = texture::neg_counts();
+            let resolve_null = texture::take_null_fast();
             // mac: and what a stage stored through a slot holding the port's
             // stand-in, by program (`crate::uav_standin`): a formatted store
             // through such a slot goes into the dummy, and whatever reads the
@@ -1140,6 +1148,10 @@ impl Metal {
                 make_failed_why = ?make_failed_why,
                 standin_retries = ?standin_retries,
                 standin_woken,
+                resolve_neg = format_args!("{neg_answered}/{neg_asked}"),
+                resolve_neg_held = neg_held,
+                resolve_miss,
+                resolve_null,
                 targets_forgotten,
                 device_mib = set.allocated >> 20,
                 device_budget_mib = device_budget >> 20,

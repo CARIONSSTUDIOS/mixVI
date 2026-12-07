@@ -889,6 +889,20 @@ impl MetalHeap {
         }
     }
 
+    /// The record key slot `index` was made from (0: null or never made), as
+    /// the sync that reads the title's records compares against it.
+    #[inline]
+    pub(crate) fn made(&self, index: u32) -> u64 {
+        self.keys.get(index as usize).map_or(0, |key| key.load(Ordering::Acquire))
+    }
+
+    /// Makes the slots a sync found changed (`reports::take_changed` read and
+    /// compared their records): the same writes [`Self::sync_ranges`] makes
+    /// from what it finds itself.
+    pub(crate) fn sync_slots(&self, changed: &[(u32, u64)]) {
+        self.sync_changed(changed, false);
+    }
+
     /// Whether frame `frame` has not had its whole scan yet (and takes it).
     pub(crate) fn scan_due(&self, frame: u64) -> bool {
         self.scanned.swap(frame, Ordering::Relaxed) != frame

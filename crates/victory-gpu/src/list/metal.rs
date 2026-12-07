@@ -891,6 +891,7 @@ impl Recording {
             fill: p.raster.fill,
             bias: p.raster.bias,
             clip: p.raster.clip,
+            conservative: p.raster.conservative,
         });
         if let Some(t) = target
             && crate::vishair::arm_strand_snapshot()

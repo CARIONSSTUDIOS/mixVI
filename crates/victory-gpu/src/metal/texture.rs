@@ -1835,6 +1835,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if HAS_UNTRIED.swap(false, Ordering::AcqRel) {
         UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
+    let planning = std::time::Instant::now();
     let (todo, to_detach): (Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>) = {
         let mut viewed = VIEWED.write().unwrap_or_else(|e| e.into_inner());
         if viewed.is_empty() {
@@ -1929,11 +1930,13 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         crate::metal_upload::note(held, bytes);
         (out, detach)
     };
+    crate::upload_parts::add(crate::upload_parts::Part::Plan, planning.elapsed());
     // Drop write-watch trackers for textures no longer viewed or now GPU-written
     // outside all descriptor/VIEWED locks so dead textures leave `GUARDS`.
     for t in to_detach {
         t.detach_tracked();
     }
+    let taking = std::time::Instant::now();
     // Phase 1 (single-threaded): attach trackers and take dirty pages without
     // spawning a multi-thread convoy on `watch::PROTECT_SYSCALL`.
     let mut work: Vec<DirtyWork> = Vec::with_capacity(todo.len());
@@ -1952,6 +1955,8 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             work.push(dw);
         }
     }
+    crate::upload_parts::add(crate::upload_parts::Part::Take, taking.elapsed());
+    let detiling = std::time::Instant::now();
     // Phase 2 (parallel): read memory, hash/detile dirty subresources/rows with
     // zero `watch` locks held.
     let stagings: Vec<Staging> = if work.is_empty() {
@@ -2014,6 +2019,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         }
         batch.finish().into_iter().collect()
     };
+    crate::upload_parts::add(crate::upload_parts::Part::Detile, detiling.elapsed());
     stagings
 }
 

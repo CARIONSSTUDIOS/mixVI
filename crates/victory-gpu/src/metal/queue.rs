@@ -1271,8 +1271,12 @@ fn collect_uploads(frame: u64, full: bool) -> (super::Stream, Vec<super::texture
     };
     staging.extend(super::texture::viewedmips::uploads(frame, &mut uploads));
     staging.extend(super::texture::refresh_materials(&mut uploads));
-    // mac: textures of larp's handles whose change completed (VICTORY_LARP_MIPS).
+    // mac: textures of larp's handles whose change completed (VICTORY_LARP_MIPS),
+    // timed apart on the frame line's `upload_parts_ms` because its fill is not
+    // a detile of the frame's textures and does not scale with them.
+    let larp = std::time::Instant::now();
     staging.extend(super::larp_textures::drain(&mut uploads));
+    crate::upload_parts::add(crate::upload_parts::Part::Larp, larp.elapsed());
     if full {
         // `VICTORY_METAL_TEXTURE_VERIFY=<n>` (nothing without it): after the
         // frame's own check, so that what it finds differing is what that

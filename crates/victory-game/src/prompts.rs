@@ -22,6 +22,9 @@ use victory_formats::gfx::{
     self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite,
 };
 
+#[cfg(any(windows, test))]
+mod font;
+
 /// An offset from an image's base to an 8-byte pointer.
 #[derive(Debug, Clone, Copy)]
 pub struct PointerOffset(pub u32);

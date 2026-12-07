@@ -456,11 +456,7 @@ mod tests {
         // L on the right stick) are not the pc layer's at all.
         assert_eq!(label(Device::Keys, Layer::OnFoot, button(0x4000)), None);
         assert_eq!(
-            super::labels_in(
-                crate::config::Layout::Console,
-                Device::Keys,
-                Layer::OnFoot
-            ),
+            super::labels_in(crate::config::Layout::Console, Device::Keys, Layer::OnFoot),
             []
         );
         assert_eq!(

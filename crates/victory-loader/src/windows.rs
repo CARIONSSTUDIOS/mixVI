@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::ffi::{CString, c_void};
+use std::ops::Range;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -209,6 +210,19 @@ impl LoadedImage {
     /// Parsed from the original image (imports, entry point, TLS callbacks).
     pub fn info(&self) -> &ImageInfo {
         &self.info
+    }
+
+    /// The address range of the image's code: `.text`, where a pointer the
+    /// title keeps in its data must aim for a hook to be placed at all
+    /// (`victory_game::prompts`' hook).
+    pub fn code_range(&self) -> Option<Range<u64>> {
+        let text = self
+            .info
+            .sections
+            .iter()
+            .find(|section| section.name.starts_with(".text"))?;
+        let start = u64::try_from(self.base()).ok()?.checked_add(u64::from(text.rva))?;
+        Some(start..start.checked_add(u64::from(text.virtual_size))?)
     }
 
     /// Address of an export of the image, if it has one by that name.

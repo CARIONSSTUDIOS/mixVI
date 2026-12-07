@@ -24,6 +24,8 @@ use victory_formats::gfx::{
 
 #[cfg(any(windows, test))]
 mod font;
+#[cfg(any(windows, test))]
+pub mod hook;
 
 /// An offset from an image's base to an 8-byte pointer.
 #[derive(Debug, Clone, Copy)]

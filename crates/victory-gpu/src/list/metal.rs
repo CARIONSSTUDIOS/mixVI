@@ -360,6 +360,13 @@ pub(crate) struct Recording {
     /// writes through `u10`, as the last `arguments_into` resolved that slot;
     /// taken by the dispatch that zeroes it once a frame.
     vis_out: Option<Arc<MetalTexture>>,
+    /// mac (`VICTORY_UAV_STANDIN_FIX`): an unordered slot the last
+    /// `arguments_into` named whose view is the port's stand-in — a stage
+    /// that stores through it writes into the dummy — with the heap it is in,
+    /// so the dispatch that follows asks once more after the makes this
+    /// recording scheduled, and leaves itself out if it is still one
+    /// (`crate::uav_standin`).
+    uav_dummy: Option<(u32, &'static crate::descriptor::metal::MetalHeap)>,
     /// mac (`VICTORY_VISHAIR_PROBE`): the target the strand hair's draws
     /// rendered into this window, downloaded at the end of the pass they were
     /// in so its texels can be counted (`crate::vishair::note_strand_snapshot`).
@@ -1135,6 +1142,7 @@ impl Recording {
         out.clear();
         arg_fixes.clear();
         self.vis_out = None;
+        self.uav_dummy = None;
         let (shader, visibility) = &p.stages[stage];
         let Some(translated) = shader.translated() else { return false };
         // mac: the draw's pixel program (or this stage's when it has none),
@@ -1434,6 +1442,20 @@ impl Recording {
                     if ray {
                         crate::ray_probe::note(ray_input(u, at, index, twin));
                     }
+                    // mac: a writable slot holding the port's stand-in
+                    // (`crate::uav_standin`): a formatted store through it goes
+                    // into the dummy while whatever reads the buffer next reads
+                    // the title's own, so a run counts them (`uav_standins` on
+                    // the frame line) and the dispatch that follows may leave
+                    // itself out (`VICTORY_UAV_STANDIN_FIX`).
+                    if crate::uav_standin::loses_writes(
+                        u.kind,
+                        twin.stands_in(index),
+                        twin.buffer_by_design(index),
+                    ) {
+                        crate::uav_standin::note(&named.hash);
+                        self.uav_dummy = Some((index, twin));
+                    }
                     // mac: one read of this stage of this draw, for a program
                     // the dump names: whether the slot stands in is what says
                     // whether the program's own input is missing.
@@ -1685,6 +1707,35 @@ impl Recording {
                     on
                 });
             }
+        }
+        true
+    }
+
+    /// mac (`VICTORY_UAV_STANDIN_FIX`): whether the dispatch this stage just
+    /// recorded must be left out because an unordered slot it names still
+    /// holds the port's stand-in after the makes this recording scheduled
+    /// (`crate::uav_standin`). Only where the slot has no address either: then
+    /// no store through it, formatted or byte-addressed, could have landed, so
+    /// leaving the dispatch out loses nothing and whatever reads those buffers
+    /// reads the last dispatch that ran. A stand-in *with* its address still
+    /// runs (its byte-addressed stores do land) and is counted. Says so, a
+    /// bounded number of times a run.
+    fn writes_into_a_dummy(&mut self, p: &crate::pipeline::metal::MetalPipeline) -> bool {
+        let Some((index, twin)) = self.uav_dummy.take() else { return false };
+        if !crate::uav_standin::fix()
+            || !twin.stands_in(index)
+            || twin.buffer_by_design(index)
+            || twin.address_at(index) != 0
+        {
+            return false;
+        }
+        if crate::uav_standin::next_left_out_line() {
+            tracing::warn!(
+                program = p.stages.first().map_or("-", |(shader, _)| shader.hash.as_str()),
+                slot = index,
+                "VICTORY_UAV_STANDIN_FIX=1: a dispatch stores through a slot holding the stand-in, so \
+                 it is left out and whatever reads those buffers reads the last dispatch that ran"
+            );
         }
         true
     }
@@ -2875,6 +2926,15 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             r.arg_fixes = arg_fixes;
             return;
         }
+        // mac (`VICTORY_UAV_STANDIN_FIX`): a stage that stores through a slot
+        // holding the stand-in would write into the dummy
+        // (`crate::uav_standin`): left out, its consumer reads the last data
+        // that landed.
+        if r.writes_into_a_dummy(p) {
+            r.arg_buf = args;
+            r.arg_fixes = arg_fixes;
+            return;
+        }
         // `XboxBvhBuilder.dll` copy/init kernel `c42a31951201f9a0`: copies 16-byte chunks
         // from `src` (words[16..18]) to `dst` (words[18..20]) and resets the root AABB only
         // when `flag` (words[21]) != 0. When `src == dst && flag == 0` it is a pure self-copy
@@ -3416,6 +3476,12 @@ impl Recording {
                 return true;
             }
             self.apply_pending_twin_uses();
+            // mac (`VICTORY_UAV_STANDIN_FIX`): as the direct dispatch above.
+            if self.writes_into_a_dummy(p) {
+                self.arg_buf = arguments;
+                self.arg_fixes = arg_fixes;
+                return true;
+            }
             self.probe_before_dispatch(p);
             self.probe_ray_dispatch_indirect(p, records_va, at, stride, max, count_va.zip(counted));
             if let Some((_, dump)) = &trace_capture {

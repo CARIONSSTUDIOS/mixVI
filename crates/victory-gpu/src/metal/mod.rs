@@ -948,6 +948,19 @@ impl Metal {
             // counts.
             let make_failed_why = crate::descriptor::metal::make_failed_stats();
             let standin_retries = crate::descriptor::metal::standin_retry_stats();
+            // mac: and what a stage stored through a slot holding the port's
+            // stand-in, by program (`crate::uav_standin`): a formatted store
+            // through such a slot goes into the dummy, and whatever reads the
+            // buffer reads the title's own — a silence, where a sampled
+            // stand-in is at least a visible one. Always counted, so a run says
+            // whether any program does it, not only the one asked about
+            // (`VICTORY_UAV_STANDIN_FIX` is the fix).
+            let (uav_standins, uav_standins_by_program) = crate::uav_standin::take();
+            // mac: and why a writable view could not be made, which says
+            // whether a later frame can repair it (`no_memory`) or nothing can
+            // without a different rule (`unaligned`, `format`, `block`,
+            // `refused`).
+            let uav_view_refusals = crate::uav_standin::refusals();
             let set = self.residency();
             let (shadows, shadows_bytes, shadow_blocks_bytes) = crate::descriptor::metal::shadow_stats();
             let device_budget = budget::settings().map_or(0, |s| s.budget);
@@ -1074,6 +1087,9 @@ impl Metal {
                 slots_stood_in_sampled,
                 slots_stood_in_sampled_stuck,
                 buffer_by_design,
+                uav_standins,
+                uav_standins_by_program = ?uav_standins_by_program,
+                uav_view_refusals = ?uav_view_refusals,
                 make_failed_why = ?make_failed_why,
                 standin_retries = ?standin_retries,
                 targets_forgotten,

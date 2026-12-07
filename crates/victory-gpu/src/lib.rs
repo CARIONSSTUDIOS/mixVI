@@ -267,6 +267,11 @@ mod standin_retry;
 // mac: which programs' draws named a slot still standing in after the draw's
 // make (`VICTORY_STANDIN_BY_PROGRAM`); plain std, so its tests run everywhere.
 mod standin_by_program;
+// mac: a dispatch that writes through a slot holding the port's stand-in
+// writes into a dummy nothing reads (`VICTORY_UAV_STANDIN_FIX`, and the frame
+// line's `uav_standins`); plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod uav_standin;
 // mac: whether a character's strand hair was drawn, and whether the strand
 // buffers it draws from held its data (`VICTORY_HAIR_PROBE`); plain std, so its
 // tests run everywhere.

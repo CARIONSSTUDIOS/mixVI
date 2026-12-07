@@ -536,6 +536,21 @@ impl MetalHeap {
         self.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner()).get(&index).cloned()
     }
 
+    /// The title memory the slot's view is bound at, 0 when it has none: a
+    /// buffer view whose address no wrap held is bound at 0, so a shader's
+    /// byte-addressed access through it reaches nothing (`crate::uav_standin`:
+    /// with no address *and* the stand-in for its view, a store through the
+    /// slot cannot land anywhere, and the dispatch that would make it is the
+    /// one a fix can safely leave out).
+    #[inline]
+    pub(crate) fn address_at(&self, index: u32) -> u64 {
+        if index >= self.count {
+            return 0;
+        }
+        // SAFETY: inside our entries.
+        unsafe { self.entries.add(index as usize).read() }.gpu
+    }
+
     /// If slot `index` holds an unordered view of a `crate::texback` texture, returns its title resource.
     pub(crate) fn texback_at(&self, index: u32) -> Option<This> {        let idx = index as usize;
         if idx >= self.count as usize || (self.texback_bits[idx >> 6].load(Ordering::Acquire) & (1u64 << (idx & 63))) == 0 {
@@ -3673,6 +3688,31 @@ fn shadow_typed_view(
 /// and shadows unaligned (`offset % 16 != 0`) typed SRVs so shaders read real
 /// data instead of zeros.
 fn typed_view(
+    place: Option<crate::metal::memory::Place>,
+    address: u64,
+    size: u64,
+    dxgi: u32,
+    unordered: bool,
+    meta: &mut SlotMeta,
+) -> Result<u64, usize> {
+    let made = typed_view_inner(place, address, size, dxgi, unordered, meta);
+    // mac: why a **writable** view could not be made, for the frame line
+    // (`crate::uav_standin`): a slot on the stand-in is a store that lands in
+    // the port's dummy, and the reason says whether a later frame can repair
+    // it or nothing can without a different rule.
+    if unordered
+        && let Err(why) = made
+    {
+        crate::uav_standin::note_refusal(why);
+    }
+    made
+}
+
+/// [`typed_view`]'s body: the texture buffer for `size` bytes of title memory
+/// at `address`, or the code that says why not (`0` a format or size no texel
+/// reader takes, `1` a block-compressed record, `2` an offset unordered views
+/// cannot align, `3` a range no wrap holds, `4` a view Metal refused).
+fn typed_view_inner(
     place: Option<crate::metal::memory::Place>,
     address: u64,
     size: u64,

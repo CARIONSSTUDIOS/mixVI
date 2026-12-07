@@ -78,10 +78,16 @@ static ON_DEMAND_WRAPS: AtomicU64 = AtomicU64::new(0);
 static WRAPPED: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 static WRAP_EPOCH: AtomicU64 = AtomicU64::new(0);
-/// Incremented whenever any touched wrap or span is removed/replaced, or a new
-/// wrap lands immediately adjacent to a touched wrap (so an existing segment's
-/// resolved addresses or root-view spans could change).
-static MOVE_EPOCH: AtomicU64 = AtomicU64::new(1);
+/// Wrap and span retirements, and new wraps landing next to a touched one, each
+/// recorded in a ring with what changed (`crate::epoch_rings`), so `queue::pump`
+/// skips `stream.resolved` unless a segment's own wraps moved
+/// (`VICTORY_METAL_FINE_EPOCHS`, on; `=0` compares the epochs whole as the one
+/// `MOVE_EPOCH` did).
+pub(crate) use crate::epoch_rings::{
+    epochs, fine_on, mode as epochs_mode, note_grown, note_removed as note_removed_wraps,
+    take_notes as take_epoch_notes, valid,
+};
+
 /// Wraps unnamed and taken out of the GPU residency set since the run began,
 /// and their bytes; wraps named again since; and the pairs whose pages are
 /// named again (`readd_at`, `readd_place`).
@@ -132,10 +138,18 @@ pub(crate) fn wrap_epoch() -> u64 {
     WRAP_EPOCH.load(Ordering::Acquire)
 }
 
-/// Epoch bumped only when an active mapping/span could change out from under a
-/// recorded segment (letting `queue::pump` skip `stream.resolved` otherwise).
-pub(crate) fn move_epoch() -> u64 {
-    MOVE_EPOCH.load(Ordering::Acquire)
+/// Returns `true` if every wrap/span recorded in `pins` at `(unmap_epoch,
+/// grow_epoch)` is still in place, so `queue::pump` can submit the segment with
+/// the addresses it recorded instead of resolving them again
+/// (`crate::epoch_rings::valid`).
+pub(crate) fn segment_valid(pins: &Pins, unmap_epoch: u64, grow_epoch: u64) -> bool {
+    valid(
+        pins.had_miss,
+        &pins.wrap_ids,
+        &pins.short_root_ends,
+        unmap_epoch,
+        grow_epoch,
+    )
 }
 
 /// Where `va` is: its wrap's handle, its offset in that buffer (`offset`), its
@@ -256,8 +270,8 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     let first_end = first + w.len;
     // Fast path: this single wrap already reaches `hi_limit`, or no adjacent
     // wrap follows it. Use its existing wrap + page-table pair directly.
-    let found = if first_end >= hi_limit || !map.contains_key(&first_end) {
-        find(&map, va_u)
+    let (found, short_root_end) = if first_end >= hi_limit || !map.contains_key(&first_end) {
+        (find(&map, va_u), (first_end < hi_limit).then_some(first_end))
     } else {
         // Fast path for multi-wrap root views: if an existing span with a pair
         // id already covers `va` and reaches `hi_limit` (or ends at a gap),
@@ -272,22 +286,25 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                 .find(|&(&(s, l), w)| {
                     s + l > va_u && w.id.is_some() && (s + l >= hi_limit || !map.contains_key(&(s + l)))
                 })
-                .map(|(&(s, _), w)| {
+                .map(|(&(s, l), w)| {
                     stamp(w);
                     let offset = va_u - s;
-                    Place {
-                        handle: w.handle,
-                        offset: (w.base_offset + offset) as u64,
-                        wrap_offset: offset as u64,
-                        gpu: w.gpu + offset as u64,
-                        left: w.len - offset,
-                        id: w.id,
-                        wrap_id: w.wrap_id,
-                    }
+                    (
+                        Place {
+                            handle: w.handle,
+                            offset: (w.base_offset + offset) as u64,
+                            wrap_offset: offset as u64,
+                            gpu: w.gpu + offset as u64,
+                            left: w.len - offset,
+                            id: w.id,
+                            wrap_id: w.wrap_id,
+                        },
+                        (s + l < hi_limit).then_some(s + l),
+                    )
                 })
         };
-        if let Some(p) = fast_span {
-            Some(p)
+        if let Some((p, short_end)) = fast_span {
+            (Some(p), short_end)
         } else {
             // Walk forward over contiguous mapped wraps up to `hi_limit`, stopping
             // cleanly at the first unmapped gap rather than failing.
@@ -296,10 +313,14 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                 let Some(next) = map.get(&run_end) else { break };
                 run_end += next.len;
             }
+            let short_end = (run_end < hi_limit).then_some(run_end);
             static PREFER_SECTION: OnceLock<bool> = OnceLock::new();
             let prefer_section = *PREFER_SECTION.get_or_init(|| crate::switch::on("VICTORY_METAL_ROOT_SECTION_SPANS"));
-            span_for_root_view(&map, va_u, first, run_end, lo_limit, prefer_section, buf.is_some())
-                .or_else(|| find(&map, va_u))
+            (
+                span_for_root_view(&map, va_u, first, run_end, lo_limit, prefer_section, buf.is_some())
+                    .or_else(|| find(&map, va_u)),
+                short_end,
+            )
         }
     };
     // A root view over a wrap a sweep unnamed (`evict_idle`) names its pages
@@ -312,8 +333,11 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
         }
         other => other,
     };
+    if let Some(end) = short_root_end {
+        note_short_root(end);
+    }
     if let Some(p) = found {
-        collect(p.handle);
+        collect(p.handle, p.wrap_id);
         super::budget::touch(p.handle);
     }
     found
@@ -804,7 +828,7 @@ fn wrap_page_holding(va: u64) -> bool {
     WRAPPED.fetch_add(PAGE as u64, Ordering::Relaxed);
     WRAP_EPOCH.fetch_add(1, Ordering::Release);
     if adjacent {
-        MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+        note_grown(at);
     }
     drop(map);
     super::budget::register(w.handle, PAGE as u64);
@@ -842,7 +866,7 @@ pub(crate) fn touch_shader_page(va: u64) -> Option<u32> {
 
 /// Like [`translate`], also reporting whether the returned `Place` is a single
 /// contiguous wrap (safe to range-cache for smaller sub-ranges while
-/// `move_epoch` is unchanged) rather than a multi-wrap span.
+/// `unmap_epoch` is unchanged) rather than a multi-wrap span.
 #[track_caller]
 pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     translate_checked_with_padding(va, len, false)
@@ -852,7 +876,9 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
 fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(Place, bool)> {
     if va == 0 {
         MISSES.fetch_add(1, Ordering::Relaxed);
-        note_miss();
+        if !fine_on() {
+            note_miss();
+        }
         return None;
     }
     if let Some(hit) = WRAP_CACHE.with(|c| {
@@ -886,7 +912,7 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
         }
         None
     }) {
-        collect(hit.handle);
+        collect(hit.handle, hit.wrap_id);
         super::budget::touch(hit.handle);
         return Some((hit, true));
     }
@@ -932,7 +958,7 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
         found
     };
     if let Some(p) = found {
-        collect(p.handle);
+        collect(p.handle, p.wrap_id);
         // The GPU work now names this memory: it stays in the residency set
         // (and comes back into it if it had left, `crate::metal_residency`).
         super::budget::touch(p.handle);
@@ -1261,7 +1287,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
         WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
         WRAP_EPOCH.fetch_add(1, Ordering::Release);
         if adj_touched {
-            MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+            note_grown(at);
         }
         drop(map);
         drop(_building);
@@ -1475,7 +1501,7 @@ fn wrap_lazy_chunk(at: usize, len: usize, split_on_refusal: bool) {
     WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
     WRAP_EPOCH.fetch_add(1, Ordering::Release);
     if adj_touched {
-        MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+        note_grown(at);
     }
     super::budget::register(w.handle, len as u64);
 }
@@ -1578,7 +1604,7 @@ pub(crate) fn wrap(at: usize, len: usize) {
                 WRAPPED.fetch_add(len as u64, Ordering::Relaxed);
                 WRAP_EPOCH.fetch_add(1, Ordering::Release);
                 if adj_touched {
-                    MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+                    note_grown(at);
                 }
                 // A wrap of the title's memory: the residency set holds it
                 // until nothing can reach it (`crate::metal_residency`).
@@ -1836,9 +1862,16 @@ static PIN_STATE: Mutex<Option<PinState>> = Mutex::new(None);
 #[derive(Default)]
 pub(crate) struct Pins {
     handles: std::collections::HashSet<super::Handle>,
+    /// Unique `wrap_id`s of every wrap/span translated into this segment,
+    /// checked against [`REMOVED_RING`] in [`segment_valid`].
+    wrap_ids: std::collections::HashSet<u64>,
     /// True if any `translate` / `translate_root_view` missed or crossed a gap
     /// during this `collecting` scope.
     pub(crate) had_miss: bool,
+    /// End addresses where a `translate_root_view` stopped early at an unmapped
+    /// gap before its upper limit (so only a new wrap starting at one of these
+    /// exact addresses can extend a root view in this segment).
+    pub(crate) short_root_ends: std::collections::HashSet<usize>,
 }
 
 impl Pins {
@@ -1846,6 +1879,8 @@ impl Pins {
     /// duplicate pin counts.
     pub(crate) fn extend_from(&mut self, mut other: Pins) {
         self.had_miss |= other.had_miss;
+        self.short_root_ends.extend(other.short_root_ends.drain());
+        self.wrap_ids.extend(other.wrap_ids.drain());
         if other.handles.is_empty() {
             return;
         }
@@ -1942,14 +1977,29 @@ fn note_miss() {
     });
 }
 
-fn collect(handle: super::Handle) {
+fn note_short_root(end: usize) {
+    if !fine_on() {
+        return;
+    }
     SINK.with(|s| {
-        if let Some(pins) = s.borrow_mut().as_mut()
-            && pins.handles.insert(handle)
-        {
-            let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            let state = state.get_or_insert_with(PinState::default);
-            *state.counts.entry(handle).or_default() += 1;
+        if let Some(pins) = s.borrow_mut().as_mut() {
+            pins.short_root_ends.insert(end);
+        }
+    });
+}
+
+fn collect(handle: super::Handle, wrap_id: u64) {
+    let fine = fine_on();
+    SINK.with(|s| {
+        if let Some(pins) = s.borrow_mut().as_mut() {
+            if fine && wrap_id != 0 {
+                pins.wrap_ids.insert(wrap_id);
+            }
+            if pins.handles.insert(handle) {
+                let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let state = state.get_or_insert_with(PinState::default);
+                *state.counts.entry(handle).or_default() += 1;
+            }
         }
     });
 }
@@ -2917,6 +2967,7 @@ fn trim_idle_spans(
     let mut bytes = 0;
     let mut roots = 0;
     let mut ids = Vec::new();
+    let mut removed_wrap_ids: Vec<u64> = Vec::new();
     for (_, key, root, resident) in candidates {
         if retired >= EVICTS_PER_SWEEP || bytes >= EVICT_BYTES_PER_SWEEP {
             break;
@@ -2938,22 +2989,22 @@ fn trim_idle_spans(
         for view in crate::descriptor::metal::wrap_gone(w.wrap_id) {
             bury_view(view);
         }
+        removed_wrap_ids.push(w.wrap_id);
         bury_wrap(&w);
         retired += 1;
         bytes += w.len as u64;
         roots += usize::from(root);
     }
     super::pages::free_ids(&ids);
-    if retired != 0 {
-        // Any retirement invalidates a list's recorded root views. A pin only
-        // proves a span is live when the resolve that made it is still the
-        // only path to it, and a recording's root-view cache returns the place
-        // it stored without resolving again, so it never re-pins
-        // (`list::metal::translate_root_view_cached`). A retired root span's
-        // pair id may be another span's by now, so the cache has to be dropped
-        // either way.
-        MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
-    }
+    // Any retirement invalidates a list's recorded root views. A pin only
+    // proves a span is live when the resolve that made it is still the
+    // only path to it, and a recording's root-view cache returns the place
+    // it stored without resolving again, so it never re-pins
+    // (`list::metal::translate_root_view_cached`). A retired root span's
+    // pair id may be another span's by now, so the cache has to be dropped
+    // either way: every retired span's `wrap_id` goes into the ring, whether
+    // or not it still had a pair.
+    note_removed_wraps(&removed_wrap_ids);
     (retired, bytes, roots)
 }
 
@@ -3228,6 +3279,7 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
 
 fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed {
     let mut removed = Removed::default();
+    let mut removed_wrap_ids: Vec<u64> = Vec::new();
     // Spans over any of it go first (with their typed views).
     {
         let end = at.saturating_add(len.max(1));
@@ -3239,6 +3291,7 @@ fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed 
             if let Some(w) = spans.remove(&key) {
                 removed.any_unmapped = true;
                 removed.needs_wait = true;
+                removed_wrap_ids.push(w.wrap_id);
                 if let Some(id) = w.id
                     && super::pages::unmap_pair(id)
                 {
@@ -3279,6 +3332,7 @@ fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed 
             let touched = w.touched.load(Ordering::Acquire);
             if touched || exposed || !views.is_empty() {
                 removed.needs_wait = true;
+                removed_wrap_ids.push(w.wrap_id);
             }
             removed.views.extend(views);
             let w_len = w.len;
@@ -3288,9 +3342,7 @@ fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed 
             WRAPPED.fetch_sub(w_len as u64, Ordering::Relaxed);
         }
     }
-    if removed.needs_wait {
-        MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
-    }
+    note_removed_wraps(&removed_wrap_ids);
     removed
 }
 
@@ -3702,16 +3754,16 @@ mod tests {
         assert!(prior.id.is_some(), "a root view binds through a heap pair");
         let frame = crate::frame::current().saturating_add(90);
         drop(pins);
-        let before = move_epoch();
+        let before = epochs();
         let (retired, _, roots) = trim_idle_spans(frame, 64, false, true, false);
         assert!(retired >= 1 && roots >= 1, "the idle root-only span was retired");
         assert!(!SPANS.read().unwrap().contains_key(&(base, LEN)));
         // A recording's root-view cache hands back the place it stored without
         // resolving again, so it never re-pins: retiring the span has to be
         // enough for the next recorded command to resolve the address afresh
-        // (`list::metal::with` clears on a new `move_epoch`).
+        // (`list::metal::with` clears on a new `unmap_epoch`).
         assert_ne!(
-            move_epoch(),
+            epochs(),
             before,
             "a root-only retirement still rebases recorded views, whose pair id may belong to another span now"
         );

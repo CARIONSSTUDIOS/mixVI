@@ -1438,7 +1438,7 @@ fn ensure_lazy_wrapped(va: usize, len: usize) -> bool {
                 "metal: lazily wrapped commit chunk on GPU access"
             );
         }
-        wrap_lazy_chunk(c_at, c_len, split_lazy_wraps());
+        wrap_lazy_chunk(c_at, c_len, crate::wrap_split::on());
     }
     true
 }
@@ -1458,8 +1458,7 @@ fn wrap_lazy_chunk(at: usize, len: usize, split_on_refusal: bool) {
     let Some(w) = wrap_writable(m, at, len) else {
         // A no-copy buffer cannot span a hole in the backing memory. Keep
         // the usable portions down to the console's 64 KiB GPU page size.
-        const PAGE: usize = 64 << 10;
-        let half = if split_on_refusal { (len / 2) / PAGE * PAGE } else { 0 };
+        let half = if split_on_refusal { crate::wrap_split::half(len) } else { 0 };
         if half != 0 {
             static SPLITS: AtomicU64 = AtomicU64::new(0);
             if SPLITS.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -3165,11 +3164,6 @@ fn finish_removed(removed: Removed) {
     }
 }
 
-fn split_lazy_wraps() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_METAL_SPLIT_LAZY_WRAPS"))
-}
-
 /// A zero-size release at the reservation base includes committed islands
 /// on the far side of a reserved hole.
 fn reservation_len(at: usize) -> usize {
@@ -3194,7 +3188,7 @@ fn reservation_len(at: usize) -> usize {
 }
 
 pub(crate) fn unmap_title_memory(at: usize, len: usize) {
-    unmap_title_memory_spanning(at, len, release_spans_reservation(split_lazy_wraps(), crate::descriptor::metal::sync_fast_on()));
+    unmap_title_memory_spanning(at, len, release_spans_reservation(crate::wrap_split::on(), crate::descriptor::metal::sync_fast_on()));
 }
 
 /// Whether a zero-size (whole-allocation) release takes every wrap in the

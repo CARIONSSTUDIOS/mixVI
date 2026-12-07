@@ -2657,12 +2657,9 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         // frame, before this frame's first pass writes it. A `umax` onto bytes a
         // previous frame left can never write a lower value, so an output nobody
         // seeded shows what was there instead of what this frame drew.
-        if let Some(t) = r.vis_out.take() {
-            crate::vishair::clear_out(&mut r.current.stream, &t);
-            // mac (`VICTORY_VISHAIR_PROBE`): once a window, copy what the pass
-            // left in it into a shared buffer and count it when the GPU has run
-            // the copy - what no run has been able to say about `u10` itself.
-            r.snapshot_out(&t);
+        let vis_out = r.vis_out.take();
+        if let Some(t) = &vis_out {
+            crate::vishair::clear_out(&mut r.current.stream, t);
         }
         // mac (`VICTORY_VISHAIR_FIX`): the hair's visibility pass runs between two
         // compute boundaries, so the 64-bit atomics it makes into its output are
@@ -2677,6 +2674,12 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         if alone {
             r.current.stream.compute_boundary();
             crate::vishair::note_island();
+        }
+        // mac (`VICTORY_VISHAIR_PROBE`): once a window, copy what this dispatch
+        // left in the pass's output into a shared buffer and count it when the
+        // GPU has run the copy - what no run has been able to say about `u10`.
+        if let Some(t) = &vis_out {
+            r.snapshot_out(t);
         }
         if alternate.is_some() {
             tracing::info!(frame = crate::frame::current(), ?groups, "metal checkerboard lockstep comparison dispatched");
@@ -3156,9 +3159,9 @@ impl Recording {
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             // mac (`VICTORY_VISHAIR_CLEAR`, `VICTORY_VISHAIR_PROBE`): as the
             // direct dispatch above.
-            if let Some(t) = self.vis_out.take() {
-                crate::vishair::clear_out(&mut self.current.stream, &t);
-                self.snapshot_out(&t);
+            let vis_out = self.vis_out.take();
+            if let Some(t) = &vis_out {
+                crate::vishair::clear_out(&mut self.current.stream, t);
             }
             // mac (`VICTORY_VISHAIR_FIX`): as the direct dispatch above, for the
             // hair's visibility pass issued from a record table.
@@ -3172,6 +3175,10 @@ impl Recording {
             if alone {
                 self.current.stream.compute_boundary();
                 crate::vishair::note_island();
+            }
+            // mac (`VICTORY_VISHAIR_PROBE`): as the direct dispatch above.
+            if let Some(t) = &vis_out {
+                self.snapshot_out(t);
             }
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);

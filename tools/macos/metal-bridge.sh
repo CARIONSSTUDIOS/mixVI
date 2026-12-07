@@ -42,6 +42,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
+#include <objc/runtime.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
@@ -4195,6 +4196,44 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
 struct submit_args { u64 stream, words, ok, serial, bad; };
+
+// `VICTORY_METAL_IMP_CACHE=1`: the four MTLComputeCommandEncoder methods a
+// dispatch calls and the indirect draw methods of a render pass are looked up
+// once per encoder class with `methodForSelector:` and then called through the
+// IMP, so encoding a frame stops paying an `objc_msgSend` class lookup on each
+// one. Off by default; an unresolved IMP means the message send, so the switch
+// only changes the calls it resolved (macbox-gdk 78666b3 and abc9ac6).
+static int imp_cache = -1;
+static int imp_cache_on(void)
+{
+    if (imp_cache < 0) {
+        const char *v = getenv("VICTORY_METAL_IMP_CACHE");
+        imp_cache = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+        if (imp_cache) fprintf(stderr, "victory_metal: IMP cache on (compute dispatch and indirect draw)\n");
+    }
+    return imp_cache;
+}
+
+static void (*fn_c_pipe)(id, SEL, id<MTLComputePipelineState>);
+static void (*fn_c_boff)(id, SEL, NSUInteger, NSUInteger);
+static void (*fn_c_disp)(id, SEL, MTLSize, MTLSize);
+static void (*fn_c_idisp)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize);
+
+/// Resolves the compute encoder's IMPs for its class the first time one is
+/// needed, and again only if a later encoder is of another class.
+static void compute_imp_resolve(id<MTLComputeCommandEncoder> enc)
+{
+    static Class cached = Nil;
+    if (!imp_cache_on()) return;
+    if (fn_c_pipe && object_getClass((id)enc) == cached) return;
+    cached = object_getClass((id)enc);
+    fn_c_pipe = (void (*)(id, SEL, id<MTLComputePipelineState>))[(id)enc methodForSelector:@selector(setComputePipelineState:)];
+    fn_c_boff = (void (*)(id, SEL, NSUInteger, NSUInteger))[(id)enc methodForSelector:@selector(setBufferOffset:atIndex:)];
+    fn_c_disp = (void (*)(id, SEL, MTLSize, MTLSize))[(id)enc methodForSelector:@selector(dispatchThreadgroups:threadsPerThreadgroup:)];
+    fn_c_idisp = (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize))[(id)enc
+        methodForSelector:@selector(dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:)];
+}
+
 static NTSTATUS submit(void *p)
 {
     static _Thread_local int submit_qos_set = 0;
@@ -4291,6 +4330,17 @@ static NTSTATUS submit(void *p)
                     (bmode & BARRIER_FORCE_DIRTY) != 0, (bmode & BARRIER_FORCE_BATCH) != 0);
         }
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
+// The hot compute calls, through the IMP when `VICTORY_METAL_IMP_CACHE=1` has
+// resolved it and as the message send when it has not.
+#define C_PIPE(obj) do { if (fn_c_pipe) fn_c_pipe(compute, @selector(setComputePipelineState:), (obj)); \
+            else [compute setComputePipelineState:(obj)]; } while (0)
+#define C_BOFF2(off) do { if (fn_c_boff) fn_c_boff(compute, @selector(setBufferOffset:atIndex:), (NSUInteger)(off), 2); \
+            else [compute setBufferOffset:(off) atIndex:2]; } while (0)
+#define C_DISPATCH(g, t) do { if (fn_c_disp) fn_c_disp(compute, @selector(dispatchThreadgroups:threadsPerThreadgroup:), (g), (t)); \
+            else [compute dispatchThreadgroups:(g) threadsPerThreadgroup:(t)]; } while (0)
+#define C_IDISPATCH(buf, off, t) do { if (fn_c_idisp) fn_c_idisp(compute, \
+            @selector(dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:), (buf), (NSUInteger)(off), (t)); \
+            else [compute dispatchThreadgroupsWithIndirectBuffer:(buf) indirectBufferOffset:(off) threadsPerThreadgroup:(t)]; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
@@ -4332,7 +4382,7 @@ static NTSTATUS submit(void *p)
             } else \
             compute = [commands computeCommandEncoderWithDispatchType:(serial_compute || (bmode & BARRIER_EVERY)) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             if (labels_enabled()) compute.label = [NSString stringWithFormat:@"c%llu", first_pipeline(stream, at, stream_words, 0)]; \
-            [compute waitForFence:fence]; st_cenc++; }
+            [compute waitForFence:fence]; st_cenc++; compute_imp_resolve(compute); }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
             if (pt_buf && pt_n < PT_ENCODERS) { \
                 MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
@@ -4449,7 +4499,7 @@ static NTSTATUS submit(void *p)
                     // batch emitted before reading those bytes is in the stream
                     // already (`Stream::indirect`).
                     if (direct_ind_c && o[5] == 0 && records == 1 && o[1]) {
-                        if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
+                        if (cur_cpipe != o[8]) { C_PIPE(OBJ(o[8])); cur_cpipe = o[8]; }
                         if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                         if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
                         if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
@@ -4457,15 +4507,14 @@ static NTSTATUS submit(void *p)
                             memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[11], o[12]);
                             tlab_used += (o[12] + 15) & ~15ull;
                             if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
-                            else [compute setBufferOffset:toff atIndex:2];
+                            else C_BOFF2(toff);
                         } else {
                             [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
                             cur_ctlab = 0;
                         }
                         PT_NOTE(o[8], 1);
                         if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
-                        [compute dispatchThreadgroupsWithIndirectBuffer:OBJ(o[1]) indirectBufferOffset:o[2]
-                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
+                        C_IDISPATCH(OBJ(o[1]), o[2], MTLSizeMake(o[13], o[14], o[15]));
                         st_icu1++;
                         st_icc += 1;
                         compute_dirty = 1;
@@ -4563,7 +4612,7 @@ static NTSTATUS submit(void *p)
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }
                     if (off == ~0ull) break;
-                    if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
+                    if (cur_cpipe != o[8]) { C_PIPE(OBJ(o[8])); cur_cpipe = o[8]; }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
                     if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
@@ -4571,7 +4620,7 @@ static NTSTATUS submit(void *p)
                         memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[11], o[12]);
                         tlab_used += (o[12] + 15) & ~15ull;
                         if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
-                        else [compute setBufferOffset:toff atIndex:2];
+                        else C_BOFF2(toff);
                     } else {
                         [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
                         cur_ctlab = 0;
@@ -4579,8 +4628,7 @@ static NTSTATUS submit(void *p)
                     PT_NOTE(o[8], records);
                     if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
                     for (u64 r = 0; r < records; r++)
-                        [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:off + 20 * r
-                                                 threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
+                        C_IDISPATCH(scratch, off + 20 * r, MTLSizeMake(o[13], o[14], o[15]));
                     st_icc += records;
                     compute_dirty = 1;
                     break;
@@ -4615,17 +4663,49 @@ static NTSTATUS submit(void *p)
                     }
                     break;
                 }
-                for (u64 r = 0; r < records; r++) {
-                    u64 rec = off + 20 * r;
-                    if (o[0] == 0 || (o[0] == 1 && rect_expanded_next))
-                        [render drawPrimitives:(MTLPrimitiveType)o[8] indirectBuffer:scratch indirectBufferOffset:rec];
-                    else if (o[0] == 1)
-                        [render drawIndexedPrimitives:(MTLPrimitiveType)o[8] indexType:o[9] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
-                                          indexBuffer:OBJ(o[10]) indexBufferOffset:o[11] indirectBuffer:scratch indirectBufferOffset:rec];
-                    else
-                        [render drawMeshThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:rec
-                                           threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
-                                             threadsPerMeshThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
+                if (o[0] == 0 || (o[0] == 1 && rect_expanded_next)) {
+                    // `VICTORY_METAL_IMP_CACHE=1`: one selector lookup for the
+                    // whole run of records instead of a message send each, and
+                    // the message send when the switch is off.
+                    MTLPrimitiveType prim = (MTLPrimitiveType)o[8];
+                    SEL sel = @selector(drawPrimitives:indirectBuffer:indirectBufferOffset:);
+                    void (*fn)(id, SEL, MTLPrimitiveType, id<MTLBuffer>, NSUInteger) = imp_cache_on()
+                        ? (void (*)(id, SEL, MTLPrimitiveType, id<MTLBuffer>, NSUInteger))[(id)render methodForSelector:sel]
+                        : NULL;
+                    for (u64 r = 0; r < records; r++) {
+                        u64 rec = off + 20 * r;
+                        if (fn) fn(render, sel, prim, scratch, (NSUInteger)rec);
+                        else [render drawPrimitives:prim indirectBuffer:scratch indirectBufferOffset:rec];
+                    }
+                } else if (o[0] == 1) {
+                    MTLPrimitiveType prim = (MTLPrimitiveType)o[8];
+                    MTLIndexType itype = o[9] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
+                    __unsafe_unretained id<MTLBuffer> ibuf = OBJ(o[10]);
+                    NSUInteger ioff = (NSUInteger)o[11];
+                    SEL sel = @selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:);
+                    void (*fn)(id, SEL, MTLPrimitiveType, MTLIndexType, id<MTLBuffer>, NSUInteger, id<MTLBuffer>, NSUInteger) = imp_cache_on()
+                        ? (void (*)(id, SEL, MTLPrimitiveType, MTLIndexType, id<MTLBuffer>, NSUInteger, id<MTLBuffer>, NSUInteger))[(id)render methodForSelector:sel]
+                        : NULL;
+                    for (u64 r = 0; r < records; r++) {
+                        u64 rec = off + 20 * r;
+                        if (fn) fn(render, sel, prim, itype, ibuf, ioff, scratch, (NSUInteger)rec);
+                        else [render drawIndexedPrimitives:prim indexType:itype indexBuffer:ibuf indexBufferOffset:ioff
+                                            indirectBuffer:scratch indirectBufferOffset:rec];
+                    }
+                } else {
+                    MTLSize obj_tg = MTLSizeMake(1, 1, 1);
+                    MTLSize mesh_tg = MTLSizeMake(o[8], o[9], o[10]);
+                    SEL sel = @selector(drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:);
+                    void (*fn)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize, MTLSize) = imp_cache_on()
+                        ? (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize, MTLSize))[(id)render methodForSelector:sel]
+                        : NULL;
+                    for (u64 r = 0; r < records; r++) {
+                        u64 rec = off + 20 * r;
+                        if (fn) fn(render, sel, scratch, (NSUInteger)rec, obj_tg, mesh_tg);
+                        else [render drawMeshThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:rec
+                                               threadsPerObjectThreadgroup:obj_tg
+                                                 threadsPerMeshThreadgroup:mesh_tg];
+                    }
                 }
                 rect_expanded_next = 0;
                 break;
@@ -4633,7 +4713,7 @@ static NTSTATUS submit(void *p)
             case K_DISPATCH:
                 if (len != 12) { ok = 0; break; }
                 COMPUTE
-                if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
+                if (cur_cpipe != o[0]) { C_PIPE(OBJ(o[0])); cur_cpipe = o[0]; }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
                 if (tlab_ptr && o[4] && tlab_used + o[4] <= tlab_cap) {
@@ -4641,7 +4721,7 @@ static NTSTATUS submit(void *p)
                     memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[3], o[4]);
                     tlab_used += (o[4] + 15) & ~15ull;
                     if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
-                    else [compute setBufferOffset:toff atIndex:2];
+                    else C_BOFF2(toff);
                 } else {
                     [compute setBytes:(const void *)(uintptr_t)o[3] length:o[4] atIndex:2];
                     cur_ctlab = 0;
@@ -4651,8 +4731,7 @@ static NTSTATUS submit(void *p)
                 // dispatch reads against everything the one before it wrote,
                 // whatever the guest did or did not ask for.
                 if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
-                [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
-                        threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
+                C_DISPATCH(MTLSizeMake(o[5], o[6], o[7]), MTLSizeMake(o[8], o[9], o[10]));
                 st_disp++;
                 compute_dirty = 1;
                 break;
@@ -4709,12 +4788,11 @@ static NTSTATUS submit(void *p)
                             compute_dirty = 0;
                         }
                         uint32_t nw = (uint32_t)(o[4] >> 2);
-                        [compute setComputePipelineState:cp];
+                        C_PIPE(cp);
                         [compute setBuffer:OBJ(o[0]) offset:o[1] atIndex:0];
                         [compute setBuffer:OBJ(o[2]) offset:o[3] atIndex:1];
                         [compute setBytes:&nw length:sizeof(nw) atIndex:2];
-                        [compute dispatchThreadgroups:MTLSizeMake((nw + 255) / 256, 1, 1)
-                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        C_DISPATCH(MTLSizeMake((nw + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1));
                         // And what runs after it reads what the copy wrote: a
                         // barrier the other way round as well (macbox-gdk
                         // 4025563's fix -- without it the next dispatch saw the
@@ -4742,11 +4820,10 @@ static NTSTATUS submit(void *p)
                         }
                         uint32_t b = (uint32_t)(o[3] & 0xffu);
                         uint32_t args[2] = { (uint32_t)(o[2] >> 2), b | (b << 8) | (b << 16) | (b << 24) };
-                        [compute setComputePipelineState:fp];
+                        C_PIPE(fp);
                         [compute setBuffer:OBJ(o[0]) offset:o[1] atIndex:0];
                         [compute setBytes:args length:sizeof(args) atIndex:1];
-                        [compute dispatchThreadgroups:MTLSizeMake((args[0] + 255) / 256, 1, 1)
-                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        C_DISPATCH(MTLSizeMake((args[0] + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1));
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         RESET_COMPUTE_CACHE();
                         compute_dirty = 0;
@@ -5507,6 +5584,10 @@ static NTSTATUS submit(void *p)
         free(clamped_at);
         free(rect_offs);
 #undef RESET_COMPUTE_CACHE
+#undef C_PIPE
+#undef C_BOFF2
+#undef C_DISPATCH
+#undef C_IDISPATCH
 #undef RESET_RENDER_CACHE
 #undef END_COMPUTE
 #undef END_BLIT

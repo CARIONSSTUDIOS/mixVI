@@ -66,6 +66,10 @@ mod bindless;
 // (`larp_textures::drain`); plain std, so its rule's test runs anywhere.
 #[cfg(any(windows, test))]
 pub(crate) mod larp_fill;
+// mac: how much of a frame the drain may spend, and where its time went;
+// plain std, so its tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod larp_drain;
 // mac: larp's streamed-texture handles (`VICTORY_LARP_MIPS`).
 pub mod larp_mips;
 #[cfg(windows)]

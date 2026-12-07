@@ -808,10 +808,14 @@ pub(crate) struct Snapshot {
     buffer: crate::metal::Handle,
     data: usize,
     alloc_bytes: usize,
-    /// The texels copied: `pitch` bytes a row, 8 bytes (two dwords) a texel.
+    /// The texels copied: `pitch` bytes a row, `texel` bytes a texel.
     width: u32,
     height: u32,
     pitch: u64,
+    texel: u32,
+    /// Whether this is the strand hair's own render target rather than the
+    /// visibility pass's output, so the window's line counts it apart.
+    pub(crate) strand: bool,
 }
 
 // SAFETY: `data` points into Metal shared buffer `buffer`, kept alive until Drop.
@@ -836,7 +840,7 @@ impl Drop for Snapshot {
 
 #[cfg(windows)]
 impl Snapshot {
-    /// The texels that are not zero and the mean of the high dword, read from
+    /// The texels that are not zero and the mean of the last dword, read from
     /// the buffer the GPU copied into: `(nonzero, texels, mean high)`.
     pub(crate) fn count(&self) -> (u64, u64, u64) {
         let texels = u64::from(self.width) * u64::from(self.height);
@@ -849,17 +853,18 @@ impl Snapshot {
         let bytes = unsafe {
             std::slice::from_raw_parts(self.data as *const u8, self.alloc_bytes)
         };
+        let texel = self.texel.max(4) as usize;
+        let high_at = texel - 4;
         let (mut nonzero, mut high) = (0u64, 0u64);
         for y in 0..self.height {
             let row = (y as u64 * self.pitch) as usize;
             for x in 0..self.width {
-                let at = row + x as usize * 8;
-                let Some(word) = bytes.get(at..at + 8) else { return (nonzero, texels, high / texels.max(1)) };
-                let low = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-                let hi = u32::from_le_bytes([word[4], word[5], word[6], word[7]]);
-                if low != 0 || hi != 0 {
+                let at = row + x as usize * texel;
+                let Some(word) = bytes.get(at..at + texel) else { return (nonzero, texels, high / texels.max(1)) };
+                if word.iter().any(|&b| b != 0) {
                     nonzero += 1;
                 }
+                let hi = u32::from_le_bytes([word[high_at], word[high_at + 1], word[high_at + 2], word[high_at + 3]]);
                 high = high.saturating_add(u64::from(hi));
             }
         }
@@ -867,24 +872,56 @@ impl Snapshot {
     }
 }
 
+/// The bytes a texel of `format` is, for the formats a visibility buffer is in;
+/// 0 for a format this probe does not read. The numbers are
+/// `MTLPixelFormat`'s (`crate::metal::format::mtl`, which a host build does
+/// not have): the hair's output is `RG32_UINT` (103, 8 bytes a texel, `f103`),
+/// and the raster path's own target is one of the same shape - so the
+/// read-back names what it found rather than assuming.
+pub(crate) fn texel_bytes(format: u64) -> u32 {
+    match format {
+        // RG32_UINT, RG32_SINT, RG32_FLOAT.
+        103..=105 => 8,
+        // R32_UINT, R32_SINT, R32_FLOAT, and RG16_UNORM to RG16_FLOAT.
+        53..=55 | 60..=65 => 4,
+        _ => 0,
+    }
+}
+
 /// mac (`VICTORY_VISHAIR_PROBE`): records the download of `t`'s level 0 into a
 /// shared read-back buffer, for [`Snapshot::count`] once the GPU has run it.
-/// Only the output texture's format is handled (`RG32_UINT`, 8 bytes a texel).
+/// Only formats [`texel_bytes`] reads as a visibility buffer are handled, and
+/// anything else is refused by name rather than counted as nothing.
 #[cfg(windows)]
 pub(crate) fn record_snapshot(
     stream: &mut crate::metal::Stream,
     t: &crate::metal::texture::MetalTexture,
+    strand: bool,
 ) -> Option<Arc<Snapshot>> {
-    if t.format != crate::metal::format::mtl::RG32_UINT || t.width == 0 || t.height == 0 {
+    let texel = texel_bytes(t.format);
+    if texel == 0 || t.width == 0 || t.height == 0 {
+        static ONCE: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+        let mut said = ONCE.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.contains(&t.format) && said.len() < 8 {
+            said.push(t.format);
+            tracing::warn!(
+                format = t.format,
+                w = t.width,
+                h = t.height,
+                strand,
+                "VICTORY_VISHAIR_PROBE: a visibility buffer's texels are not a format the probe \
+                 reads: not downloaded"
+            );
+        }
         return None;
     }
-    let pitch = (u64::from(t.width) * 8).next_multiple_of(256);
+    let pitch = (u64::from(t.width) * u64::from(texel)).next_multiple_of(256);
     let bytes = usize::try_from(pitch.checked_mul(u64::from(t.height))?).ok()?;
     let alloc_bytes = bytes.next_multiple_of(65536);
     let (buffer, data) = pooled_buffer(alloc_bytes)?;
     let image = pitch * u64::from(t.height);
     stream.download(t.handle, 0, 0, [0, 0, 0], [t.width, t.height, 1], buffer, 0, pitch, image);
-    Some(Arc::new(Snapshot { buffer, data, alloc_bytes, width: t.width, height: t.height, pitch }))
+    Some(Arc::new(Snapshot { buffer, data, alloc_bytes, width: t.width, height: t.height, pitch, texel, strand }))
 }
 
 /// Records Metal blit downloads for every subresource of `target` into a shared
@@ -993,6 +1030,23 @@ fn write_title(at: usize, bytes: &[u8]) {
 mod tests {
     use super::*;
     use victory_formats::texture::{Dimension, Error, Swizzle, Texture, TextureDesc};
+
+    #[test]
+    fn only_a_visibility_buffer_format_has_texels_to_count() {
+        // The hair's output and the raster path's target share this shape: two
+        // 32-bit channels, 8 bytes a texel.
+        for f in [103, 104, 105] {
+            assert_eq!(texel_bytes(f), 8, "f{f}");
+        }
+        // A narrower key is still counted, four bytes at a time.
+        for f in [53, 54, 55, 60, 62, 63, 64, 65] {
+            assert_eq!(texel_bytes(f), 4, "f{f}");
+        }
+        // Anything else is refused by name rather than counted as nothing.
+        for f in [0, 70, 80, 252, 260, 31] {
+            assert_eq!(texel_bytes(f), 0, "f{f}");
+        }
+    }
 
     #[test]
     fn the_switch_names_its_kinds() {

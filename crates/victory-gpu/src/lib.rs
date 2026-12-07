@@ -268,6 +268,10 @@ mod metal_async_upload;
 // wake the slot the frame it arrives (`VICTORY_METAL_STANDIN_FIX`); plain std,
 // so its tests run everywhere.
 mod standin_retry;
+// mac: why a slot was left on a 1x1 stand-in, per slot and counted
+// (`slots_stood_in_why`, `stuck_why`); plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod standin_why;
 // mac: which programs' draws named a slot still standing in after the draw's
 // make (`VICTORY_STANDIN_BY_PROGRAM`); plain std, so its tests run everywhere.
 mod standin_by_program;

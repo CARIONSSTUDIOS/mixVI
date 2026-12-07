@@ -1642,7 +1642,7 @@ impl Recording {
                         crate::standin_by_program::StandInKind::Missing => {
                             crate::descriptor::metal::note_sampled_stand_in();
                             if !twin.needs_mirror(index, at) {
-                                crate::descriptor::metal::note_sampled_after_make();
+                                crate::descriptor::metal::note_sampled_after_make(twin.stand_in_reason(index));
                                 // Which programs that count is made of, so one
                                 // run can name what it is missing
                                 // (`VICTORY_STANDIN_BY_PROGRAM`), by the draw's
@@ -1733,7 +1733,7 @@ impl Recording {
                     // A raw or structured buffer's stand-in is by design, and
                     // was counted as such above (`stand_in_of`).
                     if twin.stands_in(idx) && !twin.buffer_by_design(idx) {
-                        crate::descriptor::metal::note_sampled_after_make();
+                        crate::descriptor::metal::note_sampled_after_make(twin.stand_in_reason(idx));
                     }
                     if let Some(dt) = twin.depth_at(idx) {
                         self.pending_twin_uses.push(dt);
@@ -1746,7 +1746,7 @@ impl Recording {
                 twin.sync_indices(&mut dirty_stack[..dirty_len], true);
                 for &(idx, _) in &dirty_stack[..dirty_len] {
                     if twin.stands_in(idx) && !twin.buffer_by_design(idx) {
-                        crate::descriptor::metal::note_sampled_after_make();
+                        crate::descriptor::metal::note_sampled_after_make(twin.stand_in_reason(idx));
                     }
                     if let Some(dt) = twin.depth_at(idx) {
                         self.pending_twin_uses.push(dt);

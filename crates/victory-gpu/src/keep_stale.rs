@@ -11,14 +11,25 @@
 //! instead, which is right where it is the *same* texture, late.
 //!
 //! It is wrong where the slot has been rebound to a different texture: the
-//! shader then samples another resource's live contents, which D3D12's null
-//! view would have read as zeros. A temporal resolve reading its history
-//! through such a slot blends toward an image that is not its history — the
-//! previous shot's light after a camera cut, a just-vacated character's light
-//! in a corridor — and, the slot reading the wrong picture every frame, it
-//! never rejects it: the ghost trails of defect 13 in `neon-review-wave3`.
-//! `VICTORY_GHOST_FIX=1` (off by default) keeps the same-memory case the
-//! switch was written for and drops only the rebound one.
+//! shader then samples another resource's live contents, where D3D12's
+//! resource view reads the texture that resource is now, or its own zeros
+//! while no resource is there. A temporal resolve reading its history through
+//! such a slot blends toward an image that is not its history — the previous
+//! shot's light after a camera cut, a just-vacated character's light in a
+//! corridor — and, the slot reading the wrong picture every frame, it never
+//! rejects it: the ghost trails of defect 13 in `neon-review-wave3`.
+//!
+//! So the picture is kept only where it is the one the view names
+//! ([`same_texture`]): the same console memory, whose copy or target arrives
+//! after the submissions that already sample the slot. A slot rebound to
+//! another resource takes the stand-in over zeros instead, and the draw that
+//! samples it makes that resource's picture in the same recording
+//! (`MetalHeap::needs_mirror` → `sync_indices(create)`, the make every slot
+//! without a picture gets), so the frame shows the texture the view names
+//! where it can be made at all, and what D3D12 shows where it cannot.
+//! `VICTORY_GHOST_FIX` is that rule, on by default; `VICTORY_GHOST_FIX=0`
+//! restores the old keep-any-picture-of-the-same-type rule, for one run to
+//! compare against.
 //!
 //! Both rules below are the whole of it; the heap supplies the facts.
 //!
@@ -36,7 +47,9 @@
 //! reads is all that is left). The slot takes the 1x1 stand-in instead, which
 //! is what D3D12's null view reads as zeros; the make the draw's own recording
 //! asks for still runs before the draw, so the picture is used where it can be
-//! made.
+//! made. With `VICTORY_GHOST_FIX` on (the default) every program already drops
+//! the rebound picture; this list is what narrows a run that turned that
+//! switch off.
 //!
 //! `VICTORY_STANDIN_BY_PROGRAM=1` also counts, per program, the reads that
 //! named a slot holding a kept picture, split into `same` (the picture is of
@@ -58,22 +71,33 @@
 /// - `prev_null` / `null_view`: the stand-in the previous view wanted and the
 ///   one this view wants. Equal means the same Metal texture type and format
 ///   kind, which a typed access must find or the GPU faults.
-/// - `foreign`: the picture is another console memory's than the one the view
-///   now names, and `VICTORY_GHOST_FIX` (or `VICTORY_KEEP_STALE_STRICT` for
-///   this bind, [`strict_now`]) asks for the narrowing.
+/// - `own`: the picture is of the console memory the view names — the same
+///   texture, late ([`same_texture`]). Anything else is another resource's
+///   picture, which the slot must not show.
 pub(crate) fn keeps_last_picture(
     had_tex: bool,
     shows_a_texture: bool,
     prev_null: u64,
     null_view: u64,
-    foreign: bool,
+    own: bool,
 ) -> bool {
-    had_tex && null_view != 0 && prev_null == null_view && shows_a_texture && !foreign
+    had_tex && null_view != 0 && prev_null == null_view && shows_a_texture && own
+}
+
+/// Whether the picture a slot shows is of the console memory its view names:
+/// the same texture, whose copy or target arrives after the submissions that
+/// already sample the slot. False where the view names no memory (`0`), which
+/// cannot be shown to be the same texture, so the slot takes the stand-in.
+///
+/// `names` is the memory the view names and `shows` the console memory of the
+/// picture the slot holds.
+pub(crate) fn same_texture(names: usize, shows: Option<usize>) -> bool {
+    names != 0 && shows == Some(names)
 }
 
 /// Whether the picture a slot shows belongs to another console memory than the
-/// one its view names: the `same`/`other` test the narrowing and the frame
-/// line's by-program count both use.
+/// one its view names: the `same`/`other` test the frame line's by-program
+/// count uses.
 ///
 /// `names` is the memory the view names (`0` when it names none, which says
 /// nothing) and `shows` the console memory of the picture the slot holds.
@@ -81,17 +105,29 @@ pub(crate) fn other_texture(names: usize, shows: Option<usize>) -> bool {
     names != 0 && shows.is_some_and(|memory| memory != names)
 }
 
-/// Whether the picture is dropped rather than kept ([`keeps_last_picture`]'s
-/// `foreign`): `VICTORY_GHOST_FIX` for every slot, or `VICTORY_KEEP_STALE_STRICT`
-/// for the programs it names, while their binds are under [`strict_scope`].
-pub(crate) fn foreign(narrows: bool, names: usize, shows: Option<usize>) -> bool {
-    narrows && other_texture(names, shows)
+/// Whether the rebound picture is dropped rather than kept
+/// ([`keeps_last_picture`]'s `own`, inverted): `VICTORY_GHOST_FIX` for every
+/// slot, or `VICTORY_KEEP_STALE_STRICT` for the programs it names, while their
+/// binds are under [`strict_scope`]. A slot whose picture cannot be shown to be
+/// the one its view names is one a shader must not sample.
+pub(crate) fn refuse_rebound(narrows: bool, names: usize, shows: Option<usize>) -> bool {
+    narrows && !same_texture(names, shows)
 }
 
-/// Whether `VICTORY_GHOST_FIX` is on: `1` only, so that a run says so.
+/// Whether `VICTORY_GHOST_FIX` is on: `0` only turns it off, so that a run says
+/// which rule it ran.
 pub(crate) fn ghost_fix() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_GHOST_FIX"))
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_GHOST_FIX").map_or(true, |value| value.trim() != "0");
+        if !on {
+            tracing::info!(
+                "VICTORY_GHOST_FIX=0: a slot keeps any picture of the requested type and format \
+                 kind, another texture's included, as before this rule"
+            );
+        }
+        on
+    })
 }
 
 /// The programs `VICTORY_KEEP_STALE_STRICT=1` names, by a part of the name
@@ -334,74 +370,80 @@ pub(crate) fn by_program_line(n: usize) -> ByProgram {
 mod tests {
     use super::*;
 
-    /// The rule behind the keep: a slot shows a texture of its own, and its
+    /// The rule behind the keep: a slot shows a texture of its own, its
     /// previous view wanted the same stand-in (the same Metal type and format
-    /// kind) as the one it cannot make.
+    /// kind) as the one it cannot make, and that picture is the one the view
+    /// names.
     #[test]
     fn only_a_texture_of_the_same_type_as_the_missing_picture_is_kept() {
-        assert!(keeps_last_picture(true, true, 7, 7, false), "same type and kind, a texture of its own");
-        assert!(!keeps_last_picture(true, true, 7, 9, false), "the new view asks for another type or kind");
-        assert!(!keeps_last_picture(true, false, 7, 7, false), "the slot already shows a stand-in");
-        assert!(!keeps_last_picture(true, true, 0, 7, false), "no stand-in was recorded for the previous view");
-        assert!(!keeps_last_picture(false, true, 7, 7, false), "a buffer view, whose address went");
-        assert!(!keeps_last_picture(false, false, 7, 7, false), "a slot that showed nothing");
-        assert!(!keeps_last_picture(true, true, 7, 0, false), "no stand-in for this view");
+        assert!(keeps_last_picture(true, true, 7, 7, true), "same type and kind, a texture of its own");
+        assert!(!keeps_last_picture(true, true, 7, 9, true), "the new view asks for another type or kind");
+        assert!(!keeps_last_picture(true, false, 7, 7, true), "the slot already shows a stand-in");
+        assert!(!keeps_last_picture(true, true, 0, 7, true), "no stand-in was recorded for the previous view");
+        assert!(!keeps_last_picture(false, true, 7, 7, true), "a buffer view, whose address went");
+        assert!(!keeps_last_picture(false, false, 7, 7, true), "a slot that showed nothing");
+        assert!(!keeps_last_picture(true, true, 7, 0, true), "no stand-in for this view");
+        assert!(!keeps_last_picture(true, true, 7, 7, false), "another picture than the view names");
     }
 
-    /// `VICTORY_GHOST_FIX`: a slot rebound to another texture takes the
-    /// stand-in, so a shader never samples a picture its view does not name.
+    /// A slot rebound to another texture is not kept, so a draw shows that
+    /// texture's picture or D3D12's zeros, never the previous texture's.
     #[test]
-    fn a_rebound_slot_keeps_no_other_textures_picture_under_ghost_fix() {
+    fn a_slot_rebound_to_another_texture_keeps_no_picture() {
+        assert!(refuse_rebound(true, 0x1000, Some(0x2000)), "another texture's memory");
+        assert!(!keeps_last_picture(true, true, 7, 7, !refuse_rebound(true, 0x1000, Some(0x2000))));
+        // Off, that same slot keeps the picture: the old rule, for one run to
+        // compare against.
+        assert!(!refuse_rebound(false, 0x1000, Some(0x2000)));
+        assert!(keeps_last_picture(true, true, 7, 7, !refuse_rebound(false, 0x1000, Some(0x2000))));
+        // A view that names no memory cannot be shown to be the same texture.
+        assert!(refuse_rebound(true, 0, Some(0x2000)), "a view that names no memory");
+        assert!(refuse_rebound(true, 0x1000, None), "a slot that shows no texture");
+    }
+
+    /// A slot whose own texture is being remade keeps its picture until the new
+    /// one is ready: what `VICTORY_METAL_KEEP_STALE` was written for, and the
+    /// reason the black pops of a camera cut do not come back.
+    #[test]
+    fn a_slot_whose_own_picture_is_pending_keeps_the_one_it_shows() {
+        // The same memory, its copy or target late.
+        assert!(!refuse_rebound(true, 0x1000, Some(0x1000)), "the same texture, whose picture is late");
         assert!(
-            !keeps_last_picture(true, true, 7, 7, true),
-            "another texture's picture, which this view does not name"
+            keeps_last_picture(true, true, 7, 7, !refuse_rebound(true, 0x1000, Some(0x1000))),
+            "its own picture stands in for the make that has not finished"
         );
-        // Off, that same slot keeps the picture: the narrowing changes only
-        // the rebound case.
-        assert!(keeps_last_picture(true, true, 7, 7, false));
-        // The narrowing cannot make a slot keep one it would not have kept.
-        for had_tex in [false, true] {
-            for shows in [false, true] {
-                for (prev_null, null_view) in [(7, 7), (7, 9), (0, 7), (7, 0)] {
-                    assert!(!keeps_last_picture(had_tex, shows, prev_null, null_view, true)
-                        || keeps_last_picture(had_tex, shows, prev_null, null_view, false));
-                }
+    }
+
+    /// Whether a picture is of the memory a view names: the same texture and
+    /// only that, so a view naming nothing is refused rather than kept.
+    #[test]
+    fn a_picture_is_the_views_own_only_for_its_own_memory() {
+        assert!(same_texture(0x1000, Some(0x1000)), "the same texture");
+        assert!(!same_texture(0x1000, Some(0x2000)), "another texture");
+        assert!(!same_texture(0, Some(0x2000)), "a view that names no memory");
+        assert!(!same_texture(0x1000, None), "a slot that shows no texture");
+        assert!(!same_texture(0, Some(0)), "a view naming nothing and a picture of nothing");
+        // The drop is the narrowing of the same test, never a wider refusal.
+        for names in [0usize, 0x1000] {
+            for shows in [None, Some(0x1000), Some(0x2000)] {
+                assert_eq!(
+                    refuse_rebound(true, names, shows),
+                    !same_texture(names, shows),
+                    "names={names:#x} shows={shows:x?}"
+                );
+                assert!(!refuse_rebound(false, names, shows), "off, nothing is refused");
             }
         }
     }
 
-    /// `foreign` only when the picture is of another memory than the view
-    /// names, and only when the switch asks for it.
-    #[test]
-    fn a_kept_picture_is_foreign_only_when_its_memory_differs() {
-        assert!(foreign(true, 0x1000, Some(0x2000)), "another texture's memory");
-        assert!(!foreign(true, 0x1000, Some(0x1000)), "the same texture, whose picture is late");
-        assert!(!foreign(false, 0x1000, Some(0x2000)), "off, nothing is compared");
-        assert!(!foreign(true, 0, Some(0x2000)), "a view that names no memory says nothing");
-        assert!(!foreign(true, 0x1000, None), "a slot that shows no texture");
-    }
-
-    /// The `same`/`other` test the narrowing and the count share: another
-    /// memory, and only where the view names one and the slot shows a picture.
+    /// A picture is another texture's only where both memories are known and
+    /// differ: the frame line's `same`/`other` split.
     #[test]
     fn a_picture_is_another_textures_only_when_its_memory_differs() {
         assert!(other_texture(0x1000, Some(0x2000)), "another texture's memory");
         assert!(!other_texture(0x1000, Some(0x1000)), "the same texture, whose picture is late");
         assert!(!other_texture(0, Some(0x2000)), "a view that names no memory says nothing");
         assert!(!other_texture(0x1000, None), "a slot that shows no texture");
-        // Whichever name a slot is asked about, `foreign` is that test and the
-        // narrowing: the two cannot disagree.
-        for names in [0usize, 0x1000] {
-            for shows in [None, Some(0x1000), Some(0x2000)] {
-                for narrows in [false, true] {
-                    assert_eq!(
-                        foreign(narrows, names, shows),
-                        narrows && other_texture(names, shows),
-                        "narrows={narrows} names={names:#x} shows={shows:x?}"
-                    );
-                }
-            }
-        }
     }
 
     /// The `VICTORY_KEEP_STALE_STRICT` list: unset and `off` name nothing,

@@ -461,18 +461,26 @@ fn note_view_shows_target(desc: &ResourceDesc, t: &MetalTexture) {
     );
 }
 
-/// mac (`VICTORY_TEX_EPOCH`): the memory at `memory`, `size` bytes of it, is
-/// not the owner's this texture was made for any more — an aliasing barrier
-/// named it, or a placed resource was made over it. Every page of the range
-/// moves to the next epoch, so a lookup there makes a texture of its own and
-/// the ones the previous owner's were are retired on its first miss. Off, one
-/// read of the switch and nothing else.
+/// mac (`VICTORY_TEX_CACHE_ALIAS`, and `VICTORY_TEX_EPOCH`): the memory at
+/// `memory`, `size` bytes of it, is not the owner's this texture was made for
+/// any more — an aliasing barrier named it, or a placed resource was made over
+/// it. The copies cached over it are the previous owner's picture and are
+/// dropped, which is the cache's correctness and is on unless
+/// `VICTORY_TEX_CACHE_ALIAS=0`. Every page of the range then moves to the next
+/// epoch (`VICTORY_TEX_EPOCH`), so a lookup there makes a texture of its own and
+/// the ones the previous owner's were are retired on its first miss.
 pub(crate) fn changed_hands(memory: usize, size: usize) {
-    if !crate::tex_epoch::on() || memory == 0 || size == 0 {
+    if memory == 0 || size == 0 {
         return;
     }
-    crate::tex_epoch::bump(memory, size);
-    drop_copies_overlapping(memory, size);
+    let (drop_copies, bump_epochs) =
+        crate::tex_epoch::changed_hands_plan(crate::tex_epoch::on(), crate::tex_epoch::cache_alias());
+    if drop_copies {
+        drop_copies_overlapping(memory, size);
+    }
+    if bump_epochs {
+        crate::tex_epoch::bump(memory, size);
+    }
 }
 
 /// Drops the **copies** whose console spans overlap `start .. start + size`:
@@ -521,7 +529,7 @@ fn drop_copies_overlapping(start: usize, size: usize) {
             gputrace::ev(
                 &t,
                 "forgotten",
-                format_args!("its memory changed hands (VICTORY_TEX_EPOCH)"),
+                format_args!("its memory changed hands (VICTORY_TEX_CACHE_ALIAS)"),
             );
             unreserve(&t);
             evicted.push(t);
@@ -556,7 +564,7 @@ pub(crate) fn drain_copy_strips() {
 /// barrier names the resource before and the resource after, and neither need
 /// have a texture yet.
 pub(crate) fn changed_hands_of(resource: This) {
-    if !crate::tex_epoch::on() || resource.is_null() || !crate::resource::is_resource(resource) {
+    if resource.is_null() || !crate::resource::is_resource(resource) {
         return;
     }
     if let Some((memory, size)) = crate::resource::console_range(resource) {
@@ -569,7 +577,7 @@ pub(crate) fn changed_hands_of(resource: This) {
 /// of hands (and a bump for every placed resource the title makes would churn
 /// the epochs of memory nothing shares).
 pub(crate) fn placed_over_cached(memory: usize, size: usize) {
-    if !crate::tex_epoch::on() || memory == 0 || size == 0 {
+    if memory == 0 || size == 0 {
         return;
     }
     let cached = {

@@ -1319,6 +1319,7 @@ static NTSTATUS make_layer(void *p)
                 NSView *view = (__bridge NSView *)metal_view;
                 NSWindow *window = view.window;
                 if (window) {
+                    window.title = @"mixVI";
                     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
                     for (NSString *event in @[NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification]) {
                         [center addObserverForName:event object:window queue:nil usingBlock:^(NSNotification *note) {

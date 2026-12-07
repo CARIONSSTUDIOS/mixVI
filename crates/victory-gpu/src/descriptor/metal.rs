@@ -3160,17 +3160,18 @@ fn texture_entry(
         }
     }
     // Single-sample RGB9E5_FLOAT textures are backed by R32_UINT so aliased
-    // UAVs can write them without remaking; default/format-0 SRVs view as RGB9E5.
-    let rgb9e5_default = |res: This| -> bool {
-        !unordered
-            && t.format == format::mtl::R32_UINT
-            && crate::resource::texture_memory(res).is_some_and(|(_, rd)| crate::resource::pc_format(rd.format) == 67)
-    };
+    // UAVs can write them without remaking; default/format-0 SRVs view as
+    // RGB9E5, which is what decodes the shared exponent
+    // (`crate::metal::format::rgb9e5_storage`). What the copy was made from
+    // says so, not the record its handle names now: a handle re-pointed at
+    // another resource's memory (`VICTORY_ALIAS_BLAME`'s family) would
+    // otherwise sample the packed bits as floats.
+    let rgb9e5_default = !unordered && crate::metal::format::rgb9e5_storage(t.format, t.console_format);
     let total_mips = t.title_mips();
     let Some(d) = desc else {
         crate::metal::texture::note_viewed_mip(&t, 0);
         crate::metal::texture::gputrace::ev(&t, "view", format_args!("default view, unordered={unordered}"));
-        let format = if rgb9e5_default(resource) { format::mtl::RGB9E5_FLOAT } else { t.format };
+        let format = if rgb9e5_default { format::mtl::RGB9E5_FLOAT } else { t.format };
         let swizzle = if unordered { 0 } else { srv_swizzle(format, 0x1688) };
         if format != t.format || swizzle != 0 {
             let slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
@@ -3258,12 +3259,32 @@ fn texture_entry(
     {
         format::mtl::X32_STENCIL8
     } else if dxgi == 0 {
-        if rgb9e5_default(resource) { format::mtl::RGB9E5_FLOAT } else { t.format }
+        if rgb9e5_default { format::mtl::RGB9E5_FLOAT } else { t.format }
+    } else if unordered
+        && requested == format::mtl::RGB9E5_FLOAT
+        && crate::metal::format::rgb9e5_storage(t.format, t.console_format)
+        && crate::mac_switches::e5_fix()
+    {
+        // `VICTORY_E5_FIX`: Apple GPUs have no shader-writable RGB9E5Float, so
+        // an unordered view asking for one in an R32UINT copy of a title
+        // R9G9B9E5 texture takes the copy's own bits (the R32_UINT alias the
+        // title makes for the same memory) rather than a view whose writes the
+        // GPU drops.
+        t.format
     } else if format::has_depth(t.format) || format::has_stencil(t.format) || requested == format::mtl::INVALID {
         t.format
     } else {
         requested
     };
+    // `VICTORY_ALIAS_BLAME`: a view that asked for the shared exponent of a
+    // title R9G9B9E5 texture (`dxgi` 67, or no format at all) and did not get
+    // it reads or writes its packed bits (`crate::alias_blame`).
+    if (dxgi == 0 || requested == format::mtl::RGB9E5_FLOAT)
+        && format::rgb9e5_storage(t.format, t.console_format)
+        && format != format::mtl::RGB9E5_FLOAT
+    {
+        crate::alias_blame::note_undecoded(t.memory, unordered, format);
+    }
     let swizzle = if unordered { 0 } else { srv_swizzle(format, d[2]) };
     let Some(view) = t.view((format, kind, level, levels, slice, slices, swizzle)) else {
         static VIEW_FAILS: AtomicU64 = AtomicU64::new(0);

@@ -1791,6 +1791,27 @@ pub(crate) fn scalar_origins() -> bool {
     })
 }
 
+/// Whether an unordered view that asks for `RGB9E5Float` over an `R32UINT`
+/// copy of a title R9G9B9E5 texture takes the copy's own `R32UINT` format
+/// instead (`descriptor::metal::texture_entry`): only with
+/// `VICTORY_E5_FIX=1`. Apple GPUs do not let a shader write RGB9E5, so such a
+/// view's writes can be dropped; the copy's bits are the R32_UINT alias the
+/// title itself makes for that memory. Neither form decodes the shared
+/// exponent for a shader's reads, so this is a choice between bits written and
+/// bits dropped, and a run says which the picture at issue wanted.
+pub(crate) fn e5_fix() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_E5_FIX").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "VICTORY_E5_FIX=1: an unordered view asking for RGB9E5Float over the R32UINT copy of a title R9G9B9E5 texture takes the copy's own format, whose writes the GPU keeps"
+            );
+        }
+        on
+    })
+}
+
 /// A switch's state: `0` off, `1` on, anything else (and unset) `default`.
 fn setting(value: Option<&str>, default: bool) -> bool {
     match value {

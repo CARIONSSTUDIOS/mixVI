@@ -43,9 +43,51 @@ static PLACED_TOOK_WRITTEN: AtomicU64 = AtomicU64::new(0);
 /// aliasing the console does, and the precondition of a copy showing what
 /// another resource left there.
 static COPIES_OVER_LIVE_TARGET: AtomicU64 = AtomicU64::new(0);
+/// Sampled views of an `R32UINT` copy of a title R9G9B9E5 texture that were
+/// not given an `RGB9E5Float` view: the shader reads packed bits as floats
+/// (the wrong decode, and the one that would explain an overblown frame).
+static SAMPLES_UNDECODED: AtomicU64 = AtomicU64::new(0);
+/// Unordered views of such a copy asked for in R9G9B9E5: the same bits, but
+/// written as floats or read as unsigned integers.
+static WRITES_UNDECODED: AtomicU64 = AtomicU64::new(0);
 
 /// How many of each are logged in full before only the counts are kept.
 const NAMED: u64 = 16;
+
+std::thread_local! {
+    /// The program the title calls by `hash` whose binds are being made
+    /// ([`program_scope`]), as its 16 hex digits read as a number: 0 outside
+    /// one.
+    static PROGRAM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Names the program the title calls `hash` for notes made while the guard
+/// lives, and puts back what was named before; none when the switch is off
+/// (nothing is parsed then).
+pub(crate) struct ProgramScope(u64);
+
+impl Drop for ProgramScope {
+    fn drop(&mut self) {
+        PROGRAM.with(|p| p.set(self.0));
+    }
+}
+
+/// The program whose binds are under way on this thread, as the number its
+/// hash spells (`0` when none is named).
+pub(crate) fn program() -> u64 {
+    PROGRAM.with(std::cell::Cell::get)
+}
+
+/// Names `hash`'s program until the guard drops: the draws and dispatches of
+/// one stage's arguments (`list::metal::arguments_into`), which is where the
+/// slots these notes are made for are made.
+pub(crate) fn program_scope(hash: &str) -> Option<ProgramScope> {
+    if !on() {
+        return None;
+    }
+    let now = u64::from_str_radix(hash, 16).unwrap_or(0);
+    Some(ProgramScope(PROGRAM.with(|p| p.replace(now))))
+}
 
 /// Whether the `n`th note of a kind (1-based) is logged in full: the first
 /// [`NAMED`] of each, so a run's log names the addresses without filling it.
@@ -90,8 +132,32 @@ pub(crate) fn note_view(shows_a_target: bool, memory: usize, view_format: u32, s
             memory = format_args!("{memory:#x}"),
             view_format,
             shown_format,
+            program = format_args!("{:016x}", program()),
             n,
             "VICTORY_ALIAS_BLAME: a sampled view shows a render target's own texture at its address"
+        );
+    }
+}
+
+/// A sampled or unordered view of an `R32UINT` copy of a title R9G9B9E5
+/// texture (`format::rgb9e5_storage`) made in `view_format` instead of
+/// [`crate::metal::format::mtl::RGB9E5_FLOAT`]: the shader sees the packed
+/// bits (as floats for a sampled view, as they are for an unordered one), so
+/// the texture's values never come back. `unordered` says which.
+pub(crate) fn note_undecoded(memory: usize, unordered: bool, view_format: u64) {
+    if !on() {
+        return;
+    }
+    let counter = if unordered { &WRITES_UNDECODED } else { &SAMPLES_UNDECODED };
+    let n = counter.fetch_add(1, Relaxed) + 1;
+    if named(n) {
+        tracing::info!(
+            memory = format_args!("{memory:#x}"),
+            unordered,
+            view_format,
+            program = format_args!("{:016x}", program()),
+            n,
+            "VICTORY_ALIAS_BLAME: an R9G9B9E5 copy is viewed without its shared exponent"
         );
     }
 }
@@ -139,14 +205,18 @@ pub(crate) fn log(frames: f64) {
         &VIEWS_SHOWN_A_TARGET,
         &PLACED_TOOK_WRITTEN,
         &COPIES_OVER_LIVE_TARGET,
+        &SAMPLES_UNDECODED,
+        &WRITES_UNDECODED,
     ]
     .map(|c| c.swap(0, Relaxed));
-    let [views, placed, copies] = counts;
+    let [views, placed, copies, samples, writes] = counts;
     tracing::info!(
         frames = format_args!("{frames:.0}"),
         views_shown_a_target = views,
         placed_took_written = placed,
         copies_over_live_target = copies,
+        samples_undecoded = samples,
+        writes_undecoded = writes,
         "metal alias blame"
     );
 }
@@ -216,5 +286,20 @@ mod tests {
         assert!(named(NAMED), "the last one named");
         assert!(!named(NAMED + 1), "the first one counted only");
         assert!(!named(u64::MAX), "and every one after it");
+    }
+
+    /// A program is named for the binds under way and no longer: the notes made
+    /// outside one name none, and a stage's leaves the one before it.
+    #[test]
+    fn a_program_is_named_only_while_its_binds_are_made() {
+        assert_eq!(program(), 0, "nothing is named outside a bind");
+        let outer = ProgramScope(PROGRAM.with(|p| p.replace(0x39f0_e9ae_b156_a61c)));
+        assert_eq!(program(), 0x39f0_e9ae_b156_a61c, "the outer stage's");
+        let inner = ProgramScope(PROGRAM.with(|p| p.replace(0x8906_9e13_1eab_ee03)));
+        assert_eq!(program(), 0x8906_9e13_1eab_ee03, "the inner one's");
+        drop(inner);
+        assert_eq!(program(), 0x39f0_e9ae_b156_a61c, "the outer's again");
+        drop(outer);
+        assert_eq!(program(), 0, "and none when both are done");
     }
 }

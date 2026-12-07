@@ -34,53 +34,84 @@
 //! thread in `site="unwrap"` behind them for `BUILDING.write`, and the
 //! title's own 30 s frame watchdog killing the game.
 //!
+//! A third lock joins them at the drain's line, because the 5 s line asks the
+//! port's allocator (larp's pager, `crate::larp_pager`) for its own counters,
+//! and that allocator holds its state while it hands pages back to the memory
+//! table (`free_map` -> `decommit` -> `metal_memory_unmapping_physical` ->
+//! `memory::unwrap_deferred` -> `BUILDING.write`). A drain that printed its
+//! line under the handle state closed a second cycle, the `c7-a` freeze at
+//! frame 5677:
+//!
+//! ```text
+//! drain:  STATE -> pager STATE        (install -> report -> larp_pager::line)
+//! pager:  pager STATE -> BUILDING.write  (free_map -> decommit -> unwrap_deferred)
+//! sync:   BUILDING.read -> STATE      (sync_changed_serial -> texture_of)
+//! ```
+//!
 //! [`fill`] is that rule as code: `take` runs under the state, `make` runs
-//! with no lock held, `install` runs under the state again. The tests below
-//! run the two paths against each other and hold the fill to it.
+//! with no lock held, `install` runs under the state again, and `after` runs
+//! with no lock held either, for what the drain does with what the fill made
+//! (its line, which reaches the pager). The tests below run the paths against
+//! each other and hold the fill to it.
 
 use std::sync::Mutex;
 
-/// Runs one fill in three steps and returns what `make` produced.
+/// Runs one fill in four steps and returns what `make` produced.
 ///
 /// `take` reads the handle state for what the changes need, `make` makes and
 /// uploads their textures with **no lock held**, `install` records the
-/// results back in the handle state. Nothing but `take` and `install` may run
-/// under the state: `make`'s memory work takes `metal::memory::BUILDING` for
-/// write, and a slot sync holds it for read while it waits for the state.
-pub(crate) fn fill<S, T, M>(
+/// results back in the handle state, and `after` runs with no lock held.
+/// Nothing but `take` and `install` may run under the state: `make`'s memory
+/// work takes `metal::memory::BUILDING` for write, and a slot sync holds it
+/// for read while it waits for the state; `after`'s work reaches the pager,
+/// which holds its own state across that same write.
+///
+/// `hold` is called after each of the two locks and before the work, so the
+/// stall report can name the thread holding the state (the module's own
+/// `hold`), and nothing when it has no such report.
+pub(crate) fn fill<S, T, M, H>(
     state: &Mutex<S>,
+    hold: impl Fn() -> H,
     take: impl FnOnce(&mut S) -> T,
     make: impl FnOnce(&mut T) -> M,
     install: impl FnOnce(&mut S, &mut T, &mut M),
+    after: impl FnOnce(&mut M),
 ) -> M {
     let mut taken = {
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = hold();
         take(&mut state)
     };
     let mut made = make(&mut taken);
     {
         let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = hold();
         install(&mut state, &mut taken, &mut made);
     }
+    after(&mut made);
     made
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
     use std::sync::{Arc, Mutex, RwLock};
     use std::time::Duration;
 
-    /// The two locks, as a fill and a slot sync take them.
+    /// The three locks of a drain, a slot sync and the title's pager, as each
+    /// of them takes them.
     struct Locks {
         state: Mutex<Vec<u32>>,
         building: RwLock<()>,
+        /// larp's pager state (`crate::larp_pager::state`), which its line and
+        /// its give-back both take.
+        pager: Mutex<()>,
     }
 
     impl Locks {
         fn new() -> Self {
-            Self { state: Mutex::new(Vec::new()), building: RwLock::new(()) }
+            Self { state: Mutex::new(Vec::new()), building: RwLock::new(()), pager: Mutex::new(()) }
         }
     }
 
@@ -133,6 +164,7 @@ mod tests {
         detach(move || {
             fill(
                 &fill_locks.state,
+                || (),
                 |state| {
                     state.push(1);
                     take_tx.send(()).expect("taken");
@@ -142,6 +174,7 @@ mod tests {
                 },
                 |_taken| staging_chunk(&fill_locks),
                 |_state, _taken, _made| {},
+                |_made| {},
             );
             fill_done_tx.send(()).expect("done");
         });
@@ -200,5 +233,118 @@ mod tests {
             "a fill holding the state across its staging chunk finished: the cycle is not what the test above breaks"
         );
         assert!(!finished(&sync_done, Duration::from_millis(0)), "the slot sync resolved a slot under a held state");
+    }
+
+    /// What the drain's line does under the state: the pager's own state
+    /// (`crate::larp_pager::line`), which the pager holds while it gives the
+    /// title's pages back.
+    fn drain_line(locks: &Locks) {
+        let _pager = locks.pager.lock().unwrap_or_else(|e| e.into_inner());
+    }
+
+    /// What the title's allocator does when it gives pages back: the pager's
+    /// state, then the memory table's build lock for write (`free_map` ->
+    /// `decommit` -> `metal_memory_unmapping_physical` -> `unwrap_deferred`).
+    fn pager_gives_pages_back(locks: &Locks, holding: &Sender<()>) {
+        let _pager = locks.pager.lock().unwrap_or_else(|e| e.into_inner());
+        holding.send(()).expect("holding");
+        let _building = locks.building.write().unwrap_or_else(|e| e.into_inner());
+    }
+
+    /// One drain, one pager giving pages back and one slot sync, handshaken
+    /// into the interleaving `c7-a` froze in, with the line printed under the
+    /// handle state (`under_the_state`, the order before this rule) or after it
+    /// is released (the order [`fill`] keeps). Whether each finished.
+    fn line_and_pager(under_the_state: bool) -> (Receiver<()>, Receiver<()>, Receiver<()>) {
+        let locks = Arc::new(Locks::new());
+        let (sync_ready_tx, sync_ready) = mpsc::channel();
+        let (sync_go_tx, sync_go) = mpsc::channel::<()>();
+        let (sync_done_tx, sync_done) = mpsc::channel::<()>();
+        let (pager_go_tx, pager_go) = mpsc::channel::<()>();
+        let (pager_held_tx, pager_held) = mpsc::channel::<()>();
+        let (pager_done_tx, pager_done) = mpsc::channel::<()>();
+        let (fill_done_tx, fill_done) = mpsc::channel::<()>();
+        let (installing_tx, installing) = mpsc::channel::<()>();
+        let (install_go_tx, install_go) = mpsc::channel::<()>();
+        let sync_locks = Arc::clone(&locks);
+        detach(move || {
+            let _building = sync_locks.building.read().unwrap_or_else(|e| e.into_inner());
+            sync_ready_tx.send(()).expect("ready");
+            let _ = sync_go.recv_timeout(Duration::from_secs(10));
+            let _state = sync_locks.state.lock().unwrap_or_else(|e| e.into_inner());
+            sync_done_tx.send(()).expect("done");
+        });
+        let pager_locks = Arc::clone(&locks);
+        detach(move || {
+            let _ = pager_go.recv_timeout(Duration::from_secs(10));
+            pager_gives_pages_back(&pager_locks, &pager_held_tx);
+            pager_done_tx.send(()).expect("done");
+        });
+        let fill_locks = Arc::clone(&locks);
+        detach(move || {
+            fill(
+                &fill_locks.state,
+                || (),
+                |state| state.push(1),
+                |_taken| (),
+                |_state, _taken, _made| {
+                    installing_tx.send(()).expect("installing");
+                    // Leaves `install` with the state still held, as the test
+                    // needs: the sync asks for the state from here.
+                    let _ = install_go.recv_timeout(Duration::from_secs(10));
+                    if under_the_state {
+                        drain_line(&fill_locks);
+                    }
+                },
+                |_made| {
+                    if !under_the_state {
+                        drain_line(&fill_locks);
+                    }
+                },
+            );
+            fill_done_tx.send(()).expect("done");
+        });
+        // The sync holds the build lock for read; the pager takes its state and
+        // asks for that same lock for write; the drain is in `install`, holding
+        // the handle state when the sync asks for it.
+        let _ = sync_ready.recv_timeout(Duration::from_secs(10));
+        let _ = pager_go_tx.send(());
+        let _ = pager_held.recv_timeout(Duration::from_secs(10));
+        let _ = installing.recv_timeout(Duration::from_secs(10));
+        let _ = sync_go_tx.send(());
+        let _ = install_go_tx.send(());
+        (fill_done, sync_done, pager_done)
+    }
+
+    #[test]
+    fn a_drain_prints_its_line_while_a_pager_gives_pages_back_and_a_sync_waits_for_the_state() {
+        // `c7-a`: the submit worker's drain took the handle state to print its
+        // 5 s line, the title's pager held its own state giving pages back and
+        // waited for `BUILDING.write`, and a recording thread held
+        // `BUILDING.read` and waited for the handle state. The line runs with
+        // the state released, so that cycle is not closed.
+        let (fill_done, sync_done, pager_done) = line_and_pager(false);
+        assert!(
+            finished(&fill_done, Duration::from_secs(2)),
+            "a drain printed its line under the handle state again"
+        );
+        assert!(finished(&sync_done, Duration::from_secs(2)), "the slot sync never resolved its slot");
+        assert!(finished(&pager_done, Duration::from_secs(2)), "the pager never gave its pages back");
+    }
+
+    #[test]
+    fn a_drain_that_prints_its_line_under_the_state_never_finishes() {
+        // The line printed from `install`, as before this rule: the shape that
+        // froze `c7-a` at frame 5677, here in 300 ms.
+        let (fill_done, sync_done, pager_done) = line_and_pager(true);
+        assert!(
+            !finished(&fill_done, Duration::from_millis(300)),
+            "a drain printing its line under the handle state finished: the cycle is not what the test above breaks"
+        );
+        assert!(!finished(&sync_done, Duration::from_millis(0)), "the slot sync resolved a slot under a held state");
+        assert!(
+            !finished(&pager_done, Duration::from_millis(0)),
+            "the pager gave its pages back while the sync held the build lock for read"
+        );
     }
 }

@@ -415,12 +415,20 @@ pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
     // `VirtualAlloc` + `memory::wrap`, which takes the memory table's build
     // lock for write, and a slot sync holds that for read while it resolves a
     // slot through `texture`, which takes this state. Holding it across the
-    // fill was the cycle `c6-a` froze in (`crate::larp_fill`).
+    // fill was the cycle `c6-a` froze in (`crate::larp_fill`). The line is
+    // printed after the state is let go for the same reason twice over: the
+    // pager it asks holds its state across that same write (`c7-a`).
     let made = crate::larp_fill::fill(
         &STATE,
+        || crate::stall_watch::hold(crate::stall_watch::Lock::LarpState),
         |s| take(s.get_or_insert_with(State::default), most),
         |taken| fill(taken, in_place, cap, stream),
         |s, taken, made| install(s.get_or_insert_with(State::default), taken, made, started),
+        |made| {
+            if let Some(numbers) = made.numbers.take() {
+                report(numbers);
+            }
+        },
     );
     for t in made.requeued {
         crate::descriptor::metal::requeue_texture(&t);
@@ -469,6 +477,10 @@ struct Made {
     /// Changes the byte bound left for the next refresh.
     left: Vec<(u64, u32)>,
     handled: u64,
+    /// The 5 s line's numbers, when it is due: read under the handle state,
+    /// printed after it is released (the line asks the pager, which takes the
+    /// memory table's build lock while it holds its own state).
+    numbers: Option<Numbers>,
 }
 
 /// Takes this drain's changes under the handle state: the last completed
@@ -661,26 +673,38 @@ fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std
     ready.append(&mut s.ready);
     s.ready = ready;
     // The drain's own line, taken before `report` so that the drain that prints
-    // is the one the window's largest is read against.
+    // is the one the window's largest is read against. Its numbers are read
+    // here, under the state, and printed after it is released.
     DRAINS.fetch_add(1, Ordering::Relaxed);
     DRAIN_MAX_JOBS.fetch_max(made.handled, Ordering::Relaxed);
     DRAIN_MAX_NS.fetch_max(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    report(s);
+    made.numbers = numbers(s);
 }
 
-/// A line every 5 s while the port runs.
-fn report(s: &State) {
+/// What the port's 5 s line says of the handle state, read under it: the line
+/// itself asks the pager, which holds its state across a `BUILDING.write`, so
+/// the line is printed with no lock of ours held ([`report`]).
+struct Numbers {
+    /// Frames since the last line, as the pager's per-frame rates are read.
+    frames: f64,
+    handles: usize,
+    loaded: usize,
+    waiting: usize,
+    staging_mib: usize,
+    coarse_handles: usize,
+    read_buffers: usize,
+}
+
+/// The 5 s line's numbers, when it is due, read under the handle state: the
+/// line counts the drain it is taken in.
+fn numbers(s: &State) -> Option<Numbers> {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if last.is_some_and(|t| t.elapsed().as_secs() < 5) {
-        return;
+        return None;
     }
     let frames = last.map_or(150.0, |t| (t.elapsed().as_secs_f64() * 30.0).max(1.0));
     *last = Some(std::time::Instant::now());
-    // The allocator of streamed memory's line beside it (larp's pager):
-    // hand-outs, refusals for the budget or the arena, the title's counter.
-    crate::larp_pager::line(frames);
-    crate::larp_pager::sweep();
     let staging_mib: usize = s.handles.values().filter_map(|h| h.staging.as_ref().map(Vec::len)).sum::<usize>() >> 20;
     // Handles whose texture holds none of title level 0: the sets a hair card
     // is drawn from. A coarse ask that lands on one of these stays coarse until
@@ -691,15 +715,36 @@ fn report(s: &State) {
         .values()
         .filter(|h| h.shown.as_ref().is_some_and(|t| t.first_mip() != 0 || t.loaded_from() != 0))
         .count();
+    Some(Numbers {
+        frames,
+        handles: s.handles.len(),
+        loaded: s.loaded.len(),
+        waiting: s.ready.len(),
+        staging_mib,
+        coarse_handles,
+        read_buffers: s.mips.open_buffers(),
+    })
+}
+
+/// A line every 5 s while the port runs, with no lock of ours held.
+fn report(n: Numbers) {
+    let Numbers { frames, handles, loaded, waiting, staging_mib, coarse_handles, read_buffers } = n;
+    // The allocator of streamed memory's line beside it (larp's pager):
+    // hand-outs, refusals for the budget or the arena, the title's counter.
+    // It takes the pager's state, and the pager takes the memory table's build
+    // lock for write while it holds it, so the handle state may not be held
+    // here.
+    crate::larp_pager::line(frames);
+    crate::larp_pager::sweep();
     tracing::info!(
-        handles = s.handles.len(),
-        loaded = s.loaded.len(),
-        waiting = s.ready.len(),
+        handles,
+        loaded,
+        waiting,
         drains = DRAINS.swap(0, Ordering::Relaxed),
         drain_max_jobs = DRAIN_MAX_JOBS.swap(0, Ordering::Relaxed),
         drain_max_ms = format_args!("{:.2}", DRAIN_MAX_NS.swap(0, Ordering::Relaxed) as f64 / 1e6),
         burst_fix = u8::from(burst_fix()),
-        read_buffers = s.mips.open_buffers(),
+        read_buffers,
         reads_opened = crate::larp_mips::take_reads_opened(),
         reads_unrouted = UNROUTED.swap(0, Ordering::Relaxed),
         asks_fine = ASKS_FINE.swap(0, Ordering::Relaxed),

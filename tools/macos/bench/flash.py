@@ -26,8 +26,10 @@ to one small grey frame per tick, and two numbers come out of the luma series:
 A camera cut is a different *place*: one big frame difference with no other big
 one beside it, more difference than the two frames' mean luma moved, and every
 frame after it still differing from the frame before for `--cut-window` frames.
-Cuts, and chunk borders (a recorder restart is not the title), end a segment;
-the levels, the turning points and the flicker sum never run across one.
+Cuts are counted and reported but do not split the walk: a cut is not a turning
+point by itself (nothing came back from it), and starting the walk again at one
+would cut short the first rise after it, which is where the biggest events sit.
+Chunk borders (a recorder restart is not the title) are not cuts either.
 
 The decode is `ffmpeg -vf fps=N,scale=W:-2,format=gray` at 160x90 in one pass
 per chunk, so a 60 s 2544x1436 chunk costs about two seconds of CPU and the
@@ -167,17 +169,6 @@ def cuts_of(planes, mad, at, args):
     return found
 
 
-def segments(limits, count):
-    """Where the segments between cuts sit: [(start, end)] over a chunk's frames."""
-    out = []
-    start = 0
-    for cut in limits:
-        out.append((start, cut))
-        start = cut
-    out.append((start, count))
-    return [(s, e) for s, e in out if e > s]
-
-
 def medians(luma, window):
     """Each frame's level: the median of the `window` frames either side of it.
 
@@ -230,12 +221,12 @@ def vertices_of(luma, thr, start, end):
 
 
 def edge_level(luma, start, end, window):
-    """The level a segment's first or last frames sit at, to measure its ends by."""
+    """The level the run's first or last frames sit at, to measure its ends by."""
     return statistics.median(luma[:end][-window:] if end > 0 else [0.0])
 
 
-def flash_events(luma, level, thr, start, end, args):
-    """The segment's flashes: turning points that are excursions, and revert.
+def flash_events(luma, thr, start, end, args):
+    """The run's flashes: turning points that are excursions, and revert.
 
     A confirmed turning point is a flash when both of its legs are worth more
     than the threshold — it rose off something and fell back off itself — and
@@ -274,15 +265,20 @@ def flash_events(luma, level, thr, start, end, args):
     return events
 
 
-def analyze_segment(luma, start, end, args):
-    """Flashes and the flicker sum of one segment, with frame indices absolute."""
-    if end - start < 3:
+def analyze_run(luma, args):
+    """The run's flashes and its flicker sum.
+
+    The walk runs over the whole run rather than between cuts: a cut is not a
+    turning point by itself (nothing came back from it), and starting the walk
+    again at one would cut short the first rise after it — which is where the
+    biggest events sit.
+    """
+    if len(luma) < 3:
         return [], 0.0
-    part = luma[start:end]
-    level = medians(part, args.window)
+    level = medians(luma, args.window)
     thr = thresholds(level, args)
-    events = flash_events(part, level, thr, 0, len(part), args)
-    flicker = sum(abs(part[i] - level[i]) for i in range(len(part)))
+    events = flash_events(luma, thr, 0, len(luma), args)
+    flicker = sum(abs(luma[i] - level[i]) for i in range(len(luma)))
     return events, flicker
 
 
@@ -302,22 +298,14 @@ def analyze_folder(folder, args):
         cut_frames.extend(cuts_of(planes, mad[at:], at, args))
         total += len(planes) / args.fps
     cuts = sorted(set(cut_frames))
-    # A chunk border is a cut too: the recorder restarted, the picture may be
-    # anywhere. It only ends a segment; it is not counted as a cut.
-    breaks = sorted(set(borders[1:]) | set(cuts))
     # A run's load and opening are the same in every arm and would only dilute
     # what is being compared: `--skip` drops them.
     n0 = min(len(luma), int(round(args.skip * args.fps)))
     if n0:
         del luma[:n0]
         cuts = [c - n0 for c in cuts if c > n0]
-        breaks = [b - n0 for b in breaks if b > n0]
         total -= n0 / float(args.fps)
-    flashes, flicker = [], 0.0
-    for start, end in segments(breaks, len(luma)):
-        events, energy = analyze_segment(luma, start, end, args)
-        flashes.extend(events)
-        flicker += energy
+    flashes, flicker = analyze_run(luma, args)
     for f in flashes:
         f["seconds"] = f["frame"] / args.fps
     flashes.sort(key=lambda f: -f["amplitude"])

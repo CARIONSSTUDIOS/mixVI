@@ -48,6 +48,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const NAME: &str = "VICTORY_TINY_DISPATCH_OPT";
 
+/// The switch one timing run sets: the line is printed under it too, so an
+/// A/B reads both sides the same way.
+const PERF: &str = "VICTORY_PERF_STATS";
+
 /// `CS_ZeroOperation`: the program whose repeat [`same_zero_write`] drops.
 pub(crate) const ZERO: &str = "6a04b371a8e26853";
 
@@ -151,7 +155,7 @@ pub(crate) fn counts() -> (u64, u64, u64) {
 /// line's cadence. Printed under `VICTORY_PERF_STATS` as well as under the
 /// switch, so an A/B reads both sides the same way.
 pub(crate) fn report(frame: u64) {
-    if !on() && !crate::pass_stats::on() {
+    if !on() && !crate::switch::on(PERF) {
         return;
     }
     let (elided, replaced, skipped) = counts();

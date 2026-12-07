@@ -191,6 +191,11 @@ pub(crate) struct Stream {
     last_kept: usize,
     /// Whether the most recently pushed command was a barrier (deduplicates consecutive barriers).
     last_barrier: bool,
+    /// Whether a command that can write memory was recorded since the last
+    /// barrier (`crate::tiny_dispatch::state_only`). State commands write
+    /// nothing, so a barrier recorded after only those orders nothing and is
+    /// left out under `VICTORY_TINY_DISPATCH_OPT=1`.
+    writes_since: bool,
 }
 
 impl Stream {
@@ -199,6 +204,15 @@ impl Stream {
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
         self.last_barrier = matches!(kind, Kind::Barrier);
+        // A barrier orders what came before it: nothing has written since it.
+        // Any other command that writes memory leaves a later barrier
+        // something to order, and stays true through the state commands that
+        // follow it.
+        if self.last_barrier {
+            self.writes_since = false;
+        } else if !crate::tiny_dispatch::state_only(kind as u16) {
+            self.writes_since = true;
+        }
         self.last_op = self.words.len() + 1;
         let len = operands.len() as u64 + 1;
         self.words.push(kind as u64 | len << 16);
@@ -251,9 +265,20 @@ impl Stream {
     }
 
     pub(crate) fn barrier(&mut self) {
-        if !self.last_barrier {
-            self.push(Kind::Barrier, &[]);
+        if self.last_barrier {
+            return;
         }
+        // mac (`VICTORY_TINY_DISPATCH_OPT`): a barrier with only state
+        // commands since the one before it orders nothing — the pipeline,
+        // root arguments and viewports it follows write no memory — so it is
+        // not encoded. The bridge already skips such a barrier when the
+        // compute encoder has run nothing since the last one; this keeps the
+        // word, its operand and the walk over it out of the stream too.
+        if !self.writes_since && crate::tiny_dispatch::on() {
+            crate::tiny_dispatch::note_barrier_skipped();
+            return;
+        }
+        self.push(Kind::Barrier, &[]);
     }
 
     pub(crate) fn compute_boundary(&mut self) {

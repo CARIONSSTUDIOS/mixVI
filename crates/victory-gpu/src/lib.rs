@@ -138,7 +138,6 @@ mod pass_stats;
 // mac: `VICTORY_TINY_DISPATCH_OPT=1`, the frame's tiny compute idioms
 // recorded as fewer commands and barriers; plain std, so its tests run
 // everywhere.
-#[cfg(any(windows, test))]
 mod tiny_dispatch;
 mod hold;
 #[cfg(windows)]

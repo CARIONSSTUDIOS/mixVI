@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use windows::Win32::Graphics::Direct3D12::D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE;
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
+use super::makes::Batch;
 use super::{VIEW_TAG, View, view_at};
 use crate::metal::pages::{self, Ours, Table};
 use crate::metal::{Handle, SamplerArgs};
@@ -157,7 +158,7 @@ const PLACED_META_CACHE_LEN: usize = 256;
 type PlacedMetaCacheEntry = Option<(u32, Option<PlacedBufMeta>)>;
 thread_local! {
     /// Direct-mapped cache from `shape_id` to `Option<PlacedBufMeta>` (`None`
-    /// means texture or typed buffer shape: use full `write_view_in_stripe`).
+    /// means texture or typed buffer shape: use full `write_view_made`).
     static PLACED_META_CACHE: std::cell::RefCell<Box<[PlacedMetaCacheEntry; PLACED_META_CACHE_LEN]>> =
         std::cell::RefCell::new(Box::new([None; PLACED_META_CACHE_LEN]));
 }
@@ -265,6 +266,76 @@ struct SlotMeta {
     /// (`crate::standin_retry`, `VICTORY_METAL_STANDIN_FIX`); 0 when this slot
     /// is not one.
     retry_resource: usize,
+}
+
+/// What a slot stopped holding when it was made, released outside the locks
+/// it was made under.
+type Dropped = (
+    Option<Arc<crate::metal::texture::MetalTexture>>,
+    Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
+);
+
+/// What the make of one record gives every slot of a sync's batch that names
+/// it: the entry its view resolves to, what that asks of the slot
+/// ([`SlotMeta`]), the view's address words and stride, and the view itself,
+/// pinned until the batch ends (`None`: a record whose view is not current,
+/// or one named whole, which names no resource object to pin).
+#[derive(Default)]
+struct Made {
+    entry: Entry,
+    meta: SlotMeta,
+    words: [u32; 4],
+    stride: u32,
+    view: Option<super::ViewPin>,
+    /// The GPU targets' epoch before this make: a slot whose target this
+    /// make created is made again now rather than left on its stand-in
+    /// (`write_view_made`), as it was when the read was the slot's own.
+    target_epoch_before: u64,
+}
+
+/// What the make of one record named whole gives every slot of the batch
+/// that names it (a constant buffer view, or a placed view the inline path
+/// writes): its entry, and the wrap, null view and miss the slot keeps.
+struct InlineMade {
+    entry: Entry,
+    wrap_id: u64,
+    null_view: u64,
+    uav: u64,
+    missed_va: u64,
+}
+
+/// A sync's makes, kept by the thread from one sync to the next (the room,
+/// not the makes: `Batch::clear` drops those).
+struct Batches {
+    views: Batch<Made>,
+    inline: Batch<InlineMade>,
+}
+
+impl Batches {
+    /// Empty makes, sharing a key's make with the slots that name it
+    /// (`VICTORY_HEAP_MAKES_ONCE`) or, off, making each slot's its own.
+    fn new(share: bool) -> Self {
+        Batches { views: Batch::new(share), inline: Batch::new(share) }
+    }
+
+    /// Drops what the batch made and empties it: called outside the locks a
+    /// batch is made under, so that a view's and a texture's references go
+    /// there.
+    fn clear(&mut self) {
+        self.views.clear();
+        self.inline.clear();
+    }
+
+    /// The makes the batch has made.
+    fn len(&self) -> usize {
+        self.views.len() + self.inline.len()
+    }
+}
+
+thread_local! {
+    /// The makes of this thread's last heap sync, and its room.
+    static MADE: std::cell::RefCell<Batches> =
+        std::cell::RefCell::new(Batches::new(crate::mac_switches::heap_makes_once()));
 }
 
 /// A title heap's Metal twin.
@@ -1057,6 +1128,9 @@ impl MetalHeap {
         if changed.len() == 1 {
             let (idx, handle) = changed[0];
             let mut drop_item = None;
+            // One slot is one make, out of the locks' way with the rest of
+            // what the slot stopped holding.
+            let mut made = None;
             {
                 let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
                 let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
@@ -1074,8 +1148,10 @@ impl MetalHeap {
                     None
                 } else {
                     let view = view_at(i, generation);
-                    let (d, n) = self.write_view_in_stripe(&mut stripe, idx, key, view, create, None);
+                    let this = self.make_view(view, create);
+                    let (d, n) = self.write_view_made(&mut stripe, idx, key, &this, None);
                     drop_item = d;
+                    made = Some(this);
                     n
                 };
                 drop(stripe);
@@ -1083,6 +1159,7 @@ impl MetalHeap {
                     self.note_use_chunk(wrap_id, chunk);
                 }
             }
+            drop(made);
             drop(drop_item);
             return;
         }
@@ -1126,14 +1203,34 @@ impl MetalHeap {
     }
 
     fn sync_changed_serial(&self, changed: &[(u32, u64)], create: bool, inline_fast: bool) {
+        MADE.with(|made| {
+            let mut made = made.borrow_mut();
+            self.sync_changed_batch(changed, create, inline_fast, &mut made);
+        });
+    }
+
+    /// [`MetalHeap::sync_changed_serial`] with the thread's makes given
+    /// (`crate::descriptor::makes`): every slot of the batch that names the
+    /// same record is given the one make of it, which is what the call would
+    /// have made for each of them.
+    fn sync_changed_batch(&self, changed: &[(u32, u64)], create: bool, inline_fast: bool, made: &mut Batches) {
+        // What the last batch made, if anything is left of it: dropped here,
+        // where no lock a make is written under is held.
+        made.clear();
         let mut drops = Vec::new();
         let inline_fast = !self.sampler && inline_fast;
+        let mut slots_made = 0u64;
         {
             let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
             let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
             let mut noted: Vec<(u64, u32)> = Vec::new();
             let mut stripe_live: Vec<(u32, u64)> = Vec::new();
-            let mut batch_keys: Vec<(u32, u32)> = Vec::new();
+            let mut stripe_ids: Vec<usize> = Vec::new();
+            // The records of this strip whose make the batch has not made yet,
+            // in the order their slots come: their make's place (taken, still
+            // empty), their view's place and generation, and their key. One
+            // `VIEWS` read for all of them.
+            let mut pending: Vec<(usize, (u32, u32), u64)> = Vec::new();
             let epoch_before = crate::metal::memory::wrap_epoch();
             let mut pos = 0usize;
             while pos < changed.len() {
@@ -1145,7 +1242,8 @@ impl MetalHeap {
                 let _held = StripeHeld::enter();
                 let mut stripe = self.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner());
                 stripe_live.clear();
-                batch_keys.clear();
+                stripe_ids.clear();
+                pending.clear();
                 for &(idx, handle) in &changed[pos..end_pos] {
                     // Re-read under the stripe lock so a slower thread cannot overwrite a newer record.
                     // SAFETY: the caller verified the page containing `handle` is mapped.
@@ -1161,16 +1259,15 @@ impl MetalHeap {
                         }
                     } else if inline_fast && let Some((addr, size)) = super::inline::constant_parts(i, generation) {
                         let stand = stand_in(0).unwrap_or(0);
-                        let (d, n) = self.write_inline_buffer_in_stripe(
+                        let id = made
+                            .inline
+                            .id(key, || self.make_inline(addr, u64::from(size), stand, false, false, false));
+                        slots_made += 1;
+                        let (d, n) = self.write_inline_made(
                             &mut stripe,
                             idx,
                             key,
-                            addr,
-                            u64::from(size),
-                            stand,
-                            false,
-                            false,
-                            false,
+                            made.inline.get(id),
                             [0; 4],
                             4,
                             epoch_before,
@@ -1192,16 +1289,15 @@ impl MetalHeap {
                         } else {
                             [0, 0, pm.records_word, 0]
                         };
-                        let (d, n) = self.write_inline_buffer_in_stripe(
+                        let id = made.inline.id(key, || {
+                            self.make_inline(va, pm.buf_size, pm.stand_in, true, pm.unordered, !pm.unordered)
+                        });
+                        slots_made += 1;
+                        let (d, n) = self.write_inline_made(
                             &mut stripe,
                             idx,
                             key,
-                            va,
-                            pm.buf_size,
-                            pm.stand_in,
-                            true,
-                            pm.unordered,
-                            !pm.unordered,
+                            made.inline.get(id),
                             words,
                             pm.stride_val,
                             epoch_before,
@@ -1214,22 +1310,44 @@ impl MetalHeap {
                         }
                     } else {
                         stripe_live.push((idx, key));
-                        batch_keys.push((i, generation));
+                        // The make of the record, or its place taken for the
+                        // one this strip makes below, once its view is pinned.
+                        let made_before = made.views.len();
+                        let id = made.views.id(key, Made::default);
+                        if made.views.len() != made_before {
+                            pending.push((id, (i, generation), key));
+                        }
+                        stripe_ids.push(id);
                     }
                 }
-                if !batch_keys.is_empty() {
-                    let pins = super::views_at_batch(&batch_keys);
-                    for ((idx, key), pin) in stripe_live.iter().copied().zip(pins) {
-                        // With the fast path off this is the whole sync, so it reads the
-                        // epoch per slot, as it did before the fast path hoisted it.
-                        let (drop_item, use_item) =
-                            self.write_view_in_stripe(&mut stripe, idx, key, pin, create, inline_fast.then_some(epoch_before));
-                        if let Some(d) = drop_item {
-                            drops.push(d);
-                        }
-                        if let Some(u) = use_item {
-                            noted.push(u);
-                        }
+                if !pending.is_empty() {
+                    // One `VIEWS` read for every record of the strip whose
+                    // make the batch has not made: each is pinned once, and
+                    // its make given to every slot that names it.
+                    let records: Vec<(u32, u32)> = pending.iter().map(|&(_, parts, _)| parts).collect();
+                    let pins = super::views_at_batch(&records);
+                    debug_assert_eq!(pins.len(), pending.len(), "a pin a queued record");
+                    for ((id, _, _), pin) in pending.iter().zip(pins) {
+                        made.views.fill(*id, self.make_view(pin, create));
+                    }
+                }
+                debug_assert_eq!(stripe_live.len(), stripe_ids.len(), "a make for every slot of the strip");
+                for (&(idx, key), &id) in stripe_live.iter().zip(&stripe_ids) {
+                    // With the fast path off this is the whole sync, so it reads the
+                    // epoch per slot, as it did before the fast path hoisted it.
+                    slots_made += 1;
+                    let (drop_item, use_item) = self.write_view_made(
+                        &mut stripe,
+                        idx,
+                        key,
+                        made.views.get(id),
+                        inline_fast.then_some(epoch_before),
+                    );
+                    if let Some(d) = drop_item {
+                        drops.push(d);
+                    }
+                    if let Some(u) = use_item {
+                        noted.push(u);
                     }
                 }
                 pos = end_pos;
@@ -1239,6 +1357,10 @@ impl MetalHeap {
             }
         }
         drop(drops);
+        super::reports::made_once(made.len() as u64, slots_made);
+        // The batch's makes, dropped outside the locks they were made under:
+        // a view's pin and a texture's reference go here.
+        made.clear();
     }
 
     #[inline]
@@ -1268,16 +1390,11 @@ impl MetalHeap {
     }
 
     /// Clears slot `index` to unwritten while holding `BUILDING.read()` and its stripe lock.
-    #[allow(clippy::type_complexity)]
     fn clear_in_stripe(
         &self,
         stripe: &mut HashMap<u32, Arc<crate::metal::texture::MetalTexture>>,
         index: u32,
-    ) -> Option<(
-        Option<super::ViewPin>,
-        Option<Arc<crate::metal::texture::MetalTexture>>,
-        Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
-    )> {
+    ) -> Option<Dropped> {
         let idx_u = index as usize;
         let bit = 1u64 << (idx_u & 63);
         let mut old_tex = None;
@@ -1314,58 +1431,64 @@ impl MetalHeap {
             unsafe { strides.at.cast::<u32>().add(idx_u).write(0) };
         }
         self.keys[idx_u].store(0, Ordering::Release);
-        (old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth))
+        (old_tex.is_some() || old_depth.is_some()).then_some((old_tex, old_depth))
     }
 
-    /// Zero-allocation fast path for inline `View::Constant` and non-typed
-    /// `View::Placed` buffer views while holding `BUILDING.read` and the stripe lock.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn write_inline_buffer_in_stripe(
+    /// The make of a record named whole (a `View::Constant` or a non-typed
+    /// `View::Placed` buffer view, the inline path's): what its memory
+    /// resolves to, and the wrap, null view and miss the slot keeps. The same
+    /// for every slot that names the record, so a batch makes it once.
+    fn make_inline(
         &self,
-        stripe: &mut HashMap<u32, Arc<crate::metal::texture::MetalTexture>>,
-        index: u32,
-        key: u64,
         va: u64,
         size: u64,
         stand: u64,
         null_view_always_stand: bool,
         unordered: bool,
         compact_srv: bool,
-        words: [u32; 4],
-        stride_val: u32,
-        epoch_before: u64,
-    ) -> (
-        Option<(
-            Option<super::ViewPin>,
-            Option<Arc<crate::metal::texture::MetalTexture>>,
-            Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
-        )>,
-        Option<(u64, u32)>,
-    ) {
-        let idx_u = index as usize;
-        let bit = 1u64 << (idx_u & 63);
+    ) -> InlineMade {
         pages::name_holding(va, size);
         let place = if compact_srv {
             crate::metal::memory::translate_buffer_srv(va, size)
         } else {
             crate::metal::memory::translate(va, size)
         };
-        let (entry, wrap_id, null_view, missed_va, uav) = match place {
-            Some(p) => (
-                Entry { gpu: p.gpu, view: stand, metadata: size.min(p.left as u64).min(u64::from(u32::MAX)) },
-                p.wrap_id,
-                stand,
-                0u64,
-                if unordered { UAV_BIT } else { 0 },
-            ),
-            None => (
-                Entry { gpu: 0, view: stand, metadata: 0 },
-                0u64,
-                if null_view_always_stand { stand } else { 0 },
-                va,
-                0,
-            ),
-        };
+        match place {
+            Some(p) => InlineMade {
+                entry: Entry { gpu: p.gpu, view: stand, metadata: size.min(p.left as u64).min(u64::from(u32::MAX)) },
+                wrap_id: p.wrap_id,
+                null_view: stand,
+                uav: if unordered { UAV_BIT } else { 0 },
+                missed_va: 0,
+            },
+            None => InlineMade {
+                entry: Entry { gpu: 0, view: stand, metadata: 0 },
+                wrap_id: 0,
+                null_view: if null_view_always_stand { stand } else { 0 },
+                uav: 0,
+                missed_va: va,
+            },
+        }
+    }
+
+    /// Zero-allocation fast path for inline `View::Constant` and non-typed
+    /// `View::Placed` buffer views: writes the batch's make of the slot's
+    /// record (`make_inline`) into slot `index` while holding `BUILDING.read`
+    /// and the stripe lock.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn write_inline_made(
+        &self,
+        stripe: &mut HashMap<u32, Arc<crate::metal::texture::MetalTexture>>,
+        index: u32,
+        key: u64,
+        made: &InlineMade,
+        words: [u32; 4],
+        stride_val: u32,
+        epoch_before: u64,
+    ) -> (Option<Dropped>, Option<(u64, u32)>) {
+        let idx_u = index as usize;
+        let bit = 1u64 << (idx_u & 63);
+        let InlineMade { entry, wrap_id, null_view, uav, missed_va } = *made;
         let mut old_tex = None;
         let mut old_depth = None;
         if (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
@@ -1393,7 +1516,7 @@ impl MetalHeap {
         let wrap_noted = (wrap_id != 0 && !self.chunk_has_wrap(chunk, wrap_id)).then_some((wrap_id, chunk));
         // SAFETY: inside our entries.
         unsafe { write_entry(self.entries.add(idx_u), entry) };
-        // This path keeps no picture (`write_view_in_stripe` is where a slot
+        // This path keeps no picture (`write_view_made` is where a slot
         // keeps one): whatever it kept before is replaced here.
         self.note_kept(idx_u, None);
         if let Some((_, addresses, _)) = &self.memory {
@@ -1422,43 +1545,80 @@ impl MetalHeap {
         } else {
             self.keys[idx_u].store(key, Ordering::Release);
         }
-        let drop_item = (old_tex.is_some() || old_depth.is_some()).then_some((None, old_tex, old_depth));
+        let drop_item = (old_tex.is_some() || old_depth.is_some()).then_some((old_tex, old_depth));
         (drop_item, wrap_noted)
     }
 
-    /// Writes resolved `view` for `key` into slot `index` while holding
-    /// `BUILDING.read()` and its stripe lock.
+    /// The make of the record `key` names, from its view (none: a record
+    /// whose view is no longer current): the entry the view resolves to, what
+    /// that asks of the slot, and the address words and stride the view
+    /// writes. It depends on the record and not on the slot, so a sync's
+    /// batch makes it once for every slot that names it ([`Batches`]); the
+    /// pin it is given keeps the view's resources until the batch ends.
+    fn make_view(&self, view: Option<super::ViewPin>, create: bool) -> Made {
+        // Before the make, as every slot read it before its own: a make that
+        // creates a GPU target bumps the epoch, and a slot that deferred on
+        // that target is then made again at once (`write_view_made`).
+        let target_epoch_before = crate::metal::texture::target_epoch();
+        let mut meta = SlotMeta::default();
+        let entry = match view.as_deref() {
+            Some(v) => entry(v, self.sampler, &mut meta, create),
+            None => unwritten(self.sampler),
+        };
+        static BUFFER_METADATA_ONCE: OnceLock<bool> = OnceLock::new();
+        let combined = if self.memory.is_some()
+            && self.strides.is_some()
+            && *BUFFER_METADATA_ONCE.get_or_init(|| crate::switch::on("VICTORY_METAL_BUFFER_METADATA_ONCE"))
+        {
+            view.as_deref().and_then(|v| {
+                super::host::buffer_address_and_stride(v, crate::shader_cache::descriptor_as_data())
+            })
+        } else {
+            None
+        };
+        let words = if let Some((words, _)) = combined {
+            words
+        } else if self.memory.is_some() {
+            static BVH_ROOTS: OnceLock<bool> = OnceLock::new();
+            let bvh_roots = *BVH_ROOTS.get_or_init(|| crate::switch::on("VICTORY_METAL_BVH_ROOT_VIEWS"));
+            shader_address_words(view.as_deref(), crate::shader_cache::descriptor_as_data(), bvh_roots)
+        } else {
+            [0; 4]
+        };
+        let stride = if let Some((_, stride)) = combined {
+            stride
+        } else if self.strides.is_some() {
+            view.as_deref().map_or(0, |v| super::host::view_stride(v) | super::host::view_kind(v))
+        } else {
+            0
+        };
+        Made { entry, meta, words, stride, view, target_epoch_before }
+    }
+
+    /// Writes the batch's make of the record `key` (`make_view`) into slot
+    /// `index` while holding `BUILDING.read()` and its stripe lock.
     #[allow(clippy::type_complexity)]
-    fn write_view_in_stripe(
+    fn write_view_made(
         &self,
         stripe: &mut HashMap<u32, Arc<crate::metal::texture::MetalTexture>>,
         index: u32,
         key: u64,
-        view: Option<super::ViewPin>,
-        create: bool,
+        made: &Made,
         epoch_before: Option<u64>,
-    ) -> (
-        Option<(
-            Option<super::ViewPin>,
-            Option<Arc<crate::metal::texture::MetalTexture>>,
-            Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
-        )>,
-        Option<(u64, u32)>,
-    ) {
+    ) -> (Option<Dropped>, Option<(u64, u32)>) {
         let idx_u = index as usize;
         let bit = 1u64 << (idx_u & 63);
         let had_tex = (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0;
         let mut old_tex = None;
         let mut old_depth = None;
-        let mut meta = SlotMeta::default();
+        let view = made.view.as_deref();
+        let meta = &made.meta;
         // `Some` is the fast path's one read for the whole sync; `None` reads it
         // here, for this slot, as every write did before the fast path shared it.
         let epoch_before = epoch_before.unwrap_or_else(crate::metal::memory::wrap_epoch);
-        let target_epoch_before = crate::metal::texture::target_epoch();
-        let entry = match view.as_deref() {
-            Some(v) => entry(v, self.sampler, &mut meta, create),
-            None => unwritten(self.sampler),
-        };
+        // The make's own read, before it: a target it created is one this slot
+        // can be made to show at once.
+        let target_epoch_before = made.target_epoch_before;
         let null_view = meta.null_view;
         // mac: a texture slot whose own new picture is not made yet keeps the
         // one it showed (`VICTORY_METAL_KEEP_STALE`), as a replaced larp
@@ -1470,7 +1630,7 @@ impl MetalHeap {
         // a write into a picture the title no longer owns, or into a copy the
         // cache holds, is worse than zeros.
         let writable = matches!(
-            view.as_deref(),
+            view,
             Some(super::View::Unordered(..)) | Some(super::View::Placed(true, ..))
         );
         let (keeps, other, refused_other) = if meta.deferred && !writable && keep_stale() {
@@ -1536,7 +1696,7 @@ impl MetalHeap {
             if let Some(why) = meta.stand_in {
                 stood_in(why);
             }
-            (entry, meta.texture)
+            (made.entry, meta.texture.clone())
         };
         // Which slots a draw reads a kept picture through, and which of those
         // are another texture's, for the frame line's count by program
@@ -1546,38 +1706,12 @@ impl MetalHeap {
         // `stuck_why`: a slot that kept the picture it showed before is the
         // same reason, and one that has its picture records none.
         self.note_stand(idx_u, meta.stand_in);
-        let new_depth = meta.depth;
+        let new_depth = meta.depth.clone();
         let new_texback = meta.texback;
         let wrap_id = meta.wrap_id;
-        static BUFFER_METADATA_ONCE: OnceLock<bool> = OnceLock::new();
-        let combined = if self.memory.is_some()
-            && self.strides.is_some()
-            && *BUFFER_METADATA_ONCE.get_or_init(|| crate::switch::on("VICTORY_METAL_BUFFER_METADATA_ONCE"))
-        {
-            view.as_deref().and_then(|v| {
-                super::host::buffer_address_and_stride(v, crate::shader_cache::descriptor_as_data())
-            })
-        } else {
-            None
-        };
-        let words = if let Some((words, _)) = combined {
-            words
-        } else if self.memory.is_some() {
-            static BVH_ROOTS: OnceLock<bool> = OnceLock::new();
-            let bvh_roots = *BVH_ROOTS.get_or_init(|| crate::switch::on("VICTORY_METAL_BVH_ROOT_VIEWS"));
-            shader_address_words(view.as_deref(), crate::shader_cache::descriptor_as_data(), bvh_roots)
-        } else {
-            [0; 4]
-        };
-        let stride_val = if let Some((_, stride)) = combined {
-            stride
-        } else if self.strides.is_some() {
-            view.as_deref().map_or(0, |v| super::host::view_stride(v) | super::host::view_kind(v))
-        } else {
-            0
-        };
+        let words = made.words;
+        let stride_val = made.stride;
         let has_view = view.is_some();
-        let defer_view = view.as_ref().is_some_and(|v| v.has_held());
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         let uav = if meta.uav { UAV_BIT } else { 0 };
         self.slot_wraps[idx_u].store(wrap_id | uav, Ordering::Relaxed);
@@ -1677,11 +1811,7 @@ impl MetalHeap {
         } else {
             self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
         }
-        let drop_item = (defer_view || old_tex.is_some() || old_depth.is_some()).then_some((
-            if defer_view { view } else { None },
-            old_tex,
-            old_depth,
-        ));
+        let drop_item = (old_tex.is_some() || old_depth.is_some()).then_some((old_tex, old_depth));
         // The copy this slot asked for brought nothing for want of the title
         // texture's memory: it keeps its stand-in under its own key (nothing
         // re-mirrors it) and waits there for that memory, to be woken when it
@@ -1786,6 +1916,7 @@ impl MetalHeap {
         if (tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0) {
             return;
         }
+        let mut made = None;
         let drop_item = {
             let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
             let _held = StripeHeld::enter();
@@ -1801,7 +1932,10 @@ impl MetalHeap {
                 (self.clear_in_stripe(&mut stripe, index), None)
             } else {
                 let view = view_at(i, generation);
-                self.write_view_in_stripe(&mut stripe, index, key, view, false, None)
+                let this = self.make_view(view, false);
+                let written = self.write_view_made(&mut stripe, index, key, &this, None);
+                made = Some(this);
+                written
             };
             drop(stripe);
             if let Some((wrap, chunk)) = noted {
@@ -1809,6 +1943,7 @@ impl MetalHeap {
             }
             drop_item
         };
+        drop(made);
         drop(drop_item);
     }
 
@@ -2193,7 +2328,7 @@ static PENDING_STRIPS: Mutex<Vec<(Arc<crate::metal::texture::MetalTexture>, bool
 static PENDING_REQUEUES: Mutex<Vec<Arc<crate::metal::texture::MetalTexture>>> = Mutex::new(Vec::new());
 
 /// Marks a stripe held by this thread. Stripping visits every stripe, so a
-/// strip asked for under a held stripe (`write_view_in_stripe` -> `entry` ->
+/// strip asked for under a held stripe (`make_view` -> `entry` ->
 /// `texture_of` replacing an aliased or remade target) waited on its own
 /// lock forever and froze the loading screen; it is queued instead and runs
 /// when the last held stripe is let go. Declare it before the stripe's guard
@@ -3141,7 +3276,7 @@ fn texture_entry(
                 // in every window of runs c6-a/b and c7-a/warm was of the null
                 // kind (`make_failed_why=(N, 0)`), which is why the switch
                 // asked nothing: a null record's resource address is 0, and
-                // `write_view_in_stripe` notes a slot only for a nonzero one.
+                // `make_view` notes a slot only for a nonzero one.
                 let names_texture = crate::resource::texture_memory(resource).is_some();
                 meta.stand_in = Some(if names_texture { StandIn::MakeFailed } else { StandIn::MakeNull });
                 note_make_failed(names_texture);
@@ -4749,7 +4884,7 @@ mod tests {
         let res = crate::resource::test_texture(16, 16, 87, 0);
         let t = crate::metal::texture::texture(res).expect("a sampled copy");
         let index = 3u32;
-        // A slot naming it, as `write_view_in_stripe` leaves one.
+        // A slot naming it, as `write_view_made` leaves one.
         // SAFETY: inside the entries.
         unsafe { h.entries.add(index as usize).write(Entry { gpu: 0, view: t.resource_id, metadata: 0 }) };
         let sid = (index as usize >> 8) & (SLOT_LOCKS - 1);
@@ -5500,7 +5635,7 @@ mod tests {
 
     /// The inline fast path mirrors constant and placed buffer slots without
     /// building a `ViewPin`; with it off the same slots go through
-    /// `write_view_in_stripe`. Sync the same records into two heaps, one path
+    /// `write_view_made`. Sync the same records into two heaps, one path
     /// each, and every slot word must match: the entry, the null view, the wrap
     /// id with its UAV bit, the address words and the stride. Once through
     /// `sync_changed_serial` and once with enough changed slots for the split.
@@ -5590,6 +5725,124 @@ mod tests {
         unsafe {
             VirtualFree(record as *mut _, 0, MEM_RELEASE);
             VirtualFree(mem as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// A batch's makes are the makes a sync made a slot at a time: sync the
+    /// same records into two heaps, one making each distinct record once for
+    /// all the slots that name it (`VICTORY_HEAP_MAKES_ONCE`,
+    /// `crate::descriptor::makes`) and one making each slot its own, and
+    /// every slot word must match — for a batch of duplicates, one of
+    /// distinct records, and one of both. And a record that changed is made
+    /// again: no slot is given a batch's make of the record it stopped
+    /// naming.
+    #[test]
+    fn a_batchs_makes_match_a_make_a_slot() {
+        let name = "a_batchs_makes_match_a_make_a_slot";
+        const SLOTS: u32 = 512;
+        let (Some(once), Some(each)) = (MetalHeap::new(false, SLOTS), MetalHeap::new(false, SLOTS)) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let step = 64u64;
+        // SAFETY: a fresh region to hold the heaps' records, and one to view.
+        let start = unsafe {
+            VirtualAlloc(std::ptr::null(), (u64::from(SLOTS) * step) as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as u64;
+        // SAFETY: a fresh region the views name, wrapped for the GPU.
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        crate::metal::memory::wrap(memory, 1 << 16);
+        assert_ne!(start, 0);
+        // A texture a slot may name: one per distinct record the shapes below
+        // make, the same ones in both heaps.
+        let textures: Vec<This> = (0..SLOTS).map(|i| crate::resource::test_texture(8 + u64::from(i % 8), 8, 87, 0)).collect();
+        let name_slot = |slot: u32, texture: u32| {
+            super::super::record(start + u64::from(slot) * step, super::super::View::Shader(textures[texture as usize] as usize, None));
+        };
+        let stride = |h: &MetalHeap, i: usize| {
+            let strides = h.strides.as_ref().expect("the view-stride table");
+            // SAFETY: inside the table, a dword per slot.
+            unsafe { strides.at.cast::<u32>().add(i).read() }
+        };
+        let compare = |how: &str| {
+            for i in 0..SLOTS {
+                let what = format!("{how}: slot {i}");
+                let at = i as usize;
+                assert_eq!(once.probe_entry(i), each.probe_entry(i), "{what}: entry");
+                assert_eq!(once.slot_nulls[at].load(Ordering::Relaxed), each.slot_nulls[at].load(Ordering::Relaxed), "{what}: null view");
+                assert_eq!(once.slot_wraps[at].load(Ordering::Relaxed), each.slot_wraps[at].load(Ordering::Relaxed), "{what}: wrap and UAV bit");
+                assert_eq!(once.probe_view_address(i), each.probe_view_address(i), "{what}: address words");
+                assert_eq!(stride(&once, at), stride(&each, at), "{what}: stride");
+                assert_eq!(once.made(i), each.made(i), "{what}: the record it was made from");
+                let (a, b) = (once.tex_at(i), each.tex_at(i));
+                assert_eq!(
+                    a.as_ref().map(|t| (t.resource_id, Arc::strong_count(t) > 0)),
+                    b.as_ref().map(|t| (t.resource_id, Arc::strong_count(t) > 0)),
+                    "{what}: the copy it shows"
+                );
+            }
+        };
+        // A shape gives a slot the texture it names; synced with `create` off
+        // (a heap's scan) and once on (a draw's own make).
+        let sync = |shape: &dyn Fn(u32) -> u32, create: bool, how: &str| {
+            for slot in 0..SLOTS {
+                name_slot(slot, shape(slot));
+            }
+            let changed: Vec<(u32, u64)> =
+                (0..SLOTS).map(|slot| (slot, start + u64::from(slot) * step)).collect();
+            once.sync_changed_batch(&changed, create, true, &mut Batches::new(true));
+            each.sync_changed_batch(&changed, create, true, &mut Batches::new(false));
+            compare(how);
+            changed.len()
+        };
+        // Every slot naming one of eight records: the batch makes eight.
+        let duplicates = sync(&|slot| slot % 8, false, "duplicates");
+        assert_eq!(duplicates, SLOTS as usize);
+        assert!(once.tex_at(0).is_some() && once.tex_at(511).is_some(), "the slots have their copies");
+        // Every slot its own record.
+        sync(&|slot| slot % SLOTS, false, "all distinct");
+        // Runs of four naming one record, the rest their own.
+        sync(&|slot| if slot % 8 < 4 { slot % 8 } else { slot % SLOTS }, false, "mixed");
+        // And the same with the copies made for the batch (`create`).
+        sync(&|slot| if slot % 8 < 4 { slot % 8 } else { slot % SLOTS }, true, "mixed, creating");
+        // Constant buffer views, named whole in their records as the title
+        // writes them (`VICTORY_VIEW_INLINE`): runs of eight at one address,
+        // the rest at their own. The batch resolves (and names the pages of)
+        // one address once for the eight slots that name it.
+        let named = |view: &View| super::super::inline::words(view, true).expect("a record the fast path names");
+        for slot in 0..SLOTS {
+            // SAFETY: inside our record page.
+            let at = start + u64::from(slot) * step;
+            let address = memory as u64 + u64::from(slot / 8) * 256;
+            let [i, generation] = named(&View::Constant(address, 128));
+            // SAFETY: inside our record page.
+            unsafe { (at as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+        }
+        let changed: Vec<(u32, u64)> = (0..SLOTS).map(|slot| (slot, start + u64::from(slot) * step)).collect();
+        once.sync_changed_batch(&changed, false, true, &mut Batches::new(true));
+        each.sync_changed_batch(&changed, false, true, &mut Batches::new(false));
+        compare("constant buffer views");
+        let words = |h: &MetalHeap, slot: u32| h.probe_view_address(slot).expect("the address words");
+        assert_eq!(words(&once, 0), words(&once, 1), "the slots of one constant buffer view name one buffer");
+        assert_ne!(words(&once, 0), words(&once, 8), "the next run names its own");
+        // A record that changed: slot 3 stops naming its batch's record and
+        // names another's, and is made from that, in both heaps.
+        let changed = [(3u32, start + 3 * step)];
+        name_slot(3, 1);
+        once.sync_changed_batch(&changed, false, true, &mut Batches::new(true));
+        each.sync_changed_batch(&changed, false, true, &mut Batches::new(false));
+        compare("a record that changed");
+        assert_eq!(
+            once.probe_entry(3).map(|(_, e)| e.view),
+            once.tex_at(3).map(|t| t.resource_id),
+            "slot 3 shows the copy of the record it names now"
+        );
+        crate::metal::memory::unwrap(memory, 1 << 16);
+        drop((once, each));
+        // SAFETY: ours, no longer used.
+        unsafe {
+            VirtualFree(start as *mut _, 0, MEM_RELEASE);
+            VirtualFree(memory as *mut _, 0, MEM_RELEASE);
         }
     }
 

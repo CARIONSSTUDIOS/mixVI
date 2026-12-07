@@ -180,8 +180,16 @@ fn held() -> std::sync::MutexGuard<'static, Holding> {
 
 /// Runs held work that may run now (`why` for the frame line).
 pub(crate) fn pump_held(why: Why) {
+    // From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola
+    // Shuliak): on Metal the held work is `metal::queue`'s, so a CPU Signal or
+    // a fence read has to pump that, or a held segment waits for the
+    // completion thread's poll (50 ms).
     #[cfg(windows)]
-    pump(&mut held(), why);
+    if crate::metal::on() {
+        crate::metal::queue::run_ready();
+    } else {
+        pump(&mut held(), why);
+    }
     #[cfg(not(windows))]
     let _ = why;
 }
@@ -189,8 +197,12 @@ pub(crate) fn pump_held(why: Why) {
 /// The same unless another thread is at it (calls that poll: a fence's
 /// value, our timer).
 pub(crate) fn pump_held_if_free(why: Why) {
+    // From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola
+    // Shuliak): as above, for the calls that must not wait for the queue.
     #[cfg(windows)]
-    if let Ok(mut held) = HELD.try_lock() {
+    if crate::metal::on() {
+        crate::metal::queue::run_ready_if_free();
+    } else if let Ok(mut held) = HELD.try_lock() {
         pump(&mut held, why);
     }
     #[cfg(not(windows))]
@@ -908,7 +920,8 @@ extern "system" fn present(
     log_planes(frame, planes, &found, shown);
     #[cfg(windows)]
     if crate::metal::on() {
-        crate::metal::queue::run_ready();
+        // `pump_held(Why::Present)` above already ran what may run
+        // (`metal::queue::run_ready`, from macbox-gdk 73e1d67).
         let plane = |i: usize| found.get(i).and_then(|p| p.first()).copied();
         let size = plane(shown)
             .and_then(crate::resource::texture_kind)

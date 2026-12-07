@@ -1035,7 +1035,9 @@ pub(crate) fn reset_for_test() {
 /// over the cap keeps it while the copies no draw sampled go
 /// (`VICTORY_METAL_TEXTURE_CACHE_MB`).
 pub(crate) fn note_sampled(t: &MetalTexture) {
-    t.needed.store(true, Ordering::Relaxed);
+    if !t.needed.load(Ordering::Relaxed) {
+        t.needed.store(true, Ordering::Relaxed);
+    }
     note_used(t);
 }
 

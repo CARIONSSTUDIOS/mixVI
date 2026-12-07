@@ -640,6 +640,8 @@ static void pt_report(double frames)
     os_unfair_lock_unlock(&pt_lock);
 }
 
+static _Atomic u64 fg_2nd_shown = 0;
+
 static void stats_maybe_report_locked(void)
 {
     if (!stats_enabled()) return;
@@ -666,7 +668,7 @@ static void stats_maybe_report_locked(void)
             "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f r=%.1f/%.1f) "
             "bar(c=%.1f r=%.1f) amb=%.1f sdepth=%.1f clruav=%.1f res_commit=%.2f "
             "t_ms(lock=%.1f scr=%.1f enc=%.1f res=%.1f com=%.1f) "
-            "tlab=%.0fKiB res=%llu(%.2fGiB) dev=%.2fGiB arch=%llu/%llu+%llu\n",
+            "tlab=%.0fKiB res=%llu(%.2fGiB) dev=%.2fGiB arch=%llu/%llu+%llu fg2=%llu\n",
             gstats.frames, dt_ns * 1e-9,
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
@@ -680,7 +682,8 @@ static void stats_maybe_report_locked(void)
             (gstats.tlab_bytes / f) / 1024.0,
             res_allocs, res_bytes / 1073741824.0,
             device ? device.currentAllocatedSize / 1073741824.0 : 0.0,
-            atomic_load(&archive_hits), atomic_load(&archive_misses), atomic_load(&archive_grown));
+            atomic_load(&archive_hits), atomic_load(&archive_misses), atomic_load(&archive_grown),
+            atomic_exchange(&fg_2nd_shown, 0));
     pt_report(f);
     memset(&gstats, 0, sizeof(gstats));
     gstats.last_report_ns = now;
@@ -1369,6 +1372,226 @@ static NTSTATUS make_layer(void *p)
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with VICTORY_METAL_FPS_OVERLAY=0).
 static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline;
+
+// Opt-in 2x optical-flow frame generation + adaptive 30 FPS pacing (`VICTORY_METAL_FRAMEGEN=1`).
+// Interpolates only the world plane between consecutive completed frames, composites the
+// UI/subtitles overlay and FPS HUD crisply on top of both frames, and paces the 2nd frame
+// halfway between GPU completions on a dedicated `fg_present_queue` to avoid stalling
+// `nextDrawable` or queuing behind the next frame's render work. Auto-bypasses when native FPS >= 26.
+static int framegen_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("VICTORY_METAL_FRAMEGEN");
+        on = (e && strcmp(e, "1") == 0) ? 1 : 0;
+    }
+    return on;
+}
+
+static NSString *const FRAMEGEN_SOURCE =
+    @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "kernel void fg_luma_down(texture2d<float, access::sample> src [[texture(0)]],\n"
+    "                         texture2d<float, access::write> dst [[texture(1)]],\n"
+    "                         uint2 p [[thread_position_in_grid]]) {\n"
+    "    uint dw = dst.get_width(), dh = dst.get_height();\n"
+    "    if (p.x >= dw || p.y >= dh) return;\n"
+    "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
+    "    float2 uv = (float2(p) + 0.5) / float2(dw, dh);\n"
+    "    float3 c = src.sample(s, uv).rgb;\n"
+    "    float y = dot(c, float3(0.299, 0.587, 0.114));\n"
+    "    dst.write(float4(y, 0.0, 0.0, 1.0), p);\n"
+    "}\n"
+    "static float block_sad(texture2d<float, access::read> a, texture2d<float, access::read> b,\n"
+    "                       int2 c0, int2 d, int2 lim) {\n"
+    "    float sad = 0.0;\n"
+    "    for (int oy = -2; oy <= 2; oy += 2) {\n"
+    "        for (int ox = -2; ox <= 2; ox += 2) {\n"
+    "            int2 p0 = clamp(c0 + int2(ox, oy), int2(0), lim);\n"
+    "            int2 p1 = clamp(c0 + d + int2(ox, oy), int2(0), lim);\n"
+    "            sad += abs(a.read(uint2(p0)).x - b.read(uint2(p1)).x);\n"
+    "        }\n"
+    "    }\n"
+    "    return sad;\n"
+    "}\n"
+    "kernel void fg_flow_est(texture2d<float, access::read> prev_y [[texture(0)]],\n"
+    "                        texture2d<float, access::read> curr_y [[texture(1)]],\n"
+    "                        texture2d<half, access::write> flow_out [[texture(2)]],\n"
+    "                        uint2 p [[thread_position_in_grid]]) {\n"
+    "    uint fw = flow_out.get_width(), fh = flow_out.get_height();\n"
+    "    if (p.x >= fw || p.y >= fh) return;\n"
+    "    int2 lim = int2(prev_y.get_width() - 1, prev_y.get_height() - 1);\n"
+    "    int2 c0 = int2(p) * 2 + int2(1, 1);\n"
+    "    float best_sad = block_sad(prev_y, curr_y, c0, int2(0, 0), lim) * 0.96;\n"
+    "    int2 best_d = int2(0, 0);\n"
+    "    if (best_sad > 0.03) {\n"
+    "        for (int dy = -10; dy <= 10; dy += 2) {\n"
+    "            for (int dx = -10; dx <= 10; dx += 2) {\n"
+    "                if (dx == 0 && dy == 0) continue;\n"
+    "                float sad = block_sad(prev_y, curr_y, c0, int2(dx, dy), lim);\n"
+    "                if (sad < best_sad) { best_sad = sad; best_d = int2(dx, dy); }\n"
+    "            }\n"
+    "        }\n"
+    "        int2 cd = best_d;\n"
+    "        for (int dy = -1; dy <= 1; dy++) {\n"
+    "            for (int dx = -1; dx <= 1; dx++) {\n"
+    "                if (dx == 0 && dy == 0) continue;\n"
+    "                int2 cand = cd + int2(dx, dy);\n"
+    "                float sad = block_sad(prev_y, curr_y, c0, cand, lim);\n"
+    "                if (sad < best_sad) { best_sad = sad; best_d = cand; }\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    float2 uv_flow = float2(best_d) / float2(prev_y.get_width(), prev_y.get_height());\n"
+    "    flow_out.write(half4(half2(uv_flow), half(min(best_sad, 4.0)), half(1.0)), p);\n"
+    "}\n"
+    "kernel void fg_flow_smooth(texture2d<half, access::read> flow_in [[texture(0)]],\n"
+    "                           texture2d<half, access::write> flow_out [[texture(1)]],\n"
+    "                           uint2 p [[thread_position_in_grid]]) {\n"
+    "    uint fw = flow_out.get_width(), fh = flow_out.get_height();\n"
+    "    if (p.x >= fw || p.y >= fh) return;\n"
+    "    int2 lim = int2(fw - 1, fh - 1);\n"
+    "    half4 center = flow_in.read(p);\n"
+    "    float2 sum = float2(0.0);\n"
+    "    float wsum = 0.0;\n"
+    "    for (int dy = -1; dy <= 1; dy++) {\n"
+    "        for (int dx = -1; dx <= 1; dx++) {\n"
+    "            int2 q = clamp(int2(p) + int2(dx, dy), int2(0), lim);\n"
+    "            half4 v = flow_in.read(uint2(q));\n"
+    "            float diff = length(float2(v.xy) - float2(center.xy));\n"
+    "            float w = (1.0 / (1.0 + diff * 60.0)) * (1.0 / (1.0 + float(v.z) * 2.0));\n"
+    "            if (dx == 0 && dy == 0) w *= 2.0;\n"
+    "            sum += float2(v.xy) * w;\n"
+    "            wsum += w;\n"
+    "        }\n"
+    "    }\n"
+    "    float2 sm = wsum > 0.0 ? (sum / wsum) : float2(center.xy);\n"
+    "    flow_out.write(half4(half2(sm), center.z, half(1.0)), p);\n"
+    "}\n"
+    "struct V { float4 position [[position]]; float2 uv; };\n"
+    "vertex V fg_vertex(uint id [[vertex_id]]) {\n"
+    "    float2 p = float2((id << 1) & 2, id & 2);\n"
+    "    V o; o.position = float4(p * 2.0 - 1.0, 0.0, 1.0); o.uv = float2(p.x, 1.0 - p.y); return o;\n"
+    "}\n"
+    "fragment float4 fg_interp_fragment(V v [[stage_in]],\n"
+    "                                   texture2d<float> prev_tex [[texture(0)]],\n"
+    "                                   texture2d<float> curr_tex [[texture(1)]],\n"
+    "                                   texture2d<half> flow_tex [[texture(2)]],\n"
+    "                                   constant float2 &cover [[buffer(0)]]) {\n"
+    "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
+    "    float2 uv = (v.uv - 0.5) * cover + 0.5;\n"
+    "    half4 f = flow_tex.sample(s, uv);\n"
+    "    float2 mv = float2(f.xy);\n"
+    "    float2 uv0 = clamp(uv - 0.5 * mv, float2(0.0), float2(1.0));\n"
+    "    float2 uv1 = clamp(uv + 0.5 * mv, float2(0.0), float2(1.0));\n"
+    "    float3 c0 = prev_tex.sample(s, uv0).rgb;\n"
+    "    float3 c1 = curr_tex.sample(s, uv1).rgb;\n"
+    "    float err = length(c0 - c1);\n"
+    "    float cut = smoothstep(0.22, 0.55, err);\n"
+    "    float3 col = mix(0.5 * (c0 + c1), c1, cut);\n"
+    "    return float4(col, 1.0);\n"
+    "}\n";
+
+static id<MTLComputePipelineState> fg_luma_pipe;
+static id<MTLComputePipelineState> fg_flow_pipe;
+static id<MTLComputePipelineState> fg_smooth_pipe;
+static id<MTLRenderPipelineState> fg_interp_pipe;
+static id<MTLTexture> fg_hist[4];
+static id<MTLTexture> fg_luma[4];
+static id<MTLTexture> fg_flow_raw;
+static id<MTLTexture> fg_flow_sm;
+static id<MTLTexture> fg_ovl[4];
+static u64 fg_w, fg_h, fg_fmt;
+static u64 fg_ovl_w, fg_ovl_h, fg_ovl_fmt;
+static u64 fg_seq;
+static u64 fg_last_ns;
+static double fg_ema_dt = 0.066;
+static _Atomic u64 fg_gen = 0;
+static dispatch_queue_t fg_pace_queue;
+static id<MTLCommandQueue> fg_present_queue;
+
+static int fg_init_pipelines(void)
+{
+    if (fg_interp_pipe) return 1;
+    static int tried = 0;
+    if (tried) return 0;
+    tried = 1;
+    NSError *e = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:FRAMEGEN_SOURCE options:nil error:&e];
+    if (!lib) {
+        fprintf(stderr, "victory_metal: framegen shader failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+        return 0;
+    }
+    id<MTLFunction> f_luma = [lib newFunctionWithName:@"fg_luma_down"];
+    id<MTLFunction> f_flow = [lib newFunctionWithName:@"fg_flow_est"];
+    id<MTLFunction> f_sm = [lib newFunctionWithName:@"fg_flow_smooth"];
+    id<MTLFunction> f_vs = [lib newFunctionWithName:@"fg_vertex"];
+    id<MTLFunction> f_fs = [lib newFunctionWithName:@"fg_interp_fragment"];
+    fg_luma_pipe = f_luma ? [device newComputePipelineStateWithFunction:f_luma error:&e] : nil;
+    fg_flow_pipe = f_flow ? [device newComputePipelineStateWithFunction:f_flow error:&e] : nil;
+    fg_smooth_pipe = f_sm ? [device newComputePipelineStateWithFunction:f_sm error:&e] : nil;
+    if (f_vs && f_fs) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = f_vs;
+        d.fragmentFunction = f_fs;
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        fg_interp_pipe = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    }
+    if (!fg_luma_pipe || !fg_flow_pipe || !fg_smooth_pipe || !fg_interp_pipe) {
+        fprintf(stderr, "victory_metal: framegen pipeline build failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+        fg_interp_pipe = nil;
+        return 0;
+    }
+    fprintf(stderr, "victory_metal: VICTORY_METAL_FRAMEGEN=1 enabled (2x optical-flow interpolation + adaptive 30 FPS pacing)\n");
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    fg_pace_queue = dispatch_queue_create("victory.metal.framegen.pace", attr);
+    fg_present_queue = [device newCommandQueue];
+    return 1;
+}
+
+static int fg_ensure_textures(id<MTLTexture> src)
+{
+    u64 w = src.width, h = src.height, fmt = (u64)src.pixelFormat;
+    if (!w || !h) return 0;
+    if (fg_w == w && fg_h == h && fg_fmt == fmt && fg_hist[0] && fg_flow_sm) return 1;
+    fg_w = w; fg_h = h; fg_fmt = fmt; fg_seq = 0;
+    MTLTextureDescriptor *hd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)fmt width:w height:h mipmapped:NO];
+    hd.storageMode = MTLStorageModePrivate;
+    hd.usage = MTLTextureUsageShaderRead;
+    u64 lw = (w + 3) / 4, lh = (h + 3) / 4;
+    if (lw < 8) lw = 8;
+    if (lh < 8) lh = 8;
+    MTLTextureDescriptor *ld = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:lw height:lh mipmapped:NO];
+    ld.storageMode = MTLStorageModePrivate;
+    ld.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    u64 fw = (lw + 1) / 2, fh = (lh + 1) / 2;
+    if (fw < 4) fw = 4;
+    if (fh < 4) fh = 4;
+    MTLTextureDescriptor *fd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:fw height:fh mipmapped:NO];
+    fd.storageMode = MTLStorageModePrivate;
+    fd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    for (int i = 0; i < 4; i++) {
+        fg_hist[i] = [device newTextureWithDescriptor:hd];
+        fg_luma[i] = [device newTextureWithDescriptor:ld];
+    }
+    fg_flow_raw = [device newTextureWithDescriptor:fd];
+    fg_flow_sm = [device newTextureWithDescriptor:fd];
+    return fg_hist[0] && fg_hist[1] && fg_hist[2] && fg_hist[3] && fg_luma[0] && fg_flow_raw && fg_flow_sm;
+}
+
+static id<MTLTexture> fg_ensure_overlay(id<MTLTexture> ovl, int slot)
+{
+    if (!ovl) return nil;
+    u64 w = ovl.width, h = ovl.height, fmt = (u64)ovl.pixelFormat;
+    if (fg_ovl_w != w || fg_ovl_h != h || fg_ovl_fmt != fmt || !fg_ovl[0]) {
+        fg_ovl_w = w; fg_ovl_h = h; fg_ovl_fmt = fmt;
+        MTLTextureDescriptor *od = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)fmt width:w height:h mipmapped:NO];
+        od.storageMode = MTLStorageModePrivate;
+        od.usage = MTLTextureUsageShaderRead;
+        for (int i = 0; i < 4; i++) fg_ovl[i] = [device newTextureWithDescriptor:od];
+    }
+    return fg_ovl[slot];
+}
 struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
@@ -1801,41 +2024,133 @@ static NTSTATUS present(void *p)
                 }
             }
         }
-        id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
-        if (labels_enabled()) encoder.label = @"present";
-        // After every encoder submitted before it, and before the next frame
-        // overwrites the presented texture (all untracked).
-        [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
-        if (pipeline) {
-            float cover[2] = { 1.0f, 1.0f };
+        float cover[2] = { 1.0f, 1.0f };
+        if (pipeline && present_src) {
             float view_aspect = atomic_load(&fullscreen_aspect);
             if (view_aspect > 0.0f) {
                 float source_aspect = (float)present_src.width / (float)present_src.height;
-                // Sample the largest centered source rectangle with the view's
-                // aspect. This fills the window with equal scale on both axes.
                 cover[0] = fminf(1.0f, view_aspect / source_aspect);
                 cover[1] = fminf(1.0f, source_aspect / view_aspect);
             }
-            [encoder setRenderPipelineState:pipeline];
-            [encoder setFragmentTexture:present_src atIndex:0];
-            [encoder setFragmentBytes:cover length:sizeof(cover) atIndex:0];
-            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-            if (a->overlay && overlay_pipeline) {
-                [encoder setRenderPipelineState:overlay_pipeline];
-                [encoder setFragmentTexture:OBJ(a->overlay) atIndex:0];
-                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        int want_fg = 0;
+        if (!headless() && drawable && pipeline && present_src && framegen_enabled() && fg_init_pipelines()) {
+            u64 now = now_ns();
+            if (fg_last_ns) {
+                double dt = (double)(now - fg_last_ns) * 1e-9;
+                if (dt > 0.005 && dt < 0.25) {
+                    fg_ema_dt = fg_ema_dt * 0.8 + dt * 0.2;
+                }
             }
+            fg_last_ns = now;
+            want_fg = 1;
         }
-        if (fps_overlay_enabled() && fps_hud_pipeline) {
-            struct fps_hud_uniform hud;
-            fill_fps_hud(&hud, (float)target.width, (float)target.height);
-            [encoder setRenderPipelineState:fps_hud_pipeline];
-            [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
-            [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
-            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        int did_fg = 0;
+        id<MTLTexture> fg_sched_hist = nil;
+        id<MTLTexture> fg_sched_ovl = nil;
+        if (want_fg && fg_ensure_textures(present_src)) {
+            int cur_slot = (int)(fg_seq % 4);
+            int prev_slot = (int)((fg_seq + 3) % 4);
+            id<MTLTexture> cur_hist = fg_hist[cur_slot];
+            id<MTLTexture> prev_hist = fg_hist[prev_slot];
+            id<MTLTexture> cur_luma = fg_luma[cur_slot];
+            id<MTLTexture> prev_luma = fg_luma[prev_slot];
+            id<MTLTexture> src_ovl = a->overlay ? OBJ(a->overlay) : nil;
+            id<MTLTexture> cur_ovl = fg_ensure_overlay(src_ovl, cur_slot);
+            id<MTLBlitCommandEncoder> fg_blit = [commands blitCommandEncoder];
+            [fg_blit waitForFence:fence];
+            [fg_blit copyFromTexture:present_src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                          sourceSize:MTLSizeMake(present_src.width, present_src.height, 1)
+                           toTexture:cur_hist destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            if (src_ovl && cur_ovl) {
+                [fg_blit copyFromTexture:src_ovl sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                              sourceSize:MTLSizeMake(src_ovl.width, src_ovl.height, 1)
+                               toTexture:cur_ovl destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            }
+            [fg_blit updateFence:fence];
+            [fg_blit endEncoding];
+            id<MTLComputeCommandEncoder> cenc = [commands computeCommandEncoder];
+            [cenc waitForFence:fence];
+            [cenc setComputePipelineState:fg_luma_pipe];
+            [cenc setTexture:cur_hist atIndex:0];
+            [cenc setTexture:cur_luma atIndex:1];
+            [cenc dispatchThreadgroups:MTLSizeMake((cur_luma.width + 7) / 8, (cur_luma.height + 7) / 8, 1)
+                 threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            if (fg_seq > 0 && fg_ema_dt >= 0.038 && fg_pace_queue && fg_present_queue) {
+                [cenc setComputePipelineState:fg_flow_pipe];
+                [cenc setTexture:prev_luma atIndex:0];
+                [cenc setTexture:cur_luma atIndex:1];
+                [cenc setTexture:fg_flow_raw atIndex:2];
+                [cenc dispatchThreadgroups:MTLSizeMake((fg_flow_raw.width + 7) / 8, (fg_flow_raw.height + 7) / 8, 1)
+                     threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [cenc setComputePipelineState:fg_smooth_pipe];
+                [cenc setTexture:fg_flow_raw atIndex:0];
+                [cenc setTexture:fg_flow_sm atIndex:1];
+                [cenc dispatchThreadgroups:MTLSizeMake((fg_flow_sm.width + 7) / 8, (fg_flow_sm.height + 7) / 8, 1)
+                     threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [cenc updateFence:fence];
+                [cenc endEncoding];
+                id<MTLRenderCommandEncoder> enc1 = [commands renderCommandEncoderWithDescriptor:pass];
+                if (labels_enabled()) enc1.label = @"present_fg";
+                [enc1 waitForFence:fence beforeStages:MTLRenderStageFragment];
+                [enc1 setRenderPipelineState:fg_interp_pipe];
+                [enc1 setFragmentTexture:prev_hist atIndex:0];
+                [enc1 setFragmentTexture:cur_hist atIndex:1];
+                [enc1 setFragmentTexture:fg_flow_sm atIndex:2];
+                [enc1 setFragmentBytes:cover length:sizeof(cover) atIndex:0];
+                [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                if (cur_ovl && overlay_pipeline) {
+                    [enc1 setRenderPipelineState:overlay_pipeline];
+                    [enc1 setFragmentTexture:cur_ovl atIndex:0];
+                    [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                }
+                if (fps_overlay_enabled() && fps_hud_pipeline) {
+                    struct fps_hud_uniform hud;
+                    fill_fps_hud(&hud, (float)target.width, (float)target.height);
+                    [enc1 setRenderPipelineState:fps_hud_pipeline];
+                    [enc1 setVertexBytes:&hud length:sizeof(hud) atIndex:0];
+                    [enc1 setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
+                    [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                }
+                [enc1 updateFence:fence afterStages:MTLRenderStageFragment];
+                [enc1 endEncoding];
+                fg_sched_hist = cur_hist;
+                fg_sched_ovl = cur_ovl;
+                did_fg = 1;
+            } else {
+                [cenc updateFence:fence];
+                [cenc endEncoding];
+            }
+            fg_seq++;
         }
-        [encoder updateFence:fence afterStages:MTLRenderStageFragment];
-        [encoder endEncoding];
+        if (!did_fg) {
+            id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+            if (labels_enabled()) encoder.label = @"present";
+            // After every encoder submitted before it, and before the next frame
+            // overwrites the presented texture (all untracked).
+            [encoder waitForFence:fence beforeStages:MTLRenderStageFragment];
+            if (pipeline) {
+                [encoder setRenderPipelineState:pipeline];
+                [encoder setFragmentTexture:present_src atIndex:0];
+                [encoder setFragmentBytes:cover length:sizeof(cover) atIndex:0];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                if (a->overlay && overlay_pipeline) {
+                    [encoder setRenderPipelineState:overlay_pipeline];
+                    [encoder setFragmentTexture:OBJ(a->overlay) atIndex:0];
+                    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                }
+            }
+            if (fps_overlay_enabled() && fps_hud_pipeline) {
+                struct fps_hud_uniform hud;
+                fill_fps_hud(&hud, (float)target.width, (float)target.height);
+                [encoder setRenderPipelineState:fps_hud_pipeline];
+                [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
+                [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            }
+            [encoder updateFence:fence afterStages:MTLRenderStageFragment];
+            [encoder endEncoding];
+        }
         // A shot of what this frame presents: the finished target (after
         // MetalFX and the UI plane) copied into a shared buffer, written as a
         // PNG when the GPU is done with it.
@@ -1866,6 +2181,11 @@ static NTSTATUS present(void *p)
         }
         // `a` is the caller's stack struct: copy what the handler needs.
         u64 shot_frame = a->frame;
+        double fg_half_dur = fg_ema_dt * 0.5;
+        if (fg_half_dur < 0.024) fg_half_dur = 0.024;
+        if (fg_half_dur > 0.045) fg_half_dur = 0.045;
+        id<MTLRenderPipelineState> fg_pipe_ref = pipeline;
+        float fg_cover0 = cover[0], fg_cover1 = cover[1];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
@@ -1876,6 +2196,44 @@ static NTSTATUS present(void *p)
                 save_shot(shot, shot_frame, target.width, target.height, shot_buffer.contents, shot_pitch);
             }
             if (headless()) dispatch_semaphore_signal(in_flight);
+            u64 done_gen = atomic_fetch_add(&fg_gen, 1) + 1;
+            if (did_fg && fg_sched_hist && fg_pace_queue && fg_present_queue && done.status == MTLCommandBufferStatusCompleted) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fg_half_dur * 1e9)), fg_pace_queue, ^{
+                    @autoreleasepool {
+                        if (atomic_load(&fg_gen) != done_gen || !layer) return;
+                        id<CAMetalDrawable> d2 = [layer nextDrawable];
+                        if (!d2 || atomic_load(&fg_gen) != done_gen) return;
+                        id<MTLCommandBuffer> cb2 = [fg_present_queue commandBuffer];
+                        MTLRenderPassDescriptor *p2 = [MTLRenderPassDescriptor renderPassDescriptor];
+                        p2.colorAttachments[0].texture = d2.texture;
+                        p2.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                        p2.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        float c2[2] = { fg_cover0, fg_cover1 };
+                        id<MTLRenderCommandEncoder> enc2 = [cb2 renderCommandEncoderWithDescriptor:p2];
+                        [enc2 setRenderPipelineState:fg_pipe_ref];
+                        [enc2 setFragmentTexture:fg_sched_hist atIndex:0];
+                        [enc2 setFragmentBytes:c2 length:sizeof(c2) atIndex:0];
+                        [enc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        if (fg_sched_ovl && overlay_pipeline) {
+                            [enc2 setRenderPipelineState:overlay_pipeline];
+                            [enc2 setFragmentTexture:fg_sched_ovl atIndex:0];
+                            [enc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        }
+                        if (fps_overlay_enabled() && fps_hud_pipeline) {
+                            struct fps_hud_uniform hud;
+                            fill_fps_hud(&hud, (float)d2.texture.width, (float)d2.texture.height);
+                            [enc2 setRenderPipelineState:fps_hud_pipeline];
+                            [enc2 setVertexBytes:&hud length:sizeof(hud) atIndex:0];
+                            [enc2 setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
+                            [enc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                        }
+                        [enc2 endEncoding];
+                        atomic_fetch_add(&fg_2nd_shown, 1);
+                        [cb2 presentDrawable:d2];
+                        [cb2 commit];
+                    }
+                });
+            }
         }];
         if (drawable) [commands presentDrawable:drawable];
         [commands commit];
@@ -2422,6 +2780,19 @@ static NTSTATUS make_pipeline(void *p)
         id<MTLComputePipelineState> pipeline = nil;
         MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
         cd.computeFunction = function;
+        u64 c_threads = a->threads_x * (a->threads_y ? a->threads_y : 1) * (a->threads_z ? a->threads_z : 1);
+        if (c_threads > 0 && c_threads <= 1024) {
+            cd.maxTotalThreadsPerThreadgroup = c_threads;
+            if ((c_threads & 31) == 0) {
+                cd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+            }
+        }
+        // Heaps (0, 1) and TLAB root arguments (2) are read-only for the GPU
+        // during shader execution; marking them immutable enables AGX constant
+        // preloading and uniform register promotion.
+        cd.buffers[0].mutability = MTLMutabilityImmutable;
+        cd.buffers[1].mutability = MTLMutabilityImmutable;
+        cd.buffers[2].mutability = MTLMutabilityImmutable;
         pipeline = with_archive(^id(NSArray<id<MTLBinaryArchive>> *archives) {
             cd.binaryArchives = archives;
             return [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -2528,6 +2899,12 @@ static NTSTATUS make_graphics(void *p)
                 d.rasterSampleCount = a->samples ? a->samples : 1;
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
                 d.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
+                d.vertexBuffers[0].mutability = MTLMutabilityImmutable;
+                d.vertexBuffers[1].mutability = MTLMutabilityImmutable;
+                d.vertexBuffers[2].mutability = MTLMutabilityImmutable;
+                d.fragmentBuffers[0].mutability = MTLMutabilityImmutable;
+                d.fragmentBuffers[1].mutability = MTLMutabilityImmutable;
+                d.fragmentBuffers[2].mutability = MTLMutabilityImmutable;
                 // An input layout: Metal's vertex fetch, the converter's
                 // stage-in attributes from 11, the title's slot s at buffer
                 // 6 + s, strides given with each draw's buffers.
@@ -2585,7 +2962,18 @@ static NTSTATUS make_graphics(void *p)
                 d.rasterSampleCount = a->samples ? a->samples : 1;
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
                 u64 threads = a->threads[0] * (a->threads[1] ? a->threads[1] : 1) * (a->threads[2] ? a->threads[2] : 1);
-                if (threads) d.maxTotalThreadsPerMeshThreadgroup = threads;
+                if (threads) {
+                    d.maxTotalThreadsPerMeshThreadgroup = threads;
+                    if ((threads & 31) == 0) {
+                        d.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
+                    }
+                }
+                d.meshBuffers[0].mutability = MTLMutabilityImmutable;
+                d.meshBuffers[1].mutability = MTLMutabilityImmutable;
+                d.meshBuffers[2].mutability = MTLMutabilityImmutable;
+                d.fragmentBuffers[0].mutability = MTLMutabilityImmutable;
+                d.fragmentBuffers[1].mutability = MTLMutabilityImmutable;
+                d.fragmentBuffers[2].mutability = MTLMutabilityImmutable;
                 pipeline = with_archive(^id(NSArray<id<MTLBinaryArchive>> *archives) {
                     d.binaryArchives = archives;
                     return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -2618,6 +3006,17 @@ static NTSTATUS make_graphics(void *p)
                 d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
                 d.rasterSampleCount = a->samples ? a->samples : 1;
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
+                d.objectBuffers[0].mutability = MTLMutabilityImmutable;
+                d.objectBuffers[1].mutability = MTLMutabilityImmutable;
+                d.objectBuffers[2].mutability = MTLMutabilityImmutable;
+                d.objectBuffers[5].mutability = MTLMutabilityImmutable;
+                d.meshBuffers[0].mutability = MTLMutabilityImmutable;
+                d.meshBuffers[1].mutability = MTLMutabilityImmutable;
+                d.meshBuffers[2].mutability = MTLMutabilityImmutable;
+                d.meshBuffers[5].mutability = MTLMutabilityImmutable;
+                d.fragmentBuffers[0].mutability = MTLMutabilityImmutable;
+                d.fragmentBuffers[1].mutability = MTLMutabilityImmutable;
+                d.fragmentBuffers[2].mutability = MTLMutabilityImmutable;
                 pipeline = with_archive(^id(NSArray<id<MTLBinaryArchive>> *archives) {
                     d.binaryArchives = archives;
                     return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
@@ -3713,6 +4112,9 @@ static NTSTATUS submit(void *p)
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
+        u64 cur_nviewports = 0, cur_nscissors = 0;
+        MTLViewport cur_viewports[16];
+        MTLScissorRect cur_scissors[16];
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         // Concurrent compute encoders allow independent dispatches between
         // explicit K_BARRIERs to overlap across Apple Silicon GPU cores
@@ -3735,7 +4137,7 @@ static NTSTATUS submit(void *p)
         u64 st_bc = 0, st_br = 0, st_amb = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0;
         u64 pass_w = 0, pass_h = 0;
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
-#define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
+#define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_nviewports = 0; cur_nscissors = 0; } while (0)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
@@ -3920,9 +4322,9 @@ static NTSTATUS submit(void *p)
                                 }
                                 si += sl;
                             }
-                            if (compute_dirty) {
-                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                                compute_dirty = 0;
+                            if (compute_dirty & 1) {
+                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                compute_dirty &= ~1;
                             }
                             dispatch_clamp_batch(compute, scratch, jobs_off, ji);
                             st_icb++;
@@ -4072,13 +4474,26 @@ static NTSTATUS submit(void *p)
                 if (len != 53) { ok = 0; break; }
                 END_BLIT
                 END_RENDER
-                // The pass's indirect draws, clamped in one batched compute dispatch before it starts.
+                // Clamp this pass's indirect draws — and any following consecutive render
+                // passes separated only by render work or texture-only barriers — in one
+                // batched compute dispatch so back-to-back render passes do not bounce
+                // Compute -> Render -> Compute on every pass.
                 if (clamped_at && scratch) {
                     u64 n_jobs = 0;
-                    for (u64 i = at + len; i < a->words;) {
-                        u64 h = w[i], l = (h >> 16) & 0xffff;
-                        if (l == 0 || (h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
-                        if ((h & 0xffff) == K_INDIRECT && l == 17 && w[i + 1] != 2 && w[i + 5] && w[i + 2]) n_jobs++;
+                    for (u64 i = at + len, k = indirect_seen; i < a->words;) {
+                        u64 h = w[i], l = (h >> 16) & 0xffff, sk = h & 0xffff;
+                        if (l == 0) break;
+                        if (sk == K_INDIRECT && l == 17) {
+                            if (w[i + 1] == 2) break;
+                            if (!clamped_at[k] && w[i + 5] && w[i + 2]) n_jobs++;
+                            k++;
+                        } else if (sk == K_BARRIER) {
+                            if (((h >> 32) & 3u) != 2u) break;
+                        } else if (sk == K_DISPATCH || sk == K_COPY || sk == K_FILL || sk == K_UPLOAD
+                                   || sk == K_DOWNLOAD || sk == K_COPY_TEXTURE || sk == K_SYNC_DEPTH
+                                   || sk == K_AMBIENT || sk == K_CLEAR_UAV) {
+                            break;
+                        }
                         i += l;
                     }
                     if (n_jobs > 0) {
@@ -4087,11 +4502,12 @@ static NTSTATUS submit(void *p)
                         struct clamp_job *jobs = (struct clamp_job *)((uint8_t *)scratch.contents + jobs_off);
                         u64 ji = 0;
                         for (u64 i = at + len, k = indirect_seen; i < a->words && ji < n_jobs;) {
-                            u64 h = w[i], l = (h >> 16) & 0xffff;
-                            if (l == 0 || (h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
-                            if ((h & 0xffff) == K_INDIRECT && l == 17) {
+                            u64 h = w[i], l = (h >> 16) & 0xffff, sk = h & 0xffff;
+                            if (l == 0) break;
+                            if (sk == K_INDIRECT && l == 17) {
                                 const u64 *c = w + i + 1;
-                                if (c[0] != 2 && c[4] && c[1]) {
+                                if (c[0] == 2) break;
+                                if (!clamped_at[k] && c[4] && c[1]) {
                                     u64 rec_bytes = c[0] >= 4 ? 32 : 20;
                                     u64 out_off = scratch_used;
                                     scratch_used += (c[4] * rec_bytes + 15) & ~15ull;
@@ -4112,13 +4528,19 @@ static NTSTATUS submit(void *p)
                                     clamped_at[k] = out_off;
                                 }
                                 k++;
+                            } else if (sk == K_BARRIER) {
+                                if (((h >> 32) & 3u) != 2u) break;
+                            } else if (sk == K_DISPATCH || sk == K_COPY || sk == K_FILL || sk == K_UPLOAD
+                                       || sk == K_DOWNLOAD || sk == K_COPY_TEXTURE || sk == K_SYNC_DEPTH
+                                       || sk == K_AMBIENT || sk == K_CLEAR_UAV) {
+                                break;
                             }
                             i += l;
                         }
                         COMPUTE
-                        if (compute_dirty) {
-                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                            compute_dirty = 0;
+                        if (compute_dirty & 1) {
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            compute_dirty &= ~1;
                         }
                         dispatch_clamp_batch(compute, scratch, jobs_off, ji);
                         st_irb++;
@@ -4335,7 +4757,11 @@ static NTSTATUS submit(void *p)
                     v[i] = (MTLViewport){as_float(x[0]), as_float(x[0] >> 32), as_float(x[1]), as_float(x[1] >> 32),
                                          as_float(x[2]), as_float(x[2] >> 32)};
                 }
-                [render setViewports:v count:o[0]];
+                if (cur_nviewports != o[0] || memcmp(cur_viewports, v, o[0] * sizeof(MTLViewport)) != 0) {
+                    memcpy(cur_viewports, v, o[0] * sizeof(MTLViewport));
+                    cur_nviewports = o[0];
+                    [render setViewports:v count:o[0]];
+                }
                 break;
             }
             case K_SCISSORS: {
@@ -4351,7 +4777,11 @@ static NTSTATUS submit(void *p)
                     if (pass_h && sy + sh > pass_h) sh = pass_h - sy;
                     r[i] = (MTLScissorRect){sx, sy, sw, sh};
                 }
-                [render setScissorRects:r count:o[0]];
+                if (cur_nscissors != o[0] || memcmp(cur_scissors, r, o[0] * sizeof(MTLScissorRect)) != 0) {
+                    memcpy(cur_scissors, r, o[0] * sizeof(MTLScissorRect));
+                    cur_nscissors = o[0];
+                    [render setScissorRects:r count:o[0]];
+                }
                 break;
             }
             case K_BLEND_COLOR:
@@ -4535,29 +4965,38 @@ static NTSTATUS submit(void *p)
                     __unsafe_unretained id<MTLComputePipelineState> sp = sync_depth_pipeline(pidx);
                     if (!sp) break;
                     COMPUTE
-                    if (compute_dirty) {
-                        // Compute may have written buffers as well as textures, so
-                        // a texture-only barrier cannot clear the dirty flag.
-                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                        compute_dirty = 0;
+                    if (compute_dirty & 2) {
+                        [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                        compute_dirty &= ~2;
                     }
-                    [compute setComputePipelineState:sp];
-                    cur_cpipe = 0;
+                    u64 sp_tag = (u64)(uintptr_t)sp | (1ull << 63);
+                    if (cur_cpipe != sp_tag) {
+                        [compute setComputePipelineState:sp];
+                        cur_cpipe = sp_tag;
+                    }
                     [compute setTexture:OBJ(o[1]) atIndex:0];
                     [compute setTexture:OBJ(o[2]) atIndex:1];
                     [compute dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1)
                             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-                    int next_read_sync = 0;
+                    int next_needs_barrier = 1;
                     if (at + len < a->words) {
                         const u64 *nc = o - 1 + len;
                         u64 nh = nc[0];
-                        if ((nh & 0xffff) == K_SYNC_DEPTH && ((nh >> 16) & 0xffff) == 6) {
+                        u64 nk = nh & 0xffff;
+                        if (nk == K_SYNC_DEPTH && ((nh >> 16) & 0xffff) == 6) {
                             u64 nm = nc[1];
-                            next_read_sync = (nm == 1 || nm == 3 || nm == 5);
+                            if (nm == 1 || nm == 3 || nm == 5) next_needs_barrier = 0;
+                        } else if (nk == K_BARRIER || nk == K_PASS || nk == K_COPY || nk == K_FILL || nk == K_COPY_TEXTURE || nk == K_UPLOAD || nk == K_DOWNLOAD) {
+                            next_needs_barrier = 0;
                         }
+                    } else {
+                        next_needs_barrier = 0;
                     }
-                    if (!next_read_sync) {
+                    if (next_needs_barrier) {
                         [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                        compute_dirty &= ~2;
+                    } else {
+                        compute_dirty |= 2;
                     }
                 } else if (mode == 0 || mode == 2 || mode == 4) {
                     // Color uint twin -> depth/stencil: use blit via scratch buffer (Apple Silicon forbids
@@ -4619,7 +5058,10 @@ static NTSTATUS submit(void *p)
                             next_at += 6;
                         }
                         COMPUTE
-                        if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        if (compute_dirty & 2) {
+                            [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                            compute_dirty &= ~2;
+                        }
                         [compute setComputePipelineState:sp];
                         RESET_COMPUTE_CACHE();
                         for (int j = 0; j < nb; j++) {

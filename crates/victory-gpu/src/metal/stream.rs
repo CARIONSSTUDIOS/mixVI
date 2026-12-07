@@ -199,6 +199,9 @@ impl Stream {
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
         self.last_barrier = matches!(kind, Kind::Barrier);
+        if self.words.is_empty() {
+            self.words.reserve(512);
+        }
         self.last_op = self.words.len() + 1;
         let len = operands.len() as u64 + 1;
         self.words.push(kind as u64 | len << 16);
@@ -208,6 +211,9 @@ impl Stream {
 
     /// Copies `arguments` into the stream's bytes; their place, for a patch.
     fn keep(&mut self, arguments: &[u8]) -> usize {
+        if self.bytes.is_empty() {
+            self.bytes.reserve(128);
+        }
         let at = self.bytes.len();
         self.last_kept = at;
         let units = arguments.len().div_ceil(16);
@@ -685,6 +691,14 @@ impl Stream {
 
     /// The last command's argument bytes hold these title-address fixups.
     pub(crate) fn fix_bytes(&mut self, fixes: &[ArgFix]) {
+        if fixes.is_empty() {
+            return;
+        }
+        if self.fixups.is_empty() {
+            self.fixups.reserve(fixes.len().max(128));
+        } else {
+            self.fixups.reserve(fixes.len());
+        }
         let unit = self.last_kept;
         for &f in fixes {
             let (va, len, fix) = match f {

@@ -1210,10 +1210,8 @@ impl Recording {
                     // (`VICTORY_METAL_TEXTURE_CACHE_MB`).
                     // So too where copies are culled: a copy no draw notes
                     // goes once over the cache's cap (`VICTORY_METAL_TEXTURE_CULL`).
-                    if (crate::metal_residency::texture_evict() || crate::metal::texture::cull_on())
-                        && let Some(t) = twin.tex_at(index)
-                    {
-                        crate::metal::texture::note_sampled(&t);
+                    if crate::metal_residency::texture_evict() || crate::metal::texture::cull_on() {
+                        twin.note_sampled_at(index);
                     }
                     // The shader may index past this slot at offsets it
                     // computes (a texture array, `tex[i]`): make the deferred
@@ -2467,7 +2465,21 @@ const PACKED_PRESKIN_SHADER: &str = "512416d975ace48b";
 
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
-    let mut touched: Vec<This> = Vec::new();
+    let mut touched_stack: [This; 16] = [std::ptr::null_mut(); 16];
+    let mut touched_len: usize = 0;
+    let mut touched_heap: Vec<This> = Vec::new();
+    let mut push_touched = |res: This| {
+        if !touched_heap.is_empty() {
+            touched_heap.push(res);
+        } else if touched_len < touched_stack.len() {
+            touched_stack[touched_len] = res;
+            touched_len += 1;
+        } else {
+            touched_heap.reserve(32);
+            touched_heap.extend_from_slice(&touched_stack);
+            touched_heap.push(res);
+        }
+    };
     let mut global_barrier = count == 0 || barriers.is_null();
     let mut need_barrier = global_barrier;
     if count > 0 && !barriers.is_null() {
@@ -2490,7 +2502,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 if b.kind == 1 || b.first.is_null() {
                     global_barrier = true;
                 } else {
-                    touched.push(b.first);
+                    push_touched(b.first);
                 }
                 continue;
             }
@@ -2504,7 +2516,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 global_barrier = true;
                 continue;
             }
-            touched.push(b.first);
+            push_touched(b.first);
             let before_uav = before & UAV != 0;
             let after_uav = after & UAV != 0;
             if before_uav != after_uav
@@ -2534,6 +2546,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
     if !need_barrier && syncs.is_empty() {
         return 0;
     }
+    let touched: &[This] = if !touched_heap.is_empty() {
+        &touched_heap
+    } else {
+        &touched_stack[..touched_len]
+    };
     with_state(this, |r| {
         if global_barrier {
             r.flush_pending_clears();
@@ -2557,7 +2574,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                             crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == th)
                         })
                 });
-            for &res in &touched {
+            for &res in touched {
                 r.flush_clears_for(res);
             }
             if hits_target {

@@ -5763,6 +5763,7 @@ static NTSTATUS wait_serial(void *p)
 static NSMutableArray<id<MTLHeap>> *tex_heaps;
 static NSMutableArray<id<MTLHeap>> *low_mip_heaps;
 static NSMutableArray<id<MTLHeap>> *rt_heaps;
+static NSMutableArray<id<MTLHeap>> *rt_heaps_small;
 static NSMutableArray<id<MTLHeap>> *alias_rt_heaps;
 static NSMutableArray<id<MTLHeap>> *buf_heaps;
 static os_unfair_lock tex_heap_lock = OS_UNFAIR_LOCK_INIT;
@@ -5778,8 +5779,34 @@ static NSUInteger tex_heap_bytes(void)
     return small_mac() ? (16ull << 20) : (64ull << 20);
 }
 
+// Small render targets have their own pool and their own heap size: a 2 MiB
+// heap fits four 512 KiB targets and leaves no 30 MiB of slack behind them.
+static const NSUInteger RT_SMALL_HEAP_BYTES = 2ull << 20;
+static const NSUInteger RT_SMALL_MAX_ALLOC = 512ull << 10;
+
+// `VICTORY_METAL_SMALL_RT_HEAPS=1`: render targets of at most 512 KiB are
+// allocated from `rt_heaps_small` (2 MiB heaps) instead of sharing `rt_heaps`
+// with the frame-sized ones, and `rt_heaps` uses 8 MiB heaps on a Mac under
+// 32 GB instead of 32 MiB. A target that a pass frees and the next one takes
+// again could not use the slack of a heap that a full-size target was holding,
+// so the small ones piled up in fresh 32 MiB heaps while those sat half empty
+// -- the fragmented growth this pool stops (macbox-gdk a22accf). Off by
+// default.
+static int small_rt_heaps_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METAL_SMALL_RT_HEAPS");
+        on = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+        if (on) fprintf(stderr, "victory_metal: small render-target heaps on (<= %llu KiB in %llu MiB heaps)\n",
+                        (unsigned long long)(RT_SMALL_MAX_ALLOC >> 10), (unsigned long long)(RT_SMALL_HEAP_BYTES >> 20));
+    }
+    return on;
+}
+
 static NSUInteger rt_heap_bytes(void)
 {
+    if (small_mac() && small_rt_heaps_on()) return 8ull << 20;
     return small_mac() ? (32ull << 20) : (64ull << 20);
 }
 
@@ -5815,6 +5842,7 @@ static void prune_empty_tex_heaps(void)
     prune_heap_pool_locked(tex_heaps, 0);
     prune_heap_pool_locked(low_mip_heaps, 0);
     prune_heap_pool_locked(rt_heaps, 0);
+    prune_heap_pool_locked(rt_heaps_small, 0);
     prune_heap_pool_locked(alias_rt_heaps, 0);
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
@@ -5843,13 +5871,17 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d, u64 flags)
     int is_alias = (flags & TEX_FLAG_ALIAS_POOL) != 0;
     int is_rt = !is_alias && (((flags & TEX_FLAG_RT_POOL) != 0) || ((d.usage & MTLTextureUsageRenderTarget) != 0));
     int is_low_mip = !is_alias && !is_rt && (flags & TEX_FLAG_LOW_MIP_POOL) != 0;
+    int is_rt_small = is_rt && small_rt_heaps_on() && sa.size <= RT_SMALL_MAX_ALLOC;
     os_unfair_lock_lock(&tex_heap_lock);
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
     if (!alias_rt_heaps) alias_rt_heaps = [NSMutableArray new];
+    if (is_rt_small && !rt_heaps_small) rt_heaps_small = [NSMutableArray new];
     if (is_low_mip && !low_mip_heaps) low_mip_heaps = [NSMutableArray new];
-    NSMutableArray<id<MTLHeap>> *pool = is_alias ? alias_rt_heaps : (is_rt ? rt_heaps : (is_low_mip ? low_mip_heaps : tex_heaps));
-    NSUInteger heap_bytes = is_alias ? alias_rt_heap_bytes() : (is_rt ? rt_heap_bytes() : tex_heap_bytes());
+    NSMutableArray<id<MTLHeap>> *pool = is_alias ? alias_rt_heaps
+        : (is_rt_small ? rt_heaps_small : (is_rt ? rt_heaps : (is_low_mip ? low_mip_heaps : tex_heaps)));
+    NSUInteger heap_bytes = is_alias ? alias_rt_heap_bytes()
+        : (is_rt_small ? RT_SMALL_HEAP_BYTES : (is_rt ? rt_heap_bytes() : tex_heap_bytes()));
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
     // First-fit from oldest heap so long-lived textures pack into early heaps
@@ -6164,6 +6196,10 @@ static NTSTATUS resident_call(void *p)
         copy_heap_bytes += low_mip_bytes;
         copy_heap_used += low_mip_used;
         heap_pool_bytes(rt_heaps, &rt_heap_bytes_out, &rt_heap_used_out);
+        u64 rt_small_bytes = 0, rt_small_used = 0;
+        heap_pool_bytes(rt_heaps_small, &rt_small_bytes, &rt_small_used);
+        rt_heap_bytes_out += rt_small_bytes;
+        rt_heap_used_out += rt_small_used;
         heap_pool_bytes(alias_rt_heaps, &alias_rt_bytes, &alias_rt_used);
         os_unfair_lock_unlock(&tex_heap_lock);
         os_unfair_lock_lock(&buf_heap_lock);

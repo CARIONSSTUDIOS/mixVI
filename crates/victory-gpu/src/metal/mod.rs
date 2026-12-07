@@ -1197,6 +1197,15 @@ impl Metal {
                 "" => {}
                 drops => tracing::info!("metal frame summary{drops}"),
             }
+            // mac: which of the window's wrap lookups found nothing, by the
+            // path that asked and by the title page they hit
+            // (`VICTORY_METAL_WRAP_MISS_LOG=1`): the line above's misses are
+            // since the run began and cannot say whether a draw's own buffer
+            // was among them (`crate::wrap_miss`).
+            match crate::wrap_miss::report(frames).as_str() {
+                "" => {}
+                misses => tracing::info!("metal frame summary{misses}"),
+            }
             // mac: which shader programs the window's GPU time went to
             // (`VICTORY_GPU_PASS_STATS`); one pull of the library's samples.
             if crate::pass_stats::on() {

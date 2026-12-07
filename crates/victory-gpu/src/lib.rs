@@ -276,6 +276,11 @@ mod slot_steps;
 // tests run everywhere.
 #[cfg(any(windows, test))]
 mod slot_miss;
+// mac: which wrap lookups found nothing, by the path that asked and by the
+// title page they hit (`VICTORY_METAL_WRAP_MISS_LOG=1`, show-ow2's 940,093);
+// plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod wrap_miss;
 // from notmytempo: the copies into host copies, counted, and
 // `VICTORY_NMT_COPIES` (`notes/prep-nmt-copies.md`); plain std, so its tests
 // run everywhere.

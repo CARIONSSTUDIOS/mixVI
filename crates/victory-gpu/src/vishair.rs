@@ -1116,6 +1116,64 @@ pub(crate) fn strand_snapshot_line() -> String {
     )
 }
 
+/// The strand hair's target counted by block: the counts of
+/// [`crate::texback::coverage`], with the picture they are of.
+#[cfg(any(windows, test))]
+static STRAND_BLOCKS: Mutex<Option<(Vec<u64>, u32, u32)>> = Mutex::new(None);
+
+/// The most blocks [`blocks_line`] names: the fullest ones, which are where the
+/// ribbons landed.
+#[cfg(any(windows, test))]
+const BLOCKS_NAMED: usize = 6;
+
+/// mac (`VICTORY_VISHAIR_PROBE`): where in its target the strand draws left
+/// their texels, block by block (`crate::texback::Snapshot::blocks`).
+///
+/// The whole-frame total says the ribbons wrote something; it cannot say *what*
+/// they covered. A head's crown is a few blocks of this picture and the
+/// ponytail behind it another few, so the fullest blocks, in texels, are what a
+/// run reads to say whether a crown the picture shows as a buzzed cap has any
+/// ribbon coverage at all - the one thing no run has said.
+#[cfg(any(windows, test))]
+pub(crate) fn note_strand_blocks(counts: Vec<u64>, width: u32, height: u32) {
+    if !on() {
+        return;
+    }
+    *STRAND_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()) = Some((counts, width, height));
+}
+
+/// The window's view of that: the block grid, then the fullest blocks as the
+/// texels they cover and how many were not zero.
+#[cfg(any(windows, test))]
+pub(crate) fn blocks_line() -> String {
+    let taken = STRAND_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    taken.map_or_else(|| "-".to_string(), |(counts, width, height)| blocks_text(&counts, width, height))
+}
+
+/// [`blocks_line`]'s text for one picture: `16x10 bx0..bx1,by0..by1:n ...`.
+#[cfg(any(windows, test))]
+pub(crate) fn blocks_text(counts: &[u64], width: u32, height: u32) -> String {
+    let (columns, bands) = crate::texback::BLOCKS;
+    if counts.len() != (columns * bands) as usize || width == 0 || height == 0 {
+        return "-".to_string();
+    }
+    let mut fullest: Vec<(usize, u64)> = counts.iter().copied().enumerate().filter(|&(_, n)| n > 0).collect();
+    fullest.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let mut out = format!("{columns}x{bands}");
+    for (at, n) in fullest.iter().copied().take(BLOCKS_NAMED) {
+        let (column, band) = (at as u32 % columns, at as u32 / columns);
+        let x0 = u64::from(column) * u64::from(width) / u64::from(columns);
+        let x1 = u64::from(column + 1) * u64::from(width) / u64::from(columns);
+        let y0 = u64::from(band) * u64::from(height) / u64::from(bands);
+        let y1 = u64::from(band + 1) * u64::from(height) / u64::from(bands);
+        out.push_str(&format!(" {x0}..{x1},{y0}..{y1}:{n}"));
+    }
+    if fullest.is_empty() {
+        out.push_str(" nothing");
+    }
+    out
+}
+
 /// The depth attachment a strand draw's pass binds, as the port holds it: the
 /// Metal texture, the format it is viewed in, its size and sample count, and
 /// the title memory behind it. Strand draws test depth with a compare and
@@ -1584,6 +1642,10 @@ pub(crate) fn report(frame: u64) {
     let sample = sample_out().unwrap_or_else(|| "-".to_string());
     let snapshot = snapshot_line();
     let strand_snapshot = strand_snapshot_line();
+    // mac (`VICTORY_VISHAIR_PROBE`): and where in that target the texels are,
+    // so a window says whether the crown of a head got ribbon coverage or only
+    // the ponytail behind it did (`blocks_line`).
+    let strand_blocks = blocks_line();
     let (raster, raster_draws, raster_states, raster_always) = take_raster();
     // mac: what the strand records and the draws' own constants say the
     // ribbon width is (`widths_line`).
@@ -1623,6 +1685,7 @@ pub(crate) fn report(frame: u64) {
         strand_counts,
         cons_emulated,
         strand_snapshot = strand_snapshot,
+        strand_blocks = strand_blocks,
         "hair locks held taken in the bitmap buffer, lanes that gave up waiting for one in the \
          window, passes the fix isolated, what the title asked to be cleared and whether the port \
          did it, writes into title memory a render target's span covers, the bytes the pass's \
@@ -2084,6 +2147,24 @@ mod tests {
         assert!(copies_strands(true, true), "the vis-hair probe, a hair draw");
         assert!(!copies_strands(false, true), "off: nothing is copied");
         assert!(!copies_strands(true, false), "another draw reads other slots");
+    }
+
+    #[test]
+    fn the_fullest_blocks_name_where_the_ribbons_landed() {
+        // a 1066 x 600 target in 16 x 10 blocks. Two blocks hold texels: the
+        // one over a head (column 3, band 1) with 40, and the one over the
+        // ponytail behind it (column 9, band 5) with 7.
+        let mut counts = vec![0u64; 16 * 10];
+        counts[1 * 16 + 3] = 40;
+        counts[5 * 16 + 9] = 7;
+        let text = blocks_text(&counts, 1066, 600);
+        assert_eq!(
+            text, "16x10 199..266,60..120:40 599..666,300..360:7",
+            "the fullest first, each as the texels its block covers"
+        );
+        assert_eq!(blocks_text(&[0; 160], 1066, 600), "16x10 nothing", "nothing landed");
+        assert_eq!(blocks_text(&[1, 2], 1066, 600), "-", "counts of no block grid");
+        assert_eq!(blocks_text(&[0; 160], 0, 600), "-", "no picture");
     }
 
     #[test]

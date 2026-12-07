@@ -83,6 +83,11 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+// mac: what the Metal list dropped instead of drawing, per reason; the D3D12
+// path's count (`draw`) never sees a Metal draw. Plain std, so its tests run
+// everywhere.
+#[cfg(any(windows, test))]
+mod dropstat;
 pub mod dxgi;
 // mac: `VICTORY_MASK_COUNT=1`, log only.
 mod mask_count;

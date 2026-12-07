@@ -1044,6 +1044,17 @@ pub(crate) fn shaders_of(this: This) -> String {
     format!("{:?}", pipeline(this).shaders)
 }
 
+/// mac: what `this` is known by across runs (its shader containers and
+/// graphics state), for a dropped draw's line to name - the same key
+/// `VICTORY_PIPELINE_LOG` writes and `VICTORY_SKIP_PIPELINES` names.
+#[cfg(windows)]
+pub(crate) fn key_of(this: This) -> String {
+    if this.is_null() {
+        return "no pipeline".into();
+    }
+    pipeline(this).host.key.clone()
+}
+
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
 /// for want of a host pipeline (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]

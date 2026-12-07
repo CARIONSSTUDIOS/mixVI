@@ -1607,7 +1607,11 @@ impl Recording {
         expand: Expand,
         mesh_group_word: Option<u32>,
     ) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
-        let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
+        let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)
+        else {
+            dropped(self.pipeline as This, crate::dropstat::Why::Pipeline);
+            return None;
+        };
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();
@@ -1636,6 +1640,7 @@ impl Recording {
         }
         if !ok_stages {
             self.stage_args = stages;
+            dropped(self.pipeline as This, crate::dropstat::Why::Bind);
             return None;
         }
         self.apply_pending_twin_uses();
@@ -2307,9 +2312,11 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             return;
         }
         let Ok(geometry) = r.geometry_draw() else {
+            dropped(r.pipeline as This, crate::dropstat::Why::Rects);
             return;
         };
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
+            dropped(r.pipeline as This, crate::dropstat::Why::Primitive);
             return;
         };
         if r.bind_draw().is_some() {
@@ -2345,16 +2352,24 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
             return;
         }
         let Ok(geometry) = r.geometry_draw() else {
+            dropped(r.pipeline as This, crate::dropstat::Why::Rects);
             return;
         };
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
+            dropped(r.pipeline as This, crate::dropstat::Why::Primitive);
             return;
         };
-        let Some((address, size, format)) = r.index else { return };
+        let Some((address, size, format)) = r.index else {
+            dropped(r.pipeline as This, crate::dropstat::Why::Primitive);
+            return;
+        };
         crate::metal::pages::name_holding(address, u64::from(size));
         // R16_UINT (57) or R32_UINT (42).
         let wide = format == 42;
-        let Some(place) = r.translate_cached(address, u64::from(size)) else { return };
+        let Some(place) = r.translate_cached(address, u64::from(size)) else {
+            dropped(r.pipeline as This, crate::dropstat::Why::Place);
+            return;
+        };
         if r.bind_draw().is_some() {
             match geometry {
                 // The converter's emulation reads the indices from their
@@ -2400,6 +2415,14 @@ fn held_back(pipeline: This) -> bool {
     crate::pipeline::held_back(pipeline) || crate::pipeline::ray_pass_left_out(pipeline, false)
 }
 
+/// mac: counts a draw or dispatch this list dropped for `why` and names the
+/// pipeline it needed (`crate::dropstat`). The count the D3D12 path keeps
+/// (`crate::draw::note_drop`) is never reached by a Metal draw, so without
+/// this a class of meshes that vanishes leaves no trace on the frame line.
+fn dropped(pipeline: This, why: crate::dropstat::Why) {
+    crate::dropstat::note(why, || crate::pipeline::key_of(pipeline));
+}
+
 fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
     with(this, |r| {
         if held_back(r.pipeline as This) {
@@ -2425,6 +2448,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             .and(form.or_else(|| crate::pipeline::metal_pipeline(r.pipeline as This)))
             .filter(|p| p.compute)
         else {
+            dropped(r.pipeline as This, crate::dropstat::Why::Pipeline);
             return;
         };
         let alternate = p.shadow_comparison().filter(|_| probe::compare_checkerboard_this_frame());

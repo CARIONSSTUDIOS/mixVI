@@ -65,6 +65,24 @@ pub(crate) enum Site {
     /// Inside the title's unwrap of its own memory, which takes
     /// `memory::BUILDING` for write.
     Unwrap,
+    /// The submit worker's detile of a `Refresh` job: it reads the title's
+    /// pages, makes the staging memory for the copies and takes the texture
+    /// map and larp's handle state. The worker holds `queue::UPLOAD_LOCK`
+    /// across it, so this is the one site that names the job the stall
+    /// diagnostic reports as phase "uploads".
+    Detile,
+    /// A command buffer being encoded and committed on the submit worker
+    /// (`m.submit` / `m.submit_words`). On the native side the whole encode
+    /// runs under one `submit_lock`, so this also names a worker waiting for
+    /// it.
+    Encode,
+    /// The submit worker's bookkeeping of what a commit owes: the completion
+    /// order, the serials and the queue state it pumps after.
+    Commit,
+    /// The title's resolution of a memory address to a texture, which is a
+    /// slot rebuilt from the texture map and larp's handle state: the site a
+    /// recording thread waits in when one of those is held by the worker.
+    Resolve,
 }
 
 impl Site {
@@ -85,6 +103,10 @@ impl Site {
             Self::Flush => "flush",
             Self::Wrap => "wrap",
             Self::Unwrap => "unwrap",
+            Self::Detile => "detile",
+            Self::Encode => "encode",
+            Self::Commit => "commit",
+            Self::Resolve => "resolve",
         }
     }
 }
@@ -139,6 +161,13 @@ fn thread_id() -> u32 {
     {
         0
     }
+}
+
+/// The calling thread's id as this module's lines print it, so a caller can
+/// name its own thread in a line of its own (the submit worker does, so that
+/// the sites above can be read against the job phase the queue reports).
+pub(crate) fn thread() -> u32 {
+    thread_id()
 }
 
 /// This thread's index in [`SLOTS`], made on first use.
@@ -284,6 +313,10 @@ mod tests {
             Site::Flush,
             Site::Wrap,
             Site::Unwrap,
+            Site::Detile,
+            Site::Encode,
+            Site::Commit,
+            Site::Resolve,
         ];
         let mut names: Vec<&str> = sites.iter().map(|site| site.name()).collect();
         let count = names.len();

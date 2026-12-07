@@ -13,7 +13,7 @@
 //! serial submitted.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -149,6 +149,9 @@ impl SubmitJob {
 
 const SUBMIT_PHASES: [&str; 7] = ["dequeue", "waiting", "batch", "uploads", "signal", "present", "flush"];
 static SUBMIT_PHASE: AtomicU8 = AtomicU8::new(0);
+/// The submit worker's thread id as the stall log numbers threads, so the
+/// sites `stall_watch` names can be read against the phase reported here.
+static SUBMIT_THREAD: AtomicU32 = AtomicU32::new(0);
 
 /// Lock-free submission token tracking so deferred unmaps (`memory::unwrap_deferred`)
 /// capture an exact FIFO ordering token without stalling on `flush_submits()`.
@@ -418,10 +421,20 @@ fn trace_stalls() {
             });
             tracing::warn!(
                 frame, submit_phase = SUBMIT_PHASES[usize::from(SUBMIT_PHASE.load(Ordering::Relaxed))],
+                submit_thread = SUBMIT_THREAD.load(Ordering::Relaxed),
                 ?submit_jobs, ?presents, ?completion_last_owed_paying, ?pending_writes_and_signals,
                 ?blocked_queues, enqueued = ENQUEUED_SEQ.load(Ordering::Acquire),
                 committed = COMMITTED_SEQ.load(Ordering::Acquire), finished = FINISHED_SEQ.load(Ordering::Acquire),
                 completed_serial = super::metal().map(|metal| metal.completed()),
+                // What the detile would be waiting for, when the phase above
+                // says it is in one: the staging chunks it allocates from
+                // ((`free`, bytes, the most the pool keeps), `None` once a
+                // detile holds the pool) and the larp changes it uploads
+                // ((changes complete, handles kept), `None` once it holds
+                // those).
+                staging = ?super::texture::staging_pool(),
+                viewed_textures = ?super::texture::viewed_count(),
+                larp_backlog = ?super::larp_textures::backlog(),
                 "native Metal queue state after eight seconds without a frame"
             );
         }
@@ -573,6 +586,10 @@ fn pump(s: &mut State) {
     if super::metal().is_none() {
         return;
     }
+    // Every caller is marked, not only `execute()`: a `Signal`, a fence `Wait`
+    // and the submit worker's own pump take the queue's state too, and a stall
+    // in one of those has to name where it waits (stall_watch).
+    let _at = stall_watch::enter(Site::Pump);
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
     let submit_chunk = |items: Vec<(Arc<Segment>, bool)>| {
@@ -980,6 +997,7 @@ fn workers() {
         trace_stalls();
         let _ = std::thread::Builder::new().name("victory metal submit".into()).spawn(|| {
             victory_core::thread_qos::mark(victory_core::thread_qos::Role::Frame);
+            SUBMIT_THREAD.store(stall_watch::thread(), Ordering::Relaxed);
             let Some(m) = super::metal() else { return };
             let recheck = crate::switch::on("VICTORY_METAL_SUBMIT_RECHECK");
             let mut recovered = 0u32;
@@ -1097,7 +1115,9 @@ fn workers() {
                             continue;
                         }
                         let enc_t0 = std::time::Instant::now();
+                        let _enc = stall_watch::enter(Site::Encode);
                         let res = m.submit_words(&words);
+                        drop(_enc);
                         let encoded_ns = enc_t0.elapsed().as_nanos() as u64;
                         ENCODE_NS.fetch_add(encoded_ns, Ordering::Relaxed);
                         // The rate `VICTORY_METAL_EARLY_COMMIT` estimates the
@@ -1129,6 +1149,7 @@ fn workers() {
                             BUFFER_SEGMENTS.fetch_add(owed.segments.len() as u64, Ordering::Relaxed);
                         }
                         let mut owed = owed;
+                        let _commit = stall_watch::enter(Site::Commit);
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             let s = match serial {
@@ -1144,10 +1165,13 @@ fn workers() {
                             s
                         };
                         record_committed_token(seq, s);
+                        drop(_commit);
                     }
                     SubmitJob::Uploads { seq, mut stream, staging } => {
                         let enc_t0 = std::time::Instant::now();
+                        let _enc = stall_watch::enter(Site::Encode);
                         let res = m.submit(&mut stream);
+                        drop(_enc);
                         ENCODE_NS.fetch_add(enc_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         if res.is_ok() {
                             BUFFERS.fetch_add(1, Ordering::Relaxed);
@@ -1175,16 +1199,20 @@ fn workers() {
                         let job_t0 = std::time::Instant::now();
                         let (mut stream, staging) = {
                             let _guard = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                            let _detile = stall_watch::enter(Site::Detile);
                             collect_uploads(frame, true)
                         };
                         UPLOAD_JOB_NS.fetch_add(job_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         let enc_t0 = std::time::Instant::now();
+                        let _enc = stall_watch::enter(Site::Encode);
                         let res = if stream.is_empty() {
                             None
                         } else {
                             Some(m.submit(&mut stream))
                         };
+                        drop(_enc);
                         ENCODE_NS.fetch_add(enc_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        let _commit = stall_watch::enter(Site::Commit);
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             match res {
@@ -1202,6 +1230,7 @@ fn workers() {
                             }
                         };
                         record_committed_token(seq, s);
+                        drop(_commit);
                     }
                     SubmitJob::Signal { fence, value, pending_id } => {
                         let ordered = order_completion();

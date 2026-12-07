@@ -260,6 +260,15 @@ pub(crate) fn pending() -> bool {
     on() && with(|s| !s.ready.is_empty())
 }
 
+/// What waits for [`drain`], for the stall diagnostic: the changes complete and
+/// not yet uploaded, and the handles kept, or `None` while a detile holds the
+/// handle state (the diagnostic must not wait for a lock to report a stall).
+pub(crate) fn backlog() -> Option<(usize, usize)> {
+    let state = STATE.try_lock().ok()?;
+    let state = state.as_ref()?;
+    Some((state.ready.len(), state.handles.len()))
+}
+
 /// The most bytes of textures one [`drain`] makes and uploads: the rest wait
 /// for the next refresh, so a burst of completed changes (the title streams
 /// many textures at a scene's start) cannot ask for its whole size at once.

@@ -22,3 +22,27 @@ game_dir = 'D:\victory-data\game'
 # Other Xbox Series titles used to test platform-level code.
 # env: VICTORY_TEST_TITLES (separated by ';')
 test_titles = []
+
+# The keys and the mouse, over the pad the title reads (docs/macos.md,
+# "Controls"). This whole section may be left out: the values below are the
+# defaults.
+[input]
+# 'pc' is W A S D and the mouse. 'console' is the keys keyboard play had
+# before: I J K L for the right stick, no mouse. There is no environment
+# variable for it, so a mistyped one cannot cost the keys.
+layout = 'pc'
+
+# 'cursor' recentres the pointer instead of reading raw input, for a Wine that
+# delivers no WM_INPUT.
+mouse = 'raw'
+
+# 1.0 is full stick deflection from 60 px of motion between two polls.
+# env: VICTORY_MOUSE_SENSITIVITY
+mouse_sensitivity = 1.0
+
+# Lifts any non-zero mouse deflection past the title's own stick dead zone.
+mouse_deadzone = 0.15
+
+# One line per key, to move a row of the table: "W" = "LeftStickUp",
+# "drive.W" = "RightTrigger" (the driving layer), "MouseLeft" = "RightTrigger".
+# [input.keys]

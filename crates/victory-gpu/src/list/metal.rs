@@ -4924,6 +4924,23 @@ fn strand_bytes(at: u64) -> Option<(*const u8, u64)> {
     }
 }
 
+/// mac (`VICTORY_RAY_PROBE`): the view description a descriptor holds, as the
+/// title wrote it — a shader or an unordered view's ten words, or a placed
+/// view's first ten. `None` for a view with none (the resource's own
+/// description) and for a buffer view, whose record the line's `out=` already
+/// names field by field.
+fn view_record(view: Option<&crate::descriptor::View>) -> Option<[u32; 10]> {
+    let words = match view? {
+        crate::descriptor::View::Shader(_, desc) => (*desc)?,
+        crate::descriptor::View::Unordered(_, _, desc) => (*desc)?,
+        crate::descriptor::View::Placed(_, resource, desc) if resource[0] != 1 => {
+            desc[..10].try_into().ok()?
+        }
+        _ => return None,
+    };
+    (words[1] != 1).then_some(words)
+}
+
 /// mac (`VICTORY_RAY_PROBE`): one descriptor of the screen probes' ray
 /// activation's reads, with what the port bound for it — the Metal texture
 /// behind the slot, the alias doors that let it be another resource's picture,
@@ -4941,6 +4958,15 @@ fn ray_input(
     let out = (u.kind == victory_shader::native::ResourceType::Uav)
         .then(|| buffer_words(at))
         .flatten();
+    // The record, and — for a slot holding a depth-stencil texture — the plane
+    // that record asks for (`crate::stencil_probe::view_asks_stencil`, the rule
+    // `texture_entry` binds with).
+    let view = crate::descriptor::view(at);
+    let record = view_record(view.as_deref());
+    let depth_stencil = texture.as_ref().is_some_and(|t| {
+        crate::stencil_probe::stencil_plane_at(t.format)
+            || t.format == crate::stencil_probe::X32_STENCIL8
+    });
     crate::ray_probe::Input {
         register: format!(
             "{}{}",
@@ -4957,11 +4983,14 @@ fn ray_input(
         first_mip: texture.as_ref().map_or(0, |t| t.first_mip),
         console_format: texture.as_ref().map_or(0, |t| t.console_format),
         metal_format: texture.as_ref().map_or(0, |t| t.format),
+        record,
+        plane: depth_stencil.then(|| crate::stencil_probe::view_asks_stencil(record.as_ref())),
         memory: texture.as_ref().map_or(0, |t| t.memory as u64),
         twins,
         span,
-        placed: crate::descriptor::view(at)
-            .is_some_and(|v| matches!(&*v, crate::descriptor::View::Placed(..))),
+        placed: view
+            .as_deref()
+            .is_some_and(|v| matches!(v, crate::descriptor::View::Placed(..))),
         target: texture.as_ref().is_some_and(|t| t.target),
         depth: twin.depth_at(index).is_some(),
         stand_in: twin.stands_in(index),

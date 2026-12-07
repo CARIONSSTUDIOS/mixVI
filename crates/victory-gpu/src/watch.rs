@@ -840,33 +840,43 @@ impl Drop for Tracked {
     /// guard set never names memory freed and allocated again; unless another
     /// mapping of the page is held: the guard here is that tracker's too (it
     /// was set when that tracker took its page), and with it opened a write
-    /// here went unseen there.
+    /// here went unseen there. The other mappings guarded for this tracker go
+    /// with it (from macbox-gdk 6308b27): left, they stayed read-only for
+    /// nobody, and the set grew with the session.
     fn drop(&mut self) {
         let mut g = guards();
         let mut free = Vec::new();
+        // The other mappings of its pages, guarded on its behalf
+        // ([`guard_aliases`]): no tracker holds one.
+        let mut aliases = Vec::new();
         for page in self.start / PAGE..self.end.div_ceil(PAGE) {
-            if let Some(holders) = g.holders.get_mut(&page) {
-                holders.retain(|c| !Arc::ptr_eq(c, &self.changed));
-                if holders.is_empty() {
-                    g.holders.remove(&page);
-                    free.push(page);
+            let freed = match g.holders.get_mut(&page) {
+                Some(holders) => {
+                    holders.retain(|c| !Arc::ptr_eq(c, &self.changed));
+                    holders.is_empty()
                 }
+                None => false,
+            };
+            if !freed {
+                continue;
             }
+            g.holders.remove(&page);
+            free.push(page);
+            aliases.extend(
+                g.alias_of
+                    .get(&page)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&other| !g.holders.contains_key(&other)),
+            );
         }
         for &page in &free {
             if g.open.remove(&page).is_some() {
                 OPEN_PAGES.fetch_sub(1, Ordering::Relaxed);
             }
         }
-        for page in free {
-            let watched_elsewhere = g.alias_of.get(&page).is_some_and(|o| o.iter().any(|p| g.holders.contains_key(p)));
-            if !watched_elsewhere {
-                g.vetted.remove(&page);
-                open(&mut g, page);
-                // Nobody's any more: what is there next is not known open.
-                forget_opened(page, page + 1);
-            }
-        }
+        open_unwatched(&mut g, free.into_iter().chain(aliases));
     }
 }
 
@@ -1035,6 +1045,30 @@ fn open_run(g: &mut Guards, first: usize, last: usize) {
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::OpenPages, (last - first) as u64);
+}
+
+/// From macbox-gdk 6308b27: whether a tracker holds `page` or a page showing
+/// the same memory. The guard on a page nothing watches marks nothing (a
+/// write there is nobody's), so it only costs a fault.
+fn watched(g: &Guards, page: usize) -> bool {
+    g.holders.contains_key(&page)
+        || g.alias_of.get(&page).is_some_and(|others| others.iter().any(|p| g.holders.contains_key(p)))
+}
+
+/// From macbox-gdk 6308b27: gives write access back to `pages` (page
+/// numbers, any order) that no tracker watches any more, and forgets what
+/// was known of them. A page a tracker still watches keeps its guard: a
+/// write through one mapping is a write through the others.
+fn open_unwatched(g: &mut Guards, pages: impl IntoIterator<Item = usize>) {
+    for page in pages {
+        if watched(g, page) {
+            continue;
+        }
+        g.vetted.remove(&page);
+        open(g, page);
+        // Nobody's any more: what is there next is not known open.
+        forget_opened(page, page + 1);
+    }
 }
 
 /// mac (`VICTORY_PREP_FLUSH`): whether takes may be made together
@@ -2058,6 +2092,10 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     if !stale.is_empty() {
         LINKS_GONE.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
+    // From macbox-gdk 6308b27: the mappings that lose their last link here
+    // were guarded on this one's behalf ([`guard_aliases`]); with the link
+    // gone nothing finds them to unguard them later, so they go now.
+    let mut unlinked = Vec::new();
     for page in stale {
         for other in g.alias_of.remove(&page).unwrap_or_default() {
             if let Some(links) = g.alias_of.get_mut(&other) {
@@ -2066,8 +2104,11 @@ pub fn title_memory_remapped(at: usize, len: usize) {
                     g.alias_of.remove(&other);
                 }
             }
+            unlinked.push(other);
         }
     }
+    unlinked.retain(|&page| page < first || page >= last);
+    open_unwatched(&mut g, unlinked);
 }
 
 /// Shaders wrote aliased title memory `[at, at + len)` (`crate::alias`):
@@ -2166,7 +2207,11 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
     // If the new mapping cannot be guarded (a write the guards do not see is
     // under way through it), the page is changed; its bytes now may hold that
     // write already, so nothing is saved of them.
-    if others.iter().any(|&o| g.protected.contains(&(o / PAGE)))
+    // From macbox-gdk 6308b27: only a page a tracker watches is guarded. The
+    // other mapping's guard can be an orphan's ([`open_unwatched`]), and a
+    // guard for nothing would fault every write here for the session.
+    if watched(&g, page)
+        && others.iter().any(|&o| g.protected.contains(&(o / PAGE)))
         && protect(&mut g, &[page]).is_empty()
     {
         let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Alias);
@@ -3312,6 +3357,40 @@ pub(crate) mod tests {
         // SAFETY: the second view, guarded for `t`'s page too.
         unsafe { ((b + 4) as *mut u32).write_volatile(7) };
         assert_eq!(t.take(a, a + PAGE), [(a, a + PAGE)]);
+    }
+
+    /// The other mappings of a tracker's pages are guarded for that tracker
+    /// ([`guard_aliases`]): they go when it does, unless another tracker
+    /// holds one. Left behind, they faulted every write to memory nothing
+    /// watched, and accumulated over a long session.
+    #[test]
+    fn dropping_a_tracker_unguards_the_alias_pages_only_it_needed() {
+        let (a, b) = twin_views(2);
+        let t = track(a, 2 * PAGE, true).expect("views are tracked");
+        let u = track(b, 2 * PAGE, true).expect("views are tracked");
+        assert_eq!(t.take(a, a + 2 * PAGE), [(a, a + 2 * PAGE)]);
+        assert!(read_only(a) && read_only(b), "both mappings guarded");
+        drop(t);
+        // `b`'s tracker still needs both: a write at `a` is a write at `b`.
+        assert!(read_only(a) && read_only(b), "a page another tracker holds stays guarded");
+        drop(u);
+        // No tracker holds either mapping now: neither stays guarded.
+        assert!(writable(a) && writable(b), "no orphan guard left on either mapping");
+    }
+
+    /// A page remapped shows nothing of what it showed: the mappings that
+    /// were guarded for it are no tracker's now, and are unguarded with it.
+    #[test]
+    fn a_remapped_page_unguards_the_other_mappings_only_it_needed() {
+        let (a, b) = twin_views(1);
+        let t = track(a, PAGE, true).expect("views are tracked");
+        assert_eq!(t.take(a, a + PAGE), [(a, a + PAGE)]);
+        assert!(read_only(b), "guarded for the tracker of `a` alone");
+        title_memory_remapped(a, PAGE);
+        assert!(writable(a), "what it showed is gone: it is write again");
+        assert!(writable(b), "no orphan guard left where nothing watches");
+        drop(t);
+        title_memory_remapped(b, PAGE);
     }
 
     /// A retake has every copy of the memory, and of its other mappings,

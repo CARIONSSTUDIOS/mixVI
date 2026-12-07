@@ -724,7 +724,20 @@ const COPIES: usize = 13;
 /// the path without `VICTORY_METAL_SYNC_FAST`).
 const READ: usize = 14;
 const REGIONS: usize = 15;
-static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+/// Of the slots a heap sync made, the makes it made for them (a batch makes
+/// each distinct record once, `crate::descriptor::makes`) and the slots that
+/// were given one.
+const MAKES: usize = 16;
+const MADE_SLOTS: usize = 17;
+static COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+
+/// A heap sync's batch made `makes` makes for `slots` slots: the count of
+/// what a batch with duplicates in it saves (each distinct record once,
+/// `crate::descriptor::makes`).
+pub(crate) fn made_once(makes: u64, slots: u64) {
+    COUNTS[MAKES].fetch_add(makes, Relaxed);
+    COUNTS[MADE_SLOTS].fetch_add(slots, Relaxed);
+}
 
 /// Since the start: view records nothing told of, by the place that last
 /// faulted on their block; the title's imports bound to our copies.
@@ -740,7 +753,7 @@ pub(crate) fn log(frames: f64) {
     if mode == Mode::Off {
         return;
     }
-    let c: [f64; 16] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
+    let c: [f64; 18] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
     let [patched, sites] = [2, 3].map(|i| IMAGE[i].load(Relaxed));
     let told = ADOPTED.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a.told);
     let writers = {
@@ -774,8 +787,9 @@ pub(crate) fn log(frames: f64) {
         Some(Told::Use) => tracing::info!(
             "heap reports (VICTORY_HEAP_REPORTS=1, the reports decide): {:.0} slots/frame told ({:.0} by patched \
              stores, {:.0} by copies) in {:.1} takings/frame, {:.0} of them changed and made (their record read and \
-             compared once: {:.0} records read a frame, {:.0} regions asked of the guard), {:.0} put back by \
-             rounds cut short; the fallback, every {} frames: {found}; {since}",
+             compared once: {:.0} records read a frame, {:.0} regions asked of the guard) in {:.0} makes for {:.0} \
+             slots a frame ({}: {:.0} of those slots were given a make their batch had already made), {:.0} put back \
+             by rounds cut short; the fallback, every {} frames: {found}; {since}",
             c[TOLD_BY_STORE] + c[TOLD_BY_COPY],
             c[TOLD_BY_STORE],
             c[TOLD_BY_COPY],
@@ -783,6 +797,14 @@ pub(crate) fn log(frames: f64) {
             c[TOLD_CHANGED],
             c[READ],
             c[REGIONS],
+            c[MAKES],
+            c[MADE_SLOTS],
+            if crate::mac_switches::heap_makes_once() {
+                "each distinct record of a batch made once"
+            } else {
+                "VICTORY_HEAP_MAKES_ONCE=0, every slot its own as before"
+            },
+            (c[MADE_SLOTS] - c[MAKES]).max(0.0),
             c[PUT_BACK],
             every(),
         ),

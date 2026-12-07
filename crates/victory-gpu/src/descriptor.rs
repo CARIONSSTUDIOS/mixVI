@@ -28,6 +28,9 @@ pub(crate) mod reports;
 pub(crate) mod slots;
 // mac: views named whole in their records (`VICTORY_VIEW_INLINE`).
 mod inline;
+// mac: a heap sync's makes, one a record (`VICTORY_HEAP_MAKES_ONCE`).
+#[cfg(any(windows, test))]
+pub(crate) mod makes;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -1373,16 +1376,6 @@ impl std::ops::Deref for ViewPin {
 impl std::fmt::Debug for ViewPin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.view.fmt(f)
-    }
-}
-
-#[cfg(any(windows, test))]
-impl ViewPin {
-    /// Whether dropping this pin releases any underlying COM resource reference.
-    #[cfg(windows)]
-    #[inline]
-    pub(crate) fn has_held(&self) -> bool {
-        self.held[0] != 0 || self.held[1] != 0
     }
 }
 

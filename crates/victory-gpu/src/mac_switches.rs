@@ -1784,6 +1784,29 @@ fn setting(value: Option<&str>, default: bool) -> bool {
     }
 }
 
+/// `VICTORY_HEAP_MAKES_ONCE`'s rule (`crate::descriptor::makes`): whether a
+/// heap sync makes each distinct record of a batch once and gives that make
+/// to every slot that names it, which is what a sync does; `0` makes each
+/// slot's record on its own, as the sync did before, for an A/B.
+pub(crate) fn heap_makes_once_rule(value: Option<&str>) -> bool {
+    setting(value, true)
+}
+
+/// `VICTORY_HEAP_MAKES_ONCE`, read once.
+pub(crate) fn heap_makes_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = heap_makes_once_rule(std::env::var("VICTORY_HEAP_MAKES_ONCE").ok().as_deref());
+        if !on {
+            tracing::info!(
+                "VICTORY_HEAP_MAKES_ONCE=0: a heap sync makes each changed slot's record on its own, as before, \
+                 instead of once for each distinct record of the batch (the frame line's \"heap reports\")"
+            );
+        }
+        on
+    })
+}
+
 /// mac: why `VICTORY_AB` (`crate::ab`) cannot flip switch `name` in this
 /// run (side B's `value`, if given), asked at the first present: a side
 /// the switch's own rules refuse would measure nothing, or a picture the

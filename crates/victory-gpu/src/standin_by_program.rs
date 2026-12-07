@@ -20,7 +20,7 @@
 //! the title's streamed bytes arrive relative to the frame that first mirrors
 //! a slot naming them. A slot whose copy brought nothing under its own
 //! record's key is never asked again unless the title rewrites the record
-//! (`crate::descriptor::metal`'s `write_view_in_stripe`), so a slot first
+//! (`crate::descriptor::metal`'s `write_view_made`), so a slot first
 //! mirrored too early stands in for the rest of the run; that is the only
 //! texture-side mechanism left in the hair's file after coarse levels (0.05%
 //! of views, hair4) and sample-before-upload (hand-outs are uploaded before

@@ -4,6 +4,11 @@
 //! bits with and without each shortcut over edge values; the translation
 //! tests show where the shortcuts act and that elsewhere the translation is
 //! the one without the switch, byte for byte.
+//!
+//! Each rule of the module is also checked on its own against the console's
+//! instruction over every constant it fires on — the exponent field of each
+//! a minimum, a maximum, a legacy multiply and the flush decide on — so a
+//! verdict on a rule does not rest on the rules around it.
 
 use super::lower::{self, Mac};
 use crate::native::{
@@ -191,6 +196,71 @@ fn from_ints() -> Vec<u32> {
     v
 }
 
+/// Every constant one of the shortcuts fires on, as bits: an exponent field
+/// (all 256: zeros and denormals, the smallest normals, every magnitude, the
+/// largest finites, the infinities and the NaNs) with both signs and the
+/// mantissa at its ends and its middle. The rules decide on the exponent
+/// field and the sign alone, so this is each of them once per class, and it
+/// is what the sweeps below read.
+fn rule_constants() -> Vec<u32> {
+    let mut v = Vec::with_capacity(2048);
+    for e in 0..256u32 {
+        for m in [0u32, 1, 0x0040_0000, 0x007F_FFFF] {
+            let k = e << 23 | m;
+            v.push(k);
+            v.push(k | SIGN);
+        }
+    }
+    v
+}
+
+/// Every value whose exponent field is 0, every 8191st of them, both signs:
+/// the constants the flush of a constant rules on, sampled through the whole
+/// denormal range rather than at its edges.
+fn zero_exponent_constants() -> Vec<u32> {
+    let mut v = Vec::new();
+    for m in (0..1u32 << 23).step_by(8191) {
+        v.push(m);
+        v.push(m | SIGN);
+    }
+    v
+}
+
+/// What the lowering may know of a float value it made: nothing, that it is
+/// a constant (of these bits), or that it came from an integer
+/// ([`Known`](super::lower::fast_math) in `lower/fast_math.rs`).
+#[derive(Clone, Copy, Debug)]
+enum Knowledge {
+    None,
+    Const(u32),
+    FromInt,
+}
+
+/// `Lower::ftz_known`: the flush left out where a value is known, as bits.
+fn ftz_known(k: Knowledge, x: u32) -> Option<u32> {
+    match k {
+        Knowledge::None => None,
+        Knowledge::FromInt => Some(x),
+        Knowledge::Const(bits) if bits & EXP != 0 => Some(bits),
+        Knowledge::Const(bits) => Some(bits & SIGN),
+    }
+}
+
+/// DXIL's `saturate` (`dx.op.unary.f32` 7), as the console's clamp modifier
+/// means it: [0, 1], a NaN to 0.
+fn saturate(x: u32) -> u32 {
+    let f = f32::from_bits(x);
+    if f.is_nan() {
+        0
+    } else if f < 0.0 {
+        0
+    } else if f > 1.0 {
+        0x3F80_0000
+    } else {
+        x
+    }
+}
+
 #[test]
 fn a_minimum_or_maximum_with_a_known_operand_gives_the_same_bits() {
     let mut cases = 0;
@@ -295,30 +365,139 @@ fn the_zeros_of_a_minimum_or_maximum_are_found_by_one_shift() {
     }
 }
 
+/// Each way a known operand makes part of a minimum or maximum unnecessary,
+/// against the hardware's instruction over every value a rule fires on: the
+/// same value twice (one flush, no fix-up), a constant that is no zero after
+/// the flush (no fix-up), and a constant that beats every denormal (no flush
+/// of the other operand either). `v_max_f32`/`v_min_f32` of the flushed
+/// operands is what the console computes, so the shortcut must give its bits.
 #[test]
-fn a_legacy_multiply_with_a_known_operand_gives_the_same_bits() {
+fn a_minimum_or_maximum_with_a_known_operand_is_the_hardware_minimum_or_maximum() {
+    let constants = rule_constants();
     let mut cases = 0;
-    let mut operands = edges();
-    operands.extend(from_ints());
     for h in HOSTS {
-        for &a in &operands {
-            if let Some(r) = legacy_mul_known(h, a, a, None, false) {
-                assert_eq!(r, legacy_mul(h, a, a), "{h:?} {a:#x} squared");
+        for max in [false, true] {
+            for &a in &edges() {
+                let got = max_min_known(h, max, a, a, None).expect("a value twice fires");
+                assert_eq!(got, max_min_want(max, a, a), "{h:?} max={max} {a:#x} twice");
                 cases += 1;
-            }
-            for &b in &operands {
-                for constant in [0, 1] {
-                    let int = from_ints().contains(if constant == 1 { &a } else { &b });
-                    if let Some(r) = legacy_mul_known(h, a, b, Some(constant), int) {
-                        let want = legacy_mul(h, a, b);
-                        assert_eq!(r, want, "{h:?} {a:#x} * {b:#x} constant {constant} int {int}");
+                for &k in &constants {
+                    for constant in [0, 1] {
+                        let (x, y) = if constant == 1 { (a, k) } else { (k, a) };
+                        let Some(got) = max_min_known(h, max, x, y, Some(constant)) else {
+                            continue;
+                        };
+                        let want = max_min_want(max, x, y);
+                        if is_nan(want) {
+                            assert!(is_nan(got), "{h:?} max={max} {x:#x} {y:#x}: {got:#x}");
+                        } else {
+                            assert_eq!(got, want, "{h:?} max={max} {x:#x} {y:#x} k={k:#x}");
+                        }
                         cases += 1;
                     }
                 }
             }
         }
     }
-    assert!(cases > 1000, "{cases}");
+    assert!(cases > 500_000, "{cases}");
+}
+
+/// Each way a known operand decides a legacy multiply, against the console's
+/// `v_mul_legacy_f32`: a constant whose exponent bits are 0 makes it +0, and
+/// a square or a positive normal constant times a converted integer is the
+/// plain product. ([`legacy_mul`] is the console's rule; the product's own
+/// denormal result is the host's, and no shortcut here touches it.)
+#[test]
+fn a_legacy_multiply_with_a_known_operand_is_the_console_multiply() {
+    let ints = from_ints();
+    let constants = rule_constants();
+    let mut operands = edges();
+    operands.extend(&ints);
+    let mut cases = 0;
+    for h in HOSTS {
+        for &a in &operands {
+            if let Some(r) = legacy_mul_known(h, a, a, None, false) {
+                assert_eq!(r, legacy_mul(h, a, a), "{h:?} {a:#x} squared");
+                cases += 1;
+            }
+            for &k in &constants {
+                for constant in [0, 1] {
+                    let (x, y) = if constant == 1 { (a, k) } else { (k, a) };
+                    let int = ints.contains(&a);
+                    if let Some(r) = legacy_mul_known(h, x, y, Some(constant), int) {
+                        assert_eq!(
+                            r,
+                            legacy_mul(h, x, y),
+                            "{h:?} {x:#x} * {y:#x} constant {constant} int {int}"
+                        );
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(cases > 50_000, "{cases}");
+}
+
+/// The legacy zero rule changes nothing about a square: the product of a
+/// zero or a denormal with itself is already the +0 the rule gives, in
+/// either denormal mode (a denormal's square is at most 2^-252, below the
+/// 2^-150 a host that keeps denormals rounds at), so the test the rule wants
+/// is never the one that decides it.
+#[test]
+fn a_square_needs_no_legacy_test() {
+    let mut operands = edges();
+    operands.extend(zero_exponent_constants());
+    for h in HOSTS {
+        for &x in &operands {
+            if x & EXP == 0 {
+                assert_eq!(h.mul(x, x), 0, "{h:?} {x:#x} squared");
+            }
+        }
+    }
+}
+
+/// The flush the lowering leaves out where a value is known is the flush of
+/// its bits: a constant is its own flush where its exponent field is not 0
+/// and the zero of its sign where it is, and a value converted from an
+/// integer is no denormal. Every constant a rule fires on, and the whole
+/// zero-exponent range sampled, is checked against the flush itself.
+#[test]
+fn the_flush_of_a_known_value_is_the_flush_of_its_bits() {
+    let mut cases = 0;
+    for &k in rule_constants().iter().chain(&zero_exponent_constants()) {
+        assert_eq!(ftz_known(Knowledge::Const(k), k), Some(ftz(k)), "{k:#x}");
+        cases += 1;
+    }
+    for &x in &edges() {
+        assert_eq!(ftz_known(Knowledge::Const(x), x), Some(ftz(x)), "{x:#x}");
+        cases += 1;
+    }
+    for &x in &from_ints() {
+        assert_eq!(
+            ftz_known(Knowledge::FromInt, x),
+            Some(ftz(x)),
+            "{x:#x} is not its own flush"
+        );
+        assert!(!denormal(x), "{x:#x} from an integer is a denormal");
+        cases += 1;
+    }
+    assert_eq!(ftz_known(Knowledge::None, 0x0000_1234), None);
+    assert!(cases > 3000, "{cases}");
+}
+
+/// A clamped value that is no denormal is no denormal: `saturate` gives the
+/// value, 0 or 1 (and -0 for -0).
+#[test]
+fn a_clamped_value_that_is_no_denormal_is_no_denormal() {
+    let mut operands = edges();
+    operands.extend(from_ints());
+    for &x in &operands {
+        if !denormal(x) {
+            let r = saturate(x);
+            assert!(!denormal(r), "{x:#x} clamped: {r:#x}");
+        }
+    }
 }
 
 /// The model's shortcuts are not all of them: the constant cases do not

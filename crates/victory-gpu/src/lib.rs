@@ -164,6 +164,10 @@ mod tiny_dispatch;
 // clears going into one render pass instead of one each; plain std, so its
 // tests run everywhere.
 mod clear_merge;
+// mac: `VICTORY_METAL_DEAD_STORES=1`, the attachment stores nothing reads and
+// the loads of a plane a pass never writes left out; plain std, so its tests
+// run everywhere.
+mod dead_store;
 mod hold;
 #[cfg(windows)]
 mod host;

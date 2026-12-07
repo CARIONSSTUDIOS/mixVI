@@ -895,6 +895,9 @@ extern "system" fn present(
         // mac (`VICTORY_METAL_MERGE_CLEARS`): what the clear merge left out
         // since the last line, on the same cadence.
         crate::clear_merge::report(frame);
+        // mac (`VICTORY_METAL_DEAD_STORES`): what the attachment-liveness rule
+        // left out since the last line, on the same cadence.
+        crate::dead_store::report(frame);
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();

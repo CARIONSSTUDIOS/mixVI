@@ -413,6 +413,15 @@ pub(crate) struct Recording {
     texback_targets: Vec<crate::texback::MetalTarget>,
     /// Deferred full-target RTV/DSV clears merged into the next matching render pass.
     pending_clears: Vec<PendingClear>,
+    /// mac (`VICTORY_METAL_DEAD_STORES`): this segment's commands as the rule
+    /// needs to see them (`crate::dead_store`) — its render passes with their
+    /// attachments and the memories their bindings resolve to — and, beside
+    /// them, what the command being bound reads.
+    steps: Vec<crate::dead_store::Step>,
+    reads: Vec<usize>,
+    reads_anything: bool,
+    /// The step of the render pass that is open, pushed when it ends.
+    pass_step: Option<crate::dead_store::Step>,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
     pass_probe_shaders: Option<std::collections::BTreeMap<String, u32>>,
@@ -703,6 +712,11 @@ impl Recording {
     fn end_pass(&mut self) {
         if let Some(pass) = self.pass.take() {
             self.current.stream.end_pass();
+            // mac (`VICTORY_METAL_DEAD_STORES`): the pass is complete, so what
+            // its draws read is final (`crate::dead_store`).
+            if let Some(step) = self.pass_step.take() {
+                self.steps.push(step);
+            }
             // mac (`VICTORY_VISHAIR_PROBE`): the strand hair's target is
             // downloaded now, with the pass that drew it ended - however that
             // pass ended (another pass opening, a compute dispatch between two
@@ -744,48 +758,103 @@ impl Recording {
         let mut a = c.a;
         let first = a.slice;
         let layered = c.slice_count > 1 && c.tex.kind != crate::metal::texture::kind::THREE;
+        // mac (`VICTORY_METAL_DEAD_STORES`): a clear-only pass writes the whole
+        // plane it clears and nothing at all to the other plane of a combined
+        // depth-stencil texture, so the rule can throw that plane's load and
+        // its store away whatever the rest of the segment does
+        // (`crate::dead_store`).
+        let counted = crate::dead_store::on();
+        let memory = c.tex.memory;
+        let bytes = crate::metal::texture::console_bytes(&c.tex) as u64;
+        let level = a.level;
+        let mut steps = Vec::new();
         if c.depth {
             let has_stencil = format::has_stencil(c.tex.format);
-            let emit = |stream: &mut crate::metal::Stream, base: Attachment, layers: u32| {
+            let emit = |stream: &mut crate::metal::Stream, base: Attachment, layers: u32, steps: &mut Vec<crate::dead_store::Step>| {
                 let d = Attachment { load: if c.flags & 1 != 0 { 1 } else { 0 }, ..base };
                 let s = Attachment { load: if c.flags & 2 != 0 { 1 } else { 0 }, ..base };
-                stream.pass(&[], Some((d, c.dval)), has_stencil.then_some((s, c.sval)), c.size, 1, layers);
+                let at = stream.pass(&[], Some((d, c.dval)), has_stencil.then_some((s, c.sval)), c.size, 1, layers);
                 stream.end_pass();
+                if counted {
+                    let range = |load, store, untouched| crate::dead_store::Bound {
+                        memory,
+                        actions: 0,
+                        load,
+                        store,
+                        depth: true,
+                        level,
+                        slice: base.slice,
+                        slices: layers,
+                        bytes,
+                        untouched,
+                    };
+                    let mut attachments = vec![crate::dead_store::Bound {
+                        actions: crate::dead_store::depth_actions(at),
+                        ..range(d.load, d.store, c.flags & 1 == 0)
+                    }];
+                    if has_stencil {
+                        attachments.push(crate::dead_store::Bound {
+                            actions: crate::dead_store::stencil_actions(at),
+                            ..range(s.load, s.store, c.flags & 2 == 0)
+                        });
+                    }
+                    steps.push(crate::dead_store::Step { at, attachments, ..Default::default() });
+                }
             };
             if layered && first == 0 {
-                emit(&mut self.current.stream, a, c.slice_count);
+                emit(&mut self.current.stream, a, c.slice_count, &mut steps);
             } else if layered
                 && let Some(v) = c.tex.view((c.view_format, c.tex.kind, 0, c.tex.mips, u32::from(first), c.slice_count, 0))
             {
                 a.texture = v.handle;
                 a.slice = 0;
-                emit(&mut self.current.stream, a, c.slice_count);
+                emit(&mut self.current.stream, a, c.slice_count, &mut steps);
             } else {
                 for s in 0..c.slice_count {
                     a.slice = first + s as u16;
-                    emit(&mut self.current.stream, a, 1);
+                    emit(&mut self.current.stream, a, 1, &mut steps);
                 }
             }
         } else {
             a.load = 1;
+            let emit = |stream: &mut crate::metal::Stream, base: Attachment, layers: u32, steps: &mut Vec<crate::dead_store::Step>| {
+                let at = stream.pass(&[(base, c.color)], None, None, c.size, 1, layers);
+                stream.end_pass();
+                if counted {
+                    steps.push(crate::dead_store::Step {
+                        at,
+                        attachments: vec![crate::dead_store::Bound {
+                            memory,
+                            actions: crate::dead_store::color_actions(at, 0),
+                            load: base.load,
+                            store: base.store,
+                            depth: false,
+                            level,
+                            slice: base.slice,
+                            slices: layers,
+                            bytes,
+                            untouched: false,
+                        }],
+                        ..Default::default()
+                    });
+                }
+            };
             if layered && first == 0 {
-                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
-                self.current.stream.end_pass();
+                emit(&mut self.current.stream, a, c.slice_count, &mut steps);
             } else if layered
                 && let Some(v) = c.tex.view((c.view_format, c.tex.kind, 0, c.tex.mips, u32::from(first), c.slice_count, 0))
             {
                 a.texture = v.handle;
                 a.slice = 0;
-                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
-                self.current.stream.end_pass();
+                emit(&mut self.current.stream, a, c.slice_count, &mut steps);
             } else {
                 for s in 0..c.slice_count {
                     a.slice = first + s as u16;
-                    self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, 1);
-                    self.current.stream.end_pass();
+                    emit(&mut self.current.stream, a, 1, &mut steps);
                 }
             }
         }
+        self.steps.append(&mut steps);
         self.current.keep.push(c.tex);
     }
 
@@ -825,15 +894,39 @@ impl Recording {
         }
         let (size, layers) = (first.size, first.slice_count);
         let mut colors = Vec::with_capacity(1 + rest.len());
+        // mac (`VICTORY_METAL_DEAD_STORES`): each attachment of the one pass,
+        // for the rule that drops the stores nothing reads
+        // (`crate::dead_store`).
+        let counted = crate::dead_store::on();
+        let mut bound = Vec::new();
         for c in std::iter::once(first).chain(rest) {
             let mut a = c.a;
             a.load = 1;
+            bound.push((colors.len(), a.load, a.store, crate::metal::texture::console_bytes(&c.tex) as u64, c.tex.memory, a.level, a.slice));
             colors.push((a, c.color));
             self.current.keep.push(c.tex);
         }
         let attachments = colors.len() as u64;
-        self.current.stream.pass(&colors, None, None, size, 1, layers);
+        let at = self.current.stream.pass(&colors, None, None, size, 1, layers);
         self.current.stream.end_pass();
+        if counted {
+            let attachments = bound
+                .drain(..)
+                .map(|(i, load, store, bytes, memory, level, slice)| crate::dead_store::Bound {
+                    memory,
+                    actions: crate::dead_store::color_actions(at, i),
+                    load,
+                    store,
+                    depth: false,
+                    level,
+                    slice,
+                    slices: layers,
+                    bytes,
+                    untouched: false,
+                })
+                .collect();
+            self.steps.push(crate::dead_store::Step { at, attachments, ..Default::default() });
+        }
         crate::clear_merge::note_merged(attachments - 1, attachments);
     }
 
@@ -1117,6 +1210,21 @@ impl Recording {
         // empty, so a position remembered in this one would compare equal to it
         // by accident.
         self.tiny_zero = None;
+        // mac (`VICTORY_METAL_DEAD_STORES`): the segment is complete, so the
+        // rule can say which of its attachment stores nothing reads before the
+        // plane is cleared or overwritten, and which loads are of a plane the
+        // pass never writes — and rewrite those actions before it is sealed
+        // (`crate::dead_store`).
+        let steps = std::mem::take(&mut self.steps);
+        self.reads.clear();
+        self.reads_anything = false;
+        self.pass_step = None;
+        if crate::dead_store::on() {
+            let (dropped, _) = crate::dead_store::segment(&steps, self.current.stream.words());
+            for (at, actions) in dropped.patches {
+                self.current.stream.patch_word(at, actions);
+            }
+        }
         let mut segment = std::mem::take(&mut self.current);
         segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
         segment.uploads = uploads;
@@ -1509,6 +1617,12 @@ impl Recording {
         // refresh any re-queued/woken slots immediately, and make deferred
         // copies (once a frame) into the cache's spare room
         // (`VICTORY_METAL_TEXTURE_CULL`).
+        // mac (`VICTORY_METAL_DEAD_STORES`): a program that takes its
+        // descriptors out of the heap itself may name any slot in it, so the
+        // pass may read anything (`crate::dead_store`).
+        if t.heap {
+            self.reads_anything |= crate::dead_store::on();
+        }
         if t.heap
             && let Some((start, _, step, twin)) = self.heap_spans[0]
         {
@@ -1567,11 +1681,18 @@ impl Recording {
         // runs, so no descriptor can be named for it: it is counted apart
         // (`unbounded` on the line) instead of against a slot.
         let mut unbounded = 0u64;
+        // mac (`VICTORY_METAL_DEAD_STORES`): whether this stage's reads are
+        // worth collecting for the rule (`crate::dead_store`).
+        let dead_stores = crate::dead_store::on();
         for u in translated.used.iter() {
             let (slot, word) = match crate::standin_by_program::read_of(u) {
                 crate::standin_by_program::Read::Descriptor { slot, word } => (slot, word),
                 crate::standin_by_program::Read::Unbounded { .. } => {
                     unbounded += 1;
+                    // The index this read names is worked out as the shader
+                    // runs, so no descriptor here says which texture it is:
+                    // the pass may read any of them.
+                    self.reads_anything |= dead_stores;
                     continue;
                 }
                 crate::standin_by_program::Read::NotADescriptor => continue,
@@ -1609,6 +1730,19 @@ impl Recording {
                         // would hold a mask (`crate::stencil_probe`).
                         self.stencil_plane(u, index, twin);
                         crate::ray_probe::note(ray_input(u, at, index, twin));
+                    }
+                    // mac (`VICTORY_METAL_DEAD_STORES`): the title memory this
+                    // slot's view names, so a render pass that stores it can be
+                    // told from a pass that reads it (`crate::dead_store`). The
+                    // slot's copy, its depth twin and a view of the resource all
+                    // carry the memory they were made from, which is what an
+                    // attachment names too.
+                    if dead_stores {
+                        for t in [twin.tex_at(index), twin.depth_at(index).map(|(t, _)| t)].into_iter().flatten() {
+                            if t.memory != 0 {
+                                self.reads.push(t.memory);
+                            }
+                        }
                     }
                     // mac: a writable slot holding the port's stand-in
                     // (`crate::uav_standin`): a formatted store through it goes
@@ -2052,8 +2186,13 @@ impl Recording {
                 layers = 1;
             }
         }
+        // mac (`VICTORY_METAL_DEAD_STORES`): what this pass is bound to, for
+        // the rule that drops the stores nothing reads (`crate::dead_store`).
+        // The actions words are only known once the pass is pushed below.
+        let mut bound: Vec<(usize, crate::dead_store::Bound)> = Vec::new();
         let mut colors = Vec::with_capacity(color_meta.len());
         for entry in color_meta {
+            let index = colors.len();
             let (a, clear_color) = match entry {
                 Some((mut a, t, slice_count, view_format)) => {
                     let orig_tex = a.texture;
@@ -2077,6 +2216,24 @@ impl Recording {
                         a.texture = v.handle;
                         a.slice = 0;
                     }
+                    bound.push((
+                        index,
+                        crate::dead_store::Bound {
+                            memory: t.memory,
+                            actions: 0,
+                            load: a.load,
+                            store: a.store,
+                            depth: false,
+                            // The range the pass renders into: the view's own
+                            // slices when one slice, the whole run when the
+                            // layered view above replaced it.
+                            level: a.level,
+                            slice: if layers > 1 { orig_slice } else { a.slice },
+                            slices: if layers > 1 { layers } else { 1 },
+                            bytes: crate::metal::texture::console_bytes(&t) as u64,
+                            untouched: false,
+                        },
+                    ));
                     self.current.keep.push(t);
                     (a, cval)
                 }
@@ -2084,6 +2241,7 @@ impl Recording {
             };
             colors.push((a, clear_color));
         }
+        let mut bound_depth: Option<(crate::dead_store::Bound, Option<u8>)> = None;
         let depth = depth.take().map(|(mut a, t, view_format, stencil)| {
             let orig_tex = a.texture;
             let orig_slice = a.slice;
@@ -2114,6 +2272,21 @@ impl Recording {
                 a.texture = v.handle;
                 a.slice = 0;
             }
+            bound_depth = Some((
+                crate::dead_store::Bound {
+                    memory: t.memory,
+                    actions: 0,
+                    load: d_load,
+                    store: a.store,
+                    depth: true,
+                    level: a.level,
+                    slice: if layers > 1 { orig_slice } else { a.slice },
+                    slices: if layers > 1 { layers } else { 1 },
+                    bytes: crate::metal::texture::console_bytes(&t) as u64,
+                    untouched: false,
+                },
+                stencil.then_some(s_load),
+            ));
             self.current.keep.push(t);
             let d = Attachment { load: d_load, ..a };
             let s = Attachment { load: s_load, ..a };
@@ -2134,7 +2307,7 @@ impl Recording {
             colors.clear();
             layers = 1;
         }
-        self.current.stream.pass(
+        let at = self.current.stream.pass(
             &colors,
             depth.as_ref().map(|&(d, dval, _)| (d, dval)),
             depth.as_ref().and_then(|&(_, _, s)| s),
@@ -2142,9 +2315,50 @@ impl Recording {
             1,
             layers,
         );
+        // mac (`VICTORY_METAL_DEAD_STORES`): the pass's attachments, kept until
+        // it ends and can be handed to the rule with what its draws read
+        // (`crate::dead_store`).
+        if crate::dead_store::on() {
+            let mut attachments = Vec::with_capacity(bound.len() + 2);
+            for (index, b) in bound.drain(..) {
+                let actions = crate::dead_store::color_actions(at, index);
+                attachments.push(crate::dead_store::Bound { actions, ..b });
+            }
+            if let Some((b, stencil)) = bound_depth {
+                attachments.push(crate::dead_store::Bound { actions: crate::dead_store::depth_actions(at), ..b });
+                if let Some(load) = stencil {
+                    attachments.push(crate::dead_store::Bound {
+                        actions: crate::dead_store::stencil_actions(at),
+                        load,
+                        ..b
+                    });
+                }
+            }
+            self.pass_step = Some(crate::dead_store::Step { at, attachments, ..Default::default() });
+        }
         self.pass = Some(key);
         self.reset_pass_state();
         true
+    }
+
+    /// mac (`VICTORY_METAL_DEAD_STORES`): a command that is not a render pass,
+    /// with the memories its bindings resolve to (`crate::dead_store`).
+    fn push_step(&mut self, at: usize) {
+        if !crate::dead_store::on() {
+            return;
+        }
+        let mut step = crate::dead_store::Step {
+            at,
+            reads: std::mem::take(&mut self.reads),
+            reads_anything: self.reads_anything,
+            ..Default::default()
+        };
+        self.reads_anything = false;
+        if step.reads.is_empty() && !step.reads_anything {
+            return;
+        }
+        step.reads.shrink_to_fit();
+        self.steps.push(step);
     }
 
     /// Records the draw's state and arguments; false if it cannot draw.
@@ -2209,9 +2423,20 @@ impl Recording {
         self.probe_material_inputs(p);
         self.probe_skin_lighting(p);
         let post_probe = self.probe_post_inputs(p);
+        // mac (`VICTORY_METAL_DEAD_STORES`): the pass this draw goes in is open
+        // now, so what its stages read belongs to it and to no other
+        // (`crate::dead_store`).
+        let reads = std::mem::take(&mut self.reads);
+        let reads_anything = std::mem::take(&mut self.reads_anything);
         if !self.pass() {
             self.stage_args = stages;
+            self.reads = reads;
+            self.reads_anything = reads_anything;
             return None;
+        }
+        if let Some(step) = self.pass_step.as_mut() {
+            step.reads.extend(reads);
+            step.reads_anything |= reads_anything;
         }
         if post_probe.is_some() {
             self.post_probe = post_probe;
@@ -3191,6 +3416,10 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             }
         }
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
+        // mac (`VICTORY_METAL_DEAD_STORES`): what this dispatch's bindings
+        // resolve to, for the rule that drops the stores nothing reads
+        // (`crate::dead_store`).
+        r.push_step(at);
         // mac (`VICTORY_TINY_DISPATCH_OPT`): where that command ended, for
         // the repeat of it that may follow.
         if zero_fill {
@@ -3769,7 +3998,11 @@ impl Recording {
                 });
                 crate::vishair::note_work(None, p.threads, args, vis_constants(&self.roots[1]));
             }
+            let word = self.current.stream.words().len();
             self.current.stream.indirect(what, at, stride, max, counted, widest);
+            // mac (`VICTORY_METAL_DEAD_STORES`): the records this dispatched,
+            // as the direct path above (`crate::dead_store`).
+            self.push_step(word);
             if alone {
                 self.current.stream.compute_boundary();
                 crate::vishair::note_island();

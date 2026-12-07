@@ -56,6 +56,44 @@ fn one_render_pass_carries_a_clear_per_colour_attachment() {
     assert_eq!(words[fourth], 0, "a pass with three attachments names no fourth");
 }
 
+/// `VICTORY_METAL_DEAD_STORES`: the rule rewrites an attachment's actions by
+/// word index before the stream is sealed, so the index it computes has to be
+/// the word `Stream::pass` wrote that attachment's actions into. This is that
+/// layout, and it needs no bridge.
+#[test]
+fn the_dead_store_rule_names_the_word_each_attachment_actions_are_in() {
+    use crate::dead_store::{color_actions, depth_actions, stencil_actions, NO_STORE, STORE};
+    let colour = |texture: u64, load: u8| (stream::Attachment { texture, level: 0, slice: 0, load, store: STORE }, [0.0; 4]);
+    let colours = [colour(200, 0), colour(201, 1)];
+    let depth = stream::Attachment { texture: 300, level: 0, slice: 0, load: 1, store: STORE };
+    let stencil = stream::Attachment { texture: 300, level: 0, slice: 0, load: 0, store: STORE };
+    let mut s = Stream::default();
+    let at = s.pass(&colours, Some((depth, 0.25)), Some((stencil, 0x5a)), (64, 64), 1, 1);
+    assert_eq!(at, 0, "the first command of a fresh stream");
+    s.end_pass();
+    let words = s.words();
+    // What the bridge reads (`tools/macos/metal-bridge.sh`, `loads[3]` and
+    // `stores[2]`) is the low byte and the second byte of each of these.
+    for (i, (a, _)) in colours.iter().enumerate() {
+        let actions = words[color_actions(at, i)];
+        assert_eq!(actions & 0xff, u64::from(a.load), "colour attachment {i}'s load action");
+        assert_eq!(actions >> 8 & 0xff, u64::from(a.store), "and its store action");
+    }
+    assert_eq!(words[depth_actions(at)] & 0xff, 1, "the depth attachment's clear");
+    assert_eq!(words[depth_actions(at)] >> 8 & 0xff, u64::from(depth.store));
+    assert_eq!(words[stencil_actions(at)] & 0xff, 0, "the stencil attachment's load");
+    assert_eq!(words[stencil_actions(at)] >> 8 & 0xff, u64::from(stencil.store));
+    // A rewrite is a rewrite of that attachment's actions and nothing else.
+    let before = words.to_vec();
+    s.patch_word(color_actions(at, 1), 1u64 | u64::from(NO_STORE) << 8);
+    let after = s.words();
+    let changed: Vec<usize> = (0..before.len()).filter(|&i| before[i] != after[i]).collect();
+    assert_eq!(changed, vec![color_actions(at, 1)], "one word, the second colour attachment's");
+    assert_eq!(after[color_actions(at, 1)] >> 8 & 0xff, u64::from(NO_STORE));
+    assert_eq!(after[color_actions(at, 0)], before[color_actions(at, 0)]);
+    assert_eq!(after[depth_actions(at)], before[depth_actions(at)]);
+}
+
 /// Committed memory of our own, 64 KiB aligned as title memory is.
 struct Memory {
     at: *mut u8,

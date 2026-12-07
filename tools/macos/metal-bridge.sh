@@ -1686,7 +1686,7 @@ static NSString *const PRESENT_SOURCE = @
     "};\n"
     "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out, thread uchar &g_out) {\n"
     "    if (gp.x < 0 || gp.y < 0) return false;\n"
-    "    constant int kRowY[6] = { 0, 10, 23, 33, 43, 56 };\n"
+    "    const int kRowY[6] = { 0, 10, 23, 33, 43, 56 };\n"
     "    uint row = 99u, ry = 0u;\n"
     "    for (uint r = 0u; r < 6u; r++) {\n"
     "        if (gp.y >= kRowY[r] && gp.y < kRowY[r] + 7) { row = r; ry = uint(gp.y - kRowY[r]); break; }\n"

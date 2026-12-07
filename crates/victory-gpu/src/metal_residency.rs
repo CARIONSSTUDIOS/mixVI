@@ -163,6 +163,28 @@ const SMALL_MAC: u64 = 32 << 30;
 /// the queue runs behind.
 const SMALL_MAC_IDLE: u64 = 100;
 
+/// The share of the machine's memory the cached span buffers may take: one
+/// thirty-second of what the bridge reports at start-up, 768 MiB of a 24 GB
+/// Mac and 2 GiB of a 64 GB one ([`span_budget`]).
+///
+/// A span is a Metal buffer made for one cached view whose range crosses two
+/// of the title's wrapped buffers (`super::memory::span`), and the set of them
+/// only grows while the world streams: `c8-a` held 174 MiB in its first
+/// second, 1,490 MiB at its widest in the middle of an explore script, and
+/// 1,785 MiB at the end (460 MiB of it root views, which the same figure
+/// counts), while its device budget read 8,704 MiB unspent. Nothing bounded
+/// the set but a retirement [`pressure`] gates, and this Mac never reaches a
+/// budget of three quarters of the driver's working set. A thirty-second of
+/// the machine does not depend on that number: the span set is a copy of
+/// ranges the title already owns, so what it may hold should be a share of the
+/// machine rather than a share of a budget the heaps and the copies never let
+/// the wraps reach.
+pub(crate) const SPAN_SHARE: u64 = 32;
+
+/// The share of the span budget a sweep may leave unused before it acts at all:
+/// an eighth of it ([`spans_over`]).
+pub(crate) const SPAN_SLACK: u64 = 8;
+
 /// The device's room the budget leaves to everything the GPU backend does not
 /// manage: the title's own GPU work in flight, the driver's allocations, the
 /// window's drawables and the rest of the game. Between the set's bytes and the
@@ -187,6 +209,10 @@ static SETTINGS: OnceLock<Option<Settings>> = OnceLock::new();
 static SMALL: OnceLock<bool> = OnceLock::new();
 /// The device's working set in bytes, as the bridge reported it at start-up.
 static WORKING_SET: AtomicU64 = AtomicU64::new(0);
+/// The machine's physical memory in bytes, as the bridge reported it at
+/// start-up (0: unknown). What [`span_budget`] is a share of: a budget in MiB
+/// would be a number from the Mac it was measured on.
+static PHYSICAL: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn settings() -> Option<Settings> {
     SETTINGS.get().copied().flatten()
@@ -211,6 +237,97 @@ pub(crate) fn working_set() -> u64 {
     WORKING_SET.load(Ordering::Relaxed)
 }
 
+/// The machine's physical memory in bytes, as the bridge reported it (0:
+/// unknown). What [`span_budget`] is a share of.
+pub(crate) fn physical() -> u64 {
+    PHYSICAL.load(Ordering::Relaxed)
+}
+
+/// The bytes of span buffers the port may hold (`VICTORY_METAL_SPAN_BUDGET_MB`,
+/// unset: [`SPAN_SHARE`] of the machine's physical memory, `0`: no budget).
+pub(crate) fn span_budget() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let asked = std::env::var("VICTORY_METAL_SPAN_BUDGET_MB")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        let budget = span_budget_of(physical(), asked);
+        match (budget, asked) {
+            (0, _) => tracing::info!(
+                "metal span budget: the cached span buffers are kept for the run (VICTORY_METAL_SPAN_BUDGET_MB=0, or \
+                 the machine's memory unknown)"
+            ),
+            (_, Some(_)) => tracing::info!(
+                budget_mib = budget >> 20,
+                "metal span budget: the cached span buffers are held to VICTORY_METAL_SPAN_BUDGET_MB"
+            ),
+            (_, None) => tracing::info!(
+                physical_mib = physical() >> 20,
+                share = SPAN_SHARE,
+                budget_mib = budget >> 20,
+                "metal span budget: the cached span buffers are held to a share of the machine's memory"
+            ),
+        }
+        budget
+    })
+}
+
+/// [`span_budget`]'s rule, pure so the sizes have tests: `asked` is what the
+/// switch said in MiB (None: unset), and the budget is that, else a
+/// [`SPAN_SHARE`] of `physical`. An unknown machine (0) is no budget, so
+/// nothing moves where the bridge reported nothing.
+pub(crate) fn span_budget_of(physical: u64, asked: Option<u64>) -> u64 {
+    match asked {
+        Some(mib) => mib << 20,
+        None => physical / SPAN_SHARE,
+    }
+}
+
+/// What a span set of `bytes` has to give back to be under `budget`: nothing
+/// while it is within [`SPAN_SLACK`] of the share, else the whole excess.
+///
+/// The margin is there so the boundary does not churn: a set a MiB over would
+/// have one span taken out a sweep, every sweep, as the draws keep putting back
+/// the one that went; an eighth of the share (96 MiB at 24 GB) is a span or two
+/// either side of a whole sweep's take.
+pub(crate) fn spans_over(bytes: u64, budget: u64) -> u64 {
+    if budget == 0 {
+        return 0;
+    }
+    let over = bytes.saturating_sub(budget);
+    if over < budget / SPAN_SLACK { 0 } else { over }
+}
+
+/// The span backings to take out of the residency set now, coldest first, to
+/// give back `over` bytes: spans only (a wrap, a section or a texture copy is
+/// not this budget's to spend), each unused `idle` frames, none pinned. Taking
+/// one out of the set costs nothing a later frame notices: the draw that names
+/// it again puts it back (`super::texture::note_used`'s rule for the copies),
+/// and it is the step that makes it retirable
+/// (`super::memory::trim_idle_spans`).
+///
+/// Pure, so the rule has tests without a device.
+pub(crate) fn spans_to_take(now: u64, idle: u64, over: u64, candidates: &[Candidate]) -> Vec<Handle> {
+    if over == 0 || idle == 0 {
+        return Vec::new();
+    }
+    let mut spans: Vec<&Candidate> = candidates
+        .iter()
+        .filter(|c| c.span.0 != 0 && c.span.1 > c.span.0 && now.saturating_sub(c.last_used) >= idle)
+        .collect();
+    spans.sort_unstable_by_key(|c| (c.last_used, c.handle));
+    let mut out = Vec::new();
+    let mut given = 0u64;
+    for c in spans {
+        if given >= over || out.len() >= TAKES_PER_SWEEP {
+            break;
+        }
+        out.push(c.handle);
+        given = given.saturating_add(c.bytes);
+    }
+    out
+}
+
 /// Whether this is a small Mac (under 32 GB of memory): what the switches
 /// left unset default to. Unknown counts as large, so nothing moves.
 pub(crate) fn small_mac() -> bool {
@@ -222,6 +339,7 @@ pub(crate) fn small_mac() -> bool {
 pub(crate) fn announce(physical: u64, working_set: u64) {
     let small = *SMALL.get_or_init(|| physical != 0 && physical < SMALL_MAC);
     WORKING_SET.store(working_set, Ordering::Relaxed);
+    PHYSICAL.store(physical, Ordering::Relaxed);
     let settings = SETTINGS.get_or_init(|| {
         let budget = match std::env::var("VICTORY_METAL_WRAP_BUDGET_MB").ok().as_deref() {
             Some(value) => value.trim().parse::<u64>().map_or(0, |mb| mb << 20),
@@ -336,9 +454,9 @@ pub(crate) fn texture_evict() -> bool {
 /// (`super::memory::span`), and [`pressure`] is the only thing that lets a
 /// sweep retire one. On a Mac whose working set the title's commits never
 /// reach, the sweep runs nothing but its page ageing and the span set is kept
-/// for the run: one 9 minute run ended on 1,199 spans and their root-view kin
-/// at 2,245 MiB with the device at 8,969 MiB of a 17,674 MiB budget, and every
-/// byte of it is resident memory on a unified-memory Mac.
+/// for the run: one 9 minute run ended on 1,199 spans at 1,785 MiB (460 MiB of
+/// it root views) with the device at 8,969 MiB of a 17,674 MiB budget, and
+/// every byte of it is an allocation the device counts.
 pub(crate) fn trim_spans_always() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_METAL_TRIM_SPANS_ALWAYS").ok().as_deref() {
@@ -741,9 +859,98 @@ mod tests {
         assert_eq!(choose(100, ss, 1 << 20, 1, &all), vec![1], "older than the minimum goes");
     }
 
+    /// A span candidate: a backing over the title range `start..start + bytes`.
+    fn sp(handle: Handle, bytes: u64, last_used: u64, start: u64) -> Candidate {
+        Candidate { handle, bytes, last_used, span: (start, start + bytes) }
+    }
+
     #[test]
-    fn idleness_lets_a_backing_go_under_the_budget() {
-        let ss = s(8 << 20, 600);
+    fn the_span_budget_is_a_share_of_the_machine_not_a_number_from_another_one() {
+        // This Mac: hw.memsize 24 GiB, a thirty-second of it 768 MiB.
+        assert_eq!(span_budget_of(25_769_803_776, None) >> 20, 768);
+        // A 64 GB Mac gets 2 GiB for the same share, which is the point: the
+        // set is a copy of ranges the title already owns, so what it may hold
+        // scales with the machine and not with a working set measured on one.
+        assert_eq!(span_budget_of(68_719_476_736, None) >> 20, 2048);
+        // A machine the bridge said nothing about is no budget: nothing moves.
+        assert_eq!(span_budget_of(0, None), 0);
+        // The switch is a number of MiB, and 0 is no budget at all.
+        assert_eq!(span_budget_of(25_769_803_776, Some(512)) >> 20, 512);
+        assert_eq!(span_budget_of(25_769_803_776, Some(0)), 0);
+    }
+
+    #[test]
+    fn the_span_set_gives_back_exactly_what_it_holds_over_the_budget() {
+        // c8-a's end: 1,785 MiB of spans against this Mac's 768 MiB share.
+        assert_eq!(spans_over(1785 << 20, 768 << 20) >> 20, 1017);
+        // Under it, and exactly on it, nothing is asked back.
+        assert_eq!(spans_over(700 << 20, 768 << 20), 0);
+        assert_eq!(spans_over(768 << 20, 768 << 20), 0);
+        // And within the slack either side of it, so the boundary does not
+        // take one span a sweep as the draws put back the one that went.
+        assert_eq!(spans_over((768 + 95) << 20, 768 << 20), 0);
+        assert_eq!(spans_over((768 + 96) << 20, 768 << 20) >> 20, 96);
+        // No budget is no bound.
+        assert_eq!(spans_over(9 << 30, 0), 0);
+    }
+
+    #[test]
+    fn spans_go_out_coldest_first_and_never_one_a_frame_can_reach() {
+        let spans = [
+            sp(1, 64 << 20, 10, 0x1000),      // the coldest span
+            sp(2, 64 << 20, 50, 0x9000),      // older than the minimum
+            sp(3, 64 << 20, 99, 0x11000),     // used this frame
+            c(4, 64 << 20, 1),                // a wrap: not this budget's to spend
+        ];
+        // Idle 30 frames at frame 100: 3 is one frame old and 4 is not a span.
+        assert_eq!(spans_to_take(100, MIN_AGE, 64 << 20, &spans), vec![1]);
+        // Asking for two of them takes 1 and then 2, in the order they went cold.
+        assert_eq!(spans_to_take(100, MIN_AGE, 128 << 20, &spans), vec![1, 2]);
+        // Under the budget nothing goes, and a span with no idle rule at all
+        // (a setting of 0) is never taken out on idleness.
+        assert!(spans_to_take(100, MIN_AGE, 0, &spans).is_empty());
+        assert!(spans_to_take(100, 0, 1 << 30, &spans).is_empty());
+        // A backing whose range is empty is not a span of the title's memory.
+        let odd = [Candidate { handle: 5, bytes: 64 << 20, last_used: 1, span: (0x1000, 0x1000) }];
+        assert!(spans_to_take(100, MIN_AGE, 1 << 30, &odd).is_empty());
+    }
+
+    #[test]
+    fn sweeps_bring_the_span_set_down_to_the_machines_share_and_leave_the_hot_ones() {
+        // c8-a's end: 1,785 MiB in 1,199 spans over a 24 GB Mac, about 1.5 MiB
+        // each, and 32 of them a frame or two old (the ones the draws running
+        // now reach).
+        let budget = span_budget_of(25_769_803_776, None);
+        let (each, spans) = (3 << 19, 1199);
+        let mut set: Vec<(Handle, u64, u64)> = (0..spans)
+            .map(|i| (i as Handle + 1, each, if i < 32 { 5_000 + i } else { 100 }))
+            .collect();
+        let mut assembles = 0;
+        loop {
+            assembles += 1;
+            assert!(assembles < 64, "the sweeps converge");
+            let bytes: u64 = set.iter().map(|&(_, b, _)| b).sum();
+            let over = spans_over(bytes, budget);
+            let candidates: Vec<Candidate> =
+                set.iter().map(|&(h, b, last)| sp(h, b, last, 0x1000 + h * each)).collect();
+            let take = spans_to_take(5_010, MIN_AGE, over, &candidates);
+            if over == 0 {
+                assert!(take.is_empty());
+                break;
+            }
+            assert!(!take.is_empty(), "over the budget with {} cold spans to give: something goes", spans - 32);
+            set.retain(|&(h, _, _)| !take.contains(&h));
+        }
+        let left: u64 = set.iter().map(|&(_, b, _)| b).sum();
+        assert!(left <= budget + budget / SPAN_SLACK, "{left} bytes left is within the share's slack");
+        assert!(left > budget - (256 << 20), "and not far under it: {left} bytes");
+        let hot: Vec<Handle> = set.iter().filter(|&&(_, _, last)| last >= 5_000).map(|&(h, _, _)| h).collect();
+        assert_eq!(hot.len(), 32, "every span a frame had just reached is still in the set");
+        assert_eq!(set.iter().filter(|&&(h, _, _)| h <= 32).count(), 32, "the cold ones are what went");
+    }
+
+    #[test]
+    fn idleness_lets_a_backing_go_under_the_budget() {        let ss = s(8 << 20, 600);
         let all = [c(1, 1 << 20, 100), c(2, 1 << 20, 700), c(3, 1 << 20, 500)];
         // At frame 1000: 1 has gone 900 frames unused, 2 has gone 300 and 3
         // has gone 500.

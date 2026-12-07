@@ -920,6 +920,12 @@ impl Metal {
             // `slots_stood_in` is mostly heap entries no draw reads.
             let (slots_stood_in_sampled, slots_stood_in_sampled_stuck) =
                 crate::descriptor::metal::sampled_stand_in_stats();
+            // mac: and of those stuck, which reason left the slot on its
+            // stand-in (`stuck_why`): a null record (`null`, which D3D12 reads
+            // as zeros too) apart from a named texture whose memory was not
+            // there (`make_failed`), so what is left is the content the frame
+            // is missing.
+            let stuck_why = crate::standin_why::stuck_stats();
             // mac: and of the slots those draws named, the ones whose stand-in
             // is by design (a raw or structured buffer view's, whose data the
             // shader reads by address), which are counted here rather than as
@@ -1077,6 +1083,7 @@ impl Metal {
                 slots_stood_in_why = ?slots_stood_in_why,
                 slots_stood_in_sampled,
                 slots_stood_in_sampled_stuck,
+                stuck_why = ?stuck_why,
                 buffer_by_design,
                 make_failed_why = ?make_failed_why,
                 standin_retries = ?standin_retries,

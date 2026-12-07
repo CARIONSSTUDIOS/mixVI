@@ -886,6 +886,13 @@ impl Metal {
             // either switch, because then the detile never reaches the worker
             // (it is the render thread's, `upload_ms` above).
             let detile_wait_ms = queue::detile_wait_ns(true) as f64 / 1e6 / frames;
+            // What that job spent its time on, by part: the walk over the viewed
+            // textures, taking their dirty pages, detiling them, and larp's fill
+            // (`crate::upload_parts`). `upload_job_ms` less their sum is the
+            // rest of it -- the detiling of bytes is the third of the four and
+            // is 0.12 ms a frame, so the first two and the fourth are what a
+            // change to the job's cost has to be measured against.
+            let upload_parts = crate::upload_parts::line(frames);
             p.queue_phase_ns = [0; 6];
             p.gpu_phase_ns = 0;
             let complete_ms = complete_ns as f64 / 1e6 / frames;
@@ -1029,6 +1036,7 @@ impl Metal {
                 upload_ms = format_args!("{upload_ms:.1}"),
                 upload_job_ms = format_args!("{upload_job_ms:.1}"),
                 detile_wait_ms = format_args!("{detile_wait_ms:.2}"),
+                upload_parts_ms = format_args!("[{upload_parts}]"),
                 sync_ms = format_args!("{sync_ms:.1}"),
                 pump_ms = format_args!("{pump_ms:.1}"),
                 encode_ms = format_args!("{encode_ms:.1}"),

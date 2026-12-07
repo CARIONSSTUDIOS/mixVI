@@ -2633,21 +2633,20 @@ fn sweep(frame: u64, m: &super::Metal) {
     // or saw a residency refusal. Running `evict_idle` unconditionally every 2s
     // while 2-3 GiB below budget held `WRAPS.write()` over ~90k wraps and cost
     // 60-70 ms/frame on the Metal submit thread plus constant residency commits.
-    let under_pressure = if let Some(s) = settings {
-        set.refused != 0
-            || (s.budget != 0 && set.allocated.saturating_add(768 << 20) >= s.budget)
-            || (s.max_allocs != 0 && set.members.saturating_add(256) >= s.max_allocs)
-    } else {
-        false
-    };
+    let under_pressure = settings.is_some_and(|s| {
+        super::budget::pressure(s, set.refused, set.allocated, set.members)
+    });
+    // The span retirement is the one piece of that maintenance a Mac with room
+    // to spare never reaches, and the one whose bytes are kept for the run
+    // (`VICTORY_METAL_TRIM_SPANS_ALWAYS`). The rest of it stays behind the
+    // pressure: `evict_idle` over every wrap is what costs the 60-70 ms.
+    let retire_always = settings.is_some_and(|_| super::budget::trim_spans_always());
     if !under_pressure {
-        log_memory_breakdown();
-        static RELAXED_SWEEPS: AtomicU64 = AtomicU64::new(0);
-        if RELAXED_SWEEPS.fetch_add(1, Ordering::Relaxed) % 10 == 9
-            && let Some(s) = settings
-        {
-            super::pages::age(frame, s.idle);
+        if retire_always {
+            retire_spans(frame, settings);
         }
+        log_memory_breakdown();
+        relax(frame, settings);
         return;
     }
     if let Some(settings) = settings {
@@ -2684,18 +2683,7 @@ fn sweep(frame: u64, m: &super::Metal) {
                 "metal residency: wraps nothing named or used left the GPU's reach"
             );
         }
-        static TRIM_SPANS: OnceLock<bool> = OnceLock::new();
-        static TRIM_ROOT_SPANS: OnceLock<bool> = OnceLock::new();
-        let trim_nonresident = *TRIM_SPANS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRIM_IDLE_SPANS"));
-        let trim_roots = *TRIM_ROOT_SPANS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRIM_IDLE_ROOT_SPANS"));
-        if trim_nonresident || trim_roots {
-            let (retired, bytes, roots) = trace_reap(frame, "idle span retirement", || {
-                trim_idle_spans(frame, idle, trim_nonresident, trim_roots)
-            });
-            if retired != 0 {
-                tracing::info!(retired, mib = bytes >> 20, roots, "metal retired cold span buffers");
-            }
-        }
+        retire_spans(frame, Some(settings));
         log_memory_breakdown();
     }
     let mut candidates = super::budget::candidates(&|h| pinned.contains(&h));
@@ -2776,13 +2764,59 @@ fn sweep(frame: u64, m: &super::Metal) {
     }
 }
 
+/// The ageing a sweep does whether or not the device is under pressure: every
+/// tenth one drops the page windows nothing has named for `idle` frames.
+fn relax(frame: u64, settings: Option<super::budget::Settings>) {
+    static RELAXED_SWEEPS: AtomicU64 = AtomicU64::new(0);
+    if RELAXED_SWEEPS.fetch_add(1, Ordering::Relaxed) % 10 == 9
+        && let Some(s) = settings
+    {
+        super::pages::age(frame, s.idle);
+    }
+}
+
+/// Retires the cached span buffers nothing has reached for `idle` frames,
+/// under `VICTORY_METAL_TRIM_IDLE_SPANS` (a span over a run of wraps),
+/// `VICTORY_METAL_TRIM_IDLE_ROOT_SPANS` (a root view's own pair) and
+/// `VICTORY_METAL_TRIM_RESIDENT_SPANS` (one still in the residency set).
+///
+/// A sweep runs it both under pressure and, with
+/// `VICTORY_METAL_TRIM_SPANS_ALWAYS`, without: on a Mac whose budget the
+/// title's commits do not reach, the retirement is the only maintenance whose
+/// bytes are kept for the run, and the rest of the maintenance costs far more
+/// than it is worth there.
+fn retire_spans(frame: u64, settings: Option<super::budget::Settings>) {
+    static TRIM_SPANS: OnceLock<bool> = OnceLock::new();
+    static TRIM_ROOT_SPANS: OnceLock<bool> = OnceLock::new();
+    let trim_nonresident = *TRIM_SPANS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRIM_IDLE_SPANS"));
+    let trim_roots = *TRIM_ROOT_SPANS.get_or_init(|| crate::switch::on("VICTORY_METAL_TRIM_IDLE_ROOT_SPANS"));
+    let resident = super::budget::trim_resident_spans();
+    if !(trim_nonresident || trim_roots || resident) {
+        return;
+    }
+    let Some(s) = settings else { return };
+    let idle = s.idle.max(super::budget::MIN_AGE);
+    let (retired, bytes, roots) = trace_reap(frame, "idle span retirement", || {
+        trim_idle_spans(frame, idle, trim_nonresident, trim_roots, resident)
+    });
+    if retired != 0 {
+        tracing::info!(retired, mib = bytes >> 20, roots, "metal retired cold span buffers");
+    }
+}
+
 /// Retires cached Metal buffers once the GPU has no user left. A root-only
 /// span owns a separate pair, never the underlying address-table pages.
-fn trim_idle_spans(frame: u64, idle: u64, trim_nonresident: bool, trim_roots: bool) -> (usize, u64, usize) {
+fn trim_idle_spans(
+    frame: u64,
+    idle: u64,
+    trim_nonresident: bool,
+    trim_roots: bool,
+    allow_resident: bool,
+) -> (usize, u64, usize) {
     let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
     let _wraps = WRAPS.write().unwrap_or_else(|e| e.into_inner());
     let nonresident = if trim_nonresident { super::budget::nonresident_spans() } else { Default::default() };
-    if !trim_roots && nonresident.is_empty() {
+    if !trim_roots && nonresident.is_empty() && !allow_resident {
         return (0, 0, 0);
     }
     let mut pinned: std::collections::HashSet<super::Handle> = {
@@ -2796,11 +2830,16 @@ fn trim_idle_spans(frame: u64, idle: u64, trim_nonresident: bool, trim_roots: bo
         .filter_map(|(&key, w)| {
             let last = w.last_frame.load(Ordering::Relaxed);
             let root = trim_roots && w.id.is_some() && w.root_only.load(Ordering::Relaxed);
+            // A span out of the residency set is free to go; one still in it
+            // is another buffer over pages its own wraps name, so releasing it
+            // takes nothing out of a page table (`VICTORY_METAL_TRIM_RESIDENT_SPANS`).
+            let out_of_set = w.id.is_none() && nonresident.contains(&w.handle);
+            let resident = w.id.is_none() && !out_of_set && allow_resident;
             (w.owned
-                && (root || (w.id.is_none() && nonresident.contains(&w.handle)))
+                && (root || (trim_nonresident && (out_of_set || resident)))
                 && !pinned.contains(&w.handle)
                 && frame.saturating_sub(last) >= idle)
-                .then_some((last, key, root))
+                .then_some((last, key, root, resident))
         })
         .collect();
     candidates.sort_unstable();
@@ -2808,12 +2847,12 @@ fn trim_idle_spans(frame: u64, idle: u64, trim_nonresident: bool, trim_roots: bo
     let mut bytes = 0;
     let mut roots = 0;
     let mut ids = Vec::new();
-    for (_, key, root) in candidates {
+    for (_, key, root, resident) in candidates {
         if retired >= EVICTS_PER_SWEEP || bytes >= EVICT_BYTES_PER_SWEEP {
             break;
         }
         let w = &spans[&key];
-        if (!root && super::pages::any_covered(key.0 as u64, key.1 as u64))
+        if (!root && !resident && super::pages::any_covered(key.0 as u64, key.1 as u64))
             || crate::descriptor::metal::wrap_in_use(w.wrap_id)
         {
             continue;
@@ -3444,11 +3483,11 @@ mod tests {
         m.resident(prior.handle, false);
         super::super::budget::taken(&[prior.handle]);
         let frame = crate::frame::current().saturating_add(90);
-        trim_idle_spans(frame, 64, true, false);
+        trim_idle_spans(frame, 64, true, false, false);
         assert!(SPANS.read().unwrap().contains_key(&(base, LEN)), "a recorded span stays cached");
         drop(pins);
 
-        trim_idle_spans(frame, 64, true, false);
+        trim_idle_spans(frame, 64, true, false, false);
         assert!(!SPANS.read().unwrap().contains_key(&(base, LEN)), "the cold span was retired");
         let revived = translate(base as u64, LEN as u64).expect("new span over the same pages");
         assert_ne!(revived.wrap_id, prior.wrap_id);
@@ -3527,10 +3566,10 @@ mod tests {
         assert!(SPANS.read().unwrap()[&(base, LEN)].root_only.load(Ordering::Relaxed));
 
         let frame = crate::frame::current().saturating_add(90);
-        trim_idle_spans(frame, 64, false, true);
+        trim_idle_spans(frame, 64, false, true, false);
         assert!(SPANS.read().unwrap().contains_key(&(base, LEN)), "the recorded root pair is still pinned");
         drop(pins);
-        trim_idle_spans(frame, 64, false, true);
+        trim_idle_spans(frame, 64, false, true, false);
         assert!(!SPANS.read().unwrap().contains_key(&(base, LEN)));
         assert!(!super::super::pages::unmap_pair(id), "the old root pair was cleared");
         assert!(super::super::pages::named_at(base as u64));
@@ -3549,7 +3588,7 @@ mod tests {
 
         let direct = translate((base + PAGE - 4) as u64, 8).expect("a buffer view can reuse the root span");
         assert_eq!(direct.wrap_id, revived.wrap_id);
-        trim_idle_spans(frame, 64, false, true);
+        trim_idle_spans(frame, 64, false, true, false);
         assert!(SPANS.read().unwrap().contains_key(&(base, LEN)), "a general byte-range lookup prevents early retirement");
         super::super::pages::buffer_released(base as u64, LEN as u64);
         unwrap(base, LEN);
@@ -3594,7 +3633,7 @@ mod tests {
         let frame = crate::frame::current().saturating_add(90);
         drop(pins);
         let before = move_epoch();
-        let (retired, _, roots) = trim_idle_spans(frame, 64, false, true);
+        let (retired, _, roots) = trim_idle_spans(frame, 64, false, true, false);
         assert!(retired >= 1 && roots >= 1, "the idle root-only span was retired");
         assert!(!SPANS.read().unwrap().contains_key(&(base, LEN)));
         // A recording's root-view cache hands back the place it stored without

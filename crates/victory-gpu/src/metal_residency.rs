@@ -172,6 +172,16 @@ const SMALL_MAC_IDLE: u64 = 100;
 /// the title goes to swap.
 pub(crate) const HEADROOM: u64 = 512 << 20;
 
+/// The budget's margin at which a sweep must run its maintenance: the device
+/// is then three quarters of a GiB from the budget, which the title's next
+/// minutes of commits would spend.
+pub(crate) const PRESSURE_HEADROOM: u64 = 768 << 20;
+
+/// The allocation cap's margin at which a sweep must run its maintenance: a
+/// frame adds a few hundred allocations, so the set stays that far ahead of
+/// the cap rather than at it.
+pub(crate) const PRESSURE_ALLOCS: u64 = 256;
+
 static SETTINGS: OnceLock<Option<Settings>> = OnceLock::new();
 /// Whether the Mac is a small one: what the switches left unset default to.
 static SMALL: OnceLock<bool> = OnceLock::new();
@@ -180,6 +190,20 @@ static WORKING_SET: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn settings() -> Option<Settings> {
     SETTINGS.get().copied().flatten()
+}
+
+/// Whether the device is near enough its room that a sweep must run its
+/// maintenance: an add the set refused, the budget within
+/// [`PRESSURE_HEADROOM`], or the set within [`PRESSURE_ALLOCS`] of its cap. A
+/// setting of 0 is no cap and never fires.
+///
+/// The maintenance costs 60-70 ms a frame while it runs (it holds `WRAPS.write()`
+/// over every wrap), so it waits for one of these. What that leaves unreached
+/// is the span retirement, which [`trim_spans_always`] takes out of the gate.
+pub(crate) fn pressure(settings: Settings, refused: u64, allocated: u64, members: u64) -> bool {
+    refused != 0
+        || (settings.budget != 0 && allocated.saturating_add(PRESSURE_HEADROOM) >= settings.budget)
+        || (settings.max_allocs != 0 && members.saturating_add(PRESSURE_ALLOCS) >= settings.max_allocs)
 }
 
 /// The device's working set in bytes, as the bridge reported it (0: unknown).
@@ -302,6 +326,40 @@ pub(crate) fn texture_evict() -> bool {
             );
         }
         on
+    })
+}
+
+/// Whether idle span buffers are retired even when the device is under no
+/// pressure (`VICTORY_METAL_TRIM_SPANS_ALWAYS`, off by default).
+///
+/// A cached view that crosses two buffers is its own Metal buffer
+/// (`super::memory::span`), and [`pressure`] is the only thing that lets a
+/// sweep retire one. On a Mac whose working set the title's commits never
+/// reach, the sweep runs nothing but its page ageing and the span set is kept
+/// for the run: one 9 minute run ended on 1,199 spans and their root-view kin
+/// at 2,245 MiB with the device at 8,969 MiB of a 17,674 MiB budget, and every
+/// byte of it is resident memory on a unified-memory Mac.
+pub(crate) fn trim_spans_always() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_METAL_TRIM_SPANS_ALWAYS").ok().as_deref() {
+        Some(value) => value.trim() != "0",
+        None => false,
+    })
+}
+
+/// Whether a span buffer still in the GPU's residency set may be retired
+/// (`VICTORY_METAL_TRIM_RESIDENT_SPANS`, off by default).
+///
+/// Without it a span that is not a root view has to have left the set first
+/// ([`nonresident_spans`]), and only the pressure branch's [`choose`] takes
+/// one out, so a span the sweep could retire is one the sweep must first have
+/// had a reason to take out. Retiring a resident span releases one handle,
+/// which takes it out of the set itself.
+pub(crate) fn trim_resident_spans() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_METAL_TRIM_RESIDENT_SPANS").ok().as_deref() {
+        Some(value) => value.trim() != "0",
+        None => false,
     })
 }
 
@@ -649,6 +707,26 @@ mod tests {
         // The wraps alone in the set do not answer for the device: under the
         // device's budget, nothing of the title's memory leaves.
         assert!(choose(100, ss, 12_404 << 20, 20_000, &[c(1, 512 << 20, 10)]).is_empty());
+    }
+
+    #[test]
+    fn the_sweep_runs_near_the_budget_the_cap_or_a_refusal_and_not_before() {
+        let small = Settings { budget: 17_674 << 20, idle: SMALL_MAC_IDLE, max_allocs: MAX_ALLOCS };
+        let allocated = 8_969_u64 << 20;
+        assert!(!pressure(small, 0, allocated, 3_000), "half the budget and a thousand allocations under the cap");
+        // The budget's own margin: 768 MiB, no more.
+        let edge = (17_674 - 768) << 20;
+        assert!(pressure(small, 0, edge, 3_000), "within the budget's margin");
+        assert!(!pressure(small, 0, edge - (1 << 20), 3_000), "a MiB further off");
+        // The cap's: 256 allocations, no more.
+        let edge = MAX_ALLOCS - PRESSURE_ALLOCS;
+        assert!(pressure(small, 0, allocated, edge), "within the cap's margin");
+        assert!(!pressure(small, 0, allocated, edge - 1), "one allocation further off");
+        // A refusal needs no margin: the GPU asked for something it did not get.
+        assert!(pressure(small, 1, 0, 0));
+        // A setting of 0 is no cap, and no cap never fires.
+        let uncapped = Settings { budget: 0, idle: SMALL_MAC_IDLE, max_allocs: 0 };
+        assert!(!pressure(uncapped, 0, u64::MAX >> 1, u64::MAX >> 1));
     }
 
     #[test]

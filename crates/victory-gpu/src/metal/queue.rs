@@ -607,10 +607,14 @@ impl Segment {
 }
 
 /// Runs what may run, queueing ready batches to the async Metal submit worker.
-fn pump(s: &mut State) {
+/// `at` is the caller, counted: which of the frame's pieces an `execute`, a
+/// `Signal`, a fence `Wait`, a ready run or a paid completion gave is the
+/// question a frame's command-buffer count is answered by ([`Cuts`]).
+fn pump(s: &mut State, at: Cut) {
     if super::metal().is_none() {
         return;
     }
+    note(at as usize);
     // Every caller is marked, not only `execute()`: a `Signal`, a fence `Wait`
     // and the submit worker's own pump take the queue's state too, and a stall
     // in one of those has to name where it waits (stall_watch).
@@ -751,7 +755,10 @@ fn pump(s: &mut State) {
     // Bottom-of-pipe writes come only from finished serials: test again
     // after paying them.
     let mut finished = |_: &[crate::hold::ValueWait], _: &[&Arc<Segment>]| false;
-    held.pump(&mut World {
+    // What the pump did, for the frame's command-buffer census (`Cut`): the
+    // pieces it gave and what it left held, which is what a frame's `cbs` is
+    // made of.
+    let done = held.pump(&mut World {
         read: &read,
         fence: &fence,
         run: &mut run,
@@ -766,6 +773,20 @@ fn pump(s: &mut State) {
             run: &mut run_joined,
         }),
     });
+    for (cut, count) in [
+        (Cut::Pieces, done.pieces),
+        (Cut::Segments, done.segments),
+        (Cut::Splits, done.splits),
+        (Cut::Crossed, done.crossed),
+        (Cut::Met, done.met_by_piece),
+        (Cut::Unknown, done.unknown),
+        (Cut::BlockedMemory, done.blocked_memory),
+        (Cut::BlockedFence, done.blocked_fence),
+    ] {
+        if count > 0 {
+            CUT[cut as usize].fetch_add(u64::from(count), Ordering::Relaxed);
+        }
+    }
 }
 
 /// Adds `o` to what `serial` owes (after what it owes already).
@@ -823,7 +844,7 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     }
     {
         let _at = stall_watch::enter(Site::Pump);
-        pump(&mut s);
+        pump(&mut s, Cut::Execute);
     }
     let t4 = std::time::Instant::now();
     COMPLETE_NS.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
@@ -862,6 +883,113 @@ pub(super) fn buffer_counts(clear: bool) -> (u64, u64) {
         }
     };
     (count(&BUFFERS), count(&BUFFER_SEGMENTS))
+}
+
+/// What cut a frame's work into pieces, and so into command buffers: the pump
+/// that gave them, why it left a head behind, and what the submit worker did
+/// with what was queued behind them.
+///
+/// A piece becomes one `SubmitJob::Batch` and one command buffer (the worker's
+/// merge aside), so these are the reasons a frame has `cbs` buffers, counted
+/// rather than inferred from the second-order counts the bridge already keeps
+/// (`segs_per_buffer` says a buffer holds 4 segments; not why).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cut {
+    /// `execute()` gave a piece: an `ExecuteCommandLists` ended with work it
+    /// could run.
+    Execute,
+    /// A title `Signal` pumped: work held behind it became runnable, or the
+    /// signal itself was the only thing to do.
+    Signal,
+    /// A queue fence `Wait` pumped.
+    Wait,
+    /// `run_ready()` pumped (a present, a fence read).
+    Ready,
+    /// A paid completion pumped: a serial the GPU finished let held work run.
+    Pay,
+    /// The completion thread's idle re-check: a title store may have met a
+    /// held head's wait.
+    Store,
+    /// Pieces given to the worker, and the segments in them.
+    Pieces,
+    Segments,
+    /// Pieces the pump gave early because the next head could not join them.
+    Splits,
+    /// Segments that joined a piece of another queue's.
+    Crossed,
+    /// Waits a piece's own bottom-of-pipe writes met (so the head joined it
+    /// behind a barrier instead of waiting for the GPU).
+    Met,
+    /// Waits whose comparison is not known, taken as holding.
+    Unknown,
+    /// Heads left for a later pump because a wait they read does not hold in
+    /// memory yet (the GPU writes it): a CPU round trip through the GPU.
+    BlockedMemory,
+    /// Heads left because a fence `Wait` is not there yet.
+    BlockedFence,
+    /// Fence `Signal`s queued to the worker.
+    Signals,
+    /// Batches the worker merged into the buffer it was about to commit
+    /// (`VICTORY_METAL_EARLY_COMMIT` and the 56k-word cap aside).
+    Merges,
+    /// `VICTORY_METAL_COALESCE_US`: batches the worker waited for and merged.
+    Coalesced,
+}
+
+/// The most [`Cut`], for the counters below.
+const CUTS: usize = Cut::Coalesced as usize + 1;
+
+/// [`Cut`] counters since the last frame summary, cleared when read.
+static CUT: [AtomicU64; CUTS] = [const { AtomicU64::new(0) }; CUTS];
+
+/// Counts one [`Cut`].
+fn note(cut: usize) {
+    CUT[cut].fetch_add(1, Ordering::Relaxed);
+}
+
+/// [`Cut`] counts since the last call, cleared when `clear`.
+fn cut_counts(clear: bool) -> [u64; CUTS] {
+    std::array::from_fn(|i| {
+        if clear {
+            CUT[i].swap(0, Ordering::Relaxed)
+        } else {
+            CUT[i].load(Ordering::Relaxed)
+        }
+    })
+}
+
+/// Prints the window's [`Cut`] counts per frame, `frames` of them: what a
+/// frame's command buffers are made of. Nothing unless a piece was given.
+pub(super) fn report_cuts(frame: u64, frames: f64) {
+    let c = cut_counts(true);
+    let at = |cut: Cut| c[cut as usize] as f64 / frames;
+    if c[Cut::Pieces as usize] == 0 {
+        return;
+    }
+    tracing::info!(
+        frame,
+        give = format_args!(
+            "exec={:.1} sig={:.1} wait={:.1} ready={:.1} pay={:.1} store={:.1}",
+            at(Cut::Execute),
+            at(Cut::Signal),
+            at(Cut::Wait),
+            at(Cut::Ready),
+            at(Cut::Pay),
+            at(Cut::Store)
+        ),
+        pieces = format_args!("{:.1}", at(Cut::Pieces)),
+        segs = format_args!("{:.1}", at(Cut::Segments)),
+        splits = format_args!("{:.1}", at(Cut::Splits)),
+        crossed = format_args!("{:.1}", at(Cut::Crossed)),
+        met = format_args!("{:.1}", at(Cut::Met)),
+        unknown = format_args!("{:.1}", at(Cut::Unknown)),
+        blocked_memory = format_args!("{:.1}", at(Cut::BlockedMemory)),
+        blocked_fence = format_args!("{:.1}", at(Cut::BlockedFence)),
+        signals = format_args!("{:.1}", at(Cut::Signals)),
+        merges = format_args!("{:.1}", at(Cut::Merges)),
+        coalesced = format_args!("{:.1}", at(Cut::Coalesced)),
+        "metal cb cuts a frame: what gave each piece, and what it left held"
+    );
 }
 
 /// Upload, completion, heap sync, queue pump, encode and reap CPU time
@@ -1130,10 +1258,11 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
     complete();
     crate::fence::note_submitted(fence, value);
     let mut s = state();
+    note(Cut::Signals as usize);
     if s.held.holds_work(queue as usize) {
         crate::fence::keep(fence);
         s.held.push(queue as usize, Item::Signal(fence as usize, value));
-        pump(&mut s);
+        pump(&mut s, Cut::Signal);
     } else {
         let pending_id = record_pending(Vec::new(), vec![(fence as usize, value)]);
         enqueue_submit(SubmitJob::Signal { fence: fence as usize, value, pending_id });
@@ -1148,14 +1277,14 @@ pub(crate) fn wait(queue: This, fence: This, value: u64) {
     complete();
     let mut s = state();
     s.held.push(queue as usize, Item::FenceWait(fence as usize, value));
-    pump(&mut s);
+    pump(&mut s, Cut::Wait);
 }
 
 /// Runs what may run now (PresentX, a fence read).
 pub(crate) fn run_ready() {
     complete();
     let mut s = state();
-    pump(&mut s);
+    pump(&mut s, Cut::Ready);
 }
 
 /// Starts, once, the dedicated Metal submit worker and completion worker.
@@ -1245,6 +1374,7 @@ fn workers() {
                             owed.segments.extend(next_owed.segments);
                             owed.pins.extend_from(next_owed.pins);
                             owed.staging.extend(next_owed.staging);
+                            note(Cut::Merges as usize);
                             full = early.is_some_and(|early| {
                                 early.full(owed.segments.len(), crate::metal_early::estimate_us(words.len(), 0))
                             });
@@ -1281,7 +1411,7 @@ fn workers() {
                                 pay(owed);
                                 finish_payment(ordered);
                                 let mut s = state();
-                                pump(&mut s);
+                                pump(&mut s, Cut::Pay);
                             }
                             continue;
                         }
@@ -1477,7 +1607,7 @@ fn workers() {
                             let mut s = state();
                             if !s.held.is_empty() {
                                 // Held work whose waits a title store may meet.
-                                pump(&mut s);
+                                pump(&mut s, Cut::Store);
                             }
                             c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                         }
@@ -1487,7 +1617,7 @@ fn workers() {
                 m.wait(next, Duration::from_millis(100));
                 if complete() {
                     let mut s = state();
-                    pump(&mut s);
+                    pump(&mut s, Cut::Pay);
                 }
             }
         });

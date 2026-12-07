@@ -1172,6 +1172,11 @@ impl Metal {
             // is marked in (`VICTORY_PERF_STATS`): what `stall_watch` totals as
             // the marks drop, per site and per kind of thread.
             crate::stall_watch::report(frames);
+            // mac: what the window's command buffers were cut by — which pump
+            // gave each piece and what it left held (`queue::Cut`), the census
+            // the line above's `buffers=` and the bridge's `cbs=` are read
+            // against.
+            queue::report_cuts(frame, frames);
             // mac: the programs the window's `slots_stood_in_sampled_stuck`
             // is made of (`VICTORY_STANDIN_BY_PROGRAM`): a draw named a slot
             // holding a stand-in and its own make did not repair it, so this

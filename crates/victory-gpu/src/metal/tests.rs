@@ -17,6 +17,45 @@ fn bridge(test: &str) -> Option<&'static Metal> {
     m
 }
 
+/// `VICTORY_METAL_MERGE_CLEARS`: the clears a segment defers become one render
+/// pass, so one pass has to carry several colour attachments, each with its own
+/// layer, load/store actions and clear colour. This is the word layout that
+/// merge emits, and it needs no bridge.
+#[test]
+fn one_render_pass_carries_a_clear_per_colour_attachment() {
+    let clear = |texture: u64, slice: u16, colour: [f32; 4]| {
+        (stream::Attachment { texture, level: 0, slice, load: 1, store: 0 }, colour)
+    };
+    let colours = [[1.0, 0.0, 0.0, 1.0], [0.0, 2.0, 0.0, 1.0], [0.0, 0.0, 3.0, 0.5]];
+    let attachments: Vec<_> = colours
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| clear(100 + i as u64, i as u16, c))
+        .collect();
+    let mut s = Stream::default();
+    s.pass(&attachments, None, None, (1920, 1080), 1, 1);
+    s.end_pass();
+    let words = s.words();
+    const HEADER: usize = 1;
+    const PER_ATTACHMENT: usize = 5;
+    assert_eq!(words[0] & 0xffff, 5, "one Pass command, the clear-only kind");
+    assert_eq!((words[0] >> 16) as usize, HEADER + 52, "its 52 operands");
+    assert_eq!(words.len(), 1 + 52 + 1, "one Pass and one EndPass for three clears");
+    for (i, &colour) in colours.iter().enumerate() {
+        let a = &words[HEADER + PER_ATTACHMENT * i..][..PER_ATTACHMENT];
+        assert_eq!(a[0], 100 + i as u64, "attachment {i}'s own texture");
+        assert_eq!(a[1], i as u64, "its own slice");
+        assert_eq!(a[2], 1, "clear, and store: what the flush asked for");
+        let pair = |x: f32, y: f32| u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32;
+        assert_eq!(a[3], pair(colour[0], colour[1]), "attachment {i}'s own colour");
+        assert_eq!(a[4], pair(colour[2], colour[3]));
+    }
+    assert_eq!(words[1 + 52] & 0xffff, 6, "then the EndPass");
+    // The last attachment is not one of the clear's: the record stops there.
+    let fourth = HEADER + PER_ATTACHMENT * 3;
+    assert_eq!(words[fourth], 0, "a pass with three attachments names no fourth");
+}
+
 /// Committed memory of our own, 64 KiB aligned as title memory is.
 struct Memory {
     at: *mut u8,

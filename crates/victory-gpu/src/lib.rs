@@ -160,6 +160,10 @@ mod pass_stats;
 // recorded as fewer commands and barriers; plain std, so its tests run
 // everywhere.
 mod tiny_dispatch;
+// mac: `VICTORY_METAL_MERGE_CLEARS=1`, a segment's deferred render-target
+// clears going into one render pass instead of one each; plain std, so its
+// tests run everywhere.
+mod clear_merge;
 mod hold;
 #[cfg(windows)]
 mod host;

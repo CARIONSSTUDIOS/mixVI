@@ -4376,6 +4376,9 @@ static NTSTATUS submit(void *p)
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
         id<MTLRenderCommandEncoder> render = nil;
+        MTLRenderPassDescriptor *reused_pass = nil;
+        uint32_t prev_color_mask = 0;
+        int prev_has_depth = 0, prev_has_stencil = 0, prev_has_array = 0;
         id<MTLCounterSampleBuffer> pt_buf = pass_timing_enabled() ? pt_take() : nil;
         u64 *pt_ids = pt_buf ? calloc(PT_ENCODERS, sizeof(u64)) : NULL;
         u64 pt_n = 0;
@@ -4842,11 +4845,7 @@ static NTSTATUS submit(void *p)
                     }
                 }
                 END_COMPUTE
-                // Reuse one MTLRenderPassDescriptor across all render passes
-                // under submit_lock (saves ~150 ObjC allocations/frame).
-                static MTLRenderPassDescriptor *reused_pass = nil;
-                static uint32_t prev_color_mask = 0;
-                static int prev_has_depth = 0, prev_has_stencil = 0, prev_has_array = 0;
+                // Reuse one MTLRenderPassDescriptor across all render passes in this CB.
                 if (!reused_pass) reused_pass = [MTLRenderPassDescriptor new];
                 MTLRenderPassDescriptor *pass = reused_pass;
                 static const MTLLoadAction loads[3] = {MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare};

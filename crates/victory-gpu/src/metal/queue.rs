@@ -807,16 +807,19 @@ pub(crate) fn run_ready() {
 }
 
 /// Parallel command-buffer encode worker count (`VICTORY_METAL_ENCODE_WORKERS`,
-/// default 4; 0 or 1 encodes inline on the submit coordinator thread).
+/// default 1: inline on the submit thread with 56k-word batching; set 2..6 to
+/// opt into parallel encoding).
 fn encode_workers() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
         let n = std::env::var("VICTORY_METAL_ENCODE_WORKERS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(4)
+            .unwrap_or(1)
             .min(6);
-        tracing::info!(workers = n, "metal: parallel command-buffer encode workers (VICTORY_METAL_ENCODE_WORKERS)");
+        if n > 1 {
+            tracing::info!(workers = n, "metal: parallel command-buffer encode workers (VICTORY_METAL_ENCODE_WORKERS)");
+        }
         n
     })
 }

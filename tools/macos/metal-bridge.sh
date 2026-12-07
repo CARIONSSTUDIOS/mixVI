@@ -2282,6 +2282,13 @@ static NTSTATUS present(void *p)
                 [encoder setFragmentBytes:cover length:sizeof(cover) atIndex:0];
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 if (a->overlay && overlay_pipeline) {
+                    static int logged_ovl = 0;
+                    if (!logged_ovl) {
+                        id<MTLTexture> ov = OBJ(a->overlay);
+                        fprintf(stderr, "victory_metal: overlay active (%lux%lu fmt=%lu)\n",
+                                (unsigned long)ov.width, (unsigned long)ov.height, (unsigned long)ov.pixelFormat);
+                        logged_ovl = 1;
+                    }
                     [encoder setRenderPipelineState:overlay_pipeline];
                     [encoder setFragmentTexture:OBJ(a->overlay) atIndex:0];
                     [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -4475,8 +4482,6 @@ static NTSTATUS submit(void *p)
                                 sk++;
                             } else if (skind == K_DISPATCH && sl == 12) {
                                 // Barrier-free compute dispatch: safe to look past.
-                            } else if (skind == K_BARRIER && sl == 2 && (w[si + 1] & 0x13) == 0x12) {
-                                // Texture-only barrier cannot write an INDIRECT_ARGUMENT buffer.
                             } else {
                                 break;
                             }
@@ -4514,8 +4519,6 @@ static NTSTATUS submit(void *p)
                                     sk++;
                                 } else if (skind == K_DISPATCH && sl == 12) {
                                     // Barrier-free compute dispatch: keep scanning.
-                                } else if (skind == K_BARRIER && sl == 2 && (w[si + 1] & 0x13) == 0x12) {
-                                    // Texture-only barrier cannot write an INDIRECT_ARGUMENT buffer.
                                 } else {
                                     break;
                                 }

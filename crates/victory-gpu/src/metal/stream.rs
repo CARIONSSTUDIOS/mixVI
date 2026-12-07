@@ -265,14 +265,14 @@ impl Stream {
         let sc = if sc == 0 { 3 } else { sc };
         if self.last_barrier {
             // Merge scope into the immediately preceding scoped barrier if present.
-            if self.last_op >= 1 && self.words.len() == self.last_op + 1 {
-                let prev = self.words[self.last_op];
+            if self.words.len() == self.last_op + 2 {
+                let prev = self.words[self.last_op + 1];
                 if (prev & 0x10) != 0 {
-                    self.words[self.last_op] = prev | sc;
+                    self.words[self.last_op + 1] = prev | sc;
                     return;
                 }
             }
-            if self.last_op >= 1 && self.words.len() == self.last_op {
+            if self.words.len() == self.last_op + 1 {
                 return;
             }
         }

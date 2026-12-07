@@ -203,6 +203,9 @@ pub(crate) struct Segment {
     target_dumps: Vec<probe::TargetDump>,
     /// `VICTORY_TEXTURE_BACK` GPU->CPU texture copy-backs tiled into title memory on completion.
     pub(crate) texbacks: Vec<Arc<crate::texback::MetalBack>>,
+    /// mac (`VICTORY_VISHAIR_PROBE`): the hair's visibility output, downloaded
+    /// once a window and counted on completion (never written back).
+    pub(crate) snapshots: Vec<Arc<crate::texback::Snapshot>>,
     /// Title memory ranges written directly on the GPU (`copy_memory`, `t2b`),
     /// notified to `crate::watch` once the segment finishes.
     gpu_writes: Vec<(usize, usize)>,
@@ -782,6 +785,21 @@ impl Recording {
                 || self
                     .depth
                     .is_some_and(|d| crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == handle)))
+    }
+
+    /// mac (`VICTORY_VISHAIR_PROBE`): the hair's visibility output `t`,
+    /// downloaded once a window into a shared buffer and counted when the GPU
+    /// has run the copy. Nothing is written back: a target's memory holds no
+    /// layout the title reads (`texback`), and this only says what the pass
+    /// left in the texture.
+    fn snapshot_out(&mut self, t: &Arc<MetalTexture>) {
+        if !crate::vishair::want_snapshot() {
+            return;
+        }
+        if let Some(snapshot) = crate::texback::record_snapshot(&mut self.current.stream, t) {
+            self.current.keep.push(t.clone());
+            self.current.snapshots.push(snapshot);
+        }
     }
 
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
@@ -2641,6 +2659,10 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         // seeded shows what was there instead of what this frame drew.
         if let Some(t) = r.vis_out.take() {
             crate::vishair::clear_out(&mut r.current.stream, &t);
+            // mac (`VICTORY_VISHAIR_PROBE`): once a window, copy what the pass
+            // left in it into a shared buffer and count it when the GPU has run
+            // the copy - what no run has been able to say about `u10` itself.
+            r.snapshot_out(&t);
         }
         // mac (`VICTORY_VISHAIR_FIX`): the hair's visibility pass runs between two
         // compute boundaries, so the 64-bit atomics it makes into its output are
@@ -3132,9 +3154,11 @@ impl Recording {
                 self.probe_material_resolve_io(dump, true);
             }
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
-            // mac (`VICTORY_VISHAIR_CLEAR`): as the direct dispatch above.
+            // mac (`VICTORY_VISHAIR_CLEAR`, `VICTORY_VISHAIR_PROBE`): as the
+            // direct dispatch above.
             if let Some(t) = self.vis_out.take() {
                 crate::vishair::clear_out(&mut self.current.stream, &t);
+                self.snapshot_out(&t);
             }
             // mac (`VICTORY_VISHAIR_FIX`): as the direct dispatch above, for the
             // hair's visibility pass issued from a record table.

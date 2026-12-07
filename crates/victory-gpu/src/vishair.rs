@@ -375,6 +375,41 @@ pub(crate) fn clear_out(
     true
 }
 
+/// Whether the probe still wants this window's snapshot of the output: one a
+/// window, taken by the pass's first dispatch after a window's line has run.
+static WANT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// mac (`VICTORY_VISHAIR_PROBE`): whether to download the pass's output now.
+pub(crate) fn want_snapshot() -> bool {
+    on() && WANT.swap(false, Ordering::Relaxed)
+}
+
+/// The last snapshot of the output, as [`note_snapshot`] left it: texels not
+/// zero, texels, and the mean of the high dword, and the frame it was taken in.
+static SNAPSHOT: Mutex<Option<(u64, u64, u64, u64)>> = Mutex::new(None);
+
+/// mac (`VICTORY_VISHAIR_PROBE`): what the GPU left in the pass's output
+/// texture, read back into host memory once a window after a dispatch of the
+/// pass.
+pub(crate) fn note_snapshot(nonzero: u64, texels: u64, mean_high: u64) {
+    if !on() {
+        return;
+    }
+    *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((nonzero, texels, mean_high, crate::frame::current()));
+}
+
+/// The window's view of the last snapshot: `nonzero/texels texels, mean high
+/// dword N, in frame F`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn snapshot_line() -> String {
+    let taken = *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+    taken.map_or_else(
+        || "-".to_string(),
+        |(nonzero, texels, mean, frame)| format!("{nonzero}/{texels} texels not zero, mean high {mean}, frame {frame}"),
+    )
+}
+
 /// `name:count, ...` for the counts that are not zero: the shape a window's
 /// line prints, so a quiet window is `-` and a busy one names its kinds.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -468,6 +503,10 @@ pub(crate) fn report(frame: u64) {
         before
     };
     let sample = sample_out().unwrap_or_else(|| "-".to_string());
+    let snapshot = snapshot_line();
+    if on() {
+        WANT.store(true, Ordering::Relaxed);
+    }
     tracing::info!(
         frame,
         taken = locks.taken,
@@ -481,10 +520,11 @@ pub(crate) fn report(frame: u64) {
         writes_over_u10 = over_out,
         u10_memory = memory,
         u10_title_bytes = sample,
+        u10_snapshot = snapshot,
         "hair locks held taken in the bitmap buffer, lanes that gave up waiting for one in the \
          window, passes the fix isolated, what the title asked to be cleared and whether the port \
-         did it, writes into title memory a render target's span covers, and the bytes the pass's \
-         output memory holds"
+         did it, writes into title memory a render target's span covers, the bytes the pass's \
+         output memory holds, and what the GPU left in its texture"
     );
 }
 

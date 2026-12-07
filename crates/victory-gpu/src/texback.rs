@@ -783,6 +783,110 @@ impl Drop for MetalBack {
     }
 }
 
+/// A pooled shared read-back buffer of `alloc_bytes` (a 64 KiB multiple, so
+/// `make_buffer` suballocates from `buf_heaps` with zero residency churn):
+/// `(handle, its persistent CPU mapping)`.
+#[cfg(windows)]
+fn pooled_buffer(alloc_bytes: usize) -> Option<(crate::metal::Handle, usize)> {
+    let mut free = METAL_FREE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = free.iter().position(|&(cap, _, _)| cap == alloc_bytes) {
+        let (_, h, c) = free.swap_remove(i);
+        return Some((h, c));
+    }
+    drop(free);
+    let m = crate::metal::metal()?;
+    let b = m.new_buffer(alloc_bytes)?;
+    Some((b.handle, b.cpu))
+}
+
+/// mac (`VICTORY_VISHAIR_PROBE`): a private texture's level 0 copied into a
+/// shared read-back buffer, to be counted once the GPU has run the copy.
+/// Nothing is written back: this is a probe's look at what a pass left in a
+/// texture the port never reads on the CPU.
+#[cfg(windows)]
+pub(crate) struct Snapshot {
+    buffer: crate::metal::Handle,
+    data: usize,
+    alloc_bytes: usize,
+    /// The texels copied: `pitch` bytes a row, 8 bytes (two dwords) a texel.
+    width: u32,
+    height: u32,
+    pitch: u64,
+}
+
+// SAFETY: `data` points into Metal shared buffer `buffer`, kept alive until Drop.
+#[cfg(windows)]
+unsafe impl Send for Snapshot {}
+// SAFETY: as for `Send`: the buffer is kept alive until Drop.
+#[cfg(windows)]
+unsafe impl Sync for Snapshot {}
+
+#[cfg(windows)]
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let mut free = METAL_FREE.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < 32 {
+            free.push((self.alloc_bytes, self.buffer, self.data));
+        } else {
+            drop(free);
+            crate::metal::memory::bury(self.buffer);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Snapshot {
+    /// The texels that are not zero and the mean of the high dword, read from
+    /// the buffer the GPU copied into: `(nonzero, texels, mean high)`.
+    pub(crate) fn count(&self) -> (u64, u64, u64) {
+        let texels = u64::from(self.width) * u64::from(self.height);
+        if texels == 0 {
+            return (0, 0, 0);
+        }
+        // SAFETY: the buffer's persistent mapping, `alloc_bytes` long, which the
+        // segment that recorded the copy has finished; the rows read are the
+        // texture's own, inside it.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(self.data as *const u8, self.alloc_bytes)
+        };
+        let (mut nonzero, mut high) = (0u64, 0u64);
+        for y in 0..self.height {
+            let row = (y as u64 * self.pitch) as usize;
+            for x in 0..self.width {
+                let at = row + x as usize * 8;
+                let Some(word) = bytes.get(at..at + 8) else { return (nonzero, texels, high / texels.max(1)) };
+                let low = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                let hi = u32::from_le_bytes([word[4], word[5], word[6], word[7]]);
+                if low != 0 || hi != 0 {
+                    nonzero += 1;
+                }
+                high = high.saturating_add(u64::from(hi));
+            }
+        }
+        (nonzero, texels, high / texels)
+    }
+}
+
+/// mac (`VICTORY_VISHAIR_PROBE`): records the download of `t`'s level 0 into a
+/// shared read-back buffer, for [`Snapshot::count`] once the GPU has run it.
+/// Only the output texture's format is handled (`RG32_UINT`, 8 bytes a texel).
+#[cfg(windows)]
+pub(crate) fn record_snapshot(
+    stream: &mut crate::metal::Stream,
+    t: &crate::metal::texture::MetalTexture,
+) -> Option<Arc<Snapshot>> {
+    if t.format != crate::metal::format::mtl::RG32_UINT || t.width == 0 || t.height == 0 {
+        return None;
+    }
+    let pitch = (u64::from(t.width) * 8).next_multiple_of(256);
+    let bytes = usize::try_from(pitch.checked_mul(u64::from(t.height))?).ok()?;
+    let alloc_bytes = bytes.next_multiple_of(65536);
+    let (buffer, data) = pooled_buffer(alloc_bytes)?;
+    let image = pitch * u64::from(t.height);
+    stream.download(t.handle, 0, 0, [0, 0, 0], [t.width, t.height, 1], buffer, 0, pitch, image);
+    Some(Arc::new(Snapshot { buffer, data, alloc_bytes, width: t.width, height: t.height, pitch }))
+}
+
 /// Records Metal blit downloads for every subresource of `target` into a shared
 /// read-back buffer; lands into tiled title memory once the GPU finishes.
 #[cfg(windows)]
@@ -794,7 +898,6 @@ pub(crate) fn record_metal(
         count(STALE, 1);
         return None;
     }
-    let m = crate::metal::metal()?;
     let t = target.texture;
     let mips = t.mips.max(1);
     let slices = if t.kind == crate::metal::texture::kind::THREE { 1 } else { t.depth_or_layers.max(1) };
@@ -830,19 +933,8 @@ pub(crate) fn record_metal(
         }
     }
     let bytes = usize::try_from(total).ok().filter(|&b| b > 0)?;
-    // 64 KiB multiple so `make_buffer` suballocates from `buf_heaps` with zero residency churn.
     let alloc_bytes = bytes.next_multiple_of(65536);
-    let (buf_handle, buf_cpu) = {
-        let mut free = METAL_FREE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = free.iter().position(|&(cap, _, _)| cap == alloc_bytes) {
-            let (_, h, c) = free.swap_remove(i);
-            (h, c)
-        } else {
-            drop(free);
-            let b = m.new_buffer(alloc_bytes)?;
-            (b.handle, b.cpu)
-        }
-    };
+    let (buf_handle, buf_cpu) = pooled_buffer(alloc_bytes)?;
     for slice in 0..slices {
         for mip in 0..mips {
             let s = subs[(slice * mips + mip) as usize];

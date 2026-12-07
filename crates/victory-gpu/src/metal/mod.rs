@@ -961,6 +961,10 @@ impl Metal {
             // without a different rule (`unaligned`, `format`, `block`,
             // `refused`).
             let uav_view_refusals = crate::uav_standin::refusals();
+            // mac: and the slots a heap woke because the memory their view
+            // needed has arrived (`VICTORY_METAL_STANDIN_FIX`), which is the
+            // wake that replaces a retry that asked nothing.
+            let standin_woken = crate::descriptor::metal::standin_woken_stats();
             let set = self.residency();
             let (shadows, shadows_bytes, shadow_blocks_bytes) = crate::descriptor::metal::shadow_stats();
             let device_budget = budget::settings().map_or(0, |s| s.budget);
@@ -1092,6 +1096,7 @@ impl Metal {
                 uav_view_refusals = ?uav_view_refusals,
                 make_failed_why = ?make_failed_why,
                 standin_retries = ?standin_retries,
+                standin_woken,
                 targets_forgotten,
                 device_mib = set.allocated >> 20,
                 device_budget_mib = device_budget >> 20,

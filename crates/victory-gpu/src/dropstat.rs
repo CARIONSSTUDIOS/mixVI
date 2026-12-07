@@ -12,6 +12,16 @@
 //! (`crate::metal::memory::counts`), which is what a draw lost this way
 //! saw.
 //!
+//! One class of missing mesh is not a drop at all, so no drop count sees it: a
+//! graphics draw whose vertex slot names title memory that no wrap holds is
+//! bound to `crate::metal::pages::zeros` and drawn anyway (`crate::list::metal`,
+//! `bind_draw_rects`), which reads every vertex at the origin. The draw is
+//! there, the geometry is one point, and the mesh is gone with nothing said.
+//! [`note_zero_vertex_buffer`] counts those and names the pipeline of the
+//! first few, under `VICTORY_DRAW_DROP_STATS=1` (off by default): c6-a and
+//! c6-b had nothing on the frame line to say what a diner shot was drawn
+//! without.
+//!
 //! Counting costs one atomic add per dropped draw and the naming one lock in
 //! [`SAMPLE`] drops, since a run may drop thousands a frame.
 //!
@@ -20,6 +30,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Why the list dropped a draw or dispatch.
@@ -88,6 +99,57 @@ pub(crate) fn note(why: Why, key: impl FnOnce() -> String) {
     }
 }
 
+/// Whether the draws a frame were over a vertex buffer of zeros is counted
+/// (`VICTORY_DRAW_DROP_STATS=1`, off by default): one branch on the binding of
+/// a vertex slot the title named, and nothing when the switch is off.
+pub(crate) fn zeros_on() -> bool {
+    #[cfg(test)]
+    if tests::DRAW_DROP_STATS_HERE.with(std::cell::Cell::get) {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = zeros_on_rule(std::env::var("VICTORY_DRAW_DROP_STATS").ok().as_deref());
+        if on {
+            tracing::info!(
+                "VICTORY_DRAW_DROP_STATS=1: a draw the list drew over a vertex buffer of zeros (no wrap held its title memory, so every vertex is the origin) is counted per frame and named by its pipeline"
+            );
+        }
+        on
+    })
+}
+
+/// `VICTORY_DRAW_DROP_STATS`'s rule: on only for `1`.
+fn zeros_on_rule(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
+/// Draws the list drew over a vertex buffer of zeros, since the last line.
+static ZEROED: AtomicU64 = AtomicU64::new(0);
+
+/// How many of those have been named already ([`NAMED`]).
+static ZEROED_NAMED: Mutex<u64> = Mutex::new(0);
+
+/// Counts a draw whose vertex buffer was zeros, and names the pipeline `key`
+/// gives for the first few, the same way a drop is named.
+pub(crate) fn note_zero_vertex_buffer(key: impl FnOnce() -> String) {
+    if !zeros_on() {
+        return;
+    }
+    let seen = ZEROED.fetch_add(1, Relaxed);
+    if seen >= u64::from(NAMED) && !seen.is_multiple_of(SAMPLE) {
+        return;
+    }
+    let mut named = ZEROED_NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    if *named < u64::from(NAMED) {
+        *named += 1;
+        tracing::info!(
+            pipeline = %key(),
+            "metal list: a draw drew over a vertex buffer of zeros"
+        );
+    }
+}
+
 /// The line's tail: the drops per frame by reason since the last one, and
 /// what `counts` gave as (chunks Metal refused to wrap, ranges reaching past
 /// their wrap, lookups outside every wrap) - all zero: empty.
@@ -98,8 +160,9 @@ pub(crate) fn report(frames: f64, counts: (u64, u64, u64)) -> String {
         .filter(|(_, n)| *n != 0.0)
         .collect();
     let dropped: f64 = per_frame.iter().map(|(_, n)| n).sum();
+    let zeroed = ZEROED.swap(0, Relaxed) as f64 / frames.max(1.0);
     let (refused, crossings, missings) = counts;
-    if per_frame.is_empty() && refused == 0 && crossings == 0 && missings == 0 {
+    if per_frame.is_empty() && zeroed == 0.0 && refused == 0 && crossings == 0 && missings == 0 {
         return String::new();
     }
     let mut line = String::new();
@@ -109,6 +172,11 @@ pub(crate) fn report(frames: f64, counts: (u64, u64, u64)) -> String {
             .map(|(why, n)| format!("{} {n:.0}", why.name()))
             .collect();
         line.push_str(&format!("; dropped {dropped:.0} draws and dispatches a frame: {}", whys.join(", ")));
+    }
+    if zeroed != 0.0 {
+        line.push_str(&format!(
+            "; drew {zeroed:.0} draws and dispatches a frame over a vertex buffer of zeros"
+        ));
     }
     if refused != 0 || crossings != 0 || missings != 0 {
         line.push_str(&format!(
@@ -127,6 +195,26 @@ mod tests {
     fn alone() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    thread_local! {
+        /// `VICTORY_DRAW_DROP_STATS` is on for this thread's counting ([`DrawDropStatsHere`]).
+        pub(crate) static DRAW_DROP_STATS_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(crate) struct DrawDropStatsHere;
+
+    impl DrawDropStatsHere {
+        pub(crate) fn new() -> Self {
+            DRAW_DROP_STATS_HERE.with(|on| on.set(true));
+            DrawDropStatsHere
+        }
+    }
+
+    impl Drop for DrawDropStatsHere {
+        fn drop(&mut self) {
+            DRAW_DROP_STATS_HERE.with(|on| on.set(false));
+        }
     }
 
     /// A report with nothing counted and nothing refused is no line at all.
@@ -183,5 +271,36 @@ mod tests {
         );
         let line = report(1.0, (0, 0, 0));
         assert!(line.contains(&format!("would not bind {}", SAMPLE * 4)), "{line}");
+    }
+
+    /// A draw over a vertex buffer of zeros is not a drop, and with the switch
+    /// off nothing is counted at all: the count costs a branch on a switch no
+    /// run that does not ask for it pays for.
+    #[test]
+    fn draws_over_zero_vertex_buffers_are_counted_only_under_the_switch() {
+        let _alone = alone();
+        assert!(!zeros_on(), "off by default");
+        let _ = report(1.0, (0, 0, 0));
+        note_zero_vertex_buffer(|| "1b6ed0fe".into());
+        assert_eq!(report(1.0, (0, 0, 0)), "", "the switch is off: nothing to say");
+        let _on = DrawDropStatsHere::new();
+        assert!(zeros_on());
+        note_zero_vertex_buffer(|| "1b6ed0fe".into());
+        note_zero_vertex_buffer(|| "ac93e21c".into());
+        note_zero_vertex_buffer(|| "39f0e9ae".into());
+        let line = report(3.0, (0, 0, 0));
+        assert!(line.contains("drew 1 draws and dispatches a frame over a vertex buffer of zeros"), "{line}");
+        assert!(!line.contains("dropped"), "not a drop: {line}");
+        assert_eq!(report(1.0, (0, 0, 0)), "", "the line took the count");
+    }
+
+    /// The switch is `1` and nothing else.
+    #[test]
+    fn the_switch_is_one_and_nothing_else() {
+        assert!(zeros_on_rule(Some("1")));
+        assert!(zeros_on_rule(Some(" 1 ")));
+        assert!(!zeros_on_rule(Some("0")));
+        assert!(!zeros_on_rule(Some("yes")));
+        assert!(!zeros_on_rule(None));
     }
 }

@@ -1050,12 +1050,13 @@ fn heap_sync_fast_rule(value: Option<&str>) -> bool {
 }
 
 /// Whether a slot whose copy could not be made because the title's texture has
-/// no memory yet is asked for again on a later frame, instead of settling on
-/// its 1x1 stand-in under its own record's key, where nothing asks again and
-/// the picture stays black for good (`StandIn::MakeFailed`). The asking is
-/// bounded per heap and per resource by `crate::standin_retry`: asking on every
-/// sync that covered the slot's page cost run iso4-a a third of its frames. Off
-/// unless `VICTORY_METAL_STANDIN_FIX=1`.
+/// no memory yet waits for that memory and is woken when it arrives, instead of
+/// settling on its 1x1 stand-in under its own record's key, where nothing asks
+/// again and the picture stays black for good (`StandIn::MakeFailed`). The
+/// waiting is bounded per heap and gated by the memory itself
+/// (`crate::standin_retry`): a slot is rebuilt only once a copy can be made, and
+/// marked-forgotten-every-sync cost run iso4-a a third of its frames. Off unless
+/// `VICTORY_METAL_STANDIN_FIX=1`.
 ///
 /// The larp handle path already treats "not made yet" as a refusal, for the
 /// same reason (`metal/texture.rs`: "Without it the slot stayed null for good
@@ -1066,7 +1067,7 @@ pub(crate) fn standin_fix() -> bool {
         let on = standin_fix_rule(std::env::var("VICTORY_METAL_STANDIN_FIX").ok().as_deref());
         if on {
             tracing::info!(
-                "VICTORY_METAL_STANDIN_FIX=1: a slot whose copy brought nothing for want of the title texture's memory is asked for again on a later frame (a bounded batch a frame, one ask per resource every VICTORY_METAL_STANDIN_RETRY_FRAMES frames), instead of settling on its 1x1 stand-in"
+                "VICTORY_METAL_STANDIN_FIX=1: a slot whose copy brought nothing for want of the title texture's memory waits for that memory and is woken, and made again, the frame it arrives (a bounded batch a frame, counted as standin_woken), instead of settling on its 1x1 stand-in"
             );
         }
         on
@@ -1077,13 +1078,14 @@ fn standin_fix_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
 }
 
-/// Whether a make that brought no copy leaves its slot to be asked for again:
-/// only where the copy failed for want of the title texture's memory, which
-/// may still arrive, and the fix is on. A record nothing can make a copy from
-/// never becomes makeable, so it keeps its stand-in without a retry of every
-/// sync that touches its page.
-pub(crate) fn retry_failed_make(fix_on: bool, title_has_memory: bool) -> bool {
-    fix_on && !title_has_memory
+/// Whether a make that brought no copy leaves its slot to be woken when the
+/// memory comes: only where the record names a title texture, whose memory may
+/// still be placed, and the fix is on. A record with no texture behind it (a
+/// null one) can never have a copy made — `make_failed_why`'s first number,
+/// `crate::descriptor::metal::note_make_failed` — so waiting for it would cost
+/// a slot rebuild a frame for good.
+pub(crate) fn retry_failed_make(fix_on: bool, names_texture: bool) -> bool {
+    fix_on && names_texture
 }
 
 /// Whether marked and snapshot copy-backs scan 8 bytes at a time, batch
@@ -2036,13 +2038,14 @@ pub(crate) mod tests {
         }
     }
 
-    /// A make that brought nothing is asked for again only for a texture whose
-    /// memory has not come yet: anything else was not a copy to wait for.
+    /// A make that brought nothing is waited for only where its record names a
+    /// texture whose memory has not come yet: a null record never becomes
+    /// makeable, and a copy can only arrive for the other kind.
     #[test]
-    fn a_failed_make_is_retried_only_for_a_texture_still_to_come() {
-        assert!(retry_failed_make(true, false), "no memory yet, fix on: ask again");
-        assert!(!retry_failed_make(false, false), "fix off: settle on the stand-in");
-        assert!(!retry_failed_make(true, true), "the memory is there: a retry asks the same again");
+    fn a_failed_make_waits_only_where_a_texture_is_named() {
+        assert!(!retry_failed_make(true, false), "a null record: nothing can ever be made");
+        assert!(!retry_failed_make(false, true), "fix off: settle on the stand-in");
+        assert!(retry_failed_make(true, true), "a named texture whose memory has not come: wait for it");
     }
 
     thread_local! {

@@ -114,6 +114,10 @@ mod mask_count;
 mod render_size;
 // mac: `VICTORY_EXPOSURE_REALTIME`; plain std, so its tests run everywhere.
 mod exposure_rate;
+// mac: `VICTORY_METAL_HISTOGRAM_SYNC`'s chain of exposure producers; plain
+// std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod exposure_chain;
 // from Hydra 68ab1499: `VICTORY_GPU_RO_SKIP`; plain std, so its tests run
 // everywhere.
 mod gpu_ro;

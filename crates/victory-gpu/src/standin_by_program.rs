@@ -29,17 +29,84 @@
 //! The hash is a program's own (the title's hex name for it), so a program the
 //! port already names (`crate::list::metal_probe`) reads against this line.
 //! The rules are plain std, so their tests run everywhere.
+//!
+//! What counts as a slot a draw reads is the title's own converter's answer,
+//! not the host's guess: each stage's translated program carries the
+//! descriptor ranges it reads ([`victory_shader::UsedResource`], one entry per
+//! range, with the register of the first descriptor and its table word), and
+//! [`read_of`] says which descriptor of a bound heap that is. A program that
+//! takes its descriptors out of the heap itself (bindless) names no
+//! descriptor at all: what it reads cannot be counted against a slot, so it
+//! is counted apart (`unbounded` on the line).
+//!
+//! `VICTORY_STANDIN_DUMP=<hash>[,<hash>]` prints, for the first draws of a
+//! named program, every descriptor its stages read: the register, the table
+//! word, whether the slot stands in, and what the record is. One run then
+//! says whether the program's own inputs are the stand-ins it is blamed for.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use victory_shader::{ResourceType, RootType, UsedResource};
 
 /// Programs the tally keeps at once. Past it a program new to the tally is
 /// dropped, so that a scene in which every draw has its own program cannot
 /// grow the window line: the ones already counted are the ones nearest the top
 /// and a dropped one is still added to the line's `dropped`.
 pub(crate) const KEPT: usize = 24;
+
+/// Which descriptor a program's read names, as the title's converter listed
+/// them (`victory_shader::UsedResource`): what a stand-in can be counted
+/// against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Read {
+    /// A descriptor of the table bound at root `slot`, at table word `word`
+    /// (descriptor `word / 8` of the heap it lies in): the program reads it,
+    /// so a stand-in there is content a draw shows as missing.
+    Descriptor { slot: u8, word: u32 },
+    /// A descriptor of the heap bound at root `slot` whose index the program
+    /// works out as it runs (bindless, SM 6.6 dynamic resources): the host
+    /// cannot say which descriptor that is, or whether it stands in.
+    Unbounded { slot: u8 },
+    /// Not a descriptor of a table: a root constant, a root view, a sampler
+    /// (a sampler is not content, and samplers live in their own heap, whose
+    /// slots are not the view heap's).
+    NotADescriptor,
+}
+
+/// The descriptor `u` names, out of the program's read list.
+pub(crate) fn read_of(u: &UsedResource) -> Read {
+    match (u.kind, u.root) {
+        // A sampler's word is a slot of the sampler heap, not of the view
+        // heap the stand-in test reads.
+        (ResourceType::Sampler, _) => Read::NotADescriptor,
+        // A constant buffer at a table word included: the console reads its
+        // key/value buffers as data, and its stand-in reads as zeros.
+        (_, RootType::Table) => Read::Descriptor { slot: u.slot, word: u.table_offset_dwords },
+        (_, RootType::ResourceHeap | RootType::SamplerHeap) => Read::Unbounded { slot: u.slot },
+        _ => Read::NotADescriptor,
+    }
+}
+
+/// Heap reads a draw's stage named this window ([`Read::Unbounded`]): the
+/// descriptors no slot can be counted for, so the frame line says how much of
+/// its sampling the host cannot attribute at all.
+static UNBOUNDED: AtomicU64 = AtomicU64::new(0);
+
+/// `n` reads of the heap itself, from one stage of one draw, for the frame
+/// line's `unbounded` count. A no-op unless [`on`].
+pub(crate) fn note_unbounded(n: u64) {
+    if n > 0 && on() {
+        UNBOUNDED.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+fn take_unbounded() -> u64 {
+    UNBOUNDED.swap(0, Ordering::Relaxed)
+}
 
 /// Whether the tally is on (`VICTORY_STANDIN_BY_PROGRAM=1`).
 pub(crate) fn on() -> bool {
@@ -141,7 +208,7 @@ pub(crate) fn note_draw(program: &str) {
 /// The window's draws by program, largest first, for the frame line.
 pub(crate) fn draws_line(n: usize) -> ByProgram {
     let (top, dropped) = take_in(&DRAWS, n);
-    ByProgram(top, dropped)
+    ByProgram(top, dropped, 0)
 }
 
 fn note_in(slot: &'static Mutex<Option<Tally>>, enabled: bool, program: &str) {
@@ -162,12 +229,13 @@ fn take_in(slot: &'static Mutex<Option<Tally>>, n: usize) -> (Vec<(u64, u64)>, u
     }
 }
 
-/// [`take`] for the frame line: `program:draws` from the largest, or `-`.
-pub(crate) struct ByProgram(Vec<(u64, u64)>, u64);
+/// [`take`] for the frame line: `program:draws` from the largest, or `-`, and
+/// the window's `unbounded` heap reads when it counted any.
+pub(crate) struct ByProgram(Vec<(u64, u64)>, u64, u64);
 
 impl std::fmt::Debug for ByProgram {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.0.is_empty() && self.1 == 0 {
+        if self.0.is_empty() && self.1 == 0 && self.2 == 0 {
             return f.write_str("-");
         }
         for (i, (program, draws)) in self.0.iter().enumerate() {
@@ -182,6 +250,12 @@ impl std::fmt::Debug for ByProgram {
             }
             write!(f, "dropped:{}", self.1)?;
         }
+        if self.2 > 0 {
+            if !self.0.is_empty() || self.1 > 0 {
+                f.write_str(" ")?;
+            }
+            write!(f, "unbounded:{}", self.2)?;
+        }
         Ok(())
     }
 }
@@ -189,7 +263,156 @@ impl std::fmt::Debug for ByProgram {
 /// The window's tally for the frame line, at most `n` programs.
 pub(crate) fn by_program_line(n: usize) -> ByProgram {
     let (top, dropped) = take(n);
-    ByProgram(top, dropped)
+    ByProgram(top, dropped, take_unbounded())
+}
+
+/// How many lines [`dump`] prints for one program in a run.
+pub(crate) const DUMP_LINES: usize = 20;
+
+/// The programs `VICTORY_STANDIN_DUMP` names, empty when it names none.
+fn dump_set() -> &'static [u64] {
+    static SET: OnceLock<Vec<u64>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let named = std::env::var("VICTORY_STANDIN_DUMP").unwrap_or_default();
+        let set: Vec<u64> = named
+            .split(',')
+            .filter_map(|h| u64::from_str_radix(h.trim(), 16).ok())
+            .collect();
+        if !set.is_empty() {
+            tracing::info!(
+                programs = ?set.iter().map(|p| format!("{p:016x}")).collect::<Vec<_>>(),
+                lines = DUMP_LINES,
+                "VICTORY_STANDIN_DUMP: the first draws of these programs print every descriptor of \
+                 the tables their stages read"
+            );
+        }
+        set
+    })
+}
+
+/// Whether the dump names the program the title calls `program`.
+pub(crate) fn dumping(program: &str) -> bool {
+    let set = dump_set();
+    !set.is_empty()
+        && u64::from_str_radix(program, 16).is_ok_and(|program| set.contains(&program))
+}
+
+/// How many lines each dump-named program has printed so far this run.
+static DUMPED: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
+
+/// One descriptor a program reads, as [`dump`] prints it.
+#[derive(Debug, Default)]
+pub(crate) struct DumpRead {
+    /// The register of the first descriptor read, with its space: `t13`,
+    /// `u5`, `b0`.
+    pub(crate) register: String,
+    /// The root parameter it comes from, the table word, and the descriptor's
+    /// index in the heap that word addresses.
+    pub(crate) slot: u8,
+    pub(crate) word: u32,
+    pub(crate) index: u32,
+    /// The kind of the view: `Srv`, `Uav`, `Cbv`.
+    pub(crate) kind: &'static str,
+    /// Whether the slot holds a stand-in, and whether the draw's own make
+    /// repairs it.
+    pub(crate) stand_in: bool,
+    pub(crate) repaired: bool,
+    /// What its record names and the size of its copy when there is one.
+    pub(crate) picture: String,
+}
+
+impl DumpRead {
+    /// The read `u` names, as the dump prints it: the draw bound the table at
+    /// `u.slot`, its word `u.table_offset_dwords` is descriptor `index` of the
+    /// heap that word addresses, and the slot holds a stand-in or not (and the
+    /// draw's own make repairs it or not).
+    pub(crate) fn of(u: &UsedResource, index: u32, stand_in: bool, repaired: bool, picture: String) -> Self {
+        Self {
+            register: format!("{}{}", register_space(u.kind), u.lower_bound),
+            slot: u.slot,
+            word: u.table_offset_dwords,
+            index,
+            kind: view_kind(u.kind),
+            stand_in,
+            repaired,
+            picture,
+        }
+    }
+}
+
+/// The register a read of `kind` is in: `t` for a shader resource, `u` for an
+/// unordered one, `b` for a constant buffer.
+fn register_space(kind: ResourceType) -> char {
+    match kind {
+        ResourceType::Srv => 't',
+        ResourceType::Uav => 'u',
+        ResourceType::Cbv => 'b',
+        _ => '?',
+    }
+}
+
+/// The view's kind, as the dump names it.
+fn view_kind(kind: ResourceType) -> &'static str {
+    match kind {
+        ResourceType::Srv => "Srv",
+        ResourceType::Uav => "Uav",
+        ResourceType::Cbv => "Cbv",
+        ResourceType::Sampler => "Sampler",
+        ResourceType::Other(_) => "Other",
+    }
+}
+
+impl std::fmt::Display for DumpRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} s{} w{} i{} {} standin={} repaired={} {}",
+            self.register,
+            self.slot,
+            self.word,
+            self.index,
+            self.kind,
+            if self.stand_in { "yes" } else { "no" },
+            if self.repaired { "yes" } else { "no" },
+            self.picture,
+        )
+    }
+}
+
+/// The reads of one stage of one draw, as `[a; b]`.
+fn reads_line(reads: &[DumpRead]) -> String {
+    let mut out = String::from("[");
+    for (i, read) in reads.iter().enumerate() {
+        if i > 0 {
+            out.push_str("; ");
+        }
+        out.push_str(&read.to_string());
+    }
+    out.push(']');
+    out
+}
+
+/// Prints one stage's reads of a dump-named program's draw, until the
+/// program's [`DUMP_LINES`] are spent: the first draws of a run are what says
+/// whether a program's own inputs are the stand-ins it is blamed for.
+pub(crate) fn dump(program: &str, stage: &str, shader: &str, reads: &[DumpRead]) {
+    if reads.is_empty() {
+        return;
+    }
+    let Ok(key) = u64::from_str_radix(program, 16) else { return };
+    let mut dumped = DUMPED.lock().unwrap_or_else(|e| e.into_inner());
+    let at = match dumped.iter().position(|(p, _)| *p == key) {
+        Some(at) => at,
+        None => {
+            dumped.push((key, 0));
+            dumped.len() - 1
+        }
+    };
+    if dumped[at].1 >= DUMP_LINES {
+        return;
+    }
+    dumped[at].1 += 1;
+    tracing::info!(program, stage, shader, reads = %reads_line(reads), "metal stand-in dump");
 }
 
 #[cfg(test)]
@@ -270,12 +493,146 @@ mod tests {
 
     #[test]
     fn the_line_names_the_programs_or_says_none() {
-        assert_eq!(format!("{:?}", ByProgram(Vec::new(), 0)), "-");
+        assert_eq!(format!("{:?}", ByProgram(Vec::new(), 0, 0)), "-");
         assert_eq!(
-            format!("{:?}", ByProgram(vec![(0xa, 3), (0xb, 1)], 0)),
+            format!("{:?}", ByProgram(vec![(0xa, 3), (0xb, 1)], 0, 0)),
             "000000000000000a:3 000000000000000b:1"
         );
-        assert_eq!(format!("{:?}", ByProgram(vec![(0xa, 3)], 7)), "000000000000000a:3 dropped:7");
-        assert_eq!(format!("{:?}", ByProgram(Vec::new(), 7)), "dropped:7");
+        assert_eq!(
+            format!("{:?}", ByProgram(vec![(0xa, 3)], 7, 0)),
+            "000000000000000a:3 dropped:7"
+        );
+        assert_eq!(format!("{:?}", ByProgram(Vec::new(), 7, 0)), "dropped:7");
+    }
+
+    /// A read as the converter lists it: kind, root, table word, register.
+    fn used(kind: ResourceType, root: RootType, word: u32, register: u32) -> UsedResource {
+        UsedResource {
+            kind,
+            root,
+            table_offset_dwords: word,
+            lower_bound: register,
+            stride: 0,
+            dwords: 8,
+            user_data: 8,
+            slot: 0,
+        }
+    }
+
+    #[test]
+    fn a_read_of_a_table_names_the_descriptor_its_word_addresses() {
+        // t71 of the hair's pixel program: table word 168, descriptor 21.
+        let read = used(ResourceType::Srv, RootType::Table, 168, 71);
+        assert_eq!(read_of(&read), Read::Descriptor { slot: 0, word: 168 });
+        // A root constant is not a descriptor a table holds.
+        assert_eq!(
+            read_of(&used(ResourceType::Cbv, RootType::Constants, 0, 500)),
+            Read::NotADescriptor
+        );
+        // Nor is a root view, which no table mirrors.
+        assert_eq!(
+            read_of(&used(ResourceType::Srv, RootType::Descriptor, 0, 4)),
+            Read::NotADescriptor
+        );
+    }
+
+    #[test]
+    fn a_sampler_is_not_counted_even_at_a_table_word() {
+        // Samplers live in their own heap: the view heap's slot at this word
+        // is another program's texture, so a stand-in there is not this
+        // program's read.
+        assert_eq!(
+            read_of(&used(ResourceType::Sampler, RootType::Table, 8, 3)),
+            Read::NotADescriptor
+        );
+        assert_eq!(
+            read_of(&used(ResourceType::Sampler, RootType::ImmediateSampler, 0, 0)),
+            Read::NotADescriptor
+        );
+    }
+
+    #[test]
+    fn a_heap_read_is_unbounded_not_a_descriptor() {
+        // Bindless: the program picks the descriptor as it runs.
+        assert_eq!(
+            read_of(&used(ResourceType::Srv, RootType::ResourceHeap, 0, 0)),
+            Read::Unbounded { slot: 0 }
+        );
+        assert_eq!(
+            read_of(&used(ResourceType::Sampler, RootType::SamplerHeap, 0, 0)),
+            Read::NotADescriptor,
+            "a sampler heap read is not content"
+        );
+    }
+
+    #[test]
+    fn the_line_says_how_much_of_the_sampling_cannot_be_attributed() {
+        assert_eq!(format!("{:?}", ByProgram(vec![(0xa, 3)], 0, 12)), "000000000000000a:3 unbounded:12");
+        assert_eq!(format!("{:?}", ByProgram(Vec::new(), 0, 12)), "unbounded:12");
+        assert_eq!(
+            format!("{:?}", ByProgram(vec![(0xa, 3)], 7, 12)),
+            "000000000000000a:3 dropped:7 unbounded:12"
+        );
+    }
+
+    #[test]
+    fn a_dump_names_the_register_the_word_the_index_and_what_stands_there() {
+        let reads = [
+            DumpRead {
+                register: "t13".into(),
+                slot: 0,
+                word: 104,
+                index: 13,
+                kind: "Srv",
+                stand_in: true,
+                repaired: false,
+                picture: "2048B".into(),
+            },
+            DumpRead {
+                register: "t71".into(),
+                slot: 0,
+                word: 168,
+                index: 21,
+                kind: "Srv",
+                stand_in: false,
+                repaired: false,
+                picture: "96x96 m7 f70".into(),
+            },
+        ];
+        assert_eq!(
+            reads_line(&reads),
+            "[t13 s0 w104 i13 Srv standin=yes repaired=no 2048B; \
+             t71 s0 w168 i21 Srv standin=no repaired=no 96x96 m7 f70]"
+        );
+    }
+
+    #[test]
+    fn a_dump_of_no_reads_prints_nothing() {
+        assert_eq!(reads_line(&[]), "[]");
+        // And the budget is untouched by it, so a program's first draw still
+        // prints.
+        dump("00000000000000d1", "pixel", "00000000000000d1", &[]);
+        assert_eq!(printed(0xd1), 0);
+    }
+
+    /// How many lines program `program` has printed.
+    fn printed(program: u64) -> usize {
+        DUMPED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(p, _)| *p == program)
+            .map_or(0, |&(_, n)| n)
+    }
+
+    #[test]
+    fn a_program_prints_its_lines_and_no_more_and_each_program_has_its_own() {
+        let one = [DumpRead { register: "t0".into(), ..DumpRead::default() }];
+        for _ in 0..DUMP_LINES + 3 {
+            dump("00000000000000d2", "pixel", "00000000000000d2", &one);
+        }
+        assert_eq!(printed(0xd2), DUMP_LINES, "a run's lines for one program");
+        dump("00000000000000d3", "vertex", "00000000000000d3", &one);
+        assert_eq!(printed(0xd3), 1, "another program still prints");
     }
 }

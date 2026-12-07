@@ -1188,11 +1188,37 @@ impl Recording {
         let mut dirty_stack = [(0u32, 0u64); 32];
         let mut dirty_len = 0usize;
         let mut dirty_heap: Vec<(u32, u64)> = Vec::new();
-        for u in translated.used.iter().filter(|u| u.root == RootType::Table) {
+        // mac: the draw's pixel program (or this stage's when it has none),
+        // which is the program the frame line names and the dump names
+        // (`VICTORY_STANDIN_DUMP`).
+        let named = p
+            .stages
+            .iter()
+            .rev()
+            .find(|(_, v)| *v == Visibility::Pixel)
+            .map_or(shader, |(s, _)| s);
+        let dumping = crate::standin_by_program::dumping(&named.hash);
+        let mut dump_reads: Vec<crate::standin_by_program::DumpRead> = Vec::new();
+        // mac: the descriptors this stage reads, as the title's converter
+        // listed them (`crate::standin_by_program::read_of`): only a slot one
+        // of those names can be counted as a stand-in a draw shows. What the
+        // program takes out of the heap itself has its index worked out as it
+        // runs, so no descriptor can be named for it: it is counted apart
+        // (`unbounded` on the line) instead of against a slot.
+        let mut unbounded = 0u64;
+        for u in translated.used.iter() {
+            let (slot, word) = match crate::standin_by_program::read_of(u) {
+                crate::standin_by_program::Read::Descriptor { slot, word } => (slot, word),
+                crate::standin_by_program::Read::Unbounded { .. } => {
+                    unbounded += 1;
+                    continue;
+                }
+                crate::standin_by_program::Read::NotADescriptor => continue,
+            };
             let resolved = match last_slot {
-                Some((s, handle, start, end, step, twin)) if s == u.slot => Some((handle, start, end, step, twin)),
+                Some((s, handle, start, end, step, twin)) if s == slot => Some((handle, start, end, step, twin)),
                 _ => {
-                    let found = self.roots[roots_i].get(usize::from(u.slot)).and_then(|r| {
+                    let found = self.roots[roots_i].get(usize::from(slot)).and_then(|r| {
                         let Root::Table(handle) = *r else { return None };
                         for span in self.heap_spans.into_iter().flatten() {
                             if handle >= span.0 && handle < span.1 {
@@ -1202,15 +1228,27 @@ impl Recording {
                         None
                     });
                     if let Some((h, st, en, sp, tw)) = found {
-                        last_slot = Some((u.slot, h, st, en, sp, tw));
+                        last_slot = Some((slot, h, st, en, sp, tw));
                     }
                     found
                 }
             };
             if let Some((handle, start, end, step, twin)) = resolved {
-                let at = handle + u64::from(u.table_offset_dwords) * 4;
+                let at = handle + u64::from(word) * 4;
                 if at >= start && at < end {
                     let index = ((at - start) / step) as u32;
+                    // mac: one read of this stage of this draw, for a program
+                    // the dump names: whether the slot stands in is what says
+                    // whether the program's own input is missing.
+                    if dumping {
+                        dump_reads.push(crate::standin_by_program::DumpRead::of(
+                            u,
+                            index,
+                            twin.stands_in(index),
+                            twin.needs_mirror(index, at),
+                            read_picture(twin, index, at),
+                        ));
+                    }
                     // mac: this draw names this slot, so a stand-in in it is
                     // content missing on screen, not a heap entry no draw
                     // reads (`slots_stood_in_sampled`); whether the make the
@@ -1225,16 +1263,9 @@ impl Recording {
                             crate::descriptor::metal::note_sampled_after_make();
                             // Which programs that count is made of, so one
                             // run can name what it is missing
-                            // (`VICTORY_STANDIN_BY_PROGRAM`). The pixel
-                            // program where the pipeline has one: it is what
-                            // samples a material's textures, and one per draw
-                            // rather than one per stage.
-                            let named = p
-                                .stages
-                                .iter()
-                                .rev()
-                                .find(|(_, v)| *v == Visibility::Pixel)
-                                .map_or(shader, |(s, _)| s);
+                            // (`VICTORY_STANDIN_BY_PROGRAM`), by the draw's
+                            // pixel program: one per draw rather than one per
+                            // stage.
                             crate::standin_by_program::note(&named.hash);
                         }
                     }
@@ -1339,6 +1370,14 @@ impl Recording {
         }
         if !compute && *visibility == Visibility::Pixel && t.heap {
             self.prepare_material_textures(&shader.hash);
+        }
+        // mac: what this stage of the draw reads of the heap itself, which no
+        // slot can be counted for (`VICTORY_STANDIN_BY_PROGRAM`'s
+        // `unbounded`), and the read dump for a program
+        // `VICTORY_STANDIN_DUMP` names.
+        crate::standin_by_program::note_unbounded(unbounded);
+        if dumping {
+            crate::standin_by_program::dump(&named.hash, shader.stage, &shader.hash, &dump_reads);
         }
         if compute {
             self.histogram_sync(&shader.hash);
@@ -4112,6 +4151,45 @@ fn table_reach() -> u32 {
     *REACH.get_or_init(|| {
         std::env::var("VICTORY_METAL_TABLE_REACH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16)
     })
+}
+
+/// What a read's record names and the size of its copy, for the dump
+/// (`VICTORY_STANDIN_DUMP`): the slot's copy where one is made, else the
+/// title's own description of what the record names, else what kind of a
+/// record it is. Nothing is made here: a dump never changes what a run does.
+fn read_picture(twin: &crate::descriptor::metal::MetalHeap, index: u32, at: u64) -> String {
+    let shown = |t: &MetalTexture| format!("{}x{} m{} f{}", t.width, t.height, t.mips, t.format);
+    if let Some(t) = twin.tex_at(index) {
+        return shown(&t);
+    }
+    let Some(view) = crate::descriptor::view(at) else { return "no record".into() };
+    match &*view {
+        // A texture the title placed in memory itself: the description it
+        // wrote, which is what any copy of it would be made from.
+        crate::descriptor::View::Placed(_, resource, _) => {
+            // SAFETY: the words are a resource description, as the title wrote
+            // them (`crate::resource::texture_desc`).
+            let d = unsafe {
+                resource.as_ptr().cast::<crate::resource::ResourceDesc>().read_unaligned()
+            };
+            if d.dimension == 1 {
+                format!("placed buffer {}B", d.width)
+            } else {
+                format!("placed {}x{} m{} f{}", d.width, d.height, d.mip_levels, d.format)
+            }
+        }
+        crate::descriptor::View::Shader(resource, _) => {
+            let resource = *resource as This;
+            if crate::resource::texture_memory(resource).is_none() {
+                return "buffer".into();
+            }
+            crate::metal::texture::cached_as(resource, 0)
+                .map_or_else(|| "texture no copy".to_string(), |t| shown(&t))
+        }
+        crate::descriptor::View::Unordered(..) => "uav".into(),
+        crate::descriptor::View::Constant(_, size) => format!("cbv {size}B"),
+        _ => "sampler".into(),
+    }
 }
 
 #[cfg(test)]

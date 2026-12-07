@@ -224,13 +224,19 @@ impl At {
         }
     }
     /// [`At::read`] of level entry `entry` (from `extra` bytes into it) into
-    /// `handle`'s open change at `offset` of its range, `size` bytes; when
-    /// `wants` is false (the layer answered the change from a texture on the
-    /// card, `layer::wants_reads`) no read is made, and that is counted.
+    /// `handle`'s open change at `offset` of its range, `size` bytes, where the
+    /// level set the read is for starts at `first`; when `wants` is false (the
+    /// layer answered the change from a texture on the card,
+    /// `layer::wants_reads`) no read is made, and that is counted. A read with
+    /// no destination is not made either (`reads_unrouted`): the title would
+    /// stream it to address 0 and the levels would land nowhere.
     #[allow(clippy::too_many_arguments)]
-    fn read_for(&self, handle: u64, wants: bool, texinfo: usize, entry: u32, extra: u32, offset: u32, size: u32) {
+    fn read_for(&self, handle: u64, wants: bool, texinfo: usize, entry: u32, extra: u32, offset: u32, size: u32, first: u32) {
         if wants {
-            self.read(texinfo, entry, extra, layer::read_into(handle, u64::from(offset), u64::from(size)), size);
+            match layer::read_into(handle, u64::from(offset), u64::from(size), first) {
+                Some(at) => self.read(texinfo, entry, extra, at, size),
+                None => layer::note_unrouted(),
+            }
         } else {
             layer::not_read(u64::from(size));
         }
@@ -660,6 +666,9 @@ extern "system" fn residency_update(job: u64) -> u64 {
                 let texinfo = entry.texinfo();
                 let class = t.class(texinfo);
                 let (cur, w, n) = (entry.cur(), entry.wanted(), class.n());
+                // mac: the demand this whole path is about, counted: the level
+                // set the job asks for starts above title level 0 or at it.
+                layer::note_ask(w != 0 && class.first(w) != 0, w == 0);
                 if cur >= w {
                     // 0x140122E98: a drop to a coarser whole set (or the
                     // same): one read of the set into a new whole range.
@@ -671,7 +680,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                         entry.set_memory(handle);
                         // 0x140122F1B (none for a set the layer has on
                         // the card)
-                        t.read_for(handle, layer::wants_reads(handle), texinfo, first, 0, 0, bytes);
+                        t.read_for(handle, layer::wants_reads(handle), texinfo, first, 0, 0, bytes, first);
                         layer::issued(handle);
                         t.slot(texinfo).set_requested(entry.wanted());
                     }
@@ -800,7 +809,7 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
         let first = class.first(entry.wanted());
         let bytes = u32::from(class.pages(first)) << 12;
         // 0x1443C4BD8
-        t.read_for(handle, layer::wants_reads(handle), texinfo, first, 0, 0, bytes);
+        t.read_for(handle, layer::wants_reads(handle), texinfo, first, 0, 0, bytes, first);
         layer::issued(handle);
         return;
     }
@@ -829,7 +838,7 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
         let bytes = u32::from(class.pages(last).wrapping_add(class.offset(last)).wrapping_sub(start)) << 12;
         if slices == 1 {
             // 0x1443C4A7F: the new levels in one read.
-            t.read_for(handle, wants, texinfo, next, 0, to, bytes);
+            t.read_for(handle, wants, texinfo, next, 0, to, bytes, class.first(w));
             layer::issued(handle);
             return;
         }
@@ -848,7 +857,7 @@ fn commit_levels(t: &At, texinfo: usize, entry: Entry) {
                 for slice in 0..u32::from(slices) {
                     let to = u32::from(class.offset(at)).wrapping_add(slice.wrapping_mul(u32::from(class.stride()))) << 12;
                     // 0x1443C4B41
-                    t.read_for(handle, wants, texinfo, at, from, to, part);
+                    t.read_for(handle, wants, texinfo, at, from, to, part, class.first(w));
                     from = from.wrapping_add(part);
                 }
             }

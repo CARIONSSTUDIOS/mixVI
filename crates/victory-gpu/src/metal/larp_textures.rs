@@ -124,9 +124,33 @@ pub(crate) fn set_levels(handle: u64, first: u32) -> bool {
     with(|s| s.mips.set_levels(handle, first).is_ok())
 }
 
-/// Where a read of `len` bytes of the range from `offset` lands.
-pub(crate) fn read_into(handle: u64, offset: u64, len: usize) -> Option<*mut u8> {
-    with(|s| s.mips.read_into(handle, offset, len).ok())
+/// Where a read of `len` bytes of the range from `offset` lands, for the
+/// level set the read is for from `first` on; None when there is none to read
+/// into (the change it belongs to completed) and `VICTORY_HAIR_FIX` is off,
+/// where the title's read would be given a null destination.
+pub(crate) fn read_into(handle: u64, offset: u64, len: usize, first: u32) -> Option<*mut u8> {
+    with(|s| s.mips.read_into_set(handle, offset, len, first).ok())
+}
+
+/// A level set the title's residency update asked for: `coarse` where it starts
+/// above title level 0 (`class.first(w) != 0`), `none` where it asks for no
+/// level at all. This is the demand the whole path is about: a set that starts
+/// above level 0 draws a hair card from an averaged level, and its alpha test
+/// discards every pixel of it.
+pub(crate) fn note_ask(coarse: bool, none: bool) {
+    if none {
+        ASKS_NONE.fetch_add(1, Ordering::Relaxed);
+    } else if coarse {
+        ASKS_COARSE.fetch_add(1, Ordering::Relaxed);
+    } else {
+        ASKS_FINE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Reads handed no destination: the title's read not made, which leaves the
+/// range on the level set it had.
+pub(crate) fn note_unrouted() {
+    UNROUTED.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The change being read is issued.
@@ -536,11 +560,27 @@ fn report(s: &State) {
     crate::larp_pager::line(frames);
     crate::larp_pager::sweep();
     let staging_mib: usize = s.handles.values().filter_map(|h| h.staging.as_ref().map(Vec::len)).sum::<usize>() >> 20;
+    // Handles whose texture holds none of title level 0: the sets a hair card
+    // is drawn from. A coarse ask that lands on one of these stays coarse until
+    // the title asks for a finer set, so this says whether the state is
+    // permanent or a moment (0 when the texture is fine).
+    let coarse_handles = s
+        .handles
+        .values()
+        .filter(|h| h.shown.as_ref().is_some_and(|t| t.first_mip() != 0 || t.loaded_from() != 0))
+        .count();
     tracing::info!(
         handles = s.handles.len(),
         loaded = s.loaded.len(),
         waiting = s.ready.len(),
         read_buffers = s.mips.open_buffers(),
+        reads_opened = crate::larp_mips::take_reads_opened(),
+        reads_unrouted = UNROUTED.swap(0, Ordering::Relaxed),
+        asks_fine = ASKS_FINE.swap(0, Ordering::Relaxed),
+        asks_coarse = ASKS_COARSE.swap(0, Ordering::Relaxed),
+        asks_none = ASKS_NONE.swap(0, Ordering::Relaxed),
+        coarse_handles,
+        hair_fix = u8::from(crate::larp_mips::fix()),
         textures_made = MADE.load(Ordering::Relaxed),
         remakes = REMAKES.load(Ordering::Relaxed),
         hand_outs = HAND_OUTS.load(Ordering::Relaxed),
@@ -552,6 +592,7 @@ fn report(s: &State) {
         chain_cap_kib = chain_cap().map_or(-1, |bytes| (bytes >> 10) as i64),
         staging_mib,
         views_shown = VIEWS_SHOWN.swap(0, Ordering::Relaxed),
+        views_coarse = VIEWS_COARSE.swap(0, Ordering::Relaxed),
         views_not_yet = VIEWS_NONE.swap(0, Ordering::Relaxed),
         views_unknown_handle = VIEWS_UNKNOWN.load(Ordering::Relaxed),
         views_other_format = VIEWS_FORMAT.load(Ordering::Relaxed),
@@ -640,6 +681,14 @@ static VIEWS_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static VIEWS_FORMAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static VIEWS_UNKNOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LOADED_ZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Views of a handle's texture that holds none of title level 0 yet.
+static VIEWS_COARSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Level sets the title's residency update asked for, by where they start.
+static ASKS_FINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ASKS_COARSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ASKS_NONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Reads handed no destination, so not made.
+static UNROUTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Diagnostics: a view of `handle` with description `desc` asked for its
 /// texture and got `shown`.
@@ -657,6 +706,12 @@ pub(crate) fn note_view(handle: u64, desc: &ResourceDesc, shown: Option<&MetalTe
         return;
     };
     VIEWS_SHOWN.fetch_add(1, Ordering::Relaxed);
+    // A texture that holds none of title level 0 yet: the view reads the finest
+    // level it does hold (`crate::larp_mips::view_levels`), so a card
+    // alpha-tested against it is drawn from the average of its coarse ones.
+    if t.first_mip() != 0 || t.loaded_from() != 0 {
+        VIEWS_COARSE.fetch_add(1, Ordering::Relaxed);
+    }
     if desc.format != t.console_format {
         let n = VIEWS_FORMAT.fetch_add(1, Ordering::Relaxed);
         if n < 16 {
@@ -699,7 +754,7 @@ mod tests {
         let range = Range { kind: crate::larp_mips::Kind::InPlace, desc: words, first: 0, size: size as u64, ..Range::default() };
         let handle = hand_out(range).expect("a handle");
         assert!(texture(handle).is_none(), "nothing shown before the change completes");
-        let at = read_into(handle, 0, size).expect("a read buffer");
+        let at = read_into(handle, 0, size, 0).expect("a read buffer");
         let tiled: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();
         // SAFETY: the read buffer's own `size` bytes, as a storage request writes them.
         unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at, size) };

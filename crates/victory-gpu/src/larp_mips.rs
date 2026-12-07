@@ -43,6 +43,28 @@ fn parts(value: u64) -> Option<(u32, u16)> {
     Some(((value & ((1 << INDEX_BITS) - 1)) as u32, (value >> INDEX_BITS) as u16))
 }
 
+/// Whether a read of a level set with no change open to read into opens one
+/// (`VICTORY_HAIR_FIX=1`, off by default).
+///
+/// A read the title makes after the change it belongs to has completed used to
+/// land nowhere: `read_for` handed the title a null destination, the change was
+/// never issued by those reads, and the range kept the coarser level set it
+/// had. The port asks nothing of the title with this: it opens the change the
+/// reads need, as its own `tex_mip_commit_levels_q` does for the branches that
+/// do open one.
+pub fn fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HAIR_FIX"))
+}
+
+/// Changes opened for reads that had none ([`Mips::read_into_set`]).
+static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Since the last call: the changes [`Mips::read_into_set`] opened for reads.
+pub fn take_reads_opened() -> u64 {
+    OPENED.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What a handle stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -206,6 +228,38 @@ impl Mips {
         r.next_change += 1;
         r.changes.push_back(Change { id, first, open: 0, issued: false });
         Ok(())
+    }
+
+    /// A buffer for a read of the range from `offset`, for the handle's last
+    /// change, where the level set the read is for starts at `first`: one is
+    /// opened for those levels when there is none open to read into (the
+    /// newest was `issued` already), under `VICTORY_HAIR_FIX=1` ([`fix`]).
+    ///
+    /// The title reads a whole range grown to a finer level set into the range
+    /// it already has (`tex_mip_commit_levels_q`, whole to whole) without
+    /// opening a change for it. Its hand-out's change is complete and popped
+    /// by then, so the read had no destination and landed nowhere: the range
+    /// kept showing its coarser level set, and a hair card alpha-tested
+    /// against it was drawn from an averaged level — bald where it stood
+    /// close (7 December, `views_coarse`).
+    pub fn read_into_set(&mut self, handle: u64, offset: u64, len: usize, first: u32) -> Result<*mut u8, Error> {
+        if fix() && self.open_for_reads(handle, first)? {
+            OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.read_into(handle, offset, len)
+    }
+
+    /// Opens a change of `handle` to the levels from `first` on unless the
+    /// newest one is still open to be read; whether it opened one.
+    fn open_for_reads(&mut self, handle: u64, first: u32) -> Result<bool, Error> {
+        let r = self.record(handle)?;
+        if r.changes.back().is_some_and(|c| !c.issued) {
+            return Ok(false);
+        }
+        let id = r.next_change;
+        r.next_change += 1;
+        r.changes.push_back(Change { id, first, open: 0, issued: false });
+        Ok(true)
     }
 
     /// A buffer of `len` zeroed bytes for a read of the range from `offset`,
@@ -588,6 +642,44 @@ mod tests {
         let b = m.hand_out(range(0));
         assert_ne!(a, b, "the slot's generation moved on");
         assert_eq!(m.set_levels(0x1234, 1), Err(Error::Unknown));
+    }
+
+    /// `VICTORY_HAIR_FIX=1`: a read made after the change it belongs to has
+    /// completed opens one and the level set refines. Without it the read has
+    /// no destination, lands nowhere, and the handle keeps its coarser set.
+    #[test]
+    fn a_read_after_its_change_completed_opens_the_change_that_refines_the_set() {
+        // SAFETY: set before the switch is read; no other test reads it.
+        unsafe { std::env::set_var("VICTORY_HAIR_FIX", "1") };
+        assert!(fix());
+        let mut m = Mips::default();
+        let h = m.hand_out(range(4));
+        // The hand-out's own change is open: the read goes into it, and
+        // nothing is opened over it.
+        let at = m.read_into_set(h, 0, 16, 4).expect("the hand-out's change") as usize;
+        assert_eq!(take_reads_opened(), 0, "nothing opened over an open change");
+        m.landed(at, 16, true);
+        m.issued(h).expect("issued");
+        assert_eq!(m.shown(h), Some(4));
+        // The range grown to the levels from 1 on: its change is complete, so
+        // the read opens the one it needs and those levels land.
+        let at = m.read_into_set(h, 0, 16, 1).expect("the growth's change") as usize;
+        assert_eq!(take_reads_opened(), 1);
+        m.landed(at, 16, true);
+        assert_eq!(m.issued(h).expect("issued"), vec![Event::Complete { handle: h, change: 1, first: 1 }]);
+        assert_eq!(m.shown(h), Some(1), "the finer set is the one it shows now");
+    }
+
+    /// The plain [`Mips::read_into`] has no destination once the newest change
+    /// is `issued`: what `read_for` handed the title before the switch, and
+    /// what left a range on its coarser level set for a whole run.
+    #[test]
+    fn a_read_with_no_change_open_lands_nowhere() {
+        let mut m = Mips::default();
+        let h = m.hand_out(range(4));
+        m.issued(h).expect("issued");
+        assert_eq!(m.read_into(h, 0, 16), Err(Error::NoChange));
+        assert_eq!(m.shown(h), Some(4), "the coarser set it was handed out for");
     }
 
     #[test]

@@ -50,11 +50,20 @@ pub fn wants_reads(handle: u64) -> bool {
 
 /// A read not made (counted by larp; nothing here).
 pub fn not_read(_len: u64) {}
+pub fn note_unrouted() {
+    port::note_unrouted();
+}
 
-/// Where a read of `len` bytes of the handle's range from `offset` lands;
-/// null when the handle has no open change.
-pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
-    port::read_into(handle, offset, len as usize).unwrap_or(std::ptr::null_mut())
+/// A level set the title's residency update asked for (`class.first(w)`).
+pub fn note_ask(coarse: bool, none: bool) {
+    port::note_ask(coarse, none);
+}
+
+/// Where a read of `len` bytes of the handle's range from `offset` lands, for
+/// the level set from `first` on; None when the handle has no change open to
+/// read into and `VICTORY_HAIR_FIX` is off.
+pub fn read_into(handle: u64, offset: u64, len: u64, first: u32) -> Option<*mut u8> {
+    port::read_into(handle, offset, len as usize, first)
 }
 
 /// The change being read is issued.

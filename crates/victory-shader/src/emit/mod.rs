@@ -297,6 +297,8 @@ mod halves_ballot_tests;
 #[cfg(test)]
 mod lane_pairs_tests;
 #[cfg(test)]
+mod paired_tests;
+#[cfg(test)]
 mod halves_local_tests;
 #[cfg(test)]
 mod halves_order_tests;
@@ -1176,6 +1178,13 @@ pub struct Options {
     /// [`VIEW_READS_VERIFY`], so the host can count reads it did not work
     /// out. The shader cache keys on it.
     pub read_marks_verify: bool,
+    /// Multi-wave64 compute shaders on a 32-lane host (`host_wave32`): run
+    /// each 64-lane console wave in one 32-thread host SIMD group, with each
+    /// host thread executing console lanes `n` and `n + 32` (`lower::paired`).
+    /// Makes cross-half ballots, lane reads, reductions and intra-wave LDS
+    /// exact with zero threadgroup barriers or shared-memory hand-overs.
+    /// The shader cache keys on it.
+    pub paired_waves: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1569,6 +1578,21 @@ pub fn code_table_loads() -> u32 {
     lower::take_code_table_loads()
 }
 
+/// What paired wave64 lowering ([`Options::paired_waves`]) did with a
+/// program ([`take_paired_waves`]), and what the module it made holds.
+pub use lower::Paired as PairedWaves;
+/// The decision [`PairedWaves`] carries.
+pub use lower::Waves as PairedWavesOutcome;
+
+/// What paired wave64 lowering did with the program this thread translated
+/// last, since the last call: `Some` where the switch applies to the program
+/// (the group's host threads, or why it was refused), `None` where it does not
+/// (another stage, a 32-lane console, one console wave in the group, or a
+/// program the halves already lowered exactly).
+pub fn take_paired_waves() -> Option<PairedWaves> {
+    lower::take_waves()
+}
+
 /// Wave64 compute programs of more than 32 threads that load a UAV (or run
 /// an atomic on one) after a UAV store with no group barrier between, which
 /// the console's lockstep orders and 32-lane host waves do not
@@ -1628,6 +1652,9 @@ fn emit_pruned(
             Err(e) => LANE_PAIRS_REFUSED.with(|w| *w.borrow_mut() = Some(e.to_string())),
         }
     }
+    // Paired wave64 (`Options::paired_waves`) reports what it did with this
+    // program (`take_paired_waves`), not the last one's.
+    lower::note_waves(None);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {
@@ -1845,6 +1872,10 @@ fn emit_form_with(
         }
         l => l?,
     };
+    // The module's own counts (`Lowered`) are for tests only, so the switch's
+    // report carries them there and not in a run's translation.
+    #[cfg(test)]
+    lower::note_module(l.barriers, l.group_barriers, l.shared);
     Ok(HostShader {
         stage: native.stage,
         dxil: l.dxil,

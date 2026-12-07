@@ -588,6 +588,14 @@ fn settings_key(build: &[u8; 32], options: victory_shader::emit::Options) -> [u8
     } else {
         key
     };
+    let key = if options.paired_waves {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"paired waves");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.metal_read_feedback {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -930,6 +938,9 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         no_write_marks: !crate::marks::write_marks(),
         host_read_marks: crate::marks::host_on(),
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
+        // mac (`VICTORY_PAIRED_WAVES`): console wave64 compute programs, each
+        // 64-lane wave in one 32-thread host SIMD group.
+        paired_waves: crate::mac_switches::paired_waves(),
     }
 }
 

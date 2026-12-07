@@ -3180,6 +3180,12 @@ enum {
     K_COPY_DEPTH_PLANE = 28, // same operands as K_COPY_TEXTURE
     K_PROBE_CLAMPED_MESH = 27, // output buffer, records to capture
 };
+// Header bit 32 on K_BARRIER (macbox-gdk 8dd23d1, their K_BARRIER_NO_IND): a
+// texture-only barrier, which cannot make an indirect command's argument
+// buffer visible, so the clamp look-ahead may batch across it while the
+// barrier itself still executes at its exact stream position. Set by
+// crates/victory-gpu/src/metal/stream.rs (`barrier_no_indirect`).
+static const u64 K_BARRIER_NO_IND = 1ull << 32;
 
 // The pipeline an encoder created at word `at` will first run. Read ahead
 // because a label set after encoding starts is merged into the old one, not
@@ -4374,6 +4380,10 @@ static NTSTATUS submit(void *p)
                                 // Barrier-free compute dispatch: safe to look past
                                 // (`VICTORY_BARRIER_NO_BATCH` ends the region here,
                                 // and the next indirect starts its own batch).
+                            } else if (skind == K_BARRIER && (sh & K_BARRIER_NO_IND) != 0) {
+                                // A texture-only barrier orders no buffer, so the
+                                // arguments the batch reads cannot have changed
+                                // across it.
                             } else {
                                 break;
                             }
@@ -4411,6 +4421,8 @@ static NTSTATUS submit(void *p)
                                     sk++;
                                 } else if (skind == K_DISPATCH && sl == 12 && !(bmode & BARRIER_FORCE_BATCH)) {
                                     // Barrier-free compute dispatch: keep scanning.
+                                } else if (skind == K_BARRIER && (sh & K_BARRIER_NO_IND) != 0) {
+                                    // Texture-only barrier: keep scanning.
                                 } else {
                                     break;
                                 }

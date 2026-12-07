@@ -3162,11 +3162,23 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 
 const PACKED_PRESKIN_SHADER: &str = "512416d975ace48b";
 
+/// Whether a barrier's resource is a texture and nothing else: a barrier that
+/// names textures only orders no buffer, so it cannot be what made an indirect
+/// command's argument buffer visible. A handle that is both, or neither, is
+/// not texture-only.
+fn is_texture_only(res: This) -> bool {
+    crate::metal::texture::texture(res).is_some() && crate::resource::buffer_bytes(res).is_none()
+}
+
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
     let mut touched: Vec<This> = Vec::new();
-    let mut global_barrier = count == 0 || barriers.is_null();
-    let mut need_barrier = global_barrier;
+    // Whether what the list names is textures only: such a barrier orders no
+    // buffer, so it cannot be the one that made an indirect command's argument
+    // buffer visible, and the clamp look-ahead may batch across it
+    // (`crate::encode_state::BarrierSides`, macbox-gdk `8dd23d1`).
+    let mut sides = crate::encode_state::BarrierSides::new(count, barriers.is_null());
+    let mut need_barrier = sides.is_global();
     if count > 0 && !barriers.is_null() {
         const BEGIN_ONLY: u32 = 1;
         const UAV: u32 = 0x8;
@@ -3186,9 +3198,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     continue;
                 }
                 need_barrier = true;
-                global_barrier |= b.first.is_null();
-                if !b.first.is_null() {
+                if b.first.is_null() {
+                    sides.global();
+                } else {
                     touched.push(b.first);
+                    sides.resource(is_texture_only(b.first));
                 }
                 continue;
             }
@@ -3203,9 +3217,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     crate::metal::texture::changed_hands_of(b.second as This);
                 }
                 if b.kind == 1 || b.first.is_null() {
-                    global_barrier = true;
+                    sides.global();
                 } else {
                     touched.push(b.first);
+                    sides.resource(is_texture_only(b.first));
                 }
                 continue;
             }
@@ -3219,10 +3234,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             }
             need_barrier = true;
             if b.first.is_null() {
-                global_barrier = true;
+                sides.global();
                 continue;
             }
             touched.push(b.first);
+            sides.resource(is_texture_only(b.first));
             let before_uav = before & UAV != 0;
             let after_uav = after & UAV != 0;
             if before_uav != after_uav
@@ -3245,13 +3261,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     );
                 }
                 syncs.push((t, to_depth));
-                global_barrier = true;
+                sides.global();
             }
         }
     }
     if !need_barrier && syncs.is_empty() {
         return 0;
     }
+    let global_barrier = sides.is_global();
+    let texture_only = sides.texture_only();
     with_state(this, |r| {
         if global_barrier {
             r.flush_pending_clears();
@@ -3283,7 +3301,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             }
         }
         if need_barrier {
-            r.current.stream.barrier();
+            if texture_only {
+                r.current.stream.barrier_no_indirect();
+            } else {
+                r.current.stream.barrier();
+            }
             if std::mem::take(&mut r.current.preskin_batch) {
                 // Keep the guest barrier, including render ordering, and end the
                 // compute encoder once the parallel skinning batch reaches it.

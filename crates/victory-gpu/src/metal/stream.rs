@@ -200,6 +200,9 @@ pub(crate) struct Stream {
     last_kept: usize,
     /// Whether the most recently pushed command was a barrier (deduplicates consecutive barriers).
     last_barrier: bool,
+    /// Whether that barrier was a texture-only one, whose header word a full
+    /// barrier right after it takes over (`Stream::barrier`).
+    last_barrier_no_indirect: bool,
     /// Whether a command that can write memory was recorded since the last
     /// barrier (`crate::tiny_dispatch::state_only`). State commands write
     /// nothing, so a barrier recorded after only those orders nothing and is
@@ -212,9 +215,17 @@ pub(crate) struct Stream {
 impl Stream {
     /// Encoded header word of a standalone `Kind::Barrier` command.
     pub(crate) const BARRIER_WORD: u64 = Kind::Barrier as u64 | (1u64 << 16);
+    /// Header flag on `Kind::Barrier`: a texture-only barrier, which cannot
+    /// make an indirect command's argument buffer visible, so the clamp
+    /// look-ahead may batch across it (`tools/macos/metal-bridge.sh`,
+    /// `K_BARRIER_NO_IND`).
+    pub(crate) const BARRIER_NO_INDIRECT_BIT: u64 = 1u64 << 32;
+    /// [`Stream::BARRIER_WORD`] with that flag.
+    pub(crate) const BARRIER_NO_INDIRECT_WORD: u64 = Self::BARRIER_WORD | Self::BARRIER_NO_INDIRECT_BIT;
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
         self.last_barrier = matches!(kind, Kind::Barrier);
+        self.last_barrier_no_indirect = false;
         // A barrier orders what came before it: nothing has written since it.
         // Any other command that writes memory leaves a later barrier
         // something to order, and stays true through the state commands that
@@ -277,6 +288,15 @@ impl Stream {
 
     pub(crate) fn barrier(&mut self) {
         if self.last_barrier {
+            // A full barrier immediately after a texture-only one takes its
+            // place: the bit has to go, or the clamp look-ahead would cross a
+            // barrier the port did not say was about textures.
+            if self.last_barrier_no_indirect {
+                if let Some(word) = self.words.last_mut() {
+                    *word &= !Self::BARRIER_NO_INDIRECT_BIT;
+                }
+                self.last_barrier_no_indirect = false;
+            }
             return;
         }
         // mac (`VICTORY_TINY_DISPATCH_OPT`): a barrier with only state
@@ -293,6 +313,21 @@ impl Stream {
             return;
         }
         self.push(Kind::Barrier, &[]);
+    }
+
+    /// A texture-only memory barrier: it is encoded, in its own position,
+    /// exactly as [`Stream::barrier`] is, and only says that the clamp
+    /// look-ahead may cross it.
+    pub(crate) fn barrier_no_indirect(&mut self) {
+        if self.last_barrier {
+            return;
+        }
+        self.push(Kind::Barrier, &[]);
+        // The barrier carries no operands, so its header is the last word.
+        if let Some(word) = self.words.last_mut() {
+            *word |= Self::BARRIER_NO_INDIRECT_BIT;
+        }
+        self.last_barrier_no_indirect = true;
     }
 
     pub(crate) fn compute_boundary(&mut self) {
@@ -949,6 +984,28 @@ mod tests {
         s.expand_rects_indirect(3, 11, 0, 32, 16, 4, None, &[0]);
         s.vertex_buffers(&[(3, 11, 0, 32)]);
         assert_eq!(s.commands(), 4, "bind, expand, bind again");
+    }
+
+    #[test]
+    fn a_texture_only_barrier_carries_the_flag_a_full_one_takes_back() {
+        let mut s = Stream::default();
+        s.barrier_no_indirect();
+        s.barrier_no_indirect();
+        assert_eq!(s.words().to_vec(), vec![Stream::BARRIER_NO_INDIRECT_WORD], "one word, flagged");
+        // A full barrier right after it takes the word over, in place: the
+        // clamp look-ahead must stop at it.
+        s.barrier();
+        assert_eq!(s.words().to_vec(), vec![Stream::BARRIER_WORD]);
+        // A texture-only barrier after a full one does not overwrite it.
+        s.barrier_no_indirect();
+        assert_eq!(s.words().to_vec(), vec![Stream::BARRIER_WORD]);
+        // After another command it is a new word, flagged.
+        s.fill(7, 0, 16, 0);
+        s.barrier_no_indirect();
+        assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_NO_INDIRECT_WORD));
+        // The flag is in the header, so the kind and length are unchanged.
+        assert_eq!(Stream::BARRIER_NO_INDIRECT_WORD & 0xffff, Kind::Barrier as u64);
+        assert_eq!((Stream::BARRIER_NO_INDIRECT_WORD >> 16) & 0xffff, 1);
     }
 
     #[test]

@@ -78,6 +78,171 @@ pub(crate) fn is_vis(hash: &str) -> bool {
     crate::hair_probe::is_vis(hash)
 }
 
+/// The register the pass writes its output through: `u10`, 1066x600
+/// `RG32Uint`, the tile visibility buffer the hair is resolved from
+/// (`~/MIXVI-runs/vishair/report.md` §1).
+pub(crate) const OUT_REGISTER: u32 = 10;
+
+/// Whether `register` is the pass's output slot.
+pub(crate) fn is_out(register: u32) -> bool {
+    register == OUT_REGISTER
+}
+
+/// Whether anything here counts at all: the counters below are one OnceLock
+/// read away when no switch names them.
+pub(crate) fn counting() -> bool {
+    on() || fix()
+}
+
+/// What one `ClearUnorderedAccessView*` of the command stream did, as the
+/// clear body (`crate::list::metal::clear_unordered`) settled it. Every one of
+/// its silent `return`s has a name here, so a run can say whether the title
+/// asks for `u10` to be cleared and whether the port carried it out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Clear {
+    /// The clear kernel ran on a texture view: the case `u10` would take.
+    Texture,
+    /// The clear kernel ran on title memory's own bytes (a buffer's).
+    Memory,
+    /// No values, or a view that is neither unordered nor placed.
+    UnknownView,
+    /// An unordered view of a texture the port could not make or find (the
+    /// cache's cap, a descriptor with no memory behind it).
+    NoTexture,
+    /// A depth/stencil texture with no writable twin, or a plane it lacks.
+    NoTwin,
+    /// The texture's format is not shader-writable.
+    NotWritable,
+    /// No Metal view of it in the view's format, kind and range.
+    NoView,
+    /// A buffer clear whose range came out empty.
+    EmptyRange,
+}
+
+impl Clear {
+    /// Every kind, for the window's line.
+    pub(crate) const ALL: [Clear; 8] = [
+        Clear::Texture,
+        Clear::Memory,
+        Clear::UnknownView,
+        Clear::NoTexture,
+        Clear::NoTwin,
+        Clear::NotWritable,
+        Clear::NoView,
+        Clear::EmptyRange,
+    ];
+
+    /// How the line names it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Clear::Texture => "texture",
+            Clear::Memory => "memory",
+            Clear::UnknownView => "no-view",
+            Clear::NoTexture => "no-texture",
+            Clear::NoTwin => "no-twin",
+            Clear::NotWritable => "not-writable",
+            Clear::NoView => "no-metal-view",
+            Clear::EmptyRange => "empty-range",
+        }
+    }
+}
+
+/// Clears of a kind in the window.
+static CLEARS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// One `ClearUnorderedAccessView*` the command stream carried, by how the
+/// clear body settled it.
+pub(crate) fn note_clear(what: Clear) {
+    if !counting() {
+        return;
+    }
+    CLEARS[what as usize].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The door a write into title memory came through, for the window's line. A
+/// render target is a private texture on this path, so bytes a write puts at
+/// its console address are not bytes the target holds: that is the class
+/// [`note_write`] counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Write {
+    /// A buffer copy (`copy_memory`, `CopyBufferRegion`).
+    Copy,
+    /// A value write (`WriteBufferImmediate`, `WriteValue`).
+    Value,
+    /// A fill or clear kernel over title memory (a buffer `ClearUnorderedAccessView`).
+    Fill,
+}
+
+impl Write {
+    /// Every kind, for the window's line.
+    pub(crate) const ALL: [Write; 3] = [Write::Copy, Write::Value, Write::Fill];
+
+    /// How the line names it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Write::Copy => "copy",
+            Write::Value => "value",
+            Write::Fill => "fill",
+        }
+    }
+}
+
+/// Writes of a kind over a live render target's span in the window.
+static OVER_TARGET: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Writes of a kind over the pass's own output span in the window.
+static OVER_OUT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Title memory of the pass's output texture, learned from the slot a dispatch
+/// binds ([`note_out`]): what [`note_write`] matches against and what the
+/// window's line samples.
+static OUT: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+/// The pass's output texture lies in title memory `[memory, memory + len)`:
+/// recorded from its slot, under the probe.
+#[cfg(windows)]
+pub(crate) fn note_out(memory: usize, len: usize) {
+    if !counting() {
+        return;
+    }
+    *OUT.lock().unwrap_or_else(|e| e.into_inner()) =
+        (memory != 0 && len != 0).then_some((memory, memory.saturating_add(len)));
+}
+
+/// Clears that landed on the pass's own output texture, in the window.
+static CLEARS_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// A clear kernel that ran on the texture at title memory `[memory, memory +
+/// len)`: whether that texture is the pass's own output.
+#[cfg(windows)]
+pub(crate) fn note_clear_out(memory: usize, len: usize) {
+    if !counting() || memory == 0 || len == 0 {
+        return;
+    }
+    let out = *OUT.lock().unwrap_or_else(|e| e.into_inner());
+    if out.is_some_and(|(start, end)| crate::alias_blame::overlaps(memory, len, (start, end))) {
+        CLEARS_OUT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A write of `kind` into title memory `[memory, memory + len)`, counted when
+/// it overlaps a live render target's span - the target's texture never sees
+/// those bytes - and again when it overlaps the pass's own output's span.
+#[cfg(windows)]
+pub(crate) fn note_write(kind: Write, memory: usize, len: usize) {
+    if !counting() || memory == 0 || len == 0 {
+        return;
+    }
+    let out = *OUT.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::metal::texture::target_span_overlapping(memory, len).is_none() {
+        return;
+    }
+    OVER_TARGET[kind as usize].fetch_add(1, Ordering::Relaxed);
+    if out.is_some_and(|(start, end)| crate::alias_blame::overlaps(memory, len, (start, end))) {
+        OVER_OUT[kind as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Whether a dispatch of `hash` runs in an encoder of its own, given whether the
 /// switch is on.
 pub(crate) fn alone_with(on: bool, hash: &str) -> bool {
@@ -133,35 +298,116 @@ pub(crate) fn note_island() {
 /// added: the word is never cleared on this path.
 static LAST_GAVE_UP: Mutex<u32> = Mutex::new(0);
 
+/// `name:count, ...` for the counts that are not zero: the shape a window's
+/// line prints, so a quiet window is `-` and a busy one names its kinds.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn tally(names: impl Iterator<Item = (&'static str, u64)>) -> String {
+    let mut out = String::new();
+    for (name, n) in names {
+        if n == 0 {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("{name}:{n}"));
+    }
+    if out.is_empty() {
+        out.push('-');
+    }
+    out
+}
+
+/// `0x…+len` for the pass's output memory, as the line prints it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn memory_of(start: usize, end: usize) -> String {
+    format!("{start:#x}+{}", end.saturating_sub(start))
+}
+
+/// Clear kernels the switch placed in the window.
+static PLACED: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_VISHAIR_PROBE`: the bytes the pass's output memory holds in title
+/// memory, sampled at encode time - `pieces` of `SAMPLE` bytes spread over the
+/// span, as `<all-zero>/<pieces> zero, <nonzero>/<sampled> bytes not`. A target
+/// texture is never uploaded from these bytes (`metal::texture`,
+/// `title_written`), so they are the title's own picture of that memory: all
+/// zero there while the texture holds a pass's output is a reset the port
+/// dropped.
+#[cfg(windows)]
+fn sample_out() -> Option<String> {
+    const PIECES: usize = 8;
+    const SAMPLE: usize = 4096;
+    let (start, end) = (*OUT.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let len = end.saturating_sub(start);
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; SAMPLE];
+    let (mut zero, mut sampled, mut nonzero) = (0, 0, 0);
+    for i in 0..PIECES {
+        let at = start + (len.saturating_mul(i) / PIECES).min(len.saturating_sub(SAMPLE));
+        if at + SAMPLE > end {
+            continue;
+        }
+        if !crate::host::read_into(at as *const u8, &mut buf) {
+            continue;
+        }
+        sampled += buf.len();
+        if buf.iter().all(|&b| b == 0) {
+            zero += 1;
+        }
+        nonzero += buf.iter().filter(|&&b| b != 0).count();
+    }
+    (sampled > 0).then(|| format!("{zero}/{PIECES} zero, {nonzero}/{sampled} bytes not"))
+}
+
 /// One window's lock line (`VICTORY_VISHAIR_PROBE`), beside the frame summary.
 #[cfg(windows)]
 pub(crate) fn report(frame: u64) {
-    if !on() && !fix() {
+    if !counting() {
         return;
     }
     let islands = ISLANDS.swap(0, Ordering::Relaxed);
-    let Some(at) = crate::metal::pages::view_writes_cpu() else { return };
+    let clears = tally(Clear::ALL.iter().zip(&CLEARS).map(|(k, c)| (k.name(), c.swap(0, Ordering::Relaxed))));
+    let over_target = tally(Write::ALL.iter().zip(&OVER_TARGET).map(|(k, c)| (k.name(), c.swap(0, Ordering::Relaxed))));
+    let over_out = tally(Write::ALL.iter().zip(&OVER_OUT).map(|(k, c)| (k.name(), c.swap(0, Ordering::Relaxed))));
+    let placed = PLACED.swap(0, Ordering::Relaxed);
+    let clears_out = CLEARS_OUT.swap(0, Ordering::Relaxed);
+    let out = *OUT.lock().unwrap_or_else(|e| e.into_inner());
+    let memory = out.map(|(start, end)| memory_of(start, end)).unwrap_or_else(|| "-".to_string());
+    let values = crate::metal::pages::view_writes_cpu();
     let dwords = VIEW_WRITES_BYTES as usize / 4;
     // SAFETY: `view_writes_cpu` hands the CPU side of a shared buffer of ours of
     // at least `VIEW_WRITES_BYTES`, live for the process. The GPU may be writing
     // it as this reads it - a probe can see a word mid-change, which is what it
     // is counting, and a torn read only makes the count a moment's.
-    let words = unsafe { std::slice::from_raw_parts(at.cast::<u32>(), dwords) };
-    let locks = count_words(words);
+    let words = values.map(|at| unsafe { std::slice::from_raw_parts(at.cast::<u32>(), dwords) });
+    let locks = words.map_or(Locks::default(), count_words);
     let before = {
         let mut last = LAST_GAVE_UP.lock().unwrap_or_else(|e| e.into_inner());
         let before = *last;
         *last = locks.gave_up;
         before
     };
+    let sample = sample_out().unwrap_or_else(|| "-".to_string());
     tracing::info!(
         frame,
         taken = locks.taken,
         gave_up = locks.gave_up,
         window_gave_up = locks.gave_up.saturating_sub(before),
         islands,
+        uav_clears = clears,
+        clears_placed = placed,
+        clears_over_u10 = clears_out,
+        writes_over_target = over_target,
+        writes_over_u10 = over_out,
+        u10_memory = memory,
+        u10_title_bytes = sample,
         "hair locks held taken in the bitmap buffer, lanes that gave up waiting for one in the \
-         window and since the run began, and passes the fix isolated"
+         window, passes the fix isolated, what the title asked to be cleared and whether the port \
+         did it, writes into title memory a render target's span covers, and the bytes the pass's \
+         output memory holds"
     );
 }
 
@@ -223,5 +469,57 @@ mod tests {
         );
         assert!(!alone_with(true, "1df91ec81a678fd0"), "the hair's vertex program");
         assert!(!alone_with(true, "-"), "an unnamed program");
+    }
+
+    #[test]
+    fn only_u10_is_the_pass_output() {
+        assert!(is_out(OUT_REGISTER), "the register the dump names");
+        assert!(is_out(10));
+        for other in [0, 1, 9, 11, 71] {
+            assert!(!is_out(other), "u{other} is not the output");
+        }
+    }
+
+    #[test]
+    fn a_window_names_the_counts_that_happened_and_nothing_else() {
+        assert_eq!(tally(std::iter::empty()), "-", "a quiet window");
+        assert_eq!(
+            tally([("texture", 0u64), ("no-texture", 0), ("memory", 0)].into_iter()),
+            "-",
+            "counts of nothing say nothing"
+        );
+        assert_eq!(
+            tally([("texture", 0u64), ("no-texture", 3), ("memory", 2)].into_iter()),
+            "no-texture:3, memory:2",
+            "each kind that happened, in the order given"
+        );
+    }
+
+    #[test]
+    fn every_kind_of_clear_and_write_has_its_own_name_and_slot() {
+        // A counter array indexed by the kind needs the kinds to be distinct
+        // and in range: a repeat would silently double one counter.
+        let clears = Clear::ALL.map(|k| k.name());
+        let mut seen = clears.to_vec();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), clears.len(), "one name each");
+        for (i, k) in Clear::ALL.iter().enumerate() {
+            assert_eq!(*k as usize, i, "{:?} is its own slot", k);
+        }
+        let writes = Write::ALL.map(|k| k.name());
+        let mut seen = writes.to_vec();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), writes.len(), "one name each");
+        for (i, k) in Write::ALL.iter().enumerate() {
+            assert_eq!(*k as usize, i, "{:?} is its own slot", k);
+        }
+    }
+
+    #[test]
+    fn the_output_memory_is_printed_as_its_address_and_length() {
+        assert_eq!(memory_of(0x1000, 0x3000), "0x1000+8192");
+        assert_eq!(memory_of(0x1000, 0x1000), "0x1000+0", "a span of nothing");
     }
 }

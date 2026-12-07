@@ -151,6 +151,38 @@ Why not send both the stick and the trigger on `W`: on foot the right trigger
 fires, so walking forward would shoot; in a car the stick up leans a bike and
 pitches a car in the air.
 
+## Last used device wins
+
+Keyboard and mouse and a real pad both drive the stand-in pad at all times. The
+device that last sent a real input (a key, a mouse button, mouse motion past a
+few pixels, a pad stick past its dead zone or a pad button) is the active one.
+That choice drives one thing: which prompts the screen shows. Pick up the pad and
+the prompts are pad buttons again; touch the mouse and they are keys. This is
+how PC ports of console titles behave, and it replaces the `when_pad` setting.
+
+## Prompts in keys (phase 2, research first)
+
+The title draws its prompts ("press Y to enter") with pad button pictures, and a
+console build has no keyboard set. While keyboard and mouse is the active device,
+each pad button picture is replaced by the key the current layer maps to it: Y
+shows `F`; the right trigger shows the left mouse button on foot and `W` in a car.
+
+How it is drawn decides how it is replaced, so a worker reads that first, with no
+game run:
+
+1. the title may already carry several picture sets (the executable names Xbox,
+   PlayStation and Nintendo labels) and pick one by the pad it is told it has. If
+   that choice is ours to make, the switch is choosing the set, and the key
+   pictures go in that set's place;
+2. if the pictures are textures, our texture path knows them by content hash at
+   upload, and swaps in key pictures we draw ourselves (a key outline and its
+   label), per layer, when the active device changes;
+3. if they are font glyphs in the UI's font, the same swap is done on the glyph
+   texture.
+
+Phase 2 gets its own short plan once the reading says which of the three it is.
+Nothing from the game's files goes into git: the key pictures are drawn by us.
+
 ## Mouse look
 
 - Read: raw input first. Register with `RegisterRawInputDevices` and a null
@@ -207,19 +239,15 @@ mouse_sensitivity = 1.0
 mouse_deadzone = 0.15
 # One line per key, e.g. "W" = "LeftStickUp"; "drive.W" = "RightTrigger".
 # [input.keys]
-# 'pad': a connected pad takes over, as today. 'both': both drive one pad.
-when_pad = 'pad'
 ```
 
 - Parsed in `victory-core` (its `deny_unknown_fields` extended), handed to the
   runtime from `run.rs`. `VICTORY_MOUSE_SENSITIVITY` overrides the file for
   tuning; the layout has no env var, so it cannot be mistyped at a console.
-- Off until measured, as `DEVELOPING.md` asks: the first commits default to
-  `layout = 'console'`, which is exactly today's behaviour, and the last commit
-  flips the default to `'pc'` once the manual list passes.
-- With a real pad, `when_pad = 'pad'` keeps today's rule (`(!any_pad)`); `'both'`
-  reuses `mac::merged` and `one_pad` so the keyboard, the mouse and the pad drive
-  one pad together.
+- On by default (`layout = 'pc'`), accepted 2026-12-07: today's keys are I J K L
+  and no mouse, which nobody plays with. `'console'` brings them back.
+- With a real pad, both drive one pad through `mac::merged` and `one_pad`; the
+  last used device is tracked beside it for the prompts.
 
 ## Verification
 
@@ -253,8 +281,8 @@ this plan ran nothing):
 5. F enters a car and the window title says `Driving`; W, S, A and D drive,
    Space is the handbrake, E the horn, the mouse buttons shoot from the window;
    F again leaves and says `On foot`; a refused entry is fixed with `` ` ``;
-6. a real pad connected: the keyboard and mouse do nothing and the pad plays as
-   before; with `when_pad = 'both'` both work;
+6. a real pad connected: the pad and the keyboard both work; the last one used
+   decides the prompts;
 7. sensitivity: a known sweep turns a known angle, so 1.0 is either kept or one
    number is written into the file.
 

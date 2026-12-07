@@ -13,7 +13,7 @@
 //! serial submitted.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -279,12 +279,50 @@ static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState {
     last: 0,
     paying: false,
 });
-/// Wakes the completion thread when something is owed.
+/// Wakes the completion thread when something is owed, or work stays held.
 static OWING: Condvar = Condvar::new();
 static STREAM_ERRORS: AtomicU64 = AtomicU64::new(0);
 
+// From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola Shuliak):
+// while work stays held, the completion thread tests it this often: a title's
+// CPU store may let it go with no call of ours (titles wait for the GPU by
+// reading a fence's memory), as the D3D12 path's 2 ms timer does.
+// `VICTORY_METAL_HELD_POLL_US=50000` restores the cadence before this, for an
+// A/B of the frame gaps it leaves.
+static HELD_POLL: LazyLock<Duration> = LazyLock::new(|| {
+    let us = match std::env::var("VICTORY_METAL_HELD_POLL_US") {
+        Ok(v) => match v.parse::<u64>() {
+            Ok(us) => {
+                tracing::info!(us, "VICTORY_METAL_HELD_POLL_US: how often the completion thread tests held work");
+                us.max(50)
+            }
+            Err(_) => {
+                tracing::warn!(value = %v, "VICTORY_METAL_HELD_POLL_US: not a count of microseconds, using 1000");
+                1_000
+            }
+        },
+        Err(_) => 1_000,
+    };
+    Duration::from_micros(us)
+});
+/// Nothing held: the long wait, as before.
+const IDLE_POLL: Duration = Duration::from_millis(50);
+/// Whether any queue holds work, for the completion thread's poll cadence.
+static HOLDING: AtomicBool = AtomicBool::new(false);
+/// Pieces the completion thread's held-work poll gave, for the frame line.
+static POLL_RUNS: AtomicU64 = AtomicU64::new(0);
+
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola Shuliak).
+fn try_state() -> Option<std::sync::MutexGuard<'static, State>> {
+    match STATE.try_lock() {
+        Ok(s) => Some(s),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// At a present of frame `frame` (called on `victory metal submit` or after
@@ -667,13 +705,14 @@ impl Segment {
     }
 }
 
-/// Runs what may run, queueing ready batches to the async Metal submit worker.
+/// Runs what may run, queueing ready batches to the async Metal submit worker:
+/// the pieces it ran.
 /// `at` is the caller, counted: which of the frame's pieces an `execute`, a
 /// `Signal`, a fence `Wait`, a ready run or a paid completion gave is the
 /// question a frame's command-buffer count is answered by ([`Cuts`]).
-fn pump(s: &mut State, at: Cut) {
+fn pump(s: &mut State, at: Cut) -> u32 {
     if super::metal().is_none() {
-        return;
+        return 0;
     }
     note(at as usize);
     // Every caller is marked, not only `execute()`: a `Signal`, a fence `Wait`
@@ -848,6 +887,14 @@ fn pump(s: &mut State, at: Cut) {
             CUT[cut as usize].fetch_add(u64::from(count), Ordering::Relaxed);
         }
     }
+    // From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola Shuliak):
+    // work that stays held makes the completion thread test it often; what it
+    // gave is `report_cuts`' `held_poll`.
+    let holding = !held.is_empty();
+    if holding != HOLDING.swap(holding, Ordering::Relaxed) && holding {
+        OWING.notify_one();
+    }
+    done.pieces
 }
 
 /// Adds `o` to what `serial` owes (after what it owes already).
@@ -1027,6 +1074,11 @@ pub(super) fn report_cuts(frame: u64, frames: f64) {
     // carry its counts into the next one.
     let (searches, examined) = pending_writes::take_counted();
     let reads = READS.swap(0, Ordering::Relaxed);
+    // From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola
+    // Shuliak): pieces the completion thread's held-work poll gave. It ran
+    // every 50 ms before this, so a held head waited a tick; now 1 ms while
+    // work is held, and what that gave is here (`store=` is how often it ran).
+    let held_poll = POLL_RUNS.swap(0, Ordering::Relaxed) as f64 / frames;
     let at = |cut: Cut| c[cut as usize] as f64 / frames;
     if c[Cut::Pieces as usize] == 0 {
         return;
@@ -1053,6 +1105,7 @@ pub(super) fn report_cuts(frame: u64, frames: f64) {
         signals = format_args!("{:.1}", at(Cut::Signals)),
         merges = format_args!("{:.1}", at(Cut::Merges)),
         coalesced = format_args!("{:.1}", at(Cut::Coalesced)),
+        held_poll = format_args!("{held_poll:.1}"),
         // What deciding a held head's waits cost: one search of the writes the
         // GPU has not paid for each wait, and how many writes that search
         // looked at (before the page index, every pending write, every time).
@@ -1358,11 +1411,37 @@ pub(crate) fn wait(queue: This, fence: This, value: u64) {
     pump(&mut s, Cut::Wait);
 }
 
-/// Runs what may run now (PresentX, a fence read).
+/// Runs what may run now (PresentX, a fence's CPU Signal).
 pub(crate) fn run_ready() {
     complete();
     let mut s = state();
     pump(&mut s, Cut::Ready);
+}
+
+// From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola Shuliak):
+// [`run_ready`]'s pump unless another thread is at it (a title polling a
+// fence's value).
+pub(crate) fn run_ready_if_free() {
+    if let Some(mut s) = try_state() {
+        pump(&mut s, Cut::Ready);
+    }
+}
+
+// From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola Shuliak).
+/// Tests: `segment` held on `queue` behind its waits, then a pump.
+#[cfg(test)]
+pub(crate) fn hold(queue: This, segment: Arc<Segment>) {
+    workers();
+    let mut s = state();
+    let waits = segment.waits.clone();
+    s.held.push(queue as usize, Item::Segment(segment, waits));
+    pump(&mut s, Cut::Execute);
+}
+
+/// Tests: whether `queue` holds work.
+#[cfg(test)]
+pub(crate) fn holds(queue: This) -> bool {
+    state().held.holds_work(queue as usize)
 }
 
 /// Starts, once, the dedicated Metal submit worker and completion worker.
@@ -1720,13 +1799,18 @@ fn workers() {
                 let next = {
                     let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                     while c.owed.is_empty() || c.paying {
-                        c = OWING.wait_timeout(c, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+                        // From macbox-gdk 73e1d67 (GPL-3.0-or-later;
+                        // (c) 0xjohnny, Mykola Shuliak): held work is tested
+                        // every `HELD_POLL` (1 ms), not on the 50 ms idle
+                        // tick, so a wait a title store or a CPU Signal meets
+                        // does not leave the GPU idle until that tick.
+                        let poll = if HOLDING.load(Ordering::Relaxed) { *HELD_POLL } else { IDLE_POLL };
+                        c = OWING.wait_timeout(c, poll).unwrap_or_else(|e| e.into_inner()).0;
                         if c.owed.is_empty() && !c.paying {
                             drop(c);
-                            let mut s = state();
-                            if !s.held.is_empty() {
-                                // Held work whose waits a title store may meet.
-                                pump(&mut s, Cut::Store);
+                            // Held work whose waits a title store may meet.
+                            if let Some(mut s) = try_state().filter(|s| !s.held.is_empty()) {
+                                POLL_RUNS.fetch_add(u64::from(pump(&mut s, Cut::Store)), Ordering::Relaxed);
                             }
                             c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                         }

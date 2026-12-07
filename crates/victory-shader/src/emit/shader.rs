@@ -372,6 +372,13 @@ impl Shader {
         Ok(())
     }
 
+    /// Whether the module declares the thread-group shared memory at all
+    /// (a program that stages nothing through it does not).
+    #[cfg(test)]
+    pub fn declares_lds(&self) -> bool {
+        self.lds.is_some()
+    }
+
     /// The thread-group shared memory: `[lds_dwords x i32]` in address
     /// space 3.
     pub fn lds(&mut self) -> V {

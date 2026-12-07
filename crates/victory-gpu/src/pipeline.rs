@@ -272,6 +272,7 @@ impl Shader {
                         tracing::info!(hash = %self.hash, patch = %name, "code patch applied");
                     }
                     note_halves_order(&self.hash, &done);
+                    note_paired_waves(&self.hash, &done);
                     // After the translation, not before: if it panics, the
                     // bytes are still there for the next try.
                     let keep = metal::retain_shadow_container(&self.hash)
@@ -393,6 +394,31 @@ fn note_halves_order(hash: &impl std::fmt::Display, done: &(Result<Translated, S
             translated = done.0.is_ok(),
             "UAV order across 32-lane halves: a load after another lane's store with no barrier between"
         );
+    }
+}
+
+/// Mac (`VICTORY_PAIRED_WAVES`, `victory_shader::emit::take_paired_waves`):
+/// what paired wave64 lowering did with each console wave64 compute program
+/// of more than one console wave, named once per compile (not when the
+/// translation comes from the cache), so a run counts its coverage: paired,
+/// with the group's host threads, or refused, with the reason. Without the
+/// switch the note is empty and nothing is printed.
+#[cfg(windows)]
+fn note_paired_waves(hash: &impl std::fmt::Display, done: &(Result<Translated, String>, bool)) {
+    match victory_shader::emit::take_paired_waves() {
+        Some(victory_shader::emit::PairedWaves::Paired(host_threads)) => tracing::info!(
+            hash = %hash,
+            host_threads,
+            translated = done.0.is_ok(),
+            "paired wave64: each 32-thread host SIMD group runs one 64-lane console wave"
+        ),
+        Some(victory_shader::emit::PairedWaves::Refused(why)) => tracing::info!(
+            hash = %hash,
+            why,
+            translated = done.0.is_ok(),
+            "paired wave64 refused (VICTORY_PAIRED_WAVES=1)"
+        ),
+        None => {}
     }
 }
 

@@ -938,6 +938,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         no_write_marks: !crate::marks::write_marks(),
         host_read_marks: crate::marks::host_on(),
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
+        // mac (`VICTORY_PAIRED_WAVES`): console wave64 compute programs, each
+        // 64-lane wave in one 32-thread host SIMD group.
         paired_waves: crate::mac_switches::paired_waves(),
     }
 }

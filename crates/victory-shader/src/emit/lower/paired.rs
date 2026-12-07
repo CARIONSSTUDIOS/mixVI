@@ -19,6 +19,43 @@
 
 use super::*;
 
+/// What paired wave64 lowering did with the program this thread translated
+/// last, for [`super::super::take_paired_waves`] (`victory-gpu` names it once
+/// per pipeline compile when the switch is on).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waves {
+    /// Lowered with each 32-thread host SIMD group running one 64-lane
+    /// console wave: the group's host threads.
+    Paired(u32),
+    /// The switch asked for it and the program could not take it.
+    Refused(&'static str),
+}
+
+thread_local! {
+    /// [`Waves`] of the translation this thread made last, since the last
+    /// call.
+    static WAVES: std::cell::Cell<Option<Waves>> = const { std::cell::Cell::new(None) };
+}
+
+/// What paired wave64 lowering did with the program this thread translated
+/// last, since the last call.
+pub(crate) fn take_waves() -> Option<Waves> {
+    WAVES.take()
+}
+
+/// Notes what a translation found, for [`take_waves`]: `None` where the
+/// switch does not apply to the program (nothing to report).
+pub(crate) fn note(waves: Option<Waves>) {
+    WAVES.set(waves);
+}
+
+/// Refuses paired lowering for this program, for [`take_waves`], and gives
+/// back the `None` the caller returns.
+pub(crate) fn refused<T>(why: &'static str) -> Option<T> {
+    note(Some(Waves::Refused(why)));
+    None
+}
+
 /// Per-lane lowering state of the inactive console lane (`n` vs `n + 32`).
 #[derive(Default)]
 pub(super) struct Twin {

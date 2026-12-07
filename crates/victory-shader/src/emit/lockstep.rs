@@ -134,12 +134,18 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         // Keep the entire host wave present for those lane reads.
         return one_wave_exact(input, options, cs, 32);
     }
+    // Paired wave64 (`Options::paired_waves`) stands in for the halves'
+    // settings: each 32-lane host wave holds a whole 64-lane console wave on
+    // its own, so nothing crosses between host waves (`lower::paired`).
+    let paired_possible =
+        options.paired_waves && options.host_wave32 && native.wave64 && native.stage == HwStage::Cs;
     if !(options.halves_whole_wave
         && options.halves_walk
         && options.halves_exchange
         && options.host_wave32
         && native.wave64
         && native.stage == HwStage::Cs)
+        && !paired_possible
     {
         return None;
     }
@@ -169,15 +175,20 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         if let Some(shader) = one_wave_exact(input, options, cs, threads) {
             return Some(shader);
         }
-        if options.paired_waves {
+        if paired_possible {
             return paired_exact(input, options, threads);
         }
         return None;
     }
 
-    if options.paired_waves {
+    if paired_possible {
         if let Some(shader) = paired_exact(input, options, threads) {
             return Some(shader);
+        }
+        // Nothing below pairs: without the halves' own settings the group
+        // lockstep lowering is not for this program.
+        if !(options.halves_whole_wave && options.halves_walk && options.halves_exchange) {
+            return None;
         }
     }
 
@@ -700,7 +711,7 @@ fn paired_exact(
     };
     let n = p.blocks.len();
     if n == 0 {
-        return None;
+        return lower::paired_refused("no blocks");
     }
 
     let mut reachable = vec![false; n];
@@ -710,7 +721,7 @@ fn paired_exact(
             continue;
         }
         if matches!(p.blocks[b].exit, Exit::Indirect) {
-            return None;
+            return lower::paired_refused("indirect branch");
         }
         stack.extend(p.blocks[b].exit.successors());
     }
@@ -722,7 +733,9 @@ fn paired_exact(
         }
     }
 
-    let st = structure::structure_lockstep(p, &lockstep_branch_flags).ok()?;
+    let st = structure::structure_lockstep(p, &lockstep_branch_flags)
+        .ok()
+        .or_else(|| lower::paired_refused("no lane structure"))?;
     let res = input.res;
 
     let mut defs: Map<Value, (usize, usize)> = Map::default();
@@ -851,14 +864,20 @@ fn paired_exact(
         let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
             continue;
         };
-        let last = p.blocks[b].insts.last()?;
+        let last = p
+            .blocks[b]
+            .insts
+            .last()
+            .or_else(|| lower::paired_refused("empty branch block"))?;
         let LaneExit::Branch { when, .. } = st.exits[b] else {
-            return None;
+            return lower::paired_refused("branch without a lane exit");
         };
         let cond = match last.name() {
             "s_cbranch_execz" => {
-                let exec_val = last.read(Reg::S(crate::ir::EXEC))?;
-                let &exec = st.masks.get(&exec_val)?;
+                let exec = last
+                    .read(Reg::S(crate::ir::EXEC))
+                    .and_then(|v| st.masks.get(&v).copied())
+                    .or_else(|| lower::paired_refused("no EXEC mask for a branch"))?;
                 if exec == Bool::FALSE {
                     GroupCond::Const(true)
                 } else if exec == Bool::TRUE {
@@ -868,8 +887,10 @@ fn paired_exact(
                 }
             }
             "s_cbranch_execnz" => {
-                let exec_val = last.read(Reg::S(crate::ir::EXEC))?;
-                let &exec = st.masks.get(&exec_val)?;
+                let exec = last
+                    .read(Reg::S(crate::ir::EXEC))
+                    .and_then(|v| st.masks.get(&v).copied())
+                    .or_else(|| lower::paired_refused("no EXEC mask for a branch"))?;
                 if exec == Bool::TRUE {
                     GroupCond::Const(true)
                 } else if exec == Bool::FALSE {
@@ -879,8 +900,11 @@ fn paired_exact(
                 }
             }
             name @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
-                let vcc_val = last.read(Reg::S(VCC))?;
-                let &vcc = st.masks.get(&vcc_val).or_else(|| st.other.get(&vcc_val))?;
+                let vcc = last
+                    .read(Reg::S(VCC))
+                    .and_then(|v| st.masks.get(&v).or_else(|| st.other.get(&v)))
+                    .copied()
+                    .or_else(|| lower::paired_refused("no VCC mask for a branch"))?;
                 let nz = name == "s_cbranch_vccnz";
                 if vcc == Bool::FALSE {
                     GroupCond::Const(!nz)
@@ -896,7 +920,9 @@ fn paired_exact(
                 if when == Bool::TRUE || when == Bool::FALSE {
                     continue;
                 }
-                let scc = last.read(Reg::Scc)?;
+                let scc = last
+                    .read(Reg::Scc)
+                    .or_else(|| lower::paired_refused("no SCC for a scalar branch"))?;
                 let support = st.bools.support(when);
                 if support.as_slice() == [Atom::Uniform(scc)] {
                     let unsafe_scc = if defs.contains_key(&scc) {
@@ -905,7 +931,7 @@ fn paired_exact(
                         phi_unsafe.contains(&scc)
                     };
                     if unsafe_scc {
-                        return None;
+                        return lower::paired_refused("a scalar branch on a per-lane value");
                     }
                     if mem_scalar.contains(&scc) {
                         GroupCond::LaneZero(when)
@@ -913,7 +939,10 @@ fn paired_exact(
                         continue;
                     }
                 } else {
-                    let &(db, di) = defs.get(&scc)?;
+                    let (db, di) = defs
+                        .get(&scc)
+                        .copied()
+                        .or_else(|| lower::paired_refused("a scalar branch on a value no block writes"))?;
                     let def_name = p.blocks[db].insts[di].name();
                     if !threads.is_multiple_of(64)
                         && matches!(
@@ -926,7 +955,7 @@ fn paired_exact(
                                 | "s_orn2_b64"
                         )
                     {
-                        return None;
+                        return lower::paired_refused("a 64-bit mask compare in a padded group");
                     }
                     let is_eq64 = def_name == "s_cmp_eq_u64";
                     let is_scc1 = name == "s_cbranch_scc1";
@@ -937,7 +966,7 @@ fn paired_exact(
                     }
                 }
             }
-            _ => return None,
+            _ => return lower::paired_refused("a branch kind paired lowering does not take"),
         };
         plan.branches.insert(
             b,
@@ -963,7 +992,13 @@ fn paired_exact(
         io: input.io,
         res,
     };
-    emit_form_with(&form, strict, None, Some(&plan)).ok()
+    let shader = emit_form_with(&form, strict, None, Some(&plan))
+        .ok()
+        .or_else(|| lower::paired_refused("the lowering would not take it"));
+    if shader.is_some() {
+        lower::note_waves(Some(lower::Waves::Paired(threads.div_ceil(64) * 32)));
+    }
+    shader
 }
 
 /// Reverse-postorder index per block (`usize::MAX` if unreachable).

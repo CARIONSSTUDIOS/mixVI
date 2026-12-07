@@ -255,18 +255,24 @@ pub(crate) fn whole_wave() -> bool {
     })
 }
 
-/// Whether multi-wave64 compute shaders (`threads > 64`, multiple of 64) run
-/// each 64-lane console wave in a single 32-thread host SIMD group (each host
-/// thread executing console lanes `n` and `n + 32`,
-/// `victory_shader::emit::Options::paired_waves`): `VICTORY_PAIRED_WAVES=1` (or `0`
-/// to disable). Exact with zero threadgroup barriers or shared-memory hand-overs.
+/// Whether a console wave64 compute program whose thread group is not one
+/// console wave runs each 64-lane console wave in one 32-thread host SIMD
+/// group, each host thread executing console lanes `n` and `n + 32`
+/// (`victory_shader::emit::Options::paired_waves`; `lower::paired`, from the
+/// read-only fork's paired wave64 lowering): only with
+/// `VICTORY_PAIRED_WAVES=1`. A ballot, a lane read, a first-lane read, a wave
+/// reduction and intra-wave LDS are then the console's exactly, with no
+/// threadgroup barrier and no staging through shared memory between host
+/// waves; where it applies it takes precedence over the halves' own settings
+/// (`VICTORY_HALVES_*`). Off by default: it changes every such program, and
+/// the night run decides.
 pub(crate) fn paired_waves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = setting(std::env::var("VICTORY_PAIRED_WAVES").ok().as_deref(), false);
         if on {
             tracing::info!(
-                "VICTORY_PAIRED_WAVES=1: multi-wave64 compute shaders pair console lanes n and n+32 in one 32-lane host wave"
+                "VICTORY_PAIRED_WAVES=1: console wave64 compute programs run each 64-lane wave in one 32-thread host SIMD group (console lanes n and n+32 on one thread)"
             );
         }
         on

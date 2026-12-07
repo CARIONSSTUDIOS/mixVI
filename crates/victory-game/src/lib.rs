@@ -53,7 +53,16 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     label: "Series 1.0.2.1",
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
     startup_archive: "appdata0.rpf",
-    clear_line_loops: &[0x4e8aa70, 0x4e8aa90, 0x4e8aab0, 0x4e8aad0, 0x4e8aaf0, 0x4e8ab2d],
+    // The six `clzero; add rax, 0x40; cmp rax, limit; jb` loops of its
+    // clearing routines (0x4e8aa70 to 0x4e8ab38), then the four copy-step ones
+    // at 0x4e8ab4c to 0x4e8abbc: `mov rax, a; add a, 0x40; clzero; cmp a, b;
+    // jb`, which the loader tells apart by their bytes. One more `clzero` at
+    // 0x4c81c97 is not a loop and is left to the handler (from macbox-gdk
+    // 42d0a52: the title's whole `.text` scanned for both forms, 10 loops).
+    clear_line_loops: &[
+        0x4e8aa70, 0x4e8aa90, 0x4e8aab0, 0x4e8aad0, 0x4e8aaf0, 0x4e8ab2d,
+        0x4e8ab4c, 0x4e8ab6b, 0x4e8ab8a, 0x4e8abad,
+    ],
     insertq_sites: &[
         0x27c8f2, 0x27e9f1, 0x2e7ff1, 0x7f1ac9, 0x7f1b29, 0x7f1b38, 0x7f1b44, 0xf75fb3, 0xf762b7, 0xf765b5,
         0xf768b0, 0x269dcb2, 0x32bc150, 0x43d440e, 0x43d491b, 0x455bac7, 0x5084782, 0x546d4a2, 0x55b1811,

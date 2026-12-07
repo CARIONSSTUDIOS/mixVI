@@ -161,7 +161,7 @@ pub fn run(
         println!("clwb loops     left as they are");
     }
     // clzero clears a console cache line and Rosetta has no clzero: every
-    // pass of the title's six clear loops is an illegal-instruction
+    // pass of the title's clear loops is an illegal-instruction
     // exception through the handler, and they are the whole exception load
     // of a run (measured: 8.6 M in 300 s, ~30,000 a second, 99% of every
     // exception the process takes, in the threads that clear memory). So

@@ -56,6 +56,11 @@ pub(crate) struct MetalPipeline {
     /// The depth-stencil state (0: none, for compute).
     pub(crate) depth: Handle,
     pub(crate) raster: Raster,
+    /// The targets and depth state the pipeline was made with (mac:
+    /// `VICTORY_VISHAIR_PROBE` reads them for the strand hair's draws, whose
+    /// pixel program writes a visibility buffer a later pass classifies).
+    pub(crate) targets: RenderTargets,
+    pub(crate) depth_args: DepthArgs,
     /// Where each stage's bindings are (the stages in `stages`' order).
     pub(crate) layout: Layout,
     pub(crate) stages: Vec<(Arc<Shader>, Visibility)>,
@@ -673,6 +678,8 @@ impl MetalPipeline {
                     threads: p.threads,
                     depth: 0,
                     raster: Raster::default(),
+                    targets: RenderTargets::default(),
+                    depth_args: DepthArgs::default(),
                     layout,
                     stages,
                     geometry: None,
@@ -746,6 +753,8 @@ impl MetalPipeline {
             threads: pipeline.threads,
             depth,
             raster,
+            targets,
+            depth_args,
             layout,
             stages,
             geometry: geometry.map(|_| pipeline.threads),

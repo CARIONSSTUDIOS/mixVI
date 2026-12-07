@@ -360,6 +360,10 @@ pub(crate) struct Recording {
     /// writes through `u10`, as the last `arguments_into` resolved that slot;
     /// taken by the dispatch that zeroes it once a frame.
     vis_out: Option<Arc<MetalTexture>>,
+    /// mac (`VICTORY_VISHAIR_PROBE`): the target the strand hair's draws
+    /// rendered into this window, downloaded at the end of the pass they were
+    /// in so its texels can be counted (`crate::vishair::note_strand_snapshot`).
+    strand_target: Option<Arc<MetalTexture>>,
     stage_args: Vec<(RenderStage, Vec<u8>, ArgFixes)>,
     colors: Vec<Option<RtvRecord>>,
     depth: Option<RtvRecord>,
@@ -796,9 +800,68 @@ impl Recording {
         if !crate::vishair::want_snapshot() {
             return;
         }
-        if let Some(snapshot) = crate::texback::record_snapshot(&mut self.current.stream, t) {
+        self.snapshot_of(t, false);
+    }
+
+    /// mac (`VICTORY_VISHAIR_PROBE`): download `t`'s level 0 into a shared
+    /// buffer, counted once the GPU has run the copy - the pass's own output
+    /// (`strand` false, `u10`) or the target the strand hair's draws rendered
+    /// into (`strand` true). A target's memory holds no layout the title reads
+    /// (`texback`), so nothing is written back: this only says what the draws
+    /// left in the texture.
+    fn snapshot_of(&mut self, t: &Arc<MetalTexture>, strand: bool) {
+        if let Some(snapshot) = crate::texback::record_snapshot(&mut self.current.stream, t, strand) {
             self.current.keep.push(t.clone());
             self.current.snapshots.push(snapshot);
+        }
+    }
+
+    /// mac (`VICTORY_VISHAIR_PROBE`): the state the strand hair's draws of this
+    /// window get, and - once a window - the target they render into, for the
+    /// line's `strand_state` and `strand_snapshot`.
+    fn note_strand_draw(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        let mut attached = [0u64; 8];
+        let mut size = (0u32, 0u32);
+        let mut target = None;
+        for (i, record) in self.colors.iter().take(8).enumerate() {
+            let Some((_, t, dims, _, view_format)) = record.and_then(|r| attachment(&r, false)) else {
+                continue;
+            };
+            attached[i] = view_format;
+            if i == 0 {
+                size = dims;
+                target = Some(t);
+            }
+        }
+        // The object record the pixel program reads its dither nibble from: the
+        // fourth graphics root constant indexes `t71`, the first picks the byte
+        // of the record count (as the compute path's `hair work` line reads
+        // them).
+        let (flag, index) = vis_constants(&self.roots[0]).unwrap_or((0, 0));
+        let record = crate::vishair::object_record(index, flag).map(|g| (index, flag, g));
+        crate::vishair::note_raster(&crate::vishair::RasterState {
+            made: p.targets.colors,
+            blend: p.targets.blend,
+            samples: p.targets.samples,
+            alpha_to_coverage: p.targets.alpha_to_coverage,
+            depth_compare: p.depth_args.compare,
+            depth_write: p.depth_args.write,
+            attached,
+            size,
+            sample_mask: self.sample_mask,
+            viewport: self.viewports.first().copied(),
+            scissor: self.scissors.first().copied(),
+            record,
+            cull: p.raster.cull,
+            winding: p.raster.winding,
+            fill: p.raster.fill,
+            bias: p.raster.bias,
+            clip: p.raster.clip,
+        });
+        if let Some(t) = target
+            && crate::vishair::want_strand_snapshot()
+        {
+            self.strand_target = Some(t);
         }
     }
 
@@ -1310,6 +1373,40 @@ impl Recording {
                     {
                         crate::hair_probe::note_strand(u.lower_bound, bytes, len);
                     }
+                    // mac (`VICTORY_VISHAIR_PROBE`): the object records the
+                    // strand hair's pixel program dithered through (`t71`'s
+                    // `0x8c` nibble), copied once a window so the line can say
+                    // whether that nibble leaves any pixel at all - the gate the
+                    // raster path kills with before it exports anything.
+                    if u.kind == victory_shader::native::ResourceType::Srv
+                        && u.lower_bound == 71
+                        && crate::hair_probe::draws_hair(&shader.hash)
+                        && crate::vishair::wants_object()
+                        && let Some((bytes, len)) = strand_bytes(at)
+                    {
+                        // SAFETY: a title buffer is wrapped in place and the
+                        // bytes are readable at encode time, as the hair probe
+                        // reads them.
+                        let bytes = unsafe { std::slice::from_raw_parts(bytes, len as usize) };
+                        crate::vishair::note_objects(bytes);
+                    }
+                    // mac (`VICTORY_VISHAIR_PROBE`): the pass decides its own
+                    // work from two slots it reads by address - the object
+                    // records (`t71`) and the strand records (`t73`) - so the
+                    // first dispatches of a window keep those bytes to say, in
+                    // the window's line, whether the work the shader asks for
+                    // is the work the dispatch launches (`crate::vishair`).
+                    if vis
+                        && u.kind == victory_shader::native::ResourceType::Srv
+                        && crate::vishair::wants_work()
+                        && let Some((bytes, len)) = strand_bytes(at)
+                    {
+                        // SAFETY: a title buffer is wrapped in place and the
+                        // bytes are readable at encode time, as the hair probe
+                        // reads them (`hair_probe::note_strand`).
+                        let bytes = unsafe { std::slice::from_raw_parts(bytes, len as usize) };
+                        crate::vishair::note_read(u.lower_bound, bytes);
+                    }
                     // mac (`VICTORY_VISHAIR_CLEAR`): the hair's visibility pass
                     // writes its output through `u10`; the slot's own texture is
                     // what the switch zeroes before the pass runs, and the title
@@ -1581,6 +1678,11 @@ impl Recording {
         if self.pass == Some(key) {
             return true;
         }
+        // mac (`VICTORY_VISHAIR_PROBE`): the strand hair's target is downloaded
+        // now, with the pass that drew it still the last thing in the stream.
+        if let Some(t) = self.strand_target.take() {
+            self.snapshot_of(&t, true);
+        }
         self.end_pass();
         let mut color_meta: Vec<Option<ColorMeta>> = Vec::with_capacity(self.colors.len());
         let mut size = (0, 0);
@@ -1804,6 +1906,18 @@ impl Recording {
             self.post_probe = post_probe;
         }
         self.probe_pipeline(p);
+        // mac (`VICTORY_VISHAIR_PROBE`): the strand hair's draws render the
+        // visibility buffer a later pass classifies, so a window says what the
+        // port gave them - the formats, blend, depth state and the quad sample
+        // mask - and, once a window, what they left in that target
+        // (`crate::vishair`, the frame line's `strand_` fields).
+        if crate::vishair::on()
+            && p.stages
+                .iter()
+                .any(|(shader, v)| *v == Visibility::Pixel && crate::hair_probe::draws_hair(&shader.hash))
+        {
+            self.note_strand_draw(p);
+        }
         // Prepare any expanded rectangle vertex buffers before writing into stream.
         let mut expanded_slots: Vec<(u32, Handle, u32)> = Vec::new();
         if let Some((rects, first, indexed)) = expand {
@@ -2674,6 +2788,16 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         if alone {
             r.current.stream.compute_boundary();
         }
+        // mac (`VICTORY_VISHAIR_PROBE`): the threads this dispatch launches
+        // against the work the pass's own record and strand bytes say there is
+        // (`crate::vishair::note_work`).
+        if crate::vishair::wants_work()
+            && p.stages
+                .first()
+                .is_some_and(|(shader, _)| crate::vishair::is_vis(&shader.hash))
+        {
+            crate::vishair::note_work(Some(groups), p.threads, None, vis_constants(&r.roots[1]));
+        }
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         if alone {
             r.current.stream.compute_boundary();
@@ -3174,6 +3298,24 @@ impl Recording {
             );
             if alone {
                 self.current.stream.compute_boundary();
+            }
+            // mac (`VICTORY_VISHAIR_PROBE`): as the direct dispatch above. The
+            // record's counts are read here, at encode time, only to say what
+            // they held: the dispatch itself takes them on the GPU
+            // (`Stream::indirect`), so a record the pass upstream has not
+            // written yet is not what is launched.
+            if crate::vishair::wants_work()
+                && p.stages
+                    .first()
+                    .is_some_and(|(shader, _)| crate::vishair::is_vis(&shader.hash))
+            {
+                let mut record = [0u8; 12];
+                let args = crate::host::read_into(records_va as *const u8, &mut record).then(|| {
+                    std::array::from_fn(|i| {
+                        u32::from_le_bytes([record[4 * i], record[4 * i + 1], record[4 * i + 2], record[4 * i + 3]])
+                    })
+                });
+                crate::vishair::note_work(None, p.threads, args, vis_constants(&self.roots[1]));
             }
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             if alone {
@@ -4380,6 +4522,18 @@ fn hair_indirect(
             count.map(|va| va as *const u8),
         );
     }
+}
+
+/// mac: the compute roots' constants, as the pass reads its own work from them:
+/// `s6` (the first dword) picks the byte of `t71`'s record that is a strand's
+/// record count, and `s9` (the fourth) is the object record the shader
+/// multiplies by 336 bytes. The last constant root is the one the console keeps
+/// its 4 immediate dwords in.
+fn vis_constants(roots: &[Root]) -> Option<(u32, u32)> {
+    roots.iter().find_map(|r| match r {
+        Root::Constants(c) if c.len() >= 4 => Some((c[0], c[3])),
+        _ => None,
+    })
 }
 
 /// mac: the title memory a strand read names, as the CPU sees it — a buffer's

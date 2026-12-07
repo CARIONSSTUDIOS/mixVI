@@ -513,7 +513,12 @@ fn pay(owed: Owed) {
     // whether a pass wrote what its reader should see.
     for snapshot in &snapshots {
         let (nonzero, texels, mean) = snapshot.count();
-        crate::vishair::note_snapshot(nonzero, texels, mean);
+        if snapshot.strand {
+            // The raster path's own target, the buffer its reader classifies.
+            crate::vishair::note_strand_snapshot(nonzero, texels, mean);
+        } else {
+            crate::vishair::note_snapshot(nonzero, texels, mean);
+        }
     }
     for (address, what, bytes) in owed.writes {
         what.write(address as *mut u8, bytes);

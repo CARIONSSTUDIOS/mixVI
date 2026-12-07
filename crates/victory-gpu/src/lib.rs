@@ -175,6 +175,10 @@ mod physical_runs;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ranges;
+// mac: `VICTORY_RAY_PROBE=1`, the screen probes' ray activation's inputs and
+// what the port bound for them; plain std, so its rules' tests run everywhere.
+#[cfg(any(windows, test))]
+mod ray_probe;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ray_skip;

@@ -171,7 +171,7 @@ pub(crate) struct MetalTexture {
     /// chain; a low-detail copy, made where a whole one would be refused at
     /// the cache's cap, keeps only the smaller mips and its views name them
     /// (`VICTORY_METAL_TEXTURE_LOW_KB`).
-    first_mip: u32,
+    pub(crate) first_mip: u32,
     /// The finest title mip level a handle's texture holds
     /// ([`external_texture_chain`]): its levels come and go in place, so it
     /// holds every level from here down while nothing finer has been uploaded
@@ -464,6 +464,26 @@ fn record_target_span(start: usize, size: usize, key: TexKey) {
 /// target (its console size is only known for those).
 pub(crate) fn console_bytes(t: &MetalTexture) -> usize {
     t.console_size
+}
+
+/// How many live Metal textures name the title memory at `memory`, and whether
+/// a live GPU target's console span covers it (`VICTORY_RAY_PROBE`): the two
+/// ways a sampled view of one address can be of a resource other than the one
+/// its record names, since [`tex_key`] holds an address and a shape and no
+/// owner.
+pub(crate) fn twins_at(memory: usize) -> (usize, bool) {
+    let twins = BY_MEMORY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|by| by.get(&memory))
+        .map_or(0, |keys| keys.len());
+    let span = TARGET_SPANS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(start, end, _)| crate::alias_blame::overlaps(memory, 1, (start, end)));
+    (twins, span)
 }
 
 /// mac (`VICTORY_VISHAIR_PROBE`): the first live render target's span that

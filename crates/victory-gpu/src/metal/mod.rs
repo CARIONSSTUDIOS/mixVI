@@ -972,6 +972,9 @@ impl Metal {
             // mac: which way one surface comes to show another resource's
             // picture (`VICTORY_ALIAS_BLAME`).
             crate::alias_blame::log(frames);
+            // mac: what the screen probes' ray activation reads, and what the
+            // port bound for it, once a window (`VICTORY_RAY_PROBE`).
+            crate::ray_probe::report(frames);
             // mac: the indirect light stand-in's passes, when they run here
             // (`VICTORY_AMBIENT=estimate`, or a plain on value under metal).
             crate::ambient_estimate::log(frames);

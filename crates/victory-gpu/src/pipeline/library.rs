@@ -711,7 +711,7 @@ pub(crate) fn save(now: bool) {
     let Some(library) = library() else {
         // Metal has no D3D12 ID3D12PipelineLibrary, but still persists the
         // early-pipelines list so subsequent runs pre-warm Metal PSOs upfront.
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) {
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) && !now {
             return;
         }
         let used = used().as_ref().map(Used::list).unwrap_or_default();
@@ -1082,7 +1082,10 @@ pub(crate) fn early_place(key: &str) -> Option<usize> {
 
 /// The title pipeline with `key` was drawn or dispatched with.
 pub(crate) fn note_used(key: &str) {
-    if used().get_or_insert_with(Used::default).note(key) {
+    let mut guard = used();
+    let u = guard.get_or_insert_with(Used::default);
+    let was_known = u.before.contains_key(key);
+    if u.note(key) && !was_known {
         USED_CHANGED.store(true, Ordering::Relaxed);
     }
 }

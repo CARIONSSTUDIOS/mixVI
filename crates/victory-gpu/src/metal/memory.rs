@@ -2885,7 +2885,7 @@ fn finish_removed(removed: Removed) {
 
 fn split_lazy_wraps() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| crate::switch::on("VICTORY_METAL_SPLIT_LAZY_WRAPS"))
+    *ENABLED.get_or_init(|| std::env::var("VICTORY_METAL_SPLIT_LAZY_WRAPS").ok().as_deref() != Some("0"))
 }
 
 /// A zero-size release at the reservation base includes committed islands

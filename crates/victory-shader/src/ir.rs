@@ -786,6 +786,16 @@ const DROPPED: &[&str] = &[
 /// SSA pass fills in.
 type Effects = (Vec<(Reg, Value)>, Vec<(Reg, Value)>);
 
+/// Registers an instruction reads as operands (without synthetic-site handling
+/// beyond the instruction's own fields).
+pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
+    let lanes = 1 + u8::from(p.wave64);
+    effects(&inst.machine, &inst.fields, inst.name(), lanes, 256, None)
+        .ok()
+        .flatten()
+        .map_or_else(Vec::new, |(r, _)| r.into_iter().map(|(reg, _)| reg).collect())
+}
+
 /// Registers an instruction reads and writes, one per dword, or `None` if
 /// the IR drops it.
 fn effects(

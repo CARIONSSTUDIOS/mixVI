@@ -211,4 +211,73 @@ impl Lower<'_> {
         }
         None
     }
+
+    /// A 32-bit denormal as the console's float mode reads it: a zero of its
+    /// sign, decided on the bits (the host's own denormal mode varies), or
+    /// by a compare with zero on a host that compares denormals as zeros
+    /// ([`Self::daz`]).
+    pub(super) fn ftz(&mut self, f: V) -> V {
+        if let Some(r) = self.ftz_known(f) {
+            return r;
+        }
+        let c = self.cur;
+        let x = self.as_int(f);
+        let tiny = if self.daz(&[f]) {
+            let zero = self.s.m.f32(0);
+            self.s.m.cmp(c, pred::OEQ, f, zero)
+        } else {
+            let (exp, zero) = (self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
+            let e = self.s.m.bin(c, Bin::And, x, exp);
+            self.s.m.cmp(c, pred::EQ, e, zero)
+        };
+        let sign = self.s.m.i32(0x8000_0000);
+        let s = self.s.m.bin(c, Bin::And, x, sign);
+        let r = self.s.m.select(c, tiny, s, x);
+        let r = self.as_float(r);
+        self.note_flushed(r);
+        r
+    }
+
+    /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
+    /// FMax/FMin, but of the operands with denormals read as zeros and with
+    /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
+    /// select DXIL specifies gives either zero.
+    pub(super) fn max_min(&mut self, max: bool, a: V, b: V) -> V {
+        let flushed = |l: &Self, v: V| l.known.flushed.contains(&v) || l.known.from_int.contains(&v);
+        let r = match self.max_min_known(max, a, b) {
+            Some(r) => r,
+            None if flushed(self, a) && flushed(self, b) => self.max_min_flushed(max, a, b),
+            // Equal operands are the host's equal ones, denormals among them.
+            None if self.daz(&[a, b]) => {
+                let r = self.max_min_flushed(max, a, b);
+                self.ftz(r)
+            }
+            None => {
+                let (a, b) = (self.ftz(a), self.ftz(b));
+                self.max_min_flushed(max, a, b)
+            }
+        };
+        self.note_flushed(r);
+        r
+    }
+
+    /// Whether the host compares and adds `operands` with denormals read as
+    /// zeros where it may (Apple GPUs, [`super::Mac::fast_flush`]): none is a
+    /// constant, which its compiler would fold as IEEE numbers.
+    pub(super) fn daz(&self, operands: &[V]) -> bool {
+        self.x.mac.fast_flush && !operands.iter().any(|&v| self.s.m.maybe_constant(v))
+    }
+
+    /// [`Self::max_min`] of operands without denormals: the host's, except
+    /// that of equal operands (two zeros, the one place it may choose) it
+    /// is +0 unless both are -0 (max), -0 unless neither (min).
+    pub(super) fn max_min_flushed(&mut self, max: bool, a: V, b: V) -> V {
+        let c = self.cur;
+        let r = self.binary(if max { 35 } else { 36 }, a, b);
+        let (ia, ib) = (self.as_int(a), self.as_int(b));
+        let tie = self.s.m.bin(c, if max { Bin::And } else { Bin::Or }, ia, ib);
+        let tie = self.as_float(tie);
+        let equal = self.s.m.cmp(c, pred::OEQ, a, b);
+        self.s.m.select(c, equal, tie, r)
+    }
 }

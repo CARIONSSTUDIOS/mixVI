@@ -858,8 +858,16 @@ impl Metal {
             let (up_held, up_taken) = crate::metal_upload::take_counts();
             let targets_deferred_slots = crate::descriptor::metal::deferred_target_slots();
             // mac: slots a draw found without a new picture - the one it kept
-            // (`VICTORY_METAL_KEEP_STALE`) or a 1x1 stand-in over zeros.
-            let (slots_kept_stale, slots_stood_in) = crate::descriptor::metal::stale_stats();
+            // (`VICTORY_METAL_KEEP_STALE`) or a 1x1 stand-in over zeros, and
+            // that count broken up by why the picture could not be made
+            // (`slots_stood_in_why`).
+            let (slots_kept_stale, slots_stood_in, slots_stood_in_why) =
+                crate::descriptor::metal::stale_stats();
+            // mac: of those, the stand-ins a draw actually named, and the ones
+            // its make did not repair - what is on screen, where
+            // `slots_stood_in` is mostly heap entries no draw reads.
+            let (slots_stood_in_sampled, slots_stood_in_sampled_stuck) =
+                crate::descriptor::metal::sampled_stand_in_stats();
             let set = self.residency();
             let (shadows, shadows_bytes, shadow_blocks_bytes) = crate::descriptor::metal::shadow_stats();
             let device_budget = budget::settings().map_or(0, |s| s.budget);
@@ -967,6 +975,9 @@ impl Metal {
                 targets_deferred_slots,
                 slots_kept_stale,
                 slots_stood_in,
+                slots_stood_in_why = ?slots_stood_in_why,
+                slots_stood_in_sampled,
+                slots_stood_in_sampled_stuck,
                 targets_forgotten,
                 device_mib = set.allocated >> 20,
                 device_budget_mib = device_budget >> 20,

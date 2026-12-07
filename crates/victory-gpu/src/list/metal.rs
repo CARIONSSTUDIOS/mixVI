@@ -1208,6 +1208,14 @@ impl Recording {
                 let at = handle + u64::from(u.table_offset_dwords) * 4;
                 if at >= start && at < end {
                     let index = ((at - start) / step) as u32;
+                    // mac: this draw names this slot, so a stand-in in it is
+                    // content missing on screen, not a heap entry no draw
+                    // reads (`slots_stood_in_sampled`); whether the make the
+                    // mirror below does repairs it says whether the frame goes
+                    // on sampling black (`slots_stood_in_sampled_stuck`).
+                    if twin.stands_in(index) {
+                        crate::descriptor::metal::note_sampled_stand_in();
+                    }
                     // A draw reads this slot now, even where its record has not
                     // changed since it was mirrored: note the copy in use so it
                     // stays in (or goes back into) the GPU's residency set
@@ -1282,6 +1290,9 @@ impl Recording {
             if !dirty_heap.is_empty() {
                 twin.sync_indices(&mut dirty_heap, true);
                 for &(idx, _) in &dirty_heap {
+                    if twin.stands_in(idx) {
+                        crate::descriptor::metal::note_sampled_after_make();
+                    }
                     if let Some(dt) = twin.depth_at(idx) {
                         self.pending_twin_uses.push(dt);
                     }
@@ -1292,6 +1303,9 @@ impl Recording {
             } else if dirty_len > 0 {
                 twin.sync_indices(&mut dirty_stack[..dirty_len], true);
                 for &(idx, _) in &dirty_stack[..dirty_len] {
+                    if twin.stands_in(idx) {
+                        crate::descriptor::metal::note_sampled_after_make();
+                    }
                     if let Some(dt) = twin.depth_at(idx) {
                         self.pending_twin_uses.push(dt);
                     }

@@ -241,6 +241,9 @@ struct SlotMeta {
     /// stand-in and is marked for the next draw that samples it to make the
     /// copy (`VICTORY_METAL_TEXTURE_CULL`).
     deferred: bool,
+    /// Why the slot is left on a stand-in, as a [`StandIn`] (`None`: it is
+    /// not), so the frame line can say which reason dominates.
+    stand_in: Option<StandIn>,
     /// Non-zero when this slot views an uncreated GPU target at `memory` that
     /// should wake when that target is created.
     deferred_target_memory: usize,
@@ -572,6 +575,29 @@ impl MetalHeap {
     #[inline]
     pub(crate) fn deferred_at(&self, index: u32) -> bool {
         index < self.count && self.keys[index as usize].load(Ordering::Acquire) == FORGOTTEN_KEY
+    }
+
+    /// Whether slot `index` holds a stand-in rather than a picture: it shows
+    /// the null view its record falls back to (a texture slot with no copy),
+    /// or it is marked to be made again ([`StandIn`], which a slot whose make
+    /// failed is not). What a draw that reads it shows is missing content,
+    /// whatever put the stand-in there.
+    #[inline]
+    pub(crate) fn stands_in(&self, index: u32) -> bool {
+        if index >= self.count {
+            return false;
+        }
+        let idx = index as usize;
+        if self.keys[idx].load(Ordering::Acquire) == FORGOTTEN_KEY {
+            return true;
+        }
+        let null = self.slot_nulls[idx].load(Ordering::Relaxed);
+        // A buffer view's slot keeps no null (0), so only texture slots can
+        // stand in this way.
+        null != 0 && {
+            // SAFETY: inside our entries.
+            unsafe { self.entries.add(idx).read() }.view == null
+        }
     }
 
     /// Maximum deferred texture slots resolved per frame during speculative
@@ -1293,8 +1319,8 @@ impl MetalHeap {
             let kept = unsafe { self.entries.add(idx_u).read() };
             (kept, stripe.get(&index).cloned())
         } else {
-            if meta.deferred {
-                STOOD_IN.fetch_add(1, Ordering::Relaxed);
+            if let Some(why) = meta.stand_in {
+                stood_in(why);
             }
             (entry, meta.texture)
         };
@@ -2032,10 +2058,121 @@ pub(crate) fn keep_stale() -> bool {
 static KEPT_STALE: AtomicU64 = AtomicU64::new(0);
 static STOOD_IN: AtomicU64 = AtomicU64::new(0);
 
+/// Why a slot was left on a 1x1 stand-in: what stopped its picture being
+/// made. Counted apart ([`STOOD_IN_WHY`]) so one run says which dominates;
+/// `slots_stood_in` alone could not tell a cache miss under
+/// `VICTORY_METAL_TEXTURE_CULL` from a view of a GPU target the title never
+/// created, and only the first of those is a picture that should be on screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StandIn {
+    /// A sync that does not make copies (`sync_ranges`, the round before a
+    /// submission) found no cached copy of the texture: only what a draw
+    /// samples is made (`VICTORY_METAL_TEXTURE_CULL`), and no draw has named
+    /// this slot yet.
+    NotCached = 1,
+    /// The copy was refused at the cache's cap, so it cannot be made now.
+    Refused = 2,
+    /// A view of a GPU target the title has not created: the slot waits for
+    /// the target and wakes when it is created (`wake_target_memory`).
+    TargetWaiting = 3,
+    /// A view of a depth target as unordered: DSV creation never wakes it, so
+    /// only an explicit root table makes it.
+    TargetDepth = 4,
+    /// The copy was asked for and still did not come (the title texture has no
+    /// memory yet), which leaves the slot on the stand-in under its own
+    /// record's key: nothing asks again until the title rewrites the slot.
+    MakeFailed = 5,
+    /// The wrap instance the slot's view named went: its view is gone
+    /// ([`forget_uses`]) and nothing may read it.
+    WrapGone = 6,
+}
+
+/// Every [`StandIn`] and its name in the frame line, in count order
+/// (`STOOD_IN_WHY[reason - 1]`).
+pub(crate) const STAND_IN_NAMES: [&str; 6] = [
+    "not_cached",
+    "refused",
+    "target_waiting",
+    "target_depth",
+    "make_failed",
+    "wrap_gone",
+];
+
+/// Stand-ins since the last report, by [`StandIn`].
+static STOOD_IN_WHY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Slots a draw named in its root table while they held a stand-in
+/// ([`MetalHeap::stands_in`]), and how many of those still held one after the
+/// make the draw's own recording does (`sync_indices(.., create = true)`).
+/// `slots_stood_in` counts slot rebuilds, most of them in heaps no draw reads;
+/// these two count what is actually on screen: the first is what a frame
+/// samples as missing content, the second what it goes on sampling black.
+static SAMPLED_STAND_IN: AtomicU64 = AtomicU64::new(0);
+static SAMPLED_AFTER_MAKE: AtomicU64 = AtomicU64::new(0);
+
+/// A draw named a slot that held a stand-in ([`SAMPLED_STAND_IN`]).
+pub(crate) fn note_sampled_stand_in() {
+    SAMPLED_STAND_IN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A draw named a slot that held a stand-in and still does after its make
+/// ([`SAMPLED_AFTER_MAKE`]).
+pub(crate) fn note_sampled_after_make() {
+    SAMPLED_AFTER_MAKE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `(slots_stood_in_sampled, slots_stood_in_sampled_stuck)` since the last
+/// call: stand-ins a draw in the window actually named, and those the make it
+/// caused did not repair.
+pub(crate) fn sampled_stand_in_stats() -> (u64, u64) {
+    (
+        SAMPLED_STAND_IN.swap(0, Ordering::Relaxed),
+        SAMPLED_AFTER_MAKE.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// Counts one slot left on a stand-in, with its reason.
+fn stood_in(why: StandIn) {
+    STOOD_IN.fetch_add(1, Ordering::Relaxed);
+    STOOD_IN_WHY[why as usize - 1].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `slots_stood_in` broken up by reason, for the frame line: the reasons seen
+/// in the window and their counts (`not_cached=396000 target_waiting=2551`),
+/// or `-` when none. Nothing is printed for a reason that did not happen.
+pub(crate) struct StoodInWhy([(&'static str, u64); 6]);
+
+impl std::fmt::Debug for StoodInWhy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut any = false;
+        for &(name, n) in &self.0 {
+            if n == 0 {
+                continue;
+            }
+            if any {
+                f.write_str(" ")?;
+            }
+            any = true;
+            write!(f, "{name}={n}")?;
+        }
+        if any { Ok(()) } else { f.write_str("-") }
+    }
+}
+
 /// Stand-in bookkeeping for the frame summary: `(kept_stale, stood_in)` since
-/// the last call, slots that a draw in the window found without a new picture.
-pub(crate) fn stale_stats() -> (u64, u64) {
-    (KEPT_STALE.swap(0, Ordering::Relaxed), STOOD_IN.swap(0, Ordering::Relaxed))
+/// the last call, slots that a draw in the window found without a new picture,
+/// and that count broken up by why ([`StandIn`]).
+pub(crate) fn stale_stats() -> (u64, u64, StoodInWhy) {
+    let mut why = [("", 0u64); 6];
+    for (i, (name, count)) in why.iter_mut().enumerate() {
+        *name = STAND_IN_NAMES[i];
+        *count = STOOD_IN_WHY[i].swap(0, Ordering::Relaxed);
+    }
+    (
+        KEPT_STALE.swap(0, Ordering::Relaxed),
+        STOOD_IN.swap(0, Ordering::Relaxed),
+        StoodInWhy(why),
+    )
 }
 
 /// Whether a slot's own last picture may stand in for a view it cannot make:
@@ -2087,7 +2224,7 @@ fn forget_uses(wrap_id: u64) {
                 if keeps {
                     KEPT_STALE.fetch_add(1, Ordering::Relaxed);
                 } else {
-                    STOOD_IN.fetch_add(1, Ordering::Relaxed);
+                    stood_in(StandIn::WrapGone);
                     let null_view = h.slot_nulls[slot].load(Ordering::Relaxed);
                     let view = if null_view != 0 { null_view } else { default_stand };
                     // SAFETY: inside its entries.
@@ -2584,10 +2721,15 @@ fn texture_entry(
         match crate::metal::texture::cached_as(resource, asked) {
             Some(t) => t,
             None => {
-                // Depth UAVs never wake on DSV creation (otherwise creating a
-                // shadow map DSV would eagerly allocate an unused depth twin).
-                if !(unordered && is_depth) {
+                // A depth UAV never wakes on DSV creation (otherwise creating
+                // a shadow map DSV would eagerly allocate an unused depth
+                // twin), where any other view of a target wakes when it is
+                // created.
+                if unordered && is_depth {
+                    meta.stand_in = Some(StandIn::TargetDepth);
+                } else {
                     meta.deferred_target_memory = memory;
+                    meta.stand_in = Some(StandIn::TargetWaiting);
                 }
                 meta.skip_speculative_target = skip_spec;
                 meta.deferred = true;
@@ -2608,15 +2750,23 @@ fn texture_entry(
             // (`VICTORY_METAL_TEXTURE_CACHE_MB`).
             None if crate::metal::texture::take_refused() => {
                 meta.deferred = true;
+                meta.stand_in = Some(StandIn::Refused);
                 return None;
             }
-            None => return None,
+            // The copy was asked for and brought nothing: the slot keeps its
+            // stand-in under its own record's key, so nothing asks again
+            // unless the title rewrites the slot.
+            None => {
+                meta.stand_in = Some(StandIn::MakeFailed);
+                return None;
+            }
         }
     } else {
         match crate::metal::texture::cached_as(resource, asked) {
             Some(t) => t,
             None => {
                 meta.deferred = true;
+                meta.stand_in = Some(StandIn::NotCached);
                 return None;
             }
         }

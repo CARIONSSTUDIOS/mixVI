@@ -124,11 +124,15 @@ enum SubmitJob {
         seq: u64,
         words: Vec<u64>,
         keep_bytes: Vec<Vec<u128>>,
-        owed: Owed,
+        /// Boxed: an `Owed` is 280 bytes, and the queue holds one enum per
+        /// pending job.
+        owed: Box<Owed>,
     },
     Uploads {
         seq: u64,
-        stream: super::Stream,
+        /// Boxed: a `Stream` is 688 bytes, which would otherwise be the size
+        /// of every queued job.
+        stream: Box<super::Stream>,
         staging: Vec<super::texture::Staging>,
     },
     /// `VICTORY_METAL_ASYNC_UPLOAD=1`: the frame's detile, in the place the
@@ -797,7 +801,7 @@ fn pump(s: &mut State, at: Cut) -> u32 {
             let pid = record_pending(o.writes.clone(), Vec::new());
             o.pending_ids.push(pid);
         }
-        enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o });
+        enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: Box::new(o) });
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
     // smaller so the GPU wakes up in < 0.7 ms while `victory metal submit`
@@ -1264,7 +1268,7 @@ fn upload_viewed() {
     if uploads.is_empty() {
         return;
     }
-    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: Box::new(uploads), staging });
 }
 
 /// A frame's detile made on a thread of its own (`VICTORY_DETILE_EARLY=1`):
@@ -1627,9 +1631,9 @@ fn workers() {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 let last = c.last;
                                 let p = if c.take_immediate(m.completed(), ordered) {
-                                    Some(owed)
+                                    Some(*owed)
                                 } else {
-                                    owe(&mut c.owed, last, owed);
+                                    owe(&mut c.owed, last, *owed);
                                     OWING.notify_one();
                                     None
                                 };
@@ -1690,7 +1694,7 @@ fn workers() {
                                 None => c.last,
                             };
                             owed.serial = s;
-                            owe(&mut c.owed, s, owed);
+                            owe(&mut c.owed, s, *owed);
                             OWING.notify_one();
                             s
                         };

@@ -1513,6 +1513,56 @@ static void update_fullscreen_aspect(void)
 
 // The layer's size in pixels from its bounds, on the main thread; set as
 // its drawable size when it differs (the window was resized).
+static void window_frame_path(char *buf, size_t n)
+{
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) { buf[0] = '\0'; return; }
+    snprintf(buf, n, "%s/Library/Caches/MIXVI/window-frame.txt", home);
+}
+
+static void save_window_frame(NSWindow *window)
+{
+    if (!window || (window.styleMask & NSWindowStyleMaskFullScreen)) return;
+    NSRect f = window.frame;
+    if (f.size.width < 320.0 || f.size.height < 200.0) return;
+    char dir[PATH_MAX], path[PATH_MAX];
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) return;
+    snprintf(dir, sizeof(dir), "%s/Library/Caches/MIXVI", home);
+    mkdir(dir, 0755);
+    window_frame_path(path, sizeof(path));
+    FILE *fp = fopen(path, "w");
+    if (fp) {
+        fprintf(fp, "%.1f %.1f %.1f %.1f\n", f.origin.x, f.origin.y, f.size.width, f.size.height);
+        fclose(fp);
+    }
+}
+
+static void restore_window_frame(NSWindow *window)
+{
+    if (!window || (window.styleMask & NSWindowStyleMaskFullScreen)) return;
+    char path[PATH_MAX];
+    window_frame_path(path, sizeof(path));
+    if (!path[0]) return;
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    double x = 0, y = 0, w = 0, h = 0;
+    int ok = (fscanf(fp, "%lf %lf %lf %lf", &x, &y, &w, &h) == 4);
+    fclose(fp);
+    if (!ok || w < 320.0 || h < 200.0 || w > 16384.0 || h > 16384.0) return;
+    NSRect target = NSMakeRect(x, y, w, h);
+    int on_screen = 0;
+    for (NSScreen *scr in [NSScreen screens]) {
+        if (!NSIsEmptyRect(NSIntersectionRect(target, scr.visibleFrame))) {
+            on_screen = 1;
+            break;
+        }
+    }
+    if (on_screen) {
+        [window setFrame:target display:YES];
+    }
+}
+
 static CGSize fit_layer(void)
 {
     __block CGSize size;
@@ -1570,6 +1620,14 @@ static NTSTATUS make_layer(void *p)
                         [center addObserverForName:event object:window queue:nil usingBlock:^(NSNotification *note) {
                             update_fullscreen_aspect();
                         }];
+                    }
+                    if (!headless()) {
+                        restore_window_frame(window);
+                        for (NSString *event in @[NSWindowDidMoveNotification, NSWindowDidResizeNotification, NSWindowWillCloseNotification]) {
+                            [center addObserverForName:event object:window queue:nil usingBlock:^(NSNotification *note) {
+                                save_window_frame(window);
+                            }];
+                        }
                     }
                 }
             });
@@ -1846,10 +1904,12 @@ struct fps_hud_uniform {
     float fps_color[4];
     float fg_color[4];
     float vram_color[4];
-    uint32_t row_len[6];
-    uint32_t meta[6]; // [0]=fps_start, [1]=fps_end, [2]=fg_start, [3]=fg_end, [4]=vram_start, [5]=vram_end
-    uint8_t chars[192]; // 6 rows x 32 chars
+    float err_color[4];
+    uint32_t row_len[9];
+    uint32_t meta[8]; // [0..1]=fps, [2..3]=fg, [4..5]=vram, [6..7]=err
+    uint8_t chars[288]; // 9 rows x 32 chars
     uint8_t graph[48];  // 48 frame-time samples (0..255 -> 0..100ms)
+    uint8_t _pad[12];
 };
 static NSString *const PRESENT_SOURCE = @
     "#include <metal_stdlib>\n"
@@ -1878,10 +1938,12 @@ static NSString *const PRESENT_SOURCE = @
     "    float4 fps_color;\n"
     "    float4 fg_color;\n"
     "    float4 vram_color;\n"
-    "    uint row_len[6];\n"
-    "    uint meta[6];\n"
-    "    uchar chars[192];\n"
+    "    float4 err_color;\n"
+    "    uint row_len[9];\n"
+    "    uint meta[8];\n"
+    "    uchar chars[288];\n"
     "    uchar graph[48];\n"
+    "    uchar _pad[12];\n"
     "};\n"
     "constant uchar kHudGlyphs[45][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
@@ -1932,12 +1994,12 @@ static NSString *const PRESENT_SOURCE = @
     "};\n"
     "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out, thread uchar &g_out) {\n"
     "    if (gp.x < 0 || gp.y < 0) return false;\n"
-    "    const int kRowY[6] = { 0, 10, 23, 33, 43, 56 };\n"
+    "    const int kRowY[9] = { 0, 10, 23, 33, 43, 53, 66, 76, 86 };\n"
     "    uint row = 99u, ry = 0u;\n"
-    "    for (uint r = 0u; r < 6u; r++) {\n"
+    "    for (uint r = 0u; r < 9u; r++) {\n"
     "        if (gp.y >= kRowY[r] && gp.y < kRowY[r] + 7) { row = r; ry = uint(gp.y - kRowY[r]); break; }\n"
     "    }\n"
-    "    if (row >= 6u) return false;\n"
+    "    if (row >= 9u) return false;\n"
     "    uint ci = uint(gp.x) / 6u;\n"
     "    uint gx = uint(gp.x) % 6u;\n"
     "    if (ci >= h.row_len[row] || gx >= 5u) return false;\n"
@@ -1968,7 +2030,7 @@ static NSString *const PRESENT_SOURCE = @
     "    float2 lp = (v.uv - float2(8.0 * sc, 6.0 * sc)) / sc;\n"
     "    float inner_w = 28.0 * 6.0;\n"
     "    // Subtle Apple Metal HUD hairline separators\n"
-    "    if (lp.x >= 0.0 && lp.x <= inner_w && (abs(lp.y - 20.0) < 0.55 || abs(lp.y - 53.0) < 0.55)) {\n"
+    "    if (lp.x >= 0.0 && lp.x <= inner_w && (abs(lp.y - 20.0) < 0.55 || abs(lp.y - 63.0) < 0.55)) {\n"
     "        bg = mix(bg, float4(1.0, 1.0, 1.0, 0.14), 0.75);\n"
     "    }\n"
     "    // Live status dot on Row 0 left\n"
@@ -1977,10 +2039,10 @@ static NSString *const PRESENT_SOURCE = @
     "        float da = clamp(0.5 - dot_d, 0.0, 1.0);\n"
     "        bg = mix(bg, float4(h.fps_color.rgb, 0.98), da);\n"
     "    }\n"
-    "    // Live 48-sample frame-time sparkline graph (y = 67..85)\n"
-    "    if (lp.x >= 0.0 && lp.x < inner_w && lp.y >= 67.0 && lp.y <= 85.0) {\n"
+    "    // Live 48-sample frame-time sparkline graph (y = 97..115)\n"
+    "    if (lp.x >= 0.0 && lp.x < inner_w && lp.y >= 97.0 && lp.y <= 115.0) {\n"
     "        float gx = lp.x / inner_w;\n"
-    "        float gy = (85.0 - lp.y) / 18.0; // 0 = bottom (0ms), 1 = top (100ms)\n"
+    "        float gy = (115.0 - lp.y) / 18.0; // 0 = bottom (0ms), 1 = top (100ms)\n"
     "        float4 gcol = float4(0.02, 0.025, 0.035, 0.65);\n"
     "        // 33.3ms (30 FPS) and 66.7ms (15 FPS) reference guide lines\n"
     "        if (abs(gy - 0.333) < 0.032) gcol = mix(gcol, float4(0.19, 0.82, 0.35, 0.40), 0.7);\n"
@@ -2006,11 +2068,12 @@ static NSString *const PRESENT_SOURCE = @
     "        float3 fg = is_num ? float3(0.95, 0.96, 0.98) : float3(0.58, 0.63, 0.70);\n"
     "        if (row == 0u) {\n"
     "            if (ci >= h.meta[0] && ci < h.meta[1]) fg = h.fps_color.rgb;\n"
-    "            else if (ci < 7u) fg = float3(0.86, 0.90, 0.95);\n"
     "        } else if (row == 1u) {\n"
     "            if (ci >= h.meta[2] && ci < h.meta[3]) fg = h.fg_color.rgb;\n"
-    "        } else if (row == 5u) {\n"
+    "        } else if (row == 6u) {\n"
     "            if (ci >= h.meta[4] && ci < h.meta[5]) fg = h.vram_color.rgb;\n"
+    "        } else if (row == 8u) {\n"
+    "            if (ci >= h.meta[6] && ci < h.meta[7]) fg = h.err_color.rgb;\n"
     "        }\n"
     "        return float4(fg, 0.98 * edge_a);\n"
     "    }\n"
@@ -2054,17 +2117,20 @@ static uint8_t hud_char_code(char ch)
 
 static os_unfair_lock hud_lock = OS_UNFAIR_LOCK_INIT;
 static double hud_gpu_ms = 0.0, hud_enc_ms = 0.0, hud_sync_ms = 0.0;
-static double hud_up_ms = 0.0, hud_reap_ms = 0.0, hud_pres_ms = 0.0;
+static double hud_up_ms = 0.0, hud_pump_ms = 0.0, hud_reap_ms = 0.0, hud_pres_ms = 0.0;
+static double hud_budget_gb = 0.0;
 
-static void hud_update_timings(u64 gpu_us, u64 enc_us, u64 sync_us, u64 up_us, u64 reap_us, u64 pres_us)
+static void hud_update_timings(u64 gpu_us, u64 enc_us, u64 sync_us, u64 up_us, u64 pump_us, u64 reap_us, u64 pres_us, u64 budget_mb)
 {
     os_unfair_lock_lock(&hud_lock);
-    hud_gpu_ms  = (double)gpu_us  * 1e-3;
-    hud_enc_ms  = (double)enc_us  * 1e-3;
-    hud_sync_ms = (double)sync_us * 1e-3;
-    hud_up_ms   = (double)up_us   * 1e-3;
-    hud_reap_ms = (double)reap_us * 1e-3;
-    hud_pres_ms = (double)pres_us * 1e-3;
+    hud_gpu_ms    = (double)gpu_us  * 1e-3;
+    hud_enc_ms    = (double)enc_us  * 1e-3;
+    hud_sync_ms   = (double)sync_us * 1e-3;
+    hud_up_ms     = (double)up_us   * 1e-3;
+    hud_pump_ms   = (double)pump_us * 1e-3;
+    hud_reap_ms   = (double)reap_us * 1e-3;
+    hud_pres_ms   = (double)pres_us * 1e-3;
+    hud_budget_gb = (double)budget_mb / 1024.0;
     os_unfair_lock_unlock(&hud_lock);
 }
 
@@ -2072,9 +2138,12 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
 {
     static u64 disp_ts[64], real_ts[64];
     static int d_head = 0, d_count = 0, r_head = 0, r_count = 0;
-    static double disp_fps = -1.0, real_fps = -1.0, frame_ms = -1.0;
+    static double disp_fps = -1.0, real_fps = -1.0, frame_ms = -1.0, disp_cb_pf = 0.0;
     static double disp_ram_gb = -1.0, disp_mtl_gb = -1.0, disp_mtl_max_gb = -1.0;
+    static double disp_res_gb = 0.0, disp_buf_gb = 0.0;
+    static u64 disp_res_allocs = 0, disp_evict_mb = 0, disp_gpu_errs = 0;
     static u64 last_update = 0, last_sys_update = 0, last_real_ns = 0;
+    static u64 prev_serial = 0, real_since_cb = 0;
     static uint8_t graph_ring[48];
     static int graph_head = 0;
 
@@ -2099,6 +2168,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         real_ts[r_head] = now;
         r_head = (r_head + 1) & 63;
         if (r_count < 64) r_count++;
+        real_since_cb++;
     }
 
     if (d_count >= 2 && (last_update == 0 || now - last_update >= 200000000ull)) {
@@ -2125,6 +2195,13 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
             real_fps = (double)(rn - 1) / ((double)(now - rold) * 1e-9);
             frame_ms = (real_fps > 0.01) ? (1000.0 / real_fps) : 999.9;
         }
+        u64 cur_ser = last_serial;
+        if (real_since_cb > 0 && cur_ser >= prev_serial) {
+            double cbf = (double)(cur_ser - prev_serial) / (double)real_since_cb;
+            disp_cb_pf = (disp_cb_pf <= 0.01) ? cbf : (disp_cb_pf * 0.65 + cbf * 0.35);
+        }
+        prev_serial = cur_ser;
+        real_since_cb = 0;
         last_update = now;
     }
 
@@ -2140,48 +2217,79 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
             disp_mtl_gb = (double)device.currentAllocatedSize / 1073741824.0;
             disp_mtl_max_gb = (double)device.recommendedMaxWorkingSetSize / 1073741824.0;
         }
+        os_unfair_lock_lock(&residency_lock);
+        u64 rb = 0, ra = 0;
+        for (int s = 0; s < RES_SHARDS; s++) {
+            if (res_shards[s]) {
+                rb += res_shards[s].allocatedSize;
+                ra += res_shards[s].allocationCount;
+            }
+        }
+        disp_res_gb = (double)rb / 1073741824.0;
+        disp_res_allocs = ra;
+        disp_buf_gb = (double)residency_buf_bytes / 1073741824.0;
+        disp_evict_mb = residency_evicted_bytes >> 20;
+        os_unfair_lock_unlock(&residency_lock);
+        disp_gpu_errs = error_word ? atomic_load(error_word) : 0;
     }
 
     double g_ms = hud_gpu_ms, e_ms = hud_enc_ms, s_ms = hud_sync_ms;
-    double u_ms = hud_up_ms, r_ms = hud_reap_ms, p_ms = hud_pres_ms;
-    double dfps = disp_fps, rfps = real_fps, fms = frame_ms;
+    double u_ms = hud_up_ms, pm_ms = hud_pump_ms, r_ms = hud_reap_ms, p_ms = hud_pres_ms;
+    double b_gb = hud_budget_gb;
+    double dfps = disp_fps, rfps = real_fps, fms = frame_ms, cb_pf = disp_cb_pf;
     double ram_g = disp_ram_gb, mtl_g = disp_mtl_gb, mtl_max = disp_mtl_max_gb;
+    double res_g = disp_res_gb, buf_g = disp_buf_gb;
+    u64 res_allocs = disp_res_allocs, evict_mb = disp_evict_mb, gpu_errs = disp_gpu_errs;
     uint8_t graph_snap[48];
     for (int i = 0; i < 48; i++) graph_snap[i] = graph_ring[(graph_head + i) % 48];
     os_unfair_lock_unlock(&hud_lock);
 
     int fg_on = framegen_enabled();
     const char *fg_label = !fg_on ? "OFF   " : ((did_fg || is_fg_2nd) ? "2x ON " : "BYPASS");
+    double gap_ms = (fms > 0.0 && fms > g_ms) ? (fms - g_ms) : 0.0;
+    int gpu_pct = (fms > 0.1) ? (int)(g_ms / fms * 100.0 + 0.5) : 0;
+    if (gpu_pct < 0) gpu_pct = 0;
+    if (gpu_pct > 100) gpu_pct = 100;
+    double mtl_cap = (b_gb > 0.1) ? b_gb : mtl_max;
 
-    char rows[6][33];
+    char rows[9][33];
     if (dfps >= 0.0 && fg_on && (did_fg || is_fg_2nd) && rfps >= 0.0) {
-        snprintf(rows[0], sizeof(rows[0]), " METAL %5.1f FPS  %4.1f NAT", dfps > 999.9 ? 999.9 : dfps, rfps > 999.9 ? 999.9 : rfps);
+        snprintf(rows[0], sizeof(rows[0]), "  %5.1f FPS %5.1f NAT %3d%%G", dfps > 999.9 ? 999.9 : dfps, rfps > 999.9 ? 999.9 : rfps, gpu_pct);
     } else if (dfps >= 0.0) {
-        snprintf(rows[0], sizeof(rows[0]), " METAL %5.1f FPS", dfps > 999.9 ? 999.9 : dfps);
+        snprintf(rows[0], sizeof(rows[0]), "  %5.1f FPS       GPU %3d%%", dfps > 999.9 ? 999.9 : dfps, gpu_pct);
     } else {
-        snprintf(rows[0], sizeof(rows[0]), " METAL  --.- FPS");
+        snprintf(rows[0], sizeof(rows[0]), "   --.- FPS       GPU  --%%");
     }
 
     if (fms >= 0.0) {
-        snprintf(rows[1], sizeof(rows[1]), "FG:%s    FRAME %5.1fms", fg_label, fms > 999.9 ? 999.9 : fms);
+        snprintf(rows[1], sizeof(rows[1]), "FG:%s     FRAME %5.1fms", fg_label, fms > 999.9 ? 999.9 : fms);
     } else {
-        snprintf(rows[1], sizeof(rows[1]), "FG:%s    FRAME  --.-ms", fg_label);
+        snprintf(rows[1], sizeof(rows[1]), "FG:%s     FRAME  --.-ms", fg_label);
     }
 
-    snprintf(rows[2], sizeof(rows[2]), "GPU  %5.1fms  ENC  %5.1fms", g_ms > 999.9 ? 999.9 : g_ms, e_ms > 999.9 ? 999.9 : e_ms);
-    snprintf(rows[3], sizeof(rows[3]), "SYNC %5.1fms  UP   %5.1fms", s_ms > 999.9 ? 999.9 : s_ms, u_ms > 999.9 ? 999.9 : u_ms);
-    snprintf(rows[4], sizeof(rows[4]), "REAP %5.1fms  PRES %5.1fms", r_ms > 999.9 ? 999.9 : r_ms, p_ms > 999.9 ? 999.9 : p_ms);
+    snprintf(rows[2], sizeof(rows[2]), "GPU  %5.1fms  GAP  %5.1fms", g_ms > 999.9 ? 999.9 : g_ms, gap_ms > 999.9 ? 999.9 : gap_ms);
+    snprintf(rows[3], sizeof(rows[3]), "ENC  %5.1fms  SYNC %5.1fms", e_ms > 999.9 ? 999.9 : e_ms, s_ms > 999.9 ? 999.9 : s_ms);
+    snprintf(rows[4], sizeof(rows[4]), "UP   %5.1fms  PUMP %5.1fms", u_ms > 999.9 ? 999.9 : u_ms, pm_ms > 999.9 ? 999.9 : pm_ms);
+    snprintf(rows[5], sizeof(rows[5]), "REAP %5.1fms  PRES %5.1fms", r_ms > 999.9 ? 999.9 : r_ms, p_ms > 999.9 ? 999.9 : p_ms);
 
-    if (ram_g >= 0.0 && mtl_g >= 0.0 && mtl_max > 0.1) {
-        snprintf(rows[5], sizeof(rows[5]), "RAM %4.1fG  MTL %4.1f/%4.1fG", ram_g > 99.9 ? 99.9 : ram_g, mtl_g > 99.9 ? 99.9 : mtl_g, mtl_max > 99.9 ? 99.9 : mtl_max);
+    if (ram_g >= 0.0 && mtl_g >= 0.0 && mtl_cap > 0.1) {
+        snprintf(rows[6], sizeof(rows[6]), "RAM %4.1fG  MTL %4.1f/%4.1fG", ram_g > 99.9 ? 99.9 : ram_g, mtl_g > 99.9 ? 99.9 : mtl_g, mtl_cap > 99.9 ? 99.9 : mtl_cap);
     } else if (ram_g >= 0.0) {
-        snprintf(rows[5], sizeof(rows[5]), "RAM %4.1fG  MTL --.-/--.-G", ram_g > 99.9 ? 99.9 : ram_g);
+        snprintf(rows[6], sizeof(rows[6]), "RAM %4.1fG  MTL --.-/--.-G", ram_g > 99.9 ? 99.9 : ram_g);
     } else {
-        snprintf(rows[5], sizeof(rows[5]), "RAM --.-G  MTL --.-/--.-G");
+        snprintf(rows[6], sizeof(rows[6]), "RAM --.-G  MTL --.-/--.-G");
     }
+
+    snprintf(rows[7], sizeof(rows[7]), "RES %4.1fG  BUF %4.1fG %4llu",
+             res_g > 99.9 ? 99.9 : res_g, buf_g > 99.9 ? 99.9 : buf_g,
+             res_allocs > 9999 ? 9999ull : res_allocs);
+    snprintf(rows[8], sizeof(rows[8]), "CB %4.1f/F  EV %4lluM ERR %2llu",
+             cb_pf > 99.9 ? 99.9 : cb_pf,
+             evict_mb > 9999 ? 9999ull : evict_mb,
+             gpu_errs > 99 ? 99ull : gpu_errs);
 
     memset(hud, 0, sizeof(*hud));
-    for (int r = 0; r < 6; r++) {
+    for (int r = 0; r < 9; r++) {
         uint32_t len = (uint32_t)strlen(rows[r]);
         if (len > 32) len = 32;
         hud->row_len[r] = len;
@@ -2189,15 +2297,16 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     }
     memcpy(hud->graph, graph_snap, 48);
 
-    // Highlight spans: FPS value on row 0, FG state on row 1, MTL memory on row 5
-    hud->meta[0] = 7;  hud->meta[1] = 16; // " 15.7 FPS"
+    // Highlight spans: FPS value on row 0, FG state on row 1, MTL memory on row 6, ERR on row 8
+    hud->meta[0] = 2;  hud->meta[1] = 11; // " 25.2 FPS"
     hud->meta[2] = 3;  hud->meta[3] = 9;  // "2x ON " / "BYPASS" / "OFF   "
-    hud->meta[4] = 15; hud->meta[5] = 26; // " 8.8/11.6G"
+    hud->meta[4] = 15; hud->meta[5] = 26; // " 9.5/ 9.5G"
+    hud->meta[6] = 20; hud->meta[7] = 28; // "ERR  0"
 
     float sc = (target_h >= 1400.0f) ? 2.5f : ((target_h >= 900.0f) ? 2.0f : 1.5f);
     float inner_w = 28.0f * 6.0f;
     float box_w = (inner_w + 16.0f) * sc;
-    float box_h = (85.0f + 12.0f) * sc;
+    float box_h = (115.0f + 12.0f) * sc;
     float margin = 10.0f * sc;
     // Top-right corner (classic Apple Metal Performance HUD placement)
     hud->rect[0] = (target_w > box_w + margin * 2.0f) ? (target_w - box_w - margin) : margin;
@@ -2226,13 +2335,19 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         hud->fg_color[0] = 1.00f; hud->fg_color[1] = 0.84f; hud->fg_color[2] = 0.04f; hud->fg_color[3] = 1.0f; // Apple Amber
     }
 
-    double vram_ratio = (mtl_max > 0.1 && mtl_g >= 0.0) ? (mtl_g / mtl_max) : 0.0;
-    if (vram_ratio >= 0.94) {
+    double vram_ratio = (mtl_cap > 0.1 && mtl_g >= 0.0) ? (mtl_g / mtl_cap) : 0.0;
+    if (vram_ratio >= 0.96) {
         hud->vram_color[0] = 1.00f; hud->vram_color[1] = 0.27f; hud->vram_color[2] = 0.23f; hud->vram_color[3] = 1.0f;
-    } else if (vram_ratio >= 0.84) {
+    } else if (vram_ratio >= 0.88) {
         hud->vram_color[0] = 1.00f; hud->vram_color[1] = 0.84f; hud->vram_color[2] = 0.04f; hud->vram_color[3] = 1.0f;
     } else {
         hud->vram_color[0] = 0.39f; hud->vram_color[1] = 0.82f; hud->vram_color[2] = 1.00f; hud->vram_color[3] = 1.0f; // Apple Blue/Teal
+    }
+
+    if (gpu_errs > 0) {
+        hud->err_color[0] = 1.00f; hud->err_color[1] = 0.27f; hud->err_color[2] = 0.23f; hud->err_color[3] = 1.0f; // Apple Red
+    } else {
+        hud->err_color[0] = 0.19f; hud->err_color[1] = 0.82f; hud->err_color[2] = 0.35f; hud->err_color[3] = 1.0f; // Apple Green
     }
 }
 
@@ -2274,7 +2389,7 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 // instead of a drawable: nothing on the screen, and no display to wait for.
 struct present_args {
     u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns;
-    u64 hud_gpu_us, hud_enc_us, hud_sync_us, hud_up_us, hud_reap_us, hud_pres_us;
+    u64 hud_gpu_us, hud_enc_us, hud_sync_us, hud_up_us, hud_pump_us, hud_reap_us, hud_pres_us, hud_budget_mb;
 };
 static NTSTATUS present(void *p)
 {
@@ -2284,7 +2399,7 @@ static NTSTATUS present(void *p)
         present_qos_set = 1;
     }
     struct present_args *a = p;
-    hud_update_timings(a->hud_gpu_us, a->hud_enc_us, a->hud_sync_us, a->hud_up_us, a->hud_reap_us, a->hud_pres_us);
+    hud_update_timings(a->hud_gpu_us, a->hud_enc_us, a->hud_sync_us, a->hud_up_us, a->hud_pump_us, a->hud_reap_us, a->hud_pres_us, a->hud_budget_mb);
     @autoreleasepool {
         if (!layer) return 0;
         u64 start = now_ns();

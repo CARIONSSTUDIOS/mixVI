@@ -254,8 +254,10 @@ pub(crate) struct PresentArgs {
     pub(crate) hud_enc_us: u64,
     pub(crate) hud_sync_us: u64,
     pub(crate) hud_up_us: u64,
+    pub(crate) hud_pump_us: u64,
     pub(crate) hud_reap_us: u64,
     pub(crate) hud_pres_us: u64,
+    pub(crate) hud_budget_mb: u64,
 }
 
 #[repr(C)]

@@ -1026,6 +1026,11 @@ impl Metal {
                 textures_low_mib = texture::low_detail().1 >> 20,
                 textures_low_made = texture::low_copies_made().0,
                 textures_upgraded = texture::low_copies_made().1,
+                // mac: what the copy cache did in this window, and `None`
+                // unless `VICTORY_TEXCACHE_STATS=1`: `[lookups, misses,
+                // copies made, made MiB, copies freed, detiled MiB, detiling
+                // ms]`. A lookup that found its copy is `lookups - misses`.
+                copy_stats = ?crate::texcache_stats::take(),
                 zc_linear = texture::zero_copy_linear_count(),
                 up_cnt = ?texture::take_upload_counts(),
                 tex_verify = ?texture::verify::counts(),

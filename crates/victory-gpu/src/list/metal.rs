@@ -1826,17 +1826,7 @@ impl Recording {
     }
 
     fn histogram_sync(&mut self, hash: &str) {
-        if !matches!(hash, "214cae4f6e1ef745" | "e622b718b6d9b057") {
-            return;
-        }
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ON.get_or_init(|| {
-            let on = crate::switch::on("VICTORY_METAL_HISTOGRAM_SYNC");
-            if on {
-                tracing::info!("VICTORY_METAL_HISTOGRAM_SYNC=1: isolate the histogram builder and reducer on Metal");
-            }
-            on
-        }) {
+        if crate::exposure_chain::isolated(hash, crate::exposure_chain::sync_on()) {
             self.current.stream.compute_boundary();
         }
     }

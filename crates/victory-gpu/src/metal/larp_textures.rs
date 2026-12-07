@@ -599,9 +599,6 @@ struct Made {
     staging: Vec<Staging>,
     requeued: Vec<Arc<MetalTexture>>,
     retired: Vec<(Arc<MetalTexture>, Slots)>,
-    /// Changes that brought no level the handle's texture lacks: only their
-    /// staging to let go.
-    nothing: Vec<u64>,
     /// Changes the byte bound left for the next refresh.
     left: Vec<(u64, u32)>,
     handled: u64,
@@ -672,9 +669,14 @@ fn fill(
     let mut bytes = 0u64;
     let making = std::time::Instant::now();
     for c in taken.iter_mut() {
-        // The byte bound of a burst, and the time this frame may spend: what is
-        // left of the take waits, in its order, for the frame after.
-        if crate::larp_drain::stops(bytes, DRAIN_BYTES, allowance, std::time::Instant::now()) {
+        // A frame with a backlog always makes its first change, whatever the
+        // budget says: the frame's allowance is opened before the take and may
+        // be gone by now, and a drain that stopped before its first change would
+        // leave the backlog where it is for the frame after, and the one after
+        // that.
+        if made.handled > 0
+            && crate::larp_drain::stops(bytes, DRAIN_BYTES, allowance, std::time::Instant::now())
+        {
             made.left.push((c.handle, c.first));
             continue;
         }
@@ -689,7 +691,6 @@ fn fill(
             // Title levels this change adds; the texture's own are those less
             // its first, which is the title level its level 0 is.
             let Some((from, to)) = crate::larp_mips::levels_to_upload(c.first, t.loaded_from()) else {
-                made.nothing.push(c.handle);
                 continue;
             };
             bytes += 2 * levels_bytes(&layout, from, to, slices);
@@ -799,32 +800,44 @@ fn fill(
 fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std::time::Instant, take_us: u64) {
     made.parts.take = take_us;
     for c in taken.drain(..) {
+        let Some(h) = s.handles.get_mut(&c.handle) else {
+            // The handle went while the fill ran with the state released: the
+            // title released the texture it was placed at
+            // ([`loaded_texture_released`]). The texture this drain made for it
+            // is no one's, so it goes back and its bytes with it, instead of
+            // staying counted in `texture_mib` for the rest of the run.
+            if let Some(Fit::Made(t)) = c.into {
+                made.retired.push((Arc::new(*t), Slots::Leave));
+            }
+            continue;
+        };
+        // The title reads this handle's bytes on the CPU, or holds them whole in
+        // title memory: they are copied, not moved, and stay where the fill found
+        // them.
+        let held = h.cpu_read || s.loaded.contains(&c.handle);
+        if c.into.is_none() {
+            // The fill made nothing of this change: the bound left it for the
+            // next drain, or it had no texture to go into. Its bytes were not
+            // uploaded, so they are still the handle's. A change that landed
+            // while the fill ran put its own bytes there, and those are the ones
+            // the next drain makes: it is the handle's last change, so
+            // `latest_changes` keeps it and this one goes.
+            if !held && h.staging.is_none() {
+                h.staging = c.tiled;
+            }
+            continue;
+        }
         if let Some(Fit::Made(t)) = c.into {
             let fresh = Arc::new(*t);
-            match s.handles.get_mut(&c.handle).and_then(|h| h.shown.replace(fresh.clone())) {
-                Some(old) => made.retired.push((old, if c.grow { Slots::Keep } else { Slots::Strip })),
-                // The handle went while the fill ran with the state released: the
-                // title released the texture it was placed at
-                // ([`loaded_texture_released`]). The texture this drain made for it
-                // is no one's, so it goes back and its bytes with it, instead of
-                // staying counted in `texture_mib` for the rest of the run.
-                None => made.retired.push((fresh, Slots::Leave)),
+            if let Some(old) = h.shown.replace(fresh) {
+                made.retired.push((old, if c.grow { Slots::Keep } else { Slots::Strip }));
             }
         }
-        if let Some(h) = s.handles.get_mut(&c.handle)
-            && !h.cpu_read
-            && !s.loaded.contains(&c.handle)
-        {
-            h.staging = None;
-        }
-    }
-    for handle in made.nothing.drain(..) {
-        if let Some(h) = s.handles.get_mut(&handle)
-            && !h.cpu_read
-            && !s.loaded.contains(&handle)
-        {
-            h.staging = None;
-        }
+        // Its bytes are the texture's now, and the take already had them out of
+        // the handle. What is in `staging` here landed while the fill ran, and it
+        // is the next change's: clearing it would drop the bytes that change is
+        // made of, which is how a handle came to show a texture with nothing in
+        // it (`n-warm`, `n-a`, `n-e`).
     }
     // The changes the byte bound left behind are older than any that completed
     // while the fill ran (`landed` on the pager's thread): the state was not
@@ -1293,6 +1306,96 @@ mod burst {
             let t = texture(*h).unwrap_or_else(|| panic!("{h:#x} shows nothing after the frames paid"));
             // The whole change, not part of it: its levels are all there.
             assert_eq!((t.width, t.height, t.mips), (16, 16, 2), "a handle shows a whole texture");
+        }
+    }
+
+    /// The frames after a bounded one upload the bytes of the change they make:
+    /// a change the bound leaves keeps the handle's bytes, and the drain that
+    /// makes it next uploads them. Taken again with none (`n-warm`, `n-a`,
+    /// `n-e`), it makes a texture with nothing in it and the handle shows that:
+    /// a scene's textures as stale copy-heap blocks, as another texture's data,
+    /// or as half of each.
+    #[test]
+    fn the_frames_after_a_bounded_drain_upload_bytes() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED the_frames_after_a_bounded_drain_upload_bytes: no Metal bridge");
+            return;
+        };
+        let _one = one_at_a_time();
+        // SAFETY: set before the switches are first read.
+        unsafe { std::env::set_var("VICTORY_LARP_MIPS", "1") };
+        let words = words();
+        let layout = crate::resource::texture_layout(&desc_of(&words)).expect("a console layout").planes[0].layout.clone();
+        let size = layout.size as usize;
+        const HANDLES: u64 = 8;
+        let mut handles = Vec::new();
+        for index in 0..HANDLES {
+            let range = Range { kind: crate::larp_mips::Kind::InPlace, desc: words, first: 0, size: size as u64, ..Range::default() };
+            let handle = hand_out(range).expect("a handle");
+            let at = read_into(handle, 0, size, 0).expect("a read buffer");
+            // A pattern of its own per handle, so a texture made from another
+            // handle's bytes, or from the copy heap, cannot pass.
+            let tiled: Vec<u8> = (0..size).map(|i| ((i * 31 + index as usize * 7) % 251) as u8).collect();
+            // SAFETY: the read buffer's own `size` bytes, as a storage request writes them.
+            unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at, size) };
+            landed(at as usize, size, true);
+            issued(handle);
+            handles.push((handle, tiled));
+        }
+        let mut stream = super::super::Stream::default();
+        // The staging of every drain, held until the stream is submitted: its
+        // buffers are the uploads recorded in `stream`.
+        let mut held = Vec::new();
+        // Gone the moment the frame's allowance is opened, so a frame makes its
+        // first change and leaves the rest whatever the machine is doing.
+        let budget = std::time::Duration::from_nanos(1);
+        let mut frames = 0;
+        while pending() && frames < 1_000 {
+            frames += 1;
+            let staged = drain_in(&mut stream, frames, budget);
+            assert!(!staged.is_empty(), "frame {frames} made a change and uploaded none of its bytes");
+            held.extend(staged);
+            // What it left keeps the handle's bytes for the frame after.
+            let lost = with(|s| {
+                s.ready
+                    .iter()
+                    .filter(|(handle, _)| {
+                        s.handles
+                            .get(handle)
+                            .is_some_and(|h| h.staging.is_none() && !h.cpu_read && !s.loaded.contains(handle))
+                    })
+                    .map(|(handle, _)| *handle)
+                    .collect::<Vec<_>>()
+            });
+            assert!(lost.is_empty(), "the changes frame {frames} left kept no bytes: {lost:x?}");
+        }
+        assert!(!pending(), "every change is installed, in {frames} frames");
+        assert!(frames > 1, "one frame paid for the whole burst");
+        // Every handle shows the bytes its own change landed, level 0 read back
+        // from the GPU: the frames after the bound uploaded them.
+        let element = layout.desc.element_bytes as usize;
+        let info = &layout.mips[0];
+        let row = info.width as usize * element;
+        let image = row * info.height as usize;
+        let mut buffers = Vec::new();
+        for (handle, _) in &handles {
+            let t = texture(*handle).unwrap_or_else(|| panic!("{handle:#x} shows nothing"));
+            let buffer = m.new_buffer(image).expect("readback buffer");
+            stream.download(t.handle, 0, 0, [0; 3], [16, 16, 1], buffer.handle, 0, row as u64, image as u64);
+            buffers.push(buffer);
+        }
+        let serial = m.submit(&mut stream).expect("submitted");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        for ((handle, tiled), buffer) in handles.iter().zip(&buffers) {
+            let mut expected = vec![0u8; image];
+            layout.detile(tiled, 0, 0, &mut expected, row, image).expect("detiled");
+            // SAFETY: the GPU has finished writing the shared buffer.
+            let got = unsafe { std::slice::from_raw_parts(buffer.cpu as *const u8, image) };
+            assert_eq!(got, &expected[..], "{handle:#x} shows bytes its own change did not bring");
+        }
+        drop(held);
+        for buffer in &buffers {
+            m.release(buffer.handle);
         }
     }
 }

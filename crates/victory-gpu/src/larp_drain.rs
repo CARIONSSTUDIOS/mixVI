@@ -134,7 +134,11 @@ pub fn allowance(slot: &mut Option<Slot>, frame: u64, now: Instant, per_frame: D
     if per_frame.is_zero() {
         return None;
     }
-    Some(*slot.get_or_insert(Slot { frame, until: now, bounded: false }).open(frame, now, per_frame))
+    // A slot starts on no frame, so the frame a run's first drain is in opens it
+    // and is bounded as any other: the run's first drain was the one drain the
+    // bound never reached.
+    let fresh = Slot { frame: frame.wrapping_sub(1), until: now, bounded: false };
+    Some(*slot.get_or_insert(fresh).open(frame, now, per_frame))
 }
 
 /// Whether a drain stops before its next change: the bytes of a burst a drain
@@ -197,6 +201,16 @@ mod tests {
         let next = allowance(&mut slot, 8, start + ms(4), ms(3)).expect("an allowance");
         assert_eq!(next.until, start + ms(7));
         assert!(!next.spent(start + ms(6)));
+    }
+
+    #[test]
+    fn a_runs_first_drain_is_bounded_like_any_other_frame() {
+        let start = Instant::now();
+        let mut slot = None;
+        let first = allowance(&mut slot, 1, start, ms(4)).expect("an allowance");
+        assert_eq!(first.until, start + ms(4), "the first frame opens its own deadline");
+        assert!(!first.spent(start + ms(3)), "and has the time it was given");
+        assert!(first.spent(start + ms(4)));
     }
 
     #[test]

@@ -1171,6 +1171,10 @@ pub(crate) fn report(frame: u64) {
     let snapshot = snapshot_line();
     let strand_snapshot = strand_snapshot_line();
     let (raster, raster_draws, raster_states, raster_always) = take_raster();
+    // mac (`VICTORY_CONSERVATIVE_EMULATE`): the window's draws that were encoded
+    // a second time as their triangles' edges, for the pipelines that asked for
+    // conservative rasterization (`crate::conservative`).
+    let cons_emulated = crate::conservative::take_emulated();
     if on() {
         WANT.lock().unwrap_or_else(|e| e.into_inner()).want();
         WANT_STRAND.lock().unwrap_or_else(|e| e.into_inner()).want();
@@ -1195,6 +1199,7 @@ pub(crate) fn report(frame: u64) {
         strand_states = raster_states,
         strand_state = raster,
         strand_depth_always = raster_always,
+        cons_emulated,
         strand_snapshot = strand_snapshot,
         "hair locks held taken in the bitmap buffer, lanes that gave up waiting for one in the \
          window, passes the fix isolated, what the title asked to be cleared and whether the port \

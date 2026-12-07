@@ -900,6 +900,41 @@ impl Recording {
         }
     }
 
+    /// mac (`VICTORY_CONSERVATIVE_EMULATE`, off by default): the draw `again`
+    /// encodes, encoded a second time with its triangles as their edges only -
+    /// the pixels the console's conservative rasterization would have covered
+    /// and Metal's fill rules do not, since a triangle thinner than a pixel
+    /// covers no pixel centre. `MTLTriangleFillModeLines` rasterises every pixel
+    /// a triangle's edges cross, so the two passes together cover about what the
+    /// console covered; the pixel program, its key, the depth state, the
+    /// viewport and the write are the ones the draw already had.
+    ///
+    /// The title's own fill mode comes back afterwards, so the next draw of the
+    /// pass sees the raster state its own pipeline asked for (the stream's
+    /// `pass_raster` still names that state, and the bridge sets the fill mode
+    /// it is sent).
+    ///
+    /// It is an approximation, and two things say so. A pipeline that blends
+    /// would blend again where its edges lie over its own fill (this path's
+    /// blend word is in `p.targets.blend`; the strand hair's target has no
+    /// blend at all). And a draw issued from a record table
+    /// (`ExecuteIndirect`) is not encoded twice: its command is built once,
+    /// with fixups that name the command before them, so the hair probe's
+    /// `indirect=` field is what says whether a window's hair came this way.
+    fn conservative_lines(&mut self, p: &crate::pipeline::metal::MetalPipeline, again: impl FnOnce(&mut Stream)) {
+        let triangles = p.targets.topology == 3 && !p.mesh && p.geometry.is_none();
+        if !crate::conservative::second_pass(p.raster.conservative, triangles, crate::conservative::emulate()) {
+            return;
+        }
+        let Some((cull, winding, fill, bias, clip)) = self.pass_raster else { return };
+        let bias = bias.map(f32::from_bits);
+        let s = &mut self.current.stream;
+        s.raster(cull, winding, crate::conservative::FILL_LINES, bias, clip);
+        again(s);
+        s.raster(cull, winding, fill, bias, clip);
+        crate::conservative::note_emulated();
+    }
+
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
         self.flush_pending_clears();
         self.end_pass();
@@ -2624,10 +2659,15 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
         };
         if let Some(p) = r.bind_draw() {
             hair_draw(p, vertices, instances);
-            match geometry {
-                Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
-                None => r.current.stream.draw(kind, first, vertices, instances, first_instance),
-            }
+            let emit = |s: &mut Stream| match geometry {
+                Some(sizes) => s.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
+                None => s.draw(kind, first, vertices, instances, first_instance),
+            };
+            emit(&mut r.current.stream);
+            // mac (`VICTORY_CONSERVATIVE_EMULATE`): the same draw again, as its
+            // triangles' edges, for a pipeline that asked for conservative
+            // rasterization - which Metal has not (`crate::conservative`).
+            r.conservative_lines(p, emit);
             r.probe_character_draw(None);
         }
     });
@@ -2677,21 +2717,29 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
         };
         if let Some(p) = r.bind_draw() {
             hair_draw(p, indices, instances);
-            match geometry {
+            // The draw and the fixups its own start leaves in the stream: what
+            // the second pass of `VICTORY_CONSERVATIVE_EMULATE` repeats, since a
+            // fix names the command before it.
+            let emit = |s: &mut Stream| match geometry {
                 // The converter's emulation reads the indices from their
                 // start, at the first index.
                 Some(sizes) => {
                     let indices_at = crate::metal::stream::GeometryIndices { wide, address: place.gpu };
-                    r.current.stream.draw_geometry(sizes, Some(indices_at), indices, instances, first, base, first_instance);
-                    r.current.stream.fix_gpu(1, address, u64::from(size));
+                    s.draw_geometry(sizes, Some(indices_at), indices, instances, first, base, first_instance);
+                    s.fix_gpu(1, address, u64::from(size));
                 }
                 None => {
                     let skip = u64::from(first) * if wide { 4 } else { 2 };
                     let offset = place.offset + skip;
-                    r.current.stream.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
-                    r.current.stream.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
+                    s.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
+                    s.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
                 }
-            }
+            };
+            emit(&mut r.current.stream);
+            // mac (`VICTORY_CONSERVATIVE_EMULATE`): the same draw again, as its
+            // triangles' edges, for a pipeline that asked for conservative
+            // rasterization - which Metal has not (`crate::conservative`).
+            r.conservative_lines(p, emit);
             r.probe_character_draw(None);
         }
     });

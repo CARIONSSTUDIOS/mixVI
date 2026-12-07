@@ -16,19 +16,39 @@
 //! thousands). The title was told the machine has conservative rasterization
 //! tier 3 (`device::OPTIONS`, index 8), so it may well have asked for it.
 //!
-//! So this module is the field and the line that names what asked for it:
-//! [`requested`] where a pipeline is made, `RasterState::conservative` for the
-//! strand hair's draws (the `cons=` of a window's `strand_state=`), and
-//! [`note_pipeline`] once per pipeline that asks, with its stages' programs, so
-//! a run says which passes asked and not only the one the probe watches. Light
-//! binning and voxelization ask on the console too, and a hole in either is a
-//! different bug with the same cause.
+//! So this module is three things, and nothing else:
+//!
+//! - the field itself, read where a pipeline is made ([`requested`]), and
+//!   printed for the strand hair's draws (`RasterState::conservative`, the
+//!   `cons=` of a window's `strand_state=`);
+//! - a line naming every pipeline that asked for it, with its stages'
+//!   programs, once each and at most [`SAID`] of them ([`said`]) - so a run
+//!   says which passes asked, not only the one the probe watches. Light
+//!   binning and voxelization ask on the console too, and a hole in either is a
+//!   different bug with the same cause;
+//! - the approximation a run can ask for instead of an emulation
+//!   (`VICTORY_CONSERVATIVE_EMULATE=1`, off by default): the same draw a second
+//!   time with its triangles as their edges only ([`second_pass`],
+//!   `MTLTriangleFillModeLines`). An edge line rasterizes every pixel the
+//!   triangle's edges cross, so fill plus lines covers about what conservative
+//!   rasterization covers. It is not the same picture - an edge is a pixel wide
+//!   whatever the ribbon is, and the two passes overlap along the edges - but
+//!   the pixel program writes the same key per fragment either way, and the
+//!   depth test, the write and the viewport are the ones the draw already had.
+//!
+//! Off by default, because the second draw is a picture of what the console
+//! covered and a visibility key is written once per texel anyway: a run that
+//! sets the switch is asking a question, not choosing a renderer.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON`: the SDK's 1, which is the value
 /// a stream's rasterizer subobject carries at +40 when the title asks.
 pub(crate) const ON: i32 = 1;
+
+/// `MTLTriangleFillModeLines`: a triangle drawn as its edges, one pixel wide.
+pub(crate) const FILL_LINES: u64 = 1;
 
 /// Whether a rasterizer state's conservative mode asks for it: the title's own
 /// word, where `Raster` keeps it. Any other value - the PC's 0, the console's
@@ -95,6 +115,50 @@ pub(crate) fn note_pipeline(vs: Option<&str>, ps: Option<&str>) {
     }
 }
 
+/// `VICTORY_CONSERVATIVE_EMULATE=1`, off by default: a draw whose pipeline
+/// asked for conservative rasterization is drawn again with its triangles as
+/// their edges only.
+pub(crate) fn emulate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_CONSERVATIVE_EMULATE");
+        if on {
+            tracing::info!(
+                "VICTORY_CONSERVATIVE_EMULATE=1: a draw whose pipeline asks for conservative \
+                 rasterization is drawn twice - filled, then as its triangles' edges \
+                 (MTLTriangleFillModeLines) - which is about the pixels the console's \
+                 conservative raster covered"
+            );
+        }
+        on
+    })
+}
+
+/// Whether a draw gets that second pass: the switch, the title's request, and
+/// triangles to draw as edges. `triangles` is false for a point or line
+/// topology, for a mesh pipeline (whose draw is a dispatch) and for a geometry
+/// pipeline (whose triangles come from the converter's emulation), where the
+/// fill mode is either meaningless or not the triangles the title drew.
+pub(crate) fn second_pass(conservative: bool, triangles: bool, emulate: bool) -> bool {
+    emulate && conservative && triangles
+}
+
+/// Draws the emulation ran, over the run and per window: a switch that reached
+/// no draw reads `cons_emulated=0` beside a window that drew hair, which is the
+/// difference between an arm that answered and an arm that never ran.
+static EMULATED: AtomicU64 = AtomicU64::new(0);
+
+/// mac: one draw encoded a second time for [`second_pass`].
+pub(crate) fn note_emulated() {
+    EMULATED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The draws the emulation ran since the last call, for the frame line.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn take_emulated() -> u64 {
+    EMULATED.swap(0, Ordering::Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,5 +190,23 @@ mod tests {
         // The lines are 64 plus the one that stops them, not one a pipeline.
         let own = (1..=SAID * 4).filter(|&n| said(n) == Said::Pipeline).count();
         assert_eq!(own as u64, SAID);
+    }
+
+    #[test]
+    fn the_second_pass_is_the_switch_and_the_request_and_triangles() {
+        assert!(second_pass(true, true, true), "asked, emulated, triangles");
+        assert!(!second_pass(true, true, false), "off by default");
+        assert!(!second_pass(false, true, true), "the title did not ask");
+        assert!(!second_pass(true, false, true), "a point, line or mesh draw");
+        assert_eq!(FILL_LINES, 1, "MTLTriangleFillModeLines is 1, not 0 (filled)");
+    }
+
+    #[test]
+    fn a_window_counts_the_draws_the_emulation_ran_and_starts_again() {
+        let _ = take_emulated();
+        note_emulated();
+        note_emulated();
+        assert_eq!(take_emulated(), 2, "both of the window's draws");
+        assert_eq!(take_emulated(), 0, "and the next window starts at none");
     }
 }

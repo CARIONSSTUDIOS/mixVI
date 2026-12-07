@@ -152,8 +152,9 @@ pub(crate) fn note_zero_vertex_buffer(key: impl FnOnce() -> String) {
 
 /// The line's tail: the drops per frame by reason since the last one, and
 /// what `counts` gave as (chunks Metal refused to wrap, ranges reaching past
-/// their wrap, lookups outside every wrap) - all zero: empty.
-pub(crate) fn report(frames: f64, counts: (u64, u64, u64)) -> String {
+/// their wrap, lookups outside every wrap, pages wrapped on demand for a
+/// draw's buffer) - all zero: empty.
+pub(crate) fn report(frames: f64, counts: (u64, u64, u64, u64)) -> String {
     let per_frame: Vec<(Why, f64)> = Why::ALL
         .into_iter()
         .map(|why| (why, COUNT[why as usize].swap(0, Relaxed) as f64 / frames.max(1.0)))
@@ -161,8 +162,8 @@ pub(crate) fn report(frames: f64, counts: (u64, u64, u64)) -> String {
         .collect();
     let dropped: f64 = per_frame.iter().map(|(_, n)| n).sum();
     let zeroed = ZEROED.swap(0, Relaxed) as f64 / frames.max(1.0);
-    let (refused, crossings, missings) = counts;
-    if per_frame.is_empty() && zeroed == 0.0 && refused == 0 && crossings == 0 && missings == 0 {
+    let (refused, crossings, missings, wrapped_now) = counts;
+    if per_frame.is_empty() && zeroed == 0.0 && refused == 0 && crossings == 0 && missings == 0 && wrapped_now == 0 {
         return String::new();
     }
     let mut line = String::new();
@@ -178,10 +179,11 @@ pub(crate) fn report(frames: f64, counts: (u64, u64, u64)) -> String {
             "; drew {zeroed:.0} draws and dispatches a frame over a vertex buffer of zeros"
         ));
     }
-    if refused != 0 || crossings != 0 || missings != 0 {
+    if refused != 0 || crossings != 0 || missings != 0 || wrapped_now != 0 {
         line.push_str(&format!(
             "; title memory: {refused} chunks Metal would not wrap, {crossings} ranges reaching \
-             past their wrap, {missings} lookups that found no wrap at all"
+             past their wrap, {missings} lookups that found no wrap at all, {wrapped_now} pages \
+             wrapped on demand for a draw's buffer"
         ));
     }
     line
@@ -221,8 +223,8 @@ mod tests {
     #[test]
     fn a_quiet_frame_has_no_line() {
         let _alone = alone();
-        let _ = report(1.0, (0, 0, 0));
-        assert_eq!(report(1.0, (0, 0, 0)), "");
+        let _ = report(1.0, (0, 0, 0, 0));
+        assert_eq!(report(1.0, (0, 0, 0, 0)), "");
     }
 
     /// Drops are counted by reason and reported per frame, the reasons that
@@ -230,16 +232,16 @@ mod tests {
     #[test]
     fn drops_are_reported_per_frame_by_reason() {
         let _alone = alone();
-        let _ = report(1.0, (0, 0, 0));
+        let _ = report(1.0, (0, 0, 0, 0));
         note(Why::Pipeline, String::new);
         note(Why::Pipeline, String::new);
         note(Why::Place, String::new);
-        let line = report(1.0, (0, 0, 0));
+        let line = report(1.0, (0, 0, 0, 0));
         assert!(line.contains("dropped 3 draws and dispatches a frame"), "{line}");
         assert!(line.contains("no Metal pipeline 2"), "{line}");
         assert!(line.contains("no wrap over the buffer 1"), "{line}");
         assert!(!line.contains("no primitive"), "a reason that dropped nothing is left out: {line}");
-        assert_eq!(report(1.0, (0, 0, 0)), "", "the line took the counts");
+        assert_eq!(report(1.0, (0, 0, 0, 0)), "", "the line took the counts");
     }
 
     /// What the wrap table could not give is on the line too, on its own: a
@@ -247,12 +249,25 @@ mod tests {
     #[test]
     fn refused_wraps_are_reported_without_drops() {
         let _alone = alone();
-        let _ = report(1.0, (0, 0, 0));
-        let line = report(1.0, (3, 11, 40));
+        let _ = report(1.0, (0, 0, 0, 0));
+        let line = report(1.0, (3, 11, 40, 0));
         assert!(line.contains("3 chunks Metal would not wrap"), "{line}");
         assert!(line.contains("11 ranges reaching past their wrap"), "{line}");
         assert!(line.contains("40 lookups that found no wrap at all"), "{line}");
         assert!(!line.contains("dropped"), "{line}");
+    }
+
+    /// A page wrapped on demand for a draw's buffer slot is its own count, and
+    /// the only thing that puts the tail on the line.
+    #[test]
+    fn a_page_wrapped_on_demand_is_reported() {
+        let _alone = alone();
+        let _ = report(1.0, (0, 0, 0, 0));
+        let line = report(1.0, (0, 0, 0, 7));
+        assert!(line.contains("7 pages wrapped on demand for a draw's buffer"), "{line}");
+        assert!(line.contains("0 chunks Metal would not wrap"), "the tail is on the line for it alone: {line}");
+        assert!(!line.contains("dropped"), "{line}");
+        assert_eq!(report(1.0, (0, 0, 0, 0)), "", "the line took the count");
     }
 
     /// The naming stops after [`NAMED`] lines for a reason, however many
@@ -260,7 +275,7 @@ mod tests {
     #[test]
     fn naming_stops_per_reason() {
         let _alone = alone();
-        let _ = report(1.0, (0, 0, 0));
+        let _ = report(1.0, (0, 0, 0, 0));
         *NAMED_SO_FAR.lock().unwrap_or_else(|e| e.into_inner()) = [0; Why::ALL.len()];
         for _ in 0..(SAMPLE * 4) {
             note(Why::Bind, String::new);
@@ -269,7 +284,7 @@ mod tests {
             NAMED_SO_FAR.lock().unwrap_or_else(|e| e.into_inner())[Why::Bind as usize],
             NAMED
         );
-        let line = report(1.0, (0, 0, 0));
+        let line = report(1.0, (0, 0, 0, 0));
         assert!(line.contains(&format!("would not bind {}", SAMPLE * 4)), "{line}");
     }
 
@@ -280,18 +295,18 @@ mod tests {
     fn draws_over_zero_vertex_buffers_are_counted_only_under_the_switch() {
         let _alone = alone();
         assert!(!zeros_on(), "off by default");
-        let _ = report(1.0, (0, 0, 0));
+        let _ = report(1.0, (0, 0, 0, 0));
         note_zero_vertex_buffer(|| "1b6ed0fe".into());
-        assert_eq!(report(1.0, (0, 0, 0)), "", "the switch is off: nothing to say");
+        assert_eq!(report(1.0, (0, 0, 0, 0)), "", "the switch is off: nothing to say");
         let _on = DrawDropStatsHere::new();
         assert!(zeros_on());
         note_zero_vertex_buffer(|| "1b6ed0fe".into());
         note_zero_vertex_buffer(|| "ac93e21c".into());
         note_zero_vertex_buffer(|| "39f0e9ae".into());
-        let line = report(3.0, (0, 0, 0));
+        let line = report(3.0, (0, 0, 0, 0));
         assert!(line.contains("drew 1 draws and dispatches a frame over a vertex buffer of zeros"), "{line}");
         assert!(!line.contains("dropped"), "not a drop: {line}");
-        assert_eq!(report(1.0, (0, 0, 0)), "", "the line took the count");
+        assert_eq!(report(1.0, (0, 0, 0, 0)), "", "the line took the count");
     }
 
     /// The switch is `1` and nothing else.

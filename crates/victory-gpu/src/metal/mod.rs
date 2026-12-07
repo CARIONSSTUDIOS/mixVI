@@ -901,7 +901,10 @@ impl Metal {
             // mac: what the wrap table refused and what it could not find,
             // not only what it holds: the list drops a draw whose vertex or
             // index buffer no wrap covers, and this is what it saw.
-            let (bytes, wraps, wraps_refused, past_wrap, no_wrap) = memory::counts();
+            // mac: and the pages it wrapped on demand for a draw's buffer slot,
+            // where no wrap held the address and the title had the memory
+            // there (`crate::slot_miss`).
+            let (bytes, wraps, wraps_refused, past_wrap, no_wrap, on_demand) = memory::counts();
             let (managed, taken, taken_mib, back_in) = budget::counts();
             let (textures_live, textures_unused, textures_out) = texture::cache_bytes();
             let textures_all = textures_live + textures_unused + textures_out;
@@ -1156,7 +1159,7 @@ impl Metal {
             }
             // mac: the draws and dispatches the list dropped and why, and the
             // title memory the GPU could not be given (`crate::dropstat`).
-            match crate::dropstat::report(frames, (wraps_refused, past_wrap, no_wrap)).as_str() {
+            match crate::dropstat::report(frames, (wraps_refused, past_wrap, no_wrap, on_demand)).as_str() {
                 "" => {}
                 drops => tracing::info!("metal frame summary{drops}"),
             }

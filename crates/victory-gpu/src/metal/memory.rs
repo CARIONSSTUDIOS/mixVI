@@ -70,6 +70,9 @@ static WRAPS: RwLock<BTreeMap<usize, Wrap>> = RwLock::new(BTreeMap::new());
 /// Ranges asked for that ran past their wrap, and lookups that found none.
 static CROSSINGS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+/// Pages wrapped on demand for a draw's buffer slot, where a lookup found no
+/// wrap and the title had the memory there ([`translate_slot`]).
+static ON_DEMAND_WRAPS: AtomicU64 = AtomicU64::new(0);
 /// Bytes wrapped now, wraps Metal refused, and wrap-addition epoch (for
 /// descriptor heaps to retry forgotten slots only after new memory arrives).
 static WRAPPED: AtomicU64 = AtomicU64::new(0);
@@ -805,6 +808,14 @@ fn wrap_page_holding(va: u64) -> bool {
     }
     drop(map);
     super::budget::register(w.handle, PAGE as u64);
+    let seen = ON_DEMAND_WRAPS.fetch_add(1, Ordering::Relaxed);
+    if seen.is_multiple_of(64) {
+        tracing::debug!(
+            at = format_args!("{at:#x}"),
+            wraps = seen + 1,
+            "metal: wrapped a page a draw named that no wrap held"
+        );
+    }
     true
 }
 
@@ -3185,8 +3196,9 @@ fn most_of(map: &BTreeMap<usize, Wrap>, lo: usize, hi: usize) -> Option<(u32, u3
 }
 
 /// (bytes wrapped now, wraps, wraps refused, ranges past their wrap,
-/// lookups outside every wrap) so far.
-pub(crate) fn counts() -> (u64, usize, u64, u64, u64) {
+/// lookups outside every wrap, pages wrapped on demand for a draw's buffer)
+/// so far.
+pub(crate) fn counts() -> (u64, usize, u64, u64, u64, u64) {
     let wraps = WRAPS.read().unwrap_or_else(|e| e.into_inner()).len();
     (
         WRAPPED.load(Ordering::Relaxed),
@@ -3194,6 +3206,7 @@ pub(crate) fn counts() -> (u64, usize, u64, u64, u64) {
         REFUSED.load(Ordering::Relaxed),
         CROSSINGS.load(Ordering::Relaxed),
         MISSES.load(Ordering::Relaxed),
+        ON_DEMAND_WRAPS.load(Ordering::Relaxed),
     )
 }
 

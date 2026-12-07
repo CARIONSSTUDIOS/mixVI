@@ -70,10 +70,12 @@ pub(crate) use mac::take_uav_size_queries;
 pub(crate) use quad_swap::{QuadForm, quad_form, swizzle_pattern};
 pub(crate) use code_table::take_code_table_loads;
 pub(crate) use uav_order::take_halves_order;
-pub use paired::Waves;
+pub use paired::{Paired, Waves};
 pub(crate) use paired::refused as paired_refused;
 pub(crate) use paired::take_waves;
 pub(crate) use paired::note as note_waves;
+#[cfg(test)]
+pub(crate) use paired::note_module;
 use barriers::{in_step, split_wave_barriers, split_wave_barriers_in};
 use mesh::prune_signature;
 

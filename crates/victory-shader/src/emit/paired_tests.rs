@@ -22,7 +22,7 @@ use super::halves_local_tests::{
     k,
 };
 use super::whole_wave_tests::{in_an_if, whole_wave_value_read_after};
-use super::{Options, PairedWaves, take_paired_waves};
+use super::{Options, PairedWaves, PairedWavesOutcome, take_paired_waves};
 
 const EXEC: u8 = 126;
 /// `s_mov_b64 s[2:3], exec` and back.
@@ -173,11 +173,23 @@ fn host_threads(threads: u32) -> u32 {
     threads.div_ceil(64) * 32
 }
 
-/// [`run`] with the switch on: the shader, and what the switch reported.
-fn paired(words: &[u32], threads: u32, lds_bytes: u32) -> (super::HostShader, Option<PairedWaves>) {
+/// [`run`] with the switch on: the shader, and what the switch reported
+/// (`None` where it had nothing to do).
+fn paired(
+    words: &[u32],
+    threads: u32,
+    lds_bytes: u32,
+) -> (super::HostShader, Option<PairedWaves>) {
     let _ = take_paired_waves();
     let shader = run(words, threads, lds_bytes, true).expect("paired_waves translates it");
     (shader, take_paired_waves())
+}
+
+/// [`paired`] where the switch applies: what it reported.
+fn reported(words: &[u32], threads: u32, lds_bytes: u32) -> PairedWaves {
+    paired(words, threads, lds_bytes)
+        .1
+        .expect("the switch reported this program")
 }
 
 /// A 64-lane ballot (`s_bcnt1_i32_b64` of the wave's EXEC) and a first-lane
@@ -188,9 +200,10 @@ fn paired(words: &[u32], threads: u32, lds_bytes: u32) -> (super::HostShader, Op
 fn a_64_lane_ballot_pairs_up_without_barriers() {
     assert!(run(&in_an_if(), 128, 0, false).is_err(), "the halves alone refuse it");
     let (shader, waves) = paired(&in_an_if(), 128, 0);
-    assert_eq!(waves, Some(PairedWaves::Paired(host_threads(128))));
-    assert_eq!(shader.barriers, 0, "no threadgroup barrier");
-    assert!(!shader.shared, "no shared memory");
+    let waves = waves.expect("the switch reported this program");
+    assert_eq!(waves.waves, PairedWavesOutcome::Paired(host_threads(128)));
+    assert_eq!(waves.barriers, 0, "no threadgroup barrier");
+    assert!(!waves.shared, "no shared memory");
     assert!(!shader.dxil.is_empty());
 }
 
@@ -198,10 +211,10 @@ fn a_64_lane_ballot_pairs_up_without_barriers() {
 #[test]
 fn a_lane_read_across_the_halves_pairs_up() {
     assert!(run(&a_lane_read(), 128, 0, false).is_err(), "the halves alone refuse it");
-    let (shader, waves) = paired(&a_lane_read(), 128, 0);
-    assert_eq!(waves, Some(PairedWaves::Paired(host_threads(128))));
-    assert_eq!(shader.barriers, 0);
-    assert!(!shader.shared);
+    let waves = reported(&a_lane_read(), 128, 0);
+    assert_eq!(waves.waves, PairedWavesOutcome::Paired(host_threads(128)));
+    assert_eq!(waves.barriers, 0);
+    assert!(!waves.shared);
 }
 
 /// A 64-lane wave sum: DPP across quads and rows, then one lane of each half
@@ -209,10 +222,10 @@ fn a_lane_read_across_the_halves_pairs_up() {
 #[test]
 fn a_wave_sum_pairs_up() {
     assert!(run(&a_wave_sum(), 128, 0, false).is_err(), "the halves alone refuse it");
-    let (shader, waves) = paired(&a_wave_sum(), 128, 0);
-    assert_eq!(waves, Some(PairedWaves::Paired(host_threads(128))));
-    assert_eq!(shader.barriers, 0);
-    assert!(!shader.shared);
+    let waves = reported(&a_wave_sum(), 128, 0);
+    assert_eq!(waves.waves, PairedWavesOutcome::Paired(host_threads(128)));
+    assert_eq!(waves.barriers, 0);
+    assert!(!waves.shared);
 }
 
 /// The group's own LDS behind its own `s_barrier`: paired lowering keeps the
@@ -222,12 +235,15 @@ fn a_wave_sum_pairs_up() {
 fn lds_with_the_programs_own_barrier_keeps_that_barrier_only() {
     let words = lds_and_a_lane_read();
     assert!(run(&words, 128, 512, false).is_err(), "the halves alone refuse it");
-    let (shader, waves) = paired(&words, 128, 512);
-    assert_eq!(waves, Some(PairedWaves::Paired(host_threads(128))));
-    assert_eq!(shader.group_barriers, 1, "the program's own s_barrier, and nothing more");
-    assert!(shader.shared, "the program's own LDS stays");
+    let waves = reported(&words, 128, 512);
+    assert_eq!(waves.waves, PairedWavesOutcome::Paired(host_threads(128)));
     assert_eq!(
-        shader.barriers, 3,
+        waves.group_barriers, 1,
+        "the program's own s_barrier, and nothing more"
+    );
+    assert!(waves.shared, "the program's own LDS stays");
+    assert_eq!(
+        waves.barriers, 3,
         "and two group-shared memory fences around the LDS write, which no thread waits at"
     );
 }
@@ -238,11 +254,11 @@ fn lds_with_the_programs_own_barrier_keeps_that_barrier_only() {
 #[test]
 fn a_group_that_is_not_a_multiple_of_64_pads_to_whole_host_waves() {
     assert!(run(&a_lane_read(), 100, 0, false).is_err(), "the halves alone refuse it");
-    let (shader, waves) = paired(&a_lane_read(), 100, 0);
-    assert_eq!(waves, Some(PairedWaves::Paired(host_threads(100))));
+    let waves = reported(&a_lane_read(), 100, 0);
+    assert_eq!(waves.waves, PairedWavesOutcome::Paired(host_threads(100)));
     assert_eq!(host_threads(100), 64, "two console waves, two host waves");
-    assert_eq!(shader.barriers, 0);
-    assert!(!shader.shared);
+    assert_eq!(waves.barriers, 0);
+    assert!(!waves.shared);
 }
 
 /// A program the halves already lower exactly is left exactly as it was: the
@@ -263,10 +279,10 @@ fn a_program_that_already_translates_is_left_alone() {
 /// group pairs on its own, so a 512-thread group runs 256 host threads.
 #[test]
 fn every_console_wave_of_the_group_pairs_up() {
-    let (shader, waves) = paired(&a_lane_read(), 512, 0);
-    assert_eq!(waves, Some(PairedWaves::Paired(host_threads(512))));
+    let waves = reported(&a_lane_read(), 512, 0);
+    assert_eq!(waves.waves, PairedWavesOutcome::Paired(host_threads(512)));
     assert_eq!(host_threads(512), 256);
-    assert_eq!(shader.barriers, 0);
+    assert_eq!(waves.barriers, 0);
 }
 
 /// The first-lane read of a value written inside the wave's code
@@ -275,8 +291,8 @@ fn every_console_wave_of_the_group_pairs_up() {
 #[test]
 fn a_first_lane_read_of_a_paired_wave_pairs_up() {
     assert!(run(&whole_wave_value_read_after(), 128, 0, false).is_err());
-    let (shader, waves) = paired(&whole_wave_value_read_after(), 128, 0);
-    assert_eq!(waves, Some(PairedWaves::Paired(host_threads(128))));
-    assert_eq!(shader.barriers, 0);
-    assert!(!shader.shared);
+    let waves = reported(&whole_wave_value_read_after(), 128, 0);
+    assert_eq!(waves.waves, PairedWavesOutcome::Paired(host_threads(128)));
+    assert_eq!(waves.barriers, 0);
+    assert!(!waves.shared);
 }

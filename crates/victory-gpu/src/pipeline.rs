@@ -405,20 +405,25 @@ fn note_halves_order(hash: &impl std::fmt::Display, done: &(Result<Translated, S
 /// switch the note is empty and nothing is printed.
 #[cfg(windows)]
 fn note_paired_waves(hash: &impl std::fmt::Display, done: &(Result<Translated, String>, bool)) {
-    match victory_shader::emit::take_paired_waves() {
-        Some(victory_shader::emit::PairedWaves::Paired(host_threads)) => tracing::info!(
+    use victory_shader::emit::PairedWavesOutcome;
+    let Some(paired) = victory_shader::emit::take_paired_waves() else {
+        return;
+    };
+    match paired.waves {
+        PairedWavesOutcome::Paired(host_threads) => tracing::info!(
             hash = %hash,
             host_threads,
             translated = done.0.is_ok(),
+            barriers = paired.barriers,
+            shared = paired.shared,
             "paired wave64: each 32-thread host SIMD group runs one 64-lane console wave"
         ),
-        Some(victory_shader::emit::PairedWaves::Refused(why)) => tracing::info!(
+        PairedWavesOutcome::Refused(why) => tracing::info!(
             hash = %hash,
             why,
             translated = done.0.is_ok(),
             "paired wave64 refused (VICTORY_PAIRED_WAVES=1)"
         ),
-        None => {}
     }
 }
 

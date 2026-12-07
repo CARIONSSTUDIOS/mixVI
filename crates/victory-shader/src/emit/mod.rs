@@ -697,16 +697,6 @@ pub struct HostShader {
     /// through the heap at an index made of these (module notes, "Read
     /// marks").
     pub host_reads: std::sync::Arc<Vec<Vec<u32>>>,
-    /// Group barriers written, of every kind (`lower::Lowered::barriers`).
-    #[cfg(test)]
-    pub barriers: usize,
-    /// Those of them that sync every thread of the group (the program's own
-    /// `s_barrier`, not a group-shared memory fence).
-    #[cfg(test)]
-    pub group_barriers: usize,
-    /// Whether the module declares the thread-group shared memory.
-    #[cfg(test)]
-    pub shared: bool,
 }
 
 impl HostShader {
@@ -1588,15 +1578,17 @@ pub fn code_table_loads() -> u32 {
     lower::take_code_table_loads()
 }
 
-/// What paired wave64 lowering ([`Options::paired_waves`]) did with the
-/// program this thread translated last, since the last call.
-pub use lower::Waves as PairedWaves;
+/// What paired wave64 lowering ([`Options::paired_waves`]) did with a
+/// program ([`take_paired_waves`]), and what the module it made holds.
+pub use lower::Paired as PairedWaves;
+/// The decision [`PairedWaves`] carries.
+pub use lower::Waves as PairedWavesOutcome;
 
 /// What paired wave64 lowering did with the program this thread translated
-/// last, since the last call: `Some` where the switch applies to the
-/// program (the group's host threads, or why it was refused), `None` where
-/// it does not (another stage, a 32-lane console, one console wave in the
-/// group, or the lowering that did not need it).
+/// last, since the last call: `Some` where the switch applies to the program
+/// (the group's host threads, or why it was refused), `None` where it does not
+/// (another stage, a 32-lane console, one console wave in the group, or a
+/// program the halves already lowered exactly).
 pub fn take_paired_waves() -> Option<PairedWaves> {
     lower::take_waves()
 }
@@ -1880,6 +1872,10 @@ fn emit_form_with(
         }
         l => l?,
     };
+    // The module's own counts (`Lowered`) are for tests only, so the switch's
+    // report carries them there and not in a run's translation.
+    #[cfg(test)]
+    lower::note_module(l.barriers, l.group_barriers, l.shared);
     Ok(HostShader {
         stage: native.stage,
         dxil: l.dxil,
@@ -1908,12 +1904,6 @@ fn emit_form_with(
         heap_writes: l.heap_writes,
         view_marks: l.view_marks,
         host_reads: std::sync::Arc::new(l.host_reads),
-        #[cfg(test)]
-        barriers: l.barriers,
-        #[cfg(test)]
-        group_barriers: l.group_barriers,
-        #[cfg(test)]
-        shared: l.shared,
     })
 }
 

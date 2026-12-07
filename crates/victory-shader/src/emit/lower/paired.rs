@@ -31,16 +31,54 @@ pub enum Waves {
     Refused(&'static str),
 }
 
+/// What paired wave64 lowering did with a program, and what the module the
+/// lowering made holds: group barriers, the ones that sync the group, and
+/// whether the module declares the thread-group shared memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Paired {
+    /// The decision.
+    pub waves: Waves,
+    /// Group barriers written, of every kind (`dx.op.barrier` calls, the
+    /// lowering's own group-shared memory fences included).
+    pub barriers: usize,
+    /// Of those, the ones that sync every thread of the group (`dx.op.barrier`
+    /// mode 1 and up, which only the program's own `s_barrier` asks for).
+    pub group_barriers: usize,
+    /// Whether the module declares the thread-group shared memory.
+    pub shared: bool,
+}
+
 thread_local! {
     /// [`Waves`] of the translation this thread made last, since the last
     /// call.
     static WAVES: std::cell::Cell<Option<Waves>> = const { std::cell::Cell::new(None) };
+    /// What that translation's module holds: barriers, group syncs, shared
+    /// memory ([`Lowered`](super::Lowered); tests count them).
+    #[cfg(test)]
+    static MODULE: std::cell::Cell<(usize, usize, bool)> =
+        const { std::cell::Cell::new((0, 0, false)) };
 }
 
 /// What paired wave64 lowering did with the program this thread translated
-/// last, since the last call.
-pub(crate) fn take_waves() -> Option<Waves> {
-    WAVES.take()
+/// last, since the last call: `None` where the switch does not apply to it.
+pub(crate) fn take_waves() -> Option<Paired> {
+    let waves = WAVES.take()?;
+    #[cfg(test)]
+    let (barriers, group_barriers, shared) = MODULE.take();
+    #[cfg(not(test))]
+    let (barriers, group_barriers, shared) = (0, 0, false);
+    Some(Paired {
+        waves,
+        barriers,
+        group_barriers,
+        shared,
+    })
+}
+
+/// Notes what the translation this thread made last left in its module.
+#[cfg(test)]
+pub(crate) fn note_module(barriers: usize, group_barriers: usize, shared: bool) {
+    MODULE.set((barriers, group_barriers, shared));
 }
 
 /// Notes what a translation found, for [`take_waves`]: `None` where the

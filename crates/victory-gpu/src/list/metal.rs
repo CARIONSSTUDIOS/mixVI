@@ -652,6 +652,18 @@ impl Recording {
     fn end_pass(&mut self) {
         if let Some(pass) = self.pass.take() {
             self.current.stream.end_pass();
+            // mac (`VICTORY_VISHAIR_PROBE`): the strand hair's target is
+            // downloaded now, with the pass that drew it ended - however that
+            // pass ended (another pass opening, a compute dispatch between two
+            // draws, the segment or the list closing). Left to the next pass to
+            // open, the arm went with the recording at the frame's `Reset`
+            // (`reset`) whenever the hair's draws were the frame's last render
+            // work, which is every frame whose window has no visibility pass
+            // dispatch in it.
+            if let Some(t) = self.strand_target.take() {
+                let recorded = self.snapshot_of(&t, true);
+                crate::vishair::land_strand_snapshot(recorded);
+            }
             self.probe_post_output();
             self.probe_targets(pass);
             self.pass_probe_shaders = None;
@@ -797,10 +809,11 @@ impl Recording {
     /// layout the title reads (`texback`), and this only says what the pass
     /// left in the texture.
     fn snapshot_out(&mut self, t: &Arc<MetalTexture>) {
-        if !crate::vishair::want_snapshot() {
+        if !crate::vishair::arm_snapshot() {
             return;
         }
-        self.snapshot_of(t, false);
+        let recorded = self.snapshot_of(t, false);
+        crate::vishair::land_snapshot(recorded);
     }
 
     /// mac (`VICTORY_VISHAIR_PROBE`): download `t`'s level 0 into a shared
@@ -808,12 +821,15 @@ impl Recording {
     /// (`strand` false, `u10`) or the target the strand hair's draws rendered
     /// into (`strand` true). A target's memory holds no layout the title reads
     /// (`texback`), so nothing is written back: this only says what the draws
-    /// left in the texture.
-    fn snapshot_of(&mut self, t: &Arc<MetalTexture>, strand: bool) {
-        if let Some(snapshot) = crate::texback::record_snapshot(&mut self.current.stream, t, strand) {
-            self.current.keep.push(t.clone());
-            self.current.snapshots.push(snapshot);
-        }
+    /// left in the texture. Returns whether a copy was recorded, for the
+    /// window's [`crate::vishair`] state to know whether it is done.
+    fn snapshot_of(&mut self, t: &Arc<MetalTexture>, strand: bool) -> bool {
+        let Some(snapshot) = crate::texback::record_snapshot(&mut self.current.stream, t, strand) else {
+            return false;
+        };
+        self.current.keep.push(t.clone());
+        self.current.snapshots.push(snapshot);
+        true
     }
 
     /// mac (`VICTORY_VISHAIR_PROBE`): the state the strand hair's draws of this
@@ -859,7 +875,7 @@ impl Recording {
             clip: p.raster.clip,
         });
         if let Some(t) = target
-            && crate::vishair::want_strand_snapshot()
+            && crate::vishair::arm_strand_snapshot()
         {
             self.strand_target = Some(t);
         }
@@ -1674,11 +1690,6 @@ impl Recording {
         if self.pass == Some(key) {
             return true;
         }
-        // mac (`VICTORY_VISHAIR_PROBE`): the strand hair's target is downloaded
-        // now, with the pass that drew it still the last thing in the stream.
-        if let Some(t) = self.strand_target.take() {
-            self.snapshot_of(&t, true);
-        }
         self.end_pass();
         let mut color_meta: Vec<Option<ColorMeta>> = Vec::with_capacity(self.colors.len());
         let mut size = (0, 0);
@@ -2328,6 +2339,10 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
+        // mac (`VICTORY_VISHAIR_PROBE`): a target armed by the list that just
+        // ended and never downloaded goes with the recording here, so the
+        // window goes on wanting its snapshot rather than having spent it.
+        crate::vishair::land_strand_snapshot(false);
         *r = Recording {
             pipeline: pipeline as usize,
             arg_buf,

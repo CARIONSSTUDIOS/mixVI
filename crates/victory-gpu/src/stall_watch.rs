@@ -66,12 +66,18 @@ pub(crate) enum Site {
     /// Inside the title's unwrap of its own memory, which takes
     /// `memory::BUILDING` for write.
     Unwrap,
-    /// The submit worker's detile of a `Refresh` job: it reads the title's
-    /// pages, makes the staging memory for the copies and takes the texture
-    /// map and larp's handle state. The worker holds `queue::UPLOAD_LOCK`
-    /// across it, so this is the one site that names the job the stall
-    /// diagnostic reports as phase "uploads".
+    /// A frame's detile of a `Refresh` job: it reads the title's pages, makes
+    /// the staging memory for the copies and takes the texture map and larp's
+    /// handle state. Whoever runs it holds `queue::UPLOAD_LOCK` across it --
+    /// the submit worker, which also names the job the stall diagnostic
+    /// reports as phase "uploads", or the detile thread
+    /// (`VICTORY_DETILE_EARLY=1`).
     Detile,
+    /// The submit worker's `Refresh` job waiting for the copies the detile
+    /// thread is making (`VICTORY_DETILE_EARLY=1`). It is the one wait of the
+    /// worker's that no work of ours on the same thread bounds, so a stall here
+    /// is the detile thread's, not the worker's.
+    DetileWait,
     /// A command buffer being encoded and committed on the submit worker
     /// (`m.submit` / `m.submit_words`). On the native side the whole encode
     /// runs under one `submit_lock`, so this also names a worker waiting for
@@ -105,6 +111,7 @@ impl Site {
             Self::Wrap => "wrap",
             Self::Unwrap => "unwrap",
             Self::Detile => "detile",
+            Self::DetileWait => "detile_wait",
             Self::Encode => "encode",
             Self::Commit => "commit",
             Self::Resolve => "resolve",
@@ -115,7 +122,7 @@ impl Site {
 /// Every site, so that whoever holds a lock can keep its site in an atomic
 /// ([`hold`]) and the report can still name it. One place, so that the sites'
 /// names and their places cannot drift apart.
-const SITES: [Site; 18] = [
+const SITES: [Site; 19] = [
     Site::Idle,
     Site::Execute,
     Site::Complete,
@@ -131,6 +138,7 @@ const SITES: [Site; 18] = [
     Site::Wrap,
     Site::Unwrap,
     Site::Detile,
+    Site::DetileWait,
     Site::Encode,
     Site::Commit,
     Site::Resolve,

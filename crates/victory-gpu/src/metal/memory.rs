@@ -1395,6 +1395,9 @@ pub(crate) fn wrap(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    // A title thread inside here holds `BUILDING` for write over most of it,
+    // so a frame stuck in `sync_heaps` names the writer (stall_watch).
+    let _at = crate::stall_watch::enter(crate::stall_watch::Site::Wrap);
     loop {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
@@ -2921,6 +2924,7 @@ pub(crate) fn unwrap(at: usize, len: usize) {
     if super::metal().is_none() {
         return;
     }
+    let _at = crate::stall_watch::enter(crate::stall_watch::Site::Unwrap);
     remove_lazy_range(at, len);
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
@@ -2943,6 +2947,7 @@ pub(crate) fn unwrap(at: usize, len: usize) {
 /// waits only if that serial is still running.
 pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
     super::metal()?;
+    let _at = crate::stall_watch::enter(crate::stall_watch::Site::Unwrap);
     remove_lazy_range(at, len);
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());

@@ -21,6 +21,7 @@ use crate::hold::{Held, Item, World};
 use crate::list::metal::Segment;
 use crate::object::This;
 use crate::queue::Written;
+use crate::stall_watch::{self, Site};
 
 /// What a serial owes once the GPU has run it.
 #[derive(Default)]
@@ -291,6 +292,7 @@ pub(crate) fn present(
     let Some(m) = super::metal() else {
         return;
     };
+    let _at = stall_watch::enter(Site::Present);
     let needs_refit = !m.has_layer() || (frame.is_multiple_of(super::REFIT) && m.window_changed());
     if needs_refit {
         flush_submits();
@@ -311,7 +313,10 @@ pub(crate) fn present(
         let mut blocked = false;
         while *pending >= 2 {
             blocked = true;
-            pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
+            pending = {
+                let _at = stall_watch::enter(Site::PresentCap);
+                PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner())
+            };
         }
         if blocked {
             crate::waitstats::note_present(start.elapsed());
@@ -354,6 +359,10 @@ fn trace_stalls() {
         let mut previous_frame = 0;
         let mut last_progress = Instant::now();
         let mut reported = false;
+        // The sites already named for this stall, so each is said once and a
+        // thread that stays stuck does not fill the log.
+        let mut named: Vec<(u32, &'static str)> = Vec::new();
+        let mut said_nothing_of_ours = false;
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let frame = crate::frame::current();
@@ -361,8 +370,36 @@ fn trace_stalls() {
                 previous_frame = frame;
                 last_progress = Instant::now();
                 reported = false;
+                named.clear();
+                said_nothing_of_ours = false;
             }
-            if frame == 0 || reported || last_progress.elapsed() < Duration::from_secs(8) {
+            if frame == 0 || last_progress.elapsed() < crate::stall_watch::LIMIT {
+                continue;
+            }
+            // Where the threads are, said once each: the title's frame thread
+            // is one of them, since it reaches us through this queue.
+            let stuck = crate::stall_watch::stuck(crate::stall_watch::LIMIT);
+            for (thread, site, held) in stuck {
+                if named.iter().any(|&(t, s)| t == thread && s == site) {
+                    continue;
+                }
+                named.push((thread, site));
+                tracing::warn!(
+                    frame, thread, site, held_ms = held.as_millis() as u64,
+                    "a thread has been in this site since before the frame counter stopped"
+                );
+            }
+            // Said only once a phase has had long enough to be over the limit
+            // and still be running, so that it cannot contradict a site named
+            // just after it.
+            if !said_nothing_of_ours && named.is_empty() && last_progress.elapsed() >= Duration::from_secs(8) {
+                said_nothing_of_ours = true;
+                tracing::warn!(
+                    frame,
+                    "no thread of ours has stayed in one site of the frame path for two seconds: the title has not called us since the frame counter stopped"
+                );
+            }
+            if reported || last_progress.elapsed() < Duration::from_secs(8) {
                 continue;
             }
             reported = true;
@@ -427,7 +464,10 @@ pub(crate) fn flush_submits() {
     let start = std::time::Instant::now();
     let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
     while !*done {
-        done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+        done = {
+            let _at = stall_watch::enter(Site::Flush);
+            cv.wait(done).unwrap_or_else(|e| e.into_inner())
+        };
     }
     crate::waitstats::note_flush(start.elapsed());
 }
@@ -691,28 +731,44 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 /// order behind their waits, then what may run.
 pub(crate) fn execute(queue: This, lists: &[This]) {
     workers();
+    let _at = stall_watch::enter(Site::Execute);
     // Pay completed GPU work first so `finish_downloads()` / `texback` writes
     // are visible to `sync_heaps()` and `upload_viewed()` on this same frame.
     let t0 = std::time::Instant::now();
-    complete();
+    {
+        let _at = stall_watch::enter(Site::Complete);
+        complete();
+    }
     let t1 = std::time::Instant::now();
     // Notify `watch` of any title-memory pages shaders wrote via the page table
     // so tracked descriptor heaps and textures refresh before this submission.
-    super::pages::drain_bitmap();
+    {
+        let _at = stall_watch::enter(Site::DrainBitmap);
+        super::pages::drain_bitmap();
+    }
     // What the title wrote into its heaps as bytes, before the lists that
     // index them run (as the D3D12 path syncs before each submission).
-    crate::descriptor::sync_heaps();
+    {
+        let _at = stall_watch::enter(Site::SyncHeaps);
+        crate::descriptor::sync_heaps();
+    }
     let t2 = std::time::Instant::now();
     upload_viewed();
     let t3 = std::time::Instant::now();
-    let mut s = state();
+    let mut s = {
+        let _at = stall_watch::enter(Site::State);
+        state()
+    };
     for &list in lists {
         for segment in crate::list::metal::segments(list) {
             let waits = segment.waits.clone();
             s.held.push(queue as usize, Item::Segment(segment, waits));
         }
     }
-    pump(&mut s);
+    {
+        let _at = stall_watch::enter(Site::Pump);
+        pump(&mut s);
+    }
     let t4 = std::time::Instant::now();
     COMPLETE_NS.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
     SYNC_HEAPS_NS.fetch_add((t2 - t1).as_nanos() as u64, Ordering::Relaxed);
@@ -786,7 +842,11 @@ pub(super) fn upload_job_ns(clear: bool) -> u64 {
 static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
 
 fn upload_viewed() {
-    let _guard = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = {
+        let _at = stall_watch::enter(Site::UploadLock);
+        UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    let _at = stall_watch::enter(Site::UploadViewed);
     let frame = crate::frame::current();
     let full = {
         let mut s = state();

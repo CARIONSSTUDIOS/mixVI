@@ -2615,7 +2615,20 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         if let Some((_, dump)) = &sample_capture {
             r.probe_material_resolve_io(dump, true);
         }
+        // mac (`VICTORY_VISHAIR_FIX`): the hair's visibility pass runs between two
+        // compute boundaries, so the 64-bit atomics it makes into its output are
+        // complete before anything after it in the command buffer can read them.
+        let alone = crate::vishair::alone(
+            p.stages.first().map_or("-", |(shader, _)| shader.hash.as_str()),
+        );
+        if alone {
+            r.current.stream.compute_boundary();
+        }
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
+        if alone {
+            r.current.stream.compute_boundary();
+            crate::vishair::note_island();
+        }
         if alternate.is_some() {
             tracing::info!(frame = crate::frame::current(), ?groups, "metal checkerboard lockstep comparison dispatched");
         }
@@ -3089,7 +3102,19 @@ impl Recording {
                 self.probe_material_resolve_io(dump, true);
             }
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
+            // mac (`VICTORY_VISHAIR_FIX`): as the direct dispatch above, for the
+            // hair's visibility pass issued from a record table.
+            let alone = crate::vishair::alone(
+                p.stages.first().map_or("-", |(shader, _)| shader.hash.as_str()),
+            );
+            if alone {
+                self.current.stream.compute_boundary();
+            }
             self.current.stream.indirect(what, at, stride, max, counted, widest);
+            if alone {
+                self.current.stream.compute_boundary();
+                crate::vishair::note_island();
+            }
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
             self.probe_sun_indirect(p, records_va, at, stride, max, count_va.zip(counted));

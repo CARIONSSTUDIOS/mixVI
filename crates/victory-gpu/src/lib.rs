@@ -258,6 +258,11 @@ mod standin_by_program;
 // buffers it draws from held its data (`VICTORY_HAIR_PROBE`); plain std, so its
 // tests run everywhere.
 mod hair_probe;
+// mac: the lock words of the emulated 64-bit image atomics read back on the
+// Metal path, and the hair's visibility pass run in an encoder of its own
+// (`VICTORY_VISHAIR_PROBE`, `VICTORY_VISHAIR_FIX`); plain std, so its tests run
+// everywhere.
+mod vishair;
 // mac: the site each thread is in, so a stall names the phase or the lock it
 // happened in (`VICTORY_METAL_STALL_DIAGNOSTICS`); plain std, so its tests run
 // everywhere.

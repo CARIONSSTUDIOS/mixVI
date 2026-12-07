@@ -1008,6 +1008,14 @@ pub(crate) fn view_writes() -> Option<u64> {
     VIEW_WRITES_BUF.get_or_init(|| Ours::new(bytes)).as_ref().map(|w| w.gpu)
 }
 
+/// The CPU side of the same buffer: the bytes the shaders left in it, since the
+/// buffer is shared (`crate::vishair`'s probe reads the atomic locks' words and
+/// the count of lanes that gave one up; nothing on this path reads them back).
+pub(crate) fn view_writes_cpu() -> Option<*mut u8> {
+    view_writes()?;
+    VIEW_WRITES_BUF.get().and_then(|b| b.as_ref()).map(|w| w.at)
+}
+
 /// A zeroed buffer nothing writes: what a vertex buffer slot the title left
 /// unbound reads (D3D12 reads zeros there).
 pub(crate) fn zeros() -> Option<Handle> {

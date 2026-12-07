@@ -1147,6 +1147,10 @@ impl Metal {
             if crate::hair_probe::on() {
                 crate::hair_probe::report(frame);
             }
+            // mac: the lock words of the emulated 64-bit image atomics as the
+            // Metal path's own buffer holds them, and the passes `VICTORY_VISHAIR_FIX`
+            // ran in an encoder of their own (`VICTORY_VISHAIR_PROBE`).
+            crate::vishair::report(frame);
             p.report_gaps(frame);
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
             p.hud_frames = 0;

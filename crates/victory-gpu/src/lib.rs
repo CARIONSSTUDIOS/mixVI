@@ -202,6 +202,14 @@ pub(crate) mod metal;
 /// (`crate::metal`'s residency set); plain std, so its rules' tests run
 /// anywhere.
 pub(crate) mod metal_residency;
+/// mac: `VICTORY_METAL_SPLIT_LAZY_WRAPS`, the cut a refused lazily wrapped
+/// chunk gets; plain std, so its rules' tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod wrap_split;
+/// mac: how one heap sync's changed slots are cut for a parallel sync; plain
+/// std, so its rules' tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod descriptor_split;
 /// mac: how much dirty texture-upload work a frame takes
 /// (`VICTORY_METAL_UPLOAD_MB`); plain std, so its rules' tests run anywhere.
 #[cfg(any(windows, test))]

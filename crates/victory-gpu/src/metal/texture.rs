@@ -298,6 +298,13 @@ impl Drop for MetalTexture {
 /// `swizzle` to `0` because Metal never detiles them from console memory, so
 /// multiple title resources for the same target memory (e.g. RT vs UAV vs SRV
 /// with different automatic console swizzles) share a single Metal texture.
+///
+/// `epoch` is the owner of that memory ([`crate::tex_epoch`],
+/// `VICTORY_TEX_EPOCH`): the key answers only in the epoch it was made in, so a
+/// texture made for the resource the console had there before an aliasing
+/// barrier or a placement is not served to the one after. A render target read
+/// through a shader-resource view is in the target's own epoch and keeps its
+/// texture, which is the case the target-key fallback exists for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct TexKey {
     address: u64,
@@ -311,6 +318,7 @@ struct TexKey {
     element: (u64, u64),
     depth: bool,
     class: u64,
+    epoch: u64,
 }
 
 fn desc_swizzle(desc: &ResourceDesc) -> u32 {
@@ -338,6 +346,9 @@ fn tex_key(memory: usize, desc: &ResourceDesc, normalize_target: bool) -> Option
         element,
         depth,
         class,
+        // `VICTORY_TEX_EPOCH`: the owner this memory has now. Off, one read of
+        // the switch and a zero, so every key is the one it was before.
+        epoch: crate::tex_epoch::epoch_at(memory),
     })
 }
 
@@ -447,6 +458,48 @@ fn note_view_shows_target(desc: &ResourceDesc, t: &MetalTexture) {
         desc.format,
         t.format,
     );
+}
+
+/// mac (`VICTORY_TEX_EPOCH`): the memory at `memory`, `size` bytes of it, is
+/// not the owner's this texture was made for any more — an aliasing barrier
+/// named it, or a placed resource was made over it. Every page of the range
+/// moves to the next epoch, so a lookup there makes a texture of its own and
+/// the ones the previous owner's were are retired on its first miss. Off, one
+/// read of the switch and nothing else.
+pub(crate) fn changed_hands(memory: usize, size: usize) {
+    if !crate::tex_epoch::on() || memory == 0 || size == 0 {
+        return;
+    }
+    crate::tex_epoch::bump(memory, size);
+}
+
+/// [`changed_hands`] for the console memory behind `resource`: an aliasing
+/// barrier names the resource before and the resource after, and neither need
+/// have a texture yet.
+pub(crate) fn changed_hands_of(resource: This) {
+    if !crate::tex_epoch::on() || resource.is_null() || !crate::resource::is_resource(resource) {
+        return;
+    }
+    if let Some((memory, size)) = crate::resource::console_range(resource) {
+        changed_hands(memory, size);
+    }
+}
+
+/// [`changed_hands`] for a placed resource made at `memory`: only where a
+/// texture is cached already, a placement over untouched memory being no change
+/// of hands (and a bump for every placed resource the title makes would churn
+/// the epochs of memory nothing shares).
+pub(crate) fn placed_over_cached(memory: usize, size: usize) {
+    if !crate::tex_epoch::on() || memory == 0 || size == 0 {
+        return;
+    }
+    let cached = {
+        let by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        by.as_ref().is_some_and(|index| index.get(&memory).is_some_and(|keys| !keys.is_empty()))
+    };
+    if cached {
+        changed_hands(memory, size);
+    }
 }
 
 fn record_target_span(start: usize, size: usize, key: TexKey) {
@@ -592,6 +645,67 @@ pub(crate) fn forget_at(memory: u64) {
             retire_remade(t);
         }
     }
+}
+
+/// mac (`VICTORY_TEX_EPOCH`): the textures made at `exact_key`'s address for
+/// the owner the memory had before it changed hands. A lookup there missed
+/// (its own epoch's key is not in the cache, the old epoch's is): the caller
+/// holds `TEXTURES.write()`, so the older entries go now, and are returned for
+/// stripping and retiring once it is released, as `forget_at`'s are. A retired
+/// key with the shape asked for was the texture this lookup would have been
+/// answered by before the epoch, and is counted as refused.
+fn retire_stale(
+    map: &mut HashMap<TexKey, Arc<MetalTexture>>,
+    exact_key: TexKey,
+    target_key: TexKey,
+) -> (Vec<Arc<MetalTexture>>, u64) {
+    let stale: Vec<TexKey> = {
+        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(index) = by.as_mut() else {
+            return (Vec::new(), 0);
+        };
+        let address = exact_key.address as usize;
+        let Some(keys) = index.get_mut(&address) else {
+            return (Vec::new(), 0);
+        };
+        let mut stale = Vec::new();
+        keys.retain(|k| {
+            let old = crate::tex_epoch::stale(k.epoch, exact_key.epoch);
+            if old {
+                stale.push(*k);
+            }
+            !old
+        });
+        if keys.is_empty() {
+            index.remove(&address);
+        }
+        stale
+    };
+    if stale.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let mut evicted = Vec::new();
+    let mut refused = 0u64;
+    for k in stale {
+        let Some(t) = map.remove(&k) else { continue };
+        // The shape, minus the epoch, of a texture the lookup would have been
+        // served: its own key's, or a render target's own for a sampled view
+        // (`texture_of`'s target-key fallback).
+        let answered = TexKey { epoch: 0, ..k } == TexKey { epoch: 0, ..exact_key }
+            || (t.target && TexKey { epoch: 0, swizzle: 0, ..k } == TexKey { epoch: 0, ..target_key });
+        gputrace::ev(
+            &t,
+            "forgotten",
+            format_args!("the memory changed hands (VICTORY_TEX_EPOCH)"),
+        );
+        if t.target {
+            remove_target_span(k);
+        }
+        unreserve(&t);
+        evicted.push(t);
+        refused += u64::from(answered);
+    }
+    (evicted, refused)
 }
 
 /// Evicts unreferenced GPU targets (`live_slots == 0`) that have gone unused
@@ -2493,6 +2607,7 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     // marked aliasable (`makeAliasable`) and immediately reused by the new target.
     let mut alias_pool = false;
     let mut aliased_evicted: Vec<Arc<MetalTexture>> = Vec::new();
+    let mut stale_evicted: Vec<Arc<MetalTexture>> = Vec::new();
     let mut more = 0u64;
     {
         let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
@@ -2518,6 +2633,14 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
                 return Some(t.clone());
             }
             more = t.usage;
+        }
+        // mac (`VICTORY_TEX_EPOCH`): the textures made for the owner this
+        // memory had before it changed hands are not this lookup's, and this
+        // miss is where they retire.
+        if crate::tex_epoch::on() {
+            let (evicted, refused) = retire_stale(map, exact_key, target_key);
+            stale_evicted = evicted;
+            crate::tex_epoch::note_refused(refused);
         }
         if is_target_desc && !is_speculative() && rt_alias_on() && console_size > 0 {
             let overlap_keys = take_overlapping_target_keys(memory, console_size, key);
@@ -2545,6 +2668,17 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             retire_aliasable(old);
         }
         ALIAS_EVICTS.fetch_add(n, Ordering::Relaxed);
+    }
+    for old in stale_evicted {
+        let was_target = old.target;
+        // The picture the older owner left is replaced by one made for the new
+        // one: the slots that showed it ask again.
+        crate::descriptor::metal::strip_texture_requeue(&old, true);
+        if was_target {
+            retire_aliasable(old);
+        } else {
+            retire_remade(old);
+        }
     }
 
     // Phase 2: allocate and insert (re-checking under write lock in case a

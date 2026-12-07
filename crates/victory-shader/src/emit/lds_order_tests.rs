@@ -36,6 +36,7 @@ const ORDER: Mac = Mac {
     bvh_miss: false,
     lds_rounds: false,
     descriptor_as_data: false,
+    first_lane_exact: false,
     whole_wave: false,
     whole_wave_no_lds: false,
     code_table_loads: false,

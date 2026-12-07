@@ -262,6 +262,7 @@ impl Shader {
                         *container = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
                     }
                     let _ = victory_shader::emit::code_table_loads();
+                    let _ = victory_shader::emit::first_lane_left();
                     let _ = victory_shader::emit::halves_order_sites();
                     // A translation from the cache would otherwise leave the
                     // last one's report standing for this program.
@@ -269,6 +270,7 @@ impl Shader {
                     let _ = victory_shader::code_patches::take_applied();
                     let done = translate(&container, self.options);
                     note_code_table_loads(&self.hash, &done);
+                    note_first_lane_left(&self.hash, &done);
                     let applied: std::collections::BTreeSet<String> =
                         victory_shader::code_patches::take_applied().into_iter().collect();
                     for name in applied {
@@ -375,6 +377,29 @@ fn note_code_table_loads(
             read = crate::mac_switches::code_table_loads(),
             translated = done.0.is_ok(),
             "a buffer load through a descriptor around the code's constant table (VICTORY_CODE_TABLE_LOADS=1 reads it)"
+        );
+    }
+}
+
+/// Mac (`VICTORY_FIRST_LANE_EXACT=0`): the first-lane reads whose site
+/// narrows `EXEC` but whose `EXEC` has no mask are named once, when the
+/// program is translated (not when its translation comes from the cache).
+/// Such a read is left answering the host wave's first live lane rather than
+/// refused (`victory_shader::emit::first_lane_left`), so a program with one
+/// still translates; this is what the setting leaves behind.
+#[cfg(windows)]
+fn note_first_lane_left(
+    hash: &impl std::fmt::Display,
+    done: &(Result<Translated, String>, bool),
+) {
+    let left = victory_shader::emit::first_lane_left();
+    if left > 0 {
+        tracing::info!(
+            hash = %hash,
+            left,
+            read = crate::mac_switches::first_lane_exact(),
+            translated = done.0.is_ok(),
+            "a first-lane read under a narrowed EXEC with no mask stays the host wave's first live lane (VICTORY_FIRST_LANE_EXACT)"
         );
     }
 }

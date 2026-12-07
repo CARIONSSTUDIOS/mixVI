@@ -148,6 +148,12 @@ pub(crate) struct Mac {
     /// barriers where every thread that has not ended meets
     /// ([`super::lds_rounds`], `emit::Options::lds_rounds`).
     pub lds_rounds: bool,
+    /// A first-lane read whose site narrows EXEC answers the first set bit
+    /// of that EXEC, not the first lane the host's wave has live
+    /// ([`super::first_lane`], `emit::Options::first_lane_exact`). The
+    /// console's EXEC there is the site's guard; a read without one keeps
+    /// the single `waveReadLaneFirst`, which is already exact.
+    pub first_lane_exact: bool,
     /// With [`Mac::walk`]: a first-lane read under a narrowed EXEC is handed
     /// over across the halves (the console's EXEC as a ballot, then its
     /// first lane's value), also in a block the group runs together

@@ -177,6 +177,11 @@ fn root(root: RootType, user_data: u8, slot: u8) -> RootParam {
 /// (s0..s3) into v1..v4, runs `body`, and stores v0 to a raw buffer from a
 /// descriptor table, so the vector instructions in `body` have an effect.
 fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    lower_valu_mac(body, Default::default())
+}
+
+/// [`lower_valu`] with the Mac line's switches `mac`.
+fn lower_valu_mac(body: &[u32], mac: super::Mac) -> Result<Lowered, crate::ShaderError> {
     let mut words = vec![
         0xBE85_0380, // s_mov_b32 s5, 0
         0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0
@@ -204,10 +209,12 @@ fn lower_valu(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
         user_data: 4,
         slot: 1,
     };
-    lower_with(
+    lower_mac(
         &words,
         vec![constants, root(RootType::Table, 4, 1)],
         vec![buffer],
+        false,
+        mac,
     )
 }
 
@@ -1209,6 +1216,58 @@ fn a_scalar_result_needs_no_exec() {
         S_ENDPGM,
     ];
     lowers(&words, 1 << 7).expect("a lane read under an EXEC with no mask");
+}
+
+/// A first-lane read whose site narrows EXEC answers the value of the first
+/// set bit of that EXEC (`Options::first_lane_exact`, `first_lane`), which a
+/// ballot of the guard, `Fbits` and a lane read give — not the first lane the
+/// host's wave has live there, which `waveReadLaneFirst` answers.
+///
+/// `v_mbcnt_lo_u32_b32` is what makes the program need the console's lanes,
+/// so the module declares 32-lane waves and the read can be answered from a
+/// ballot at all; it also brings the one host first-lane read the relabelling
+/// of the thread id takes (`halves::relabelled_flat`), which is not a
+/// console instruction and is in every count below. There is no DXIL
+/// interpreter in this tree (the crate writes bitcode with its own writer and
+/// reads none back), so the assertion is structural: which wave calls the
+/// module holds. Counts are [host first-lane reads, console lane reads].
+#[test]
+fn a_first_lane_read_under_a_narrowed_exec_answers_its_first_lane() {
+    let narrow = [
+        0xD765_0001,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0: the relabelling read
+        0x7D88_0090, // v_cmp_gt_u32 vcc_lo, 16, v0: lanes 0-15
+        0xBE94_3C6A, // s_and_saveexec_b32 s20, vcc_lo
+        0x7E02_0501, // v_readfirstlane_b32 s1, v1
+        0xBEFE_0314, // s_mov_b32 exec_lo, s20
+        0x7E04_0201, // v_mov_b32 v2, s1
+        0xE070_0000,
+        0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+    ];
+    let on = super::Mac { first_lane_exact: true, ..Default::default() };
+    let lower = |words: &[u32], mac| lower_valu_mac(words, mac).expect("lower");
+    // On: the site reads the first lane of the guard, with its ballot.
+    let narrowed = lower(&narrow, on);
+    assert_eq!(
+        narrowed.first_lane_reads,
+        [1, 1],
+        "the site must read the first lane of its EXEC, not the host wave's"
+    );
+    assert_eq!(narrowed.wave_ballot_blocks.len(), 1, "the guard's ballot");
+    // Off: the translation the arm made before the setting existed — both
+    // host first-lane reads, no ballot, no lane read.
+    let off = lower(&narrow, Default::default());
+    assert_eq!(off.first_lane_reads, [2, 0]);
+    assert!(off.wave_ballot_blocks.is_empty());
+    assert_ne!(narrowed.dxil, off.dxil);
+    // The switch on, the read outside any narrowing: the one host read is
+    // exact there and stays, with no ballot taken for it.
+    let mut open = narrow;
+    open[2..4].fill(0xBF80_0000); // s_nop 0: no v_cmp, no s_and_saveexec
+    open[5] = 0xBF80_0000; // s_nop 0: no restore
+    let open = lower(&open, on);
+    assert_eq!(open.first_lane_reads, [2, 0]);
+    assert!(open.wave_ballot_blocks.is_empty());
 }
 
 #[test]
@@ -2406,3 +2465,4 @@ fn only_the_named_constant_dword_is_the_host_frame_time() {
     // At the load's first dword too.
     assert_eq!(frame_seconds_reads(ResourceType::Cbv, 0x3a4, Some(0x3a4)).0.len(), 1);
 }
+

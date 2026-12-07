@@ -457,6 +457,7 @@ fn note_view_shows_target(desc: &ResourceDesc, t: &MetalTexture) {
         t.memory,
         desc.format,
         t.format,
+        t.console_format,
     );
 }
 

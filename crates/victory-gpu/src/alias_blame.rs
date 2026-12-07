@@ -26,6 +26,16 @@
 //! `VICTORY_GHOST_FIX=1` against one without. Off, nothing here is called but
 //! the switch's own read, and no counter is printed.
 //!
+//! Of 1, only the views whose formats are *not* the console's own pairing are
+//! counted as `views_shown_a_target`: an R9G9B9E5 view of the `R32UINT` storage
+//! the port makes for that same texture is intended (`crate::alias_format`,
+//! `format::rgb9e5_storage`, and `resource::written_twin`'s note on the title's
+//! reflections history). Those are counted apart, as `views_shared_storage`, so
+//! a window says both how many views the port served a target's picture to and
+//! how many of them were one resource. The switch is not a gate: a lookup is
+//! not refused on the format, because refusing this pairing is what left the
+//! lighting reading memory nothing had written.
+//!
 //! Plain std, so its rules' tests run everywhere.
 
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -33,9 +43,15 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Sampled views that were served a render target's own Metal texture: the key
-/// collision, from either door.
+/// Sampled views that were served a render target's own Metal texture in a
+/// format that is not a legal reinterpretation of the texels it was made for:
+/// another resource's picture, from any of the three lookups.
 static VIEWS_SHOWN_A_TARGET: AtomicU64 = AtomicU64::new(0);
+/// Sampled views served a render target's own Metal texture in the console's own
+/// pairing (one resource, `crate::alias_format`): the port's R9G9B9E5 storage,
+/// or a typeless resource's views. Not a fault, and counted apart so that the
+/// counter above reads as what it is.
+static VIEWS_SHARED_STORAGE: AtomicU64 = AtomicU64::new(0);
 /// Placed views that took a written title texture's resource
 /// (`resource::written_twin`), the placed door to the same collision.
 static PLACED_TOOK_WRITTEN: AtomicU64 = AtomicU64::new(0);
@@ -121,9 +137,23 @@ pub(crate) fn overlaps(start: usize, len: usize, span: (usize, usize)) -> bool {
 /// format, and the Metal format the shown texture is in. A view of the same
 /// resource (a render target read through a shader-resource view, the ordinary
 /// case) names the texture's own format here; the two disagree where the text
-/// memory holds two resources.
-pub(crate) fn note_view(shows_a_target: bool, memory: usize, view_format: u32, shown_format: u64) {
+/// memory holds two resources. `shown_console` is the console format the
+/// texture was made for, which is `crate::alias_format`'s question: the view's
+/// own console format, or another format's texels. Only the second is counted
+/// here as a view of another resource's picture; the first is
+/// [`VIEWS_SHARED_STORAGE`] and named nowhere, as before this split.
+pub(crate) fn note_view(
+    shows_a_target: bool,
+    memory: usize,
+    view_format: u32,
+    shown_format: u64,
+    shown_console: u32,
+) {
     if !shows_a_target || !on() {
+        return;
+    }
+    if crate::alias_format::legal_reinterpretation(view_format, shown_console) {
+        VIEWS_SHARED_STORAGE.fetch_add(1, Relaxed);
         return;
     }
     let n = VIEWS_SHOWN_A_TARGET.fetch_add(1, Relaxed) + 1;
@@ -132,6 +162,7 @@ pub(crate) fn note_view(shows_a_target: bool, memory: usize, view_format: u32, s
             memory = format_args!("{memory:#x}"),
             view_format,
             shown_format,
+            shown_console,
             program = format_args!("{:016x}", program()),
             n,
             "VICTORY_ALIAS_BLAME: a sampled view shows a render target's own texture at its address"
@@ -163,8 +194,17 @@ pub(crate) fn note_undecoded(memory: usize, unordered: bool, view_format: u64) {
 }
 
 /// A placed view took the resource of the title texture written at `address`
-/// (`resource::written_twin`).
-pub(crate) fn note_placed_took_written(address: u64) {
+/// (`resource::written_twin`): the view's console format, and the written
+/// resource's. This door's one pairing in run c7-a is view 67 of written 42,
+/// which is the title's own (its reflections history is written as `R32_UINT`
+/// and read back as `R9G9B9E5`, `written_twin`'s note), so the formats are named
+/// rather than classified, and the addresses tell the doors apart: c7-a's six
+/// placed addresses and its 43 sampled ones share none.
+///
+/// The program is whatever `program_scope` holds where a view is made, which is
+/// not the scope a draw's arguments are built in: `0` here is the gap and a
+/// hash is the attribution that was missing before.
+pub(crate) fn note_placed_took_written(address: u64, view_format: u32, written_format: u32) {
     if !on() {
         return;
     }
@@ -172,6 +212,9 @@ pub(crate) fn note_placed_took_written(address: u64) {
     if named(n) {
         tracing::info!(
             memory = format_args!("{address:#x}"),
+            view_format,
+            written_format,
+            program = format_args!("{:016x}", program()),
             n,
             "VICTORY_ALIAS_BLAME: a placed view took the title texture written at its memory"
         );
@@ -207,9 +250,10 @@ pub(crate) fn log(frames: f64) {
         &COPIES_OVER_LIVE_TARGET,
         &SAMPLES_UNDECODED,
         &WRITES_UNDECODED,
+        &VIEWS_SHARED_STORAGE,
     ]
     .map(|c| c.swap(0, Relaxed));
-    let [views, placed, copies, samples, writes] = counts;
+    let [views, placed, copies, samples, writes, shared] = counts;
     tracing::info!(
         frames = format_args!("{frames:.0}"),
         views_shown_a_target = views,
@@ -217,6 +261,9 @@ pub(crate) fn log(frames: f64) {
         copies_over_live_target = copies,
         samples_undecoded = samples,
         writes_undecoded = writes,
+        // The views of 1 that were one resource's own storage, not another
+        // resource's texels (`crate::alias_format`).
+        views_shared_storage = shared,
         "metal alias blame"
     );
 }
@@ -243,6 +290,26 @@ mod tests {
         assert!(
             !shows_a_target(true, false),
             "a target view served a copy: another fault, not this one"
+        );
+    }
+
+    /// Run c7-a's line is the console's own pairing, and must not be counted as
+    /// another resource's picture: an R9G9B9E5 view of the `R32UINT` storage the
+    /// port makes for that very texture. One view of a title `R32_UINT`
+    /// resource's texels is, and it is the lot the counter keeps.
+    #[test]
+    fn a_view_of_the_ports_own_storage_is_not_another_resources_picture() {
+        assert!(
+            crate::alias_format::legal_reinterpretation(67, 67),
+            "the port's own R9G9B9E5 storage: not counted"
+        );
+        assert!(
+            !crate::alias_format::legal_reinterpretation(67, 42),
+            "a title R32_UINT resource's texels read as R9G9B9E5: counted"
+        );
+        assert!(
+            !crate::alias_format::legal_reinterpretation(29, 41),
+            "a static sRGB texture's view of a float target: counted"
         );
     }
 

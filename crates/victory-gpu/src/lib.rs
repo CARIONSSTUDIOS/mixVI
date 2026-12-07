@@ -40,6 +40,11 @@ mod alias;
 // resource's picture; plain std, so its rules' tests run everywhere.
 #[cfg(any(windows, test))]
 mod alias_blame;
+// mac: D3D12's rule for reading another resource's texels, which is how
+// `alias_blame` tells a view's own storage from another resource's; plain std, so
+// its rule's tests run everywhere.
+#[cfg(any(windows, test))]
+mod alias_format;
 // mac: `VICTORY_ALPHA_LIGHT=0|<scale>`, off by default.
 #[cfg(windows)]
 mod alpha_light;

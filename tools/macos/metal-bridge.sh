@@ -528,7 +528,7 @@ struct stream_stats {
     u64 frames, cbs, words, tlab_bytes;
     u64 compute_enc, render_enc, blit_enc;
     u64 dispatches, draws, mesh_draws;
-    u64 ind_c_batches, ind_c_calls, ind_r_batches, ind_r_calls;
+    u64 ind_c_batches, ind_c_calls, ind_c_direct, ind_r_batches, ind_r_calls;
     u64 barriers_c, barriers_r, ambient, sync_depth, clear_uav, res_commits;
     u64 t_lock_ns, t_scratch_ns, t_enc_ns, t_res_ns, t_com_ns;
     u64 last_report_ns;
@@ -790,7 +790,7 @@ static void stats_maybe_report_locked(void)
     os_unfair_lock_unlock(&residency_lock);
     fprintf(stderr,
             "victory_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
-            "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f r=%.1f/%.1f) "
+            "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f r=%.1f/%.1f) icu1=%.1f "
             "bar(c=%.1f r=%.1f) amb=%.1f sdepth=%.1f clruav=%.1f res_commit=%.2f "
             "t_ms(lock=%.1f scr=%.1f enc=%.1f res=%.1f com=%.1f) "
             "tlab=%.0fKiB res=%llu(%.2fGiB) dev=%.2fGiB arch=%llu/%llu+%llu\n",
@@ -799,6 +799,7 @@ static void stats_maybe_report_locked(void)
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
             gstats.ind_c_batches / f, gstats.ind_c_calls / f,
             gstats.ind_r_batches / f, gstats.ind_r_calls / f,
+            gstats.ind_c_direct / f,
             gstats.barriers_c / f, gstats.barriers_r / f,
             gstats.ambient / f, gstats.sync_depth / f, gstats.clear_uav / f,
             gstats.res_commits / f,
@@ -4187,6 +4188,16 @@ static NTSTATUS submit(void *p)
             const char *v = getenv("VICTORY_METAL_CLAMP_RESTART");
             clamp_restart = (v && strcmp(v, "1") == 0);
         }
+        // A single-record, uncounted indirect compute dispatch has nothing for
+        // the clamp batch to bound, so it dispatches straight from the title's
+        // buffer (macbox-gdk 8dd23d1's MACBOX_METAL_DIRECT_INDIRECT_COMPUTE).
+        // The port reads the same switch: with it on, `Stream::indirect` records
+        // the barrier the clamp path used to emit before reading the arguments.
+        static int direct_ind_c = -1;
+        if (direct_ind_c < 0) {
+            const char *v = getenv("VICTORY_METAL_DIRECT_INDIRECT_COMPUTE");
+            direct_ind_c = (v && strcmp(v, "0") == 0) ? 0 : 1;
+        }
         static id<MTLDepthStencilState> default_depth = nil;
         if (!default_depth) {
             MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
@@ -4196,7 +4207,7 @@ static NTSTATUS submit(void *p)
         }
         u64 st_cenc = 0, st_renc = 0, st_benc = 0;
         u64 st_disp = 0, st_draw = 0, st_mesh = 0;
-        u64 st_icb = 0, st_icc = 0, st_irb = 0, st_irc = 0;
+        u64 st_icb = 0, st_icc = 0, st_icu1 = 0, st_irb = 0, st_irc = 0;
         u64 st_bc = 0, st_br = 0, st_amb = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0;
         u64 pass_w = 0, pass_h = 0;
         // The hazard localizer: which barrier-skip rules this run overrides.
@@ -4363,6 +4374,33 @@ static NTSTATUS submit(void *p)
                 u64 off = ~0ull;
                 if (o[0] == 2) {
                     COMPUTE
+                    // One uncounted record: the clamp would copy it unchanged,
+                    // so read the title's buffer where it lies. The barrier the
+                    // batch emitted before reading those bytes is in the stream
+                    // already (`Stream::indirect`).
+                    if (direct_ind_c && o[5] == 0 && records == 1 && o[1]) {
+                        if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
+                        if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
+                        if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
+                        if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
+                            u64 toff = tlab_used;
+                            memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[11], o[12]);
+                            tlab_used += (o[12] + 15) & ~15ull;
+                            if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
+                            else [compute setBufferOffset:toff atIndex:2];
+                        } else {
+                            [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
+                            cur_ctlab = 0;
+                        }
+                        PT_NOTE(o[8], 1);
+                        if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
+                        [compute dispatchThreadgroupsWithIndirectBuffer:OBJ(o[1]) indirectBufferOffset:o[2]
+                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
+                        st_icu1++;
+                        st_icc += 1;
+                        compute_dirty = 1;
+                        break;
+                    }
                     if (clamped_at && clamped_at[k]) {
                         off = clamped_at[k];
                     } else if (scratch && clamped_at) {
@@ -5388,6 +5426,7 @@ static NTSTATUS submit(void *p)
             gstats.mesh_draws += st_mesh;
             gstats.ind_c_batches += st_icb;
             gstats.ind_c_calls += st_icc;
+            gstats.ind_c_direct += st_icu1;
             gstats.ind_r_batches += st_irb;
             gstats.ind_r_calls += st_irc;
             gstats.barriers_c += st_bc;

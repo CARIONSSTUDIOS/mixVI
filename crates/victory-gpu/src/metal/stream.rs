@@ -177,6 +177,16 @@ fn state_dedup() -> bool {
     *ON.get_or_init(|| crate::switch::on_unless_off("VICTORY_METAL_STATE_DEDUP"))
 }
 
+/// Whether a single-record, uncounted indirect compute dispatch goes straight
+/// from the title's buffer instead of through the clamp batch
+/// (`VICTORY_METAL_DIRECT_INDIRECT_COMPUTE=0` clamps it, as before). The
+/// bridge reads the same switch to make the dispatch; here it decides the
+/// barrier, so the two must agree.
+fn direct_indirect() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on_unless_off("VICTORY_METAL_DIRECT_INDIRECT_COMPUTE"))
+}
+
 /// A recorded stream.
 #[derive(Default)]
 pub(crate) struct Stream {
@@ -220,8 +230,6 @@ impl Stream {
     /// look-ahead may batch across it (`tools/macos/metal-bridge.sh`,
     /// `K_BARRIER_NO_IND`).
     pub(crate) const BARRIER_NO_INDIRECT_BIT: u64 = 1u64 << 32;
-    /// [`Stream::BARRIER_WORD`] with that flag.
-    pub(crate) const BARRIER_NO_INDIRECT_WORD: u64 = Self::BARRIER_WORD | Self::BARRIER_NO_INDIRECT_BIT;
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
         self.last_barrier = matches!(kind, Kind::Barrier);
@@ -355,6 +363,19 @@ impl Stream {
             Indirect::Draw { primitive } => (0, [primitive, 0, 0, 0, 0, 0, 0, 0]),
             Indirect::Indexed { primitive, wide, index } => (1, [primitive, u64::from(wide), index.0, index.1, 0, 0, 0, 0]),
             Indirect::Dispatch { pipeline, threads, heaps, arguments } => {
+                // The clamped path emitted a barrier before it read the title's
+                // arguments whenever a command that can write had run since the
+                // last one; reading them where they lie owes the same barrier,
+                // or an earlier dispatch in this encoder that wrote them would
+                // race this read.
+                if direct_indirect()
+                    && matches!(
+                        crate::encode_state::indirect_path(2, u64::from(records), count.is_some(), at.0, self.writes_since),
+                        crate::encode_state::IndirectPath::Direct { barrier: true }
+                    )
+                {
+                    self.barrier();
+                }
                 let keep = self.keep(arguments);
                 // The arguments' address: operand 11, after the header.
                 self.patches.push((self.words.len() + 12, keep));
@@ -986,12 +1007,73 @@ mod tests {
         assert_eq!(s.commands(), 4, "bind, expand, bind again");
     }
 
+    const DISPATCH_ARGS: [u8; 16] = [0x11; 16];
+
+    /// The kinds recorded, in order.
+    fn kinds(s: &Stream) -> Vec<u64> {
+        frames(s).iter().map(|(kind, _)| *kind).collect()
+    }
+
+    fn indirect_dispatch(s: &mut Stream, records: u32, count: Option<(Handle, u64)>) {
+        let what = Indirect::Dispatch { pipeline: 9, threads: [64, 1, 1], heaps: (3, 4), arguments: &DISPATCH_ARGS };
+        s.indirect(what, (8, 16), 12, records, count, 0);
+    }
+
+    #[test]
+    fn a_direct_dispatch_keeps_the_barrier_its_arguments_need() {
+        // A copy earlier in the frame wrote the arguments: the barrier the
+        // clamped path emitted before reading them is recorded.
+        let mut s = Stream::default();
+        s.copy((7, 0), (8, 16), 32);
+        indirect_dispatch(&mut s, 1, None);
+        assert_eq!(
+            kinds(&s),
+            vec![Kind::Copy as u64, Kind::Barrier as u64, Kind::Indirect as u64],
+            "the copy's write is ordered against the read"
+        );
+        // A dispatch in the same encoder wrote them: the same barrier.
+        let mut s = Stream::default();
+        s.dispatch(9, [64, 1, 1], (3, 4), &DISPATCH_ARGS, [1, 1, 1]);
+        indirect_dispatch(&mut s, 1, None);
+        assert_eq!(
+            kinds(&s),
+            vec![Kind::Dispatch as u64, Kind::Barrier as u64, Kind::Indirect as u64],
+            "the dispatch's write is ordered against the read"
+        );
+        // Only state since the last barrier: no barrier, as the clamped path
+        // had none to emit either.
+        let mut s = Stream::default();
+        s.raster(0, 0, 0, [0.0; 3], 0);
+        s.viewports(&VP);
+        indirect_dispatch(&mut s, 1, None);
+        assert_eq!(
+            kinds(&s),
+            vec![Kind::Raster as u64, Kind::Viewports as u64, Kind::Indirect as u64]
+        );
+    }
+
+    #[test]
+    fn a_counted_or_multi_record_indirect_keeps_the_clamp_and_its_own_barrier() {
+        // The clamp batch is what bounds these, so the stream leaves the
+        // barrier to it: the words are exactly as before.
+        for (records, count) in [(1, Some((5, 0))), (4, None)] {
+            let mut s = Stream::default();
+            s.dispatch(9, [64, 1, 1], (3, 4), &DISPATCH_ARGS, [1, 1, 1]);
+            indirect_dispatch(&mut s, records, count);
+            assert_eq!(
+                kinds(&s),
+                vec![Kind::Dispatch as u64, Kind::Indirect as u64],
+                "{records} records, counted: {count:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_texture_only_barrier_carries_the_flag_a_full_one_takes_back() {
         let mut s = Stream::default();
         s.barrier_no_indirect();
         s.barrier_no_indirect();
-        assert_eq!(s.words().to_vec(), vec![Stream::BARRIER_NO_INDIRECT_WORD], "one word, flagged");
+        assert_eq!(s.words().to_vec(), vec![Stream::BARRIER_WORD | Stream::BARRIER_NO_INDIRECT_BIT], "one word, flagged");
         // A full barrier right after it takes the word over, in place: the
         // clamp look-ahead must stop at it.
         s.barrier();
@@ -1002,10 +1084,10 @@ mod tests {
         // After another command it is a new word, flagged.
         s.fill(7, 0, 16, 0);
         s.barrier_no_indirect();
-        assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_NO_INDIRECT_WORD));
+        assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_WORD | Stream::BARRIER_NO_INDIRECT_BIT));
         // The flag is in the header, so the kind and length are unchanged.
-        assert_eq!(Stream::BARRIER_NO_INDIRECT_WORD & 0xffff, Kind::Barrier as u64);
-        assert_eq!((Stream::BARRIER_NO_INDIRECT_WORD >> 16) & 0xffff, 1);
+        assert_eq!((Stream::BARRIER_WORD | Stream::BARRIER_NO_INDIRECT_BIT) & 0xffff, Kind::Barrier as u64);
+        assert_eq!(((Stream::BARRIER_WORD | Stream::BARRIER_NO_INDIRECT_BIT) >> 16) & 0xffff, 1);
     }
 
     #[test]

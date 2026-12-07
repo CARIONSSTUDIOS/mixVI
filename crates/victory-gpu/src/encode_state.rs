@@ -181,6 +181,12 @@ pub(crate) fn direct_indirect_compute(kind: u64, records: u64, counted: bool, ar
 /// the same one. A copy between them is not an exception: it ends the
 /// compute encoder, so the fence the next encoder waits on already orders
 /// its writes, and the barrier is then a word the bridge skips.
+///
+/// Erring this way is the safe direction: a command the stream calls a write
+/// and the bridge's compute encoder did not run leaves a barrier the bridge
+/// skips (it has run nothing to order), while the opposite — the bridge
+/// having run a write the stream did not see — cannot happen, since every
+/// command that writes sets both.
 pub(crate) fn indirect_path(kind: u64, records: u64, counted: bool, arguments: u64, writes_since: bool) -> IndirectPath {
     if direct_indirect_compute(kind, records, counted, arguments) {
         IndirectPath::Direct { barrier: writes_since }

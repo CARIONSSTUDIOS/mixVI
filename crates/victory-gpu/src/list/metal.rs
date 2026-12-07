@@ -2110,6 +2110,7 @@ impl Recording {
             let mut n_fixes = 0usize;
             let mut buffers = [(0u32, 0 as Handle, 0u64, 0u32); 16];
             let mut n_bufs = 0usize;
+            let pipeline = self.pipeline as This;
             for slot in 0..16u32 {
                 if p.vertex_slots & (1 << slot) == 0 {
                     continue;
@@ -2127,6 +2128,16 @@ impl Recording {
                             fixes[n_fixes] = (k, v.address, u64::from(v.size));
                             n_fixes += 1;
                             (slot, p.handle, p.offset, stride)
+                        }
+                        // mac: the slot names title memory and no wrap holds it,
+                        // so the fetch reads zeros and every vertex of this draw
+                        // is the origin. The draw is not dropped, it is drawn as
+                        // nothing, and no count saw it (`crate::dropstat`,
+                        // `VICTORY_DRAW_DROP_STATS=1`).
+                        (None, Some(_)) => {
+                            let key = || crate::pipeline::key_of(pipeline);
+                            crate::dropstat::note_zero_vertex_buffer(key);
+                            (slot, zeros, 0, 0)
                         }
                         _ => (slot, zeros, 0, 0),
                     }

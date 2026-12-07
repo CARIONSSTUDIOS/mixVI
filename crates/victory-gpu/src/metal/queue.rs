@@ -1275,7 +1275,7 @@ fn collect_uploads(frame: u64, full: bool) -> (super::Stream, Vec<super::texture
     // timed apart on the frame line's `upload_parts_ms` because its fill is not
     // a detile of the frame's textures and does not scale with them.
     let larp = std::time::Instant::now();
-    staging.extend(super::larp_textures::drain(&mut uploads));
+    staging.extend(super::larp_textures::drain(&mut uploads, frame));
     crate::upload_parts::add(crate::upload_parts::Part::Larp, larp.elapsed());
     if full {
         // `VICTORY_METAL_TEXTURE_VERIFY=<n>` (nothing without it): after the

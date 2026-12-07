@@ -14,6 +14,16 @@
 //! title's views of the handle show it ([`texture`]); the texture shown
 //! before is retired once the GPU work queued before it has finished.
 //!
+//! A drain makes what one frame may pay for (`VICTORY_LARP_DRAIN_MS`, 4 ms a
+//! frame, [`drain_ms`]): the changes it does not reach stay complete in the
+//! ready list, in their order, and are the next frames' work
+//! ([`crate::larp_drain::Slot`], [`crate::larp_drain::stops`]). A burst of
+//! completed changes is what a scene's stream-in is, and one drain of it took
+//! 76.97 ms on the frame's own path in `c8-a` (`drain_max_ms`) against a
+//! 1.5 ms median drain; what it stops at is a change, made and installed
+//! whole, so a handle shows the picture before its change or the one the whole
+//! change brings.
+//!
 //! `VICTORY_LARP_MIPS_IN_PLACE` makes that texture the handle's one for the
 //! levels it brings and the headroom a cap allows
 //! ([`super::texture::external_texture_chain`],
@@ -355,6 +365,57 @@ fn chain_cap() -> Option<u64> {
     })
 }
 
+/// The most time one frame may spend draining (`VICTORY_LARP_DRAIN_MS`,
+/// milliseconds a frame; unset 4, and `0` for no bound at all, the old drain).
+///
+/// A drain's cost is per change (a Metal texture made) and per byte (the
+/// change's levels detiled into staging, about 1.5 ms a MiB under Rosetta), and
+/// a scene's stream-in completes hundreds of changes between two frames: one
+/// drain took 76.97 ms in `c8-a` against a 1.5 ms median drain, on the frame's
+/// own path. With the bound the rest of the changes stay `ready` and are the
+/// frames after's work ([`crate::larp_drain::Slot`]); a drain that reaches it
+/// takes the change it is on and stops, so the bound is a frame's budget and
+/// not a change's --- a change is still made and installed whole.
+fn drain_ms() -> std::time::Duration {
+    /// The budget the night's runs are read against: 4 ms a frame. The drain
+    /// runs inside the frame's upload job, which is `w:detile` 3.24 ms a frame
+    /// in `c8-a` (median, up to 12.37) and of which the drain is a part, at
+    /// 210 drains over the ~109 frames of a 5 s window; so 4 ms is at or above
+    /// what the drain already spends a frame, and what it cuts is the tail
+    /// (`drain_max_ms` 11.08 median, 76.97 worst). The switch says what to
+    /// compare it against.
+    const DEFAULT: std::time::Duration = std::time::Duration::from_micros(4_000);
+    static MS: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let Some(value) = std::env::var_os("VICTORY_LARP_DRAIN_MS") else {
+            return DEFAULT;
+        };
+        let text = value.to_str().unwrap_or_default();
+        match text.trim().parse::<f64>() {
+            Ok(ms) if ms.is_finite() && ms >= 0.0 => std::time::Duration::from_secs_f64(ms / 1e3),
+            _ => {
+                tracing::warn!(
+                    value = text,
+                    "larp mips: VICTORY_LARP_DRAIN_MS is not a number of milliseconds; the 4 ms budget is used"
+                );
+                DEFAULT
+            }
+        }
+    })
+}
+
+/// This frame's allowance for the drain ([`drain_ms`]): one [`crate::larp_drain::Slot`]
+/// for the whole process, opened again when the frame changes, so the two
+/// drains a frame can have are one frame's work.
+static BUDGET: Mutex<Option<crate::larp_drain::Slot>> = Mutex::new(None);
+
+/// The allowance of the frame this drain makes for; `None` when there is no
+/// bound (`per_frame` 0, the switch off).
+fn frame_allowance(frame: u64, per_frame: std::time::Duration) -> Option<crate::larp_drain::Slot> {
+    let mut slot = BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+    crate::larp_drain::allowance(&mut slot, frame, std::time::Instant::now(), per_frame)
+}
+
 /// Whether `t` is a texture of `desc`'s shape, declared to the end of its
 /// chain: one a change of `desc` may upload into, once it holds that change's
 /// levels (else the change's texture replaces it).
@@ -402,10 +463,17 @@ enum Fit {
 }
 
 /// Makes and uploads the textures of the changes complete since the last
-/// call, into `stream`, up to [`DRAIN_BYTES`] and (with [`burst_fix`])
-/// [`crate::larp_mips::BURST_CHANGES`] changes; the handles show them from
-/// now on. A handle with several changes complete gets the last one's only.
-pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
+/// call, into `stream`, up to [`DRAIN_BYTES`], [`drain_ms`] of this frame's
+/// time and (with [`burst_fix`]) [`crate::larp_mips::BURST_CHANGES`] changes;
+/// the handles show them from now on. A handle with several changes complete
+/// gets the last one's only.
+pub(crate) fn drain(stream: &mut super::Stream, frame: u64) -> Vec<Staging> {
+    drain_in(stream, frame, drain_ms())
+}
+
+/// [`drain`] with its per-frame budget given: the switch's value is read once
+/// for the process ([`drain_ms`]), so a test says its own.
+fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Duration) -> Vec<Staging> {
     if !on() {
         return Vec::new();
     }
@@ -435,7 +503,12 @@ pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
             take_us.set(at.elapsed().as_micros() as u64);
             taken
         },
-        |taken| fill(taken, in_place, cap, stream),
+        // The frame's allowance is opened here, not before the take: the take is
+        // the ready list's dedup, which a 40,000-change burst makes long, and a
+        // frame whose budget the take ate would make no texture at all and the
+        // backlog would never move. Opened here it is the making's own time, and
+        // a frame that has a backlog always makes its first change.
+        |taken| fill(taken, in_place, cap, stream, frame_allowance(frame, per_frame)),
         |s, taken, made| install(s.get_or_insert_with(State::default), taken, made, started, take_us.get()),
         |made| {
             count(made);
@@ -544,12 +617,23 @@ fn take(s: &mut State, most: usize) -> Vec<Change> {
 /// Makes and uploads the textures the taken changes need, with the handle
 /// state released ([`crate::larp_fill::fill`]'s middle step): this is the work
 /// that takes a staging chunk, and with it the memory table's build lock.
-fn fill(taken: &mut [Change], in_place: bool, cap: u64, stream: &mut super::Stream) -> Made {
+/// `allowance` is this frame's ([`frame_allowance`]): the changes it does not
+/// reach go back to `made.left` and are the next frame's, and one it is partway
+/// through is finished, so no change is ever half made.
+fn fill(
+    taken: &mut [Change],
+    in_place: bool,
+    cap: u64,
+    stream: &mut super::Stream,
+    allowance: Option<crate::larp_drain::Slot>,
+) -> Made {
     let mut made = Made::default();
     let mut bytes = 0u64;
     let making = std::time::Instant::now();
     for c in taken.iter_mut() {
-        if bytes >= DRAIN_BYTES {
+        // The byte bound of a burst, and the time this frame may spend: what is
+        // left of the take waits, in its order, for the frame after.
+        if crate::larp_drain::stops(bytes, DRAIN_BYTES, allowance, std::time::Instant::now()) {
             made.left.push((c.handle, c.first));
             continue;
         }
@@ -782,6 +866,7 @@ fn report(n: Numbers) {
         drain_max_ms = format_args!("{:.2}", worst.max_ms()),
         drain_max_mib = format_args!("{:.2}", worst.max_mib()),
         drain_parts_ms = worst.parts.ms(),
+        drain_budget_ms = format_args!("{:.2}", drain_ms().as_secs_f64() * 1e3),
         burst_fix = u8::from(burst_fix()),
         read_buffers,
         reads_opened = crate::larp_mips::take_reads_opened(),
@@ -974,7 +1059,7 @@ mod tests {
         issued(handle);
         assert!(pending());
         let mut stream = super::super::Stream::default();
-        let staging = drain(&mut stream);
+        let staging = drain(&mut stream, 0);
         assert!(!staging.is_empty(), "levels uploaded");
         let t = texture(handle).expect("shown after the drain");
         assert_eq!((t.width, t.height, t.mips), (16, 16, 2));
@@ -1012,6 +1097,14 @@ mod burst {
     /// `c5-a` 41,053).
     const HANDLES: usize = 40_000;
 
+    /// This module's tests drive the one handle state the process has ---
+    /// `pending` is every handle's backlog, not this test's --- so they run one
+    /// at a time.
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// The 14 words of a 16 x 16 two-level texture description: one
     /// [`hand_out`] knows the console layout of, small enough that 40,000 of
     /// them are a few MiB of staging.
@@ -1037,6 +1130,7 @@ mod burst {
 
     #[test]
     fn a_scenes_burst_of_handles_is_drained_in_bounded_work() {
+        let _one = one_at_a_time();
         // SAFETY: set before the switches are first read; nothing else in this
         // binary hands a handle out.
         unsafe { std::env::set_var("VICTORY_LARP_MIPS", "1") };
@@ -1056,7 +1150,8 @@ mod burst {
 
         let mut stream = super::super::Stream::default();
         let started = std::time::Instant::now();
-        let _ = drain(&mut stream);
+        // No budget: this test is the change bound's.
+        let _ = drain_in(&mut stream, 0, std::time::Duration::ZERO);
         let held = started.elapsed();
         assert_eq!(
             with(|s| s.ready.len()),
@@ -1065,13 +1160,64 @@ mod burst {
         );
         assert!(held < std::time::Duration::from_millis(250), "a drain of the bound took {held:?}");
         // The backlog works off, and no drain goes past the bound.
+        let mut frame = 1;
         while pending() {
-            let _ = drain(&mut stream);
+            let _ = drain_in(&mut stream, frame, std::time::Duration::ZERO);
+            frame += 1;
         }
         assert_eq!(with(|s| s.ready.len()), 0, "the rest of the burst drains");
         assert!(
             WORST.lock().unwrap_or_else(|e| e.into_inner()).jobs <= crate::larp_mips::BURST_CHANGES as u64,
             "no drain went past the bound"
         );
+    }
+
+    /// The budget's own test, on the drain itself: a burst's changes are made
+    /// `VICTORY_LARP_DRAIN_MS` at a time, each frame pays one frame's work, and
+    /// every handle ends up showing a whole texture --- never a half-made one
+    /// (a change is made and installed whole, and `texture` shows only
+    /// installed ones) and none left behind (`pending` is false at the end).
+    #[test]
+    fn a_frames_budget_spreads_a_burst_over_frames_and_installs_every_change() {
+        let Some(_m) = super::super::metal() else {
+            println!("SKIPPED a_frames_budget_spreads_a_burst_over_frames_and_installs_every_change: no Metal bridge");
+            return;
+        };
+        let _one = one_at_a_time();
+        // SAFETY: set before the switches are first read.
+        unsafe { std::env::set_var("VICTORY_LARP_MIPS", "1") };
+        let words = words();
+        let size = crate::resource::texture_layout(&desc_of(&words))
+            .expect("a console layout")
+            .planes[0]
+            .layout
+            .size;
+        const HANDLES: usize = 24;
+        let mut handles = Vec::new();
+        for _ in 0..HANDLES {
+            handles.push(a_completed_change(words, size));
+        }
+        let mut stream = super::super::Stream::default();
+        // A budget below what one change costs, so the drain cannot make them
+        // all in one frame whatever the machine: the first frame makes one, and
+        // the frame after makes the next.
+        let budget = std::time::Duration::from_nanos(1);
+        let mut frames = Vec::new();
+        while pending() && frames.len() < 1_000 {
+            frames.push(with(|s| s.ready.len()));
+            let _ = drain_in(&mut stream, frames.len() as u64, budget);
+        }
+        assert!(!pending(), "every change is installed eventually, {HANDLES} handles over {frames:?}");
+        assert!(frames.len() > 1, "one frame paid for the whole burst: {frames:?}");
+        // Every frame the backlog was non-empty it got shorter: the budget
+        // spreads the burst, it does not lose a change.
+        for pair in frames.windows(2) {
+            assert!(pair[1] < pair[0], "a frame made no progress: {frames:?}");
+        }
+        for h in &handles {
+            let t = texture(*h).unwrap_or_else(|| panic!("{h:#x} shows nothing after the frames paid"));
+            // The whole change, not part of it: its levels are all there.
+            assert_eq!((t.width, t.height, t.mips), (16, 16, 2), "a handle shows a whole texture");
+        }
     }
 }

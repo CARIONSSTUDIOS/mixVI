@@ -260,9 +260,9 @@ mod metal_early;
 // render thread (`VICTORY_METAL_ASYNC_UPLOAD`); plain std, so its tests run
 // everywhere.
 mod metal_async_upload;
-// mac: ask again, at a bounded rate, for the slots whose copy brought nothing
-// for want of the title texture's memory (`VICTORY_METAL_STANDIN_FIX`); plain
-// std, so its tests run everywhere.
+// mac: wait, per slot, for the title texture's memory a failed copy wanted, and
+// wake the slot the frame it arrives (`VICTORY_METAL_STANDIN_FIX`); plain std,
+// so its tests run everywhere.
 mod standin_retry;
 // mac: which programs' draws named a slot still standing in after the draw's
 // make (`VICTORY_STANDIN_BY_PROGRAM`); plain std, so its tests run everywhere.

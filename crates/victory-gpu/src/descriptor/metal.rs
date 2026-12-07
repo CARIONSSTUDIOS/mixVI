@@ -3696,6 +3696,19 @@ fn typed_view(
         return Err(1);
     }
     let Some(place) = place else {
+        if !unordered && address >= 0x10000 && size <= (1 << 20) {
+            let (end, readable) = crate::host::source_region(address as usize);
+            let avail = end.saturating_sub(address as usize) as u64;
+            if readable && avail >= bytes {
+                let format = format::pixel(pc);
+                if format != format::mtl::INVALID {
+                    let width = size.min(avail) / bytes;
+                    if width > 0 {
+                        return shadow_typed_view(0, address, width * bytes, dxgi, format, width, bytes, None);
+                    }
+                }
+            }
+        }
         if address >= 0x10000 {
             static SAID: AtomicU64 = AtomicU64::new(0);
             if SAID.fetch_add(1, Ordering::Relaxed) < 12 {

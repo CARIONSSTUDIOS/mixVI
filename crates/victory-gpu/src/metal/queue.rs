@@ -160,6 +160,12 @@ enum SubmitJob {
     Sync(Arc<(Mutex<bool>, Condvar)>),
 }
 
+/// The queue holds one `SubmitJob` per pending command buffer, most of them
+/// `Batch`es: the two boxes keep that slot at a `Batch`'s size rather than the
+/// 720 bytes an `Uploads` job's own `Stream` made it. Checked where the module
+/// is built (`metal` is `#[cfg(windows)]`), by the Windows clippy gate.
+const _: () = assert!(std::mem::size_of::<SubmitJob>() <= 336);
+
 impl SubmitJob {
     fn phase(&self) -> u8 {
         match self {

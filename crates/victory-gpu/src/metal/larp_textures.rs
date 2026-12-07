@@ -56,8 +56,10 @@ pub(crate) fn linger() -> bool {
 struct Handle {
     desc: ResourceDesc,
     /// None where the console layout of the description is not known: the
-    /// handle is kept, its levels are not uploaded.
-    layout: Option<victory_formats::texture::Layout>,
+    /// handle is kept, its levels are not uploaded. Shared, so the fill can
+    /// hold the layout of every change it takes while it runs with the state
+    /// released ([`crate::larp_fill`]).
+    layout: Option<Arc<victory_formats::texture::Layout>>,
     slices: u32,
     /// The range's bytes as landed since the last texture was made: made on
     /// the first read, dropped once its texture is uploaded unless the title
@@ -100,7 +102,7 @@ fn desc_of(words: &[u32; 14]) -> ResourceDesc {
 /// description is not known (the title keeps its range then).
 pub(crate) fn hand_out(range: Range) -> Option<u64> {
     let desc = desc_of(&range.desc);
-    let layout = crate::resource::texture_layout(&desc).and_then(|t| t.planes.first().map(|p| p.layout.clone()));
+    let layout = crate::resource::texture_layout(&desc).and_then(|t| t.planes.first().map(|p| Arc::new(p.layout.clone())));
     if layout.is_none() {
         tracing::debug!(texinfo = format_args!("{:#x}", range.texinfo), "larp mips: no console layout for a handle's description");
     }
@@ -394,181 +396,263 @@ pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
     let cap = chain_cap().unwrap_or(u64::MAX);
     // The most changes this drain takes: all of them unless the burst fix is on.
     let most = if burst_fix() { crate::larp_mips::BURST_CHANGES } else { usize::MAX };
-    let mut staging = Vec::new();
-    let mut retired = Vec::new();
-    let mut requeued: Vec<Arc<MetalTexture>> = Vec::new();
-    let mut handled = 0u64;
-    with(|s| {
-        let started = std::time::Instant::now();
-        // The last completed change of each handle, in completion order: the
-        // ready list a scene's burst fills (15,641 changes at once in
-        // `c5-warm`) is one pass and a bound, both rules of `larp_mips`.
-        let (latest, superseded) = crate::larp_mips::latest_changes(&std::mem::take(&mut s.ready));
-        SUPERSEDED.fetch_add(superseded, Ordering::Relaxed);
-        let (taken, mut rest) = crate::larp_mips::take_changes(latest, most);
-        // What each change takes: the texture it goes into, the levels to
-        // upload (the texture's own, so title levels where its level 0 is
-        // title level 0), and the texture a new one copies its kept levels
-        // from.
-        struct Job {
-            handle: u64,
-            first: u32,
-            levels: (u32, u32),
-            kept: Option<Arc<MetalTexture>>,
-            into: Fit,
-            /// The change grows the handle's texture from the levels it brings:
-            /// the slots that show the old one keep their picture until the
-            /// next frame mirrors the new one.
-            grow: bool,
-        }
-        let mut jobs: Vec<Job> = Vec::new();
-        // Changes that bring no level the handle's texture lacks: nothing to
-        // upload, only their staging to let go.
-        let mut nothing: Vec<u64> = Vec::new();
-        let mut bytes = 0u64;
-        for (handle, first) in taken {
-            if bytes >= DRAIN_BYTES {
-                rest.push((handle, first));
-                continue;
-            }
-            handled += 1;
-            let Some(h) = s.handles.get(&handle) else { continue };
-            let Some(layout) = h.layout.as_ref() else { continue };
-            let kept = h.shown.clone();
-            // A handle's texture, made once, takes the new levels as they
-            // come; one of another shape is replaced as before.
-            let reuse = if in_place { kept.clone().filter(|t| takes_in_place(t, &h.desc, first)) } else { None };
-            if let Some(t) = reuse {
-                // Title levels this change adds; the texture's own are those
-                // less its first, which is the title level its level 0 is.
-                let Some((from, to)) = crate::larp_mips::levels_to_upload(first, t.loaded_from()) else {
-                    nothing.push(handle);
-                    continue;
-                };
-                let n = 2 * levels_bytes(layout, from, to, h.slices);
-                bytes += n;
-                let levels = crate::larp_mips::own_levels(from, to, t.first_mip());
-                jobs.push(Job { handle, first, levels, kept: None, into: Fit::Kept(t), grow: false });
-                continue;
-            }
-            let (t, levels, grow) = match (&kept, in_place) {
-                (None, true) => {
-                    // Its first change: the levels it brings, and the headroom
-                    // the cap allows finer than them, so a later change fills
-                    // this texture instead of making another one.
-                    let mips = crate::resource::mip_count(&h.desc);
-                    // `first` past the last level has no texture (the make
-                    // refuses it, as before); the floor is then moot.
-                    let from = if first < mips {
-                        crate::larp_mips::chain_floor(first, mips, cap, |level| {
-                            levels_bytes(layout, level, level + 1, h.slices)
-                        })
-                    } else {
-                        first
-                    };
-                    let Some(t) = external_texture_chain(handle as usize, &h.desc, from, first) else {
-                        tracing::debug!(handle = format_args!("{handle:#x}"), first, "larp mips: no Metal texture for a change");
-                        continue;
-                    };
-                    // The texture's own levels of the levels this change brings.
-                    let levels = crate::larp_mips::own_levels(first, mips, from);
-                    (t, levels, false)
-                }
-                _ => {
-                    // Under the switch a texture grown from a finer change
-                    // records the levels it holds, so a later coarser change
-                    // fills it too; without the switch it is the old texture,
-                    // whose levels are all of its own.
-                    let loaded_from = if in_place { first } else { 0 };
-                    let Some(t) = external_texture_chain(handle as usize, &h.desc, first, loaded_from) else {
-                        tracing::debug!(handle = format_args!("{handle:#x}"), first, "larp mips: no Metal texture for a change");
-                        continue;
-                    };
-                    // Levels below the old first are new; those from it on are
-                    // kept and copied from the texture shown.
-                    let new_to = match &kept {
-                        Some(o) if o.first_mip() > first => o.first_mip() - first,
-                        Some(_) => 0,
-                        None => t.mips,
-                    };
-                    // A change finer than the texture was allocated for grows
-                    // it: same shape, so its slots keep their picture.
-                    let grow = in_place && kept.as_ref().is_some_and(|o| same_shape(o, &h.desc));
-                    (t, (0, new_to), grow)
-                }
-            };
-            let n = 2 * t.footprint_bytes();
-            bytes += n;
-            jobs.push(Job { handle, first, levels, kept: kept.clone(), into: Fit::Made(Box::new(t)), grow });
-        }
-        // One staging batch for every texture of this drain.
-        let items: Vec<ExternalUpload<'_>> = jobs
-            .iter()
-            .filter(|job| job.levels.1 > job.levels.0)
-            .filter_map(|job| {
-                let h = s.handles.get(&job.handle)?;
-                let texture = match &job.into {
-                    Fit::Kept(t) => t.as_ref(),
-                    Fit::Made(t) => t.as_ref(),
-                };
-                Some(ExternalUpload {
-                    texture,
-                    layout: h.layout.as_ref()?,
-                    tiled: h.staging.as_deref()?,
-                    slices: h.slices,
-                    levels: job.levels,
-                })
-            })
-            .collect();
-        let (st, _done) = upload_externals(&items, stream);
-        drop(items);
-        staging.extend(st);
-        for job in jobs {
-            let Some(h) = s.handles.get_mut(&job.handle) else { continue };
-            match job.into {
-                Fit::Kept(t) => {
-                    t.note_loaded_from(job.first);
-                    IN_PLACE.fetch_add(u64::from(job.levels.1 - job.levels.0), Ordering::Relaxed);
-                    requeued.push(t);
-                }
-                Fit::Made(t) => {
-                    if let Some(old) = &job.kept {
-                        copy_external_levels(old, &t, job.first, h.slices, stream);
-                        REMAKES.fetch_add(1, Ordering::Relaxed);
-                    }
-                    MADE.fetch_add(1, Ordering::Relaxed);
-                    if let Some(old) = h.shown.replace(Arc::new(*t)) {
-                        retired.push((old, if job.grow { Slots::Keep } else { Slots::Strip }));
-                    }
-                }
-            }
-            if !h.cpu_read && !s.loaded.contains(&job.handle) {
-                h.staging = None;
-            }
-        }
-        for handle in nothing {
-            if let Some(h) = s.handles.get_mut(&handle)
-                && !h.cpu_read
-                && !s.loaded.contains(&handle)
-            {
-                h.staging = None;
-            }
-        }
-        s.ready = rest;
-        // The drain's own line, taken before `report` so that the drain that
-        // prints is the one the window's largest is read against.
-        DRAINS.fetch_add(1, Ordering::Relaxed);
-        DRAIN_MAX_JOBS.fetch_max(handled, Ordering::Relaxed);
-        DRAIN_MAX_NS.fetch_max(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        report(s);
-    });
-    for t in requeued {
+    let started = std::time::Instant::now();
+    // The handle state is held to take the changes and to record what the fill
+    // made, never across the fill: a staging chunk Metal cannot pool is a
+    // `VirtualAlloc` + `memory::wrap`, which takes the memory table's build
+    // lock for write, and a slot sync holds that for read while it resolves a
+    // slot through `texture`, which takes this state. Holding it across the
+    // fill was the cycle `c6-a` froze in (`crate::larp_fill`).
+    let made = crate::larp_fill::fill(
+        &STATE,
+        |s| take(s.get_or_insert_with(State::default), most),
+        |taken| fill(taken, in_place, cap, stream),
+        |s, taken, made| install(s.get_or_insert_with(State::default), taken, made, started),
+    );
+    for t in made.requeued {
         crate::descriptor::metal::requeue_texture(&t);
     }
-    for (old, slots) in retired {
+    for (old, slots) in made.retired {
         retire(old, slots);
     }
-    staging
+    made.staging
+}
+
+/// What one change needs, read under the handle state before the fill runs
+/// with it released: its description, layout and bytes, the texture the
+/// handle shows now, and what the fill adds to it.
+struct Change {
+    handle: u64,
+    first: u32,
+    desc: ResourceDesc,
+    /// None where the console layout of the handle's description is not
+    /// known: the change makes nothing.
+    layout: Option<Arc<victory_formats::texture::Layout>>,
+    slices: u32,
+    /// The change's landed bytes: moved out of the handle where the fill lets
+    /// them go anyway, copied where the title still reads them (a texture it
+    /// reads on the CPU, or one whole in title memory).
+    tiled: Option<Vec<u8>>,
+    /// The texture the handle shows now.
+    kept: Option<Arc<MetalTexture>>,
+    /// The texture the change goes into, made by the fill.
+    into: Option<Fit>,
+    /// The levels of it to upload, and whether they grow the texture the
+    /// slots already show.
+    levels: (u32, u32),
+    grow: bool,
+    /// The texture a made one copies its kept levels from.
+    from: Option<Arc<MetalTexture>>,
+}
+
+#[derive(Default)]
+struct Made {
+    staging: Vec<Staging>,
+    requeued: Vec<Arc<MetalTexture>>,
+    retired: Vec<(Arc<MetalTexture>, Slots)>,
+    /// Changes that brought no level the handle's texture lacks: only their
+    /// staging to let go.
+    nothing: Vec<u64>,
+    /// Changes the byte bound left for the next refresh.
+    left: Vec<(u64, u32)>,
+    handled: u64,
+}
+
+/// Takes this drain's changes under the handle state: the last completed
+/// change of each handle, in completion order, up to the bound, with what the
+/// fill needs to make their textures without the state. The bound's leftovers
+/// stay in `ready`, so `pending` keeps routing each frame to the worker while
+/// the fill runs.
+fn take(s: &mut State, most: usize) -> Vec<Change> {
+    // The last completed change of each handle, in completion order: the ready
+    // list a scene's burst fills (15,641 changes at once in `c5-warm`) is one
+    // pass and a bound, both rules of `larp_mips`.
+    let (latest, superseded) = crate::larp_mips::latest_changes(&std::mem::take(&mut s.ready));
+    SUPERSEDED.fetch_add(superseded, Ordering::Relaxed);
+    let (taken, rest) = crate::larp_mips::take_changes(latest, most);
+    s.ready = rest;
+    let mut changes = Vec::with_capacity(taken.len());
+    for (handle, first) in taken {
+        let Some(h) = s.handles.get_mut(&handle) else { continue };
+        // A handle's bytes go once they are uploaded, unless the title reads
+        // them on the CPU or the texture is whole in title memory: those are
+        // copied, so a read of them finds them where the fill found them.
+        let hold = h.cpu_read || s.loaded.contains(&handle);
+        let tiled = if hold { h.staging.clone() } else { h.staging.take() };
+        changes.push(Change {
+            handle,
+            first,
+            desc: h.desc,
+            layout: h.layout.clone(),
+            slices: h.slices,
+            tiled,
+            kept: h.shown.clone(),
+            into: None,
+            levels: (0, 0),
+            grow: false,
+            from: None,
+        });
+    }
+    changes
+}
+
+/// Makes and uploads the textures the taken changes need, with the handle
+/// state released ([`crate::larp_fill::fill`]'s middle step): this is the work
+/// that takes a staging chunk, and with it the memory table's build lock.
+fn fill(taken: &mut [Change], in_place: bool, cap: u64, stream: &mut super::Stream) -> Made {
+    let mut made = Made::default();
+    let mut bytes = 0u64;
+    for c in taken.iter_mut() {
+        if bytes >= DRAIN_BYTES {
+            made.left.push((c.handle, c.first));
+            continue;
+        }
+        made.handled += 1;
+        let Some(layout) = c.layout.clone() else { continue };
+        let slices = c.slices;
+        let kept = c.kept.clone();
+        // A handle's texture, made once, takes the new levels as they come;
+        // one of another shape is replaced as before.
+        let reuse = if in_place { kept.clone().filter(|t| takes_in_place(t, &c.desc, c.first)) } else { None };
+        if let Some(t) = reuse {
+            // Title levels this change adds; the texture's own are those less
+            // its first, which is the title level its level 0 is.
+            let Some((from, to)) = crate::larp_mips::levels_to_upload(c.first, t.loaded_from()) else {
+                made.nothing.push(c.handle);
+                continue;
+            };
+            bytes += 2 * levels_bytes(&layout, from, to, slices);
+            c.levels = crate::larp_mips::own_levels(from, to, t.first_mip());
+            c.into = Some(Fit::Kept(t));
+            continue;
+        }
+        let (t, levels, grow) = match (&kept, in_place) {
+            (None, true) => {
+                // Its first change: the levels it brings, and the headroom the
+                // cap allows finer than them, so a later change fills this
+                // texture instead of making another one.
+                let mips = crate::resource::mip_count(&c.desc);
+                // `first` past the last level has no texture (the make refuses
+                // it, as before); the floor is then moot.
+                let from = if c.first < mips {
+                    crate::larp_mips::chain_floor(c.first, mips, cap, |level| levels_bytes(&layout, level, level + 1, slices))
+                } else {
+                    c.first
+                };
+                let Some(t) = external_texture_chain(c.handle as usize, &c.desc, from, c.first) else {
+                    tracing::debug!(handle = format_args!("{:#x}", c.handle), first = c.first, "larp mips: no Metal texture for a change");
+                    continue;
+                };
+                // The texture's own levels of the levels this change brings.
+                let levels = crate::larp_mips::own_levels(c.first, mips, from);
+                (t, levels, false)
+            }
+            _ => {
+                // Under the switch a texture grown from a finer change records
+                // the levels it holds, so a later coarser change fills it too;
+                // without the switch it is the old texture, whose levels are
+                // all of its own.
+                let loaded_from = if in_place { c.first } else { 0 };
+                let Some(t) = external_texture_chain(c.handle as usize, &c.desc, c.first, loaded_from) else {
+                    tracing::debug!(handle = format_args!("{:#x}", c.handle), first = c.first, "larp mips: no Metal texture for a change");
+                    continue;
+                };
+                // Levels below the old first are new; those from it on are kept
+                // and copied from the texture shown.
+                let new_to = match &kept {
+                    Some(o) if o.first_mip() > c.first => o.first_mip() - c.first,
+                    Some(_) => 0,
+                    None => t.mips,
+                };
+                // A change finer than the texture was allocated for grows it:
+                // same shape, so its slots keep their picture.
+                let grow = in_place && kept.as_ref().is_some_and(|o| same_shape(o, &c.desc));
+                (t, (0, new_to), grow)
+            }
+        };
+        bytes += 2 * t.footprint_bytes();
+        c.levels = levels;
+        c.grow = grow;
+        c.from = kept;
+        c.into = Some(Fit::Made(Box::new(t)));
+    }
+    // One staging batch for every texture of this drain.
+    let items: Vec<ExternalUpload<'_>> = taken
+        .iter()
+        .filter(|c| c.levels.1 > c.levels.0)
+        .filter_map(|c| {
+            let texture = match c.into.as_ref()? {
+                Fit::Kept(t) => t.as_ref(),
+                Fit::Made(t) => t.as_ref(),
+            };
+            Some(ExternalUpload {
+                texture,
+                layout: c.layout.as_deref()?,
+                tiled: c.tiled.as_deref()?,
+                slices: c.slices,
+                levels: c.levels,
+            })
+        })
+        .collect();
+    let (st, _done) = upload_externals(&items, stream);
+    drop(items);
+    made.staging.extend(st);
+    for c in taken.iter_mut() {
+        match c.into.as_mut() {
+            Some(Fit::Kept(t)) => {
+                t.note_loaded_from(c.first);
+                IN_PLACE.fetch_add(u64::from(c.levels.1 - c.levels.0), Ordering::Relaxed);
+                made.requeued.push(t.clone());
+            }
+            Some(Fit::Made(t)) => {
+                if let Some(old) = &c.from {
+                    copy_external_levels(old, t, c.first, c.slices, stream);
+                    REMAKES.fetch_add(1, Ordering::Relaxed);
+                }
+                MADE.fetch_add(1, Ordering::Relaxed);
+            }
+            None => {}
+        }
+    }
+    made
+}
+
+/// Records what the fill made in the handles it made it for, under the handle
+/// state again ([`crate::larp_fill::fill`]'s last step).
+fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std::time::Instant) {
+    for c in taken.drain(..) {
+        if let Some(Fit::Made(t)) = c.into
+            && let Some(old) = s.handles.get_mut(&c.handle).and_then(|h| h.shown.replace(Arc::new(*t)))
+        {
+            made.retired.push((old, if c.grow { Slots::Keep } else { Slots::Strip }));
+        }
+        if let Some(h) = s.handles.get_mut(&c.handle)
+            && !h.cpu_read
+            && !s.loaded.contains(&c.handle)
+        {
+            h.staging = None;
+        }
+    }
+    for handle in made.nothing.drain(..) {
+        if let Some(h) = s.handles.get_mut(&handle)
+            && !h.cpu_read
+            && !s.loaded.contains(&handle)
+        {
+            h.staging = None;
+        }
+    }
+    // The changes the byte bound left behind are older than any that completed
+    // while the fill ran (`landed` on the pager's thread): the state was not
+    // held across it, so `ready` holds those now and they go after.
+    let mut ready = std::mem::take(&mut made.left);
+    ready.append(&mut s.ready);
+    s.ready = ready;
+    // The drain's own line, taken before `report` so that the drain that prints
+    // is the one the window's largest is read against.
+    DRAINS.fetch_add(1, Ordering::Relaxed);
+    DRAIN_MAX_JOBS.fetch_max(made.handled, Ordering::Relaxed);
+    DRAIN_MAX_NS.fetch_max(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    report(s);
 }
 
 /// A line every 5 s while the port runs.
@@ -882,7 +966,7 @@ mod burst {
             HANDLES - crate::larp_mips::BURST_CHANGES,
             "one drain takes the bound's changes and the rest wait for the frames that follow"
         );
-        assert!(held < std::time::Duration::from_millis(250), "a drain of the bound held STATE for {held:?}");
+        assert!(held < std::time::Duration::from_millis(250), "a drain of the bound took {held:?}");
         // The backlog works off, and no drain goes past the bound.
         while pending() {
             let _ = drain(&mut stream);

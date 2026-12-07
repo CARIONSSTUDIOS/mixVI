@@ -4,6 +4,11 @@
 //! bits with and without each shortcut over edge values; the translation
 //! tests show where the shortcuts act and that elsewhere the translation is
 //! the one without the switch, byte for byte.
+//!
+//! Each rule of the module is also checked on its own against the console's
+//! instruction over every constant it fires on — the exponent field of each
+//! a minimum, a maximum, a legacy multiply and the flush decide on — so a
+//! verdict on a rule does not rest on the rules around it.
 
 use super::lower::{self, Mac};
 use crate::native::{
@@ -191,6 +196,69 @@ fn from_ints() -> Vec<u32> {
     v
 }
 
+/// Every constant one of the shortcuts fires on, as bits: an exponent field
+/// (all 256: zeros and denormals, the smallest normals, every magnitude, the
+/// largest finites, the infinities and the NaNs) with both signs and the
+/// mantissa at its ends and its middle. The rules decide on the exponent
+/// field and the sign alone, so this is each of them once per class, and it
+/// is what the sweeps below read.
+fn rule_constants() -> Vec<u32> {
+    let mut v = Vec::with_capacity(2048);
+    for e in 0..256u32 {
+        for m in [0u32, 1, 0x0040_0000, 0x007F_FFFF] {
+            let k = e << 23 | m;
+            v.push(k);
+            v.push(k | SIGN);
+        }
+    }
+    v
+}
+
+/// Every value whose exponent field is 0, every 8191st of them, both signs:
+/// the constants the flush of a constant rules on, sampled through the whole
+/// denormal range rather than at its edges.
+fn zero_exponent_constants() -> Vec<u32> {
+    let mut v = Vec::new();
+    for m in (0..1u32 << 23).step_by(8191) {
+        v.push(m);
+        v.push(m | SIGN);
+    }
+    v
+}
+
+/// What the lowering may know of a float value it made: nothing, that it is
+/// a constant (of these bits), or that it came from an integer
+/// ([`Known`](super::lower::fast_math) in `lower/fast_math.rs`).
+#[derive(Clone, Copy, Debug)]
+enum Knowledge {
+    None,
+    Const(u32),
+    FromInt,
+}
+
+/// `Lower::ftz_known`: the flush left out where a value is known, as bits.
+fn ftz_known(k: Knowledge, x: u32) -> Option<u32> {
+    match k {
+        Knowledge::None => None,
+        Knowledge::FromInt => Some(x),
+        Knowledge::Const(bits) if bits & EXP != 0 => Some(bits),
+        Knowledge::Const(bits) => Some(bits & SIGN),
+    }
+}
+
+/// DXIL's `saturate` (`dx.op.unary.f32` 7), as the console's clamp modifier
+/// means it: [0, 1], a NaN to 0.
+fn saturate(x: u32) -> u32 {
+    let f = f32::from_bits(x);
+    if f.is_nan() || f < 0.0 {
+        0
+    } else if f > 1.0 {
+        0x3F80_0000
+    } else {
+        x
+    }
+}
+
 #[test]
 fn a_minimum_or_maximum_with_a_known_operand_gives_the_same_bits() {
     let mut cases = 0;
@@ -295,30 +363,139 @@ fn the_zeros_of_a_minimum_or_maximum_are_found_by_one_shift() {
     }
 }
 
+/// Each way a known operand makes part of a minimum or maximum unnecessary,
+/// against the hardware's instruction over every value a rule fires on: the
+/// same value twice (one flush, no fix-up), a constant that is no zero after
+/// the flush (no fix-up), and a constant that beats every denormal (no flush
+/// of the other operand either). `v_max_f32`/`v_min_f32` of the flushed
+/// operands is what the console computes, so the shortcut must give its bits.
 #[test]
-fn a_legacy_multiply_with_a_known_operand_gives_the_same_bits() {
+fn a_minimum_or_maximum_with_a_known_operand_is_the_hardware_minimum_or_maximum() {
+    let constants = rule_constants();
     let mut cases = 0;
-    let mut operands = edges();
-    operands.extend(from_ints());
     for h in HOSTS {
-        for &a in &operands {
-            if let Some(r) = legacy_mul_known(h, a, a, None, false) {
-                assert_eq!(r, legacy_mul(h, a, a), "{h:?} {a:#x} squared");
+        for max in [false, true] {
+            for &a in &edges() {
+                let got = max_min_known(h, max, a, a, None).expect("a value twice fires");
+                assert_eq!(got, max_min_want(max, a, a), "{h:?} max={max} {a:#x} twice");
                 cases += 1;
-            }
-            for &b in &operands {
-                for constant in [0, 1] {
-                    let int = from_ints().contains(if constant == 1 { &a } else { &b });
-                    if let Some(r) = legacy_mul_known(h, a, b, Some(constant), int) {
-                        let want = legacy_mul(h, a, b);
-                        assert_eq!(r, want, "{h:?} {a:#x} * {b:#x} constant {constant} int {int}");
+                for &k in &constants {
+                    for constant in [0, 1] {
+                        let (x, y) = if constant == 1 { (a, k) } else { (k, a) };
+                        let Some(got) = max_min_known(h, max, x, y, Some(constant)) else {
+                            continue;
+                        };
+                        let want = max_min_want(max, x, y);
+                        if is_nan(want) {
+                            assert!(is_nan(got), "{h:?} max={max} {x:#x} {y:#x}: {got:#x}");
+                        } else {
+                            assert_eq!(got, want, "{h:?} max={max} {x:#x} {y:#x} k={k:#x}");
+                        }
                         cases += 1;
                     }
                 }
             }
         }
     }
-    assert!(cases > 1000, "{cases}");
+    assert!(cases > 500_000, "{cases}");
+}
+
+/// Each way a known operand decides a legacy multiply, against the console's
+/// `v_mul_legacy_f32`: a constant whose exponent bits are 0 makes it +0, and
+/// a square or a positive normal constant times a converted integer is the
+/// plain product. ([`legacy_mul`] is the console's rule; the product's own
+/// denormal result is the host's, and no shortcut here touches it.)
+#[test]
+fn a_legacy_multiply_with_a_known_operand_is_the_console_multiply() {
+    let ints = from_ints();
+    let constants = rule_constants();
+    let mut operands = edges();
+    operands.extend(&ints);
+    let mut cases = 0;
+    for h in HOSTS {
+        for &a in &operands {
+            if let Some(r) = legacy_mul_known(h, a, a, None, false) {
+                assert_eq!(r, legacy_mul(h, a, a), "{h:?} {a:#x} squared");
+                cases += 1;
+            }
+            for &k in &constants {
+                for constant in [0, 1] {
+                    let (x, y) = if constant == 1 { (a, k) } else { (k, a) };
+                    let int = ints.contains(&a);
+                    if let Some(r) = legacy_mul_known(h, x, y, Some(constant), int) {
+                        assert_eq!(
+                            r,
+                            legacy_mul(h, x, y),
+                            "{h:?} {x:#x} * {y:#x} constant {constant} int {int}"
+                        );
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(cases > 50_000, "{cases}");
+}
+
+/// The legacy zero rule changes nothing about a square: the product of a
+/// zero or a denormal with itself is already the +0 the rule gives, in
+/// either denormal mode (a denormal's square is at most 2^-252, below the
+/// 2^-150 a host that keeps denormals rounds at), so the test the rule wants
+/// is never the one that decides it.
+#[test]
+fn a_square_needs_no_legacy_test() {
+    let mut operands = edges();
+    operands.extend(zero_exponent_constants());
+    for h in HOSTS {
+        for &x in &operands {
+            if x & EXP == 0 {
+                assert_eq!(h.mul(x, x), 0, "{h:?} {x:#x} squared");
+            }
+        }
+    }
+}
+
+/// The flush the lowering leaves out where a value is known is the flush of
+/// its bits: a constant is its own flush where its exponent field is not 0
+/// and the zero of its sign where it is, and a value converted from an
+/// integer is no denormal. Every constant a rule fires on, and the whole
+/// zero-exponent range sampled, is checked against the flush itself.
+#[test]
+fn the_flush_of_a_known_value_is_the_flush_of_its_bits() {
+    let mut cases = 0;
+    for &k in rule_constants().iter().chain(&zero_exponent_constants()) {
+        assert_eq!(ftz_known(Knowledge::Const(k), k), Some(ftz(k)), "{k:#x}");
+        cases += 1;
+    }
+    for &x in &edges() {
+        assert_eq!(ftz_known(Knowledge::Const(x), x), Some(ftz(x)), "{x:#x}");
+        cases += 1;
+    }
+    for &x in &from_ints() {
+        assert_eq!(
+            ftz_known(Knowledge::FromInt, x),
+            Some(ftz(x)),
+            "{x:#x} is not its own flush"
+        );
+        assert!(!denormal(x), "{x:#x} from an integer is a denormal");
+        cases += 1;
+    }
+    assert_eq!(ftz_known(Knowledge::None, 0x0000_1234), None);
+    assert!(cases > 3000, "{cases}");
+}
+
+/// A clamped value that is no denormal is no denormal: `saturate` gives the
+/// value, 0 or 1 (and -0 for -0).
+#[test]
+fn a_clamped_value_that_is_no_denormal_is_no_denormal() {
+    let mut operands = edges();
+    operands.extend(from_ints());
+    for &x in &operands {
+        if !denormal(x) {
+            let r = saturate(x);
+            assert!(!denormal(r), "{x:#x} clamped: {r:#x}");
+        }
+    }
 }
 
 /// The model's shortcuts are not all of them: the constant cases do not
@@ -428,14 +605,9 @@ fn lowered(body: &[u32], mac: Mac) -> lower::Lowered {
     .expect("lowers")
 }
 
-fn fast() -> Mac {
-    Mac { fast_math: true, ..Mac::default() }
-}
-
-/// (instructions without the switch, with it, whether the DXIL differs).
-fn compare(body: &[u32]) -> (usize, usize, bool) {
-    let (off, on) = (lowered(body, Mac::default()), lowered(body, fast()));
-    (off.shape.instructions, on.shape.instructions, off.dxil != on.dxil)
+/// The instructions a body's translation writes.
+fn cost(body: &[u32]) -> usize {
+    lowered(body, Mac::default()).shape.instructions
 }
 
 #[test]
@@ -455,40 +627,111 @@ fn the_test_programs_are_what_their_comments_say() {
     assert_eq!(text(&MAX_V1_V1_CLAMP), "v_max_f32 v0, v1, v1 clamp");
 }
 
+/// Each known operand costs fewer instructions than the same instruction
+/// without it, and a rule that must not fire costs more than one that may:
+/// the shortcuts are where [`lowered`]'s own decisions put them.
 #[test]
-fn known_operands_take_fewer_instructions() {
-    for (what, body) in [
-        ("legacy square", vec![vop2(V_MUL_LEGACY_F32, 0, vg(1), 1)]),
-        ("legacy by 0", vec![vop2(V_MUL_LEGACY_F32, 0, ZERO, 1)]),
-        ("0.5 by a converted u32", vec![CVT_V2_V1, vop2(V_MUL_LEGACY_F32, 0, HALF, 2)]),
-        ("max with 1.0", vec![vop2(V_MAX_F32, 0, ONE, 1)]),
-        ("min with -1.0", vec![vop2(V_MIN_F32, 0, MINUS_ONE, 1)]),
-        ("min with 1.0", vec![vop2(V_MIN_F32, 0, ONE, 1)]),
-        ("saturate", MAX_V1_V1_CLAMP.to_vec()),
-    ] {
-        let (off, on, differs) = compare(&body);
-        assert!(differs && on < off, "{what}: {off} -> {on}");
+fn a_known_operand_costs_fewer_instructions() {
+    let pairs: [(&str, Vec<u32>, &str, Vec<u32>); 8] = [
+        // One operand twice: one flush, no fix-up.
+        (
+            "max of one value twice",
+            MAX_V1_V1_CLAMP.to_vec(),
+            "max of two values",
+            vec![0xD510_8000, 0x101 | 0x102 << 9 | 1 << 14],
+        ),
+        // A constant that is no zero: no fix-up. One that beats every
+        // denormal: no flush of the other either.
+        (
+            "max with 1.0",
+            vec![vop2(V_MAX_F32, 0, ONE, 1)],
+            "max with v2",
+            vec![vop2(V_MAX_F32, 0, vg(2), 1)],
+        ),
+        (
+            "min with -1.0",
+            vec![vop2(V_MIN_F32, 0, MINUS_ONE, 1)],
+            "min with v2",
+            vec![vop2(V_MIN_F32, 0, vg(2), 1)],
+        ),
+        (
+            "min with 1.0",
+            vec![vop2(V_MIN_F32, 0, ONE, 1)],
+            "min with v2",
+            vec![vop2(V_MIN_F32, 0, vg(2), 1)],
+        ),
+        // A legacy square: one exponent test, no or.
+        (
+            "legacy square",
+            vec![vop2(V_MUL_LEGACY_F32, 0, vg(1), 1)],
+            "legacy of two values",
+            vec![vop2(V_MUL_LEGACY_F32, 0, vg(2), 1)],
+        ),
+        // A legacy multiply by a constant whose exponent bits are 0: +0.
+        (
+            "legacy by 0",
+            vec![vop2(V_MUL_LEGACY_F32, 0, ZERO, 1)],
+            "legacy square",
+            vec![vop2(V_MUL_LEGACY_F32, 0, vg(1), 1)],
+        ),
+        // A positive normal constant times a converted integer: no test.
+        (
+            "0.5 by a converted u32",
+            vec![CVT_V2_V1, vop2(V_MUL_LEGACY_F32, 0, HALF, 2)],
+            "0.5 by v1",
+            vec![vop2(V_MUL_LEGACY_F32, 0, HALF, 1)],
+        ),
+        // A value the program's own instructions made no denormal is not
+        // flushed again: two maxima in a row, and a maximum then a clamp.
+        // The same three values, one maximum after the other: `v_max3_f32`'s
+        // first result is no denormal, so its second step flushes nothing.
+        (
+            "min of max with 0 and 1",
+            vec![vop2(V_MAX_F32, 0, ZERO, 1), vop2(V_MIN_F32, 0, ONE, 0)],
+            "min of max with v2 and v3",
+            vec![vop2(V_MAX_F32, 0, vg(2), 1), vop2(V_MIN_F32, 0, vg(3), 0)],
+        ),
+    ];
+    for (fewer, a, more, b) in pairs {
+        let (x, y) = (cost(&a), cost(&b));
+        assert!(x < y, "{fewer} ({x}) is not fewer than {more} ({y})");
     }
-    // A maximum with a positive constant also leaves the other operand's
-    // flush out; a minimum with one keeps it.
-    let (_, max_one, _) = compare(&[vop2(V_MAX_F32, 0, ONE, 1)]);
-    let (_, min_one, _) = compare(&[vop2(V_MIN_F32, 0, ONE, 1)]);
-    assert!(max_one < min_one, "{max_one} {min_one}");
+    // The same three values, one maximum after the other, cost what
+    // `v_max3_f32` costs: its first result is no denormal, so its second
+    // step flushes nothing (a flush of it would be six more).
+    let chain = [vop2(V_MAX_F32, 0, vg(1), 2), vop2(V_MAX_F32, 0, vg(0), 3)];
+    assert_eq!(cost(&V_MAX3_V1_V2_V3), cost(&chain));
 }
 
+/// The rules fire where they may and nowhere else: a minimum with a positive
+/// constant keeps the flush a maximum with it leaves out, a negative constant
+/// times a converted integer is not the plain product, and a positive one
+/// times a value that is not converted from an integer is not either.
 #[test]
-fn unknown_operands_translate_as_without_the_switch() {
-    for (what, body) in [
-        ("legacy", vec![vop2(V_MUL_LEGACY_F32, 0, vg(2), 1)]),
-        ("max", vec![vop2(V_MAX_F32, 0, vg(2), 1)]),
-        ("min", vec![vop2(V_MIN_F32, 0, vg(2), 1)]),
-        // A negative constant times a converted integer: -0 for 0.
-        ("-1.0 by a converted u32", vec![CVT_V2_V1, vop2(V_MUL_LEGACY_F32, 0, MINUS_ONE, 2)]),
-        // A positive constant times what is not converted from an integer.
-        ("0.5 by v1", vec![vop2(V_MUL_LEGACY_F32, 0, HALF, 1)]),
-    ] {
-        let (off, on, differs) = compare(&body);
-        assert!(!differs && off == on, "{what}: {off} -> {on}");
+fn a_rule_that_must_not_fire_costs_what_it_did() {
+    let pairs: [(&str, Vec<u32>, &str, Vec<u32>); 3] = [
+        (
+            "min with 1.0",
+            vec![vop2(V_MIN_F32, 0, ONE, 1)],
+            "max with 1.0",
+            vec![vop2(V_MAX_F32, 0, ONE, 1)],
+        ),
+        (
+            "-1.0 by a converted u32",
+            vec![CVT_V2_V1, vop2(V_MUL_LEGACY_F32, 0, MINUS_ONE, 2)],
+            "0.5 by a converted u32",
+            vec![CVT_V2_V1, vop2(V_MUL_LEGACY_F32, 0, HALF, 2)],
+        ),
+        (
+            "0.5 by v1",
+            vec![vop2(V_MUL_LEGACY_F32, 0, HALF, 1)],
+            "0.5 by a converted u32",
+            vec![CVT_V2_V1, vop2(V_MUL_LEGACY_F32, 0, HALF, 2)],
+        ),
+    ];
+    for (more, a, fewer, b) in pairs {
+        let (x, y) = (cost(&a), cost(&b));
+        assert!(x > y, "{more} ({x}) does not cost more than {fewer} ({y})");
     }
 }
 
@@ -528,9 +771,6 @@ fn values_taken_as_flushed_are_no_denormals() {
 
 const V_MAX3_V1_V2_V3: [u32; 2] = [0xD554_0000, 0x101 | 0x102 << 9 | 0x103 << 18];
 
-fn flush() -> Mac {
-    Mac { fast_flush: true, ..Mac::default() }
-}
 
 #[test]
 fn the_flush_test_programs_are_what_their_comments_say() {
@@ -547,40 +787,26 @@ fn the_flush_test_programs_are_what_their_comments_say() {
     );
 }
 
-/// A value the lowering knows to be no denormal is not flushed. What the
-/// program's own instructions say about it (a minimum or maximum of flushed
-/// operands gives one of them, a NaN or the fix-up's zero) needs no switch;
-/// a value converted from an integer, and a constant, are the switch's
-/// (`Mac::fast_flush`).
+/// The two reasons a value is no denormal that the program does not say
+/// itself cost fewer instructions than the same instruction over a value
+/// nothing is known of: a converted integer, and a constant (whose flush is
+/// the constant, and `1.0` as a minimum beats every denormal).
 #[test]
-fn values_known_flushed_are_not_flushed_again() {
-    let both = Mac { fast_math: true, ..flush() };
-    // `v_max3_f32` is two maxima: the first one's result is flushed in
-    // neither translation, with or without a switch.
-    let off = lowered(&V_MAX3_V1_V2_V3, Mac::default());
-    for mac in [flush(), fast(), both] {
-        assert_eq!(
-            lowered(&V_MAX3_V1_V2_V3, mac).shape.instructions,
-            off.shape.instructions
-        );
+fn a_known_flushed_value_is_not_flushed() {
+    let pairs: [(&str, Vec<u32>, Vec<u32>); 2] = [
+        (
+            "max of a converted u32",
+            vec![CVT_V2_V1, vop2(V_MAX_F32, 0, vg(1), 2)],
+            vec![vop2(V_MAX_F32, 0, vg(2), 1)],
+        ),
+        (
+            "min of a max with 1.0",
+            vec![vop2(V_MAX_F32, 0, vg(3), 1), vop2(V_MIN_F32, 0, ONE, 0)],
+            vec![vop2(V_MAX_F32, 0, vg(3), 1), vop2(V_MIN_F32, 0, vg(2), 0)],
+        ),
+    ];
+    for (what, known, unknown) in pairs {
+        let (x, y) = (cost(&known), cost(&unknown));
+        assert!(x < y, "{what}: {x} is not fewer than {y}");
     }
-    // The switch's own: a converted integer, and a constant (the flush of
-    // `0` or `1.0` is the constant).
-    for (what, body) in [
-        ("max of a converted u32", vec![CVT_V2_V1, vop2(V_MAX_F32, 0, vg(1), 2)]),
-        ("min of a max with 0 and 1", vec![vop2(V_MAX_F32, 0, ZERO, 1), vop2(V_MIN_F32, 0, ONE, 0)]),
-    ] {
-        let off = lowered(&body, Mac::default());
-        let on = lowered(&body, flush());
-        assert!(
-            on.shape.instructions < off.shape.instructions,
-            "{what}: {} -> {}",
-            off.shape.instructions,
-            on.shape.instructions
-        );
-        assert!(lowered(&body, both).shape.instructions <= on.shape.instructions, "{what}");
-    }
-    // Nothing known: the translation without the switch.
-    let body = [vop2(V_MAX_F32, 0, vg(2), 1)];
-    assert_eq!(lowered(&body, flush()).dxil, lowered(&body, Mac::default()).dxil);
 }

@@ -407,8 +407,8 @@ struct Lower<'a> {
     lane_fail: Map<Value, Why>,
     vals: Map<Value, Val>,
     floats: Map<Value, V>,
-    /// Float constants and values from integers the lowering made
-    /// ([`Mac::fast_math`]).
+    /// Float constants, values from integers and values that are no
+    /// denormals the lowering made ([`fast_math`]).
     known: fast_math::Known,
     /// Values (missing in `vals`) whose low 16 bits are known: a 16-bit
     /// result written over a value with no DXIL form keeps its high half.
@@ -7213,7 +7213,7 @@ impl<'a> Lower<'a> {
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
             | "v_max_f32" | "v_min_f32" => {
                 let a = f(self, 0)?;
-                // Mac (`fast_math`): one operand twice is one value.
+                // One operand twice is one value.
                 let bb = if self.same_sources(inst) { a } else { f(self, 1)? };
                 let r = match name {
                     "v_add_f32" => self.s.m.bin(c, Bin::Add, a, bb),

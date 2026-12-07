@@ -464,10 +464,10 @@ fn shader_clean_scan() {
     }
 }
 
-/// notmytempo's shader speed-ups as ported (`Options::fast_math`,
-/// `fast_flush`, `halves_fast_first`) over every recorded program: per
-/// switch, which translations change, the DXIL bytes saved, and whether any
-/// translation is now refused (none should be). Run on four threads (each
+/// notmytempo's shader speed-ups as ported (`Options::halves_fast_first`)
+/// over every recorded program: per switch, which translations change, the
+/// DXIL bytes saved, and whether any translation is now refused (none
+/// should be). Run on four threads (each
 /// lowering's thread-local state stays on its thread). One line per changed
 /// program to `CAPTURE_SCAN_OUT`. Usage as [`capture_scan`], with
 /// `capture_scan::fast_scan`; `CAPTURE_SCAN_EVERY=n` takes every n-th file.
@@ -487,17 +487,10 @@ fn fast_scan() {
     files.sort();
     let files: Vec<_> = files.into_iter().step_by(every.max(1)).collect();
     type Switch = (&'static str, fn(crate::emit::Options) -> crate::emit::Options);
-    const SWITCHES: [Switch; 4] = [
-        ("VICTORY_FAST_MATH=1", |o| crate::emit::Options { fast_math: true, ..o }),
-        ("VICTORY_FAST_FLUSH=1", |o| crate::emit::Options { fast_flush: true, ..o }),
-        ("VICTORY_HALVES_FAST_FIRST=1", |o| crate::emit::Options { halves_fast_first: true, ..o }),
-        ("all three", |o| crate::emit::Options {
-            fast_math: true,
-            fast_flush: true,
-            halves_fast_first: true,
-            ..o
-        }),
-    ];
+    const SWITCHES: [Switch; 1] = [(
+        "VICTORY_HALVES_FAST_FIRST=1",
+        |o| crate::emit::Options { halves_fast_first: true, ..o },
+    )];
     let next = std::sync::atomic::AtomicUsize::new(0);
     let lines = std::sync::Mutex::new(Vec::<String>::new());
     // per switch: (changed, bytes before, bytes after, now refused); and per

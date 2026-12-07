@@ -578,6 +578,8 @@ struct State {
     look: mouse::Look,
     /// macOS port: whether the pointer is captured, and what frees it.
     pointer: mouse::Pointer,
+    /// The click that recaptured the pointer, swallowed until it comes up.
+    swallow: bool,
     /// macOS port: the device the prompts belong to.
     active: Active,
 }
@@ -633,6 +635,7 @@ impl Hub {
                     mouse::Look::new(input.mouse_sensitivity, input.mouse_deadzone)
                 },
                 pointer: mouse::Pointer::default(),
+                swallow: false,
                 active: Active::default(),
             }),
             returned: Condvar::new(),
@@ -805,10 +808,19 @@ impl State {
             mouse::Step::LetGo => mouse::let_go(),
             mouse::Step::Nothing => {}
         }
-        // The click that took the pointer back does not fire, and while the
+        // The click that took the pointer back does not fire, for as long as
+        // it is held (a click lasts 50-150 ms, many polls), and while the
         // pointer is free no button reaches the game.
-        if !self.pointer.captured() || (click && step == mouse::Step::Take) {
+        if click && step == mouse::Step::Take {
+            self.swallow = true;
+        }
+        if !click {
+            self.swallow = false;
+        }
+        if !self.pointer.captured() {
             buttons.clear();
+        } else if self.swallow {
+            buttons.retain(|b| b.virtual_key != keys::LEFT_BUTTON);
         }
         // The motion since the title's last reading. While the pointer is
         // free nothing is pending, and what a warp left behind is dropped
@@ -832,7 +844,9 @@ impl State {
             *lock(&LAST_DEVICE) = active.name();
         }
         // macOS port: `F` on its release, or `` ` `` on its press.
-        if let Some(layer) = self.flip.step(&held) {
+        if self.keys.pc()
+            && let Some(layer) = self.flip.step(&held)
+        {
             show_layer(layer);
         }
         let keyboard = stand_in(
@@ -2389,10 +2403,19 @@ mod tests {
         let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(r), PadState::default(), "the recapturing click is swallowed");
         release(r);
-        // Held on the next poll, it fires.
+        // Still held on the next polls (a click lasts 50-150 ms), it stays
+        // swallowed.
         hub.poll();
         let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        assert_eq!(pad(r).right_trigger, 1.0);
+        assert_eq!(pad(r).right_trigger, 0.0, "the recapturing click is swallowed until it comes up");
+        release(r);
+        // Let go, then a new click fires.
+        host.lock().unwrap().mouse = Some(Motion::default());
+        hub.poll();
+        host.lock().unwrap().mouse = Some(holding(&[keys::LEFT_BUTTON]));
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).right_trigger, 1.0, "the next click fires");
         release(r);
     }
 

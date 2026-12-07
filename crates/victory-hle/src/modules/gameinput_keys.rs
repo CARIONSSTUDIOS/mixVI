@@ -318,6 +318,8 @@ impl Layout {
 
     /// The pad `held` (virtual keys) sends in `layer`.
     pub(super) fn fold(&self, layer: Layer, held: &[u8]) -> PadState {
+        // The console layout has one layer: a flip must not empty the pad.
+        let layer = if self.pc { layer } else { Layer::OnFoot };
         let mut pad = PadState::default();
         for row in self.table(layer) {
             if row.keys.iter().any(|key| held.contains(key)) {
@@ -472,6 +474,20 @@ mod tests {
     /// Sends `keys` through the layout and gives the pad it reaches.
     fn fold(layout: &Layout, layer: Layer, keys: &[u8]) -> PadState {
         layout.fold(layer, keys)
+    }
+
+    /// The console layout has no driving layer, so its keys work whatever
+    /// the layer says.
+    #[test]
+    fn the_console_layout_ignores_the_layer() {
+        let console = layout(Configured::Console);
+        for key in [b'I', b'J', b'K', b'L'] {
+            assert_eq!(
+                fold(&console, Layer::Driving, &[key]),
+                fold(&console, Layer::OnFoot, &[key]),
+            );
+        }
+        assert_ne!(fold(&console, Layer::Driving, &[b'I']), PadState::default());
     }
 
     fn axes(pad: PadState) -> (f32, f32, f32, f32) {

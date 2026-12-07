@@ -140,6 +140,13 @@ pub(super) fn cursor_motion() -> (f32, f32) {
     host::cursor_motion()
 }
 
+/// Keeps the pointer in the window in front: the first capture can happen
+/// before the title's window exists, and the window can be made again.
+#[cfg(windows)]
+pub(super) fn keep_clipped() {
+    host::keep_clipped();
+}
+
 /// Whether the pointer is captured, which `WM_SETCURSOR` asks on the window's
 /// thread and the poll thread reads too.
 #[cfg(windows)]
@@ -360,7 +367,7 @@ mod tests {
 /// window's procedure (`lifecycle.rs`) and from the poll thread.
 #[cfg(windows)]
 mod host {
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
     use std::sync::Once;
 
     use windows_sys::Win32::Foundation::{POINT, RECT};
@@ -376,6 +383,8 @@ mod host {
 
     /// The pointer is hidden and clipped, so `WM_SETCURSOR` keeps it that way.
     static CAPTURED: AtomicBool = AtomicBool::new(false);
+    /// The window the pointer is clipped to, by handle.
+    static CLIPPED: AtomicIsize = AtomicIsize::new(0);
     /// Raw motion since the last poll, in pixels.
     static RAW_X: AtomicI32 = AtomicI32::new(0);
     static RAW_Y: AtomicI32 = AtomicI32::new(0);
@@ -469,15 +478,40 @@ mod host {
             register();
         }
         CAPTURED.store(true, Ordering::SeqCst);
-        let Some(window) = foreground() else {
-            return;
-        };
-        // SAFETY: a window we are in front of, and plain calls on it.
+        // SAFETY: a plain call; a null cursor hides the pointer, and nothing
+        // counts, so nothing is left unbalanced when it comes back.
+        unsafe { SetCursor(std::ptr::null_mut()) };
+        if let Some(rect) = clip() {
+            // SAFETY: a plain call, inside the window's own rectangle.
+            unsafe {
+                SetCursorPos(
+                    rect.left + (rect.right - rect.left) / 2,
+                    rect.top + (rect.bottom - rect.top) / 2,
+                );
+            }
+        }
+    }
+
+    /// Keeps the pointer in the window in front, once per window: the first
+    /// capture can come before the title's window exists.
+    pub(super) fn keep_clipped() {
+        if CAPTURED.load(Ordering::SeqCst) {
+            clip();
+        }
+    }
+
+    /// Clips the pointer to the window in front, once for each window; the
+    /// rectangle it was clipped to, for the middle of it.
+    fn clip() -> Option<RECT> {
+        let window = foreground()?;
+        if CLIPPED.swap(window as isize, Ordering::SeqCst) == window as isize {
+            return None;
+        }
+        let mut client = RECT::default();
+        // SAFETY: plain calls on a window we are in front of.
         unsafe {
-            SetCursor(std::ptr::null_mut());
-            let mut client = RECT::default();
             if GetClientRect(window, &mut client) == 0 {
-                return;
+                return None;
             }
             let mut top_left = POINT {
                 x: client.left,
@@ -490,7 +524,7 @@ mod host {
             if ClientToScreen(window, &mut top_left) == 0
                 || ClientToScreen(window, &mut bottom_right) == 0
             {
-                return;
+                return None;
             }
             let rect = RECT {
                 left: top_left.x,
@@ -501,16 +535,14 @@ mod host {
             if ClipCursor(&rect) == 0 {
                 tracing::warn!("mouse: the pointer was not clipped to the window");
             }
-            SetCursorPos(
-                top_left.x + (bottom_right.x - top_left.x) / 2,
-                top_left.y + (bottom_right.y - top_left.y) / 2,
-            );
+            Some(rect)
         }
     }
 
     /// Frees the pointer and shows it again.
     pub(super) fn let_go() {
         CAPTURED.store(false, Ordering::SeqCst);
+        CLIPPED.store(0, Ordering::SeqCst);
         // SAFETY: plain calls; a null clip frees the pointer, and the window's
         // class cursor (the arrow) is set again since hiding it set no state.
         unsafe {

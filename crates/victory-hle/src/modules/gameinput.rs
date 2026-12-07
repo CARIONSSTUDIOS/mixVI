@@ -1679,6 +1679,9 @@ mod host {
                 super::mouse::motion()
             };
             let focused = focused();
+            // The window in front can change (the first capture can come
+            // before the title's window exists); the pointer stays in it.
+            super::mouse::keep_clipped();
             // The five buttons are polled, not messaged, and filtered like the
             // keys: Wine can leave one down that was let go in another app.
             let mut held: Vec<u8> = if focused {

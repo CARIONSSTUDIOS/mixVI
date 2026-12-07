@@ -52,13 +52,28 @@ The game opens in macOS fullscreen through Launch Services. Check the Metal HUD 
 
 The approximate opening reference is the diner dialogue and phone close-up, the prison title, then the first controllable cell view facing the window. Start from the same story state and compare the same shot when a transition loads at a different wall-clock time.
 
-### Optional larger texture cache
+### Texture cache size
 
-On Macs with at least 20 GB and under 32 GB of unified memory, set `VICTORY_METAL_LARGE_TEXTURE_CACHE=1` before running `tools/macos/play-main-mac.sh` to use a 5,120 MiB texture-copy cache and give speculative full-resolution copies 75% of that cache. Leave the switch unset for the standard profile. On other memory sizes the switch has no effect. Explicit `VICTORY_METAL_TEXTURE_CACHE_MB` and `VICTORY_METAL_TEXTURE_FULL_PCT` values take precedence.
+On Macs with at least 20 GB and under 32 GB of unified memory, `tools/macos/play-main-mac.sh` uses a 6,144 MiB texture-copy cache, a 1,024 KiB low-detail floor and gives speculative full-resolution copies 75% of the cache (the 29 fps build's settings; it replaced the `VICTORY_METAL_LARGE_TEXTURE_CACHE` opt-in). Smaller Macs keep 25%. Explicit `VICTORY_METAL_TEXTURE_CACHE_MB`, `VICTORY_METAL_TEXTURE_LOW_KB` and `VICTORY_METAL_TEXTURE_FULL_PCT` values take precedence.
 
 ### Optional upgrade of low-detail copies
 
 Set `VICTORY_METAL_UPGRADE_UNSEEN=1` to let low-detail texture copies be made whole while the cache has room, including those no draw was seen to sample. It is off by default and changes nothing unless set. It only uses room the cache already allows, so it is most useful with the larger cache above.
+
+## The 29 fps defaults
+
+`tools/macos/play-main-mac.sh` starts the build that measured **29.4-29.9 fps median, 24 low
+(5th percentile)** on the opening route (diner, cell, dorm, corridors, office, store; 600 s), on an
+M5 Pro with 24 GB, on 2026-12-07. The title caps itself at 30 fps. Build the thread QoS library once
+(`sh tools/macos/thread-qos.sh target/metal tools/macos/gnullvm-cc.sh`) or `VICTORY_THREAD_QOS` does
+nothing. The 6 GB texture cache is only the default on Macs with 20 GB or more. Measure with
+`python3 tools/macos/bench/logparse.py <game.log> --window 60:560 --json`.
+
+What it still gets wrong (a visual review against the console video): characters' hair is thin or
+missing, faces get black masks and some scenes smear (both from the ray-traced lighting: local-light
+shadow rays and the screen probes' ray activation), and some rooms overexpose.
+`VICTORY_BVH_BUILDER=0 VICTORY_RAY_SKIP=resolve,activate,shadow` removes the masks and smears and holds
+30 fps, but rooms lose their bounce light and reflections.
 
 ## Headless runs, screenshots and the benchmark
 
@@ -67,6 +82,8 @@ Set `VICTORY_METAL_UPGRADE_UNSEEN=1` to let low-detail texture copies be made wh
 The window still exists, and it must stay *shown*: the title ends its own process (`ExitProcess(0)` with no runtime log line, so the launcher looks like it exited 0) at the frame where it leaves its splash and makes a new swapchain, if its window is ordered out or at zero alpha. Headless therefore keeps the window opaque and moves it off every display, with the app an accessory that ignores the mouse, so nothing shows and nothing can be clicked. If a run stops within a minute at about frame 863, that is the window, not the title.
 
 `VICTORY_SHOTS=<folder>` with `VICTORY_SHOT_TIMES=60,120` writes the final presented image (after MetalFX, with the UI plane over it) as a PNG, that many seconds **after the first presented frame** in the log, not after the launch, so a slow load does not move the shot. Each time is taken once, on the first present at or after it, and each shot logs its frame number and path.
+
+`VICTORY_SHOT_GAME=300,600` instead writes the shot that many **game** seconds in: the title's own timestep, `min(real frame time, VICTORY_TIME_STEP_MAX)` summed over the presents, which is the clock an input script's `clock game` counts in. Two runs then reach the same point of the route whatever their frame rate and whatever the loading took, where wall seconds drift apart (the route waits out a load, the wall clock does not: two runs of one route were 5 to 10 game seconds apart by 485 s). Their files are named `game-<game s>-frame-<n>.png` against the wall clock's `shot-<wall s>-frame-<n>.png`, and both carry the title's frame number. `tools/macos/bench/run.sh --shots-at 300,600` is the same list through the runner.
 
 ```sh
 tools/macos/bench/run.sh --seconds 600 --window 60:590 --shots 30 \
@@ -85,6 +102,20 @@ tools/macos/bench/batch.sh --runs 3 --seconds 600 --shots 30 --trial "VICTORY_ME
 ```
 
 It runs control, trial, control, trial ... and prints each arm's median together with the spread of the control runs, which changes nothing and therefore measures the noise of that batch on that Mac. A difference smaller than that spread is reported as `no proven difference`. Reprint a batch with `python3 tools/macos/bench/summary.py --batch <run id prefix>`, and check the parser and the row with `tools/macos/bench/tests/test-report.sh`.
+
+### A/B: two runs of one route, the same moments
+
+Run the same scripted route twice with `VICTORY_INPUT_SCRIPT` and `--shots-at`, then put the two shot folders side by side:
+
+```sh
+VICTORY_INPUT_SCRIPT=<route script> \
+  tools/macos/bench/run.sh --seconds 600 --shots-at 60,120,300,600 --label ab-a --out runs/ab-a \
+  -- ~/Development/gta6-game/game_scarlett_master.exe --console series-s
+# ... the same for arm B with --label ab-b --out runs/ab-b ...
+python3 tools/macos/bench/abdiff.py runs/ab-a/shots runs/ab-b/shots --out runs/ab-a-vs-b
+```
+
+`abdiff.py` pairs the shots by game second when both folders have them, and otherwise by the nearest frame number, which is what today's `shot-` folders allow. Per pair it writes `<pair>-side.png` (A left, B right) and `<pair>-diff.png` (the difference, multiplied by `--gain`, 4 by default), and `report.md` lists every pair largest change first with the mean absolute difference of the luma, PSNR and SSIM, so the biggest changes are read first. `--pair wall` pairs equal wall seconds instead, which shows what the clock costs: the same two runs at the same wall second were 214 frames apart by 500 s. Check the tool with `tools/macos/bench/tests/test-abdiff.sh`, which makes known colours and asserts the scores; it needs `ffmpeg` and `ffprobe`.
 
 ## Repeat a bounded opening test
 
@@ -338,6 +369,26 @@ python3 -I tools/macos/larp-rain-table.py <larp source folder> ~/Library/Caches/
 ```
 
 The game prints `larp rain      on` at the start when the hooks are placed.
+
+### Thread quality of service
+
+`VICTORY_THREAD_QOS=1` asks macOS for a QoS class per thread (see [macOS notes](macos.md#thread-quality-of-service-victory_thread_qos-off)). Build the library once, then run the standard profile as usual:
+
+```sh
+sh tools/macos/thread-qos.sh target/metal tools/macos/gnullvm-cc.sh
+```
+
+The game prints `thread qos     on: ...` at the start. If the library is missing it prints `off`, or one `thread qos: ... did not load` warning, and nothing changes. **Not yet measured in a game run here; this is what such a run has to show.**
+
+Two arms, three runs each, same route and settings, from the same warm cache, alternating: `VICTORY_THREAD_QOS=0` and `VICTORY_THREAD_QOS=1`.
+
+- Frames: the median and the 5th-percentile frame time over the same elapsed window, from the `frame` field of the Metal frame summary, as [above](#check-and-report-the-result). A change under about 3 % is noise on this port.
+- Where the threads actually ran, which the frame times alone cannot show:
+  - `ps -M <pid> -o pid,tid,pri,state` twice a second during the run: a thread's `pri` follows its class, and the count of threads at each value shows whether the title's threads ask for the same class in both arms.
+  - Cluster residency: `sudo powermetrics --samplers cpu_power -i 1000 -n 30`, reported as the P-cluster and E-cluster idle percentages. With the switch on and the shader translators at `UTILITY`, the E cluster should be busier while the P cluster's idle stays as low; on this Mac powermetrics needs a password.
+  - The class a thread ended up with is only visible from inside the process. A run where the title set a thread's priority before the class was asked for logs one `thread qos: ... was refused` line naming the class, which is the `EPERM` in the Mac notes showing up.
+
+The switch is expected to help most when the performance cores are contended (a world load, a first pass through an area, compiling while drawing) and to be invisible in a steady frame where nothing is compiling.
 
 ### Restart from the opening
 

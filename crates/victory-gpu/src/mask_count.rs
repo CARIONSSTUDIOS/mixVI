@@ -4,7 +4,9 @@
 //! 16 bits for each pixel of a 2x2 quad (pixel i = bits 16i..16i+15), full =
 //! all ones; the title uses 25/50/75 % masks in complementary pairs for its
 //! dithered level-of-detail crossfades (`notes/borrow-sweep.md`, "Method
-//! 0x470 mask count"). The host ignores it today. With the switch on, each
+//! 0x470 mask count"). The host applies it with `VICTORY_SAMPLE_MASK=1`
+//! ([`quads`], `crate::mac_switches::sample_mask`); by default it is ignored.
+//! With the switch on, each
 //! list's current mask is tracked (full again at its creation and each
 //! reset; the title's state flush sets it, and nothing says it carries over
 //! from one list to the next), and each draw recorded is counted under it.
@@ -196,6 +198,32 @@ pub(crate) fn draw(list: This) {
     with(|c| c.draw(list as usize, shaders));
 }
 
+/// The four bits of the quad a console mask leaves on, one a pixel
+/// (`VICTORY_SAMPLE_MASK=1`): pixel 0 is the first 16-bit group and the
+/// groups run row-major, so bit 0 is the top left pixel. A pixel is on when
+/// any sample of its group is: the host's target has one sample a pixel,
+/// which stands for the pixel whole, so a pixel the console covers some
+/// samples of is drawn here rather than dropped -- the console's dither is
+/// the one thing a one-sample target cannot show, and it is no reason to
+/// lose the surface. A group with no sample at all is a pixel the console
+/// writes nothing for. `None` keeps every pixel (`0xf`), where a translated
+/// program discards nothing.
+///
+/// The title's dithered transparency sets 25, 50 and 75 % masks in
+/// complementary pairs. Asked about sample 0 alone, a mask that covers a
+/// pixel at samples 1 to 3 while leaving sample 0 clear dropped every pixel
+/// of the layer it stipples -- the cell window's frosted glass and the phone
+/// screen of PR #67 went that way -- so a group is asked about as a whole,
+/// and both halves of a crossfade's pair then draw, as they do with the
+/// pattern off.
+pub(crate) fn quads(mask: u64) -> Option<u8> {
+    let pixels = (0..4).fold(0u8, |bits, pixel| {
+        let group = (mask >> (16 * pixel)) & 0xffff;
+        bits | (((group != 0) as u8) << pixel)
+    });
+    (pixels != 0xf).then_some(pixels)
+}
+
 /// A pipeline's (pixel, vertex or mesh) shader hashes, 0 for none.
 fn shaders(pipeline: usize) -> (u64, u64) {
     let hash = |stages: &[&str]| {
@@ -224,6 +252,47 @@ mod tests {
 
     const HALF: u64 = 0xffff_0000_0000_ffff;
     const QUARTER: u64 = 0xffff;
+
+    /// Any sample of a pixel's 16-bit group keeps that pixel, row-major in
+    /// the quad; only a group with no sample at all drops it, and a full mask
+    /// is nothing to discard.
+    #[test]
+    fn a_console_mask_keeps_a_pixel_it_covers_a_sample_of() {
+        // A 50 % checkerboard's two halves: the left column, then the right.
+        assert_eq!(quads(0x0000_ffff_0000_ffff), Some(0b0101));
+        assert_eq!(quads(0xffff_0000_ffff_0000), Some(0b1010));
+        // 25 and 75 %: the top left pixel, then the other three.
+        assert_eq!(quads(0x0000_0000_0000_ffff), Some(0b0001));
+        assert_eq!(quads(0xffff_ffff_ffff_0000), Some(0b1110));
+        // Sample 0 of the last pixel alone, and a sample of it that is not 0:
+        // both cover the pixel of a one-sample host target.
+        assert_eq!(quads(1 << 48), Some(0b1000));
+        assert_eq!(quads(1 << 49), Some(0b1000));
+        // Sample 3 of the top row's two pixels.
+        assert_eq!(quads(0x0000_0000_0008_0008), Some(0b0011));
+        // A 4x target's complementary pair that never sets sample 0 (samples
+        // 1 and 2, then 3): every pixel is covered, so neither half drops the
+        // layer it draws.
+        assert_eq!(quads(0x0006_0006_0006_0006), None);
+        assert_eq!(quads(0x0008_0008_0008_0008), None);
+        assert_eq!(quads(0), Some(0));
+        assert_eq!(quads(u64::MAX), None);
+    }
+
+    /// One group at a time: sample 0 keeps the pixel like any other sample,
+    /// and only a group of no samples at all drops it.
+    #[test]
+    fn a_group_keeps_its_pixel_when_any_of_its_samples_is_set() {
+        assert_eq!(quads(0x1), Some(0b0001), "sample 0");
+        assert_eq!(quads(0x6), Some(0b0001), "samples 1 and 2, sample 0 clear");
+        assert_eq!(quads(0x8), Some(0b0001), "sample 3, sample 0 clear");
+        assert_eq!(quads(0xf), Some(0b0001), "every sample");
+        assert_eq!(quads(0), Some(0), "no sample writes nothing");
+        // Mixed: the top row covers a sample, the bottom left does not.
+        assert_eq!(quads(0x000f_0000_0006_0001), Some(0b1011));
+        // And one zero group between covered ones.
+        assert_eq!(quads(0x000f_0000_0000_000f), Some(0b1001));
+    }
 
     #[test]
     fn draws_count_under_the_mask_set() {

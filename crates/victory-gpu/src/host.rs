@@ -6248,6 +6248,9 @@ impl Meter {
             let refresh_clock = refresh_clock_line(report_frames, copy_ms);
             // mac: what the marked pages' copy-back compared and wrote, always.
             let marked = crate::shadow::marked_back_line(report_frames);
+            // from Hydra 68ab1499: what `VICTORY_GPU_RO_SKIP` left out of the
+            // shader write declarations and what `VICTORY_GPU_RO_CHECK` saw.
+            let gpu_ro = crate::gpu_ro::frame_line(report_frames);
             // mac: the queues' pieces, joined or not (`VICTORY_COALESCE_PIECES`,
             // from VIctory-macOS #419), always.
             let pieces = joined::frame_line(report_frames);
@@ -6277,7 +6280,7 @@ impl Meter {
                  {hoists:.0} lists cut for them; {batched:.0} of them in {batches:.0} batches; \
                  {for_dispatches:.0} clamps of indirect dispatches, {dispatches_hoisted:.0} of them \
                  in the list before, {dispatch_hoists:.0} lists cut at one, {dispatches_batched:.0} \
-                 batched){dropped_by}{zero_copy}{guards}{epoch}{snapshots}{flushes}{pieces}{refresh_clock}{marked}{ab}",
+                 batched){dropped_by}{zero_copy}{guards}{epoch}{snapshots}{flushes}{pieces}{refresh_clock}{marked}{gpu_ro}{ab}",
                  making = crate::pipeline::making(),
                  ab = crate::ab::label().map_or(String::new(), |side| format!("; ab={side}"))
             );
@@ -7127,6 +7130,7 @@ pub(crate) fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     std::thread::Builder::new()
         .name("victory-window".into())
         .spawn(move || {
+            victory_core::thread_qos::mark(victory_core::thread_qos::Role::Frame);
             let made = make_window(width, height);
             let ok = made.is_ok();
             let _ = sender.send(made.map(|h| h.0 as usize));

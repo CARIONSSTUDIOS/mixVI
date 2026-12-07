@@ -876,6 +876,28 @@ impl Shadow {
         list.mark_widened_write(self, address as usize, len as usize);
     }
 
+    /// Shaders of `list` may write `[address, address + len)` of the copy
+    /// through an unordered-access view: as [`Shadow::gpu_writes`], less the
+    /// sub-ranges the title's console page protection gives shaders to read
+    /// only (`crate::gpu_ro`, from VIctory-Hydra `68ab1499`,
+    /// `VICTORY_GPU_RO_SKIP`). A declaration over a big range of such memory
+    /// then costs the frame only the bytes shaders can change: no snapshot of
+    /// the rest, no compare of it, no page armed for it.
+    ///
+    /// `VICTORY_GPU_RO_CHECK=1` leaves every range whole, so that the
+    /// copy-back can warn about a piece of read-only memory that changed
+    /// anyway ([`crate::gpu_ro::check_changed`]).
+    pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, marked: bool) {
+        let len = len.min(self.left(address));
+        let Some(ranges) = crate::gpu_ro::clip(address, len) else {
+            self.gpu_writes(list, address, len, marked);
+            return;
+        };
+        for (at, end) in ranges {
+            self.gpu_writes(list, at, end - at, marked);
+        }
+    }
+
     /// At submission, after the range's refresh: a submitted list's shaders
     /// write this range. Its bytes are kept to tell later what the GPU wrote:
     /// per copy and submission, segments covering the ranges the submission
@@ -1133,6 +1155,10 @@ impl Shadow {
                     if crate::host::relay::verifying() {
                         crate::host::relay::verify_changed(start + at, host, old);
                     }
+                    // from Hydra 68ab1499 (`VICTORY_GPU_RO_CHECK`): a piece
+                    // that changed inside title memory the GPU is said only to
+                    // read means the read-only table is wrong, and the skip off.
+                    crate::gpu_ro::check_changed(start + at, n);
                     // Title memory with the GPU's bytes put in; the copy
                     // takes the title's bytes in turn.
                     if merge_writeback(title, host, old) {
@@ -1429,6 +1455,9 @@ impl Shadow {
                 looks.note(page, differs.then_some(read), faulted);
             }
             if differs {
+                // from Hydra 68ab1499 (`VICTORY_GPU_RO_CHECK`): the page
+                // changed inside title memory the GPU is said only to read.
+                crate::gpu_ro::check_changed(from, to - from);
                 match writes.last_mut() {
                     Some((_, end)) if *end == from => *end = to,
                     _ => writes.push((from, to)),

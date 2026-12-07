@@ -56,6 +56,7 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #include <string.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -64,7 +65,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 23
+#define ABI 27
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -476,6 +477,44 @@ static _Atomic u64 *completion_word;
 static _Atomic u64 *error_word;
 // Nanoseconds the GPU spent running command buffers, summed.
 static _Atomic u64 *gpu_word;
+// Nanoseconds the GPU sat idle between one command buffer's end and the next
+// one's start, summed, and how many gaps that is: counted only when the
+// caller hands the words (`VICTORY_METAL_WAIT_STATS`).
+static _Atomic u64 *gap_word;
+static _Atomic u64 *gap_count_word;
+// That gap split at the commit: how late a command buffer was committed past
+// the previous one's GPU end (the GPU had drained: the work arrived late) and
+// how many commits that is, then - for a commit made while the GPU was still
+// busy - the time from the commit to the GPU starting it (the driver's
+// turnaround) and how many commits that is.
+static _Atomic u64 *late_word;
+static _Atomic u64 *late_count_word;
+static _Atomic u64 *busy_delay_word;
+static _Atomic u64 *busy_delay_count_word;
+// The end of the last command buffer the GPU finished, in its own clock
+// (`GPUEndTime`).
+static _Atomic u64 last_gpu_end;
+// The command buffers' GPU intervals since the PE side last took them, as
+// (start, end) pairs of nanoseconds in a ring of interval_slots pairs.
+// `interval_head` counts what has been written and is published after its
+// pair; the handlers write it under this lock, so a pair is whole when its
+// count is seen.
+static _Atomic u64 *interval_head;
+static u64 *interval_ring;
+static u64 interval_slots;
+static pthread_mutex_t interval_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void record_interval(double start, double end)
+{
+    if (!interval_head || !interval_ring || !interval_slots) return;
+    pthread_mutex_lock(&interval_lock);
+    u64 index = atomic_load_explicit(interval_head, memory_order_relaxed) + 1;
+    u64 at = (index - 1) % interval_slots;
+    interval_ring[2 * at] = (u64)(start * 1e9);
+    interval_ring[2 * at + 1] = (u64)(end * 1e9);
+    atomic_store_explicit(interval_head, index, memory_order_release);
+    pthread_mutex_unlock(&interval_lock);
+}
 
 static u64 now_ns(void)
 {
@@ -522,36 +561,50 @@ static int labels_enabled(void)
     return profile_labels;
 }
 
-// Opt-in GPU time per pipeline (`VICTORY_METAL_PASS_TIMING=1`): Instruments
+// Opt-in GPU time per pipeline (`VICTORY_METAL_PASS_TIMING=1`, or
+// `VICTORY_GPU_PASS_STATS=1` through `init_args::pass_stats`): Instruments
 // cannot attach its Metal layer to this x86_64 Wine process, so the bridge
 // samples stage-boundary timestamps at the start and end of every stream
-// encoder and sums the GPU time by the pipeline each encoder starts with
-// (the ids `VICTORY_METAL_PROFILE_LABELS=1` maps to shader hashes). The top
-// pipelines print beside `stats/frame`. Off by default.
+// encoder. Each encoder's ticks are split between the programs it ran by
+// their draws and dispatches, so the window's GPU time lands on pipeline
+// handles instead of on whichever program happened to start the encoder. The
+// top pipelines print beside `stats/frame` as `pass time` (the ids
+// `VICTORY_METAL_PROFILE_LABELS=1` maps to shader hashes), or, when the
+// caller pulls them (`pass_stats`), as named programs by the Rust side. Off
+// by default.
 #define PT_ENCODERS 512
+// Program runs one command buffer's encoders list: (pipeline handle,
+// invocations) pairs, a run of the same program being one pair.
+#define PT_PAIRS 1024
 #define PT_POOL 64
 #define PT_TABLE 8192
 static int pass_timing = -1;
+// The caller pulls the samples itself (`VICTORY_GPU_PASS_STATS`).
+static int ps_wanted = 0;
 static id<MTLCounterSet> pt_set = nil;
 static id<MTLCounterSampleBuffer> pt_pool[PT_POOL];
 static int pt_pool_n = 0;
 static os_unfair_lock pt_lock = OS_UNFAIR_LOCK_INIT;
-static u64 pt_keys[PT_TABLE], pt_ticks[PT_TABLE], pt_count[PT_TABLE];
+static u64 pt_keys[PT_TABLE], pt_ticks[PT_TABLE], pt_calls[PT_TABLE];
 static u64 pt_lost = 0;
+// The ticks of the encoders that ran no draw or dispatch of a known program:
+// blits, a pass's own clear.
+static u64 pt_unattributed = 0;
 static MTLTimestamp pt_cal_cpu = 0, pt_cal_gpu = 0;
 static int pass_timing_enabled(void)
 {
     if (pass_timing < 0) {
         const char *v = getenv("VICTORY_METAL_PASS_TIMING");
+        int asked = ps_wanted || (v && v[0] && strcmp(v, "0") != 0);
         pass_timing = 0;
-        if (v && v[0] && strcmp(v, "0") != 0 && device
+        if (asked && device
             && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
             for (id<MTLCounterSet> set in device.counterSets)
                 if ([set.name isEqualToString:MTLCommonCounterSetTimestamp]) pt_set = set;
             pass_timing = pt_set != nil;
             if (pass_timing) [device sampleTimestamps:&pt_cal_cpu gpuTimestamp:&pt_cal_gpu];
         }
-        if (v && v[0] && strcmp(v, "0") != 0)
+        if (asked)
             fprintf(stderr, "victory_metal: pass timing %s\n",
                     pass_timing ? "on (stage-boundary timestamps per stream encoder)" : "unavailable on this device");
     }
@@ -577,24 +630,52 @@ static void pt_give(id<MTLCounterSampleBuffer> b)
     if (pt_pool_n < PT_POOL) pt_pool[pt_pool_n++] = b;
     os_unfair_lock_unlock(&pt_lock);
 }
-static void pt_collect(id<MTLCounterSampleBuffer> b, const u64 *ids, u64 n)
+// Adds `ticks` and `calls` invocations to a program's row (`pt_lock` held).
+static void pt_add_locked(u64 key, u64 ticks, u64 calls)
 {
-    if (!n) return;
-    NSData *data = [b resolveCounterRange:NSMakeRange(0, 2 * n)];
-    if (!data || data.length < 2 * n * sizeof(MTLCounterResultTimestamp)) return;
+    u64 h = (key * 0x9e3779b97f4a7c15ull) >> 51;
+    for (u64 probe = 0; probe < PT_TABLE; probe++, h = (h + 1) & (PT_TABLE - 1)) {
+        if (pt_keys[h] == key || !pt_calls[h]) {
+            pt_keys[h] = key;
+            pt_ticks[h] += ticks;
+            pt_calls[h] += calls;
+            return;
+        }
+    }
+    // The window holds more programs than the table can name.
+    pt_lost++;
+}
+
+// One command buffer's encoders ran: encoder i's programs are
+// `keys[at[i] .. at[i] + n[i])` with their invocations in `calls` beside
+// them. Each encoder's ticks are split between its programs by invocations
+// (the last takes the remainder, so a split adds back up to the encoder's own
+// time), and an encoder that ran no draw or dispatch of its own goes
+// unattributed (a blit, a pass's clear).
+static void pt_collect(id<MTLCounterSampleBuffer> b, const u64 *at, const u64 *n,
+                       const u64 *keys, const u64 *calls, u64 encoders)
+{
+    if (!encoders) return;
+    NSData *data = [b resolveCounterRange:NSMakeRange(0, 2 * encoders)];
+    if (!data || data.length < 2 * encoders * sizeof(MTLCounterResultTimestamp)) {
+        os_unfair_lock_lock(&pt_lock);
+        pt_lost += encoders;
+        os_unfair_lock_unlock(&pt_lock);
+        return;
+    }
     const MTLCounterResultTimestamp *t = data.bytes;
     os_unfair_lock_lock(&pt_lock);
-    for (u64 i = 0; i < n; i++) {
+    for (u64 i = 0; i < encoders; i++) {
         u64 s0 = t[2 * i].timestamp, s1 = t[2 * i + 1].timestamp;
         if (s0 == MTLCounterErrorValue || s1 == MTLCounterErrorValue || s1 <= s0) { pt_lost++; continue; }
-        u64 key = ids[i], h = (key * 0x9e3779b97f4a7c15ull) >> 51;
-        for (u64 probe = 0; probe < PT_TABLE; probe++, h = (h + 1) & (PT_TABLE - 1)) {
-            if (pt_keys[h] == key || pt_count[h] == 0) {
-                pt_keys[h] = key;
-                pt_ticks[h] += s1 - s0;
-                pt_count[h]++;
-                break;
-            }
+        u64 ticks = s1 - s0, total = 0;
+        for (u64 j = 0; j < n[i]; j++) total += calls[at[i] + j];
+        if (!total) { pt_unattributed += ticks; continue; }
+        u64 left = ticks;
+        for (u64 j = 0; j < n[i]; j++) {
+            u64 share = (j + 1 == n[i]) ? left : ticks * calls[at[i] + j] / total;
+            left -= share;
+            pt_add_locked(keys[at[i] + j], share, calls[at[i] + j]);
         }
     }
     os_unfair_lock_unlock(&pt_lock);
@@ -602,7 +683,8 @@ static void pt_collect(id<MTLCounterSampleBuffer> b, const u64 *ids, u64 n)
 // The top pipelines by GPU time since the last report, per frame.
 static void pt_report(double frames)
 {
-    if (pass_timing <= 0 || frames <= 0) return;
+    // The caller names the programs itself (`pass_stats`).
+    if (pass_timing <= 0 || frames <= 0 || ps_wanted) return;
     MTLTimestamp cpu = 0, gpu = 0;
     [device sampleTimestamps:&cpu gpuTimestamp:&gpu];
     double ns_per_tick = (gpu > pt_cal_gpu && cpu > pt_cal_cpu) ? (double)(cpu - pt_cal_cpu) / (double)(gpu - pt_cal_gpu) : 1.0;
@@ -614,7 +696,7 @@ static void pt_report(double frames)
     double total = 0;
     os_unfair_lock_lock(&pt_lock);
     for (u64 i = 0; i < PT_TABLE; i++) {
-        if (!pt_count[i]) continue;
+        if (!pt_calls[i]) continue;
         total += pt_ticks[i];
         int at;
         if (topn < TOP) {
@@ -631,14 +713,15 @@ static void pt_report(double frames)
             total * ns_per_tick / 1e6 / frames, pt_lost, ns_per_tick);
     for (int i = 0; i < topn; i++) {
         u64 k = pt_keys[top[i]];
-        fprintf(stderr, "victory_metal: pass time %c%llu ms=%.2f encoders=%.1f\n",
+        fprintf(stderr, "victory_metal: pass time %c%llu ms=%.2f calls=%.1f\n",
                 k == 1 ? 'b' : (k >> 63) ? 'r' : 'c', k & ~(1ull << 63),
-                pt_ticks[top[i]] * ns_per_tick / 1e6 / frames, pt_count[top[i]] / frames);
+                pt_ticks[top[i]] * ns_per_tick / 1e6 / frames, pt_calls[top[i]] / frames);
     }
     memset(pt_keys, 0, sizeof(pt_keys));
     memset(pt_ticks, 0, sizeof(pt_ticks));
-    memset(pt_count, 0, sizeof(pt_count));
+    memset(pt_calls, 0, sizeof(pt_calls));
     pt_lost = 0;
+    pt_unattributed = 0;
     os_unfair_lock_unlock(&pt_lock);
 }
 
@@ -1007,7 +1090,11 @@ static id<MTLFXSpatialScaler> mfx_get_spatial_scaler(MTLPixelFormat in_fmt,
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, physical_memory; char name[64]; char err[128]; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns,
+    gap_ns, gaps, late_ns, late_count, busy_delay_ns, busy_delay_count,
+    intervals, interval_count, interval_slots,
+    max_buffer, working_set, unified, max_samplers, physical_memory, pass_stats;
+    char name[64]; char err[128]; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1046,6 +1133,21 @@ static NTSTATUS init(void *p)
         completion_word = (_Atomic u64 *)(uintptr_t)a->completion;
         error_word = (_Atomic u64 *)(uintptr_t)a->errors;
         gpu_word = (_Atomic u64 *)(uintptr_t)a->gpu_ns;
+        // 0: the caller does not ask for the gaps between command buffers.
+        gap_word = (_Atomic u64 *)(uintptr_t)a->gap_ns;
+        gap_count_word = (_Atomic u64 *)(uintptr_t)a->gaps;
+        // 0: the caller does not ask for the gap split at the commit.
+        late_word = (_Atomic u64 *)(uintptr_t)a->late_ns;
+        late_count_word = (_Atomic u64 *)(uintptr_t)a->late_count;
+        busy_delay_word = (_Atomic u64 *)(uintptr_t)a->busy_delay_ns;
+        busy_delay_count_word = (_Atomic u64 *)(uintptr_t)a->busy_delay_count;
+        interval_head = (_Atomic u64 *)(uintptr_t)a->intervals;
+        interval_ring = (u64 *)(uintptr_t)(a->interval_count);
+        interval_slots = a->interval_slots;
+        // Nonzero: the caller pulls the GPU time per program itself
+        // (`VICTORY_GPU_PASS_STATS`), so the encoders are sampled and the
+        // window is handed over by `pass_stats`.
+        ps_wanted = a->pass_stats != 0;
         a->max_buffer = device.maxBufferLength;
         a->working_set = device.recommendedMaxWorkingSetSize;
         a->unified = device.hasUnifiedMemory;
@@ -1054,6 +1156,53 @@ static NTSTATUS init(void *p)
         // (the PE side cannot ask: it runs under Wine and Rosetta).
         a->physical_memory = [[NSProcessInfo processInfo] physicalMemory];
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
+        a->ok = 1;
+    }
+    return 0;
+}
+
+// `VICTORY_GPU_PASS_STATS=1` (the caller's `init_args::pass_stats`): the
+// window's GPU time per pipeline handle, which the caller turns into program
+// names (`crate::pass_stats`). Packs `(handle, ticks, calls)` triples into the
+// caller's words, clears what it packed (a triple that did not fit waits for
+// the next call), and returns the samples lost, the ticks of encoders that ran
+// no known program, and the nanoseconds a counter tick is (the two clocks, as
+// `pt_report` has them).
+struct pass_stats_args { u64 buffer, capacity, count, lost, unattributed,
+    ns_per_tick, ok; char err[128]; };
+static NTSTATUS pass_stats(void *p)
+{
+    struct pass_stats_args *a = p;
+    @autoreleasepool {
+        if (!pass_timing_enabled()) {
+            SAY(a->err, "no encoder samples: the device cannot sample at a stage boundary");
+            return 0;
+        }
+        MTLTimestamp cpu = 0, gpu = 0;
+        [device sampleTimestamps:&cpu gpuTimestamp:&gpu];
+        double ns_per_tick = (gpu > pt_cal_gpu && cpu > pt_cal_cpu)
+            ? (double)(cpu - pt_cal_cpu) / (double)(gpu - pt_cal_gpu) : 1.0;
+        pt_cal_cpu = cpu;
+        pt_cal_gpu = gpu;
+        u64 *out = (u64 *)(uintptr_t)a->buffer, n = 0;
+        os_unfair_lock_lock(&pt_lock);
+        for (u64 i = 0; i < PT_TABLE && n < a->capacity; i++) {
+            if (!pt_calls[i]) continue;
+            out[3 * n] = pt_keys[i];
+            out[3 * n + 1] = pt_ticks[i];
+            out[3 * n + 2] = pt_calls[i];
+            n++;
+            pt_keys[i] = 0;
+            pt_ticks[i] = 0;
+            pt_calls[i] = 0;
+        }
+        a->count = n;
+        a->lost = pt_lost;
+        a->unattributed = pt_unattributed;
+        pt_lost = 0;
+        pt_unattributed = 0;
+        os_unfair_lock_unlock(&pt_lock);
+        memcpy(&a->ns_per_tick, &ns_per_tick, sizeof(double));
         a->ok = 1;
     }
     return 0;
@@ -1138,12 +1287,23 @@ static id<MTLTexture> offscreen(CGSize size)
     return offscreen_target[slot];
 }
 
-// Screenshots (`VICTORY_SHOTS=<folder>`, `VICTORY_SHOT_TIMES=60,120`): the
-// final presented image (after MetalFX, with the UI plane) written as a PNG
-// that many seconds after the first presented frame, each taken once, on the
-// first present at or after it. Off unless both are set. The clock is the
-// first present, not the launch: a run that loads for a minute has its 60 s
-// shot at the same point of the story whatever the loading was.
+// Screenshots (`VICTORY_SHOTS=<folder>`, with `VICTORY_SHOT_TIMES=60,120`
+// and/or `VICTORY_SHOT_GAME=300,600`): the final presented image (after
+// MetalFX, with the UI plane) written as a PNG, each time taken once, on the
+// first present at or after it. Off unless a folder and a list are set.
+//
+// - `VICTORY_SHOT_TIMES` counts seconds after the first presented frame. The
+//   clock is the first present, not the launch, so a run that loads for a
+//   minute has its 60 s shot at the same point of the story whatever the
+//   loading was. Two runs at different frame rates still drift apart with it,
+//   since the route waits out a load while wall time does not.
+// - `VICTORY_SHOT_GAME` counts *game* seconds: the title's own timestep,
+//   `min(real frame time, clamp)` summed over the presents, the clamp being
+//   `VICTORY_TIME_STEP_MAX`'s (1/15 s without it) as `victory-loader`'s
+//   `time_step` snaps it. That is the clock an input script's `clock game`
+//   counts in, so the same reading is the same point of the route whatever the
+//   frame rate and whatever the loading took: the two runs of an A/B test reach
+//   the same place. Their shots are `game-<game s>-frame-<n>.png`.
 #define MAX_SHOTS 1024
 static char shots_dir[PATH_MAX];
 static double shots_at[MAX_SHOTS];
@@ -1151,6 +1311,12 @@ static int shot_count;
 static int shots_ready = -1;
 static int shot_next;
 static u64 first_present_ns;
+static double games_at[MAX_SHOTS];
+static int game_count;
+static int game_next;
+// The game clock as it stands, and the last present it counted.
+static double game_now;
+static u64 game_last_ns;
 
 // `mkdir -p`, for a folder outside Git that need not exist yet.
 static void make_folders(const char *path)
@@ -1166,50 +1332,123 @@ static void make_folders(const char *path)
     mkdir(copy, 0755);
 }
 
-static void shots_init(void)
+/// The longest step the title's clamped timers take in a frame, in seconds:
+/// `VICTORY_TIME_STEP_MAX` if it asks for one, else the title's own 1/15 s.
+/// The constants are the ones `victory-loader`'s `time_step` can point the
+/// title's two loads at, and its value is taken to the nearest of them.
+static double game_clamp(void)
 {
-    const char *dir = getenv("VICTORY_SHOTS");
-    const char *times = getenv("VICTORY_SHOT_TIMES");
-    if (!dir || !dir[0] || !times || !times[0]) return;
-    snprintf(shots_dir, sizeof(shots_dir), "%s", dir);
-    const char *p = times;
-    while (*p && shot_count < MAX_SHOTS) {
+    static const double stock = 1.0 / 15.0;
+    static const double longer[9] = {0.1, 0.125, 0.2, 0.25, 1.0 / 3.0, 0.5, 0.75, 1.0, 2.0};
+    const char *v = getenv("VICTORY_TIME_STEP_MAX");
+    if (!v) return stock;
+    char *end = NULL;
+    double asked = strtod(v, &end);
+    if (end == v || !(asked > stock && asked <= 2.0)) return stock;
+    int best = 0;
+    for (int i = 1; i < 9; i++) {
+        if (fabs(longer[i] - asked) < fabs(longer[best] - asked)) best = i;
+    }
+    return longer[best];
+}
+
+/// `list` (`60,120.5`) into `out`, in rising order so a shot can never hold up
+/// a later one. Answers how many there are.
+static int shots_parse(const char *list, double *out)
+{
+    int count = 0;
+    if (!list) return 0;
+    const char *p = list;
+    while (*p && count < MAX_SHOTS) {
         char *end = NULL;
         double seconds = strtod(p, &end);
         if (end == p) break;
-        if (seconds >= 0.0) shots_at[shot_count++] = seconds;
+        if (seconds >= 0.0) out[count++] = seconds;
         p = (*end == ',') ? end + 1 : end;
     }
-    // Taken in time order, so a shot can never hold up a later one.
-    for (int i = 1; i < shot_count; i++) {
-        double v = shots_at[i];
+    for (int i = 1; i < count; i++) {
+        double v = out[i];
         int j = i - 1;
-        while (j >= 0 && shots_at[j] > v) {
-            shots_at[j + 1] = shots_at[j];
+        while (j >= 0 && out[j] > v) {
+            out[j + 1] = out[j];
             j--;
         }
-        shots_at[j + 1] = v;
+        out[j + 1] = v;
     }
-    make_folders(shots_dir);
-    fprintf(stderr, "victory_metal: shots to %s: %d times from %.0f s since the first presented frame\n",
-            shots_dir, shot_count, shot_count ? shots_at[0] : 0.0);
+    return count;
 }
 
-// The shot due at `now`, as an index into `shots_at`, or -1.
-static int shot_due(u64 now)
+static void shots_init(void)
 {
-    if (shots_ready < 0) {
-        shots_ready = 1;
-        shots_init();
+    const char *dir = getenv("VICTORY_SHOTS");
+    if (!dir || !dir[0]) return;
+    snprintf(shots_dir, sizeof(shots_dir), "%s", dir);
+    shot_count = shots_parse(getenv("VICTORY_SHOT_TIMES"), shots_at);
+    game_count = shots_parse(getenv("VICTORY_SHOT_GAME"), games_at);
+    if (!shot_count && !game_count) return;
+    make_folders(shots_dir);
+    if (shot_count) {
+        fprintf(stderr, "victory_metal: shots to %s: %d times from %.0f s since the first presented frame\n",
+                shots_dir, shot_count, shots_at[0]);
     }
-    if (shot_next >= shot_count || !first_present_ns) return -1;
-    if ((double)(now - first_present_ns) < shots_at[shot_next] * 1e9) return -1;
-    return shot_next++;
+}
+
+/// The switch lists read once, on the first present.
+static void shots_once(void)
+{
+    if (shots_ready >= 0) return;
+    shots_ready = 1;
+    shots_init();
+}
+
+/// One present's worth of the game clock: the least of its real gap and the
+/// title's longest step, as the title's clamped timers take it. `min(present -
+/// last present, clamp)` per present is the same clock an input script's
+/// `clock game` sums (`gameinput_script`), to within the frame it is read on.
+static void game_advance(u64 now)
+{
+    shots_once();
+    if (!game_count) return;
+    static double clamp = -1.0;
+    if (clamp < 0.0) {
+        clamp = game_clamp();
+        fprintf(stderr, "victory_metal: %d shots on the game clock, whose step is capped at %.3f s\n",
+                game_count, clamp);
+    }
+    if (game_last_ns) {
+        double gap = (double)(now - game_last_ns) * 1e-9;
+        game_now += gap < clamp ? gap : clamp;
+    }
+    game_last_ns = now;
+}
+
+#define SHOT_NONE 0
+#define SHOT_TIME 1
+#define SHOT_GAME 2
+
+/// The shot due at `now`: `SHOT_TIME` or `SHOT_GAME` with `cell` set to its
+/// index in `shots_at` or in `games_at`, or `SHOT_NONE`.
+static int shot_due(u64 now, int *cell)
+{
+    shots_once();
+    if (!first_present_ns) return SHOT_NONE;
+    if (shot_next < shot_count && (double)(now - first_present_ns) >= shots_at[shot_next] * 1e9) {
+        *cell = shot_next++;
+        return SHOT_TIME;
+    }
+    if (game_next < game_count && game_now >= games_at[game_next]) {
+        *cell = game_next++;
+        return SHOT_GAME;
+    }
+    return SHOT_NONE;
 }
 
 // Writes `height` rows of `pitch` bytes as a PNG: 8-bit BGRA rows to an
-// RGBA bitmap, then AppKit's PNG encoder.
-static void save_shot(int index, u64 frame, NSUInteger width, NSUInteger height, const void *bytes, size_t pitch)
+// RGBA bitmap, then AppKit's PNG encoder. `kind` is the clock the moment `at`
+// is of ("shot" for a wall second, "game" for a game second) and the title's
+// frame number goes after it.
+static void save_shot(const char *kind, double at, u64 frame, NSUInteger width, NSUInteger height,
+                      const void *bytes, size_t pitch)
 {
     @autoreleasepool {
         NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
@@ -1224,8 +1463,8 @@ static void save_shot(int index, u64 frame, NSUInteger width, NSUInteger height,
                          bytesPerRow:(NSInteger)width * 4
                         bitsPerPixel:32];
         char path[PATH_MAX];
-        snprintf(path, sizeof(path), "%s/shot-%04d-frame-%06llu.png",
-                 shots_dir, (int)shots_at[index], (unsigned long long)frame);
+        snprintf(path, sizeof(path), "%s/%s-%04d-frame-%06llu.png",
+                 shots_dir, kind, (int)at, (unsigned long long)frame);
         if (!rep) {
             fprintf(stderr, "victory_metal: shot not saved: no bitmap for %s\n", path);
             return;
@@ -1246,9 +1485,11 @@ static void save_shot(int index, u64 frame, NSUInteger width, NSUInteger height,
             fprintf(stderr, "victory_metal: shot not saved: %s\n", path);
             return;
         }
-        fprintf(stderr, "victory_metal: shot saved %s (%lux%lu, %lu bytes) at frame %llu, %.1f s after the first presented frame\n",
+        int on_game = strcmp(kind, "game") == 0;
+        fprintf(stderr, "victory_metal: shot saved %s (%lux%lu, %lu bytes) at frame %llu, %.1f s after the first presented frame%s%0.1f%s\n",
                 path, (unsigned long)width, (unsigned long)height, (unsigned long)png.length,
-                (unsigned long long)frame, (double)(now_ns() - first_present_ns) / 1e9);
+                (unsigned long long)frame, (double)(now_ns() - first_present_ns) / 1e9,
+                on_game ? ", " : "", at, on_game ? " game s" : "");
     }
 }
 
@@ -2311,8 +2552,19 @@ static NTSTATUS present(void *p)
         // PNG when the GPU is done with it.
         id<MTLBuffer> shot_buffer = nil;
         size_t shot_pitch = 0;
-        int shot = shot_due(now_ns());
-        if (shot >= 0) {
+        const char *shot_kind = NULL;
+        double shot_at = 0.0;
+        game_advance(now_ns());
+        int shot_cell = 0;
+        int shot = shot_due(now_ns(), &shot_cell);
+        if (shot == SHOT_TIME) {
+            shot_kind = "shot";
+            shot_at = shots_at[shot_cell];
+        } else if (shot == SHOT_GAME) {
+            shot_kind = "game";
+            shot_at = games_at[shot_cell];
+        }
+        if (shot != SHOT_NONE) {
             shot_pitch = ((size_t)target.width * 4 + 255) & ~(size_t)255;
             shot_buffer = [device newBufferWithLength:shot_pitch * target.height
                                               options:MTLResourceStorageModeShared];
@@ -2348,7 +2600,8 @@ static NTSTATUS present(void *p)
                     fprintf(stderr, "victory_metal: present command buffer failed: code %ld, %s\n",
                             (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
             } else if (shot_buffer && done.status == MTLCommandBufferStatusCompleted) {
-                save_shot(shot, shot_frame, target.width, target.height, shot_buffer.contents, shot_pitch);
+                save_shot(shot_kind, shot_at, shot_frame, target.width, target.height,
+                          shot_buffer.contents, shot_pitch);
             }
             if (headless()) dispatch_semaphore_signal(in_flight);
             u64 done_gen = atomic_fetch_add(&fg_gen, 1) + 1;
@@ -3329,9 +3582,10 @@ static u64 first_pipeline(const u64 *w, u64 at, u64 words, int render)
 // Indirect records are clamped on the GPU before they run, as the D3D12
 // path clamps them (src/indirect-clamp.hlsl, the same rules): vertex and
 // index counts to 2^24, instances to 2^26 vertex instances, groups to
-// 65,535 a dimension (x up to `widest`) and 2^20 a dispatch, mesh
-// dispatches one-dimensional, and a budget of 2^27 vertex instances or
-// threads per command buffer past which records run empty. Records past
+// `widest` a dimension (65,535 past that, as D3D12's limit has it) and 2^20
+// a dispatch, mesh dispatches one-dimensional, and a budget of 2^27 vertex
+// instances or threads per command buffer past which records run empty.
+// Records past
 // the count run empty too. The clamped records go to the command buffer's
 // scratch, 20 bytes each (a budget word first); indirect draws are clamped
 // before their render pass, so that nothing comes between its draws.
@@ -3352,7 +3606,7 @@ static const char *CLAMP_SOURCE =
     "    }\n"
     "    uint3 g = uint3(a[0], a[1], a[2]);\n"
     "    if (kind == 2) {\n"
-    "        g = uint3(g.x <= widest ? g.x : 65535u, min(g.y, 65535u), min(g.z, 65535u));\n"
+    "        g = uint3(g.x <= widest ? g.x : 65535u, g.y <= widest ? g.y : 65535u, g.z <= widest ? g.z : 65535u);\n"
     "        if ((g.y != 0 && g.x > (1u << 20) / g.y) || (g.z != 0 && g.x * g.y > (1u << 20) / g.z)) g = uint3(0);\n"
     "    } else {\n"
     "        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));\n"
@@ -4388,9 +4642,19 @@ static NTSTATUS submit(void *p)
         uint32_t prev_color_mask = 0;
         int prev_has_depth = 0, prev_has_stencil = 0, prev_has_array = 0;
         id<MTLCounterSampleBuffer> pt_buf = pass_timing_enabled() ? pt_take() : nil;
-        u64 *pt_ids = pt_buf ? calloc(PT_ENCODERS, sizeof(u64)) : NULL;
-        u64 pt_n = 0;
-        if (pt_buf && !pt_ids) { pt_give(pt_buf); pt_buf = nil; }
+        // Per encoder: where its programs start in the pairs below and how
+        // many they are; the pairs are (pipeline handle, invocations).
+        u64 *pt_at = pt_buf ? calloc(PT_ENCODERS, sizeof(u64)) : NULL;
+        u64 *pt_ns = pt_buf ? calloc(PT_ENCODERS, sizeof(u64)) : NULL;
+        u64 *pt_pk = pt_buf ? calloc(PT_PAIRS, sizeof(u64)) : NULL;
+        u64 *pt_pc = pt_buf ? calloc(PT_PAIRS, sizeof(u64)) : NULL;
+        u64 pt_n = 0, pt_used = 0;
+        if (pt_buf && !(pt_at && pt_ns && pt_pk && pt_pc)) {
+            pt_give(pt_buf);
+            pt_buf = nil;
+            free(pt_at); free(pt_ns); free(pt_pk); free(pt_pc);
+            pt_at = pt_ns = pt_pk = pt_pc = NULL;
+        }
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0};
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
@@ -4407,6 +4671,15 @@ static NTSTATUS submit(void *p)
         if (serial_compute < 0) {
             const char *v = getenv("VICTORY_METAL_SERIAL_COMPUTE");
             serial_compute = (v && strcmp(v, "1") == 0);
+        }
+        // Keep the compute encoder open across a clamp batch instead of ending and
+        // restarting it (`VICTORY_METAL_CLAMP_NO_RESTART=1`), which removes ~103 of
+        // a frame's ~200 compute encoders: one buffer barrier orders the indirect
+        // command processor's fetch of the clamped args (see the clamp batch below).
+        static int clamp_no_restart = -1;
+        if (clamp_no_restart < 0) {
+            const char *v = getenv("VICTORY_METAL_CLAMP_NO_RESTART");
+            clamp_no_restart = (v && strcmp(v, "1") == 0);
         }
         static id<MTLDepthStencilState> default_depth = nil;
         static dispatch_once_t default_depth_once;
@@ -4426,6 +4699,20 @@ static NTSTATUS submit(void *p)
 #define END_COMPUTE if (compute) { [compute updateFence:local_fence]; has_prior_enc = 1; [compute endEncoding]; compute = nil; compute_dirty = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:local_fence]; has_prior_enc = 1; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:local_fence afterStages:ALL_RENDER]; has_prior_enc = 1; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define PT_START() do { if (pt_at && pt_n < PT_ENCODERS) { pt_at[pt_n] = pt_used; pt_ns[pt_n] = 0; pt_n++; } } while (0)
+#define PT_NOTE(key, count) do { \
+            if (pt_pk && (key) && (count) && pt_n) { \
+                u64 e = pt_n - 1; \
+                if (pt_ns[e] && pt_pk[pt_at[e] + pt_ns[e] - 1] == (u64)(key)) { \
+                    pt_pc[pt_at[e] + pt_ns[e] - 1] += (count); \
+                } else if (pt_used < PT_PAIRS) { \
+                    pt_pk[pt_used] = (u64)(key); \
+                    pt_pc[pt_used] = (count); \
+                    pt_ns[e]++; \
+                    pt_used++; \
+                } \
+            } \
+        } while (0)
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
             if (pt_buf && pt_n < PT_ENCODERS) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
@@ -4434,7 +4721,7 @@ static NTSTATUS submit(void *p)
                 cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * pt_n; \
                 cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * pt_n + 1; \
                 compute = [commands computeCommandEncoderWithDescriptor:cpd]; \
-                pt_ids[pt_n++] = first_pipeline(stream, at, stream_words, 0); \
+                PT_START(); \
             } else \
             compute = [commands computeCommandEncoderWithDispatchType:serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             if (labels_enabled()) compute.label = [NSString stringWithFormat:@"c%llu", first_pipeline(stream, at, stream_words, 0)]; \
@@ -4446,7 +4733,7 @@ static NTSTATUS submit(void *p)
                 bpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * pt_n; \
                 bpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * pt_n + 1; \
                 blit = [commands blitCommandEncoderWithDescriptor:bpd]; \
-                pt_ids[pt_n++] = 1; \
+                PT_START(); \
             } else \
             blit = [commands blitCommandEncoder]; \
             if (labels_enabled()) blit.label = @"blit"; \
@@ -4531,12 +4818,22 @@ static NTSTATUS submit(void *p)
                             }
                             dispatch_clamp_batch(compute, scratch, jobs_off, ji);
                             st_icb++;
-                            // End and restart the compute encoder so the indirect command
-                            // processor waits on the MTLFence before reading clamped args
-                            // from `scratch` (`MTLBarrierScopeBuffers` only orders shader
-                            // buffer reads, not indirect dispatch fetches).
-                            END_COMPUTE
-                            COMPUTE
+                            if (clamp_no_restart) {
+                                // A buffer barrier does order the indirect command
+                                // processor's fetch of the clamped args, so the
+                                // encoder can stay open (dispatching 0 threadgroups
+                                // in 4054 of 4096 iterations without it). The batch
+                                // bound its own pipeline and buffers, so drop the
+                                // cache it invalidated.
+                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                RESET_COMPUTE_CACHE();
+                            } else {
+                                // End and restart the compute encoder so the indirect
+                                // command processor waits on the MTLFence before reading
+                                // clamped args from `scratch`, instead of on a barrier.
+                                END_COMPUTE
+                                COMPUTE
+                            }
                         }
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }
@@ -4554,6 +4851,7 @@ static NTSTATUS submit(void *p)
                         [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
                         cur_ctlab = 0;
                     }
+                    PT_NOTE(o[8], records);
                     for (u64 r = 0; r < records; r++)
                         [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:off + 20 * r
                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
@@ -4569,6 +4867,7 @@ static NTSTATUS submit(void *p)
                     last_mesh_records = records;
                 }
                 render_dirty = 3;
+                PT_NOTE(cur_rpipe, records);
                 st_irc += records;
                 if (o[0] == 4 || o[0] == 5) {
                     uint32_t vertices = (uint32_t)o[8], prims = (uint32_t)o[9];
@@ -4621,6 +4920,7 @@ static NTSTATUS submit(void *p)
                     [compute setBytes:(const void *)(uintptr_t)o[3] length:o[4] atIndex:2];
                     cur_ctlab = 0;
                 }
+                PT_NOTE(o[0], 1);
                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
                 st_disp++;
@@ -4924,7 +5224,7 @@ static NTSTATUS submit(void *p)
                     pass.sampleBufferAttachments[0].endOfVertexSampleIndex = MTLCounterDontSample;
                     pass.sampleBufferAttachments[0].startOfFragmentSampleIndex = MTLCounterDontSample;
                     pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = timed ? 2 * pt_n + 1 : MTLCounterDontSample;
-                    if (timed) pt_ids[pt_n++] = first_pipeline(stream, at + len, stream_words, 1) | (1ull << 63);
+                    if (timed) PT_START();
                 }
                 render = [commands renderCommandEncoderWithDescriptor:pass];
                 if (!render) { ok = 0; break; }
@@ -5056,12 +5356,14 @@ static NTSTATUS submit(void *p)
             case K_DRAW:
                 if (len != 6 || !render) { ok = 0; break; }
                 render_dirty = 3;
+                PT_NOTE(cur_rpipe, 1);
                 st_draw++;
                 [render drawPrimitives:(MTLPrimitiveType)o[0] vertexStart:o[1] vertexCount:o[2] instanceCount:o[3] baseInstance:o[4]];
                 break;
             case K_DRAW_INDEXED:
                 if (len != 9 || !render) { ok = 0; break; }
                 render_dirty = 3;
+                PT_NOTE(cur_rpipe, 1);
                 st_draw++;
                 [render drawIndexedPrimitives:(MTLPrimitiveType)o[0] indexCount:o[1]
                                     indexType:o[2] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
@@ -5147,6 +5449,7 @@ static NTSTATUS submit(void *p)
                 [render setObjectBytes:&info length:sizeof(info) atIndex:5];
                 [render setMeshBytes:&info length:sizeof(info) atIndex:5];
                 render_dirty = 3;
+                PT_NOTE(cur_rpipe, 1);
                 st_mesh++;
                 [render drawMeshThreadgroups:MTLSizeMake((count + vertices - 1) / vertices, instances, 1)
                  threadsPerObjectThreadgroup:MTLSizeMake(vertices, 1, 1)
@@ -5156,6 +5459,7 @@ static NTSTATUS submit(void *p)
             case K_DRAW_MESH:
                 if (len != 7 || !render) { ok = 0; break; }
                 render_dirty = 3;
+                PT_NOTE(cur_rpipe, 1);
                 st_mesh++;
                 [render drawMeshThreadgroups:MTLSizeMake(o[0], o[1], o[2])
                  threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
@@ -5463,20 +5767,23 @@ static NTSTATUS submit(void *p)
 #undef END_RENDER
 #undef COMPUTE
 #undef BLIT
+#undef PT_START
+#undef PT_NOTE
         if (!ok) {
             a->bad = at;
             [commands encodeSignalEvent:chain_event value:serial];
             [commands encodeSignalEvent:event value:serial];
             [commands commit];
-            if (pt_buf) { pt_give(pt_buf); free(pt_ids); }
+            if (pt_buf) { pt_give(pt_buf); free(pt_at); free(pt_ns); free(pt_pk); free(pt_pc); }
             return 0;
         }
         if (pt_buf) {
-            u64 pt_count_here = pt_n;
+            u64 pt_encoders_here = pt_n;
             [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                if (done.status == MTLCommandBufferStatusCompleted) pt_collect(pt_buf, pt_ids, pt_count_here);
+                if (done.status == MTLCommandBufferStatusCompleted)
+                    pt_collect(pt_buf, pt_at, pt_ns, pt_pk, pt_pc, pt_encoders_here);
                 pt_give(pt_buf);
-                free(pt_ids);
+                free(pt_at); free(pt_ns); free(pt_pk); free(pt_pc);
             }];
         }
         u64 ts3 = st_on ? now_ns() : 0;
@@ -5488,6 +5795,11 @@ static NTSTATUS submit(void *p)
         u64 ts4 = st_on ? now_ns() : 0;
         [commands encodeSignalEvent:chain_event value:serial];
         [commands encodeSignalEvent:event value:serial];
+        // When this command buffer is handed to the GPU, in the same clock
+        // `GPUStartTime`/`GPUEndTime` read (both are `mach_absolute_time`
+        // based), written as the commit returns: what the completion handler
+        // below compares a gap against (`VICTORY_METAL_WAIT_STATS`).
+        __block u64 commit_ns = 0;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             // Keep pooled scratch, TLAB, rect-expand, depth-sync buffers, and local_fence alive until the GPU finishes.
             (void)scratch;
@@ -5500,12 +5812,46 @@ static NTSTATUS submit(void *p)
                 report_error(done, serial);
             }
             if (gpu_word && done.status == MTLCommandBufferStatusCompleted
-                && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0)
+                && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
                 atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
+                record_interval(done.GPUStartTime, done.GPUEndTime);
+            }
+            // The GPU sat idle from the end of the last command buffer this GPU
+            // finished to the start of this one (`VICTORY_METAL_WAIT_STATS`).
+            if ((gap_word || late_word) && done.status == MTLCommandBufferStatusCompleted
+                && done.GPUEndTime > done.GPUStartTime) {
+                u64 start = (u64)(done.GPUStartTime * 1e9), end = (u64)(done.GPUEndTime * 1e9);
+                u64 ran = atomic_load(&last_gpu_end);
+                // Over a second apart is a stalled run, not a gap in a frame.
+                if (ran && start > ran && start - ran < 1000000000ull) {
+                    if (gap_word) {
+                        atomic_fetch_add(gap_word, start - ran);
+                        atomic_fetch_add(gap_count_word, 1);
+                    }
+                    // The same gap, split where the commit happened: committed
+                    // past the previous end means the GPU had already drained
+                    // (the work arrived late); committed before it means the
+                    // GPU was still busy, so what the buffer waited for is the
+                    // driver starting it, `start - commit_ns`.
+                    if (commit_ns && commit_ns > ran) {
+                        if (late_word) {
+                            atomic_fetch_add(late_word, commit_ns - ran);
+                            atomic_fetch_add(late_count_word, 1);
+                        }
+                    } else if (commit_ns && busy_delay_word) {
+                        atomic_fetch_add(busy_delay_word, start - commit_ns);
+                        atomic_fetch_add(busy_delay_count_word, 1);
+                    }
+                }
+                while (ran < end && !atomic_compare_exchange_weak(&last_gpu_end, &ran, end)) {}
+            }
             if (!completion_word) return;
             u64 seen = atomic_load(completion_word);
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
         }];
+        // Stamped before the commit, so the handler above never reads 0 and a
+        // buffer that finishes at once still has a commit time.
+        if (late_word || busy_delay_word) commit_ns = now_ns();
         [commands commit];
         u64 ts5 = st_on ? now_ns() : 0;
         if (st_on) {
@@ -5721,8 +6067,8 @@ static NTSTATUS make_texture(void *p)
 }
 
 // 10: a sampler that heaps can hold. Filters, address modes and the compare
-// function are MTLSampler* values; LOD clamps are float bits.
-struct sampler_args { u64 min, mag, mip, u, v, w, compare, anisotropy, lod_min, lod_max, border, normalized, ok, handle, resource_id; };
+// function are MTLSampler* values; the LOD clamps and the bias are float bits.
+struct sampler_args { u64 min, mag, mip, u, v, w, compare, anisotropy, lod_min, lod_max, border, lod_bias, normalized, ok, handle, resource_id; };
 static NTSTATUS make_sampler(void *p)
 {
     struct sampler_args *a = p;
@@ -5743,6 +6089,14 @@ static NTSTATUS make_sampler(void *p)
         memcpy(&lod_max, &bits, 4);
         d.lodMinClamp = lod_min;
         d.lodMaxClamp = lod_max;
+        // The title's own MipLODBias, which Metal carries from macOS 26
+        // (S4.6, [-16, 15.999], default 0). Older systems drop it.
+        if (@available(macOS 26.0, *)) {
+            uint32_t bias_bits = (uint32_t)a->lod_bias;
+            float lod_bias;
+            memcpy(&lod_bias, &bias_bits, 4);
+            d.lodBias = lod_bias;
+        }
         d.borderColor = (MTLSamplerBorderColor)a->border;
         d.normalizedCoordinates = a->normalized != 0;
         d.supportArgumentBuffers = YES;
@@ -6113,6 +6467,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     make_aliasable,
     make_linear_texture,
     flush_archives,
+    pass_stats,
     begin_submit,
 };
 OBJC

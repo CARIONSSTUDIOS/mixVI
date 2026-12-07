@@ -21,6 +21,7 @@ use crate::hold::{Held, Item, World};
 use crate::list::metal::Segment;
 use crate::object::This;
 use crate::queue::Written;
+use crate::stall_watch::{self, Site};
 
 /// What a serial owes once the GPU has run it.
 #[derive(Default)]
@@ -112,6 +113,13 @@ enum SubmitJob {
         stream: super::Stream,
         staging: Vec<super::texture::Staging>,
     },
+    /// `VICTORY_METAL_ASYNC_UPLOAD=1`: the frame's detile, in the place the
+    /// [`Self::Uploads`] job used to take (see [`upload_viewed`]). The worker
+    /// runs it and commits what it made before it pops anything else.
+    Refresh {
+        seq: u64,
+        frame: u64,
+    },
     Signal {
         fence: usize,
         value: u64,
@@ -131,7 +139,7 @@ impl SubmitJob {
     fn phase(&self) -> u8 {
         match self {
             Self::Batch { .. } => 2,
-            Self::Uploads { .. } => 3,
+            Self::Uploads { .. } | Self::Refresh { .. } => 3,
             Self::Signal { .. } => 4,
             Self::Present { .. } => 5,
             Self::Sync(_) => 6,
@@ -284,6 +292,7 @@ pub(crate) fn present(
     let Some(m) = super::metal() else {
         return;
     };
+    let _at = stall_watch::enter(Site::Present);
     let needs_refit = !m.has_layer() || (frame.is_multiple_of(super::REFIT) && m.window_changed());
     if needs_refit {
         flush_submits();
@@ -300,8 +309,17 @@ pub(crate) fn present(
     }
     {
         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let start = std::time::Instant::now();
+        let mut blocked = false;
         while *pending >= 2 {
-            pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
+            blocked = true;
+            pending = {
+                let _at = stall_watch::enter(Site::PresentCap);
+                PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner())
+            };
+        }
+        if blocked {
+            crate::waitstats::note_present(start.elapsed());
         }
         *pending += 1;
     }
@@ -341,6 +359,10 @@ fn trace_stalls() {
         let mut previous_frame = 0;
         let mut last_progress = Instant::now();
         let mut reported = false;
+        // The sites already named for this stall, so each is said once and a
+        // thread that stays stuck does not fill the log.
+        let mut named: Vec<(u32, &'static str)> = Vec::new();
+        let mut said_nothing_of_ours = false;
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let frame = crate::frame::current();
@@ -348,8 +370,36 @@ fn trace_stalls() {
                 previous_frame = frame;
                 last_progress = Instant::now();
                 reported = false;
+                named.clear();
+                said_nothing_of_ours = false;
             }
-            if frame == 0 || reported || last_progress.elapsed() < Duration::from_secs(8) {
+            if frame == 0 || last_progress.elapsed() < crate::stall_watch::LIMIT {
+                continue;
+            }
+            // Where the threads are, said once each: the title's frame thread
+            // is one of them, since it reaches us through this queue.
+            let stuck = crate::stall_watch::stuck(crate::stall_watch::LIMIT);
+            for (thread, site, held) in stuck {
+                if named.iter().any(|&(t, s)| t == thread && s == site) {
+                    continue;
+                }
+                named.push((thread, site));
+                tracing::warn!(
+                    frame, thread, site, held_ms = held.as_millis() as u64,
+                    "a thread has been in this site since before the frame counter stopped"
+                );
+            }
+            // Said only once a phase has had long enough to be over the limit
+            // and still be running, so that it cannot contradict a site named
+            // just after it.
+            if !said_nothing_of_ours && named.is_empty() && last_progress.elapsed() >= Duration::from_secs(8) {
+                said_nothing_of_ours = true;
+                tracing::warn!(
+                    frame,
+                    "no thread of ours has stayed in one site of the frame path for two seconds: the title has not called us since the frame counter stopped"
+                );
+            }
+            if reported || last_progress.elapsed() < Duration::from_secs(8) {
                 continue;
             }
             reported = true;
@@ -388,7 +438,7 @@ fn enqueue_submit(mut job: SubmitJob) {
     workers();
     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
     match &mut job {
-        SubmitJob::Batch { seq, .. } | SubmitJob::Uploads { seq, .. } => {
+        SubmitJob::Batch { seq, .. } | SubmitJob::Uploads { seq, .. } | SubmitJob::Refresh { seq, .. } => {
             *seq = ENQUEUED_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
         }
         SubmitJob::Present { timing: Some(timing), .. } => timing.queue(),
@@ -411,10 +461,15 @@ pub(crate) fn flush_submits() {
         SUBMIT_CV.notify_one();
     }
     let (lock, cv) = &*pair;
+    let start = std::time::Instant::now();
     let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
     while !*done {
-        done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+        done = {
+            let _at = stall_watch::enter(Site::Flush);
+            cv.wait(done).unwrap_or_else(|e| e.into_inner())
+        };
     }
+    crate::waitstats::note_flush(start.elapsed());
 }
 
 /// Pays what every finished serial owes outside any queue lock; returns whether
@@ -579,6 +634,9 @@ fn pump(s: &mut State) {
         const FIRST_MAX_WORDS: usize = 20_000;
         const NEXT_MAX_SEGS: usize = 48;
         const NEXT_MAX_WORDS: usize = 56_000;
+        // `VICTORY_METAL_EARLY_COMMIT=1`: commit once the buffer holds this
+        // many encoded segments or this much encode, whichever comes first.
+        let early = crate::metal_early::cut();
         let mut chunk: Vec<(Arc<Segment>, bool)> = Vec::new();
         let mut non_empty = 0usize;
         let mut words = 0usize;
@@ -586,7 +644,16 @@ fn pump(s: &mut State) {
         for (seg, barrier) in items {
             let w = seg.stream.words().len();
             let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
-            if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words) {
+            let (max_segs, max_words) = match early {
+                Some(early) => (max_segs.min(early.segs), max_words),
+                None => (max_segs, max_words),
+            };
+            // Nothing is encoded yet here, so the time budget is an estimate
+            // from the rate the submit worker measured; with none measured yet
+            // the segment budget alone cuts.
+            let full = early
+                .is_some_and(|early| early.full(non_empty, crate::metal_early::estimate_us(words, 0)));
+            if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words || full) {
                 submit_chunk(std::mem::take(&mut chunk));
                 non_empty = 0;
                 words = 0;
@@ -621,6 +688,7 @@ fn pump(s: &mut State) {
     let cap = crate::hold::joined::cap();
     let can_join = |piece: &[(Arc<Segment>, bool)], _next: &Arc<Segment>| piece.len() < cap;
     let mut signal = |f: usize, value: u64| {
+        crate::fence::note_submitted(f as This, value);
         let pending_id = record_pending(Vec::new(), vec![(f, value)]);
         enqueue_submit(SubmitJob::Signal { fence: f, value, pending_id });
     };
@@ -663,28 +731,44 @@ fn owe(owed: &mut VecDeque<(u64, Owed)>, serial: u64, o: Owed) {
 /// order behind their waits, then what may run.
 pub(crate) fn execute(queue: This, lists: &[This]) {
     workers();
+    let _at = stall_watch::enter(Site::Execute);
     // Pay completed GPU work first so `finish_downloads()` / `texback` writes
     // are visible to `sync_heaps()` and `upload_viewed()` on this same frame.
     let t0 = std::time::Instant::now();
-    complete();
+    {
+        let _at = stall_watch::enter(Site::Complete);
+        complete();
+    }
     let t1 = std::time::Instant::now();
     // Notify `watch` of any title-memory pages shaders wrote via the page table
     // so tracked descriptor heaps and textures refresh before this submission.
-    super::pages::drain_bitmap();
+    {
+        let _at = stall_watch::enter(Site::DrainBitmap);
+        super::pages::drain_bitmap();
+    }
     // What the title wrote into its heaps as bytes, before the lists that
     // index them run (as the D3D12 path syncs before each submission).
-    crate::descriptor::sync_heaps();
+    {
+        let _at = stall_watch::enter(Site::SyncHeaps);
+        crate::descriptor::sync_heaps();
+    }
     let t2 = std::time::Instant::now();
     upload_viewed();
     let t3 = std::time::Instant::now();
-    let mut s = state();
+    let mut s = {
+        let _at = stall_watch::enter(Site::State);
+        state()
+    };
     for &list in lists {
         for segment in crate::list::metal::segments(list) {
             let waits = segment.waits.clone();
             s.held.push(queue as usize, Item::Segment(segment, waits));
         }
     }
-    pump(&mut s);
+    {
+        let _at = stall_watch::enter(Site::Pump);
+        pump(&mut s);
+    }
     let t4 = std::time::Instant::now();
     COMPLETE_NS.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
     SYNC_HEAPS_NS.fetch_add((t2 - t1).as_nanos() as u64, Ordering::Relaxed);
@@ -698,9 +782,33 @@ static SYNC_HEAPS_NS: AtomicU64 = AtomicU64::new(0);
 static PUMP_NS: AtomicU64 = AtomicU64::new(0);
 static ENCODE_NS: AtomicU64 = AtomicU64::new(0);
 static REAP_NS: AtomicU64 = AtomicU64::new(0);
+/// CPU time in the submit worker's [`SubmitJob::Refresh`] detile
+/// (`VICTORY_METAL_ASYNC_UPLOAD=1`).
+static UPLOAD_JOB_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Command buffers committed to Metal's one queue, and the segments they
+/// encoded, since the last frame summary: the frame line's buffers a frame and
+/// segments a buffer, with and without `VICTORY_METAL_MERGE_BUFFERS`.
+static BUFFERS: AtomicU64 = AtomicU64::new(0);
+static BUFFER_SEGMENTS: AtomicU64 = AtomicU64::new(0);
+
+/// [`BUFFERS`] and [`BUFFER_SEGMENTS`], cleared when `clear`.
+pub(super) fn buffer_counts(clear: bool) -> (u64, u64) {
+    let count = |counter: &AtomicU64| {
+        if clear {
+            counter.swap(0, Ordering::Relaxed)
+        } else {
+            counter.load(Ordering::Relaxed)
+        }
+    };
+    (count(&BUFFERS), count(&BUFFER_SEGMENTS))
+}
 
 /// Upload, completion, heap sync, queue pump, encode and reap CPU time
-/// accumulated since the last summary.
+/// accumulated since the last summary. `UPLOAD_NS` is the render thread's
+/// `upload_viewed()`; under `VICTORY_METAL_ASYNC_UPLOAD=1` the detile's time
+/// is [`UPLOAD_JOB_NS`] on the submit worker instead, so the two add up to
+/// what `upload_ms` used to be.
 pub(super) fn phase_ns(clear: bool) -> [u64; 6] {
     [&UPLOAD_NS, &COMPLETE_NS, &SYNC_HEAPS_NS, &PUMP_NS, &ENCODE_NS, &REAP_NS].map(|counter| {
         if clear {
@@ -711,17 +819,34 @@ pub(super) fn phase_ns(clear: bool) -> [u64; 6] {
     })
 }
 
+/// CPU time the submit worker spent detiling a frame's viewed textures
+/// (`VICTORY_METAL_ASYNC_UPLOAD=1`), cleared when `clear`.
+pub(super) fn upload_job_ns(clear: bool) -> u64 {
+    if clear {
+        UPLOAD_JOB_NS.swap(0, Ordering::Relaxed)
+    } else {
+        UPLOAD_JOB_NS.load(Ordering::Relaxed)
+    }
+}
+
 /// Once a frame, before the frame's first submission and outside the
 /// queues' lock: the uploads the textures heaps view need, submitted first.
 /// On later submissions in the same frame, also uploads any newly bound
 /// untried CPU-fed textures so mid-frame `sync_heaps` does not leave them
 /// blank for a frame.
 /// Serializes `upload_viewed()` so a concurrent `execute()` thread waits until
-/// the frame's `SubmitJob::Uploads` is enqueued before submitting its batch.
+/// the frame's uploads are on the submit queue before submitting its batch.
+/// `VICTORY_METAL_ASYNC_UPLOAD=1` takes it on the submit worker instead, for
+/// the frame's full refresh ([`crate::metal_async_upload`]): a job here, the
+/// detile and its commit there.
 static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
 
 fn upload_viewed() {
-    let _guard = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = {
+        let _at = stall_watch::enter(Site::UploadLock);
+        UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    let _at = stall_watch::enter(Site::UploadViewed);
     let frame = crate::frame::current();
     let full = {
         let mut s = state();
@@ -737,18 +862,49 @@ fn upload_viewed() {
     // their first upload is among this submission's, and those the GPU has
     // uploaded take the old ones' slots.
     super::texture::viewedmips::step(frame);
-    if !full
-        && !super::texture::has_untried()
-        && !super::texture::has_material_polls()
-        && !super::texture::viewedmips::has_work()
-        && !super::larp_textures::pending()
-    {
-        return;
-    }
+    let pending = super::texture::has_untried()
+        || super::texture::has_material_polls()
+        || super::texture::viewedmips::has_work()
+        || super::larp_textures::pending();
+    use crate::metal_async_upload::{self, Route};
+    let full_on_worker = match metal_async_upload::route(full, pending, metal_async_upload::on()) {
+        Route::Nothing => return,
+        Route::Worker => true,
+        Route::Inline => false,
+    };
     if super::metal().is_none() {
         return;
     }
+    if full_on_worker {
+        // Detiled and committed on the submit worker, in the queue's own
+        // order: nothing enqueued after this job can reach the GPU first
+        // (`crate::metal_async_upload`).
+        //
+        // `BUILDING.read()` across the enqueue, as `pump` holds it across its
+        // own (`submit_chunk`): a deferred unmap takes `BUILDING.write()`
+        // before it samples `pending_token()`, so it captures a token at or
+        // after this job's, and cannot free the title's pages while the
+        // worker's copy is still to read them.
+        let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        enqueue_submit(SubmitJob::Refresh { seq: 0, frame });
+        return;
+    }
     let started = std::time::Instant::now();
+    let (uploads, staging) = collect_uploads(frame, full);
+    UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if uploads.is_empty() {
+        return;
+    }
+    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+}
+
+/// The uploads frame `frame`'s viewed textures need, detiled into a stream of
+/// their own, and the staging memory to keep until the GPU has run it: the
+/// whole refresh when `full`, else what a mid-frame `sync_heaps` queued since.
+/// Runs on the render thread, or on the submit worker under
+/// `VICTORY_METAL_ASYNC_UPLOAD=1`, so nothing here may assume either: it
+/// takes only the locks it took before, which is the point of `UPLOAD_LOCK`.
+fn collect_uploads(frame: u64, full: bool) -> (super::Stream, Vec<super::texture::Staging>) {
     let mut uploads = super::Stream::default();
     let mut staging = if full {
         super::texture::refresh_viewed(frame, &mut uploads)
@@ -765,11 +921,7 @@ fn upload_viewed() {
         // check left.
         staging.extend(super::texture::verify::run(frame, &mut uploads));
     }
-    UPLOAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    if uploads.is_empty() {
-        return;
-    }
-    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+    (uploads, staging)
 }
 
 /// A queue's `Signal`: behind what the queue holds, else once what was
@@ -777,6 +929,7 @@ fn upload_viewed() {
 pub(crate) fn signal(queue: This, fence: This, value: u64) {
     workers();
     complete();
+    crate::fence::note_submitted(fence, value);
     let mut s = state();
     if s.held.holds_work(queue as usize) {
         crate::fence::keep(fence);
@@ -875,6 +1028,7 @@ fn workers() {
         if n_enc > 1 {
             for wid in 0..n_enc {
                 let _ = std::thread::Builder::new().name(format!("victory metal enc {wid}")).spawn(|| {
+                    victory_core::thread_qos::mark(victory_core::thread_qos::Role::Frame);
                     let Some(m) = super::metal() else { return };
                     loop {
                         let job = {
@@ -912,6 +1066,7 @@ fn workers() {
             }
         }
         let _ = std::thread::Builder::new().name("victory metal submit".into()).spawn(move || {
+            victory_core::thread_qos::mark(victory_core::thread_qos::Role::Frame);
             let Some(m) = super::metal() else { return };
             let parallel = n_enc > 1;
             let max_merged_words: usize = if parallel { 6_000 } else { 56_000 };
@@ -960,7 +1115,16 @@ fn workers() {
                     if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed } = job
                         && !words.is_empty()
                     {
-                        while matches!(
+                        // `VICTORY_METAL_EARLY_COMMIT=1`: stop merging into a
+                        // buffer that already holds its encoded segments or its
+                        // encode time, or the small chunks `submit_batch` cut
+                        // are made large again here, in front of the commit.
+                        let early = crate::metal_early::cut();
+                        let mut full = early.is_some_and(|early| {
+                            early.full(owed.segments.len(), crate::metal_early::estimate_us(words.len(), 0))
+                        });
+                        while !full
+                            && matches!(
                             q.front(),
                             Some(SubmitJob::Batch { words: next, .. })
                                 if !next.is_empty() && words.len() + next.len() <= max_merged_words
@@ -980,7 +1144,17 @@ fn workers() {
                             owed.segments.extend(next_owed.segments);
                             owed.pins.extend_from(next_owed.pins);
                             owed.staging.extend(next_owed.staging);
+                            full = early.is_some_and(|early| {
+                                early.full(owed.segments.len(), crate::metal_early::estimate_us(words.len(), 0))
+                            });
                         }
+                    }
+                    // Nothing is queued behind it, so it becomes a command
+                    // buffer of its own (`VICTORY_METAL_WAIT_STATS`).
+                    if q.is_empty()
+                        && matches!(job, SubmitJob::Batch { ref words, .. } if !words.is_empty())
+                    {
+                        crate::waitstats::note_empty_queue_submit();
                     }
                     job
                 };
@@ -1031,7 +1205,11 @@ fn workers() {
                         }
                         let enc_t0 = std::time::Instant::now();
                         let res = m.submit_words(&words);
-                        ENCODE_NS.fetch_add(enc_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        let encoded_ns = enc_t0.elapsed().as_nanos() as u64;
+                        ENCODE_NS.fetch_add(encoded_ns, Ordering::Relaxed);
+                        // The rate `VICTORY_METAL_EARLY_COMMIT` estimates the
+                        // next buffer's encode time with.
+                        crate::metal_early::note_encoded(words.len(), encoded_ns);
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {
@@ -1053,6 +1231,10 @@ fn workers() {
                                 None
                             }
                         };
+                        if serial.is_some() {
+                            BUFFERS.fetch_add(1, Ordering::Relaxed);
+                            BUFFER_SEGMENTS.fetch_add(owed.segments.len() as u64, Ordering::Relaxed);
+                        }
                         let mut owed = owed;
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
@@ -1085,6 +1267,9 @@ fn workers() {
                         let enc_t0 = std::time::Instant::now();
                         let res = m.submit(&mut stream);
                         ENCODE_NS.fetch_add(enc_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        if res.is_ok() {
+                            BUFFERS.fetch_add(1, Ordering::Relaxed);
+                        }
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             match res {
@@ -1095,6 +1280,43 @@ fn workers() {
                                     serial
                                 }
                                 Err(_) => c.last,
+                            }
+                        };
+                        record_committed_token(seq, s);
+                    }
+                    SubmitJob::Refresh { seq, frame } => {
+                        // `VICTORY_METAL_ASYNC_UPLOAD=1`: the frame's detile,
+                        // run and committed here so that nothing enqueued
+                        // behind this job -- the frame's batches above all --
+                        // can reach the GPU before the copies its draws read
+                        // (`crate::metal_async_upload`).
+                        let job_t0 = std::time::Instant::now();
+                        let (mut stream, staging) = {
+                            let _guard = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                            collect_uploads(frame, true)
+                        };
+                        UPLOAD_JOB_NS.fetch_add(job_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        let enc_t0 = std::time::Instant::now();
+                        let res = if stream.is_empty() {
+                            None
+                        } else {
+                            Some(m.submit(&mut stream))
+                        };
+                        ENCODE_NS.fetch_add(enc_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        let s = {
+                            let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+                            match res {
+                                Some(Ok(serial)) => {
+                                    BUFFERS.fetch_add(1, Ordering::Relaxed);
+                                    c.last = c.last.max(serial);
+                                    owe(&mut c.owed, serial, Owed { staging, ..Default::default() });
+                                    OWING.notify_one();
+                                    serial
+                                }
+                                // Nothing to upload, or a stream that did not
+                                // decode: this job's token is the frame's
+                                // last commit, as an empty batch's is.
+                                _ => c.last,
                             }
                         };
                         record_committed_token(seq, s);
@@ -1156,6 +1378,7 @@ fn workers() {
             }
         });
         let _ = std::thread::Builder::new().name("victory metal completion".into()).spawn(|| {
+            victory_core::thread_qos::mark(victory_core::thread_qos::Role::Frame);
             let Some(m) = super::metal() else { return };
             loop {
                 let next = {

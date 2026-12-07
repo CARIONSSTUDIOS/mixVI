@@ -121,6 +121,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 // while `VICTORY_RENDER_SIZE_LOG` is off).
                 #[cfg(windows)]
                 crate::render_size::note_program(stage, &full.to_hex()[..16], bytes);
+                // mac: the program the container names, so a run's GPU time
+                // can be reported per program (`crate::pass_stats`; nothing
+                // while `VICTORY_GPU_PASS_STATS` is off).
+                #[cfg(windows)]
+                crate::pass_stats::note_container(&full.to_hex()[..16], bytes);
                 Arc::new(Shader::with_hash(stage, bytes, full))
             })
             .clone()
@@ -1042,6 +1047,17 @@ pub(crate) fn shaders_of(this: This) -> String {
         return "no pipeline".into();
     }
     format!("{:?}", pipeline(this).shaders)
+}
+
+/// mac: what `this` is known by across runs (its shader containers and
+/// graphics state), for a dropped draw's line to name - the same key
+/// `VICTORY_PIPELINE_LOG` writes and `VICTORY_SKIP_PIPELINES` names.
+#[cfg(windows)]
+pub(crate) fn key_of(this: This) -> String {
+    if this.is_null() {
+        return "no pipeline".into();
+    }
+    pipeline(this).host.key.clone()
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped

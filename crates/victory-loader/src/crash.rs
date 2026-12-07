@@ -871,6 +871,19 @@ pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     unsafe { report("unhandled exception", info, true) };
 }
 
+/// The bytes of the instruction at `at`: as many as the longest x86
+/// instruction (15), but none past the end of `at`'s page, which the next
+/// one is not.
+///
+/// # Safety
+/// `at`'s page is readable.
+unsafe fn instruction(at: usize) -> &'static [u8] {
+    let n = (0x1000 - (at & 0xfff)).min(15);
+    // SAFETY: `n` bytes from `at` stay inside its page, which the caller
+    // says is readable.
+    unsafe { std::slice::from_raw_parts(at as *const u8, n) }
+}
+
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
 /// but none past the end of `at`'s page: the next page may not be mapped.
 /// For an instruction the CPU refused, they name it (`0f 01 fd` is
@@ -879,12 +892,25 @@ pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
 /// # Safety
 /// `at`'s page is readable.
 unsafe fn instruction_bytes(at: usize) -> String {
-    let n = (0x1000 - (at & 0xfff)).min(15);
-    // SAFETY: `n` bytes from `at` stay inside its page, which the caller
-    // says is readable.
-    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, n) };
+    // SAFETY: forwarded from the caller.
+    let bytes = unsafe { instruction(at) };
     let hex: Vec<_> = bytes.iter().map(|b| format!("{b:02x}")).collect();
     hex.join(" ")
+}
+
+/// Whether `bytes` start MSVC's deliberate fail-fast, the store of a constant
+/// to address 0 (`mov dword ptr [0], imm32` in `c7 04 25 00 00 00 00`, and its
+/// byte and qword forms). Compilers only write that where the source decided
+/// to crash, as the last line of a failed check, often right before an `int3`:
+/// a title that faults on it chose to, and the address says nothing about what
+/// went wrong. A store to 0 through a register (`c7 00 ..`) is a pointer that
+/// went bad, which is a different report.
+fn fail_fast(bytes: &[u8]) -> bool {
+    // 04 25 then a zero disp32 is `[0]`; the opcodes in front give the size.
+    const BYTE: [u8; 7] = [0xc6, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00];
+    const DWORD: [u8; 7] = [0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00];
+    const QWORD: [u8; 8] = [0x48, 0xc7, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00];
+    bytes.starts_with(&BYTE) || bytes.starts_with(&DWORD) || bytes.starts_with(&QWORD)
 }
 
 /// MSVC's code for a C++ `throw`, and its magic first parameter.
@@ -943,7 +969,16 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             1 => "write",
             _ => "execute",
         };
-        format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
+        // A write to 0 by a store of a constant is the image's own fail-fast;
+        // saying so saves the next reader from hunting a pointer bug there.
+        // SAFETY: the CPU fetched the instruction at `at`, so it is readable.
+        let chosen = p[0] == 1 && p[1] == 0 && fail_fast(unsafe { instruction(at) });
+        format!(
+            " ({kind} {:#x}: {}){}",
+            p[1],
+            memory_at(p[1]),
+            if chosen { ", the image chose to fail fast here" } else { "" }
+        )
     } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
         // SAFETY: a live MSVC throw.
         format!(" (C++ {} thrown)", unsafe { thrown(&p) })
@@ -1520,6 +1555,29 @@ mod tests {
         let code = memory_at(memory_at_names_what_an_access_hit as *const () as usize);
         let named = code.starts_with("read-execute, in victory_loader-");
         assert!(named, "{code}");
+    }
+
+    #[test]
+    fn fail_fast_is_a_store_of_a_constant_to_zero() {
+        // The image's two sites of the 2026-12-06 crashes: `mov dword
+        // ptr [0], 0x4d8bd421` and `mov dword ptr [0], 0`, then `int3`.
+        assert!(fail_fast(&[
+            0xc7, 0x04, 0x25, 0, 0, 0, 0, 0x21, 0xd4, 0x8b, 0x4d, 0xcc
+        ]));
+        assert!(fail_fast(&[0xc7, 0x04, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0xcc]));
+        // Its byte and qword forms.
+        assert!(fail_fast(&[0xc6, 0x04, 0x25, 0, 0, 0, 0, 1]));
+        assert!(fail_fast(&[
+            0x48, 0xc7, 0x04, 0x25, 0, 0, 0, 0, 0x78, 0x56, 0x34, 0x12
+        ]));
+        // Through a register, or into anything but 0: a pointer that went
+        // bad, which is the report to read closely.
+        assert!(!fail_fast(&[0xc7, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!fail_fast(&[0x89, 0x04, 0x25, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(!fail_fast(&[0xc7, 0x04, 0x25, 0x10, 0, 0, 0, 0, 0, 0, 0]));
+        // A page that cut the instruction short has not said anything yet.
+        assert!(!fail_fast(&[0xc7, 0x04, 0x25]));
+        assert!(!fail_fast(&[]));
     }
 
     /// On an Intel CPU, the real instructions go through the vectored

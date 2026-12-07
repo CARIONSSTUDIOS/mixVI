@@ -33,7 +33,7 @@ if [ "${VICTORY_MIXVI_PROFILE:-0}" = 1 ]; then
   d VICTORY_METAL_NAME_BUFFER_RANGES 1
   d VICTORY_METAL_NAME_BVH_ROOT_PAGES 1
   d VICTORY_METAL_BVH_ROOT_VIEWS 1
-  d VICTORY_METAL_FIGURE_TEXTURES 0
+  d VICTORY_METAL_FIGURE_TEXTURES 1
   d VICTORY_METAL_BAKE_SOURCES 0
   d VICTORY_METAL_KEEP_LINEAR_PARENTS 1
   d VICTORY_METAL_SCALED_MIP_COPIES 1
@@ -70,7 +70,21 @@ fi
 # MTLBinaryArchive even though the files are present.
 if [ "${VICTORY_GPU:-}" = metal ]; then
   d VICTORY_METAL_FPS_OVERLAY 1
-  d VICTORY_DOF_SKIP 1
+  d VICTORY_DOF_SKIP 0
+  # The build measured at 29.4-29.9 fps median on the opening route (M5 Pro,
+  # 24 GB, 2026-12-07; docs/reproduce-mixvi.md, "The 29 fps defaults").
+  d VICTORY_LARP_MIPS_LINGER 1
+  d VICTORY_LARP_MIPS_IN_PLACE 1
+  d VICTORY_LARP_MIPS_CHAIN_CAP 0
+  d VICTORY_GPU_RO_SKIP 1
+  d VICTORY_SAMPLE_MASK 1
+  d VICTORY_THREAD_QOS 1
+  d VICTORY_METAL_KEEP_STALE 1
+  d VICTORY_METAL_UPLOAD_MB 32
+  d VICTORY_METAL_EARLY_COMMIT 1
+  d VICTORY_HAIR_FIX 1
+  d VICTORY_METAL_STANDIN_FIX 1
+  d VICTORY_METAL_ASYNC_UPLOAD 1
   d VICTORY_METAL_WAVE32_MASK_JOINS 1
   d VICTORY_METAL_ORDER_COMPLETION 1
   d VICTORY_METAL_SUBMIT_RECHECK 1
@@ -94,6 +108,14 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
     fi
     windows_dll="$(printf '%s' "$metal_dll" | sed 's,/,\\,g')"
     export VICTORY_METAL_DLL="Z:${windows_dll}"
+  fi
+  # VICTORY_THREAD_QOS asks for a class through this library; the switch
+  # reports itself and does nothing without it, so it is optional.
+  qos_dll="$metal_root/x86_64-windows/victory_thread.dll"
+  qos_so="$metal_root/x86_64-unix/victory_thread.so"
+  if [ -z "${VICTORY_THREAD_QOS_DLL:-}" ] && [ -f "$qos_dll" ] && [ -f "$qos_so" ]; then
+    windows_dll="$(printf '%s' "$qos_dll" | sed 's,/,\\,g')"
+    export VICTORY_THREAD_QOS_DLL="Z:${windows_dll}"
   fi
   export WINEDLLPATH="$metal_root${WINEDLLPATH:+:$WINEDLLPATH}"
   if [ -z "${VICTORY_MSC_LIB:-}" ]; then
@@ -160,8 +182,10 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
   # speculative copies to make room for sampled textures and smaller mips.
   mac_memory_bytes="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"
   if [ "$mac_memory_bytes" -lt 34359738368 ]; then
-    if [ "${VICTORY_METAL_LARGE_TEXTURE_CACHE:-0}" = 1 ] && [ "$mac_memory_bytes" -ge 21474836480 ]; then
-      d VICTORY_METAL_TEXTURE_CACHE_MB 5120
+    if [ "$mac_memory_bytes" -ge 21474836480 ]; then
+      # 24 GB: the cache the 29 fps build was measured with.
+      d VICTORY_METAL_TEXTURE_CACHE_MB 6144
+      d VICTORY_METAL_TEXTURE_LOW_KB 1024
       d VICTORY_METAL_TEXTURE_FULL_PCT 75
     else
       d VICTORY_METAL_TEXTURE_FULL_PCT 25
@@ -214,7 +238,7 @@ d VICTORY_METAL_BC_CASTS 1
 d VICTORY_NO_DEPTH_WRITE edc1cad8ffb79bc9
 d VICTORY_DSTORAGE_ORDER 1
 d VICTORY_AMBIENT_SKY 0.36,0.01,0.4
-d VICTORY_HEAP_SYNC_FAST 1;       d VICTORY_EXPOSURE_REALTIME 1
+d VICTORY_HEAP_SYNC_FAST 1;       d VICTORY_EXPOSURE_REALTIME 0
 d VICTORY_HALVES_LDS_ROUNDS 1;     d VICTORY_PLACED_AT_ONCE keep
 d VICTORY_INPUT_LATCH 1;           d VICTORY_INPUT_REFOCUS 1
 d VICTORY_INPUT_WATCH 1;           d VICTORY_STICK_DEADZONE 0.15

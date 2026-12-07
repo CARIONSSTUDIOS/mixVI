@@ -38,6 +38,7 @@ pub(crate) use bridge::{
     ViewArgs, blend_word,
 };
 pub(crate) use stream::{Handle, Stream};
+use crate::waitstats::GpuTotals;
 
 /// Whether `VICTORY_GPU=metal` asks for this backend (read once).
 pub(crate) fn on() -> bool {
@@ -78,20 +79,76 @@ static COMPLETED: AtomicU64 = AtomicU64::new(0);
 static ERRORS: AtomicU64 = AtomicU64::new(0);
 /// The GPU's time running command buffers, summed (ns; the library adds).
 static GPU_NS: AtomicU64 = AtomicU64::new(0);
+/// The GPU's idle time between one command buffer's end and the next one's
+/// start, summed, and how many gaps that is (ns; the library adds them only
+/// when `VICTORY_METAL_WAIT_STATS` asks, and hands 0 otherwise).
+static GPU_GAP_NS: AtomicU64 = AtomicU64::new(0);
+static GPU_GAPS: AtomicU64 = AtomicU64::new(0);
+/// Those gaps split where the commit happened: the time command buffers were
+/// committed after the previous one had drained, and how many; then the time
+/// from a commit to the GPU starting it while it was still busy, and how many
+/// (ns; the library adds them only when `VICTORY_METAL_WAIT_STATS` asks).
+static GPU_LATE_NS: AtomicU64 = AtomicU64::new(0);
+static GPU_LATES: AtomicU64 = AtomicU64::new(0);
+static GPU_BUSY_DELAY_NS: AtomicU64 = AtomicU64::new(0);
+static GPU_BUSY_DELAYS: AtomicU64 = AtomicU64::new(0);
+
+/// Once a frame, on the present thread: the GPU's idle time since the last
+/// call, and its split, go to the wait diagnostic (`crate::waitstats`).
+pub(crate) fn wait_stats_frame(frame: u64) {
+    static LAST: Mutex<GpuTotals> = Mutex::new(GpuTotals {
+        gap_ns: 0,
+        gaps: 0,
+        late_ns: 0,
+        late_count: 0,
+        busy_delay_ns: 0,
+        busy_count: 0,
+    });
+    let now = GpuTotals {
+        gap_ns: GPU_GAP_NS.load(Ordering::Relaxed),
+        gaps: GPU_GAPS.load(Ordering::Relaxed),
+        late_ns: GPU_LATE_NS.load(Ordering::Relaxed),
+        late_count: GPU_LATES.load(Ordering::Relaxed),
+        busy_delay_ns: GPU_BUSY_DELAY_NS.load(Ordering::Relaxed),
+        busy_count: GPU_BUSY_DELAYS.load(Ordering::Relaxed),
+    };
+    let since = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let since = now.since(*last);
+        *last = now;
+        since
+    };
+    crate::waitstats::frame(frame, since);
+}
 
 fn make() -> Result<Metal, String> {
     let bridge = Bridge::load()?;
+    // Where the library records each command buffer's GPU interval, for the
+    // union beside `gpu_ms` in the frame summary.
+    let (intervals, interval_count, interval_slots) = crate::gpu_span::pointers();
     let mut init = InitArgs {
         abi: bridge::ABI,
         ok: 0,
         completion: COMPLETED.as_ptr() as u64,
         errors: ERRORS.as_ptr() as u64,
         gpu_ns: GPU_NS.as_ptr() as u64,
+        gap_ns: if crate::waitstats::on() { GPU_GAP_NS.as_ptr() as u64 } else { 0 },
+        gaps: if crate::waitstats::on() { GPU_GAPS.as_ptr() as u64 } else { 0 },
+        late_ns: if crate::waitstats::on() { GPU_LATE_NS.as_ptr() as u64 } else { 0 },
+        late_count: if crate::waitstats::on() { GPU_LATES.as_ptr() as u64 } else { 0 },
+        busy_delay_ns: if crate::waitstats::on() { GPU_BUSY_DELAY_NS.as_ptr() as u64 } else { 0 },
+        busy_delay_count: if crate::waitstats::on() { GPU_BUSY_DELAYS.as_ptr() as u64 } else { 0 },
+        intervals,
+        interval_count,
+        interval_slots,
         max_buffer: 0,
         working_set: 0,
         unified: 0,
         max_samplers: 0,
         physical_memory: 0,
+        // mac: the library samples its encoders' GPU time, and this names the
+        // programs it goes to (`VICTORY_GPU_PASS_STATS`).
+        pass_stats: u64::from(crate::pass_stats::on()),
         name: [0; 64],
         err: [0; 128],
     };
@@ -840,8 +897,14 @@ impl Metal {
             let seconds = elapsed.as_secs_f64();
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            // The same time as the intervals under it: `gpu_ms` is a sum, so
+            // buffers that ran at once are in it twice (`crate::gpu_span`).
+            let span = crate::gpu_span::drain();
             let [upload_ns, complete_ns, sync_ns, pump_ns, encode_ns, reap_ns] = queue::phase_ns(true);
             let upload_ms = upload_ns as f64 / 1e6 / frames;
+            // The detile `VICTORY_METAL_ASYNC_UPLOAD=1` moved off the render
+            // thread: `upload_ms` above plus this is what it used to be.
+            let upload_job_ms = queue::upload_job_ns(true) as f64 / 1e6 / frames;
             p.queue_phase_ns = [0; 6];
             p.gpu_phase_ns = 0;
             let complete_ms = complete_ns as f64 / 1e6 / frames;
@@ -849,7 +912,15 @@ impl Metal {
             let pump_ms = pump_ns as f64 / 1e6 / frames;
             let encode_ms = encode_ns as f64 / 1e6 / frames;
             let reap_ms = reap_ns as f64 / 1e6 / frames;
-            let (bytes, wraps, ..) = memory::counts();
+            // Command buffers the submit worker committed, and the segments they
+            // encoded: the A/B row for `VICTORY_METAL_MERGE_BUFFERS`.
+            let (buffers, buffer_segments) = queue::buffer_counts(true);
+            let buffers_per_frame = buffers as f64 / frames;
+            let segments_per_buffer = buffer_segments as f64 / buffers.max(1) as f64;
+            // mac: what the wrap table refused and what it could not find,
+            // not only what it holds: the list drops a draw whose vertex or
+            // index buffer no wrap covers, and this is what it saw.
+            let (bytes, wraps, wraps_refused, past_wrap, no_wrap) = memory::counts();
             let (managed, taken, taken_mib, back_in) = budget::counts();
             let (textures_live, textures_unused, textures_out) = texture::cache_bytes();
             let textures_all = textures_live + textures_unused + textures_out;
@@ -860,7 +931,34 @@ impl Metal {
             let (alias_evicts, targets_idle_evicted) = texture::alias_stats();
             let (depth_twins, depth_twins_bytes) = texture::depth_twins();
             let tc = texcache::stats();
+            // What the frame's upload budget took, and what it turned away
+            // (`VICTORY_METAL_UPLOAD_MB`).
+            let (up_held, up_taken) = crate::metal_upload::take_counts();
             let targets_deferred_slots = crate::descriptor::metal::deferred_target_slots();
+            // mac: slots a draw found without a new picture - the one it kept
+            // (`VICTORY_METAL_KEEP_STALE`) or a 1x1 stand-in over zeros, and
+            // that count broken up by why the picture could not be made
+            // (`slots_stood_in_why`).
+            let (slots_kept_stale, slots_stood_in, slots_stood_in_why) =
+                crate::descriptor::metal::stale_stats();
+            // mac: of those, the stand-ins a draw actually named, and the ones
+            // its make did not repair - what is on screen, where
+            // `slots_stood_in` is mostly heap entries no draw reads.
+            let (slots_stood_in_sampled, slots_stood_in_sampled_stuck) =
+                crate::descriptor::metal::sampled_stand_in_stats();
+            // mac: and which programs named those stuck stand-ins, so a run
+            // says what the frame is missing and not only how much
+            // (`VICTORY_STANDIN_BY_PROGRAM`).
+            let stand_in_stuck_by_program = crate::standin_by_program::by_program_line(4);
+            // mac: and how many draws each program ran this window, so a run
+            // says whether a program draws at all (`VICTORY_DRAWS_BY_PROGRAM`).
+            let draws_by_program = crate::standin_by_program::draws_line(6);
+            // mac: of the makes that brought nothing, the ones whose record
+            // names a title texture at all (the only ones a retry can repair,
+            // `VICTORY_METAL_STANDIN_FIX`), and that retry's ask/landed/dropped
+            // counts.
+            let make_failed_why = crate::descriptor::metal::make_failed_stats();
+            let standin_retries = crate::descriptor::metal::standin_retry_stats();
             let set = self.residency();
             let (shadows, shadows_bytes, shadow_blocks_bytes) = crate::descriptor::metal::shadow_stats();
             let device_budget = budget::settings().map_or(0, |s| s.budget);
@@ -890,10 +988,17 @@ impl Metal {
                 fps = format_args!("{:.2}", frames / seconds),
                 frame_ms = format_args!("{:.1}", seconds * 1e3 / frames),
                 gpu_ms = format_args!("{gpu_ms:.1}"),
+                gpu_busy_ms = format_args!("{:.1}", span.busy_ns as f64 / 1e6 / frames),
+                gpu_busy_spans = span.spans,
+                gpu_longest_ms = format_args!("{:.2}", span.longest_ns as f64 / 1e6),
+                gpu_intervals_lost = span.lost,
                 upload_ms = format_args!("{upload_ms:.1}"),
+                upload_job_ms = format_args!("{upload_job_ms:.1}"),
                 sync_ms = format_args!("{sync_ms:.1}"),
                 pump_ms = format_args!("{pump_ms:.1}"),
                 encode_ms = format_args!("{encode_ms:.1}"),
+                buffers = format_args!("{buffers_per_frame:.1}"),
+                segs_per_buffer = format_args!("{segments_per_buffer:.0}"),
                 reap_ms = format_args!("{reap_ms:.1}"),
                 complete_ms = format_args!("{complete_ms:.1}"),
                 present_ms = format_args!("{:.2}", p.cpu_ns as f64 / 1e6 / frames),
@@ -939,6 +1044,8 @@ impl Metal {
                 tex_viewed_gpu = ?texture::viewedmips::gpu_counts(),
                 tex_viewed_lacking = ?texture::viewedmips::lacking(),
                 tex_slot_audit = ?crate::descriptor::metal::audit_textures(),
+                up_held,
+                up_taken_mib = up_taken >> 20,
                 texcache_hits = tc.hits,
                 texcache_misses = tc.misses,
                 texcache_writes = tc.writes,
@@ -958,6 +1065,13 @@ impl Metal {
                 targets_deduped,
                 targets_deferred,
                 targets_deferred_slots,
+                slots_kept_stale,
+                slots_stood_in,
+                slots_stood_in_why = ?slots_stood_in_why,
+                slots_stood_in_sampled,
+                slots_stood_in_sampled_stuck,
+                make_failed_why = ?make_failed_why,
+                standin_retries = ?standin_retries,
                 targets_forgotten,
                 device_mib = set.allocated >> 20,
                 device_budget_mib = device_budget >> 20,
@@ -991,6 +1105,38 @@ impl Metal {
                 completed = self.completed(),
                 "metal frame summary"
             );
+            // from Hydra 68ab1499: what `VICTORY_GPU_RO_SKIP` left out of the
+            // shader write declarations and what `VICTORY_GPU_RO_CHECK` saw.
+            match crate::gpu_ro::report(frames).as_str() {
+                "" => {}
+                gpu_ro => tracing::info!("metal frame summary gpu-ro{gpu_ro}"),
+            }
+            // mac: the draws and dispatches the list dropped and why, and the
+            // title memory the GPU could not be given (`crate::dropstat`).
+            match crate::dropstat::report(frames, (wraps_refused, past_wrap, no_wrap)).as_str() {
+                "" => {}
+                drops => tracing::info!("metal frame summary{drops}"),
+            }
+            // mac: which shader programs the window's GPU time went to
+            // (`VICTORY_GPU_PASS_STATS`); one pull of the library's samples.
+            if crate::pass_stats::on() {
+                self.report_pass_stats(frames);
+            }
+            // mac: the programs the window's `slots_stood_in_sampled_stuck`
+            // is made of (`VICTORY_STANDIN_BY_PROGRAM`): a draw named a slot
+            // holding a stand-in and its own make did not repair it, so this
+            // is the content the frame is missing, by program.
+            if crate::standin_by_program::on() {
+                tracing::info!(
+                    frame,
+                    programs = ?stand_in_stuck_by_program,
+                    "metal stand-in stuck by program"
+                );
+            }
+            // mac: what the window drew, by program (`VICTORY_DRAWS_BY_PROGRAM`).
+            if crate::standin_by_program::draws_on() {
+                tracing::info!(frame, programs = ?draws_by_program, "metal draws by program");
+            }
             p.report_gaps(frame);
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
             p.hud_frames = 0;
@@ -998,6 +1144,40 @@ impl Metal {
             p.hud_phase_ns = [0; 6];
             p.hud_cpu_ns = 0;
         }
+    }
+
+    /// Pulls the window's GPU time per pipeline handle from the library and
+    /// prints the programs it went to (`VICTORY_GPU_PASS_STATS`).
+    fn report_pass_stats(&self, frames: f64) {
+        let mut words = vec![0u64; 3 * crate::pass_stats::SLOTS];
+        let mut a = bridge::PassStatsArgs {
+            buffer: words.as_mut_ptr() as u64,
+            capacity: crate::pass_stats::SLOTS as u64,
+            count: 0,
+            lost: 0,
+            unattributed: 0,
+            ns_per_tick: 0,
+            ok: 0,
+            err: [0; 128],
+        };
+        // SAFETY: the entry's struct, and the words it packs the triples into.
+        unsafe { self.bridge.call(Call::PassStats, &mut a) };
+        if a.ok == 0 {
+            static WARNED: OnceLock<()> = OnceLock::new();
+            if WARNED.set(()).is_ok() {
+                tracing::warn!(
+                    error = bridge::text(&a.err),
+                    "VICTORY_GPU_PASS_STATS: the library has no encoder samples"
+                );
+            }
+            return;
+        }
+        let count = (a.count as usize).min(crate::pass_stats::SLOTS);
+        let mut samples: Vec<[u64; 3]> = Vec::with_capacity(count);
+        for triple in words[..3 * count].chunks(3) {
+            samples.push([triple[0], triple[1], triple[2]]);
+        }
+        crate::pass_stats::report(&samples, frames, f64::from_bits(a.ns_per_tick), a.lost, a.unattributed);
     }
 
     /// Puts a Metal layer on the title's window, or on a window of ours

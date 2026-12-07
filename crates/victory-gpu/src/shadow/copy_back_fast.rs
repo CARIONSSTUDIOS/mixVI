@@ -95,6 +95,10 @@ impl Shadow {
                     if let Some(old) = old
                         && crate::host::read_into((start + at) as *const u8, title)
                     {
+                        // from Hydra 68ab1499 (`VICTORY_GPU_RO_CHECK`): a piece
+                        // that changed inside title memory the GPU is said only
+                        // to read.
+                        crate::gpu_ro::check_changed(start + at, n);
                         piece_writes.clear();
                         if merge_spans(title, host, old, start + at, COALESCE_GAP, &mut piece_writes)
                         {
@@ -275,6 +279,7 @@ impl Shadow {
         let n = item.to - item.from;
         // SAFETY: `item.from..item.to` is inside this shadow and disjoint across workers.
         let host = unsafe { std::slice::from_raw_parts_mut(self.data.add(item.from - start), n) };
+        let found = writes.len();
         match item.saved.as_deref().or(late_saved) {
             None => {
                 diff_spans(host, title, item.from, COALESCE_GAP, writes);
@@ -283,6 +288,11 @@ impl Shadow {
                 let before = &before[item.from - item.page..item.to - item.page];
                 merge_spans(title, host, before, item.from, COALESCE_GAP, writes);
             }
+        }
+        // from Hydra 68ab1499 (`VICTORY_GPU_RO_CHECK`): a span that changed
+        // inside title memory the GPU is said only to read.
+        for &(from, to) in &writes[found..] {
+            crate::gpu_ro::check_changed(from, to - from);
         }
         if has_widened {
             self.refresh_widened(item.from, item.to);

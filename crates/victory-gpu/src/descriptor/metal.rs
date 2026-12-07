@@ -276,12 +276,24 @@ struct SlotMeta {
     /// stand-in and is marked for the next draw that samples it to make the
     /// copy (`VICTORY_METAL_TEXTURE_CULL`).
     deferred: bool,
+    /// Why the slot is left on a stand-in, as a [`StandIn`] (`None`: it is
+    /// not), so the frame line can say which reason dominates.
+    stand_in: Option<StandIn>,
     /// Non-zero when this slot views an uncreated GPU target at `memory` that
     /// should wake when that target is created.
     deferred_target_memory: usize,
+    /// The console memory this slot's view names, whatever made it deferred
+    /// (`0` when the view names none): what [`keeps_last_picture`] compares a
+    /// kept picture against under `VICTORY_GHOST_FIX`.
+    deferred_memory: usize,
     /// True when this slot should stay skipped by speculative scans
     /// (`DEFERRED_TARGET_KEY`: unwritten target SRVs and depth UAVs).
     skip_speculative_target: bool,
+    /// The title texture whose copy was asked for and brought nothing for want
+    /// of its memory, to be asked for again at a bounded rate
+    /// (`crate::standin_retry`, `VICTORY_METAL_STANDIN_FIX`); 0 when this slot
+    /// is not one.
+    retry_resource: usize,
 }
 
 /// A title heap's Metal twin.
@@ -315,6 +327,10 @@ pub(crate) struct MetalHeap {
     /// The frame a heap-direct draw last made every deferred slot
     /// ([`MetalHeap::make_all_deferred`]).
     made_all: AtomicU64,
+    /// The frame this heap last asked for its failed makes again
+    /// ([`MetalHeap::retry_stand_ins`]); a heap-direct draw is recorded more
+    /// than once a frame, and the asks are once a frame.
+    retried: AtomicU64,
     /// Wrapping scan cursor for [`MetalHeap::make_all_deferred`] so stopping
     /// when speculative room runs out resumes past the already-visited prefix
     /// rather than starving higher heap slots.
@@ -328,6 +344,10 @@ pub(crate) struct MetalHeap {
     /// wraps arrive, and the wrap epoch when we last checked them.
     forgotten: Mutex<Vec<u32>>,
     forgotten_epoch: AtomicU64,
+    /// Slots whose copy was asked for and brought nothing for want of the
+    /// title texture's memory, asked again a bounded number a frame
+    /// (`crate::standin_retry`, `VICTORY_METAL_STANDIN_FIX`).
+    retry: Mutex<crate::standin_retry::Pending>,
     /// Demoted textures that the speculative scan should refill ahead of new guesses.
     demoted: Mutex<Vec<u32>>,
     /// A view heap's page table, view addresses and shared read-only view marks.
@@ -407,12 +427,14 @@ impl MetalHeap {
             deferred_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             scanned: AtomicU64::new(u64::MAX),
             made_all: AtomicU64::new(u64::MAX),
+            retried: AtomicU64::new(u64::MAX),
             deferred_cursor: AtomicU32::new(0),
             reg_start: AtomicU64::new(0),
             reg_end: AtomicU64::new(0),
             reg_epoch: AtomicU64::new(u64::MAX),
             forgotten: Mutex::new(Vec::new()),
             forgotten_epoch: AtomicU64::new(0),
+            retry: Mutex::new(crate::standin_retry::Pending::new(crate::standin_retry::MAX)),
             demoted: Mutex::new(Vec::new()),
             memory: None,
             strides: None,
@@ -671,6 +693,29 @@ impl MetalHeap {
     #[inline]
     pub(crate) fn deferred_at(&self, index: u32) -> bool {
         index < self.count && self.keys[index as usize].load(Ordering::Acquire) == FORGOTTEN_KEY
+    }
+
+    /// Whether slot `index` holds a stand-in rather than a picture: it shows
+    /// the null view its record falls back to (a texture slot with no copy),
+    /// or it is marked to be made again ([`StandIn`], which a slot whose make
+    /// failed is not). What a draw that reads it shows is missing content,
+    /// whatever put the stand-in there.
+    #[inline]
+    pub(crate) fn stands_in(&self, index: u32) -> bool {
+        if index >= self.count {
+            return false;
+        }
+        let idx = index as usize;
+        if self.keys[idx].load(Ordering::Acquire) == FORGOTTEN_KEY {
+            return true;
+        }
+        let null = self.slot_nulls[idx].load(Ordering::Relaxed);
+        // A buffer view's slot keeps no null (0), so only texture slots can
+        // stand in this way.
+        null != 0 && {
+            // SAFETY: inside our entries.
+            unsafe { self.entries.add(idx).read() }.view == null
+        }
     }
 
     /// Maximum deferred texture slots resolved per frame during speculative
@@ -1410,11 +1455,57 @@ impl MetalHeap {
             Some(v) => entry(v, self.sampler, &mut meta, create),
             None => unwritten(self.sampler),
         };
-        let new_tex = meta.texture;
+        let null_view = meta.null_view;
+        // mac: a texture slot whose new picture is not made yet keeps the one it
+        // showed (`VICTORY_METAL_KEEP_STALE`), as a replaced larp handle's
+        // slots do, instead of a 1x1 stand-in over zeros. The picture is wrong
+        // in place where black was not right either, and the slot is still
+        // marked FORGOTTEN, so the next draw that samples it makes the copy.
+        // A writable view, a depth slot and a texback slot keep the stand-in:
+        // a write into a picture the title no longer owns, or into a copy the
+        // cache holds, is worse than zeros.
+        let writable = matches!(
+            view.as_deref(),
+            Some(super::View::Unordered(..)) | Some(super::View::Placed(true, ..))
+        );
+        let keeps = meta.deferred && !writable && keep_stale() && {
+            let bit = 1u64 << (idx_u & 63);
+            // SAFETY: inside our entries.
+            let prev = unsafe { self.entries.add(idx_u).read() };
+            let prev_null = self.slot_nulls[idx_u].load(Ordering::Relaxed);
+            // `VICTORY_GHOST_FIX`: the picture this slot shows is another
+            // texture's when the slot has been rebound to a memory of its own.
+            let foreign = crate::keep_stale::foreign(
+                ghost_fix(),
+                meta.deferred_memory,
+                stripe.get(&index).map(|t| t.memory),
+            );
+            self.depth_bits[idx_u >> 6].load(Ordering::Relaxed) & bit == 0
+                && self.texback_bits[idx_u >> 6].load(Ordering::Relaxed) & bit == 0
+                && crate::keep_stale::keeps_last_picture(
+                    had_tex,
+                    prev.view != 0 && prev.view != prev_null,
+                    prev_null,
+                    null_view,
+                    foreign,
+                )
+        };
+        let (entry, new_tex) = if keeps {
+            KEPT_STALE.fetch_add(1, Ordering::Relaxed);
+            // The entry keeps the old picture's view, and its texture stays in
+            // the slot's own map (`same_tex` below), so nothing is taken out.
+            // SAFETY: inside our entries.
+            let kept = unsafe { self.entries.add(idx_u).read() };
+            (kept, stripe.get(&index).cloned())
+        } else {
+            if let Some(why) = meta.stand_in {
+                stood_in(why);
+            }
+            (entry, meta.texture)
+        };
         let new_depth = meta.depth;
         let new_texback = meta.texback;
         let wrap_id = meta.wrap_id;
-        let null_view = meta.null_view;
         static BUFFER_METADATA_ONCE: OnceLock<bool> = OnceLock::new();
         let combined = if self.memory.is_some()
             && self.strides.is_some()
@@ -1542,7 +1633,88 @@ impl MetalHeap {
             old_tex,
             old_depth,
         ));
+        // The copy this slot asked for brought nothing for want of the title
+        // texture's memory: it keeps its stand-in under its own key (nothing
+        // re-mirrors it) and is asked again at a bounded rate
+        // (`VICTORY_METAL_STANDIN_FIX`, [`Self::retry_stand_ins`]).
+        if meta.retry_resource != 0
+            && !self.retry.lock().unwrap_or_else(|e| e.into_inner()).note(index, meta.retry_resource)
+        {
+            note_retry_dropped();
+        }
         (drop_item, wrap_noted)
+    }
+
+    /// Asks again, once a frame, for a bounded number of the slots whose copy
+    /// brought nothing for want of the title texture's memory
+    /// (`VICTORY_METAL_STANDIN_FIX`, [`crate::standin_retry`]): at most
+    /// `per_frame` slots a frame, one per resource, no resource more often than
+    /// every `frames` frames. A slot whose ask brings its picture stops being
+    /// asked; one that brings nothing is held again.
+    pub(crate) fn retry_stand_ins(&self, frame: u64, start: u64, step: u64) {
+        if self.retried.swap(frame, Ordering::AcqRel) == frame {
+            return;
+        }
+        let frames = crate::standin_retry::frames();
+        let batch = {
+            let mut retry = self.retry.lock().unwrap_or_else(|e| e.into_inner());
+            if retry.is_empty() {
+                return;
+            }
+            retry.take(frame, frames, crate::standin_retry::per_frame())
+        };
+        if batch.is_empty() {
+            return;
+        }
+        // A refusal still holds new copies off, and an ask needs room in the
+        // cache: the asks would only repeat themselves
+        // (`VICTORY_METAL_TEXTURE_CACHE_MB`). Both leave the batch held.
+        if crate::metal::texture::waiting_after_refusal() || !crate::metal::texture::speculative_room() {
+            let mut retry = self.retry.lock().unwrap_or_else(|e| e.into_inner());
+            for &(index, resource) in &batch {
+                retry.keep(index, resource);
+            }
+            return;
+        }
+        let mut slots: Vec<(u32, u64)> = Vec::with_capacity(batch.len());
+        for &(index, _) in &batch {
+            let at = start + u64::from(index) * step;
+            if crate::host::source_region(at as usize).1 {
+                slots.push((index, at));
+            }
+        }
+        if !slots.is_empty() {
+            // Ascending, so slots of one stripe share one lock and one pass
+            // (`sync_changed_serial`).
+            slots.sort_unstable_by_key(|&(index, _)| index);
+            RETRIES_ASKED.fetch_add(slots.len() as u64, Ordering::Relaxed);
+            crate::metal::texture::speculative(|| self.sync_changed(&slots, true));
+        }
+        let mut landed = 0u64;
+        let mut unrepaired = 0u64;
+        let asked: std::collections::HashSet<u32> = slots.iter().map(|&(index, _)| index).collect();
+        {
+            let mut retry = self.retry.lock().unwrap_or_else(|e| e.into_inner());
+            for &(index, resource) in &batch {
+                if self.stands_in(index) {
+                    // Asked again and still standing in: held, `frames` out.
+                    retry.keep(index, resource);
+                    if asked.contains(&index) {
+                        unrepaired += 1;
+                    }
+                } else if asked.contains(&index) {
+                    // The ask brought its picture: it is not asked again.
+                    retry.done(index);
+                    landed += 1;
+                } else {
+                    // Its page is not mapped, so it was not asked: held, or it
+                    // would be dropped for good.
+                    retry.keep(index, resource);
+                }
+            }
+        }
+        RETRIES_LANDED.fetch_add(landed, Ordering::Relaxed);
+        RETRIES_UNREPAIRED.fetch_add(unrepaired, Ordering::Relaxed);
     }
 
     /// Makes slot `index`'s entry from the title's record at `handle`.
@@ -1767,9 +1939,14 @@ impl MetalHeap {
     /// Marks every slot that names `t` to be made again from its record by
     /// the next `sync_forgotten`, and leaves its entry as it is: the slot
     /// keeps showing `t` until then, where [`MetalHeap::strip_texture`] puts
-    /// a stand-in. For a copy replaced in the texture cache by one of the
-    /// same key (`VICTORY_METAL_TEXTURE_VIEWED_MIPS=1`): the slot finds the
-    /// new copy and lets go of `t`.
+    /// a stand-in. Three callers, one per switch: a copy replaced in the
+    /// texture cache by one of the same key
+    /// (`VICTORY_METAL_TEXTURE_VIEWED_MIPS=1`), where the slot finds the new
+    /// copy; a handle's texture whose levels grew in place
+    /// (`VICTORY_LARP_MIPS_IN_PLACE=1`, `crate::metal::larp_textures`), the
+    /// same texture viewed from a finer level; and a handle's texture
+    /// replaced under `VICTORY_LARP_MIPS_LINGER=1`, which keeps the old
+    /// picture rather than a 1x1 stand-in.
     pub(crate) fn requeue_texture(&self, t: &Arc<crate::metal::texture::MetalTexture>) -> usize {
         let mut again = Vec::new();
         for stripe in self.slot_locks.iter() {
@@ -1943,19 +2120,6 @@ pub(crate) fn audit_textures() -> [u64; 5] {
     out
 }
 
-/// [`MetalHeap::requeue_texture`] on every live heap. Not while this thread
-/// holds a stripe (its caller runs between a sync and the uploads).
-pub(crate) fn requeue_texture(t: &Arc<crate::metal::texture::MetalTexture>) -> usize {
-    if STRIPES_HELD.with(|c| c.get()) != 0 {
-        return 0;
-    }
-    let heaps: Vec<Arc<MetalHeap>> = {
-        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        live.as_ref().map(|m| m.values().filter_map(std::sync::Weak::upgrade).collect()).unwrap_or_default()
-    };
-    heaps.iter().map(|h| h.requeue_texture(t)).sum()
-}
-
 thread_local! {
     /// How many `slot_locks` stripes this thread holds while it resolves
     /// entries (`texture_of` can replace a texture mid-write).
@@ -1963,6 +2127,8 @@ thread_local! {
 }
 /// Strips asked for while this thread held a stripe: done once it lets go.
 static PENDING_STRIPS: Mutex<Vec<(Arc<crate::metal::texture::MetalTexture>, bool)>> = Mutex::new(Vec::new());
+/// Re-queues asked for while this thread held a stripe, as [`PENDING_STRIPS`].
+static PENDING_REQUEUES: Mutex<Vec<Arc<crate::metal::texture::MetalTexture>>> = Mutex::new(Vec::new());
 
 /// Marks a stripe held by this thread. Stripping visits every stripe, so a
 /// strip asked for under a held stripe (`write_view_in_stripe` -> `entry` ->
@@ -1991,16 +2157,20 @@ impl Drop for StripeHeld {
             for (t, requeue) in pending {
                 strip_texture_requeue(&t, requeue);
             }
+            let requeues = std::mem::take(&mut *PENDING_REQUEUES.lock().unwrap_or_else(|e| e.into_inner()));
+            for t in requeues {
+                requeue_texture(&t);
+            }
         }
     }
 }
 
 /// Like [`strip_texture`], optionally re-queueing stripped slots so the next
 /// `sync_forgotten` immediately re-mirrors them onto a replacement texture.
-pub(crate) fn strip_texture_requeue(t: &Arc<crate::metal::texture::MetalTexture>, requeue: bool) {
+pub(crate) fn strip_texture_requeue(t: &Arc<crate::metal::texture::MetalTexture>, requeue: bool) -> usize {
     if STRIPES_HELD.with(|c| c.get()) != 0 {
         PENDING_STRIPS.lock().unwrap_or_else(|e| e.into_inner()).push((t.clone(), requeue));
-        return;
+        return 0;
     }
     let heaps: Vec<Arc<MetalHeap>> = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2018,6 +2188,33 @@ pub(crate) fn strip_texture_requeue(t: &Arc<crate::metal::texture::MetalTexture>
             "metal textures: a freed texture left its slots to be made again"
         );
     }
+    slots
+}
+
+/// [`MetalHeap::requeue_texture`] on every live heap, returning how many slots
+/// it marked: like [`strip_texture_requeue`] without emptying the slots, every
+/// slot that names `t` is marked to be made again, so the next `sync_forgotten`
+/// re-mirrors it while a draw in between keeps the picture it holds. Three
+/// callers, one per switch: a sampled copy replaced by one of the same key
+/// (`VICTORY_METAL_TEXTURE_VIEWED_MIPS=1`); a handle's texture whose levels
+/// arrive in place (`VICTORY_LARP_MIPS_IN_PLACE=1`), which takes the finer ones
+/// without its slots ever pointing at nothing; and a handle's texture replaced
+/// under `VICTORY_LARP_MIPS_LINGER=1`. Asked for while this thread holds a
+/// stripe, it is queued and runs when the last stripe is let go.
+pub(crate) fn requeue_texture(t: &Arc<crate::metal::texture::MetalTexture>) -> usize {
+    if STRIPES_HELD.with(|c| c.get()) != 0 {
+        PENDING_REQUEUES.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
+        return 0;
+    }
+    let heaps: Vec<Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.as_ref().map(|m| m.values().filter_map(std::sync::Weak::upgrade).collect()).unwrap_or_default()
+    };
+    let mut slots = 0usize;
+    for heap in &heaps {
+        slots += heap.requeue_texture(t);
+    }
+    slots
 }
 
 /// Sharded by wrap instance id: the `(twin, chunk)` 1,024-slot chunks that
@@ -2106,9 +2303,202 @@ pub(crate) fn forgotten() -> u64 {
     FORGOTTEN.load(Ordering::Relaxed)
 }
 
+/// Whether a slot whose new picture is not made yet keeps the one it showed
+/// (`VICTORY_METAL_KEEP_STALE=1`) instead of a 1x1 stand-in over zeros. A draw
+/// that samples the stand-in reads black, and a camera cut needs many textures
+/// at once: a handled texture's first level, or the one a cut's new wrap
+/// brings, arrives after the submissions that already sample the slot.
+pub(crate) fn keep_stale() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_KEEP_STALE"))
+}
+
+/// `VICTORY_GHOST_FIX=1` (off by default): narrows [`keep_stale`] to what its
+/// own purpose asks for — a slot may keep the picture it showed while its view
+/// is not made yet only if that picture is of the console memory the view
+/// names. See `crate::keep_stale`, where the rule and its tests live.
+pub(crate) use crate::keep_stale::ghost_fix;
+
+/// Slots left showing their last picture instead of a 1x1 stand-in
+/// ([`keep_stale`]), and slots left with the stand-in anyway: the picture they
+/// wanted was not made and they had none of their own to keep.
+static KEPT_STALE: AtomicU64 = AtomicU64::new(0);
+static STOOD_IN: AtomicU64 = AtomicU64::new(0);
+
+/// Why a slot was left on a 1x1 stand-in: what stopped its picture being
+/// made. Counted apart ([`STOOD_IN_WHY`]) so one run says which dominates;
+/// `slots_stood_in` alone could not tell a cache miss under
+/// `VICTORY_METAL_TEXTURE_CULL` from a view of a GPU target the title never
+/// created, and only the first of those is a picture that should be on screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StandIn {
+    /// A sync that does not make copies (`sync_ranges`, the round before a
+    /// submission) found no cached copy of the texture: only what a draw
+    /// samples is made (`VICTORY_METAL_TEXTURE_CULL`), and no draw has named
+    /// this slot yet.
+    NotCached = 1,
+    /// The copy was refused at the cache's cap, so it cannot be made now.
+    Refused = 2,
+    /// A view of a GPU target the title has not created: the slot waits for
+    /// the target and wakes when it is created (`wake_target_memory`).
+    TargetWaiting = 3,
+    /// A view of a depth target as unordered: DSV creation never wakes it, so
+    /// only an explicit root table makes it.
+    TargetDepth = 4,
+    /// The copy was asked for and still did not come (the title texture has no
+    /// memory yet), which leaves the slot on the stand-in under its own
+    /// record's key: nothing asks again until the title rewrites the slot, or
+    /// a bounded retry does where `VICTORY_METAL_STANDIN_FIX` is on
+    /// ([`MetalHeap::retry_stand_ins`], `crate::standin_retry`).
+    MakeFailed = 5,
+    /// The wrap instance the slot's view named went: its view is gone
+    /// ([`forget_uses`]) and nothing may read it.
+    WrapGone = 6,
+}
+
+/// Every [`StandIn`] and its name in the frame line, in count order
+/// (`STOOD_IN_WHY[reason - 1]`).
+pub(crate) const STAND_IN_NAMES: [&str; 6] = [
+    "not_cached",
+    "refused",
+    "target_waiting",
+    "target_depth",
+    "make_failed",
+    "wrap_gone",
+];
+
+/// Stand-ins since the last report, by [`StandIn`].
+static STOOD_IN_WHY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Slots a draw named in its root table while they held a stand-in
+/// ([`MetalHeap::stands_in`]), and how many of those still held one after the
+/// make the draw's own recording does (`sync_indices(.., create = true)`).
+/// `slots_stood_in` counts slot rebuilds, most of them in heaps no draw reads;
+/// these two count what is actually on screen: the first is what a frame
+/// samples as missing content, the second what it goes on sampling black.
+static SAMPLED_STAND_IN: AtomicU64 = AtomicU64::new(0);
+static SAMPLED_AFTER_MAKE: AtomicU64 = AtomicU64::new(0);
+
+/// A draw named a slot that held a stand-in ([`SAMPLED_STAND_IN`]).
+pub(crate) fn note_sampled_stand_in() {
+    SAMPLED_STAND_IN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A draw named a slot that held a stand-in and still does after its make
+/// ([`SAMPLED_AFTER_MAKE`]).
+pub(crate) fn note_sampled_after_make() {
+    SAMPLED_AFTER_MAKE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `(slots_stood_in_sampled, slots_stood_in_sampled_stuck)` since the last
+/// call: stand-ins a draw in the window actually named, and those the make it
+/// caused did not repair.
+pub(crate) fn sampled_stand_in_stats() -> (u64, u64) {
+    (
+        SAMPLED_STAND_IN.swap(0, Ordering::Relaxed),
+        SAMPLED_AFTER_MAKE.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// Makes that brought nothing, split by whether the view names a title texture
+/// at all: one with no texture behind it (a null record) can never have a copy
+/// made, so asking again is only worth doing for the other kind.
+static MAKE_FAILED_NO_TEXTURE: AtomicU64 = AtomicU64::new(0);
+static MAKE_FAILED_WITH_TEXTURE: AtomicU64 = AtomicU64::new(0);
+/// Retries `VICTORY_METAL_STANDIN_FIX` asked for: the slots asked again, the
+/// ones whose ask brought their picture, the ones asked and still standing in,
+/// and the ones a heap had no room to remember.
+static RETRIES_ASKED: AtomicU64 = AtomicU64::new(0);
+static RETRIES_LANDED: AtomicU64 = AtomicU64::new(0);
+static RETRIES_UNREPAIRED: AtomicU64 = AtomicU64::new(0);
+static RETRIES_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a make that brought nothing, with the reason that decides whether a
+/// retry can ever repair it ([`crate::mac_switches::retry_failed_make`]).
+fn note_make_failed(with_texture: bool) {
+    if with_texture {
+        MAKE_FAILED_WITH_TEXTURE.fetch_add(1, Ordering::Relaxed);
+    } else {
+        MAKE_FAILED_NO_TEXTURE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `(make_failed_no_texture, make_failed_with_texture)` since the last call.
+pub(crate) fn make_failed_stats() -> (u64, u64) {
+    (
+        MAKE_FAILED_NO_TEXTURE.swap(0, Ordering::Relaxed),
+        MAKE_FAILED_WITH_TEXTURE.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// Counts nothing here: a heap at its cap of remembered slots leaves this one
+/// on its stand-in (`crate::standin_retry::Pending::note`).
+fn note_retry_dropped() {
+    RETRIES_DROPPED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `(asked, landed, unrepaired, dropped)` since the last call: the slots a
+/// bounded retry asked again for, how many of those got their picture, how
+/// many were asked and are still standing in (a memory that has not arrived
+/// yet, or never will), and how many a heap had no room to remember
+/// (`VICTORY_METAL_STANDIN_FIX`).
+pub(crate) fn standin_retry_stats() -> (u64, u64, u64, u64) {
+    (
+        RETRIES_ASKED.swap(0, Ordering::Relaxed),
+        RETRIES_LANDED.swap(0, Ordering::Relaxed),
+        RETRIES_UNREPAIRED.swap(0, Ordering::Relaxed),
+        RETRIES_DROPPED.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// Counts one slot left on a stand-in, with its reason.
+fn stood_in(why: StandIn) {
+    STOOD_IN.fetch_add(1, Ordering::Relaxed);
+    STOOD_IN_WHY[why as usize - 1].fetch_add(1, Ordering::Relaxed);
+}
+
+/// `slots_stood_in` broken up by reason, for the frame line: the reasons seen
+/// in the window and their counts (`not_cached=396000 target_waiting=2551`),
+/// or `-` when none. Nothing is printed for a reason that did not happen.
+pub(crate) struct StoodInWhy([(&'static str, u64); 6]);
+
+impl std::fmt::Debug for StoodInWhy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut any = false;
+        for &(name, n) in &self.0 {
+            if n == 0 {
+                continue;
+            }
+            if any {
+                f.write_str(" ")?;
+            }
+            any = true;
+            write!(f, "{name}={n}")?;
+        }
+        if any { Ok(()) } else { f.write_str("-") }
+    }
+}
+
+/// Stand-in bookkeeping for the frame summary: `(kept_stale, stood_in)` since
+/// the last call, slots that a draw in the window found without a new picture,
+/// and that count broken up by why ([`StandIn`]).
+pub(crate) fn stale_stats() -> (u64, u64, StoodInWhy) {
+    let mut why = [("", 0u64); 6];
+    for (i, (name, count)) in why.iter_mut().enumerate() {
+        *name = STAND_IN_NAMES[i];
+        *count = STOOD_IN_WHY[i].swap(0, Ordering::Relaxed);
+    }
+    (
+        KEPT_STALE.swap(0, Ordering::Relaxed),
+        STOOD_IN.swap(0, Ordering::Relaxed),
+        StoodInWhy(why),
+    )
+}
+
 /// Wrap instance `wrap_id` is gone: every slot still made from it is null
 /// until made again (a typed view's texture buffer and the wrap's GPU
-/// addresses are gone).
+/// addresses are gone), but for the slots that showed a texture of their own,
+/// which keep that picture (`VICTORY_METAL_KEEP_STALE`).
 pub(crate) fn forget_uses(wrap_id: u64) {
     let Some(list) = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|u| u.remove(&wrap_id)) else {
         return;
@@ -2125,27 +2515,37 @@ pub(crate) fn forget_uses(wrap_id: u64) {
         let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
         let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.count as usize);
         let mut added = Vec::new();
+        let keep = keep_stale();
         let mut slot = first;
         while slot < last {
             let stripe_idx = (slot >> 8) & (SLOT_LOCKS - 1);
             let stripe_end = ((slot & !255) + 256).min(last);
             let _stripe = h.slot_locks[stripe_idx].lock().unwrap_or_else(|e| e.into_inner());
             for idx in slot..stripe_end {
-                if h.slot_wraps[idx].load(Ordering::Relaxed) & WRAP_MASK == wrap_id {
-                    if let Some(strides) = &h.strides {
-                        // SAFETY: inside `strides`; clear before `entries` so
-                        // `buffer_guard` never sees a live stride with a null entry.
-                        unsafe { (&*strides.at.cast::<AtomicU32>().add(idx)).store(0, Ordering::Release) };
-                    }
+                let word = h.slot_wraps[idx].load(Ordering::Relaxed);
+                if word & WRAP_MASK == wrap_id {
                     h.slot_wraps[idx].store(0, Ordering::Relaxed);
                     h.set_key(idx, FORGOTTEN_KEY);
-                    let null_view = h.slot_nulls[idx].load(Ordering::Relaxed);
-                    let view = if null_view != 0 { null_view } else { default_stand };
-                    // SAFETY: inside its entries.
-                    unsafe { write_entry(h.entries.add(idx), Entry { view, ..Entry::default() }) };
-                    if let Some((_, addresses, _)) = &h.memory {
-                        // SAFETY: the view addresses hold 16 bytes per slot.
-                        unsafe { addresses.at.cast::<[u32; 4]>().add(idx).write([0; 4]) };
+                    let keeps = keep
+                        && word & UAV_BIT == 0
+                        && (h.tex_bits[idx >> 6].load(Ordering::Relaxed) & (1u64 << (idx & 63))) != 0;
+                    if keeps {
+                        KEPT_STALE.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        if let Some(strides) = &h.strides {
+                            // SAFETY: inside `strides`; clear before `entries` so
+                            // `buffer_guard` never sees a live stride with a null entry.
+                            unsafe { (&*strides.at.cast::<AtomicU32>().add(idx)).store(0, Ordering::Release) };
+                        }
+                        stood_in(StandIn::WrapGone);
+                        let null_view = h.slot_nulls[idx].load(Ordering::Relaxed);
+                        let view = if null_view != 0 { null_view } else { default_stand };
+                        // SAFETY: inside its entries.
+                        unsafe { write_entry(h.entries.add(idx), Entry { view, ..Entry::default() }) };
+                        if let Some((_, addresses, _)) = &h.memory {
+                            // SAFETY: the view addresses hold 16 bytes per slot.
+                            unsafe { addresses.at.cast::<[u32; 4]>().add(idx).write([0; 4]) };
+                        }
                     }
                     added.push(idx as u32);
                 }
@@ -2387,14 +2787,22 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta, create: bool) -> Entry
             let unordered = matches!(view, View::Unordered(..));
             match crate::resource::buffer_bytes(*resource as This) {
                 Some((at, len)) => buffer_view(at as u64, len, desc.as_ref(), unordered, meta),
-                None => match texture_entry(*resource as This, desc.as_ref(), unordered, meta, create) {
-                    Some(e) => e,
-                    None => {
-                        meta.depth = None;
-                        meta.texback = None;
-                        null_view(desc.as_ref(), unordered)
+                None => {
+                    // What the slot takes if the view's wrap goes, and what a
+                    // picture it cannot get is compared against: a texture of
+                    // the type it declares, not the buffer stand-in
+                    // `forget_uses` falls back to on 0 (`VICTORY_METAL_KEEP_STALE`).
+                    let stand = null_view(desc.as_ref(), unordered);
+                    meta.null_view = stand.view;
+                    match texture_entry(*resource as This, desc.as_ref(), unordered, meta, create) {
+                        Some(e) => e,
+                        None => {
+                            meta.depth = None;
+                            meta.texback = None;
+                            stand
+                        }
                     }
-                },
+                }
             }
         }
         // Views of memory the title placed itself, as the D3D12 path makes
@@ -2601,6 +3009,9 @@ fn texture_entry(
     // (`VICTORY_METAL_TEXTURE_CULL`): the title prepares far more textures
     // while loading than a frame draws.
     let asked = desc.map(|d| d[0]).unwrap_or(0);
+    // `VICTORY_GHOST_FIX`: the memory this view names, recorded on every
+    // deferral so a kept picture can be told from another texture's.
+    let names = crate::resource::texture_memory(resource).map_or(0, |(m, _)| m as usize);
     // Defer uncreated GPU targets during non-creating heap syncs or speculative
     // scans (for SRVs and depth UAVs): unwritten targets read as zeros (same as
     // `null_view`) and depth UAVs only sync via explicit root descriptor tables.
@@ -2632,13 +3043,19 @@ fn texture_entry(
         match crate::metal::texture::cached_as(resource, asked) {
             Some(t) => t,
             None => {
-                // Depth UAVs never wake on DSV creation (otherwise creating a
-                // shadow map DSV would eagerly allocate an unused depth twin).
-                if !(unordered && is_depth) {
+                // A depth UAV never wakes on DSV creation (otherwise creating
+                // a shadow map DSV would eagerly allocate an unused depth
+                // twin), where any other view of a target wakes when it is
+                // created.
+                if unordered && is_depth {
+                    meta.stand_in = Some(StandIn::TargetDepth);
+                } else {
                     meta.deferred_target_memory = memory;
+                    meta.stand_in = Some(StandIn::TargetWaiting);
                 }
                 meta.skip_speculative_target = skip_spec;
                 meta.deferred = true;
+                meta.deferred_memory = names;
                 crate::metal::texture::note_target_deferred();
                 return None;
             }
@@ -2656,15 +3073,39 @@ fn texture_entry(
             // (`VICTORY_METAL_TEXTURE_CACHE_MB`).
             None if crate::metal::texture::take_refused() => {
                 meta.deferred = true;
+                meta.stand_in = Some(StandIn::Refused);
+                meta.deferred_memory = names;
                 return None;
             }
-            None => return None,
+            // The copy was asked for and brought nothing: the slot keeps its
+            // stand-in under its own record's key, so nothing asks again
+            // unless the title rewrites the slot. Where the title texture has
+            // no memory yet (still streaming) the copy may still arrive, so
+            // the slot is noted to be asked again at a bounded rate
+            // (`VICTORY_METAL_STANDIN_FIX`, crate::standin_retry), not marked
+            // to be made again: a mark re-mirrors the slot on every sync
+            // covering its page (54,909 rebuilds a frame in run iso4-a
+            // against 2,052, and the title's threads paid for it).
+            None => {
+                meta.stand_in = Some(StandIn::MakeFailed);
+                let has_memory = crate::resource::texture_memory(resource).is_some();
+                note_make_failed(has_memory);
+                if crate::mac_switches::retry_failed_make(
+                    crate::mac_switches::standin_fix(),
+                    has_memory,
+                ) {
+                    meta.retry_resource = resource as usize;
+                }
+                return None;
+            }
         }
     } else {
         match crate::metal::texture::cached_as(resource, asked) {
             Some(t) => t,
             None => {
                 meta.deferred = true;
+                meta.stand_in = Some(StandIn::NotCached);
+                meta.deferred_memory = names;
                 return None;
             }
         }
@@ -2732,17 +3173,18 @@ fn texture_entry(
         }
     }
     // Single-sample RGB9E5_FLOAT textures are backed by R32_UINT so aliased
-    // UAVs can write them without remaking; default/format-0 SRVs view as RGB9E5.
-    let rgb9e5_default = |res: This| -> bool {
-        !unordered
-            && t.format == format::mtl::R32_UINT
-            && crate::resource::texture_memory(res).is_some_and(|(_, rd)| crate::resource::pc_format(rd.format) == 67)
-    };
+    // UAVs can write them without remaking; default/format-0 SRVs view as
+    // RGB9E5, which is what decodes the shared exponent
+    // (`crate::metal::format::rgb9e5_storage`). What the copy was made from
+    // says so, not the record its handle names now: a handle re-pointed at
+    // another resource's memory would otherwise sample the packed bits as
+    // floats.
+    let rgb9e5_default = !unordered && crate::metal::format::rgb9e5_storage(t.format, t.console_format);
     let total_mips = t.title_mips();
     let Some(d) = desc else {
         crate::metal::texture::note_viewed_mip(&t, 0);
         crate::metal::texture::gputrace::ev(&t, "view", format_args!("default view, unordered={unordered}"));
-        let format = if rgb9e5_default(resource) { format::mtl::RGB9E5_FLOAT } else { t.format };
+        let format = if rgb9e5_default { format::mtl::RGB9E5_FLOAT } else { t.format };
         let swizzle = if unordered { 0 } else { srv_swizzle(format, 0x1688) };
         if format != t.format || swizzle != 0 {
             let slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
@@ -2830,7 +3272,7 @@ fn texture_entry(
     {
         format::mtl::X32_STENCIL8
     } else if dxgi == 0 {
-        if rgb9e5_default(resource) { format::mtl::RGB9E5_FLOAT } else { t.format }
+        if rgb9e5_default { format::mtl::RGB9E5_FLOAT } else { t.format }
     } else if format::has_depth(t.format) || format::has_stencil(t.format) || requested == format::mtl::INVALID {
         t.format
     } else {
@@ -2861,8 +3303,9 @@ fn texture_entry(
         };
         let clamp = f32::from_bits(raw);
         // `ResourceMinLODClamp` is in title mip space, whereas the Metal view's
-        // mip 0 corresponds to title mip `level.max(t.first_mip())`.
-        let view_base = level.max(t.first_mip());
+        // mip 0 corresponds to title mip `level.max(t.first_mip())` — or a
+        // handle's finest uploaded level where that is coarser.
+        let view_base = t.view_base(level);
         if clamp.is_finite() && clamp > 0.0 {
             (clamp - view_base as f32).max(0.0).to_bits()
         } else {
@@ -3373,6 +3816,41 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
     }
 }
 
+/// mac: `VICTORY_MIP_BIAS_LOG=1`, log only: what the title's samplers carry
+/// in their bias word, which Metal honours from macOS 26 and the bridge now
+/// passes (`sampler_args`). It says whether the title asks for a bias at all,
+/// so a run with and without it tells whether the plumbing can change the
+/// picture. Logged once for each of the first eight values and then at every
+/// thousandth non-zero sampler; nothing changes in what is drawn.
+fn note_bias(bits: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: OnceLock<bool> = OnceLock::new();
+    static SAMPLERS: AtomicU64 = AtomicU64::new(0);
+    static BIASED: AtomicU64 = AtomicU64::new(0);
+    static SEEN: OnceLock<Mutex<Vec<u32>>> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_MIP_BIAS_LOG").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    let total = SAMPLERS.fetch_add(1, Relaxed) + 1;
+    if bits == 0 {
+        return;
+    }
+    let biased = BIASED.fetch_add(1, Relaxed) + 1;
+    let seen = SEEN.get_or_init(|| Mutex::new(Vec::new()));
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.len() < 8 && !seen.contains(&bits) {
+        seen.push(bits);
+        tracing::info!(
+            bias = f32::from_bits(bits),
+            distinct = seen.len(),
+            "VICTORY_MIP_BIAS_LOG: a bias the title's samplers ask for (MipLODBias, now Metal's lodBias)"
+        );
+    }
+    if biased == 1 || biased % 1000 == 0 {
+        tracing::info!(biased, total, "VICTORY_MIP_BIAS_LOG: samplers with a non-zero bias");
+    }
+}
+
 /// Metal sampler states by D3D12 description, made once each.
 static SAMPLERS: RwLock<Option<Samplers>> = RwLock::new(None);
 
@@ -3380,6 +3858,7 @@ static SAMPLERS: RwLock<Option<Samplers>> = RwLock::new(None);
 /// address U V W, LOD bias, anisotropy, compare, border RGBA, LOD min and
 /// max): the Metal sampler's id, and its LOD bias in the metadata.
 fn sampler_entry(words: [u32; 13]) -> Entry {
+    note_bias(words[4]);
     if let Some(&(_, id)) = SAMPLERS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&words)) {
         return Entry { gpu: id, view: 0, metadata: u64::from(words[4]) };
     }
@@ -3471,6 +3950,10 @@ pub(crate) fn static_sampler_table(samplers: &[victory_shader::emit::root::RootS
     Some(gpu)
 }
 
+/// Metal's `lodBias` range: S4.6, as D3D12's MipLODBias is `[-16, 15.99]`.
+const MIN_LOD_BIAS: f32 = -16.0;
+const MAX_LOD_BIAS: f32 = 15.99;
+
 /// A D3D12 sampler description as Metal's.
 fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
     let filter = w[0];
@@ -3501,6 +3984,12 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
     let lod_min = if lod_min_f.is_finite() { lod_min_f.max(0.0) } else { 0.0 };
     let lod_max_f = f32::from_bits(w[12]);
     let lod_max = if lod_max_f.is_finite() { lod_max_f.max(lod_min) } else { f32::MAX };
+    // D3D12's MipLODBias word as Metal's `lodBias` (macOS 26): S4.6, so
+    // [-16, 15.99], the range D3D12 gives the same field. Metal's samplers
+    // were made with no bias at all before, so every deliberate blur or
+    // sharpen in the title's own samplers was dropped.
+    let bias_f = f32::from_bits(w[4]);
+    let lod_bias = if bias_f.is_finite() { bias_f.clamp(MIN_LOD_BIAS, MAX_LOD_BIAS) } else { 0.0 };
     SamplerArgs {
         min: if anisotropic { 1 } else { linear(4) },
         mag: if anisotropic { 1 } else { linear(2) },
@@ -3514,6 +4003,7 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
         lod_min: u64::from(lod_min.to_bits()),
         lod_max: u64::from(lod_max.to_bits()),
         border,
+        lod_bias: u64::from(lod_bias.to_bits()),
         normalized: 1,
         ..Default::default()
     }
@@ -4514,6 +5004,16 @@ mod tests {
         let inverted = sampler_args(&[0x15, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 4.0f32.to_bits(), 2.0f32.to_bits()]);
         assert_eq!(f32::from_bits(inverted.lod_min as u32), 4.0);
         assert_eq!(f32::from_bits(inverted.lod_max as u32), 4.0);
+        // The title's MipLODBias word (4) is Metal's `lodBias`: none by
+        // default, a negative one kept (sharper), out-of-range clamped to
+        // Metal's S4.6 range and a non-finite word dropped.
+        let bias = |b: f32| f32::from_bits(sampler_args(&[0x15, 1, 1, 1, b.to_bits(), 1, 0, 0, 0, 0, 0, 0, 0]).lod_bias as u32);
+        assert_eq!(bias(0.0), 0.0);
+        assert_eq!(bias(-0.85), -0.85);
+        assert_eq!(bias(2.5), 2.5);
+        assert_eq!(bias(-40.0), MIN_LOD_BIAS);
+        assert_eq!(bias(40.0), MAX_LOD_BIAS);
+        assert_eq!(bias(f32::NAN), 0.0);
     }
 
     #[test]
@@ -4608,6 +5108,67 @@ mod tests {
         let _ = crate::metal::texture::drain_remade();
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(start as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `VICTORY_METAL_KEEP_STALE`: a slot whose new picture is not made yet
+    /// keeps the one it showed, still marked to be made again, and the draw
+    /// that samples it makes the copy as before.
+    #[test]
+    fn a_slot_whose_new_picture_is_not_made_keeps_its_own_with_keep_stale() {
+        let name = "a_slot_whose_new_picture_is_not_made_keeps_its_own_with_keep_stale";
+        // SAFETY: set before the switches are first read in this process.
+        unsafe { std::env::set_var("VICTORY_METAL_KEEP_STALE", "1") };
+        // A draw's sync leaves a copy it may not make (`VICTORY_METAL_TEXTURE_CULL`).
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_METAL_TEXTURE_CULL", "1") };
+        if !keep_stale() {
+            println!("SKIPPED {name}: the switch was read off before this test");
+            return;
+        }
+        if !crate::metal::texture::cull_on() {
+            println!("SKIPPED {name}: culling is off");
+            return;
+        }
+        let Some(heap) = MetalHeap::new(false, 16) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        // SAFETY: a fresh page for the title heap records.
+        let address = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(address, 0);
+        let first = crate::resource::test_texture_mips(64, 64, 28, 0, 4);
+        let later = crate::resource::test_texture_mips(32, 32, 28, 0, 4);
+        let (first_memory, _) = crate::resource::texture_memory(first).unwrap();
+        let (later_memory, _) = crate::resource::texture_memory(later).unwrap();
+        assert_ne!(first_memory, later_memory);
+
+        super::super::record(address, super::super::View::Shader(first as usize, None));
+        heap.sync_indices(&mut [(0, address)], true);
+        let shown = heap.tex_at(0).expect("the picture it shows");
+        let shown_view = heap.probe_entry(0).unwrap().1.view;
+
+        // A view of a texture whose copy is not made: a draw's sync (no
+        // creating) leaves the slot to be made again.
+        super::super::record(address, super::super::View::Shader(later as usize, None));
+        heap.mirror(0, address);
+        assert!(heap.deferred_at(0), "the slot is still to be made again");
+        assert!(
+            heap.tex_at(0).is_some_and(|t| Arc::ptr_eq(&t, &shown)),
+            "and keeps the texture it showed rather than dropping it"
+        );
+        assert_eq!(heap.probe_entry(0).unwrap().1.view, shown_view, "a draw samples its own picture, not zeros");
+
+        // The draw that samples it makes the new copy, as before.
+        heap.sync_indices(&mut [(0, address)], true);
+        assert_eq!(heap.tex_at(0).unwrap().memory, later_memory as usize);
+        assert_ne!(heap.probe_entry(0).unwrap().1.view, shown_view);
+        assert!(!heap.deferred_at(0));
+
+        drop(heap);
+        crate::metal::texture::forget_at(first_memory as u64);
+        crate::metal::texture::forget_at(later_memory as u64);
+        // SAFETY: the heap is dropped and the records are no longer used.
+        unsafe { VirtualFree(address as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

@@ -287,10 +287,11 @@ static void init_cache(void)
     NSString *base = [NSString stringWithUTF8String:buf];
     // Converter trials (`ir_trial_*`) convert into a cache of their own so
     // shaders converted with the standard settings are never reused for them.
-    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d%s%s%s", gpu_family,
+    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d%s%s%s%s", gpu_family,
                      ir_trial_on("VICTORY_METAL_IR_NO_BOUNDS") ? "-nobounds" : "",
                      ir_trial_on("VICTORY_METAL_IR_NOT_COHERENT") ? "-notcoherent" : "",
-                     ir_trial_on("VICTORY_METAL_IR_NO_YIELD") ? "-noyield" : ""];
+                     ir_trial_on("VICTORY_METAL_IR_NO_YIELD") ? "-noyield" : "",
+                     ir_trial_on("VICTORY_METAL_IR_NO_INVARIANCE") ? "-noinv" : ""];
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_root = root;
@@ -1651,6 +1652,8 @@ static double hud_up_ms = 0.0, hud_reap_ms = 0.0, hud_pres_ms = 0.0;
 static id<MTLTexture> hud_tex = nil;
 static uint8_t *hud_pixels = NULL;
 static CGContextRef hud_cg = NULL;
+static dispatch_queue_t hud_draw_queue = nil;
+static _Atomic int hud_drawing = 0;
 #define HUD_LOGICAL_W 276
 #define HUD_LOGICAL_H 156
 #define HUD_SCALE 2
@@ -1768,166 +1771,177 @@ static id<MTLTexture> fill_fps_hud(struct fps_hud_uniform *hud, float target_w, 
         hud_cg = CGBitmapContextCreate(hud_pixels, HUD_TEX_W, HUD_TEX_H, 8, HUD_TEX_W * 4, cs,
                                        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
         CGColorSpaceRelease(cs);
+        dispatch_queue_attr_t ha = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        hud_draw_queue = dispatch_queue_create("victory.metal.hud.draw", ha);
     }
 
-    if (hud_tex && hud_cg && (last_draw_ns == 0 || now - last_draw_ns >= 250000000ull)) {
-        last_draw_ns = now;
-        need_redraw = 1;
-        g_ms = hud_gpu_ms; e_ms = hud_enc_ms; s_ms = hud_sync_ms;
-        u_ms = hud_up_ms; r_ms = hud_reap_ms; p_ms = hud_pres_ms;
-        dfps = disp_fps; rfps = real_fps; fms = frame_ms;
-        ram_g = disp_ram_gb; mtl_g = disp_mtl_gb; mtl_max = disp_mtl_max_gb;
-        for (int i = 0; i < 48; i++) graph_snap[i] = graph_ring[(graph_head + i) % 48];
-    }
-
-    if (need_redraw) {
-        @autoreleasepool {
-            memset(hud_pixels, 0, HUD_TEX_W * HUD_TEX_H * 4);
-            CGContextSaveGState(hud_cg);
-            // Flip to top-left origin in logical points (2x Retina scale)
-            CGContextTranslateCTM(hud_cg, 0, HUD_TEX_H);
-            CGContextScaleCTM(hud_cg, HUD_SCALE, -HUD_SCALE);
-            NSGraphicsContext *gctx = [NSGraphicsContext graphicsContextWithCGContext:hud_cg flipped:YES];
-            [NSGraphicsContext saveGraphicsState];
-            [NSGraphicsContext setCurrentContext:gctx];
-
-            CGFloat W = HUD_LOGICAL_W, H = HUD_LOGICAL_H;
-            NSBezierPath *card = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(0.5, 0.5, W - 1.0, H - 1.0) xRadius:11.0 yRadius:11.0];
-            NSGradient *bgGrad = [[NSGradient alloc] initWithStartingColor:[NSColor colorWithSRGBRed:0.085 green:0.095 blue:0.115 alpha:0.84]
-                                                               endingColor:[NSColor colorWithSRGBRed:0.045 green:0.052 blue:0.068 alpha:0.88]];
-            [bgGrad drawInBezierPath:card angle:90.0];
-            [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.15] setStroke];
-            card.lineWidth = 1.0;
-            [card stroke];
-
-            // Apple system fonts (SF Pro + SF Pro tabular digits)
-            static NSFont *fTitle = nil, *fFps = nil, *fSub = nil, *fLabel = nil, *fVal = nil, *fBadge = nil;
-            if (!fTitle) {
-                fTitle = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
-                fFps   = [NSFont monospacedDigitSystemFontOfSize:13.0 weight:NSFontWeightBold];
-                fSub   = [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightMedium];
-                fLabel = [NSFont systemFontOfSize:10.0 weight:NSFontWeightMedium];
-                fVal   = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightSemibold];
-                fBadge = [NSFont systemFontOfSize:9.5 weight:NSFontWeightSemibold];
-            }
-
-            NSColor *cWhite  = [NSColor colorWithSRGBRed:0.95 green:0.96 blue:0.98 alpha:0.98];
-            NSColor *cMuted  = [NSColor colorWithSRGBRed:0.60 green:0.64 blue:0.71 alpha:0.95];
-            NSColor *cGreen  = [NSColor colorWithSRGBRed:0.19 green:0.82 blue:0.35 alpha:1.0];
-            NSColor *cYellow = [NSColor colorWithSRGBRed:1.00 green:0.84 blue:0.04 alpha:1.0];
-            NSColor *cRed    = [NSColor colorWithSRGBRed:1.00 green:0.27 blue:0.23 alpha:1.0];
-            NSColor *cCyan   = [NSColor colorWithSRGBRed:0.20 green:0.84 blue:1.00 alpha:1.0];
-
-            NSColor *cFps = (dfps < 0.0 || dfps >= 28.0) ? cGreen : ((dfps >= 18.0) ? cYellow : cRed);
-
-            // Row 0: Status dot + "Metal" + FPS (+ native FPS if FG active)
-            [cFps setFill];
-            [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(12.0, 12.5, 6.5, 6.5)] fill];
-            hud_draw_str(@"Metal", 23.0, 9.0, fTitle, cWhite, NSTextAlignmentLeft, 50.0);
-
-            int fg_on = framegen_enabled();
-            int fg_active = fg_on && (did_fg || is_fg_2nd);
-            NSString *fpsStr = (dfps >= 0.0) ? [NSString stringWithFormat:@"%.1f FPS", dfps > 999.9 ? 999.9 : dfps] : @"--.- FPS";
-            hud_draw_str(fpsStr, 68.0, 7.5, fFps, cFps, NSTextAlignmentLeft, 100.0);
-            if (fg_active && rfps >= 0.0) {
-                NSString *natStr = [NSString stringWithFormat:@"%.1f native", rfps > 999.9 ? 999.9 : rfps];
-                hud_draw_str(natStr, W - 98.0, 10.0, fSub, cMuted, NSTextAlignmentRight, 86.0);
-            } else if (fms >= 0.0) {
-                NSString *msStr = [NSString stringWithFormat:@"%.1f ms", fms > 999.9 ? 999.9 : fms];
-                hud_draw_str(msStr, W - 88.0, 10.0, fSub, cMuted, NSTextAlignmentRight, 76.0);
-            }
-
-            // Row 1: FrameGen pill badge + Frame ms
-            hud_draw_str(@"FrameGen", 12.0, 29.0, fLabel, cMuted, NSTextAlignmentLeft, 60.0);
-            NSString *fgText = !fg_on ? @"OFF" : (fg_active ? @"2x ON" : @"BYPASS");
-            NSColor *fgCol = !fg_on ? cMuted : (fg_active ? cCyan : cYellow);
-            NSColor *fgPillBg = !fg_on ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.08]
-                                       : (fg_active ? [NSColor colorWithSRGBRed:0.20 green:0.84 blue:1.00 alpha:0.18]
-                                                    : [NSColor colorWithSRGBRed:1.00 green:0.84 blue:0.04 alpha:0.18]);
-            [fgPillBg setFill];
-            [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(67.0, 28.0, 44.0, 14.5) xRadius:4.0 yRadius:4.0] fill];
-            hud_draw_str(fgText, 67.0, 29.2, fBadge, fgCol, NSTextAlignmentCenter, 44.0);
-
-            hud_draw_str(@"Frame", 150.0, 29.0, fLabel, cMuted, NSTextAlignmentLeft, 44.0);
-            NSString *fmsStr = (fms >= 0.0) ? [NSString stringWithFormat:@"%.1f ms", fms > 999.9 ? 999.9 : fms] : @"--.- ms";
-            hud_draw_str(fmsStr, W - 82.0, 28.5, fVal, cWhite, NSTextAlignmentRight, 70.0);
-
-            // Divider 1
-            [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.10] setFill];
-            NSRectFillUsingOperation(NSMakeRect(12.0, 48.0, W - 24.0, 0.75), NSCompositingOperationSourceOver);
-
-            // Rows 2-4: Per-stage ms timings (2 clean columns)
-            CGFloat col1L = 12.0, col1V = 62.0, col2L = 150.0, col2V = 194.0, valW = 70.0;
-            hud_draw_str(@"GPU",  col1L, 53.0, fLabel, cMuted, NSTextAlignmentLeft, 46.0);
-            hud_draw_str([NSString stringWithFormat:@"%.1f ms", g_ms > 999.9 ? 999.9 : g_ms], col1V, 52.5, fVal, cWhite, NSTextAlignmentRight, valW);
-            hud_draw_str(@"Enc",  col2L, 53.0, fLabel, cMuted, NSTextAlignmentLeft, 40.0);
-            hud_draw_str([NSString stringWithFormat:@"%.1f ms", e_ms > 999.9 ? 999.9 : e_ms], col2V, 52.5, fVal, cWhite, NSTextAlignmentRight, valW);
-
-            hud_draw_str(@"Sync", col1L, 68.5, fLabel, cMuted, NSTextAlignmentLeft, 46.0);
-            hud_draw_str([NSString stringWithFormat:@"%.1f ms", s_ms > 999.9 ? 999.9 : s_ms], col1V, 68.0, fVal, cWhite, NSTextAlignmentRight, valW);
-            hud_draw_str(@"Up",   col2L, 68.5, fLabel, cMuted, NSTextAlignmentLeft, 40.0);
-            hud_draw_str([NSString stringWithFormat:@"%.1f ms", u_ms > 999.9 ? 999.9 : u_ms], col2V, 68.0, fVal, cWhite, NSTextAlignmentRight, valW);
-
-            hud_draw_str(@"Reap", col1L, 84.0, fLabel, cMuted, NSTextAlignmentLeft, 46.0);
-            hud_draw_str([NSString stringWithFormat:@"%.1f ms", r_ms > 999.9 ? 999.9 : r_ms], col1V, 83.5, fVal, cWhite, NSTextAlignmentRight, valW);
-            hud_draw_str(@"Pres", col2L, 84.0, fLabel, cMuted, NSTextAlignmentLeft, 40.0);
-            hud_draw_str([NSString stringWithFormat:@"%.1f ms", p_ms > 999.9 ? 999.9 : p_ms], col2V, 83.5, fVal, cWhite, NSTextAlignmentRight, valW);
-
-            // Divider 2
-            [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.10] setFill];
-            NSRectFillUsingOperation(NSMakeRect(12.0, 102.0, W - 24.0, 0.75), NSCompositingOperationSourceOver);
-
-            // Row 5: RAM + Metal Memory
-            hud_draw_str(@"RAM", 12.0, 106.5, fLabel, cMuted, NSTextAlignmentLeft, 34.0);
-            NSString *ramStr = (ram_g >= 0.0) ? [NSString stringWithFormat:@"%.1f GB", ram_g > 99.9 ? 99.9 : ram_g] : @"--.- GB";
-            hud_draw_str(ramStr, 46.0, 106.0, fVal, cWhite, NSTextAlignmentLeft, 66.0);
-
-            double vram_ratio = (mtl_max > 0.1 && mtl_g >= 0.0) ? (mtl_g / mtl_max) : 0.0;
-            NSColor *cVram = (vram_ratio >= 0.94) ? cRed : ((vram_ratio >= 0.84) ? cYellow : cCyan);
-            hud_draw_str(@"Metal", 126.0, 106.5, fLabel, cMuted, NSTextAlignmentLeft, 38.0);
-            NSString *mtlStr = (mtl_g >= 0.0 && mtl_max > 0.1)
-                ? [NSString stringWithFormat:@"%.1f / %.1f GB", mtl_g > 99.9 ? 99.9 : mtl_g, mtl_max > 99.9 ? 99.9 : mtl_max]
-                : @"--.- GB";
-            hud_draw_str(mtlStr, W - 108.0, 106.0, fVal, cVram, NSTextAlignmentRight, 96.0);
-
-            // Bottom Sparkline Graph (48 samples, 0..100ms)
-            NSRect gRect = NSMakeRect(12.0, 124.0, W - 24.0, 22.0);
-            [[NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.35] setFill];
-            [[NSBezierPath bezierPathWithRoundedRect:gRect xRadius:4.0 yRadius:4.0] fill];
-            // 33.3ms (30 FPS) and 66.7ms (15 FPS) guide lines
-            CGFloat y30 = gRect.origin.y + gRect.size.height * (1.0 - 0.333);
-            CGFloat y15 = gRect.origin.y + gRect.size.height * (1.0 - 0.667);
-            [[NSColor colorWithSRGBRed:0.19 green:0.82 blue:0.35 alpha:0.30] setFill];
-            NSRectFillUsingOperation(NSMakeRect(gRect.origin.x + 2.0, y30, gRect.size.width - 4.0, 0.5), NSCompositingOperationSourceOver);
-            [[NSColor colorWithSRGBRed:1.00 green:0.84 blue:0.04 alpha:0.24] setFill];
-            NSRectFillUsingOperation(NSMakeRect(gRect.origin.x + 2.0, y15, gRect.size.width - 4.0, 0.5), NSCompositingOperationSourceOver);
-
-            CGFloat barStep = (gRect.size.width - 4.0) / 48.0;
-            CGFloat barW = barStep > 1.5 ? (barStep - 1.0) : barStep;
-            for (int i = 0; i < 48; i++) {
-                float ms = graph_snap[i];
-                if (ms <= 0.1f) continue;
-                float norm = ms / 100.0f;
-                if (norm > 1.0f) norm = 1.0f;
-                CGFloat bh = norm * (gRect.size.height - 3.0);
-                if (bh < 1.5) bh = 1.5;
-                NSColor *bc = (ms <= 36.0f) ? cGreen : ((ms <= 56.0f) ? cCyan : ((ms <= 76.0f) ? cYellow : cRed));
-                [[bc colorWithAlphaComponent:0.88] setFill];
-                CGFloat bx = gRect.origin.x + 2.0 + i * barStep;
-                CGFloat by = gRect.origin.y + gRect.size.height - 1.5 - bh;
-                [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(bx, by, barW, bh) xRadius:1.0 yRadius:1.0] fill];
-            }
-
-            [NSGraphicsContext restoreGraphicsState];
-            CGContextRestoreGState(hud_cg);
-            [hud_tex replaceRegion:MTLRegionMake2D(0, 0, HUD_TEX_W, HUD_TEX_H)
-                       mipmapLevel:0
-                         withBytes:hud_pixels
-                       bytesPerRow:HUD_TEX_W * 4];
+    if (hud_tex && hud_cg && hud_draw_queue && (last_draw_ns == 0 || now - last_draw_ns >= 250000000ull)) {
+        if (!atomic_exchange(&hud_drawing, 1)) {
+            last_draw_ns = now;
+            need_redraw = 1;
+            g_ms = hud_gpu_ms; e_ms = hud_enc_ms; s_ms = hud_sync_ms;
+            u_ms = hud_up_ms; r_ms = hud_reap_ms; p_ms = hud_pres_ms;
+            dfps = disp_fps; rfps = real_fps; fms = frame_ms;
+            ram_g = disp_ram_gb; mtl_g = disp_mtl_gb; mtl_max = disp_mtl_max_gb;
+            for (int i = 0; i < 48; i++) graph_snap[i] = graph_ring[(graph_head + i) % 48];
         }
     }
     id<MTLTexture> out_tex = hud_tex;
     os_unfair_lock_unlock(&hud_lock);
+
+    if (need_redraw) {
+        int fg_on_cap = framegen_enabled();
+        int fg_act_cap = fg_on_cap && (did_fg || is_fg_2nd);
+        float *gbuf = (float *)malloc(48 * sizeof(float));
+        if (gbuf) memcpy(gbuf, graph_snap, 48 * sizeof(float));
+        dispatch_async(hud_draw_queue, ^{
+            @autoreleasepool {
+                memset(hud_pixels, 0, HUD_TEX_W * HUD_TEX_H * 4);
+                CGContextSaveGState(hud_cg);
+                // Flip to top-left origin in logical points (2x Retina scale)
+                CGContextTranslateCTM(hud_cg, 0, HUD_TEX_H);
+                CGContextScaleCTM(hud_cg, HUD_SCALE, -HUD_SCALE);
+                NSGraphicsContext *gctx = [NSGraphicsContext graphicsContextWithCGContext:hud_cg flipped:YES];
+                [NSGraphicsContext saveGraphicsState];
+                [NSGraphicsContext setCurrentContext:gctx];
+
+                CGFloat W = HUD_LOGICAL_W, H = HUD_LOGICAL_H;
+                NSBezierPath *card = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(0.5, 0.5, W - 1.0, H - 1.0) xRadius:11.0 yRadius:11.0];
+                NSGradient *bgGrad = [[NSGradient alloc] initWithStartingColor:[NSColor colorWithSRGBRed:0.085 green:0.095 blue:0.115 alpha:0.84]
+                                                                   endingColor:[NSColor colorWithSRGBRed:0.045 green:0.052 blue:0.068 alpha:0.88]];
+                [bgGrad drawInBezierPath:card angle:90.0];
+                [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.15] setStroke];
+                card.lineWidth = 1.0;
+                [card stroke];
+
+                // Apple system fonts (SF Pro + SF Pro tabular digits)
+                static NSFont *fTitle = nil, *fFps = nil, *fSub = nil, *fLabel = nil, *fVal = nil, *fBadge = nil;
+                if (!fTitle) {
+                    fTitle = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+                    fFps   = [NSFont monospacedDigitSystemFontOfSize:13.0 weight:NSFontWeightBold];
+                    fSub   = [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightMedium];
+                    fLabel = [NSFont systemFontOfSize:10.0 weight:NSFontWeightMedium];
+                    fVal   = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightSemibold];
+                    fBadge = [NSFont systemFontOfSize:9.5 weight:NSFontWeightSemibold];
+                }
+
+                NSColor *cWhite  = [NSColor colorWithSRGBRed:0.95 green:0.96 blue:0.98 alpha:0.98];
+                NSColor *cMuted  = [NSColor colorWithSRGBRed:0.60 green:0.64 blue:0.71 alpha:0.95];
+                NSColor *cGreen  = [NSColor colorWithSRGBRed:0.19 green:0.82 blue:0.35 alpha:1.0];
+                NSColor *cYellow = [NSColor colorWithSRGBRed:1.00 green:0.84 blue:0.04 alpha:1.0];
+                NSColor *cRed    = [NSColor colorWithSRGBRed:1.00 green:0.27 blue:0.23 alpha:1.0];
+                NSColor *cCyan   = [NSColor colorWithSRGBRed:0.20 green:0.84 blue:1.00 alpha:1.0];
+
+                NSColor *cFps = (dfps < 0.0 || dfps >= 28.0) ? cGreen : ((dfps >= 18.0) ? cYellow : cRed);
+
+                // Row 0: Status dot + "Metal" + FPS (+ native FPS if FG active)
+                [cFps setFill];
+                [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(12.0, 12.5, 6.5, 6.5)] fill];
+                hud_draw_str(@"Metal", 23.0, 9.0, fTitle, cWhite, NSTextAlignmentLeft, 50.0);
+
+                NSString *fpsStr = (dfps >= 0.0) ? [NSString stringWithFormat:@"%.1f FPS", dfps > 999.9 ? 999.9 : dfps] : @"--.- FPS";
+                hud_draw_str(fpsStr, 68.0, 7.5, fFps, cFps, NSTextAlignmentLeft, 100.0);
+                if (fg_act_cap && rfps >= 0.0) {
+                    NSString *natStr = [NSString stringWithFormat:@"%.1f native", rfps > 999.9 ? 999.9 : rfps];
+                    hud_draw_str(natStr, W - 98.0, 10.0, fSub, cMuted, NSTextAlignmentRight, 86.0);
+                } else if (fms >= 0.0) {
+                    NSString *msStr = [NSString stringWithFormat:@"%.1f ms", fms > 999.9 ? 999.9 : fms];
+                    hud_draw_str(msStr, W - 88.0, 10.0, fSub, cMuted, NSTextAlignmentRight, 76.0);
+                }
+
+                // Row 1: FrameGen pill badge + Frame ms
+                hud_draw_str(@"FrameGen", 12.0, 29.0, fLabel, cMuted, NSTextAlignmentLeft, 60.0);
+                NSString *fgText = !fg_on_cap ? @"OFF" : (fg_act_cap ? @"2x ON" : @"BYPASS");
+                NSColor *fgCol = !fg_on_cap ? cMuted : (fg_act_cap ? cCyan : cYellow);
+                NSColor *fgPillBg = !fg_on_cap ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.08]
+                                               : (fg_act_cap ? [NSColor colorWithSRGBRed:0.20 green:0.84 blue:1.00 alpha:0.18]
+                                                             : [NSColor colorWithSRGBRed:1.00 green:0.84 blue:0.04 alpha:0.18]);
+                [fgPillBg setFill];
+                [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(67.0, 28.0, 44.0, 14.5) xRadius:4.0 yRadius:4.0] fill];
+                hud_draw_str(fgText, 67.0, 29.2, fBadge, fgCol, NSTextAlignmentCenter, 44.0);
+
+                hud_draw_str(@"Frame", 150.0, 29.0, fLabel, cMuted, NSTextAlignmentLeft, 44.0);
+                NSString *fmsStr = (fms >= 0.0) ? [NSString stringWithFormat:@"%.1f ms", fms > 999.9 ? 999.9 : fms] : @"--.- ms";
+                hud_draw_str(fmsStr, W - 82.0, 28.5, fVal, cWhite, NSTextAlignmentRight, 70.0);
+
+                // Divider 1
+                [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.10] setFill];
+                NSRectFillUsingOperation(NSMakeRect(12.0, 48.0, W - 24.0, 0.75), NSCompositingOperationSourceOver);
+
+                // Rows 2-4: Per-stage ms timings (2 clean columns)
+                CGFloat col1L = 12.0, col1V = 62.0, col2L = 150.0, col2V = 194.0, valW = 70.0;
+                hud_draw_str(@"GPU",  col1L, 53.0, fLabel, cMuted, NSTextAlignmentLeft, 46.0);
+                hud_draw_str([NSString stringWithFormat:@"%.1f ms", g_ms > 999.9 ? 999.9 : g_ms], col1V, 52.5, fVal, cWhite, NSTextAlignmentRight, valW);
+                hud_draw_str(@"Enc",  col2L, 53.0, fLabel, cMuted, NSTextAlignmentLeft, 40.0);
+                hud_draw_str([NSString stringWithFormat:@"%.1f ms", e_ms > 999.9 ? 999.9 : e_ms], col2V, 52.5, fVal, cWhite, NSTextAlignmentRight, valW);
+
+                hud_draw_str(@"Sync", col1L, 68.5, fLabel, cMuted, NSTextAlignmentLeft, 46.0);
+                hud_draw_str([NSString stringWithFormat:@"%.1f ms", s_ms > 999.9 ? 999.9 : s_ms], col1V, 68.0, fVal, cWhite, NSTextAlignmentRight, valW);
+                hud_draw_str(@"Up",   col2L, 68.5, fLabel, cMuted, NSTextAlignmentLeft, 40.0);
+                hud_draw_str([NSString stringWithFormat:@"%.1f ms", u_ms > 999.9 ? 999.9 : u_ms], col2V, 68.0, fVal, cWhite, NSTextAlignmentRight, valW);
+
+                hud_draw_str(@"Reap", col1L, 84.0, fLabel, cMuted, NSTextAlignmentLeft, 46.0);
+                hud_draw_str([NSString stringWithFormat:@"%.1f ms", r_ms > 999.9 ? 999.9 : r_ms], col1V, 83.5, fVal, cWhite, NSTextAlignmentRight, valW);
+                hud_draw_str(@"Pres", col2L, 84.0, fLabel, cMuted, NSTextAlignmentLeft, 40.0);
+                hud_draw_str([NSString stringWithFormat:@"%.1f ms", p_ms > 999.9 ? 999.9 : p_ms], col2V, 83.5, fVal, cWhite, NSTextAlignmentRight, valW);
+
+                // Divider 2
+                [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.10] setFill];
+                NSRectFillUsingOperation(NSMakeRect(12.0, 102.0, W - 24.0, 0.75), NSCompositingOperationSourceOver);
+
+                // Row 5: RAM + Metal Memory
+                hud_draw_str(@"RAM", 12.0, 106.5, fLabel, cMuted, NSTextAlignmentLeft, 34.0);
+                NSString *ramStr = (ram_g >= 0.0) ? [NSString stringWithFormat:@"%.1f GB", ram_g > 99.9 ? 99.9 : ram_g] : @"--.- GB";
+                hud_draw_str(ramStr, 46.0, 106.0, fVal, cWhite, NSTextAlignmentLeft, 66.0);
+
+                double vram_ratio = (mtl_max > 0.1 && mtl_g >= 0.0) ? (mtl_g / mtl_max) : 0.0;
+                NSColor *cVram = (vram_ratio >= 0.94) ? cRed : ((vram_ratio >= 0.84) ? cYellow : cCyan);
+                hud_draw_str(@"Metal", 126.0, 106.5, fLabel, cMuted, NSTextAlignmentLeft, 38.0);
+                NSString *mtlStr = (mtl_g >= 0.0 && mtl_max > 0.1)
+                    ? [NSString stringWithFormat:@"%.1f / %.1f GB", mtl_g > 99.9 ? 99.9 : mtl_g, mtl_max > 99.9 ? 99.9 : mtl_max]
+                    : @"--.- GB";
+                hud_draw_str(mtlStr, W - 108.0, 106.0, fVal, cVram, NSTextAlignmentRight, 96.0);
+
+                // Bottom Sparkline Graph (48 samples, 0..100ms)
+                NSRect gRect = NSMakeRect(12.0, 124.0, W - 24.0, 22.0);
+                [[NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.35] setFill];
+                [[NSBezierPath bezierPathWithRoundedRect:gRect xRadius:4.0 yRadius:4.0] fill];
+                CGFloat y30 = gRect.origin.y + gRect.size.height * (1.0 - 0.333);
+                CGFloat y15 = gRect.origin.y + gRect.size.height * (1.0 - 0.667);
+                [[NSColor colorWithSRGBRed:0.19 green:0.82 blue:0.35 alpha:0.30] setFill];
+                NSRectFillUsingOperation(NSMakeRect(gRect.origin.x + 2.0, y30, gRect.size.width - 4.0, 0.5), NSCompositingOperationSourceOver);
+                [[NSColor colorWithSRGBRed:1.00 green:0.84 blue:0.04 alpha:0.24] setFill];
+                NSRectFillUsingOperation(NSMakeRect(gRect.origin.x + 2.0, y15, gRect.size.width - 4.0, 0.5), NSCompositingOperationSourceOver);
+
+                if (gbuf) {
+                    CGFloat barStep = (gRect.size.width - 4.0) / 48.0;
+                    CGFloat barW = barStep > 1.5 ? (barStep - 1.0) : barStep;
+                    for (int i = 0; i < 48; i++) {
+                        float ms = gbuf[i];
+                        if (ms <= 0.1f) continue;
+                        float norm = ms / 100.0f;
+                        if (norm > 1.0f) norm = 1.0f;
+                        CGFloat bh = norm * (gRect.size.height - 3.0);
+                        if (bh < 1.5) bh = 1.5;
+                        NSColor *bc = (ms <= 36.0f) ? cGreen : ((ms <= 56.0f) ? cCyan : ((ms <= 76.0f) ? cYellow : cRed));
+                        [[bc colorWithAlphaComponent:0.88] setFill];
+                        CGFloat bx = gRect.origin.x + 2.0 + i * barStep;
+                        CGFloat by = gRect.origin.y + gRect.size.height - 1.5 - bh;
+                        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(bx, by, barW, bh) xRadius:1.0 yRadius:1.0] fill];
+                    }
+                    free(gbuf);
+                }
+
+                [NSGraphicsContext restoreGraphicsState];
+                CGContextRestoreGState(hud_cg);
+                [out_tex replaceRegion:MTLRegionMake2D(0, 0, HUD_TEX_W, HUD_TEX_H)
+                           mipmapLevel:0
+                             withBytes:hud_pixels
+                           bytesPerRow:HUD_TEX_W * 4];
+                atomic_store(&hud_drawing, 0);
+            }
+        });
+    }
 
     float sc = target_h / 720.0f;
     if (sc < 0.85f) sc = 0.85f;
@@ -2562,6 +2576,7 @@ static void configure(IRCompiler *compiler)
     // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 10), and 0x600.
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
     if (ir_trial_on("VICTORY_METAL_IR_NO_BOUNDS")) flags &= ~1ull;
+    if (ir_trial_on("VICTORY_METAL_IR_NO_INVARIANCE")) flags &= ~16ull;
     if (ir_trial_on("VICTORY_METAL_IR_NO_YIELD")) yield = 0;
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
@@ -4401,6 +4416,8 @@ static NTSTATUS submit(void *p)
                                 sk++;
                             } else if (skind == K_DISPATCH && sl == 12) {
                                 // Barrier-free compute dispatch: safe to look past.
+                            } else if (skind == K_BARRIER && sl == 2 && (w[si + 1] & 0x13) == 0x12) {
+                                // Texture-only barrier cannot write an INDIRECT_ARGUMENT buffer.
                             } else {
                                 break;
                             }
@@ -4438,6 +4455,8 @@ static NTSTATUS submit(void *p)
                                     sk++;
                                 } else if (skind == K_DISPATCH && sl == 12) {
                                     // Barrier-free compute dispatch: keep scanning.
+                                } else if (skind == K_BARRIER && sl == 2 && (w[si + 1] & 0x13) == 0x12) {
+                                    // Texture-only barrier cannot write an INDIRECT_ARGUMENT buffer.
                                 } else {
                                     break;
                                 }

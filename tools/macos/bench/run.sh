@@ -14,6 +14,9 @@
 #   --batch ID       the batch id, so a summary can find its rows
 #   --scene NAME     the scene label recorded in the row (default -)
 #   --shots S        save the presented image every S seconds into <out>/shots
+#   --shots-at LIST  save it at those game seconds (comma-separated), the clock
+#                    an input script's `clock game` counts in, so two runs reach
+#                    the same place whatever their frame rate (see --shots)
 #   --set K=V        a switch for this run only (repeatable)
 #   --keep NAME      an inherited variable to keep past the scrub (repeatable)
 #   --print          print the header and the command, run nothing
@@ -44,6 +47,7 @@ arm="control"
 batch="-"
 scene="-"
 shot_every=0
+shot_game=""
 print_only=0
 sets=()
 keeps=()
@@ -64,6 +68,7 @@ while [ $# -gt 0 ]; do
         --batch) batch="${2:?}"; shift 2 ;;
         --scene) scene="${2:?}"; shift 2 ;;
         --shots) shot_every="${2:?}"; shift 2 ;;
+        --shots-at) shot_game="${2:?}"; shift 2 ;;
         --set) sets[${#sets[@]}]="${2:?}"; shift 2 ;;
         --keep) keeps[${#keeps[@]}]="${2:?}"; shift 2 ;;
         --print) print_only=1; shift ;;
@@ -123,17 +128,22 @@ done
 [ -n "$out" ] || out="$runs_root/$label"
 mkdir -p "$out" || exit 1
 shots_dir="$out/shots"
-if [ "$shot_every" != 0 ]; then
+if [ "$shot_every" != 0 ] || [ -n "$shot_game" ]; then
     mkdir -p "$shots_dir"
+    export VICTORY_SHOTS="$shots_dir"
+fi
+if [ "$shot_every" != 0 ]; then
     times=""
     at="$shot_every"
     while [ "$at" -le "${seconds%%.*}" ]; do
         times="${times:+$times,}$at"
         at=$((at + shot_every))
     done
-    export VICTORY_SHOTS="$shots_dir"
     export VICTORY_SHOT_TIMES="$times"
 fi
+# The game clock's list goes through as it was given: it is the route's own
+# clock, not a wall clock the bound could turn into a list.
+[ -z "$shot_game" ] || export VICTORY_SHOT_GAME="$shot_game"
 
 switches="$(env | grep '^VICTORY_' | sort)"
 switches_hash="$(printf '%s\n' "$switches" | shasum -a 256 | cut -c1-16)"
@@ -198,6 +208,7 @@ invocation=(/usr/bin/lockf -k "$lock" python3 "$here/bounded.py" --seconds "$sec
     echo "seconds          $seconds"
     echo "window           $window"
     echo "shots            $([ "$shot_every" = 0 ] && echo - || echo "$shots_dir every ${shot_every}s")"
+    echo "shots_at         $([ -z "$shot_game" ] && echo - || echo "$shots_dir at $shot_game game s")"
     echo "arm              $arm"
     echo "batch            $batch"
     echo "command          ${invocation[*]}"

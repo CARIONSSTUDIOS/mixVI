@@ -21,6 +21,7 @@ use super::lock;
 use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use victory_core::config::{Input as VictoryInput, Layout as VictoryLayout};
+use victory_core::input::{Device as PromptDevice, Layer, set_device, set_layer};
 
 use crate::{HleExport, HleModule};
 
@@ -63,21 +64,13 @@ const GAMEPAD_KIND: u32 = 0x4_0000;
 const STATUS_CONNECTED: u32 = 0x3;
 const ASYNC_ENUMERATION: u32 = 1;
 
-/// Gamepad buttons; the title maps each bit to one of its pad buttons.
-const MENU: u32 = 0x1;
-const VIEW: u32 = 0x2;
-const A: u32 = 0x4;
-const B: u32 = 0x8;
-const X: u32 = 0x10;
-const Y: u32 = 0x20;
-const UP: u32 = 0x40;
-const DOWN: u32 = 0x80;
-const LEFT: u32 = 0x100;
-const RIGHT: u32 = 0x200;
-const LEFT_SHOULDER: u32 = 0x400;
-const RIGHT_SHOULDER: u32 = 0x800;
-const LEFT_STICK: u32 = 0x1000;
-const RIGHT_STICK: u32 = 0x2000;
+/// Gamepad buttons; the title maps each bit to one of its pad buttons. The
+/// bits are `victory-core`'s, so the layout's rows and the prompts' key caps
+/// cannot drift apart.
+pub(crate) use victory_core::input::{
+    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP,
+    VIEW, X, Y,
+};
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
 const PADS: usize = 4;
@@ -111,6 +104,9 @@ pub fn use_input(input: &VictoryInput) {
         input.mouse == victory_core::config::Mouse::Cursor,
         Ordering::Relaxed,
     );
+    // The prompts' key caps are the pc layout's; the console one keeps the
+    // title's own pictures.
+    victory_core::input::set_layout(input.layout);
     let _ = SETTINGS.set(input.clone());
 }
 
@@ -138,7 +134,7 @@ struct PadState {
 struct Title {
     /// The title's own window text, without the layer.
     base: Vec<u16>,
-    layer: Option<keys::Layer>,
+    layer: Option<Layer>,
 }
 
 impl Title {
@@ -190,8 +186,9 @@ pub(crate) fn set_window_text(text: &[u16]) {
 }
 
 /// macOS port: shows `layer` in the stand-in's title, and logs the flip.
-fn show_layer(layer: keys::Layer) {
+fn show_layer(layer: Layer) {
     tracing::info!(layer = layer.name(), "input layer");
+    set_layer(layer);
     let mut title = lock(&TITLE);
     title.layer = Some(layer);
     drop(title);
@@ -331,7 +328,7 @@ fn merge_pad(base: PadState, extra: PadState) -> PadState {
 /// script's pad (`VICTORY_INPUT_SCRIPT`) last.
 fn stand_in(
     layout: &keys::Layout,
-    layer: keys::Layer,
+    layer: Layer,
     held: &[u8],
     look: (f32, f32),
     scripted: &[KeyState],
@@ -665,7 +662,7 @@ impl Hub {
         }
         let hub = Hub::new(source, pc || one_pad);
         if pc {
-            lock(&TITLE).layer = Some(keys::Layer::OnFoot);
+            lock(&TITLE).layer = Some(Layer::OnFoot);
             // The title may have its window already.
             #[cfg(windows)]
             crate::modules::lifecycle::retitle();
@@ -842,6 +839,10 @@ impl State {
                 "input prompts belong to this device"
             );
             *lock(&LAST_DEVICE) = active.name();
+            set_device(match active {
+                Active::Pad => PromptDevice::Pad,
+                _ => PromptDevice::Keys,
+            });
         }
         // macOS port: `F` on its release, or `` ` `` on its press.
         if self.keys.pc()
@@ -2516,7 +2517,7 @@ mod tests {
             layer: None,
         };
         assert_eq!(title.shown(), [base.clone(), vec![0]].concat());
-        title.layer = Some(keys::Layer::Driving);
+        title.layer = Some(Layer::Driving);
         assert_eq!(
             title.shown(),
             [base, " - Driving".encode_utf16().collect(), vec![0]].concat()
@@ -2524,7 +2525,7 @@ mod tests {
         // A window with no title of its own shows the layer alone.
         let bare = Title {
             base: Vec::new(),
-            layer: Some(keys::Layer::OnFoot),
+            layer: Some(Layer::OnFoot),
         };
         assert_eq!(bare.shown(), "On foot\0".encode_utf16().collect::<Vec<_>>());
     }

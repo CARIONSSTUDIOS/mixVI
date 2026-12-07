@@ -385,6 +385,28 @@ pub fn run(
             Err(why) => println!("larp rain      off: {why}"),
         }
     }
+    // mac: the button prompts say the keyboard's keys instead of the title's
+    // pad pictures, drawn into the one movie the UI store hands over
+    // (victory_game::prompts, docs/plans/key-prompts.md);
+    // `VICTORY_KEY_PROMPTS=0` leaves the title's own pictures.
+    #[cfg(windows)]
+    if std::env::var("VICTORY_KEY_PROMPTS").map_or(true, |v| v.trim() != "0") {
+        match known {
+            // SAFETY: this build's image is mapped and bound, and no title
+            // thread runs yet.
+            Some(build) => match unsafe { victory_game::prompts::hook::install(&image, build) } {
+                Ok(()) => println!(
+                    "key prompts    on: the UI's icon movie is handed over with keyboard keys drawn in the layer in force (VICTORY_KEY_PROMPTS=0 leaves the pad pictures)"
+                ),
+                Err(why) => println!(
+                    "key prompts    not applied: {why}; the title's own pad pictures stay"
+                ),
+            },
+            None => println!(
+                "key prompts    not applied: this is not a build the hook was written for; the pad pictures stay"
+            ),
+        }
+    }
     // macOS port: on a Series S the title's upscaler choice returns its own
     // upscaler (type 6), not FSR 4, whose passes show nothing here
     // (victory_loader::upscaler_patch); `VICTORY_UPSCALER_PATCH=0` leaves it.

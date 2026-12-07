@@ -8,6 +8,7 @@ pub mod larp_mips;
 pub mod larp_pager;
 pub mod larp_rain;
 pub mod pipelines;
+pub mod prompts;
 pub mod sgd5;
 pub mod shaderpack;
 
@@ -27,6 +28,9 @@ pub struct KnownBuild {
     /// `monitorx` and `mwaitx` sites: the waits on a shared word, two loops
     /// of two sites each.
     pub wait_sites: &'static [u32],
+    /// Checked offsets for the button prompts' hook (`VICTORY_KEY_PROMPTS`,
+    /// `prompts::hook`).
+    pub key_prompts: prompts::HookOffsets,
     /// Turns off the title's hang watchdog (`VICTORY_NO_HANG_WATCHDOG=1`):
     /// once a second it crashes the title on purpose if a registered
     /// thread's heartbeat is older than its limit, or the main thread has
@@ -58,6 +62,15 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     // 0x4fb0d52: the arm and the wait of the two loops, which the loader
     // tells apart by their bytes.
     wait_sites: &[0x4fb0bd7, 0x4fb0c00, 0x4fb0d21, 0x4fb0d52],
+    // Where the UI runtime keeps the pointer it asks, through, for the address
+    // of every movie it loads, and the function that assigns C text to a UI
+    // runtime string. Read out of this build: the pointer is a `.text`
+    // function at +0x1a30040, with other function pointers either side, and
+    // +0xebba60 is a `(dst, src)` string copy (docs/plans/key-prompts.md).
+    key_prompts: prompts::HookOffsets {
+        movie_address_builder: prompts::PointerOffset(0x062f_3388),
+        string_assign: prompts::CodeOffset(0x00eb_ba60),
+    },
     // Each jump to the crash path made a two-byte NOP: after the heartbeat
     // comparison, and where each of the loop's two forms counts down its
     // 30 checks without a finished frame.

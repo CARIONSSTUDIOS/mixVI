@@ -67,9 +67,14 @@ fn next_wrap_id() -> u64 {
 
 /// Wraps by their start.
 static WRAPS: RwLock<BTreeMap<usize, Wrap>> = RwLock::new(BTreeMap::new());
-/// Ranges asked for that ran past their wrap, and lookups that found none.
+/// Ranges asked for that ran past their wrap, lookups that found none, and
+/// lookups of an address of 0.
 static CROSSINGS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+/// Lookups that asked where an address of 0 is: an unset slot, not title
+/// memory a wrap could hold. Counted apart from [`MISSES`], which is what the
+/// title named and the port could not place.
+static MISS_AT_ZERO: AtomicU64 = AtomicU64::new(0);
 /// Pages wrapped on demand for a draw's buffer slot, where a lookup found no
 /// wrap and the title had the memory there ([`translate_slot`]).
 static ON_DEMAND_WRAPS: AtomicU64 = AtomicU64::new(0);
@@ -228,6 +233,7 @@ pub(crate) fn resolve_root_view(va: u64) -> (super::Handle, u64, u64, u64, Optio
 /// aligned window, stopping at any unmapped gap) and ensures the span has a
 /// heap pair slot (`Place::id`).
 pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
+    crate::wrap_miss::looked_up();
     const CHUNK: u64 = 16 << 20;
     const MAX_BUF: u64 = 32 << 20;
     let buf = crate::shadow::buffer_holding(va, 1);
@@ -257,12 +263,14 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                     _ => {
                         MISSES.fetch_add(1, Ordering::Relaxed);
                         note_miss();
+                        crate::wrap_miss::found_nothing_at(va, crate::wrap_miss::Site::RootView);
                         return None;
                     }
                 }
             } else {
                 MISSES.fetch_add(1, Ordering::Relaxed);
                 note_miss();
+                crate::wrap_miss::found_nothing_at(va, crate::wrap_miss::Site::RootView);
                 return None;
             }
         }
@@ -735,16 +743,22 @@ pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
 /// open to it, exactly as a lazily wrapped chunk's has been since lazy commits
 /// shipped: same window, same exposure, and closing both is one change.
 pub(crate) fn translate_slot(va: u64, len: u64) -> Option<Place> {
-    if let Some(p) = translate(va, len) {
-        return Some(p);
-    }
-    let retry = crate::slot_miss::retry_on();
-    if crate::slot_miss::unheld(false, retry, || committed_page(va)) == crate::slot_miss::Unheld::WrapPage
-        && wrap_page_holding(va)
-    {
-        return translate(va, len);
-    }
-    None
+    // `VICTORY_METAL_WRAP_MISS_LOG=1` counts this path's misses apart from the
+    // rest (`crate::wrap_miss`): a draw's own buffer slot is the one whose miss
+    // draws a mesh at the origin, and the frame line's total cannot say whether
+    // any of its misses were that.
+    crate::wrap_miss::for_a_slot(|| {
+        if let Some(p) = translate(va, len) {
+            return Some(p);
+        }
+        let retry = crate::slot_miss::retry_on();
+        if crate::slot_miss::unheld(false, retry, || committed_page(va)) == crate::slot_miss::Unheld::WrapPage
+            && wrap_page_holding(va)
+        {
+            return translate(va, len);
+        }
+        None
+    })
 }
 
 /// Whether the title has memory committed under `va`, within the 64 KiB page
@@ -874,8 +888,14 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
 
 #[track_caller]
 fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(Place, bool)> {
+    crate::wrap_miss::looked_up();
     if va == 0 {
-        MISSES.fetch_add(1, Ordering::Relaxed);
+        // An unset slot: the title named no address at all, so no wrap could
+        // hold it and none is missing (`wrap_page_holding` has no page at 0
+        // either). Counted apart, so the frame line's misses stay the
+        // addresses the title named and the port could not place.
+        MISS_AT_ZERO.fetch_add(1, Ordering::Relaxed);
+        crate::wrap_miss::found_nothing(va);
         if !fine_on() {
             note_miss();
         }
@@ -941,6 +961,7 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
         },
         None => {
             MISSES.fetch_add(1, Ordering::Relaxed);
+            crate::wrap_miss::found_nothing(va);
             note_miss();
             None
         }
@@ -3351,9 +3372,10 @@ fn most_of(map: &BTreeMap<usize, Wrap>, lo: usize, hi: usize) -> Option<(u32, u3
 }
 
 /// (bytes wrapped now, wraps, wraps refused, ranges past their wrap,
-/// lookups outside every wrap, pages wrapped on demand for a draw's buffer)
-/// so far.
-pub(crate) fn counts() -> (u64, usize, u64, u64, u64, u64) {
+/// lookups outside every wrap, lookups of an address of 0, pages wrapped on
+/// demand for a draw's buffer) so far - all since the run began, none of them
+/// per frame or per line.
+pub(crate) fn counts() -> (u64, usize, u64, u64, u64, u64, u64) {
     let wraps = WRAPS.read().unwrap_or_else(|e| e.into_inner()).len();
     (
         WRAPPED.load(Ordering::Relaxed),
@@ -3361,6 +3383,7 @@ pub(crate) fn counts() -> (u64, usize, u64, u64, u64, u64) {
         REFUSED.load(Ordering::Relaxed),
         CROSSINGS.load(Ordering::Relaxed),
         MISSES.load(Ordering::Relaxed),
+        MISS_AT_ZERO.load(Ordering::Relaxed),
         ON_DEMAND_WRAPS.load(Ordering::Relaxed),
     )
 }
@@ -3387,6 +3410,22 @@ mod tests {
     }
 
     use super::*;
+
+    /// A lookup of an address of 0 is an unset slot, not a wrap the port
+    /// failed to make: it is counted apart, so the frame line's misses stay
+    /// what the title named and the port could not place. Before this, every
+    /// unset slot in every descriptor heap and every vertex slot of a draw
+    /// raised the "found no wrap" count that show-ow2 was read for.
+    #[test]
+    fn a_lookup_of_an_address_of_zero_is_not_a_missing_wrap() {
+        let _held = counting_tests();
+        let (.., misses, at_zero, _) = counts();
+        assert!(translate_checked(0, 4096).is_none(), "an address of 0 is nowhere");
+        assert!(translate_checked(0, 4).is_none());
+        let (.., misses_after, at_zero_after, _) = counts();
+        assert_eq!(at_zero_after - at_zero, 2, "counted apart");
+        assert_eq!(misses_after, misses, "and not among the missing wraps");
+    }
 
     #[test]
     fn shader_feedback_leaves_cpu_only_commits_lazy() {

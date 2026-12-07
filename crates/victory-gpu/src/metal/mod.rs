@@ -911,7 +911,7 @@ impl Metal {
             // mac: and the pages it wrapped on demand for a draw's buffer slot,
             // where no wrap held the address and the title had the memory
             // there (`crate::slot_miss`).
-            let (bytes, wraps, wraps_refused, past_wrap, no_wrap, on_demand) = memory::counts();
+            let (bytes, wraps, wraps_refused, past_wrap, no_wrap, no_wrap_at_zero, on_demand) = memory::counts();
             let (managed, taken, taken_mib, back_in) = budget::counts();
             let (textures_live, textures_unused, textures_out) = texture::cache_bytes();
             let textures_all = textures_live + textures_unused + textures_out;
@@ -1193,9 +1193,18 @@ impl Metal {
             }
             // mac: the draws and dispatches the list dropped and why, and the
             // title memory the GPU could not be given (`crate::dropstat`).
-            match crate::dropstat::report(frames, (wraps_refused, past_wrap, no_wrap, on_demand)).as_str() {
+            match crate::dropstat::report(frames, (wraps_refused, past_wrap, no_wrap, no_wrap_at_zero, on_demand)).as_str() {
                 "" => {}
                 drops => tracing::info!("metal frame summary{drops}"),
+            }
+            // mac: which of the window's wrap lookups found nothing, by the
+            // path that asked and by the title page they hit
+            // (`VICTORY_METAL_WRAP_MISS_LOG=1`): the line above's misses are
+            // since the run began and cannot say whether a draw's own buffer
+            // was among them (`crate::wrap_miss`).
+            match crate::wrap_miss::report(frames).as_str() {
+                "" => {}
+                misses => tracing::info!("metal frame summary{misses}"),
             }
             // mac: which shader programs the window's GPU time went to
             // (`VICTORY_GPU_PASS_STATS`); one pull of the library's samples.

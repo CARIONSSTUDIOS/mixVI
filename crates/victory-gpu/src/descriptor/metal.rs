@@ -1194,13 +1194,16 @@ impl MetalHeap {
         // answered on the thread that made it (`crate::keep_stale::strict_now`
         // is that thread's), and the split below runs its buckets on rayon's
         // threads, which would not see it: such a bind takes the serial path,
-        // the same writes in the same order. One bind never holds the 256 slots
-        // the split asks for, so this costs a check.
+        // the same writes in the same order. One bind never holds the 192 slots
+        // the split asks for (`descriptor_split::MIN_SLOTS`), so this costs a
+        // check.
         if crate::keep_stale::strict_now() {
             self.sync_changed_serial(changed, create, inline_fast);
             return;
         }
-        if changed.len() >= 256 && self.sync_changed_split(changed, create, inline_fast) {
+        if changed.len() >= crate::descriptor_split::MIN_SLOTS
+            && self.sync_changed_split(changed, create, inline_fast)
+        {
             return;
         }
         self.sync_changed_serial(changed, create, inline_fast);
@@ -1209,22 +1212,26 @@ impl MetalHeap {
     /// Syncs `changed` in parallel when it holds two or more slot-stripe
     /// buckets: reports whether it split, leaving the caller's own call to make
     /// when every slot falls in one bucket anyway.
+    ///
+    /// This thread's own bucket runs here rather than on a task of its own: a
+    /// spawn and its park/wake is the round trip the split is meant to save,
+    /// and the split is asked for 25,000 to 40,000 slot names a world frame.
     fn sync_changed_split(&self, changed: &[(u32, u64)], create: bool, inline_fast: bool) -> bool {
-        let mut buckets: [Vec<(u32, u64)>; 4] = Default::default();
-        for &item in changed {
-            let sid = (item.0 as usize >> 8) & (SLOT_LOCKS - 1);
-            buckets[sid & 3].push(item);
-        }
-        if buckets.iter().filter(|b| !b.is_empty()).count() < 2 {
+        let (buckets, held) = crate::descriptor_split::split(changed);
+        if held < 2 {
+            crate::descriptor_split::recycle(buckets);
             return false;
         }
+        let own = buckets.iter().position(|b| !b.is_empty()).unwrap_or(0);
         rayon::scope(|s| {
-            for bucket in &buckets {
-                if !bucket.is_empty() {
+            for (index, bucket) in buckets.iter().enumerate() {
+                if index != own && !bucket.is_empty() {
                     s.spawn(move |_| self.sync_changed_serial(bucket, create, inline_fast));
                 }
             }
+            self.sync_changed_serial(&buckets[own], create, inline_fast);
         });
+        crate::descriptor_split::recycle(buckets);
         true
     }
 

@@ -1223,6 +1223,19 @@ impl Recording {
                         crate::descriptor::metal::note_sampled_stand_in();
                         if !twin.needs_mirror(index, at) {
                             crate::descriptor::metal::note_sampled_after_make();
+                            // Which programs that count is made of, so one
+                            // run can name what it is missing
+                            // (`VICTORY_STANDIN_BY_PROGRAM`). The pixel
+                            // program where the pipeline has one: it is what
+                            // samples a material's textures, and one per draw
+                            // rather than one per stage.
+                            let named = p
+                                .stages
+                                .iter()
+                                .rev()
+                                .find(|(_, v)| *v == Visibility::Pixel)
+                                .map_or(shader, |(s, _)| s);
+                            crate::standin_by_program::note_hash(&named.hash);
                         }
                     }
                     // A draw reads this slot now, even where its record has not

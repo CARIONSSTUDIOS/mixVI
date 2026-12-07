@@ -877,6 +877,10 @@ impl Metal {
             // `slots_stood_in` is mostly heap entries no draw reads.
             let (slots_stood_in_sampled, slots_stood_in_sampled_stuck) =
                 crate::descriptor::metal::sampled_stand_in_stats();
+            // mac: and which programs named those stuck stand-ins, so a run
+            // says what the frame is missing and not only how much
+            // (`VICTORY_STANDIN_BY_PROGRAM`).
+            let stand_in_stuck_by_program = crate::standin_by_program::by_program_line(4);
             // mac: of the makes that brought nothing, the ones whose record
             // names a title texture at all (the only ones a retry can repair,
             // `VICTORY_METAL_STANDIN_FIX`), and that retry's ask/landed/dropped
@@ -1045,6 +1049,17 @@ impl Metal {
             // (`VICTORY_GPU_PASS_STATS`); one pull of the library's samples.
             if crate::pass_stats::on() {
                 self.report_pass_stats(frames);
+            }
+            // mac: the programs the window's `slots_stood_in_sampled_stuck`
+            // is made of (`VICTORY_STANDIN_BY_PROGRAM`): a draw named a slot
+            // holding a stand-in and its own make did not repair it, so this
+            // is the content the frame is missing, by program.
+            if crate::standin_by_program::on() {
+                tracing::info!(
+                    frame,
+                    programs = ?stand_in_stuck_by_program,
+                    "metal stand-in stuck by program"
+                );
             }
             p.report_gaps(frame);
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));

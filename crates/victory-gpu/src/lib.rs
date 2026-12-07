@@ -242,6 +242,9 @@ mod metal_async_upload;
 // for want of the title texture's memory (`VICTORY_METAL_STANDIN_FIX`); plain
 // std, so its tests run everywhere.
 mod standin_retry;
+// mac: which programs' draws named a slot still standing in after the draw's
+// make (`VICTORY_STANDIN_BY_PROGRAM`); plain std, so its tests run everywhere.
+mod standin_by_program;
 // mac: the site each thread is in, so a stall names the phase or the lock it
 // happened in (`VICTORY_METAL_STALL_DIAGNOSTICS`); plain std, so its tests run
 // everywhere.

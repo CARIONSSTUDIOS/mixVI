@@ -26,6 +26,7 @@ mod ballot;
 mod buffer;
 mod bvh;
 mod code_table;
+mod denormal;
 mod pages;
 mod smem_pages;
 use smem_pages::SmemPage;
@@ -465,6 +466,10 @@ struct Lower<'a> {
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
     tail: Vec<Option<usize>>,
+    /// The values a legacy multiply found to hold no exponent bit, per
+    /// DXIL block (`denormal::Tested`): one test answers for every multiply
+    /// of one of them in the block.
+    tested: denormal::Tested,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
     /// The program synchronizes across threadgroups through device memory
@@ -1140,6 +1145,7 @@ impl<'a> Lower<'a> {
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
+            tested: Map::default(),
             writes_uavs,
             device_sync,
             heap: [false; 2],
@@ -3358,29 +3364,6 @@ impl<'a> Lower<'a> {
         let hi = self.s.m.bin(c, Bin::LShr, m, k32);
         self.s.flags |= flags::INT64;
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
-    }
-
-    /// `0 × anything = 0`, as in D3D9. As on RDNA2, a denormal operand counts
-    /// as zero, so the test is on the exponent bits rather than a float
-    /// compare (whose result would depend on the host's denormal mode).
-    fn legacy_mul(&mut self, a: V, b: V) -> V {
-        if let Some(r) = self.legacy_mul_known(a, b) {
-            return r;
-        }
-        let c = self.cur;
-        let m = self.s.m.bin(c, Bin::Mul, a, b);
-        let exp = self.s.m.i32(0x7F80_0000);
-        let izero = self.s.m.i32(0);
-        let is_zero = |l: &mut Self, v: V| {
-            let bits = l.as_int(v);
-            let e = l.s.m.bin(c, Bin::And, bits, exp);
-            l.s.m.cmp(c, pred::EQ, e, izero)
-        };
-        let az = is_zero(self, a);
-        let bz = is_zero(self, b);
-        let z = self.s.m.bin(c, Bin::Or, az, bz);
-        let zero = self.s.m.f32(0);
-        self.s.m.select(c, z, zero, m)
     }
 
     // ---- lane booleans ----

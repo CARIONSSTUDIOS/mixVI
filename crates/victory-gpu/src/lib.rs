@@ -281,6 +281,12 @@ mod conservative;
 // (`VICTORY_VISHAIR_PROBE`, `VICTORY_VISHAIR_FIX`); plain std, so its tests run
 // everywhere.
 mod vishair;
+// mac: what the stencil plane of a depth-stencil texture the screen probes' ray
+// activation reads holds, and the switch that binds that plane to a format-19
+// view (`VICTORY_STENCIL_PROBE`, `VICTORY_STENCIL_VIEW`); plain std, so its
+// rules' tests run everywhere.
+#[cfg(any(windows, test))]
+mod stencil_probe;
 // mac: the site each thread is in, so a stall names the phase or the lock it
 // happened in (`VICTORY_METAL_STALL_DIAGNOSTICS`); plain std, so its tests run
 // everywhere.

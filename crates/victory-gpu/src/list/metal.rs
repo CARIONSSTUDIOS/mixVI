@@ -2994,9 +2994,14 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         };
         // mac: the hair probe counts the hair's own compute and the strand
         // solver by program (`VICTORY_HAIR_PROBE`), by the pipeline the title
-        // dispatched.
+        // dispatched; and the dispatch is counted by its program, so a run says
+        // whether a pass ran at all (`VICTORY_DISPATCHES_BY_PROGRAM`). Both are
+        // past the returns above, so a dispatch held back with the builder, left
+        // out by `VICTORY_RAY_SKIP` or dropped for a missing pipeline is not
+        // counted.
         if let Some((shader, _)) = p.stages.first() {
             crate::hair_probe::note_dispatch(&shader.hash);
+            crate::standin_by_program::note_dispatch(&shader.hash);
         }
         let alternate = p.shadow_comparison().filter(|_| probe::compare_checkerboard_this_frame());
         let shadow_sample = p.shadow_sample_pipeline(probe::compare_checkerboard_this_frame)

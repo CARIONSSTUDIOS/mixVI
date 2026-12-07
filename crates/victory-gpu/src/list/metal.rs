@@ -1175,7 +1175,9 @@ impl Recording {
     /// with fixups that name the command before them, so the hair probe's
     /// `indirect=` field is what says whether a window's hair came this way.
     fn conservative_lines(&mut self, p: &crate::pipeline::metal::MetalPipeline, again: impl FnOnce(&mut Stream)) {
-        let triangles = p.targets.topology == 3 && !p.mesh && p.geometry.is_none();
+        // A rectangle list runs the converter's geometry emulation, whatever
+        // program it expands through: its fill is not this pass's triangles.
+        let triangles = p.targets.topology == 3 && !p.mesh && p.geometry.is_none() && self.topology != RECTANGLE_LIST;
         if !crate::conservative::second_pass(p.raster.conservative, triangles, crate::conservative::emulate()) {
             return;
         }
@@ -2395,13 +2397,21 @@ impl Recording {
             stages.resize_with(n_stages, || (RenderStage::Vertex, Vec::new(), Vec::new()));
         }
         let mut ok_stages = true;
+        // mac (`VICTORY_RECT_LIST_FIX`): a rectangle list of a pipeline with no
+        // geometry program of its own runs the `rectangle_gs` variant made for
+        // it, whose vertex program is the object program of the converter's
+        // geometry emulation (`MetalPipeline::rect_geometry`).
+        let lazy_rect = (self.topology == RECTANGLE_LIST && p.geometry.is_none() && p.rect_inputs.is_empty())
+            .then(|| p.rect_geometry())
+            .flatten();
+        let use_geo = p.geometry.is_some() || lazy_rect.is_some();
         for (i, stage_arg) in p.stages.iter().enumerate() {
             let stage = match stage_arg.1 {
                 Visibility::Pixel => RenderStage::Fragment,
                 Visibility::Mesh => RenderStage::Mesh,
                 // The converter's geometry emulation runs the vertex
                 // program as an object program.
-                _ if p.geometry.is_some() => RenderStage::Object,
+                _ if use_geo => RenderStage::Object,
                 _ => RenderStage::Vertex,
             };
             let entry = &mut stages[i];
@@ -2505,10 +2515,19 @@ impl Recording {
             }
         }
         let (depth, cull) = self.clothing_probe_raster(p);
+        // mac (`VICTORY_DRAW_DROP_STATS`): a rectangle list `VICTORY_RECT_LIST_FIX`
+        // draws where the port used to drop it - a pipeline with an input layout
+        // expanded at submission, or one given the `rectangle_gs` variant above -
+        // counted per frame and named by its pipeline.
+        if self.topology == RECTANGLE_LIST && p.rect_list_fixed() {
+            let pipeline = self.pipeline as This;
+            crate::dropstat::note_rect_list_draw(|| crate::pipeline::key_of(pipeline));
+        }
         let s = &mut self.current.stream;
-        if self.pass_rpipe != Some((p.handle, depth)) {
-            s.render_pipeline(p.handle, depth);
-            self.pass_rpipe = Some((p.handle, depth));
+        let rpipe = lazy_rect.map_or(p.handle, |(handle, _)| handle);
+        if self.pass_rpipe != Some((rpipe, depth)) {
+            s.render_pipeline(rpipe, depth);
+            self.pass_rpipe = Some((rpipe, depth));
         }
         let r = p.raster;
         let rkey = (cull, r.winding, r.fill, r.bias.map(f32::to_bits), r.clip);
@@ -2856,8 +2875,9 @@ const RECTANGLE_LIST: u32 = 17;
 
 /// `D3D_PRIMITIVE_TOPOLOGY` as `MTLPrimitiveType`. The console's triangle
 /// fans, line loops, quads and quad strips are drawn as triangle lists, as
-/// the D3D12 path draws them; rectangle lists only through a pipeline with a
-/// geometry program ([`Recording::geometry_draw`]).
+/// the D3D12 path draws them; rectangle lists only through a geometry
+/// program, their own or the one `MetalPipeline::rect_geometry` makes for
+/// them ([`Recording::geometry_draw`]).
 fn primitive(topology: u32) -> Option<u64> {
     match topology {
         1 => Some(0),
@@ -3107,15 +3127,21 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
 }
 
 impl Recording {
-    /// Whether the draw goes through the pipeline's geometry program (its
-    /// sizes), the input being triangles: a rectangle list, or a triangle
-    /// list for a pipeline that has one. `None` for other draws; a
-    /// rectangle list without a geometry program is dropped (counted).
+    /// Whether the draw goes through a geometry program (its sizes), the input
+    /// being triangles: a rectangle list's, its own or the `rectangle_gs`
+    /// variant made for it (`MetalPipeline::rect_geometry`), or a triangle
+    /// list's for a pipeline that has one. `None` for other draws; a rectangle
+    /// list with neither program is dropped (counted).
     fn geometry_draw(&self) -> Result<Option<crate::metal::stream::GeometrySizes>, ()> {
-        let sizes = crate::pipeline::metal_pipeline(self.pipeline as This).and_then(|p| p.geometry);
+        let p = crate::pipeline::metal_pipeline(self.pipeline as This);
+        if self.topology == RECTANGLE_LIST {
+            return match p.and_then(|p| p.rect_geometry()) {
+                Some((_, sizes)) => Ok(Some(sizes)),
+                None => Err(()),
+            };
+        }
+        let sizes = p.and_then(|p| p.geometry);
         match (self.topology, sizes) {
-            (RECTANGLE_LIST, None) => Err(()),
-            (RECTANGLE_LIST, Some(s)) => Ok(Some(s)),
             (t, Some(s)) if primitive(t) == Some(3) => Ok(Some(s)),
             _ => Ok(None),
         }

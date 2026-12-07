@@ -88,10 +88,27 @@ pub(crate) fn is_out(register: u32) -> bool {
     register == OUT_REGISTER
 }
 
+/// Whether `VICTORY_VISHAIR_CLEAR` is on, read once: zero the pass's output
+/// texture before its first pass of a frame.
+pub(crate) fn clearing() -> bool {
+    static CLEAR: OnceLock<bool> = OnceLock::new();
+    *CLEAR.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_VISHAIR_CLEAR");
+        if on {
+            tracing::info!(
+                "VICTORY_VISHAIR_CLEAR=1: the hair's visibility output (u10) is zeroed once a \
+                 frame, before its first pass writes it, with the clear kernel a \
+                 ClearUnorderedAccessView of that slot would use"
+            );
+        }
+        on
+    })
+}
+
 /// Whether anything here counts at all: the counters below are one OnceLock
 /// read away when no switch names them.
 pub(crate) fn counting() -> bool {
-    on() || fix()
+    on() || fix() || clearing()
 }
 
 /// What one `ClearUnorderedAccessView*` of the command stream did, as the
@@ -297,6 +314,66 @@ pub(crate) fn note_island() {
 /// The give-up total the last line reported, so a line can say what the window
 /// added: the word is never cleared on this path.
 static LAST_GAVE_UP: Mutex<u32> = Mutex::new(0);
+
+/// The frame the switch last zeroed the output in, so it does it once a frame.
+static CLEARED: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Whether the switch may zero the output in `frame`, given the frame it last
+/// did: once a frame, and only with the switch on. A clear a pass - the
+/// visibility pass runs ~90 dispatches a frame - would cost a kernel each.
+pub(crate) fn clear_due(on: bool, frame: u64, last: u64) -> bool {
+    on && frame != last
+}
+
+/// `VICTORY_VISHAIR_CLEAR`: zero the pass's output texture `t` before this
+/// frame's first pass writes it, with the clear kernel the bridge already runs
+/// for a `ClearUnorderedAccessView` of that slot (`stream.clear_uav`'s mode 2:
+/// a 2D uint view, `metal-bridge.sh`'s `K_CLEAR_UAV`). Returns whether a clear
+/// was recorded.
+///
+/// Only the format this title's output is in is handled (`RG32_UINT`, `f103`):
+/// anything else is refused once, by name, rather than cleared in a mode the
+/// bridge's kernels were not written for.
+#[cfg(windows)]
+pub(crate) fn clear_out(
+    stream: &mut crate::metal::stream::Stream,
+    t: &crate::metal::texture::MetalTexture,
+) -> bool {
+    if !clearing() {
+        return false;
+    }
+    let frame = crate::frame::current();
+    if !clear_due(true, frame, CLEARED.load(Ordering::Relaxed)) {
+        return false;
+    }
+    if t.format != crate::metal::format::mtl::RG32_UINT || t.width == 0 || t.height == 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                format = t.format,
+                w = t.width,
+                h = t.height,
+                "VICTORY_VISHAIR_CLEAR: the hair's visibility output is not a 2D RG32_UINT \
+                 texture: not cleared"
+            )
+        });
+        return false;
+    }
+    let Some(v) = t.view((t.format, crate::metal::texture::kind::TWO, 0, 1, 0, 1, 0)) else {
+        return false;
+    };
+    stream.clear_uav(
+        2,
+        v.handle,
+        0,
+        u64::from(t.width) | (u64::from(t.height) << 32),
+        1,
+        [0; 4],
+    );
+    CLEARED.store(frame, Ordering::Relaxed);
+    PLACED.fetch_add(1, Ordering::Relaxed);
+    true
+}
 
 /// `name:count, ...` for the counts that are not zero: the shape a window's
 /// line prints, so a quiet window is `-` and a busy one names its kinds.
@@ -515,6 +592,17 @@ mod tests {
         for (i, k) in Write::ALL.iter().enumerate() {
             assert_eq!(*k as usize, i, "{:?} is its own slot", k);
         }
+    }
+
+    #[test]
+    fn the_output_is_zeroed_once_a_frame_and_only_with_the_switch() {
+        assert!(!clear_due(false, 7, u64::MAX), "off, however stale the last clear");
+        assert!(clear_due(true, 7, u64::MAX), "the first pass of a run");
+        assert!(
+            !clear_due(true, 7, 7),
+            "the pass runs ~90 dispatches a frame: a clear each would cost a kernel each"
+        );
+        assert!(clear_due(true, 8, 7), "and again the next frame");
     }
 
     #[test]

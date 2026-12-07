@@ -353,6 +353,10 @@ pub(crate) struct Recording {
     heap_spans: [Option<(u64, u64, u64, &'static crate::descriptor::metal::MetalHeap)>; 2],
     /// Reusable scratch buffers for `arguments_into` (avoiding per-draw/dispatch Vec allocs).
     arg_buf: Vec<u8>,
+    /// mac (`VICTORY_VISHAIR_CLEAR`): the texture the hair's visibility pass
+    /// writes through `u10`, as the last `arguments_into` resolved that slot;
+    /// taken by the dispatch that zeroes it once a frame.
+    vis_out: Option<Arc<MetalTexture>>,
     stage_args: Vec<(RenderStage, Vec<u8>, ArgFixes)>,
     colors: Vec<Option<RtvRecord>>,
     depth: Option<RtvRecord>,
@@ -973,6 +977,7 @@ impl Recording {
         use crate::metal::stream::ArgFix;
         out.clear();
         arg_fixes.clear();
+        self.vis_out = None;
         let (shader, visibility) = &p.stages[stage];
         let Some(translated) = shader.translated() else { return false };
         // mac: the draw's pixel program (or this stage's when it has none),
@@ -1211,8 +1216,8 @@ impl Recording {
         // and nothing at all with the switch off.
         let hair = crate::hair_probe::on()
             && p.stages.iter().any(|(shader, _)| crate::hair_probe::draws_hair(&shader.hash));
-        // mac (`VICTORY_VISHAIR_PROBE`): whether this stage is the hair's
-        // visibility pass, whose output slot is `u10`.
+        // mac (`VICTORY_VISHAIR_CLEAR`, `VICTORY_VISHAIR_PROBE`): whether this
+        // stage is the hair's visibility pass, whose output slot is `u10`.
         let vis = crate::vishair::counting() && crate::vishair::is_vis(&shader.hash);
         let mut dump_reads: Vec<crate::standin_by_program::DumpRead> = Vec::new();
         // mac: the descriptors this stage reads, as the title's converter
@@ -1283,15 +1288,17 @@ impl Recording {
                     {
                         crate::hair_probe::note_strand(u.lower_bound, bytes, len);
                     }
-                    // mac (`VICTORY_VISHAIR_PROBE`): the hair's visibility pass
-                    // writes its output through `u10`; the slot's texture names
-                    // the title memory the writes below are matched against.
+                    // mac (`VICTORY_VISHAIR_CLEAR`): the hair's visibility pass
+                    // writes its output through `u10`; the slot's own texture is
+                    // what the switch zeroes before the pass runs, and the title
+                    // memory the probe matches writes against.
                     if vis
                         && u.kind == victory_shader::native::ResourceType::Uav
                         && crate::vishair::is_out(u.lower_bound)
                         && let Some(out) = twin.tex_at(index)
                     {
                         crate::vishair::note_out(out.memory, crate::metal::texture::console_bytes(&out));
+                        self.vis_out = Some(out);
                     }
                     // mac: this draw names this slot, so a stand-in in it is
                     // content missing on screen, not a heap entry no draw
@@ -2628,6 +2635,13 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         if let Some((_, dump)) = &sample_capture {
             r.probe_material_resolve_io(dump, true);
         }
+        // mac (`VICTORY_VISHAIR_CLEAR`): zero the hair's visibility output once a
+        // frame, before this frame's first pass writes it. A `umax` onto bytes a
+        // previous frame left can never write a lower value, so an output nobody
+        // seeded shows what was there instead of what this frame drew.
+        if let Some(t) = r.vis_out.take() {
+            crate::vishair::clear_out(&mut r.current.stream, &t);
+        }
         // mac (`VICTORY_VISHAIR_FIX`): the hair's visibility pass runs between two
         // compute boundaries, so the 64-bit atomics it makes into its output are
         // complete before anything after it in the command buffer can read them.
@@ -3118,6 +3132,10 @@ impl Recording {
                 self.probe_material_resolve_io(dump, true);
             }
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
+            // mac (`VICTORY_VISHAIR_CLEAR`): as the direct dispatch above.
+            if let Some(t) = self.vis_out.take() {
+                crate::vishair::clear_out(&mut self.current.stream, &t);
+            }
             // mac (`VICTORY_VISHAIR_FIX`): as the direct dispatch above, for the
             // hair's visibility pass issued from a record table.
             let alone = crate::vishair::alone(

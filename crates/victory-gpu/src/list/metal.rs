@@ -1306,6 +1306,23 @@ impl Recording {
                     {
                         crate::hair_probe::note_strand(u.lower_bound, bytes, len);
                     }
+                    // mac (`VICTORY_VISHAIR_PROBE`): the pass decides its own
+                    // work from two slots it reads by address - the object
+                    // records (`t71`) and the strand records (`t73`) - so the
+                    // first dispatches of a window keep those bytes to say, in
+                    // the window's line, whether the work the shader asks for
+                    // is the work the dispatch launches (`crate::vishair`).
+                    if vis
+                        && u.kind == victory_shader::native::ResourceType::Srv
+                        && crate::vishair::wants_work()
+                        && let Some((bytes, len)) = strand_bytes(at)
+                    {
+                        // SAFETY: a title buffer is wrapped in place and the
+                        // bytes are readable at encode time, as the hair probe
+                        // reads them (`hair_probe::note_strand`).
+                        let bytes = unsafe { std::slice::from_raw_parts(bytes, len as usize) };
+                        crate::vishair::note_read(u.lower_bound, bytes);
+                    }
                     // mac (`VICTORY_VISHAIR_CLEAR`): the hair's visibility pass
                     // writes its output through `u10`; the slot's own texture is
                     // what the switch zeroes before the pass runs, and the title
@@ -2670,6 +2687,16 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         if alone {
             r.current.stream.compute_boundary();
         }
+        // mac (`VICTORY_VISHAIR_PROBE`): the threads this dispatch launches
+        // against the work the pass's own record and strand bytes say there is
+        // (`crate::vishair::note_work`).
+        if crate::vishair::wants_work()
+            && p.stages
+                .first()
+                .is_some_and(|(shader, _)| crate::vishair::is_vis(&shader.hash))
+        {
+            crate::vishair::note_work(Some(groups), p.threads, None, vis_constants(&r.roots[1]));
+        }
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         if alone {
             r.current.stream.compute_boundary();
@@ -3170,6 +3197,24 @@ impl Recording {
             );
             if alone {
                 self.current.stream.compute_boundary();
+            }
+            // mac (`VICTORY_VISHAIR_PROBE`): as the direct dispatch above. The
+            // record's counts are read here, at encode time, only to say what
+            // they held: the dispatch itself takes them on the GPU
+            // (`Stream::indirect`), so a record the pass upstream has not
+            // written yet is not what is launched.
+            if crate::vishair::wants_work()
+                && p.stages
+                    .first()
+                    .is_some_and(|(shader, _)| crate::vishair::is_vis(&shader.hash))
+            {
+                let mut record = [0u8; 12];
+                let args = crate::host::read_into(records_va as *const u8, &mut record).then(|| {
+                    std::array::from_fn(|i| {
+                        u32::from_le_bytes([record[4 * i], record[4 * i + 1], record[4 * i + 2], record[4 * i + 3]])
+                    })
+                });
+                crate::vishair::note_work(None, p.threads, args, vis_constants(&self.roots[1]));
             }
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             if alone {
@@ -4376,6 +4421,18 @@ fn hair_indirect(
             count.map(|va| va as *const u8),
         );
     }
+}
+
+/// mac: the compute roots' constants, as the pass reads its own work from them:
+/// `s6` (the first dword) picks the byte of `t71`'s record that is a strand's
+/// record count, and `s9` (the fourth) is the object record the shader
+/// multiplies by 336 bytes. The last constant root is the one the console keeps
+/// its 4 immediate dwords in.
+fn vis_constants(roots: &[Root]) -> Option<(u32, u32)> {
+    roots.iter().find_map(|r| match r {
+        Root::Constants(c) if c.len() >= 4 => Some((c[0], c[3])),
+        _ => None,
+    })
 }
 
 /// mac: the title memory a strand read names, as the CPU sees it — a buffer's

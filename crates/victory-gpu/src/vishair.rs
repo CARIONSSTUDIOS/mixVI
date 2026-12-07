@@ -276,6 +276,235 @@ pub(crate) fn note_write(kind: Write, memory: usize, len: usize) {
     }
 }
 
+/// The object record `CS_VisHair` reads its own work from: `t71` holds 336
+/// bytes (`0x150`) an object, indexed by the fourth root constant (`s9`,
+/// `s_mul_i32 s42, s9, 0x150` at code offset 0x34). The program's own text is
+/// `~/MIXVI-runs/vishair/vishair.sp3.txt`.
+pub(crate) const RECORD: usize = 0x150;
+
+/// The dword of a record the shader reads where, as the console program
+/// reads them (`vishair.sp3.txt`; offsets are inside the 336-byte record).
+pub(crate) const REC_N: usize = 0x54;
+pub(crate) const REC_INSTANCE: usize = 0x58;
+pub(crate) const REC_MASK: usize = 0x8c;
+pub(crate) const REC_A: usize = 0x104;
+pub(crate) const REC_B: usize = 0x10c;
+
+/// The value `CS_VisHair` decides a whole strand from: the last record of a
+/// strand in `t73` (16 bytes a record) must hold an `f16` above `1e-4` at
+/// `+12`, or every thread of that strand ends at code offset `0x230` (the test
+/// is at `0x228`).
+pub(crate) const STRAND_RECORD: usize = 16;
+pub(crate) const STRAND_TAIL: usize = 12;
+
+/// What `CS_VisHair` works out about itself before it renders a strand, read
+/// from the bytes it reads (`t71`'s object record, `t73`'s strand records).
+///
+/// Every one of these is a gate the pass exits on: `strands * (n - 1)` is the
+/// thread index it compares a lane against (`0xbc`..`0xc0`), `mask` is the 2x2 pixel
+/// parity it dithered the write through (`0xb40`..`0xb70`), `instance` picks
+/// the transform it projects with (`s1 = rec[0x58] * 0xb0`), and `alive` of
+/// `looked` strands is the strand-width cull at `0x228`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct Gates {
+    /// Which object record of `t71` this dispatch reads (`s9`).
+    pub(crate) task: u32,
+    /// Records a strand: one a segment, and the last of them is the one the
+    /// strand-width cull reads.
+    pub(crate) n: u32,
+    /// Strands the object has, the two counts at `0x104` and `0x10c` added: the
+    /// shader asks for `strands * (n - 1)` threads, one a segment.
+    pub(crate) strands: u32,
+    /// The 2x2 pixel parity mask in the record's top byte at `0x8c`: a pixel
+    /// whose bit is clear is never written (`0xb40`..`0xb70`).
+    pub(crate) mask: u32,
+    /// The instance whose transform it projects the strand with (`0x58`).
+    pub(crate) instance: u32,
+    /// Strands of this object whose last record holds an `f16` above `1e-4`
+    /// (`0x228`), and how many were looked at.
+    pub(crate) alive: u32,
+    pub(crate) looked: u32,
+}
+
+/// The dword at byte `at` of `bytes`, if it is all there.
+fn word(bytes: &[u8], at: usize) -> Option<u32> {
+    let slice = bytes.get(at..at + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// An `f16`'s bits above `1e-4` (`0x38d1b717`): whether the cull at `0x228`
+/// keeps the lane. The shader compares the `f16` widened to `f32` against that
+/// constant, which rounds to `0x068e` in `f16` (1678, one above the nearest
+/// `f16` at or below it), so anything above is greater and anything else is
+/// not.
+pub(crate) fn tail_kept(bits: u16) -> bool {
+    bits & 0x8000 == 0 && bits > 1677
+}
+
+/// What the pass's own bytes say about this dispatch's work: `None` when the
+/// record is not all there, which is what a record outside the buffer or a
+/// buffer without the slot looks like. `flag` is the root constants' first
+/// dword (`s6`), which picks the byte of `0x54` that is the record count.
+pub(crate) fn gates(record: &[u8], strands: &[u8], flag: u32) -> Option<Gates> {
+    let counts = word(record, REC_N)?;
+    let n = if flag == 0 {
+        counts >> 24
+    } else {
+        (counts >> 16) & 0xff
+    };
+    let mut out = Gates {
+        task: 0,
+        n,
+        strands: word(record, REC_A)?.wrapping_add(word(record, REC_B)?),
+        mask: (word(record, REC_MASK)? >> 24) & 0xf,
+        instance: word(record, REC_INSTANCE)?,
+        alive: 0,
+        looked: 0,
+    };
+    // A strand is `n` records of 16 bytes; the cull reads the last of them.
+    // The first `LOOKED` strands are a sample of the work, not all of it.
+    const LOOKED: usize = 64;
+    let stride = STRAND_RECORD.checked_mul(n as usize)?;
+    if stride == 0 {
+        return Some(out);
+    }
+    let tails = strands.len() / stride;
+    out.looked = tails.min(LOOKED) as u32;
+    for i in 0..out.looked as usize {
+        let at = i * stride + (n as usize - 1) * STRAND_RECORD + STRAND_TAIL;
+        let Some(half) = strands.get(at..at + 2) else { break };
+        if tail_kept(u16::from_le_bytes([half[0], half[1]])) {
+            out.alive += 1;
+        }
+    }
+    Some(out)
+}
+
+/// One `CS_VisHair` dispatch as the window's line prints it: what the port
+/// launches (`groups` of `group_size`, or, from a record table, the record's
+/// own counts read at encode time) against what the shader's own bytes say the
+/// work is (`gates`).
+pub(crate) fn work_line(
+    groups: Option<[u32; 3]>,
+    group_size: [u64; 3],
+    args: Option<[u32; 3]>,
+    gates: Option<Gates>,
+) -> String {
+    let tg = format!("{}x{}x{}", group_size[0], group_size[1], group_size[2]);
+    let per_group: u64 = group_size.iter().product();
+    let mut out = match (groups, args) {
+        (Some(g), _) => {
+            let launched: u64 = g.iter().map(|&n| u64::from(n)).product::<u64>() * per_group;
+            format!(
+                "form=direct groups={}x{}x{} tg={tg} launched={launched}",
+                g[0], g[1], g[2]
+            )
+        }
+        (None, Some(a)) => {
+            let launched: u64 = a.iter().map(|&n| u64::from(n)).product::<u64>() * per_group;
+            format!(
+                "form=indirect args={}x{}x{} at encode tg={tg} launched={launched}",
+                a[0], a[1], a[2]
+            )
+        }
+        (None, None) => format!("form=indirect tg={tg}"),
+    };
+    let Some(g) = gates else {
+        out.push_str(" work=-");
+        return out;
+    };
+    let need = u64::from(g.strands).saturating_mul(u64::from(g.n.saturating_sub(1)));
+    out.push_str(&format!(
+        " task={} n={} strands={} need={need} mask={:#x} inst={} tails={}/{}",
+        g.task, g.n, g.strands, g.mask, g.instance, g.alive, g.looked
+    ));
+    out
+}
+
+/// The pass's own work inputs, copied at encode time: `t71`'s object records
+/// and `t73`'s strand records. A title buffer is wrapped in place, so these are
+/// the bytes the GPU is about to read.
+static RECORDS: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+static STRANDS: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+/// Dispatches of the pass this window has printed, of the
+/// [`CAPTURES`] it prints at most.
+static SAID: AtomicU64 = AtomicU64::new(0);
+
+/// How many dispatches of the pass a window reads the work of: enough to see
+/// the first object of the frame, and no more, since each copy is `t71` whole.
+pub(crate) const CAPTURES: u64 = 3;
+
+/// Whether the probe still wants this dispatch's work inputs read: off without
+/// the switch, and only for the window's first [`CAPTURES`] dispatches.
+pub(crate) fn wants_work() -> bool {
+    on() && SAID.load(Ordering::Relaxed) < CAPTURES
+}
+
+/// How much of `t73` a capture keeps: the first 64 strands of a strand of up to
+/// 256 records, which is what [`note_work`]'s sample looks at. `t73` is the
+/// title's own buffer and has no size the port knows, so the copy is bounded.
+pub(crate) const GATE_BYTES: usize = 64 * 256 * STRAND_RECORD;
+
+/// The bytes of a slot the pass reads at encode time, kept for [`note_work`]:
+/// `t71` (the object records, all of it) and `t73` (its first [`GATE_BYTES`]),
+/// and nothing else.
+#[cfg(windows)]
+pub(crate) fn note_read(register: u32, bytes: &[u8]) {
+    if !wants_work() {
+        return;
+    }
+    let slot = match register {
+        71 => &RECORDS,
+        73 => &STRANDS,
+        _ => return,
+    };
+    // The object records are 54 KB whole; the strand records are the title's
+    // buffer and are cut to what the sample reads.
+    let keep = if register == 71 { bytes.len() } else { GATE_BYTES };
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(bytes[..keep.min(bytes.len())].to_vec());
+}
+
+/// One dispatch of the pass, as its window's line prints it: the threads the
+/// port launches (`groups` of `group_size`, or, from a record table, the counts
+/// the record held at encode time, `args`), and what the pass's own bytes say
+/// its work is. `task` is the object record the shader indexes `t71` by, its
+/// fourth root constant.
+#[cfg(windows)]
+pub(crate) fn note_work(
+    groups: Option<[u32; 3]>,
+    group_size: [u64; 3],
+    args: Option<[u32; 3]>,
+    constants: Option<(u32, u32)>,
+) {
+    if !on() {
+        return;
+    }
+    let said = SAID.fetch_add(1, Ordering::Relaxed);
+    let records = RECORDS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let strands = STRANDS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let work = constants.and_then(|(flag, task)| {
+        let records = records.as_deref()?;
+        let copied = records.get(task as usize * RECORD..(task as usize + 1) * RECORD)?;
+        let mut gates = gates(copied, strands.as_deref().unwrap_or_default(), flag);
+        if let Some(g) = &mut gates {
+            g.task = task;
+        }
+        gates
+    });
+    if said >= CAPTURES {
+        return;
+    }
+    tracing::info!(
+        frame = crate::frame::current(),
+        work = %work_line(groups, group_size, args, work),
+        "hair work: what CS_VisHair's dispatch launches against what the pass's own \
+         record and strand bytes say its work is, the first dispatches of the window \
+         (VICTORY_VISHAIR_PROBE)"
+    );
+}
+
 /// Whether a dispatch of `hash` runs in an encoder of its own, given whether the
 /// switch is on.
 pub(crate) fn alone_with(on: bool, hash: &str) -> bool {
@@ -522,6 +751,8 @@ pub(crate) fn report(frame: u64) {
     let snapshot = snapshot_line();
     if on() {
         WANT.store(true, Ordering::Relaxed);
+        // The next window reads the work of its own first dispatches.
+        SAID.store(0, Ordering::Relaxed);
     }
     tracing::info!(
         frame,
@@ -665,5 +896,84 @@ mod tests {
     fn the_output_memory_is_printed_as_its_address_and_length() {
         assert_eq!(memory_of(0x1000, 0x3000), "0x1000+8192");
         assert_eq!(memory_of(0x1000, 0x1000), "0x1000+0", "a span of nothing");
+    }
+
+    /// An object record with the fields the pass reads, as `t71` holds them:
+    /// a count in the high byte (`flag != 0`'s byte) and in the one below it.
+    fn object(n: u32, segments: (u32, u32), mask: u32, instance: u32) -> Vec<u8> {
+        let mut record = vec![0u8; RECORD];
+        let mut put = |at: usize, v: u32| record[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(REC_N, (n << 24) | (n << 16));
+        put(REC_INSTANCE, instance);
+        put(REC_MASK, mask << 24);
+        put(REC_A, segments.0);
+        put(REC_B, segments.1);
+        record
+    }
+
+    /// `strands` strands of `n` records, each record's tail set by `tail`.
+    fn strand_records(n: u32, strands: usize, tail: impl Fn(usize) -> u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; STRAND_RECORD * n as usize * strands];
+        for s in 0..strands {
+            let at = s * STRAND_RECORD * n as usize + (n as usize - 1) * STRAND_RECORD + STRAND_TAIL;
+            bytes[at..at + 2].copy_from_slice(&tail(s).to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn the_work_is_the_records_own_fields_where_the_shader_reads_them() {
+        let record = object(4, (9, 6), 0b0101, 12);
+        // 1.0 in `f16` keeps a strand, and so does anything above `1e-4`.
+        let strands = strand_records(4, 3, |s| if s == 1 { 0 } else { 0x3c00 });
+        let gates = gates(&record, &strands, 1).expect("a record and its strands");
+        assert_eq!(gates.n, 4, "the record count is a byte of `0x54`");
+        assert_eq!(
+            super::gates(&record, &strands, 0).map(|g| g.n),
+            Some(4),
+            "and the same from the byte above it"
+        );
+        assert_eq!(gates.strands, 15, "the two counts at `0x104`/`0x10c` add");
+        assert_eq!(gates.mask, 0b0101, "the 2x2 parity mask is the top byte of `0x8c`");
+        assert_eq!(gates.instance, 12);
+        assert_eq!((gates.alive, gates.looked), (2, 3), "one strand's tail is zero");
+    }
+
+    #[test]
+    fn a_tail_at_or_below_the_threshold_kills_its_strand() {
+        // The shader keeps a lane only where `1e-4 < f16`, and the nearest
+        // `f16` below that constant is 1677: 1678 is the first that is above.
+        assert!(!tail_kept(0), "a zero tail: the whole strand ends at 0x230");
+        assert!(!tail_kept(1677));
+        assert!(tail_kept(1678));
+        assert!(tail_kept(0x3c00), "1.0");
+        assert!(!tail_kept(0xbc00), "negative, however large its bits");
+    }
+
+    #[test]
+    fn a_record_or_a_tail_that_is_not_all_there_says_nothing() {
+        assert!(gates(&[0u8; 8], &[], 0).is_none(), "a record cut short");
+        assert!(gates(&[0u8; RECORD], &[], 0).is_some(), "a zero record is a record");
+        let short = vec![0u8; STRAND_RECORD - 2];
+        let gates = gates(&object(2, (0, 0), 0, 0), &short, 1).expect("a record");
+        assert_eq!((gates.alive, gates.looked), (0, 0), "no whole strand to look at");
+    }
+
+    #[test]
+    fn the_work_line_prints_the_threads_asked_for_and_launched() {
+        let record = object(3, (7, 0), 0xf, 1);
+        let strands = strand_records(3, 2, |_| 0x3c00);
+        let work = gates(&record, &strands, 1).expect("a record");
+        // 2 groups of 64 threads = 128 launched; the shader asks for
+        // 7 * (3 - 1) = 14.
+        let line = work_line(Some([2, 1, 1]), [64, 1, 1], None, Some(work));
+        assert!(line.contains("form=direct groups=2x1x1 tg=64x1x1 launched=128"), "{line}");
+        assert!(line.contains("need=14"), "{line}");
+        assert!(line.contains("mask=0xf"), "{line}");
+        assert!(line.contains("tails=2/2"), "{line}");
+        let indirect = work_line(None, [64, 1, 1], Some([5, 1, 1]), None);
+        assert!(indirect.contains("form=indirect args=5x1x1 at encode"), "{indirect}");
+        assert!(indirect.contains("launched=320"), "{indirect}");
+        assert!(indirect.ends_with("work=-"), "{indirect}");
     }
 }

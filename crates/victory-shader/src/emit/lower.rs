@@ -27,6 +27,7 @@ mod buffer;
 mod bvh;
 mod code_table;
 mod denormal;
+mod flush;
 mod pages;
 mod smem_pages;
 use smem_pages::SmemPage;
@@ -470,6 +471,10 @@ struct Lower<'a> {
     /// DXIL block (`denormal::Tested`): one test answers for every multiply
     /// of one of them in the block.
     tested: denormal::Tested,
+    /// The value the block made for each value it flushed (`flush::Flushes`):
+    /// the flush is a pure function of the value, so one answers for every
+    /// later use of it in the block.
+    flushes: flush::Flushes,
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
     /// The program synchronizes across threadgroups through device memory
@@ -1146,6 +1151,7 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             tested: Map::default(),
+            flushes: Map::default(),
             writes_uavs,
             device_sync,
             heap: [false; 2],
@@ -2993,61 +2999,6 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// A 32-bit denormal as the console's float mode reads it: a zero of its
-    /// sign, decided on the bits (the host's own denormal mode varies).
-    fn ftz(&mut self, f: V) -> V {
-        if let Some(r) = self.ftz_known(f) {
-            return r;
-        }
-        let c = self.cur;
-        let x = self.as_int(f);
-        let (exp, sign, zero) = (
-            self.s.m.i32(0x7F80_0000),
-            self.s.m.i32(0x8000_0000),
-            self.s.m.i32(0),
-        );
-        let e = self.s.m.bin(c, Bin::And, x, exp);
-        let den = self.s.m.cmp(c, pred::EQ, e, zero);
-        let s = self.s.m.bin(c, Bin::And, x, sign);
-        let r = self.s.m.select(c, den, s, x);
-        let r = self.as_float(r);
-        self.note_flushed(r);
-        r
-    }
-
-    /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
-    /// FMax/FMin, but of the operands with denormals read as zeros and with
-    /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
-    /// select DXIL specifies gives either zero.
-    fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        let r = match self.max_min_known(max, a, b) {
-            Some(r) => r,
-            None => {
-                let (a, b) = (self.ftz(a), self.ftz(b));
-                self.max_min_flushed(max, a, b)
-            }
-        };
-        self.note_flushed(r);
-        r
-    }
-
-    /// [`Self::max_min`] of operands without denormals.
-    fn max_min_flushed(&mut self, max: bool, a: V, b: V) -> V {
-        let c = self.cur;
-        let r = self.binary(if max { 35 } else { 36 }, a, b);
-        let (ia, ib) = (self.as_int(a), self.as_int(b));
-        let either = self.s.m.bin(c, Bin::Or, ia, ib);
-        let magnitude = self.s.m.i32(0x7FFF_FFFF);
-        let either = self.s.m.bin(c, Bin::And, either, magnitude);
-        let zero = self.s.m.i32(0);
-        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
-        // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
-        let op = if max { Bin::And } else { Bin::Or };
-        let sign = self.s.m.bin(c, op, ia, ib);
-        let signed = self.as_float(sign);
-        self.s.m.select(c, zeros, signed, r)
-    }
-
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
         self.s.op(
             self.cur,
@@ -3271,25 +3222,6 @@ impl<'a> Lower<'a> {
         let is0 = self.s.m.cmp(c, pred::EQ, w, zero);
         let keep = self.s.m.bin(c, Bin::Or, full, is0);
         self.s.m.select(c, keep, r, t)
-    }
-
-    /// The median of three. With a NaN among them the hardware gives the
-    /// minimum of the three instead (the host's minimum skips NaNs, so that
-    /// is the smallest number among them).
-    fn med3(&mut self, a: V, b: V, third: V) -> V {
-        let c = self.cur;
-        let (a, b, third) = (self.ftz(a), self.ftz(b), self.ftz(third));
-        let lo = self.max_min_flushed(false, a, b);
-        let hi = self.max_min_flushed(true, a, b);
-        let t = self.max_min_flushed(false, hi, third);
-        let median = self.max_min_flushed(true, lo, t);
-        let least = self.max_min_flushed(false, lo, third);
-        let ab = self.s.m.cmp(c, pred::UNO, a, b);
-        let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
-        let nan = self.s.m.bin(c, Bin::Or, ab, nan3);
-        let r = self.s.m.select(c, nan, least, median);
-        self.note_flushed(r);
-        r
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it

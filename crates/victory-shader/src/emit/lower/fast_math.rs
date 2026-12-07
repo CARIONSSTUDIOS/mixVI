@@ -41,11 +41,9 @@
 //!
 //! # Values known flushed
 //!
-//! Mac ([`Mac::fast_flush`], `emit::Options::fast_flush`,
-//! `VICTORY_FAST_FLUSH=1`; this line's, in the same spirit). The flush
-//! ([`Lower::ftz`]: five instructions on the bits) is the identity on a
-//! value that is no denormal, and some values the lowering makes cannot
-//! be one ([`Known::flushed`]):
+//! The flush ([`Lower::ftz`]: four instructions on the bits) is the
+//! identity on a value that is no denormal, and some values the lowering
+//! makes cannot be one ([`Known::flushed`]):
 //!
 //! * what the flush itself gives;
 //! * a minimum or maximum ([`Lower::max_min`], with or without the
@@ -54,13 +52,18 @@
 //!   fix-up's zero; where a shortcut keeps an operand unflushed, the
 //!   constant beats it and a denormal gives the constant;
 //! * a result after the output modifier, which flushes ([`Lower::write_f`]),
-//!   and a clamp to [0, 1] of a flushed value (it gives the value, 0 or 1);
-//! * a value converted from an integer ([`Known::from_int`]);
-//! * a constant: its flush is worked out here, as a constant.
+//!   and a clamp to [0, 1] of a flushed value (it gives the value, 0 or 1).
 //!
 //! So `v_max3_f32` flushes its first result no more, nor does a minimum of
 //! a maximum (`min(max(x, 0), 1)` written as two instructions) or a
-//! median of a clamp.
+//! median of a clamp. These facts cost no instruction and hold of the
+//! console's own semantics, so they are used with or without a switch.
+//!
+//! Mac ([`Mac::fast_flush`], `emit::Options::fast_flush`,
+//! `VICTORY_FAST_FLUSH=1`; this line's, in the same spirit) adds two more
+//! reasons a value is no denormal: a value converted from an integer
+//! ([`Known::from_int`]), and a constant, whose flush is worked out here
+//! as a constant.
 
 use super::*;
 
@@ -75,7 +78,8 @@ pub(super) struct Known {
     /// Values converted from integers (`v_cvt_f32_*`): +0, or finite and at
     /// least 1 in size.
     pub from_int: Set<V>,
-    /// Values that are no denormal ([`Mac::fast_flush`]; the module notes).
+    /// Values that are no denormal (the module notes, "Values known
+    /// flushed").
     pub flushed: Set<V>,
 }
 
@@ -93,20 +97,22 @@ impl Lower<'_> {
     }
 
     /// Notes that `f` is no denormal (the module notes, "Values known
-    /// flushed"), with [`Mac::fast_flush`].
+    /// flushed").
     pub(super) fn note_flushed(&mut self, f: V) {
-        if self.x.mac.fast_flush {
-            self.known.flushed.insert(f);
-        }
+        self.known.flushed.insert(f);
     }
 
     /// [`Lower::ftz`] of a value known: itself, or a constant's flush as a
-    /// constant; `None` otherwise, or without [`Mac::fast_flush`].
+    /// constant; `None` otherwise, or a value [`Mac::fast_flush`] alone
+    /// knows about.
     pub(super) fn ftz_known(&mut self, f: V) -> Option<V> {
+        if self.known.flushed.contains(&f) {
+            return Some(f);
+        }
         if !self.x.mac.fast_flush {
             return None;
         }
-        if self.known.flushed.contains(&f) || self.known.from_int.contains(&f) {
+        if self.known.from_int.contains(&f) {
             return Some(f);
         }
         let k = *self.known.consts.get(&f)?;

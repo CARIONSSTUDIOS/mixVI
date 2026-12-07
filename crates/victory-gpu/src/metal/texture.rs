@@ -2077,7 +2077,7 @@ fn pixel(desc: &ResourceDesc) -> u64 {
 fn storage_pixel(desc: &ResourceDesc) -> u64 {
     let raw = pixel(desc);
     if desc.flags & (RENDER_TARGET | UNORDERED) != 0 {
-        format::writable_color(raw)
+        format::writable_color(desc.format, raw)
     } else {
         raw
     }

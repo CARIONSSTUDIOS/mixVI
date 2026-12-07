@@ -5232,8 +5232,11 @@ mod tests {
 
     #[test]
     fn packed_sun_mask_accepts_normalized_writes() {
-        if !crate::switch::on("VICTORY_METAL_WRITABLE_SUN_MASK") {
-            println!("SKIPPED packed_sun_mask_accepts_normalized_writes: needs VICTORY_METAL_WRITABLE_SUN_MASK=1");
+        // The mask's storage is the expanded one unless the run says `0`
+        // (`crate::packed_color`); with the packed storage there is no shader
+        // write to test.
+        if !crate::packed_color::on() {
+            println!("SKIPPED packed_sun_mask_accepts_normalized_writes: VICTORY_METAL_WRITABLE_SUN_MASK=0");
             return;
         }
         let Some(m) = crate::metal::metal() else {

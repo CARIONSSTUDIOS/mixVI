@@ -1124,6 +1124,9 @@ fn workers() {
                         }
                     }
                     SubmitJob::Present { frame, size, texture, overlay, mut timing } => {
+                        if parallel {
+                            drain_encodes();
+                        }
                         if let Some(timing) = &mut timing {
                             timing.start();
                         }

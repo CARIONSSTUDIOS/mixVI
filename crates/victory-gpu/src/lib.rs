@@ -122,6 +122,10 @@ mod indirect;
 // plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod int_clear;
+// mac: `VICTORY_GHOST_FIX`, the narrowing of `VICTORY_METAL_KEEP_STALE`; plain
+// std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod keep_stale;
 pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;

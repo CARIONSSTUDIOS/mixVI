@@ -247,6 +247,10 @@ struct SlotMeta {
     /// Non-zero when this slot views an uncreated GPU target at `memory` that
     /// should wake when that target is created.
     deferred_target_memory: usize,
+    /// The console memory this slot's view names, whatever made it deferred
+    /// (`0` when the view names none): what [`keeps_last_picture`] compares a
+    /// kept picture against under `VICTORY_GHOST_FIX`.
+    deferred_memory: usize,
     /// True when this slot should stay skipped by speculative scans
     /// (`DEFERRED_TARGET_KEY`: unwritten target SRVs and depth UAVs).
     skip_speculative_target: bool,
@@ -1301,14 +1305,24 @@ impl MetalHeap {
         );
         let keeps = meta.deferred && !writable && keep_stale() && {
             let bit = 1u64 << (idx_u & 63);
+            // SAFETY: inside our entries.
+            let prev = unsafe { self.entries.add(idx_u).read() };
+            let prev_null = self.slot_nulls[idx_u].load(Ordering::Relaxed);
+            // `VICTORY_GHOST_FIX`: the picture this slot shows is another
+            // texture's when the slot has been rebound to a memory of its own.
+            let foreign = crate::keep_stale::foreign(
+                ghost_fix(),
+                meta.deferred_memory,
+                stripe.get(&index).map(|t| t.memory),
+            );
             self.depth_bits[idx_u >> 6].load(Ordering::Relaxed) & bit == 0
                 && self.texback_bits[idx_u >> 6].load(Ordering::Relaxed) & bit == 0
-                && keeps_last_picture(
-                    // SAFETY: inside our entries.
-                    unsafe { self.entries.add(idx_u).read() },
-                    self.slot_nulls[idx_u].load(Ordering::Relaxed),
-                    null_view,
+                && crate::keep_stale::keeps_last_picture(
                     had_tex,
+                    prev.view != 0 && prev.view != prev_null,
+                    prev_null,
+                    null_view,
+                    foreign,
                 )
         };
         let (entry, new_tex) = if keeps {
@@ -2052,6 +2066,12 @@ pub(crate) fn keep_stale() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_KEEP_STALE"))
 }
 
+/// `VICTORY_GHOST_FIX=1` (off by default): narrows [`keep_stale`] to what its
+/// own purpose asks for — a slot may keep the picture it showed while its view
+/// is not made yet only if that picture is of the console memory the view
+/// names. See `crate::keep_stale`, where the rule and its tests live.
+pub(crate) use crate::keep_stale::ghost_fix;
+
 /// Slots left showing their last picture instead of a 1x1 stand-in
 /// ([`keep_stale`]), and slots left with the stand-in anyway: the picture they
 /// wanted was not made and they had none of their own to keep.
@@ -2173,16 +2193,6 @@ pub(crate) fn stale_stats() -> (u64, u64, StoodInWhy) {
         STOOD_IN.swap(0, Ordering::Relaxed),
         StoodInWhy(why),
     )
-}
-
-/// Whether a slot's own last picture may stand in for a view it cannot make:
-/// the slot still shows a texture (`had_tex`, and `prev` is not the stand-in
-/// `prev_null` it would fall back to) and its previous view wanted the same
-/// stand-in as this one (`prev_null == null_view`, so the same Metal texture
-/// type and format kind: a typed access must find the kind of texture it
-/// declares, or the GPU faults).
-fn keeps_last_picture(prev: Entry, prev_null: u64, null_view: u64, had_tex: bool) -> bool {
-    had_tex && null_view != 0 && prev_null == null_view && prev.view != 0 && prev.view != prev_null
 }
 
 /// Wrap instance `wrap_id` is gone: every slot still made from it is null
@@ -2690,6 +2700,9 @@ fn texture_entry(
     // (`VICTORY_METAL_TEXTURE_CULL`): the title prepares far more textures
     // while loading than a frame draws.
     let asked = desc.map(|d| d[0]).unwrap_or(0);
+    // `VICTORY_GHOST_FIX`: the memory this view names, recorded on every
+    // deferral so a kept picture can be told from another texture's.
+    let names = crate::resource::texture_memory(resource).map_or(0, |(m, _)| m as usize);
     // Defer uncreated GPU targets during non-creating heap syncs or speculative
     // scans (for SRVs and depth UAVs): unwritten targets read as zeros (same as
     // `null_view`) and depth UAVs only sync via explicit root descriptor tables.
@@ -2733,6 +2746,7 @@ fn texture_entry(
                 }
                 meta.skip_speculative_target = skip_spec;
                 meta.deferred = true;
+                meta.deferred_memory = names;
                 crate::metal::texture::note_target_deferred();
                 return None;
             }
@@ -2751,6 +2765,7 @@ fn texture_entry(
             None if crate::metal::texture::take_refused() => {
                 meta.deferred = true;
                 meta.stand_in = Some(StandIn::Refused);
+                meta.deferred_memory = names;
                 return None;
             }
             // The copy was asked for and brought nothing: the slot keeps its
@@ -2766,6 +2781,7 @@ fn texture_entry(
                     crate::resource::texture_memory(resource).is_some(),
                 ) {
                     meta.deferred = true;
+                    meta.deferred_memory = names;
                 }
                 return None;
             }
@@ -2776,6 +2792,7 @@ fn texture_entry(
             None => {
                 meta.deferred = true;
                 meta.stand_in = Some(StandIn::NotCached);
+                meta.deferred_memory = names;
                 return None;
             }
         }
@@ -4834,21 +4851,6 @@ mod tests {
         crate::metal::texture::forget_at(later_memory as u64);
         // SAFETY: the heap is dropped and the records are no longer used.
         unsafe { VirtualFree(address as *mut _, 0, MEM_RELEASE) };
-    }
-
-    /// The rule behind the keep: a slot shows a texture of its own, and its
-    /// previous view wanted the same stand-in (the same Metal type and format
-    /// kind) as the one it cannot make.
-    #[test]
-    fn only_a_texture_of_the_same_type_as_the_missing_picture_is_kept() {
-        let own = Entry { gpu: 0, view: 41, metadata: 0 };
-        let its_stand_in = Entry { gpu: 0, view: 7, metadata: 0 };
-        assert!(keeps_last_picture(own, 7, 7, true), "same type and kind, a texture of its own");
-        assert!(!keeps_last_picture(own, 7, 9, true), "the new view asks for another type or kind");
-        assert!(!keeps_last_picture(its_stand_in, 7, 7, true), "the slot already shows a stand-in");
-        assert!(!keeps_last_picture(own, 0, 7, true), "no stand-in was recorded for the previous view");
-        assert!(!keeps_last_picture(own, 7, 7, false), "a buffer view, whose address went");
-        assert!(!keeps_last_picture(Entry::default(), 7, 7, true), "a slot that showed nothing");
     }
 
     #[test]

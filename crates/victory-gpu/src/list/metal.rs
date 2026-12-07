@@ -1168,7 +1168,9 @@ impl Recording {
         // A shader taking views from the heap itself may sample any slot:
         // refresh any re-queued/woken slots immediately, and make deferred
         // copies (once a frame) into the cache's spare room
-        // (`VICTORY_METAL_TEXTURE_CULL`).
+        // (`VICTORY_METAL_TEXTURE_CULL`). A slot whose copy brought nothing for
+        // want of the title texture's memory is asked again here too, a bounded
+        // number a frame (`VICTORY_METAL_STANDIN_FIX`, `crate::standin_retry`).
         if t.heap
             && let Some((start, _, step, twin)) = self.heap_spans[0]
         {
@@ -1176,6 +1178,7 @@ impl Recording {
             if crate::metal::texture::cull_on() {
                 twin.make_all_deferred(crate::frame::current(), start, step);
             }
+            twin.retry_stand_ins(crate::frame::current(), start, step);
         }
         // Each table the stage reads: batch-mirror any newly written slots
         // (sharing one `BUILDING` read lock, `WrapCacheGuard`, stripe lock,

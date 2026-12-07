@@ -1050,10 +1050,12 @@ fn heap_sync_fast_rule(value: Option<&str>) -> bool {
 }
 
 /// Whether a slot whose copy could not be made because the title's texture has
-/// no memory yet is asked for again on a later sync, instead of settling on
+/// no memory yet is asked for again on a later frame, instead of settling on
 /// its 1x1 stand-in under its own record's key, where nothing asks again and
-/// the picture stays black for good (`StandIn::MakeFailed`). Off unless
-/// `VICTORY_METAL_STANDIN_FIX=1`.
+/// the picture stays black for good (`StandIn::MakeFailed`). The asking is
+/// bounded per heap and per resource by `crate::standin_retry`: asking on every
+/// sync that covered the slot's page cost run iso4-a a third of its frames. Off
+/// unless `VICTORY_METAL_STANDIN_FIX=1`.
 ///
 /// The larp handle path already treats "not made yet" as a refusal, for the
 /// same reason (`metal/texture.rs`: "Without it the slot stayed null for good
@@ -1064,7 +1066,7 @@ pub(crate) fn standin_fix() -> bool {
         let on = standin_fix_rule(std::env::var("VICTORY_METAL_STANDIN_FIX").ok().as_deref());
         if on {
             tracing::info!(
-                "VICTORY_METAL_STANDIN_FIX=1: a slot whose copy brought nothing for want of the title texture's memory is asked for again, instead of settling on its 1x1 stand-in"
+                "VICTORY_METAL_STANDIN_FIX=1: a slot whose copy brought nothing for want of the title texture's memory is asked for again on a later frame (a bounded batch a frame, one ask per resource every VICTORY_METAL_STANDIN_RETRY_FRAMES frames), instead of settling on its 1x1 stand-in"
             );
         }
         on

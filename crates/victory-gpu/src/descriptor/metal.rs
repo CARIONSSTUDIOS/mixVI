@@ -254,6 +254,11 @@ struct SlotMeta {
     /// True when this slot should stay skipped by speculative scans
     /// (`DEFERRED_TARGET_KEY`: unwritten target SRVs and depth UAVs).
     skip_speculative_target: bool,
+    /// The title texture whose copy was asked for and brought nothing for want
+    /// of its memory, to be asked for again at a bounded rate
+    /// (`crate::standin_retry`, `VICTORY_METAL_STANDIN_FIX`); 0 when this slot
+    /// is not one.
+    retry_resource: usize,
 }
 
 /// A title heap's Metal twin.
@@ -284,6 +289,10 @@ pub(crate) struct MetalHeap {
     /// The frame a heap-direct draw last made every deferred slot
     /// ([`MetalHeap::make_all_deferred`]).
     made_all: AtomicU64,
+    /// The frame this heap last asked for its failed makes again
+    /// ([`MetalHeap::retry_stand_ins`]); a heap-direct draw is recorded more
+    /// than once a frame, and the asks are once a frame.
+    retried: AtomicU64,
     /// Wrapping scan cursor for [`MetalHeap::make_all_deferred`] so stopping
     /// when speculative room runs out resumes past the already-visited prefix
     /// rather than starving higher heap slots.
@@ -292,6 +301,10 @@ pub(crate) struct MetalHeap {
     /// wraps arrive, and the wrap epoch when we last checked them.
     forgotten: Mutex<Vec<u32>>,
     forgotten_epoch: AtomicU64,
+    /// Slots whose copy was asked for and brought nothing for want of the
+    /// title texture's memory, asked again a bounded number a frame
+    /// (`crate::standin_retry`, `VICTORY_METAL_STANDIN_FIX`).
+    retry: Mutex<crate::standin_retry::Pending>,
     /// Demoted textures that the speculative scan should refill ahead of new guesses.
     demoted: Mutex<Vec<u32>>,
     /// A view heap's page table, view addresses and shared read-only view marks.
@@ -370,9 +383,11 @@ impl MetalHeap {
             tex_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             scanned: AtomicU64::new(u64::MAX),
             made_all: AtomicU64::new(u64::MAX),
+            retried: AtomicU64::new(u64::MAX),
             deferred_cursor: AtomicU32::new(0),
             forgotten: Mutex::new(Vec::new()),
             forgotten_epoch: AtomicU64::new(0),
+            retry: Mutex::new(crate::standin_retry::Pending::new(crate::standin_retry::MAX)),
             demoted: Mutex::new(Vec::new()),
             memory: None,
             strides: None,
@@ -1467,7 +1482,88 @@ impl MetalHeap {
             old_tex,
             old_depth,
         ));
+        // The copy this slot asked for brought nothing for want of the title
+        // texture's memory: it keeps its stand-in under its own key (nothing
+        // re-mirrors it) and is asked again at a bounded rate
+        // (`VICTORY_METAL_STANDIN_FIX`, [`Self::retry_stand_ins`]).
+        if meta.retry_resource != 0
+            && !self.retry.lock().unwrap_or_else(|e| e.into_inner()).note(index, meta.retry_resource)
+        {
+            note_retry_dropped();
+        }
         (drop_item, wrap_noted)
+    }
+
+    /// Asks again, once a frame, for a bounded number of the slots whose copy
+    /// brought nothing for want of the title texture's memory
+    /// (`VICTORY_METAL_STANDIN_FIX`, [`crate::standin_retry`]): at most
+    /// `per_frame` slots a frame, one per resource, no resource more often than
+    /// every `frames` frames. A slot whose ask brings its picture stops being
+    /// asked; one that brings nothing is held again.
+    pub(crate) fn retry_stand_ins(&self, frame: u64, start: u64, step: u64) {
+        if self.retried.swap(frame, Ordering::AcqRel) == frame {
+            return;
+        }
+        let frames = crate::standin_retry::frames();
+        let batch = {
+            let mut retry = self.retry.lock().unwrap_or_else(|e| e.into_inner());
+            if retry.is_empty() {
+                return;
+            }
+            retry.take(frame, frames, crate::standin_retry::per_frame())
+        };
+        if batch.is_empty() {
+            return;
+        }
+        // A refusal still holds new copies off, and an ask needs room in the
+        // cache: the asks would only repeat themselves
+        // (`VICTORY_METAL_TEXTURE_CACHE_MB`). Both leave the batch held.
+        if crate::metal::texture::waiting_after_refusal() || !crate::metal::texture::speculative_room() {
+            let mut retry = self.retry.lock().unwrap_or_else(|e| e.into_inner());
+            for &(index, resource) in &batch {
+                retry.keep(index, resource);
+            }
+            return;
+        }
+        let mut slots: Vec<(u32, u64)> = Vec::with_capacity(batch.len());
+        for &(index, _) in &batch {
+            let at = start + u64::from(index) * step;
+            if crate::host::source_region(at as usize).1 {
+                slots.push((index, at));
+            }
+        }
+        if !slots.is_empty() {
+            // Ascending, so slots of one stripe share one lock and one pass
+            // (`sync_changed_serial`).
+            slots.sort_unstable_by_key(|&(index, _)| index);
+            RETRIES_ASKED.fetch_add(slots.len() as u64, Ordering::Relaxed);
+            crate::metal::texture::speculative(|| self.sync_changed(&slots, true));
+        }
+        let mut landed = 0u64;
+        let mut unrepaired = 0u64;
+        let asked: std::collections::HashSet<u32> = slots.iter().map(|&(index, _)| index).collect();
+        {
+            let mut retry = self.retry.lock().unwrap_or_else(|e| e.into_inner());
+            for &(index, resource) in &batch {
+                if self.stands_in(index) {
+                    // Asked again and still standing in: held, `frames` out.
+                    retry.keep(index, resource);
+                    if asked.contains(&index) {
+                        unrepaired += 1;
+                    }
+                } else if asked.contains(&index) {
+                    // The ask brought its picture: it is not asked again.
+                    retry.done(index);
+                    landed += 1;
+                } else {
+                    // Its page is not mapped, so it was not asked: held, or it
+                    // would be dropped for good.
+                    retry.keep(index, resource);
+                }
+            }
+        }
+        RETRIES_LANDED.fetch_add(landed, Ordering::Relaxed);
+        RETRIES_UNREPAIRED.fetch_add(unrepaired, Ordering::Relaxed);
     }
 
     /// Makes slot `index`'s entry from the title's record at `handle`.
@@ -2100,7 +2196,9 @@ pub(crate) enum StandIn {
     TargetDepth = 4,
     /// The copy was asked for and still did not come (the title texture has no
     /// memory yet), which leaves the slot on the stand-in under its own
-    /// record's key: nothing asks again until the title rewrites the slot.
+    /// record's key: nothing asks again until the title rewrites the slot, or
+    /// a bounded retry does where `VICTORY_METAL_STANDIN_FIX` is on
+    /// ([`MetalHeap::retry_stand_ins`], `crate::standin_retry`).
     MakeFailed = 5,
     /// The wrap instance the slot's view named went: its view is gone
     /// ([`forget_uses`]) and nothing may read it.
@@ -2148,6 +2246,57 @@ pub(crate) fn sampled_stand_in_stats() -> (u64, u64) {
     (
         SAMPLED_STAND_IN.swap(0, Ordering::Relaxed),
         SAMPLED_AFTER_MAKE.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// Makes that brought nothing, split by whether the view names a title texture
+/// at all: one with no texture behind it (a null record) can never have a copy
+/// made, so asking again is only worth doing for the other kind.
+static MAKE_FAILED_NO_TEXTURE: AtomicU64 = AtomicU64::new(0);
+static MAKE_FAILED_WITH_TEXTURE: AtomicU64 = AtomicU64::new(0);
+/// Retries `VICTORY_METAL_STANDIN_FIX` asked for: the slots asked again, the
+/// ones whose ask brought their picture, the ones asked and still standing in,
+/// and the ones a heap had no room to remember.
+static RETRIES_ASKED: AtomicU64 = AtomicU64::new(0);
+static RETRIES_LANDED: AtomicU64 = AtomicU64::new(0);
+static RETRIES_UNREPAIRED: AtomicU64 = AtomicU64::new(0);
+static RETRIES_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a make that brought nothing, with the reason that decides whether a
+/// retry can ever repair it ([`crate::mac_switches::retry_failed_make`]).
+fn note_make_failed(with_texture: bool) {
+    if with_texture {
+        MAKE_FAILED_WITH_TEXTURE.fetch_add(1, Ordering::Relaxed);
+    } else {
+        MAKE_FAILED_NO_TEXTURE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `(make_failed_no_texture, make_failed_with_texture)` since the last call.
+pub(crate) fn make_failed_stats() -> (u64, u64) {
+    (
+        MAKE_FAILED_NO_TEXTURE.swap(0, Ordering::Relaxed),
+        MAKE_FAILED_WITH_TEXTURE.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// Counts nothing here: a heap at its cap of remembered slots leaves this one
+/// on its stand-in (`crate::standin_retry::Pending::note`).
+fn note_retry_dropped() {
+    RETRIES_DROPPED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `(asked, landed, unrepaired, dropped)` since the last call: the slots a
+/// bounded retry asked again for, how many of those got their picture, how
+/// many were asked and are still standing in (a memory that has not arrived
+/// yet, or never will), and how many a heap had no room to remember
+/// (`VICTORY_METAL_STANDIN_FIX`).
+pub(crate) fn standin_retry_stats() -> (u64, u64, u64, u64) {
+    (
+        RETRIES_ASKED.swap(0, Ordering::Relaxed),
+        RETRIES_LANDED.swap(0, Ordering::Relaxed),
+        RETRIES_UNREPAIRED.swap(0, Ordering::Relaxed),
+        RETRIES_DROPPED.swap(0, Ordering::Relaxed),
     )
 }
 
@@ -2772,16 +2921,20 @@ fn texture_entry(
             // stand-in under its own record's key, so nothing asks again
             // unless the title rewrites the slot. Where the title texture has
             // no memory yet (still streaming) the copy may still arrive, so
-            // the slot is asked for again like a refused one
-            // (`VICTORY_METAL_STANDIN_FIX`).
+            // the slot is noted to be asked again at a bounded rate
+            // (`VICTORY_METAL_STANDIN_FIX`, crate::standin_retry), not marked
+            // to be made again: a mark re-mirrors the slot on every sync
+            // covering its page (54,909 rebuilds a frame in run iso4-a
+            // against 2,052, and the title's threads paid for it).
             None => {
                 meta.stand_in = Some(StandIn::MakeFailed);
+                let has_memory = crate::resource::texture_memory(resource).is_some();
+                note_make_failed(has_memory);
                 if crate::mac_switches::retry_failed_make(
                     crate::mac_switches::standin_fix(),
-                    crate::resource::texture_memory(resource).is_some(),
+                    has_memory,
                 ) {
-                    meta.deferred = true;
-                    meta.deferred_memory = names;
+                    meta.retry_resource = resource as usize;
                 }
                 return None;
             }

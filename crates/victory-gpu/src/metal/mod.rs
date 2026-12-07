@@ -871,6 +871,12 @@ impl Metal {
             // `slots_stood_in` is mostly heap entries no draw reads.
             let (slots_stood_in_sampled, slots_stood_in_sampled_stuck) =
                 crate::descriptor::metal::sampled_stand_in_stats();
+            // mac: of the makes that brought nothing, the ones whose record
+            // names a title texture at all (the only ones a retry can repair,
+            // `VICTORY_METAL_STANDIN_FIX`), and that retry's ask/landed/dropped
+            // counts.
+            let make_failed_why = crate::descriptor::metal::make_failed_stats();
+            let standin_retries = crate::descriptor::metal::standin_retry_stats();
             let set = self.residency();
             let (shadows, shadows_bytes, shadow_blocks_bytes) = crate::descriptor::metal::shadow_stats();
             let device_budget = budget::settings().map_or(0, |s| s.budget);
@@ -982,6 +988,8 @@ impl Metal {
                 slots_stood_in_why = ?slots_stood_in_why,
                 slots_stood_in_sampled,
                 slots_stood_in_sampled_stuck,
+                make_failed_why = ?make_failed_why,
+                standin_retries = ?standin_retries,
                 targets_forgotten,
                 device_mib = set.allocated >> 20,
                 device_budget_mib = device_budget >> 20,

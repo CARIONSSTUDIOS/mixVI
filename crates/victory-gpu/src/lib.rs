@@ -229,6 +229,10 @@ mod metal_early;
 // render thread (`VICTORY_METAL_ASYNC_UPLOAD`); plain std, so its tests run
 // everywhere.
 mod metal_async_upload;
+// mac: ask again, at a bounded rate, for the slots whose copy brought nothing
+// for want of the title texture's memory (`VICTORY_METAL_STANDIN_FIX`); plain
+// std, so its tests run everywhere.
+mod standin_retry;
 mod whole_changed;
 mod hot_pages;
 // Its rules are plain std, so their tests run everywhere.

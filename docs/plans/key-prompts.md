@@ -1,6 +1,6 @@
 # Keyboard keys in the button prompts (phase 2)
 
-A plan, waiting for acceptance and for the prompts probe. No code yet. Read: `docs/plans/keyboard-mouse.md`
+Accepted 2026-12-07. Decision: a cap shows the key of the layer in force (on foot or driving), not both. Switching pictures when the player changes device (pad to keyboard and back) comes later, once the probe shows the title asks for the movie again. Read: `docs/plans/keyboard-mouse.md`
 ("Prompts in keys"), the prompts research and probe reports, the sibling fork's prompt
 code, `gameinput_keys.rs` and `gameinput.rs`'s `last_device()`. Only offsets, icon
 numbers and names are quoted from the title; none of its files is copied here or into
@@ -161,3 +161,9 @@ labels stop following the device), Wine's outlines may look poor, and a wrong pi
 a black screen or a wrong letter rather than a failed test — so the first real check is
 a before/after pair of the store's hold-to-aim prompt, with `VICTORY_KEY_PROMPTS=0` as
 the way back.
+
+## Decision (2026-12-07)
+
+- Labels: **per layer**, the key the layer in force maps to the button. Not joint.
+- If the probe shows the movie is read only at boot: the caps show the on-foot layer's keys, and a car keeps them. Driving labels then wait for a way to make the title ask again.
+- Device switching (pad pictures back when a pad is used) is a later step, after the probe.

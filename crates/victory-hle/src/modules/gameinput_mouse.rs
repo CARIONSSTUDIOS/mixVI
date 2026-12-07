@@ -10,6 +10,19 @@
 
 /// Pixels of motion that are full stick deflection at sensitivity 1.0.
 pub(super) const FULL: f32 = 60.0;
+/// In the cursor mode, a pointer closer to the window's centre than this is
+/// too still to be a move.
+const STILL: f32 = 2.0;
+/// And one further than this is a recentre answering late, not a move.
+const JUMP: f32 = 300.0;
+
+/// The cursor mode's read: the pointer's offset from the window's centre, or
+/// `None` when it is too still to be a move or too far to be one. Wine can
+/// answer a recentre late, and an answer like that would whip the view round.
+pub(super) fn cursor_offset(dx: f32, dy: f32) -> Option<(f32, f32)> {
+    let length = dx.hypot(dy);
+    (STILL < length && length <= JUMP).then_some((dx, dy))
+}
 
 /// The motion the title has not read yet, and the numbers it becomes a stick
 /// with.
@@ -124,6 +137,12 @@ pub(super) fn raw_input(lparam: isize) {
 #[cfg(windows)]
 pub(super) fn motion() -> (f32, f32) {
     host::motion()
+}
+
+/// The cursor mode's motion since the last call, in pixels.
+#[cfg(windows)]
+pub(super) fn cursor_motion() -> (f32, f32) {
+    host::cursor_motion()
 }
 
 /// What a poll asks of the pointer.
@@ -261,6 +280,20 @@ mod tests {
         assert_eq!(stick(1.0, 0.0, 1.0, 0.0), (1.0 / FULL, 0.0));
     }
 
+    /// The cursor mode reads the pointer's offset from the window's centre,
+    /// drops a recentre that answered 400 px late, and ignores a still one.
+    #[test]
+    fn the_cursor_mode_drops_a_late_warp_and_a_still_pointer() {
+        assert_eq!(cursor_offset(400.0, 0.0), None);
+        assert_eq!(cursor_offset(0.0, -400.0), None);
+        assert_eq!(cursor_offset(1.0, 1.0), None);
+        assert_eq!(cursor_offset(0.0, 0.0), None);
+        assert_eq!(cursor_offset(5.0, -3.0), Some((5.0, -3.0)));
+        // At the limit it is still a move; just past it, it is a warp.
+        assert_eq!(cursor_offset(300.0, 0.0), Some((300.0, 0.0)));
+        assert_eq!(cursor_offset(301.0, 0.0), None);
+    }
+
     /// The pointer is taken when the window gets the focus, and kept.
     #[test]
     fn the_pointer_is_taken_when_the_window_gets_the_focus() {
@@ -335,8 +368,8 @@ mod host {
         RIM_TYPEMOUSE, RegisterRawInputDevices,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        ClipCursor, GetClientRect, GetForegroundWindow, IDC_ARROW, LoadCursorW, SetCursor,
-        SetCursorPos,
+        ClipCursor, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowRect, IDC_ARROW,
+        LoadCursorW, SetCursor, SetCursorPos,
     };
 
     /// The pointer is hidden and clipped, so `WM_SETCURSOR` keeps it that way.
@@ -473,6 +506,45 @@ mod host {
             ClipCursor(std::ptr::null());
             SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
         }
+    }
+
+    /// The window's rectangle on the screen, for the cursor mode's centre.
+    fn centre() -> Option<(i32, i32)> {
+        let window = foreground()?;
+        let mut rect = RECT::default();
+        // SAFETY: room for the rectangle; a hidden window still has one.
+        if unsafe { GetWindowRect(window, &mut rect) } == 0 {
+            return None;
+        }
+        Some((
+            rect.left + (rect.right - rect.left) / 2,
+            rect.top + (rect.bottom - rect.top) / 2,
+        ))
+    }
+
+    /// The pointer's place on the screen.
+    fn pointer() -> Option<(i32, i32)> {
+        let mut point = POINT::default();
+        // SAFETY: room for the point.
+        if unsafe { GetCursorPos(&mut point) } == 0 {
+            return None;
+        }
+        Some((point.x, point.y))
+    }
+
+    /// The cursor mode: the pointer's offset from the middle of the window,
+    /// which is put back there whenever the offset is a move, so the two do
+    /// not fight.
+    pub(super) fn cursor_motion() -> (f32, f32) {
+        let (Some((cx, cy)), Some((px, py))) = (centre(), pointer()) else {
+            return (0.0, 0.0);
+        };
+        let offset = super::cursor_offset((px - cx) as f32, (py - cy) as f32);
+        if offset.is_some() {
+            // SAFETY: a plain call.
+            unsafe { SetCursorPos(cx, cy) };
+        }
+        offset.unwrap_or((0.0, 0.0))
     }
 
     /// The window in front, if it is one of ours.

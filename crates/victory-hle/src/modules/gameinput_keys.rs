@@ -26,6 +26,10 @@ use super::{RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X, Y};
 pub(super) const RESYNC: u8 = 0xC0;
 /// `F`, which sends Y and flips the layer when it comes up.
 const ENTER_OR_LEAVE: u8 = b'F';
+/// The five mouse buttons' virtual keys: left, right, middle, 4 and 5.
+pub(super) const BUTTONS: [u8; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
+/// The left button: the one a click takes the pointer back with.
+pub(super) const LEFT_BUTTON: u8 = BUTTONS[0];
 
 /// Which layer of the layout is in force.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

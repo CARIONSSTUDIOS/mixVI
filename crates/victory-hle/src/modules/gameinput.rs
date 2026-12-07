@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -93,6 +93,10 @@ const POLL: Duration = Duration::from_millis(8);
 /// (`use_input`), or its defaults.
 static SETTINGS: OnceLock<VictoryInput> = OnceLock::new();
 
+/// macOS port: `[input] mouse = 'cursor'`: the pointer read instead of raw
+/// input, for a Wine that delivers no `WM_INPUT`.
+static CURSOR_MODE: AtomicBool = AtomicBool::new(false);
+
 /// macOS port: hands `[input]` to the runtime, before the title runs.
 pub fn use_input(input: &VictoryInput) {
     tracing::info!(
@@ -102,6 +106,10 @@ pub fn use_input(input: &VictoryInput) {
         deadzone = input.mouse_deadzone,
         keys = input.keys.len(),
         "input: the key layout and the mouse ([input] in victory.toml)"
+    );
+    CURSOR_MODE.store(
+        input.mouse == victory_core::config::Mouse::Cursor,
+        Ordering::Relaxed,
     );
     let _ = SETTINGS.set(input.clone());
 }
@@ -190,11 +198,13 @@ fn show_layer(layer: keys::Layer) {
     crate::modules::lifecycle::retitle();
 }
 
-/// Mouse motion since the last poll, in pixels, screen axes (`dy` down).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// The mouse since the last poll: its motion in pixels (screen axes, `dy`
+/// down) and the buttons held, as the keys the layout folds.
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Motion {
     dx: f32,
     dy: f32,
+    buttons: Vec<KeyState>,
 }
 
 /// The virtual keys of `keys`, the form the layout folds.
@@ -703,11 +713,13 @@ impl State {
         // macOS port: the pointer. Esc frees it, so the pause menu has one;
         // losing the window's focus frees it; a click in the window takes it
         // back. Off it, no motion reaches the view.
-        let esc = keys.iter().any(|key| key.virtual_key == 0x1B);
         let focused = mouse.is_some();
+        let Motion { dx, dy, mut buttons } = mouse.unwrap_or_default();
+        let esc = keys.iter().any(|key| key.virtual_key == 0x1B);
+        let click = buttons.iter().any(|b| b.virtual_key == keys::LEFT_BUTTON);
         // The console layout has no mouse: the pointer stays the window's.
         let step = if self.keys.pc() {
-            self.pointer.step(focused, esc, false)
+            self.pointer.step(focused, esc, click)
         } else {
             mouse::Step::Nothing
         };
@@ -716,14 +728,23 @@ impl State {
             mouse::Step::LetGo => mouse::let_go(),
             mouse::Step::Nothing => {}
         }
+        // The click that took the pointer back does not fire, and while the
+        // pointer is free no button reaches the game.
+        if !self.pointer.captured() || (click && step == mouse::Step::Take) {
+            buttons.clear();
+        }
         // The motion since the title's last reading. While the pointer is
         // free nothing is pending, and what a warp left behind is dropped
         // rather than applied later.
-        match mouse {
-            Some(motion) if self.pointer.captured() => self.look.add(motion.dx, motion.dy),
-            _ => self.look.clear(),
+        if self.pointer.captured() {
+            self.look.add(dx, dy);
+        } else {
+            self.look.clear();
         }
-        let held = held_keys(&keys);
+        let mut held = held_keys(&keys);
+        // The mouse's buttons are the layout's; the keyboard's own reading
+        // carries none of them.
+        held.extend(buttons.iter().map(|button| button.virtual_key));
         // macOS port: `F` on its release, or `` ` `` on its press.
         if let Some(layer) = self.flip.step(&held) {
             show_layer(layer);
@@ -1503,6 +1524,9 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         /// macOS port: `VICTORY_INPUT_REFOCUS`.
         refocus: super::mac::Refocus,
+        /// The same filter for the mouse buttons, which the keyboard's list
+        /// leaves out (they are below 0x08).
+        buttons: super::mac::Refocus,
         /// macOS port: `VICTORY_INPUT_WATCH`.
         watch: super::mac::Watch,
         /// macOS port: `VICTORY_PAD_REARM`.
@@ -1556,11 +1580,33 @@ mod host {
         fn mouse(&mut self) -> Option<Motion> {
             // Drained every poll: what a free pointer moved is never applied
             // when it is taken back.
-            let (dx, dy) = super::mouse::motion();
-            if !focused() {
+            let (dx, dy) = if super::CURSOR_MODE.load(Ordering::Relaxed) {
+                super::mouse::cursor_motion()
+            } else {
+                super::mouse::motion()
+            };
+            let focused = focused();
+            // The five buttons are polled, not messaged, and filtered like the
+            // keys: Wine can leave one down that was let go in another app.
+            let mut held: Vec<u8> = if focused {
+                super::keys::BUTTONS
+                    .iter()
+                    .copied()
+                    // SAFETY: plain queries.
+                    .filter(|&button| unsafe { GetAsyncKeyState(i32::from(button)) } < 0)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.buttons.filter(focused, &mut held);
+            if !focused {
                 return None;
             }
-            Some(Motion { dx, dy })
+            Some(Motion {
+                dx,
+                dy,
+                buttons: held.into_iter().map(key_state).collect(),
+            })
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -1812,7 +1858,7 @@ mod tests {
             self.0.lock().unwrap().keys.clone()
         }
         fn mouse(&mut self) -> Option<Motion> {
-            self.0.lock().unwrap().mouse
+            self.0.lock().unwrap().mouse.clone()
         }
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().scripted.clone()
@@ -1831,6 +1877,24 @@ mod tests {
         let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad);
         hub.poll();
         (hub, host)
+    }
+
+    /// The mouse with `dx`, `dy` and no buttons held.
+    fn motion(dx: f32, dy: f32) -> Motion {
+        Motion {
+            dx,
+            dy,
+            buttons: Vec::new(),
+        }
+    }
+
+    /// The mouse, still, holding `buttons`.
+    fn holding(buttons: &[u8]) -> Motion {
+        Motion {
+            dx: 0.0,
+            dy: 0.0,
+            buttons: buttons.iter().copied().map(key).collect(),
+        }
     }
 
     fn key(virtual_key: u8) -> KeyState {
@@ -2163,7 +2227,7 @@ mod tests {
     #[test]
     fn the_mouse_turns_the_right_stick_until_the_title_reads_it() {
         let (hub, host) = fake();
-        host.lock().unwrap().mouse = Some(Motion { dx: 30.0, dy: 0.0 });
+        host.lock().unwrap().mouse = Some(motion(30.0, 0.0));
         hub.poll();
         // No new motion: what the title has not read may not be lost.
         host.lock().unwrap().mouse = Some(Motion::default());
@@ -2178,10 +2242,7 @@ mod tests {
         release(r);
         // A diagonal is no faster than a straight move, and screen down is
         // stick down.
-        host.lock().unwrap().mouse = Some(Motion {
-            dx: 120.0,
-            dy: 120.0,
-        });
+        host.lock().unwrap().mouse = Some(motion(120.0, 120.0));
         hub.poll();
         let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         let (x, y) = (pad(r).right_x, pad(r).right_y);
@@ -2190,17 +2251,66 @@ mod tests {
         release(r);
     }
 
+    /// The mouse's buttons reach the pad through the layout's rows, and never
+    /// the keyboard's own reading.
+    #[test]
+    fn the_mouse_buttons_reach_the_pad_but_not_the_keyboard() {
+        let (hub, host) = fake();
+        host.lock().unwrap().mouse = Some(holding(&[keys::BUTTONS[1]]));
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).left_trigger, 1.0, "the right button aims");
+        release(r);
+        let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+        let count = slot::<extern "system" fn(*const Reading) -> u32, _>(r, 0x70);
+        assert_eq!(count(r), 0, "a button is no key of the keyboard's");
+        release(r);
+        // The left button fires.
+        host.lock().unwrap().mouse = Some(holding(&[keys::LEFT_BUTTON]));
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).right_trigger, 1.0, "the left button fires");
+        release(r);
+    }
+
+    /// Esc frees the pointer for the pause menu, and the click that takes it
+    /// back does not fire.
+    #[test]
+    fn a_click_takes_the_pointer_back_without_firing() {
+        let (hub, host) = fake();
+        host.lock().unwrap().mouse = Some(Motion::default());
+        hub.poll();
+        // Esc: the menu, and the pointer free.
+        host.lock().unwrap().keys = vec![key(0x1B)];
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).buttons, MENU, "Esc is the pause menu");
+        release(r);
+        // A click takes it back, and is swallowed.
+        host.lock().unwrap().keys.clear();
+        host.lock().unwrap().mouse = Some(holding(&[keys::LEFT_BUTTON]));
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r), PadState::default(), "the recapturing click is swallowed");
+        release(r);
+        // Held on the next poll, it fires.
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).right_trigger, 1.0);
+        release(r);
+    }
+
     /// Off the focus: no motion, no buttons, and what was pending is dropped.
     #[test]
     fn without_the_focus_the_mouse_moves_nothing() {
         let (hub, host) = fake();
-        host.lock().unwrap().mouse = Some(Motion { dx: 30.0, dy: 0.0 });
+        host.lock().unwrap().mouse = Some(motion(30.0, 0.0));
         hub.poll();
         let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(r).right_x, 0.5);
         release(r);
         // Cmd-Tab away: what was pending goes with the focus.
-        host.lock().unwrap().mouse = Some(Motion { dx: 12.0, dy: 0.0 });
+        host.lock().unwrap().mouse = Some(motion(12.0, 0.0));
         hub.poll();
         host.lock().unwrap().mouse = None;
         hub.poll();

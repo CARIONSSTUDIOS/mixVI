@@ -2444,6 +2444,9 @@ pub(crate) fn promote_bake_copy(
 }
 
 fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
+    // A recording thread's whole wait on the frame path is here: the texture
+    // map, larp's handle state and the slot it rebuilds (stall_watch).
+    let _at = crate::stall_watch::enter(crate::stall_watch::Site::Resolve);
     // mac: a handle of larp's streamed-texture port stands where the title's
     // memory was: its texture, or none until its first change is complete.
     if crate::larp_mips::is_handle(memory as u64) {
@@ -3433,6 +3436,20 @@ pub(crate) fn trim_staging_pool() {
             unsafe { VirtualFree(raw.at.cast(), 0, MEM_RELEASE) };
         }
     }
+}
+
+/// The staging pool as the stall diagnostic reads it: how many chunks are
+/// free, what they hold, and how many the pool keeps, or `None` while a detile
+/// holds it (the diagnostic must not wait for a lock to report a stall).
+pub(crate) fn staging_pool() -> Option<(usize, usize, usize)> {
+    let pool = FREE_CHUNKS.try_lock().ok()?;
+    Some((pool.len(), pool.iter().map(|raw| raw.len).sum(), max_pooled_chunks()))
+}
+
+/// How many textures wait for a refresh (`VIEWED`), for the stall diagnostic,
+/// or `None` while a detile holds the map.
+pub(crate) fn viewed_count() -> Option<usize> {
+    VIEWED.try_read().ok().map(|viewed| viewed.len())
 }
 
 struct StagingChunk {

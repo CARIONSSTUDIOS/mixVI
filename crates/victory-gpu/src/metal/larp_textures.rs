@@ -86,6 +86,10 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    // The stall report names whoever holds this and the site they took it in
+    // (`VICTORY_METAL_STALL_DIAGNOSTICS=1`): a thread waiting for it is in
+    // another thread's site, so no site line can name the holder.
+    let _held = crate::stall_watch::hold(crate::stall_watch::Lock::LarpState);
     f(g.get_or_insert_with(State::default))
 }
 

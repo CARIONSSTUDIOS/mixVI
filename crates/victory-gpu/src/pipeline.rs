@@ -877,7 +877,7 @@ pub(crate) fn ray_pass_left_out(this: This, b: bool) -> bool {
         return false;
     }
     let kind = kind & crate::ray_skip::parts_at(b);
-    if kind == 0 || builder::runs() {
+    if kind == 0 || (builder::runs() && !skip_always()) {
         return false;
     }
     crate::ray_skip::left_out(kind);
@@ -891,7 +891,15 @@ pub(crate) fn ray_pass_is_left_out(this: This, b: bool) -> bool {
     !this.is_null() && {
         let kind = pipeline(this).ray_pass;
         kind != 0 && (kind & crate::ray_skip::parts_at(b)) != 0
-    } && !builder::runs()
+    } && (!builder::runs() || skip_always())
+}
+
+/// mac: `VICTORY_RAY_SKIP_ALWAYS=1` leaves `VICTORY_RAY_SKIP`'s parts out in
+/// every frame, the builder running or not, so one part of the ray tracing
+/// can be turned off alone while the others run (a diagnostic; off by default).
+fn skip_always() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_RAY_SKIP_ALWAYS"))
 }
 
 /// What the title pipeline's programs are to the ambient stand-in

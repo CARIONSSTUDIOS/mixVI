@@ -62,6 +62,10 @@ mod insertq;
 #[cfg(windows)]
 pub use insertq::translate_insertq;
 #[cfg(windows)]
+mod waits;
+#[cfg(windows)]
+pub use waits::translate_waits;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -240,8 +240,12 @@ impl<S> Held<S> {
                             }
                             match v {
                                 // Not found waiting: the piece runs in this pump.
-                                Verdict::Piece => Decision::Blocked,
+                                Verdict::Piece => {
+                                    done.blocked_memory += 1;
+                                    Decision::Blocked
+                                }
                                 Verdict::Memory => {
+                                    done.blocked_memory += 1;
                                     *fresh = false;
                                     Decision::Blocked
                                 }
@@ -267,6 +271,7 @@ impl<S> Held<S> {
                             } else if piece.signals.iter().any(|&(f, v)| f == *fence && v >= *value) {
                                 Decision::FenceWait { by_piece: true }
                             } else {
+                                done.blocked_fence += 1;
                                 *fresh = false;
                                 Decision::Blocked
                             }

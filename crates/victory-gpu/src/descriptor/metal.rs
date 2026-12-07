@@ -3253,25 +3253,20 @@ fn texture_entry(
         slices = (slices / 6).max(1) * 6;
     }
     let requested = if dxgi == 0 { format::mtl::INVALID } else { t.packed_color_view(format::pixel(crate::resource::pc_format(dxgi))) };
-    let srv_plane = if unordered {
-        0
-    } else {
-        let w = &d[4..];
-        match dimension {
-            4 => w[2],
-            5 => w[4],
-            _ => 0,
-        }
-    };
+    // The depth/stencil plane a shader-resource view reads: its record asks for
+    // one by its plane slice (or by naming a stencil format outright), and the
+    // port binds that plane — the depth plane otherwise, which is what a plain
+    // `R32G8X24_TYPELESS` read is (`crate::stencil_probe::view_asks_stencil`).
+    let stencil_plane = !unordered && crate::stencil_probe::view_asks_stencil(Some(d));
     let format = if t.format == format::mtl::DEPTH32_FLOAT_STENCIL8
-        && (requested == format::mtl::X32_STENCIL8
-            || (dxgi == 0 && srv_plane == 1)
-            // `VICTORY_STENCIL_VIEW`: a record that names the depth/stencil
-            // texture's own typeless format (19) binds its stencil plane, so
-            // the G channel a typed load reads there holds a stencil mask
-            // instead of the depth plane's constant 0 (`crate::stencil_probe`;
-            // `srv_swizzle` already puts an `X32_Stencil8` view's stencil in
-            // G, which is where Metal's read of it puts R).
+        && (stencil_plane
+            // `VICTORY_STENCIL_VIEW`: a localising switch, not a fix. A record
+            // that names the depth/stencil texture's own typeless format (19)
+            // binds its stencil plane whatever its plane slice says, so one run
+            // says whether the stencil in the channel the pass reads changes
+            // what the pass does (`crate::stencil_probe`; `srv_swizzle` already
+            // puts an `X32_Stencil8` view's stencil in G, which is where Metal's
+            // read of it puts R).
             || (crate::stencil_probe::view_on()
                 && crate::stencil_probe::stencil_plane_for(dxgi, unordered, t.samples)))
     {
@@ -4064,6 +4059,26 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stencil-plane view's channel map: D3D12's `X32_TYPELESS_G8X24_UINT`
+    /// puts the stencil in **G**, Metal's `X32_Stencil8` returns it in **R**, so
+    /// the view has to move R to G — which is what makes the `.g` a typed load
+    /// reads the stencil, and the reason a record that asks for the plane
+    /// (`crate::stencil_probe::view_asks_stencil`) needs no swizzle work of its
+    /// own. The depth plane keeps D3D12's channel order.
+    #[test]
+    fn a_stencil_plane_view_puts_the_stencil_in_g() {
+        use crate::metal::format::mtl;
+        // Packed as `ViewArgs.swizzle`: a byte a channel, bit 32 set for a
+        // non-identity map.
+        let map = srv_swizzle(mtl::X32_STENCIL8, 0x1688);
+        assert_eq!(map & 0xff, 0, "R: D3D12's X32 view reads 0 there");
+        assert_eq!((map >> 8) & 0xff, 2, "G: Metal's Red, where the stencil is");
+        assert_eq!((map >> 16) & 0xff, 0, "B: 0");
+        assert_eq!((map >> 24) & 0xff, 1, "A: 1");
+        assert_ne!(map & (1 << 32), 0, "not the identity map");
+        assert_eq!(srv_swizzle(mtl::DEPTH32_FLOAT_STENCIL8, 0x1688), 0, "the depth plane is D3D12's own order");
+    }
 
     /// Packed shadows (`VICTORY_METAL_SHADOW_PACK`) never share bytes, stay
     /// 256-byte aligned, roll over to a new block when one is full, and a

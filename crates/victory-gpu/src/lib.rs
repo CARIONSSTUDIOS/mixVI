@@ -189,6 +189,11 @@ pub(crate) mod metal_upload;
 /// anywhere.
 #[cfg(any(windows, test))]
 pub(crate) mod texcache_stats;
+/// mac: which write the GPU has been handed and not paid already reaches the
+/// memory a held list's wait reads, by page (`crate::metal::queue`'s pump);
+/// plain std, so its rule's tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod pending_writes;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]

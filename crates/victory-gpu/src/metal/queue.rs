@@ -14,12 +14,13 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::hold::{Held, Item, World};
 use crate::list::metal::Segment;
 use crate::object::This;
+use crate::pending_writes;
 use crate::queue::Written;
 use crate::stall_watch::{self, Site};
 
@@ -50,12 +51,23 @@ struct PendingEntry {
     signals: Vec<(usize, u64)>,
 }
 
+/// What the queue has handed the GPU and not paid yet: the entries in their
+/// order, and the same writes by page ([`pending_writes`]), which is what a
+/// wait is answered from.
+#[derive(Default)]
+struct Pending {
+    entries: VecDeque<PendingEntry>,
+    index: pending_writes::Index,
+}
+
 static NEXT_PENDING_ID: AtomicU64 = AtomicU64::new(1);
-static PENDING: Mutex<VecDeque<PendingEntry>> = Mutex::new(VecDeque::new());
+static PENDING: LazyLock<Mutex<Pending>> = LazyLock::new(|| Mutex::new(Pending::default()));
 
 fn record_pending(writes: Vec<(u64, Written, usize)>, signals: Vec<(usize, u64)>) -> u64 {
     let id = NEXT_PENDING_ID.fetch_add(1, Ordering::Relaxed);
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).push_back(PendingEntry { id, writes, signals });
+    let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    p.index.push(id, &writes);
+    p.entries.push_back(PendingEntry { id, writes, signals });
     id
 }
 
@@ -64,26 +76,32 @@ fn finish_pending(ids: &[u64]) {
         return;
     }
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    p.retain(|e| !ids.contains(&e.id));
+    let Pending { entries, index } = &mut *p;
+    entries.retain_mut(|e| {
+        if ids.contains(&e.id) {
+            index.forget(e.id, &e.writes);
+            false
+        } else {
+            true
+        }
+    });
 }
 
 fn pending_leaves_check(wait: &crate::hold::ValueWait) -> Option<Option<bool>> {
     let p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    for e in p.iter().rev() {
-        if let Some(&(at, what, bytes)) = e.writes.iter().rev().find(|&&(at, _, n)| wait.reads(at, n as u64)) {
-            return Some(match what {
-                Written::Value(v) if at == wait.address && bytes >= usize::from(wait.bytes) => wait.holds_for(v),
-                _ => None,
-            });
+    let slot = p.index.reaching(wait.address, wait.bytes)?;
+    Some(match slot.what {
+        Written::Value(v) if slot.at == wait.address && slot.bytes >= u64::from(wait.bytes) => {
+            wait.holds_for(v)
         }
-    }
-    None
+        _ => None,
+    })
 }
 
 fn pending_fence_value(f: usize) -> u64 {
     let mut v = crate::fence::value(f as This);
     let p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    for e in p.iter() {
+    for e in p.entries.iter() {
         for &(pf, pv) in &e.signals {
             if pf == f && pv > v {
                 v = pv;
@@ -438,7 +456,7 @@ fn trace_stalls() {
             let completion_last_owed_paying = COMPLETION.try_lock().ok().map(|state| {
                 (state.last, state.owed.front().map(|(serial, _)| *serial), state.owed.len(), state.paying)
             });
-            let pending_writes_and_signals = PENDING.try_lock().ok().map(|pending| pending.len());
+            let pending_writes_and_signals = PENDING.try_lock().ok().map(|pending| pending.entries.len());
             let blocked_queues = STATE.try_lock().ok().map(|state| {
                 let waits = state.held.blocked(&read);
                 let fences: Vec<_> = state.held.fence_waits().collect();
@@ -497,11 +515,17 @@ fn coalesce_us() -> Option<Duration> {
     })
 }
 
-/// A memory value the title's waits read.
+/// A memory value the title's waits read. Counted (`READS`): it is a kernel
+/// read of the title's memory, paid once per wait per pump, and the pump's
+/// time after the pending search is what one of these costs.
 fn read(address: u64, bytes: u8) -> Option<u64> {
+    READS.fetch_add(1, Ordering::Relaxed);
     let mut b = [0u8; 8];
     crate::host::read_into(address as *const u8, &mut b[..usize::from(bytes)]).then(|| u64::from_le_bytes(b))
 }
+
+/// Memory reads by held work's waits since the last frame summary.
+static READS: AtomicU64 = AtomicU64::new(0);
 
 fn enqueue_submit(mut job: SubmitJob) {
     workers();
@@ -993,6 +1017,10 @@ fn cut_counts(clear: bool) -> [u64; CUTS] {
 /// frame's command buffers are made of. Nothing unless a piece was given.
 pub(super) fn report_cuts(frame: u64, frames: f64) {
     let c = cut_counts(true);
+    // Drained whatever else is printed, so a window with no pieces does not
+    // carry its counts into the next one.
+    let (searches, examined) = pending_writes::take_counted();
+    let reads = READS.swap(0, Ordering::Relaxed);
     let at = |cut: Cut| c[cut as usize] as f64 / frames;
     if c[Cut::Pieces as usize] == 0 {
         return;
@@ -1019,6 +1047,15 @@ pub(super) fn report_cuts(frame: u64, frames: f64) {
         signals = format_args!("{:.1}", at(Cut::Signals)),
         merges = format_args!("{:.1}", at(Cut::Merges)),
         coalesced = format_args!("{:.1}", at(Cut::Coalesced)),
+        // What deciding a held head's waits cost: one search of the writes the
+        // GPU has not paid for each wait, and how many writes that search
+        // looked at (before the page index, every pending write, every time).
+        wait_search = format_args!(
+            "{:.1} looks/{:.1} writes looked at",
+            searches as f64 / frames,
+            examined as f64 / frames
+        ),
+        wait_reads = format_args!("{:.1}", reads as f64 / frames),
         "metal cb cuts a frame: what gave each piece, and what it left held"
     );
 }

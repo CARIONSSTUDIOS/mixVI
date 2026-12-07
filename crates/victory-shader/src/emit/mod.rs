@@ -1077,6 +1077,16 @@ pub struct Options {
     /// upscaler expects. From BareMetalVI 41f52b2d (PR #688). The shader
     /// cache keys on it. Mac (`VICTORY_SAMPLE_MASK=1`).
     pub quad_sample_mask: bool,
+    /// The program's own kills are not written: the lanes its mask
+    /// narrowing takes out of the live mask (`structure::Structured::discards`)
+    /// stay on and reach its exports, so a pixel it would have killed writes
+    /// what it computed instead of nothing. Set for one program only, the
+    /// strand hair's pixel program (`VICTORY_HAIR_NO_CULL`, mac), whose two
+    /// kills are a 2x2 dither and a stochastic alpha test; a run with it off
+    /// and on says whether those kills are what leaves the hair's visibility
+    /// buffer almost empty. Not exact, and not for a default. The shader cache
+    /// keys on it. Applied where the structure is built, not in `lower`.
+    pub strand_no_kill: bool,
     /// In halves, the analysis of which values are the same in every lane
     /// of a console wave (`lower::halves::lane_uniform`, what a first-lane
     /// read is kept for) no longer takes three lane-dependent inputs as
@@ -1330,10 +1340,11 @@ fn prepare_for(container: &[u8], options: Options) -> Result<Prepared<'_>, Shade
     }
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
-    let st = st?;
+    let mut st = st?;
     if options.pppc_wave64 {
         pppc::verify(&p, &st)?;
     }
+    no_kills(&mut st, options.strand_no_kill);
     Ok(Prepared {
         c,
         native,
@@ -1342,6 +1353,16 @@ fn prepare_for(container: &[u8], options: Options) -> Result<Prepared<'_>, Shade
         io,
         res,
     })
+}
+
+/// [`Options::strand_no_kill`] applied to a built structure: the program's own
+/// kills are not written, so the lanes its mask narrowing takes out stay on and
+/// reach its exports and the pixels it would have killed write what they
+/// computed. Nothing else reads them (`lower`'s discard site is the only one).
+pub(crate) fn no_kills(st: &mut crate::structure::Structured, on: bool) {
+    if on {
+        st.discards.clear();
+    }
 }
 
 /// Arbitrary (`kind == 0`) input channels read by an emitted pixel shader,

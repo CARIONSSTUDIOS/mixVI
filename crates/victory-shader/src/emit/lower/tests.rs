@@ -1753,6 +1753,19 @@ fn lower_ps_for_early_z(
     db_shader_control: u32,
     view_marks: bool,
 ) -> Lowered {
+    lower_ps_with(false, extra, export, outputs, db_shader_control, view_marks)
+}
+
+/// [`lower_ps_for_early_z`] with `Options::strand_no_kill`'s effect applied to
+/// the structure ([`crate::emit::no_kills`]) or not.
+fn lower_ps_with(
+    no_kills: bool,
+    extra: &[u32],
+    export: [u32; 2],
+    outputs: Vec<crate::emit::container::SigElement>,
+    db_shader_control: u32,
+    view_marks: bool,
+) -> Lowered {
     use crate::native::{HwStage, NativeProgram, RootParam, RootType, StageIo};
     const S_WAITCNT_ALL: u32 = 0xBF8C_0000;
     let mut w = vec![
@@ -1791,7 +1804,8 @@ fn lower_ps_for_early_z(
         code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-    let st = crate::structure::structure(&p).expect("structure");
+    let mut st = crate::structure::structure(&p).expect("structure");
+    crate::emit::no_kills(&mut st, no_kills);
     let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
     let io = crate::io::raise(&p, &native).expect("io::raise");
     lower(&Parts {
@@ -1828,6 +1842,42 @@ fn pixel_shader_with_only_read_marks_enables_early_depth_stencil() {
     ) {
         v.validate(&mut lowered.dxil.clone()).unwrap();
     }
+}
+
+#[test]
+fn a_kill_left_out_leaves_the_pixels_and_their_early_depth_test() {
+    // The conditional discard of the test below: a divergent forward exit to
+    // `exp null done`, which is what both of the strand hair's pixel program's
+    // kills are. Translated as it stands, the program discards the lanes the
+    // exit takes out, and a program that discards cannot claim the early
+    // depth-stencil test.
+    let kill = [
+        0xBE88_037E, // s_mov_b32 s8, exec_lo
+        0x7C22_0480, // v_cmpx_lt_f32 exec, 0, v2
+        0x8A08_7E08, // s_andn2_b32 s8, s8, exec_lo
+        0xBF84_0004, // s_cbranch_scc0 -> kill (past s_mov + exp mrt0 + s_endpgm)
+        0xBEFE_0308, // s_mov_b32 exec_lo, s8
+        0xF800_180F, // exp mrt0 v2, v3, v4, v5 done vm
+        0x0504_0302,
+        S_ENDPGM,
+    ];
+    let kept = || {
+        lower_ps_with(
+            true,
+            &kill,
+            [0xF800_1890, 0x0000_0000], // kill: exp null done vm
+            Vec::new(),
+            0,
+            true,
+        )
+    };
+    let plain = lower_ps_for_early_z(&kill, [0xF800_1890, 0x0000_0000], Vec::new(), 0, true);
+    assert!(!plain.early_depth_stencil, "the title's discard is written");
+    let suppressed = kept();
+    assert!(suppressed.early_depth_stencil, "no discard: the pixels stay on");
+    // The kill's lanes are the only difference: the module still exports under
+    // the same signature, with the discard and its mask left out.
+    assert!(suppressed.dxil.len() < plain.dxil.len(), "the discard and its mask are gone");
 }
 
 #[test]

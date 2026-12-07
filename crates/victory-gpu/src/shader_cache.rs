@@ -805,6 +805,16 @@ fn settings_key(build: &[u8; 32], options: victory_shader::emit::Options) -> [u8
     } else {
         key
     };
+    // And the strand hair's pixel program without its own kills
+    // (`VICTORY_HAIR_NO_CULL=1`, mac); off, nothing.
+    let key = if options.strand_no_kill {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"no strand kills");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And no flush of values that cannot be denormals
     // (`VICTORY_FAST_FLUSH=1`); off, nothing.
     let key = if options.fast_flush {
@@ -912,6 +922,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         // The console's quad sample mask on the draws under it
         // (`VICTORY_SAMPLE_MASK=1`).
         quad_sample_mask: crate::mac_switches::sample_mask(),
+        // Per program (`host_shader_with`, `VICTORY_HAIR_NO_CULL`).
+        strand_no_kill: false,
         // Only for the BVH builder's pipelines, which ask for it
         // (`crate::pipeline::builder`).
         thread_counts: false,
@@ -997,6 +1009,13 @@ pub(crate) fn host_shader_with(
     // From larp (GIMZZY build): its six tiled cascade-shadow programs as
     // the console runs them, two console lanes to a host thread.
     options.lane_pairs = crate::mac_switches::lane_pairs_for(container);
+    // mac (`VICTORY_HAIR_NO_CULL`): the strand hair's pixel program without
+    // the kills its own mask narrowing makes, so a run says whether they are
+    // what leaves its visibility buffer almost empty.
+    options.strand_no_kill = crate::hair_probe::no_cull_for(
+        &blake3::hash(container).to_hex()[..16],
+        crate::hair_probe::no_cull(),
+    );
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
     // The whole-wave switch's LDS part, if a list leaves this program out.

@@ -167,6 +167,34 @@ pub(crate) fn depth_always() -> bool {
     })
 }
 
+/// `VICTORY_HAIR_NO_CULL=1`, off by default: the strand hair's pixel program
+/// is translated without its own kills. The program narrows the live mask
+/// twice - the object record's 2x2 dither nibble, then a stochastic alpha
+/// test against `t13[0x5f0]` - and each narrowing is a `discard` in the
+/// translation, so a run with this on says whether those kills are what leaves
+/// the hair's visibility buffer almost empty. The pixels it would have killed
+/// write the keys they computed, so a texel count under the switch is an upper
+/// bound of what the two gates were taking out, not a picture.
+pub(crate) fn no_cull() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_HAIR_NO_CULL");
+        if on {
+            tracing::info!(
+                "VICTORY_HAIR_NO_CULL=1: the pixel program {PIXEL:016x} is translated without the \
+                 discards its own mask narrowing makes; no other program changes"
+            );
+        }
+        on
+    })
+}
+
+/// Whether the program named `hash` is translated without those kills: with
+/// the switch, and the strand hair's pixel program only.
+pub(crate) fn no_cull_for(hash: &str, on: bool) -> bool {
+    on && program(hash) == Some(PIXEL)
+}
+
 /// The compare a pipeline whose pixel stage is `pixel` is made with: the
 /// title's `compare`, or Always for the strand hair's pixel program while
 /// `VICTORY_HAIR_DEPTH_ALWAYS` is on. `None` when the title's compare stands,
@@ -571,6 +599,17 @@ mod tests {
         // And the compare it replaces is the one the run printed for these
         // draws: Metal's GreaterEqual, 6, with the write on.
         assert_eq!(depth_always_compare(Some(&hair), 6, true), Some(7));
+    }
+
+    #[test]
+    fn the_no_kill_switch_is_the_strand_hairs_pixel_program_only() {
+        let hair = format!("{PIXEL:016x}");
+        assert!(no_cull_for(&hair, true), "the program the kills are in");
+        for other in [format!("{VERTEX:016x}"), format!("{VIS:016x}"), "5d2c3a1f9e770b14".into()] {
+            assert!(!no_cull_for(&other, true), "{other}");
+        }
+        assert!(!no_cull_for(&hair, false), "off by default");
+        assert!(!no_cull_for("", true), "an unnamed program");
     }
 
     #[test]

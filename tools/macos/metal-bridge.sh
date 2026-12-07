@@ -530,6 +530,7 @@ struct stream_stats {
     u64 dispatches, draws, mesh_draws;
     u64 ind_c_batches, ind_c_calls, ind_c_direct, ind_r_batches, ind_r_calls;
     u64 barriers_c, barriers_r, ambient, sync_depth, clear_uav, res_commits;
+    u64 inline_copy, inline_fill;
     u64 t_lock_ns, t_scratch_ns, t_enc_ns, t_res_ns, t_com_ns;
     u64 last_report_ns;
 };
@@ -791,7 +792,7 @@ static void stats_maybe_report_locked(void)
     fprintf(stderr,
             "victory_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
             "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f r=%.1f/%.1f) icu1=%.1f "
-            "bar(c=%.1f r=%.1f) amb=%.1f sdepth=%.1f clruav=%.1f res_commit=%.2f "
+            "bar(c=%.1f r=%.1f) amb=%.1f sdepth=%.1f clruav=%.1f icopy=%.1f ifill=%.1f res_commit=%.2f "
             "t_ms(lock=%.1f scr=%.1f enc=%.1f res=%.1f com=%.1f) "
             "tlab=%.0fKiB res=%llu(%.2fGiB) dev=%.2fGiB arch=%llu/%llu+%llu\n",
             gstats.frames, dt_ns * 1e-9,
@@ -802,6 +803,7 @@ static void stats_maybe_report_locked(void)
             gstats.ind_c_direct / f,
             gstats.barriers_c / f, gstats.barriers_r / f,
             gstats.ambient / f, gstats.sync_depth / f, gstats.clear_uav / f,
+            gstats.inline_copy / f, gstats.inline_fill / f,
             gstats.res_commits / f,
             (gstats.t_lock_ns / 1e6) / f, (gstats.t_scratch_ns / 1e6) / f,
             (gstats.t_enc_ns / 1e6) / f, (gstats.t_res_ns / 1e6) / f, (gstats.t_com_ns / 1e6) / f,
@@ -3594,31 +3596,60 @@ static const char *CLEAR_UAV_SOURCE =
     "}\n"
     "kernel void scale_tex3d_f(texture3d<float, access::read_write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint3 p [[thread_position_in_grid]]) {\n"
     "    if (p.x < a.w && p.y < a.h && p.z < a.slices) { uint3 c = uint3(a.x0 + p.x, a.y0 + p.y, a.z0 + p.z); d.write(d.read(c) * as_type<float>(a.v.x), c); }\n"
+    "}\n"
+    // Inline buffer copy/fill, one `uint` a thread: `VICTORY_METAL_INLINE_COPY`.
+    "kernel void inline_copy_u32(const device uint *src [[buffer(0)]], device uint *dst [[buffer(1)]], constant uint &n [[buffer(2)]], uint id [[thread_position_in_grid]]) {\n"
+    "    if (id < n) dst[id] = src[id];\n"
+    "}\n"
+    "kernel void inline_fill_u32(device uint *dst [[buffer(0)]], constant uint2 &a [[buffer(1)]], uint id [[thread_position_in_grid]]) {\n"
+    "    if (id < a.x) dst[id] = a.y;\n"
     "}\n";
 
 struct clear_uav_args { uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels, z0, _pad; };
 
+enum { CLEAR_UAV_PIPES = 13, CLEAR_UAV_INLINE_COPY = 11, CLEAR_UAV_INLINE_FILL = 12 };
+
 static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
 {
-    static id<MTLComputePipelineState> made[11];
+    static id<MTLComputePipelineState> made[CLEAR_UAV_PIPES];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLEAR_UAV_SOURCE] options:nil error:&e];
-        static NSString *names[11] = {
+        static NSString *names[CLEAR_UAV_PIPES] = {
             @"clear_buf_u32",
             @"clear_tex2d_f", @"clear_tex2d_u", @"clear_tex2d_i",
             @"clear_tex2da_f", @"clear_tex2da_u", @"clear_tex2da_i",
             @"clear_tex3d_f", @"clear_tex3d_u", @"clear_tex3d_i",
-            @"scale_tex3d_f"
+            @"scale_tex3d_f",
+            @"inline_copy_u32", @"inline_fill_u32"
         };
-        for (int i = 0; i < 11; i++) {
+        for (int i = 0; i < CLEAR_UAV_PIPES; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!made[i]) fprintf(stderr, "victory_metal: clear_uav[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
     });
-    return mode < 11 ? made[mode] : nil;
+    return mode < CLEAR_UAV_PIPES ? made[mode] : nil;
+}
+
+// `VICTORY_METAL_INLINE_COPY=1`: a small 4-byte-aligned buffer copy or fill that
+// overlaps nothing runs as one tiny kernel inside the compute encoder that is
+// already open, instead of closing it, opening a blit encoder and opening
+// another compute encoder. Each of those two switches drains the fence both
+// ways, so a title that copies a constant buffer between two dispatches pays
+// two encoder ends and two `waitForFence:`s for a 200-byte copy. Off by
+// default; the blit path is unchanged when it is off.
+#define INLINE_COPY_MAX (256ull << 10)
+static int inline_copy_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("VICTORY_METAL_INLINE_COPY");
+        on = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+        if (on) fprintf(stderr, "victory_metal: inline copy/fill on (<= %llu KiB, compute encoder)\n", INLINE_COPY_MAX >> 10);
+    }
+    return on;
 }
 
 // Compute kernels for GPU-side indirect RECTANGLE_LIST vertex expansion (3 corners -> 6 triangle vertices).
@@ -4247,6 +4278,7 @@ static NTSTATUS submit(void *p)
         u64 st_disp = 0, st_draw = 0, st_mesh = 0;
         u64 st_icb = 0, st_icc = 0, st_icu1 = 0, st_irb = 0, st_irc = 0;
         u64 st_bc = 0, st_br = 0, st_amb = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0;
+        u64 st_icopy = 0, st_ifill = 0;
         u64 pass_w = 0, pass_h = 0;
         // The hazard localizer: which barrier-skip rules this run overrides.
         const int bmode = barrier_mode_get();
@@ -4664,11 +4696,64 @@ static NTSTATUS submit(void *p)
             }
             case K_COPY:
                 if (len != 6) { ok = 0; break; }
+                // `VICTORY_METAL_INLINE_COPY=1`: a small copy that stays inside
+                // the buffer it reads runs in the open compute encoder.
+                if (inline_copy_on() && compute && o[4] > 0 && o[4] <= INLINE_COPY_MAX
+                    && ((o[1] | o[3] | o[4]) & 3) == 0
+                    && (o[0] != o[2] || o[1] + o[4] <= o[3] || o[3] + o[4] <= o[1])) {
+                    __unsafe_unretained id<MTLComputePipelineState> cp = clear_uav_pipeline(CLEAR_UAV_INLINE_COPY);
+                    if (cp) {
+                        // The copy reads what ran before it in this encoder.
+                        if (BARRIER_OWED(compute_dirty)) {
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            compute_dirty = 0;
+                        }
+                        uint32_t nw = (uint32_t)(o[4] >> 2);
+                        [compute setComputePipelineState:cp];
+                        [compute setBuffer:OBJ(o[0]) offset:o[1] atIndex:0];
+                        [compute setBuffer:OBJ(o[2]) offset:o[3] atIndex:1];
+                        [compute setBytes:&nw length:sizeof(nw) atIndex:2];
+                        [compute dispatchThreadgroups:MTLSizeMake((nw + 255) / 256, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        // And what runs after it reads what the copy wrote: a
+                        // barrier the other way round as well (macbox-gdk
+                        // 4025563's fix -- without it the next dispatch saw the
+                        // buffer as it was before the copy).
+                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        RESET_COMPUTE_CACHE();
+                        compute_dirty = 0;
+                        st_icopy++;
+                        break;
+                    }
+                }
                 BLIT
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] toBuffer:OBJ(o[2]) destinationOffset:o[3] size:o[4]];
                 break;
             case K_FILL:
                 if (len != 5) { ok = 0; break; }
+                // `VICTORY_METAL_INLINE_COPY=1`: a small fill, same as the copy.
+                if (inline_copy_on() && compute && o[2] > 0 && o[2] <= INLINE_COPY_MAX
+                    && ((o[1] | o[2]) & 3) == 0) {
+                    __unsafe_unretained id<MTLComputePipelineState> fp = clear_uav_pipeline(CLEAR_UAV_INLINE_FILL);
+                    if (fp) {
+                        if (BARRIER_OWED(compute_dirty)) {
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            compute_dirty = 0;
+                        }
+                        uint32_t b = (uint32_t)(o[3] & 0xffu);
+                        uint32_t args[2] = { (uint32_t)(o[2] >> 2), b | (b << 8) | (b << 16) | (b << 24) };
+                        [compute setComputePipelineState:fp];
+                        [compute setBuffer:OBJ(o[0]) offset:o[1] atIndex:0];
+                        [compute setBytes:args length:sizeof(args) atIndex:1];
+                        [compute dispatchThreadgroups:MTLSizeMake((args[0] + 255) / 256, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        RESET_COMPUTE_CACHE();
+                        compute_dirty = 0;
+                        st_ifill++;
+                        break;
+                    }
+                }
                 BLIT
                 [blit fillBuffer:OBJ(o[0]) range:NSMakeRange(o[1], o[2]) value:(uint8_t)o[3]];
                 break;
@@ -5472,6 +5557,8 @@ static NTSTATUS submit(void *p)
             gstats.ambient += st_amb;
             gstats.sync_depth += st_sdepth;
             gstats.clear_uav += st_cuav;
+            gstats.inline_copy += st_icopy;
+            gstats.inline_fill += st_ifill;
             gstats.res_commits += st_rcom;
         }
         u64 serial = ++last_serial;

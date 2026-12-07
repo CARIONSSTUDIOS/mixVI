@@ -52,13 +52,28 @@ The game opens in macOS fullscreen through Launch Services. Check the Metal HUD 
 
 The approximate opening reference is the diner dialogue and phone close-up, the prison title, then the first controllable cell view facing the window. Start from the same story state and compare the same shot when a transition loads at a different wall-clock time.
 
-### Optional larger texture cache
+### Texture cache size
 
-On Macs with at least 20 GB and under 32 GB of unified memory, set `VICTORY_METAL_LARGE_TEXTURE_CACHE=1` before running `tools/macos/play-main-mac.sh` to use a 5,120 MiB texture-copy cache and give speculative full-resolution copies 75% of that cache. Leave the switch unset for the standard profile. On other memory sizes the switch has no effect. Explicit `VICTORY_METAL_TEXTURE_CACHE_MB` and `VICTORY_METAL_TEXTURE_FULL_PCT` values take precedence.
+On Macs with at least 20 GB and under 32 GB of unified memory, `tools/macos/play-main-mac.sh` uses a 6,144 MiB texture-copy cache, a 1,024 KiB low-detail floor and gives speculative full-resolution copies 75% of the cache (the 29 fps build's settings; it replaced the `VICTORY_METAL_LARGE_TEXTURE_CACHE` opt-in). Smaller Macs keep 25%. Explicit `VICTORY_METAL_TEXTURE_CACHE_MB`, `VICTORY_METAL_TEXTURE_LOW_KB` and `VICTORY_METAL_TEXTURE_FULL_PCT` values take precedence.
 
 ### Optional upgrade of low-detail copies
 
 Set `VICTORY_METAL_UPGRADE_UNSEEN=1` to let low-detail texture copies be made whole while the cache has room, including those no draw was seen to sample. It is off by default and changes nothing unless set. It only uses room the cache already allows, so it is most useful with the larger cache above.
+
+## The 29 fps defaults
+
+`tools/macos/play-main-mac.sh` starts the build that measured **29.4-29.9 fps median, 24 low
+(5th percentile)** on the opening route (diner, cell, dorm, corridors, office, store; 600 s), on an
+M5 Pro with 24 GB, on 2026-12-07, with `VICTORY_MIXVI_PROFILE=1` as in "Run the standard profile" (ray tracing fully on). The title caps itself at 30 fps. Build the thread QoS library once
+(`sh tools/macos/thread-qos.sh target/metal tools/macos/gnullvm-cc.sh`) or `VICTORY_THREAD_QOS` does
+nothing. The 6 GB texture cache is only the default on Macs with 20 GB or more. Measure with
+`python3 tools/macos/bench/logparse.py <game.log> --window 60:560 --json`.
+
+What it still gets wrong (a visual review against the console video): characters' hair is thin or
+missing, faces get black masks and some scenes smear (both from the ray-traced lighting: local-light
+shadow rays and the screen probes' ray activation), and some rooms overexpose.
+`VICTORY_BVH_BUILDER=0 VICTORY_RAY_SKIP=resolve,activate,shadow` removes the masks and smears and holds
+30 fps, but rooms lose their bounce light and reflections.
 
 ## Headless runs, screenshots and the benchmark
 

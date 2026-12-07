@@ -43,6 +43,28 @@ fn parts(value: u64) -> Option<(u32, u16)> {
     Some(((value & ((1 << INDEX_BITS) - 1)) as u32, (value >> INDEX_BITS) as u16))
 }
 
+/// Whether a read of a level set with no change open to read into opens one
+/// (`VICTORY_HAIR_FIX=1`, off by default).
+///
+/// A read the title makes after the change it belongs to has completed used to
+/// land nowhere: `read_for` handed the title a null destination, the change was
+/// never issued by those reads, and the range kept the coarser level set it
+/// had. The port asks nothing of the title with this: it opens the change the
+/// reads need, as its own `tex_mip_commit_levels_q` does for the branches that
+/// do open one.
+pub fn fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HAIR_FIX"))
+}
+
+/// Changes opened for reads that had none ([`Mips::read_into_set`]).
+static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Since the last call: the changes [`Mips::read_into_set`] opened for reads.
+pub fn take_reads_opened() -> u64 {
+    OPENED.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// What a handle stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -208,6 +230,38 @@ impl Mips {
         Ok(())
     }
 
+    /// A buffer for a read of the range from `offset`, for the handle's last
+    /// change, where the level set the read is for starts at `first`: one is
+    /// opened for those levels when there is none open to read into (the
+    /// newest was `issued` already), under `VICTORY_HAIR_FIX=1` ([`fix`]).
+    ///
+    /// The title reads a whole range grown to a finer level set into the range
+    /// it already has (`tex_mip_commit_levels_q`, whole to whole) without
+    /// opening a change for it. Its hand-out's change is complete and popped
+    /// by then, so the read had no destination and landed nowhere: the range
+    /// kept showing its coarser level set, and a hair card alpha-tested
+    /// against it was drawn from an averaged level — bald where it stood
+    /// close (7 December, `views_coarse`).
+    pub fn read_into_set(&mut self, handle: u64, offset: u64, len: usize, first: u32) -> Result<*mut u8, Error> {
+        if fix() && self.open_for_reads(handle, first)? {
+            OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.read_into(handle, offset, len)
+    }
+
+    /// Opens a change of `handle` to the levels from `first` on unless the
+    /// newest one is still open to be read; whether it opened one.
+    fn open_for_reads(&mut self, handle: u64, first: u32) -> Result<bool, Error> {
+        let r = self.record(handle)?;
+        if r.changes.back().is_some_and(|c| !c.issued) {
+            return Ok(false);
+        }
+        let id = r.next_change;
+        r.next_change += 1;
+        r.changes.push_back(Change { id, first, open: 0, issued: false });
+        Ok(true)
+    }
+
     /// A buffer of `len` zeroed bytes for a read of the range from `offset`,
     /// for the handle's last change: where the read's destination goes.
     pub fn read_into(&mut self, handle: u64, offset: u64, len: usize) -> Result<*mut u8, Error> {
@@ -339,6 +393,236 @@ impl Mips {
     }
 }
 
+/// The levels a change of a handle adds to its texture: `[from, to)`, the
+/// levels from the change's `first` up to the finest level `loaded_from` the
+/// texture holds yet (a chain's own length where it holds none). None where
+/// the change brings no level finer than those: the title's range keeps what
+/// it had.
+///
+/// This is what lets a handle's texture be made once and be filled in place:
+/// the levels of a chain arrive coarsest first, so each change contributes the
+/// part of the range from its first up to the level the one before it brought,
+/// and no level is uploaded twice.
+pub fn levels_to_upload(first: u32, loaded_from: u32) -> Option<(u32, u32)> {
+    (first < loaded_from).then_some((first, loaded_from))
+}
+
+/// The finest title level a handle's texture is allocated from when a change
+/// brings the levels from `first` on: the levels it brings, and while `cap`
+/// bytes allow, levels finer than them (headroom) so a later change that
+/// brings a finer level fills this texture instead of making another one.
+/// `level_bytes` is the bytes of one title level (every slice).
+///
+/// `cap` is the most the texture may hold. Level sizes fall by four per level,
+/// so one level of headroom costs about four times the levels under it: `cap`
+/// 0 asks for none, and only a cap that covers the whole chain allocates it.
+/// Stops at the first finer level that does not fit, so a level deeper than
+/// `first` is never allocated without the ones between.
+pub fn chain_floor(first: u32, mips: u32, cap: u64, level_bytes: impl Fn(u32) -> u64) -> u32 {
+    if mips == 0 {
+        return 0;
+    }
+    let mut from = first.min(mips - 1);
+    let mut bytes: u64 = (from..mips).map(&level_bytes).sum();
+    while from > 0 {
+        let finer = level_bytes(from - 1);
+        if bytes.saturating_add(finer) > cap {
+            break;
+        }
+        bytes += finer;
+        from -= 1;
+    }
+    from
+}
+
+/// The texture's own levels for the title levels `[from, to)` a change adds,
+/// in a texture whose level 0 is title level `first_mip`.
+pub fn own_levels(from: u32, to: u32, first_mip: u32) -> (u32, u32) {
+    (from.saturating_sub(first_mip), to.saturating_sub(first_mip))
+}
+
+/// The levels `[start, start + count)` of a copy that a view of title levels
+/// `[level, level + levels)` shows, where the copy's level 0 is title level
+/// `first_mip` and it holds nothing finer than title level `loaded_from`.
+///
+/// A view of levels the copy holds none of starts at the finest one it does
+/// (so LOD 0 reads texels rather than none): the tail of a low-detail copy
+/// (`first_mip`), or the levels that have arrived into a handle's
+/// whole-chain texture (`loaded_from`, whose level 0 is title level 0).
+pub fn view_levels(level: u32, levels: u32, first_mip: u32, loaded_from: u32, mips: u32) -> (u32, u32) {
+    if (first_mip == 0 && loaded_from == 0) || mips == 0 {
+        return (level, levels.max(1));
+    }
+    let start = level
+        .saturating_sub(first_mip)
+        .max(first_mip.max(loaded_from).saturating_sub(first_mip))
+        .min(mips - 1);
+    let end = level
+        .saturating_add(levels.max(1))
+        .saturating_sub(first_mip)
+        .max(start + 1)
+        .min(mips);
+    (start, end - start)
+}
+
+#[cfg(test)]
+mod levels {
+    use super::*;
+
+    /// What a change adds to a handle's whole-chain texture: the levels from
+    /// its first up to the finest one the texture holds.
+    #[test]
+    fn a_change_adds_the_levels_its_texture_lacks() {
+        // The first change of a handle brings the coarsest levels only.
+        assert_eq!(levels_to_upload(3, 6), Some((3, 6)), "its first change brings its own");
+        // A change that brings one level finer.
+        assert_eq!(levels_to_upload(2, 3), Some((2, 3)));
+        // The finest change: level 0.
+        assert_eq!(levels_to_upload(0, 1), Some((0, 1)));
+        // A change that brings nothing finer than the texture holds.
+        assert_eq!(levels_to_upload(2, 2), None);
+        assert_eq!(levels_to_upload(4, 2), None);
+    }
+
+    /// The levels of a chain are each uploaded once, in the order the title
+    /// streams them (coarsest first), and the texture ends up holding all.
+    #[test]
+    fn every_level_of_a_chain_is_added_once() {
+        let mut loaded = 6;
+        let mut added = Vec::new();
+        for first in [3, 2, 0] {
+            if let Some((from, to)) = levels_to_upload(first, loaded) {
+                added.extend(from..to);
+                loaded = loaded.min(first);
+            }
+        }
+        assert_eq!(added, vec![3, 4, 5, 2, 0, 1], "each level once, none twice");
+        assert_eq!(loaded, 0, "the whole chain is in the one texture");
+    }
+
+    #[test]
+    fn a_views_levels_start_at_the_finest_level_a_handle_texture_holds() {
+        // A handle's whole chain: levels 2.. added so far, 6 in the chain.
+        assert_eq!(view_levels(0, 1, 0, 2, 6), (2, 1), "a view of level 0 reads level 2");
+        assert_eq!(view_levels(0, 6, 0, 2, 6), (2, 4), "a view of the chain keeps its tail");
+        assert_eq!(view_levels(3, 2, 0, 2, 6), (3, 2), "a level it holds is its own level");
+        assert_eq!(view_levels(5, 3, 0, 2, 6), (5, 1), "and stops at the last");
+        // Once level 0 arrives, every level is its own.
+        assert_eq!(view_levels(0, 6, 0, 0, 6), (0, 6));
+        assert_eq!(view_levels(2, 3, 0, 0, 6), (2, 3));
+        // A low-detail copy (first_mip > 0) reads as it did: views shift onto
+        // the tail it keeps, and never past it.
+        assert_eq!(view_levels(0, 1, 2, 0, 2), (0, 1));
+        assert_eq!(view_levels(1, 3, 2, 0, 2), (0, 2));
+        assert_eq!(view_levels(2, 1, 2, 0, 2), (0, 1));
+        assert_eq!(view_levels(3, 1, 2, 0, 2), (1, 1));
+        assert_eq!(view_levels(0, 1, 0, 0, 0), (0, 1), "a texture with no levels");
+    }
+
+    /// A chain's level sizes: level 0 is 1 MiB, each finer level a quarter, 11
+    /// levels (1.33 MiB in all).
+    fn chain(level: u32) -> u64 {
+        1 << 20 >> (2 * level)
+    }
+
+    /// No cap allocates exactly the levels the change brings: v1's whole-chain
+    /// allocation is what cost 8.7 GiB, and almost no handle ever fills it.
+    #[test]
+    fn no_headroom_allocates_the_levels_the_change_brings() {
+        for first in 0..8 {
+            assert_eq!(chain_floor(first, 11, 0, chain), first, "first {first}");
+        }
+        // A cap smaller than the next finer level changes nothing.
+        assert_eq!(chain_floor(3, 11, 1, chain), 3, "no room for level 2");
+    }
+
+    /// The cap buys headroom, and one level of headroom is the levels under it
+    /// four times over: levels 3.. hold 21.3 KiB, level 2 adds 64 KiB.
+    #[test]
+    fn a_cap_buys_headroom_one_level_at_a_time() {
+        assert_eq!(chain_floor(3, 11, 21_845, chain), 3, "exactly the levels it brings");
+        assert_eq!(chain_floor(3, 11, 21_846, chain), 3, "one byte short of level 2");
+        assert_eq!(chain_floor(3, 11, 87_381, chain), 2, "level 2 fits");
+        assert_eq!(chain_floor(3, 11, 87_380, chain), 3, "and not one byte less");
+        assert_eq!(chain_floor(3, 11, 349_525, chain), 1, "level 1 fits");
+        assert_eq!(chain_floor(3, 11, 1_398_101, chain), 0, "the whole chain fits");
+        assert_eq!(chain_floor(0, 11, 1_398_101, chain), 0, "level 0 is the finest");
+    }
+
+    /// It stops at the first finer level that does not fit, so a texture never
+    /// holds a level without the ones between it and the levels loaded.
+    #[test]
+    fn it_stops_at_the_first_level_that_does_not_fit() {
+        // Level 2 priced at 1 GiB: the walk stops there even though level 1
+        // would fit under the cap on its own.
+        let odd = |level: u32| if level == 2 { 1 << 30 } else { chain(level) };
+        assert_eq!(chain_floor(3, 11, 512 << 10, odd), 3, "stopped before level 2");
+    }
+
+    /// A change's levels are the texture's own only less the level its 0 is.
+    #[test]
+    fn a_changes_levels_are_the_textures_own_less_its_first() {
+        // The whole chain: the texture's level 0 is title level 0.
+        assert_eq!(own_levels(3, 6, 0), (3, 6));
+        // Allocated from level 2: title level 3 is the texture's level 1.
+        assert_eq!(own_levels(3, 6, 2), (1, 4));
+        assert_eq!(own_levels(2, 6, 2), (0, 4), "the change starts at its first");
+    }
+
+    /// The bookkeeping a run makes: a handle's changes, a cap, and what each
+    /// one allocates, uploads and (only when it must) remakes.
+    #[test]
+    fn a_capped_handle_grows_only_when_a_finer_level_arrives() {
+        // (first, cap) -> (level the texture is made from, remake?)
+        let walk = |cap: u64| {
+            let mut floor: Option<u32> = None;
+            let mut loaded = 6u32;
+            let mut out = Vec::new();
+            for first in [3u32, 2, 0] {
+                let Some(from) = floor else {
+                    let from = chain_floor(first, 6, cap, chain);
+                    floor = Some(from);
+                    loaded = first;
+                    out.push((first, from, own_levels(first, 6, from), false));
+                    continue;
+                };
+                if from <= first {
+                    // Fills in place: the levels from its first up to loaded.
+                    let levels = levels_to_upload(first, loaded)
+                        .map(|(f, t)| own_levels(f, t, from));
+                    loaded = loaded.min(first);
+                    out.push((first, from, levels.unwrap_or((0, 0)), false));
+                } else {
+                    let from = chain_floor(first, 6, cap, chain);
+                    floor = Some(from);
+                    loaded = first;
+                    out.push((first, from, own_levels(first, 6, from), true));
+                }
+            }
+            out
+        };
+        // No cap: every change finer than the levels loaded remakes, and each
+        // texture holds exactly what arrived.
+        assert_eq!(
+            walk(0),
+            vec![(3, 3, (0, 3), false), (2, 2, (0, 4), true), (0, 0, (0, 6), true)]
+        );
+        // The whole chain: made once at level 0 and filled in place after.
+        assert_eq!(
+            walk(u64::MAX),
+            vec![(3, 0, (3, 6), false), (2, 0, (2, 3), false), (0, 0, (0, 2), false)]
+        );
+    }
+
+    /// A change at or past the last level, and a texture with no levels.
+    #[test]
+    fn its_bounds() {
+        assert_eq!(chain_floor(11, 11, 0, chain), 10, "never past the last level");
+        assert_eq!(chain_floor(9, 11, 0, chain), 9);
+        assert_eq!(chain_floor(3, 0, 0, chain), 0, "no levels at all");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +642,44 @@ mod tests {
         let b = m.hand_out(range(0));
         assert_ne!(a, b, "the slot's generation moved on");
         assert_eq!(m.set_levels(0x1234, 1), Err(Error::Unknown));
+    }
+
+    /// `VICTORY_HAIR_FIX=1`: a read made after the change it belongs to has
+    /// completed opens one and the level set refines. Without it the read has
+    /// no destination, lands nowhere, and the handle keeps its coarser set.
+    #[test]
+    fn a_read_after_its_change_completed_opens_the_change_that_refines_the_set() {
+        // SAFETY: set before the switch is read; no other test reads it.
+        unsafe { std::env::set_var("VICTORY_HAIR_FIX", "1") };
+        assert!(fix());
+        let mut m = Mips::default();
+        let h = m.hand_out(range(4));
+        // The hand-out's own change is open: the read goes into it, and
+        // nothing is opened over it.
+        let at = m.read_into_set(h, 0, 16, 4).expect("the hand-out's change") as usize;
+        assert_eq!(take_reads_opened(), 0, "nothing opened over an open change");
+        m.landed(at, 16, true);
+        m.issued(h).expect("issued");
+        assert_eq!(m.shown(h), Some(4));
+        // The range grown to the levels from 1 on: its change is complete, so
+        // the read opens the one it needs and those levels land.
+        let at = m.read_into_set(h, 0, 16, 1).expect("the growth's change") as usize;
+        assert_eq!(take_reads_opened(), 1);
+        m.landed(at, 16, true);
+        assert_eq!(m.issued(h).expect("issued"), vec![Event::Complete { handle: h, change: 1, first: 1 }]);
+        assert_eq!(m.shown(h), Some(1), "the finer set is the one it shows now");
+    }
+
+    /// The plain [`Mips::read_into`] has no destination once the newest change
+    /// is `issued`: what `read_for` handed the title before the switch, and
+    /// what left a range on its coarser level set for a whole run.
+    #[test]
+    fn a_read_with_no_change_open_lands_nowhere() {
+        let mut m = Mips::default();
+        let h = m.hand_out(range(4));
+        m.issued(h).expect("issued");
+        assert_eq!(m.read_into(h, 0, 16), Err(Error::NoChange));
+        assert_eq!(m.shown(h), Some(4), "the coarser set it was handed out for");
     }
 
     #[test]

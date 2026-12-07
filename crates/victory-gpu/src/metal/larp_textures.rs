@@ -8,11 +8,18 @@
 //! The reads of a change land in the handle's staging bytes (the range as
 //! the title's memory would hold it, laid out by the class's console
 //! layout, smaller levels nearest the start). When the change is complete
-//! its texture is made ([`super::texture::external_texture`]) with the
+//! its texture is made ([`super::texture::external_texture_chain`]) with the
 //! levels from the change's first on, every one of them detiled and
 //! uploaded at the next texture refresh ([`drain`]), and from then on the
 //! title's views of the handle show it ([`texture`]); the texture shown
 //! before is retired once the GPU work queued before it has finished.
+//!
+//! `VICTORY_LARP_MIPS_IN_PLACE` makes that texture the handle's one for the
+//! levels it brings and the headroom a cap allows
+//! ([`super::texture::external_texture_chain`],
+//! [`crate::larp_mips::chain_floor`]), so a later change that brings a
+//! coarser level fills it in place instead of making another texture; only a
+//! finer level than the texture was allocated for makes a new one.
 //!
 //! shortcut: the levels a change keeps are uploaded again from the staging
 //! bytes, which stay with the handle while it lives, where larp copies them
@@ -26,7 +33,9 @@ use std::sync::{Arc, Mutex};
 use crate::larp_mips::{Event, Mips, Range};
 use crate::resource::ResourceDesc;
 
-use super::texture::{ExternalUpload, MetalTexture, Staging, copy_external_levels, external_texture, retire_remade, upload_externals};
+use super::texture::{
+    ExternalUpload, MetalTexture, Staging, copy_external_levels, external_texture_chain, retire_remade, upload_externals,
+};
 
 /// D3D12's 3D dimension, as resource descriptions carry it.
 const TEXTURE_3D: u32 = 4;
@@ -35,6 +44,13 @@ const TEXTURE_3D: u32 = 4;
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_LARP_MIPS").as_deref() == Ok("1"))
+}
+
+/// Whether a replaced handle's slots keep the old picture until the next
+/// `sync_forgotten` swaps in the new one (`VICTORY_LARP_MIPS_LINGER=1`).
+pub(crate) fn linger() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LARP_MIPS_LINGER").as_deref() == Ok("1"))
 }
 
 struct Handle {
@@ -89,6 +105,7 @@ pub(crate) fn hand_out(range: Range) -> Option<u64> {
         tracing::debug!(texinfo = format_args!("{:#x}", range.texinfo), "larp mips: no console layout for a handle's description");
     }
     let slices = if desc.dimension == TEXTURE_3D { 1 } else { u32::from(desc.depth_or_array_size).max(1) };
+    HAND_OUTS.fetch_add(1, Ordering::Relaxed);
     Some(with(|s| {
         let handle = s.mips.hand_out(range);
         let size = layout.as_ref().map_or(range.size as usize, |l| l.size as usize);
@@ -107,9 +124,33 @@ pub(crate) fn set_levels(handle: u64, first: u32) -> bool {
     with(|s| s.mips.set_levels(handle, first).is_ok())
 }
 
-/// Where a read of `len` bytes of the range from `offset` lands.
-pub(crate) fn read_into(handle: u64, offset: u64, len: usize) -> Option<*mut u8> {
-    with(|s| s.mips.read_into(handle, offset, len).ok())
+/// Where a read of `len` bytes of the range from `offset` lands, for the
+/// level set the read is for from `first` on; None when there is none to read
+/// into (the change it belongs to completed) and `VICTORY_HAIR_FIX` is off,
+/// where the title's read would be given a null destination.
+pub(crate) fn read_into(handle: u64, offset: u64, len: usize, first: u32) -> Option<*mut u8> {
+    with(|s| s.mips.read_into_set(handle, offset, len, first).ok())
+}
+
+/// A level set the title's residency update asked for: `coarse` where it starts
+/// above title level 0 (`class.first(w) != 0`), `none` where it asks for no
+/// level at all. This is the demand the whole path is about: a set that starts
+/// above level 0 draws a hair card from an averaged level, and its alpha test
+/// discards every pixel of it.
+pub(crate) fn note_ask(coarse: bool, none: bool) {
+    if none {
+        ASKS_NONE.fetch_add(1, Ordering::Relaxed);
+    } else if coarse {
+        ASKS_COARSE.fetch_add(1, Ordering::Relaxed);
+    } else {
+        ASKS_FINE.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Reads handed no destination: the title's read not made, which leaves the
+/// range on the level set it had.
+pub(crate) fn note_unrouted() {
+    UNROUTED.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The change being read is issued.
@@ -166,19 +207,48 @@ pub(crate) fn release(handle: u64) {
         s.handles.remove(&handle).and_then(|h| h.shown)
     });
     if let Some(old) = old {
-        retire(old, false);
+        retire(old, Slots::Leave);
     }
 }
 
-fn retire(old: Arc<MetalTexture>, replaced: bool) {
-    // A texture a newer change of its handle replaces: the slots that show it
-    // are made again with the new one, as MIXVI does for a texture it
-    // replaces. A released handle's texture stays in the slots that show it
-    // until the title writes them again (larp's linger): made again at once,
-    // they had nothing to show in between (hair gone for a moment at a
-    // handle's hand-over, 6 December). The slots hold their own reference.
-    if replaced {
-        crate::descriptor::metal::strip_texture_requeue(&old, true);
+/// What the slots that show a retired texture do.
+enum Slots {
+    /// Keep the picture they hold and be made again: the texture was grown
+    /// under `VICTORY_LARP_MIPS_IN_PLACE`.
+    Keep,
+    /// Emptied and made again with the new one.
+    Strip,
+    /// Untouched: a released handle's texture.
+    Leave,
+}
+
+fn retire(old: Arc<MetalTexture>, slots: Slots) {
+    match slots {
+        // The slots that show it are made again and keep the picture they hold
+        // until the next frame mirrors the one that replaced it: a handle's
+        // texture grown from the levels a change brings takes the finer ones
+        // without its slots ever pointing at nothing.
+        Slots::Keep => {
+            crate::descriptor::metal::requeue_texture(&old);
+        }
+        // Empty them, as MIXVI does for a texture it replaces, and make them
+        // again with the new one. Emptying them leaves a 1x1 stand-in over
+        // zeros until the next `sync_forgotten`, and the frame recorded between
+        // the two samples it: a changed character's face, hair or clothes drawn
+        // black (`VICTORY_LARP_MIPS_LINGER` keeps the old picture there
+        // instead).
+        Slots::Strip => {
+            if linger() {
+                LINGERED.fetch_add(crate::descriptor::metal::requeue_texture(&old) as u64, Ordering::Relaxed);
+            } else {
+                STRIPPED.fetch_add(crate::descriptor::metal::strip_texture_requeue(&old, true) as u64, Ordering::Relaxed);
+            }
+        }
+        // A released handle's texture stays in the slots that show it until the
+        // title writes them again (larp's linger): made again at once, they had
+        // nothing to show in between (hair gone for a moment at a handle's
+        // hand-over, 6 December). The slots hold their own reference.
+        Slots::Leave => {}
     }
     let bytes = old.footprint_bytes();
     let _ = super::texture::EXTERNAL_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |b| Some(b.saturating_sub(bytes)));
@@ -196,7 +266,102 @@ pub(crate) fn pending() -> bool {
 const DRAIN_BYTES: u64 = 256 << 20;
 
 static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Textures made for a handle that already had one: a change grew it because
+/// it brought a level finer than the texture was allocated for.
+static REMAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Handles handed out: the textures made are one per hand-out, not one per
+/// change, so this is what a run's `textures_made` is read against.
+static HAND_OUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SUPERSEDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Slots emptied to a 1x1 stand-in by a handle's replacement, and slots left
+/// showing the old picture instead (`VICTORY_LARP_MIPS_LINGER`).
+static STRIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LINGERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Changes uploaded into a handle's own texture, so made nothing (`VICTORY_LARP_MIPS_IN_PLACE`).
+static IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a handle's texture is made once at its whole chain and later
+/// changes upload only the levels they bring into it (`VICTORY_LARP_MIPS_IN_PLACE=1`).
+/// Off: every change makes a texture of the levels from its first on and
+/// copies the levels it keeps from the one shown.
+pub(crate) fn in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LARP_MIPS_IN_PLACE"))
+}
+
+/// The most bytes a handle's texture may hold, headroom included
+/// (`VICTORY_LARP_MIPS_CHAIN_CAP` = KiB; unset asks for the whole chain, v1's
+/// rule, and `0` for nothing beyond the levels a change brings).
+///
+/// Headroom is what lets a later change of the handle fill the texture instead
+/// of making another one. Level sizes fall by four per level, so a level of
+/// headroom costs about four times the levels below it: at 8,733 MiB the whole
+/// chain was 5.5 times the ~1,591 MiB of levels actually streamed, and almost
+/// no handle ever filled the difference. 0 gives that back and leaves the
+/// remake for a change finer than the texture was allocated for.
+fn chain_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let value = std::env::var_os("VICTORY_LARP_MIPS_CHAIN_CAP")?;
+        let text = value.to_str()?;
+        match text.trim().parse::<u64>() {
+            Ok(kib) => Some(kib << 10),
+            Err(_) => {
+                tracing::warn!(
+                    value = text,
+                    "larp mips: VICTORY_LARP_MIPS_CHAIN_CAP is not a number of KiB; the whole chain is allocated"
+                );
+                None
+            }
+        }
+    })
+}
+
+/// Whether `t` is a texture of `desc`'s shape, declared to the end of its
+/// chain: one a change of `desc` may upload into, once it holds that change's
+/// levels (else the change's texture replaces it).
+fn same_shape(t: &MetalTexture, desc: &ResourceDesc) -> bool {
+    // A volume's `depth_or_layers` is its depth, everything else's is its
+    // array size (as `external` makes them).
+    let depth_or_layers = match desc.dimension {
+        TEXTURE_3D => u32::from(desc.depth_or_array_size),
+        _ => u32::from(desc.depth_or_array_size).max(1),
+    };
+    let mips = crate::resource::mip_count(desc);
+    let levels = if t.first_mip() < mips { mips - t.first_mip() } else { return false };
+    t.mips == levels
+        && t.console_format == desc.format
+        && t.width == desc.width as u32
+        && t.height == desc.height.max(1)
+        && t.depth_or_layers == depth_or_layers
+        && t.target == super::texture::gpu_target(desc)
+}
+
+/// Whether a change of `desc` bringing the levels from `first` on fills `t` as
+/// it is: its shape, and it holds every level the change brings (the levels
+/// from `first` coarser are the ones a change can add).
+fn takes_in_place(t: &MetalTexture, desc: &ResourceDesc, first: u32) -> bool {
+    t.first_mip() <= first && same_shape(t, desc)
+}
+
+/// The bytes of title levels `[from, to)` of `layout`, every slice.
+fn levels_bytes(layout: &victory_formats::texture::Layout, from: u32, to: u32, slices: u32) -> u64 {
+    let element = u64::from(layout.desc.element_bytes);
+    let mut bytes = 0u64;
+    for mip in from..to {
+        let Some(info) = layout.mips.get(mip as usize) else { continue };
+        bytes += u64::from(info.width) * element * u64::from(info.height) * u64::from(layout.subresource_depth(mip)) * u64::from(slices);
+    }
+    bytes
+}
+
+/// The texture a change of a handle goes into.
+enum Fit {
+    /// The texture the handle already shows: its levels arrive in place.
+    Kept(Arc<MetalTexture>),
+    /// A texture made for this change.
+    Made(Box<MetalTexture>),
+}
 
 /// Makes and uploads the textures of the changes complete since the last
 /// call, into `stream`, up to [`DRAIN_BYTES`]; the handles show them from now
@@ -205,8 +370,12 @@ pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
     if !on() {
         return Vec::new();
     }
+    let in_place = in_place();
+    // The most a handle's texture may hold; None is the whole chain (v1).
+    let cap = chain_cap().unwrap_or(u64::MAX);
     let mut staging = Vec::new();
     let mut retired = Vec::new();
+    let mut requeued: Vec<Arc<MetalTexture>> = Vec::new();
     with(|s| {
         // The last completed change of each handle, in completion order.
         let mut latest: Vec<(u64, u32)> = Vec::new();
@@ -217,77 +386,162 @@ pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
             }
             latest.push((handle, first));
         }
+        // What each change takes: the texture it goes into, the levels to
+        // upload (the texture's own, so title levels where its level 0 is
+        // title level 0), and the texture a new one copies its kept levels
+        // from.
+        struct Job {
+            handle: u64,
+            first: u32,
+            levels: (u32, u32),
+            kept: Option<Arc<MetalTexture>>,
+            into: Fit,
+            /// The change grows the handle's texture from the levels it brings:
+            /// the slots that show the old one keep their picture until the
+            /// next frame mirrors the new one.
+            grow: bool,
+        }
+        let mut jobs: Vec<Job> = Vec::new();
+        // Changes that bring no level the handle's texture lacks: nothing to
+        // upload, only their staging to let go.
+        let mut nothing: Vec<u64> = Vec::new();
         let mut bytes = 0u64;
         let mut rest = Vec::new();
-        let mut made: Vec<(u64, MetalTexture, u32)> = Vec::new();
         for (handle, first) in latest {
             if bytes >= DRAIN_BYTES {
                 rest.push((handle, first));
                 continue;
             }
             let Some(h) = s.handles.get(&handle) else { continue };
-            if h.layout.is_none() {
+            let Some(layout) = h.layout.as_ref() else { continue };
+            let kept = h.shown.clone();
+            // A handle's texture, made once, takes the new levels as they
+            // come; one of another shape is replaced as before.
+            let reuse = if in_place { kept.clone().filter(|t| takes_in_place(t, &h.desc, first)) } else { None };
+            if let Some(t) = reuse {
+                // Title levels this change adds; the texture's own are those
+                // less its first, which is the title level its level 0 is.
+                let Some((from, to)) = crate::larp_mips::levels_to_upload(first, t.loaded_from()) else {
+                    nothing.push(handle);
+                    continue;
+                };
+                let n = 2 * levels_bytes(layout, from, to, h.slices);
+                bytes += n;
+                let levels = crate::larp_mips::own_levels(from, to, t.first_mip());
+                jobs.push(Job { handle, first, levels, kept: None, into: Fit::Kept(t), grow: false });
                 continue;
             }
-            let Some(t) = external_texture(handle as usize, &h.desc, first) else {
-                tracing::debug!(handle = format_args!("{handle:#x}"), first, "larp mips: no Metal texture for a change");
-                continue;
+            let (t, levels, grow) = match (&kept, in_place) {
+                (None, true) => {
+                    // Its first change: the levels it brings, and the headroom
+                    // the cap allows finer than them, so a later change fills
+                    // this texture instead of making another one.
+                    let mips = crate::resource::mip_count(&h.desc);
+                    // `first` past the last level has no texture (the make
+                    // refuses it, as before); the floor is then moot.
+                    let from = if first < mips {
+                        crate::larp_mips::chain_floor(first, mips, cap, |level| {
+                            levels_bytes(layout, level, level + 1, h.slices)
+                        })
+                    } else {
+                        first
+                    };
+                    let Some(t) = external_texture_chain(handle as usize, &h.desc, from, first) else {
+                        tracing::debug!(handle = format_args!("{handle:#x}"), first, "larp mips: no Metal texture for a change");
+                        continue;
+                    };
+                    // The texture's own levels of the levels this change brings.
+                    let levels = crate::larp_mips::own_levels(first, mips, from);
+                    (t, levels, false)
+                }
+                _ => {
+                    // Under the switch a texture grown from a finer change
+                    // records the levels it holds, so a later coarser change
+                    // fills it too; without the switch it is the old texture,
+                    // whose levels are all of its own.
+                    let loaded_from = if in_place { first } else { 0 };
+                    let Some(t) = external_texture_chain(handle as usize, &h.desc, first, loaded_from) else {
+                        tracing::debug!(handle = format_args!("{handle:#x}"), first, "larp mips: no Metal texture for a change");
+                        continue;
+                    };
+                    // Levels below the old first are new; those from it on are
+                    // kept and copied from the texture shown.
+                    let new_to = match &kept {
+                        Some(o) if o.first_mip() > first => o.first_mip() - first,
+                        Some(_) => 0,
+                        None => t.mips,
+                    };
+                    // A change finer than the texture was allocated for grows
+                    // it: same shape, so its slots keep their picture.
+                    let grow = in_place && kept.as_ref().is_some_and(|o| same_shape(o, &h.desc));
+                    (t, (0, new_to), grow)
+                }
             };
-            bytes += 2 * t.footprint_bytes();
-            made.push((handle, t, first));
+            let n = 2 * t.footprint_bytes();
+            bytes += n;
+            jobs.push(Job { handle, first, levels, kept: kept.clone(), into: Fit::Made(Box::new(t)), grow });
         }
-        // What each texture takes: levels new since the texture shown (from
-        // the staging), and the levels it keeps (copied from that texture).
-        let plan: Vec<(u32, u32, Option<Arc<MetalTexture>>)> = made
-            .iter()
-            .map(|(handle, t, first)| {
-                let old = s.handles.get(handle).and_then(|h| h.shown.clone());
-                let new_to = match &old {
-                    // Levels below the old first are new; those from it on are kept.
-                    Some(o) if o.first_mip() > *first => o.first_mip() - first,
-                    Some(_) => 0,
-                    None => t.mips,
-                };
-                (0, new_to, old)
-            })
-            .collect();
         // One staging batch for every texture of this drain.
-        let items: Vec<ExternalUpload<'_>> = made
+        let items: Vec<ExternalUpload<'_>> = jobs
             .iter()
-            .zip(&plan)
-            .filter(|(_, (from, to, _))| to > from)
-            .filter_map(|((handle, t, _), (from, to, _))| {
-                let h = s.handles.get(handle)?;
+            .filter(|job| job.levels.1 > job.levels.0)
+            .filter_map(|job| {
+                let h = s.handles.get(&job.handle)?;
+                let texture = match &job.into {
+                    Fit::Kept(t) => t.as_ref(),
+                    Fit::Made(t) => t.as_ref(),
+                };
                 Some(ExternalUpload {
-                    texture: t,
+                    texture,
                     layout: h.layout.as_ref()?,
                     tiled: h.staging.as_deref()?,
                     slices: h.slices,
-                    levels: (*from, *to),
+                    levels: job.levels,
                 })
             })
             .collect();
         let (st, _done) = upload_externals(&items, stream);
         drop(items);
         staging.extend(st);
-        for ((handle, t, first), (_, _, old)) in made.into_iter().zip(plan) {
-            let Some(h) = s.handles.get_mut(&handle) else { continue };
-            if let Some(old) = &old {
-                copy_external_levels(old, &t, first, h.slices, stream);
+        for job in jobs {
+            let Some(h) = s.handles.get_mut(&job.handle) else { continue };
+            match job.into {
+                Fit::Kept(t) => {
+                    t.note_loaded_from(job.first);
+                    IN_PLACE.fetch_add(u64::from(job.levels.1 - job.levels.0), Ordering::Relaxed);
+                    requeued.push(t);
+                }
+                Fit::Made(t) => {
+                    if let Some(old) = &job.kept {
+                        copy_external_levels(old, &t, job.first, h.slices, stream);
+                        REMAKES.fetch_add(1, Ordering::Relaxed);
+                    }
+                    MADE.fetch_add(1, Ordering::Relaxed);
+                    if let Some(old) = h.shown.replace(Arc::new(*t)) {
+                        retired.push((old, if job.grow { Slots::Keep } else { Slots::Strip }));
+                    }
+                }
             }
-            MADE.fetch_add(1, Ordering::Relaxed);
-            if !h.cpu_read && !s.loaded.contains(&handle) {
+            if !h.cpu_read && !s.loaded.contains(&job.handle) {
                 h.staging = None;
             }
-            if let Some(old) = h.shown.replace(Arc::new(t)) {
-                retired.push(old);
+        }
+        for handle in nothing {
+            if let Some(h) = s.handles.get_mut(&handle)
+                && !h.cpu_read
+                && !s.loaded.contains(&handle)
+            {
+                h.staging = None;
             }
         }
         s.ready = rest;
         report(s);
     });
-    for old in retired {
-        retire(old, true);
+    for t in requeued {
+        crate::descriptor::metal::requeue_texture(&t);
+    }
+    for (old, slots) in retired {
+        retire(old, slots);
     }
     staging
 }
@@ -306,16 +560,39 @@ fn report(s: &State) {
     crate::larp_pager::line(frames);
     crate::larp_pager::sweep();
     let staging_mib: usize = s.handles.values().filter_map(|h| h.staging.as_ref().map(Vec::len)).sum::<usize>() >> 20;
+    // Handles whose texture holds none of title level 0: the sets a hair card
+    // is drawn from. A coarse ask that lands on one of these stays coarse until
+    // the title asks for a finer set, so this says whether the state is
+    // permanent or a moment (0 when the texture is fine).
+    let coarse_handles = s
+        .handles
+        .values()
+        .filter(|h| h.shown.as_ref().is_some_and(|t| t.first_mip() != 0 || t.loaded_from() != 0))
+        .count();
     tracing::info!(
         handles = s.handles.len(),
         loaded = s.loaded.len(),
         waiting = s.ready.len(),
         read_buffers = s.mips.open_buffers(),
+        reads_opened = crate::larp_mips::take_reads_opened(),
+        reads_unrouted = UNROUTED.swap(0, Ordering::Relaxed),
+        asks_fine = ASKS_FINE.swap(0, Ordering::Relaxed),
+        asks_coarse = ASKS_COARSE.swap(0, Ordering::Relaxed),
+        asks_none = ASKS_NONE.swap(0, Ordering::Relaxed),
+        coarse_handles,
+        hair_fix = u8::from(crate::larp_mips::fix()),
         textures_made = MADE.load(Ordering::Relaxed),
+        remakes = REMAKES.load(Ordering::Relaxed),
+        hand_outs = HAND_OUTS.load(Ordering::Relaxed),
+        levels_in_place = IN_PLACE.load(Ordering::Relaxed),
         superseded = SUPERSEDED.load(Ordering::Relaxed),
+        slots_stripped = STRIPPED.swap(0, Ordering::Relaxed),
+        slots_lingered = LINGERED.swap(0, Ordering::Relaxed),
         texture_mib = super::texture::EXTERNAL_BYTES.load(Ordering::Relaxed) >> 20,
+        chain_cap_kib = chain_cap().map_or(-1, |bytes| (bytes >> 10) as i64),
         staging_mib,
         views_shown = VIEWS_SHOWN.swap(0, Ordering::Relaxed),
+        views_coarse = VIEWS_COARSE.swap(0, Ordering::Relaxed),
         views_not_yet = VIEWS_NONE.swap(0, Ordering::Relaxed),
         views_unknown_handle = VIEWS_UNKNOWN.load(Ordering::Relaxed),
         views_other_format = VIEWS_FORMAT.load(Ordering::Relaxed),
@@ -404,6 +681,14 @@ static VIEWS_SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static VIEWS_FORMAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static VIEWS_UNKNOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LOADED_ZERO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Views of a handle's texture that holds none of title level 0 yet.
+static VIEWS_COARSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Level sets the title's residency update asked for, by where they start.
+static ASKS_FINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ASKS_COARSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ASKS_NONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Reads handed no destination, so not made.
+static UNROUTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Diagnostics: a view of `handle` with description `desc` asked for its
 /// texture and got `shown`.
@@ -421,6 +706,12 @@ pub(crate) fn note_view(handle: u64, desc: &ResourceDesc, shown: Option<&MetalTe
         return;
     };
     VIEWS_SHOWN.fetch_add(1, Ordering::Relaxed);
+    // A texture that holds none of title level 0 yet: the view reads the finest
+    // level it does hold (`crate::larp_mips::view_levels`), so a card
+    // alpha-tested against it is drawn from the average of its coarse ones.
+    if t.first_mip() != 0 || t.loaded_from() != 0 {
+        VIEWS_COARSE.fetch_add(1, Ordering::Relaxed);
+    }
     if desc.format != t.console_format {
         let n = VIEWS_FORMAT.fetch_add(1, Ordering::Relaxed);
         if n < 16 {
@@ -463,7 +754,7 @@ mod tests {
         let range = Range { kind: crate::larp_mips::Kind::InPlace, desc: words, first: 0, size: size as u64, ..Range::default() };
         let handle = hand_out(range).expect("a handle");
         assert!(texture(handle).is_none(), "nothing shown before the change completes");
-        let at = read_into(handle, 0, size).expect("a read buffer");
+        let at = read_into(handle, 0, size, 0).expect("a read buffer");
         let tiled: Vec<u8> = (0..size).map(|i| (i * 31 % 251) as u8).collect();
         // SAFETY: the read buffer's own `size` bytes, as a storage request writes them.
         unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at, size) };
@@ -497,3 +788,4 @@ mod tests {
         m.release(buffer.handle);
     }
 }
+

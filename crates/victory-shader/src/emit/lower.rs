@@ -49,6 +49,7 @@ pub(crate) mod lds_rounds;
 mod mac;
 mod mesh;
 mod quad_swap;
+pub(crate) mod sample_mask;
 mod thread_counts;
 mod together;
 pub(crate) mod uav_order;
@@ -1868,6 +1869,7 @@ impl<'a> Lower<'a> {
         }
         self.find_sections();
         self.inputs()?;
+        self.apply_quad_sample_mask()?;
         // Mac (`Options::thread_counts`): EXEC on entry is the lanes a
         // dispatch counted in threads launches.
         if p.thread_counts {
@@ -7711,7 +7713,7 @@ impl<'a> Lower<'a> {
                     .first()
                     .is_some_and(|w| self.x.st.restored.contains_key(&w.1)) =>
             {
-                let a = self.i32_of(self.x.st.restored[&inst.writes[0].1])?;
+                let a = self.i32_of(self.x.st.restored[&inst.writes[0].1].0)?;
                 int(self, a)
             }
             "v_writelane_b32"
@@ -9871,7 +9873,7 @@ impl<'a> Lower<'a> {
                 let h = self.handle(site, src, false, (kind | 0x1000 | 0x4000, 0x205))?;
                 // The umax reduction (#240), before anything locks and
                 // before the guarded region: the ballot of the guard is
-                // taken where the guard is live — inside, a ballot of the
+                // taken where the guard is live - inside, a ballot of the
                 // branch's own condition is not exact under D3DMetal. A
                 // glc-set umax reads its old value, so it cannot reduce.
                 let (value, not_rep) = if self.x.atomic_umax

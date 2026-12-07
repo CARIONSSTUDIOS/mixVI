@@ -521,7 +521,14 @@ fn line(v: &[f64; TOTALS_LEN]) -> String {
 /// With the frame line (`frames` since the last one).
 pub(crate) fn log(frames: f64) {
     if on() {
-        tracing::info!("{}", line(&take(frames)));
+        let totals = take(frames);
+        // These are the D3D12 run loop's clocks: on the Metal path
+        // (`VICTORY_GPU=metal`) nothing feeds them, and a line of zeros would
+        // read as a measurement.
+        if totals.iter().all(|&t| t == 0.0) {
+            return;
+        }
+        tracing::info!("{}", line(&totals));
     }
 }
 

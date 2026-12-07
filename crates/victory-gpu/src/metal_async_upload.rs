@@ -1,0 +1,112 @@
+//! mac: detile a frame's dirty textures on the submit worker instead of on the
+//! render thread (`VICTORY_METAL_ASYNC_UPLOAD=1`, off by default).
+//!
+//! `execute()` runs `upload_viewed()` before it submits any of a frame's
+//! segments ([`crate::metal::queue`]), and that call detiles every dirty
+//! viewed texture right there (`crate::metal::texture::refresh_viewed`). The
+//! GPU has drained by then, so the wait is the GPU's idle time: 2.2 ms a frame
+//! of 41.3, and 11.96 ms on the slow frames (2.1 of them a run, worst 180 ms),
+//! where it is the same 10 ms the GPU sat idle (wave3-profile/analysis.md §3).
+//!
+//! `VICTORY_METAL_ASYNC_UPLOAD=1` moves that detile, and the submission of the
+//! command buffer carrying its copies, to the thread that already commits
+//! every buffer (`victory metal submit`). The render thread only enqueues a
+//! `Refresh` job where it used to enqueue the `Uploads` job, so what the
+//! title's thread does for the frame's full refresh is one push -- unless a
+//! mid-frame partial upload on another thread is waiting for `UPLOAD_LOCK`
+//! while the worker detiles, which pays what that call paid before.
+//!
+//! **Why the order holds.** Every command buffer of a frame, uploads and
+//! draws alike, is committed by that one worker from one FIFO, and Metal's
+//! queue runs the buffers serially in the order they were committed. The
+//! render thread enqueues the `Refresh` where `execute()` enqueues `Uploads`
+//! today -- before it pushes the frame's segments and pumps them
+//! (`crate::metal::queue::execute`) -- so the `Refresh` sits ahead of that
+//! frame's batches in the FIFO. The worker detiles and commits the uploads
+//! while it holds that job, before it pops anything else, so a batch enqueued
+//! after the `Refresh` cannot be committed before the copies its draws read.
+//! The job takes a submission token like a batch -- and the enqueue holds
+//! `memory::BUILDING` as the batches' does -- so a deferred unmap still waits
+//! for the copy to have run.
+//!
+//! The rules are plain std, so their tests run everywhere.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::sync::OnceLock;
+
+/// Who detiles and uploads the frame's viewed textures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    /// Nothing became viewed and nothing is pending: this submission has no
+    /// uploads at all.
+    Nothing,
+    /// The render thread detiles and enqueues the uploads itself, as it always
+    /// has.
+    Inline,
+    /// The render thread enqueues a `Refresh` job; the submit worker detiles
+    /// it and commits the uploads that produced before it pops anything else.
+    Worker,
+}
+
+/// Which way `upload_viewed` takes: `full` for the frame's one full refresh
+/// (a new frame), `pending` when something partial is waiting for this
+/// submission (an untried texture, a material poll, a viewed-mip copy or a
+/// larp handle's change), `async_upload` as [`on`] returned.
+///
+/// Only the full refresh goes to the worker. The partial ones are made by a
+/// mid-frame `sync_heaps` precisely so that *this* submission's lists find
+/// them (see `upload_viewed`'s comment on `refresh_untried`), they are rare,
+/// and they are not the measured cost: leaving them inline keeps that path
+/// exactly as it was.
+pub(crate) fn route(full: bool, pending: bool, async_upload: bool) -> Route {
+    match (full, pending, async_upload) {
+        (true, _, true) => Route::Worker,
+        (true, _, false) => Route::Inline,
+        (false, true, _) => Route::Inline,
+        (false, false, _) => Route::Nothing,
+    }
+}
+
+/// Whether `VICTORY_METAL_ASYNC_UPLOAD=1`.
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_METAL_ASYNC_UPLOAD");
+        if on {
+            tracing::info!(
+                "VICTORY_METAL_ASYNC_UPLOAD=1: the frame's dirty textures are detiled and committed as uploads on the submit worker, in queue order, instead of on the render thread before the frame's first submission"
+            );
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Route, route};
+
+    #[test]
+    fn the_full_refresh_goes_to_the_worker_only_under_the_switch() {
+        assert_eq!(route(true, false, false), Route::Inline);
+        assert_eq!(route(true, false, true), Route::Worker);
+        // Untried textures waiting make no difference: the full refresh takes
+        // them all, wherever it runs.
+        assert_eq!(route(true, true, false), Route::Inline);
+        assert_eq!(route(true, true, true), Route::Worker);
+    }
+
+    #[test]
+    fn a_mid_frame_partial_upload_stays_on_the_render_thread() {
+        // It exists so that this submission's own lists find it: same
+        // thread, before this submission's batches, with or without the
+        // switch.
+        assert_eq!(route(false, true, false), Route::Inline);
+        assert_eq!(route(false, true, true), Route::Inline);
+    }
+
+    #[test]
+    fn nothing_pending_uploads_nothing() {
+        assert_eq!(route(false, false, false), Route::Nothing);
+        assert_eq!(route(false, false, true), Route::Nothing);
+    }
+}

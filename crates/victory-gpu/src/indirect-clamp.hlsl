@@ -1,5 +1,5 @@
 #define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), UAV(u1), UAV(u0), SRV(t1)"
-// `widest`: the most groups in x a dispatch runs (`indirect::widest`).
+// `widest`: the most groups a dimension of a dispatch runs (`indirect::widest`).
 cbuffer Record : register(b0) { uint kind; uint stride; uint records; uint counted; uint widest; };
 // The title's records, read only; the clamped ones go to the list's own.
 ByteAddressBuffer args : register(t0);
@@ -30,9 +30,10 @@ uint clamped(uint at) {
         }
     } else if (kind == 2) {
         uint3 g = args.Load3(at);
-        // Up to `widest` groups in x run as asked; a wider record is cut to
-        // D3D12's 65,535 as before.
-        g = uint3(g.x <= widest ? g.x : 65535u, min(g.y, 65535u), min(g.z, 65535u));
+        // Each dimension runs up to `widest` groups as asked; past that the
+        // record is cut to D3D12's 65,535 as before.
+        g = uint3(g.x <= widest ? g.x : 65535u, g.y <= widest ? g.y : 65535u,
+                  g.z <= widest ? g.z : 65535u);
         // x * y fits 32 bits where it is looked at; the whole count may not.
         if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
             g = uint3(0, 0, 0);

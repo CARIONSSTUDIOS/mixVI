@@ -158,6 +158,7 @@ fn open(dir: PathBuf) {
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
         .spawn(move || {
+            victory_core::thread_qos::mark(victory_core::thread_qos::Role::Background);
             let Some(store) = STORE.get() else { return };
             match load(store, &dir) {
                 Ok(files) => {

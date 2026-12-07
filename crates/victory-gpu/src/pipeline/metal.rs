@@ -766,6 +766,9 @@ fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
         let stages: Vec<String> = p.stages.iter().map(|(s, _)| format!("{}:{}", s.stage, s.hash)).collect();
         tracing::info!(kind, handle = p.handle, stages = ?stages, "metal pipeline identity");
     }
+    // mac: the programs this pipeline runs, for the run's GPU time per program
+    // (`VICTORY_GPU_PASS_STATS`; nothing while it is off).
+    crate::pass_stats::note_pipeline(p.handle, p.stages.iter().map(|(s, _)| (s.stage, s.hash.as_str())));
     p
 }
 

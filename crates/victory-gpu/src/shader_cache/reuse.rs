@@ -349,7 +349,10 @@ fn start(cache: &'static Cache) {
         let spawned = std::thread::Builder::new()
             .name(format!("victory-shader-check-{i}"))
             .spawn(move || {
-                // Behind the title's threads and the pipeline workers.
+                // Behind the title's threads and the pipeline workers: the
+                // efficiency cores here, as THREAD_PRIORITY_LOWEST asks for on
+                // Windows.
+                victory_core::thread_qos::mark(victory_core::thread_qos::Role::Shader);
                 #[cfg(windows)]
                 // SAFETY: a plain call on our own thread.
                 unsafe {

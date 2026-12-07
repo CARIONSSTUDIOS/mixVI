@@ -722,7 +722,9 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+ "tracing",
  "tracing-subscriber",
+ "windows-sys",
 ]
 
 [[package]]
@@ -748,6 +750,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "victory-core",
  "victory-formats",
  "victory-gpu",
  "victory-pipeline",
@@ -764,6 +767,7 @@ dependencies = [
  "opus-pure",
  "tempfile",
  "tracing",
+ "victory-core",
  "victory-formats",
  "victory-gpu",
  "victory-loader",

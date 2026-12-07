@@ -267,7 +267,7 @@ impl Stream {
     /// ExecuteIndirect of one argument: `records` records `stride` bytes
     /// apart at `at` (buffer, offset), or as many of them as the count word
     /// at `count` says; the library clamps them on the GPU before they run
-    /// (`widest`: the most groups in x a dispatch runs).
+    /// (`widest`: the most groups a dimension of a dispatch runs).
     pub(crate) fn indirect(
         &mut self,
         what: Indirect<'_>,

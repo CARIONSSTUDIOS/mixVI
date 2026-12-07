@@ -172,6 +172,14 @@ pub(crate) struct MetalTexture {
     /// the cache's cap, keeps only the smaller mips and its views name them
     /// (`VICTORY_METAL_TEXTURE_LOW_KB`).
     first_mip: u32,
+    /// The finest title mip level a handle's texture holds
+    /// ([`external_texture_chain`]): its levels come and go in place, so it
+    /// holds every level from here down while nothing finer has been uploaded
+    /// yet. Views of those levels start here, as a low-detail copy's start at
+    /// `first_mip` ([`crate::larp_mips::view_levels`]). `0` for every copy
+    /// that is not a handle's, and for a handle's once its finest level has
+    /// landed.
+    loaded_from: AtomicU32,
     /// What a copy of the whole chain would count against the cap
     /// (`est_bytes` is what this copy holds now): it says when a low-detail
     /// copy may be upgraded.
@@ -502,17 +510,15 @@ pub(crate) fn forget_at(memory: u64) {
     }
     crate::descriptor::metal::forget_deferred_target_memory(mem);
     mipswap::forget_address(mem);
-    let m = super::metal();
     for t in evicted {
         let was_target = t.target;
         crate::descriptor::metal::strip_texture_requeue(&t, false);
         if was_target {
-            if let Some(metal) = m {
-                metal.make_aliasable(t.handle);
-            }
             TARGETS_FORGOTTEN.fetch_add(1, Ordering::Relaxed);
+            retire_aliasable(t);
+        } else {
+            retire_remade(t);
         }
-        retire_remade(t);
     }
 }
 
@@ -564,13 +570,9 @@ pub(crate) fn evict_idle_targets(frame: u64) -> u64 {
         }
     }
     let count = evicted.len() as u64;
-    let m = super::metal();
     for t in evicted {
         crate::descriptor::metal::strip_texture_requeue(&t, false);
-        if let Some(metal) = m {
-            metal.make_aliasable(t.handle);
-        }
-        retire_remade(t);
+        retire_aliasable(t);
     }
     if count != 0 {
         TARGETS_IDLE_EVICTED.fetch_add(count, Ordering::Relaxed);
@@ -1575,6 +1577,9 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         let mut out = Vec::new();
         let mut detach = Vec::new();
         let mut untracked_indices = Vec::new();
+        // Dirty updates, taken up to the frame's budget below
+        // (`VICTORY_METAL_UPLOAD_MB`).
+        let mut dirty = Vec::new();
         // Keep trackers attached briefly after `live_slots` hits 0 so textures
         // cycling in and out of the descriptor heap across adjacent frames do
         // not thrash `VirtualProtect` syscalls and `VIEWED.write()` locks.
@@ -1610,8 +1615,10 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 1 | REPORTED_TRACKING => {
                     let bit = t.tracked_bit.load(Ordering::Relaxed);
                     let clean = bit != u32::MAX && crate::watch::clean_bit(Some(bit));
-                    if !tried || (!clean && (tracking == REPORTED_TRACKING || frame >= t.next_dirty_check.load(Ordering::Relaxed))) {
+                    if !tried {
                         out.push(t.clone());
+                    } else if !clean && (tracking == REPORTED_TRACKING || frame >= t.next_dirty_check.load(Ordering::Relaxed)) {
+                        dirty.push(t.clone());
                     } else if clean && tracking == REPORTED_TRACKING {
                         untracked_indices.push(i);
                     }
@@ -1629,9 +1636,31 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         if !untracked_indices.is_empty() {
             let start = NEXT_CHECK.fetch_add(CHECKS_PER_FRAME as u64, Ordering::Relaxed) as usize;
             for k in 0..CHECKS_PER_FRAME.min(untracked_indices.len()) {
-                out.push(viewed[untracked_indices[(start + k) % untracked_indices.len()]].clone());
+                dirty.push(viewed[untracked_indices[(start + k) % untracked_indices.len()]].clone());
             }
         }
+        // Of the dirty ones, what the frame's budget takes
+        // (`VICTORY_METAL_UPLOAD_MB`, `crate::metal_upload`), starting one
+        // further along each frame so the ones it turns away are looked at
+        // first next frame. A texture turned away was neither taken from its
+        // tracker nor hashed, so it comes up again with what it has.
+        let mut bytes = 0u64;
+        let mut held = 0u64;
+        if !dirty.is_empty() {
+            let mut budget = crate::metal_upload::Budget::new(crate::metal_upload::budget());
+            let at = crate::metal_upload::turn();
+            for k in 0..dirty.len() {
+                let t = &dirty[(at + k) % dirty.len()];
+                let size = t.copy_bytes();
+                if budget.take(size) {
+                    bytes += size;
+                    out.push(t.clone());
+                } else {
+                    held += 1;
+                }
+            }
+        }
+        crate::metal_upload::note(held, bytes);
         (out, detach)
     };
     // Drop write-watch trackers for textures no longer viewed or now GPU-written
@@ -2434,14 +2463,10 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         }
     }
     if !aliased_evicted.is_empty() {
-        let m = super::metal();
         let n = aliased_evicted.len() as u64;
         for old in aliased_evicted {
             crate::descriptor::metal::strip_texture_requeue(&old, false);
-            if let Some(metal) = m {
-                metal.make_aliasable(old.handle);
-            }
-            retire_remade(old);
+            retire_aliasable(old);
         }
         ALIAS_EVICTS.fetch_add(n, Ordering::Relaxed);
     }
@@ -2536,16 +2561,14 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     };
     // Strip heap slots and retire replaced textures AFTER releasing `TEXTURES`
     // so lock ordering (`slot_locks` -> `TEXTURES`) is never inverted.
-    let m = super::metal();
     for old in replaced {
         let was_target = old.target;
         crate::descriptor::metal::strip_texture_requeue(&old, true);
-        if was_target
-            && let Some(metal) = m
-        {
-            metal.make_aliasable(old.handle);
+        if was_target {
+            retire_aliasable(old);
+        } else {
+            retire_remade(old);
         }
-        retire_remade(old);
     }
     if t.target {
         crate::descriptor::metal::wake_target_memory(memory);
@@ -2555,7 +2578,25 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
 
 /// Retired/remade textures awaiting completion of every GPU submission token
 /// that may still reference their resource id.
-static REMADE: Mutex<VecDeque<(u64, Arc<MetalTexture>)>> = Mutex::new(VecDeque::new());
+static REMADE: Mutex<VecDeque<(u64, Arc<MetalTexture>, bool)>> = Mutex::new(VecDeque::new());
+
+/// Whether a heap target's space is given back only once the submissions that
+/// may still read it have finished (`VICTORY_METAL_SAFE_RETIRE`, off by
+/// default).
+///
+/// The alias pool of placed targets hands the space of an evicted target to the
+/// next allocation in the same frame, while the heaps are
+/// `MTLHazardTrackingModeUntracked`: Metal orders nothing here, so a target the
+/// previous frame's temporal passes still read (a history image, an alternating
+/// indirect target) can hold another target's contents when they reach it. On,
+/// [`retire_aliasable`] marks the target aliasable when its token has finished.
+fn safe_retire() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_METAL_SAFE_RETIRE").ok().as_deref() {
+        Some(v) => v.trim() != "0" && !v.trim().is_empty(),
+        None => false,
+    })
+}
 
 /// Retires `old` once every submission enqueued so far has finished on the GPU
 /// (caller must have already stripped all descriptor-heap slots naming `old`).
@@ -2564,12 +2605,73 @@ pub(crate) fn retire_remade(old: Arc<MetalTexture>) {
 }
 
 fn retire_remade_at(token: u64, old: Arc<MetalTexture>) {
-    if super::queue::token_finished(token) {
-        drop(old);
-        REMADE_FREED.fetch_add(1, Ordering::Relaxed);
-        return;
+    retire_remade_flagged(token, old, false);
+}
+
+/// Retires the heap target `old` like [`retire_remade`], and marks its space
+/// aliasable: now, or with [`safe_retire`] only once its token has finished.
+pub(crate) fn retire_aliasable(old: Arc<MetalTexture>) {
+    retire_remade_flagged(super::queue::pending_token(), old, true);
+}
+
+fn retire_remade_flagged(token: u64, old: Arc<MetalTexture>, asked: bool) {
+    let finished = super::queue::token_finished(token);
+    match release_timing(asked, finished, safe_retire()) {
+        Release::Now => {
+            if asked {
+                release_aliasable(&old);
+            }
+            drop(old);
+            REMADE_FREED.fetch_add(1, Ordering::Relaxed);
+        }
+        Release::OnCompletion => queue_remade(token, old, true),
+        // Not asked to wait, so the space goes back now, as before; and a
+        // texture that is no target never gives any back. Either way it is
+        // released as soon as its token has finished.
+        Release::Never => {
+            if finished {
+                drop(old);
+                REMADE_FREED.fetch_add(1, Ordering::Relaxed);
+            } else {
+                queue_remade(token, old, false);
+            }
+        }
     }
-    REMADE.lock().unwrap_or_else(|e| e.into_inner()).push_back((token, old));
+}
+
+fn queue_remade(token: u64, old: Arc<MetalTexture>, defer: bool) {
+    REMADE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back((token, old, defer));
+}
+
+/// When a retired texture's space is handed back: now, once the submissions
+/// that may still read it have finished, or never (it is no heap target).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Release {
+    Now,
+    OnCompletion,
+    Never,
+}
+
+fn release_timing(asked: bool, token_finished: bool, safe: bool) -> Release {
+    if !asked {
+        Release::Never
+    } else if !safe || token_finished {
+        Release::Now
+    } else {
+        Release::OnCompletion
+    }
+}
+
+/// Marks a retired heap target's space reusable by the next allocation.
+fn release_aliasable(tex: &MetalTexture) {
+    if tex.target
+        && let Some(metal) = super::metal()
+    {
+        metal.make_aliasable(tex.handle);
+    }
 }
 
 /// Releases every retired/remade texture whose submission token has completed
@@ -2583,11 +2685,14 @@ pub(crate) fn drain_remade() -> u64 {
             return 0;
         }
         let mut keep = VecDeque::with_capacity(q.len());
-        while let Some((tok, tex)) = q.pop_front() {
+        while let Some((tok, tex, defer)) = q.pop_front() {
             if super::queue::token_finished(tok) {
+                if defer {
+                    release_aliasable(&tex);
+                }
                 ready.push(tex);
             } else {
-                keep.push_back((tok, tex));
+                keep.push_back((tok, tex, defer));
             }
         }
         *q = keep;
@@ -2604,7 +2709,7 @@ pub(crate) fn drain_remade() -> u64 {
 /// complete: count and bytes.
 pub(crate) fn remade() -> (u64, u64) {
     let list = REMADE.lock().unwrap_or_else(|e| e.into_inner());
-    (list.len() as u64, list.iter().map(|(_, t)| t.est_bytes).sum())
+    (list.len() as u64, list.iter().map(|(_, t, _)| t.est_bytes).sum())
 }
 
 /// `MTLTextureUsage` for a resource: shader read and pixel-format views,
@@ -2770,6 +2875,7 @@ fn make_with_mip_policy(
                 material_polled: AtomicU64::new(u64::MAX),
                 est_bytes: 0,
                 first_mip: 0,
+                loaded_from: AtomicU32::new(0),
                 full_bytes: 0,
                 needed: AtomicBool::new(!SPECULATIVE.with(|c| c.get())),
                 out: AtomicBool::new(false),
@@ -3025,6 +3131,7 @@ fn make_with_mip_policy(
         material_polled: AtomicU64::new(u64::MAX),
         est_bytes: real_est_bytes,
         first_mip,
+        loaded_from: AtomicU32::new(0),
         full_bytes,
         needed: AtomicBool::new(!SPECULATIVE.with(|c| c.get())),
         out: AtomicBool::new(false),
@@ -3083,6 +3190,30 @@ impl MetalTexture {
     #[inline]
     pub(crate) fn first_mip(&self) -> u32 {
         self.first_mip
+    }
+
+    /// The finest title mip level a handle's whole-chain texture holds (`0`
+    /// once its level 0 has landed, and for every other copy).
+    #[inline]
+    pub(crate) fn loaded_from(&self) -> u32 {
+        self.loaded_from.load(Ordering::Acquire)
+    }
+
+    /// Records that a change brought levels from `first` on into this
+    /// texture: it holds them from the lower of the two numbers on (levels
+    /// arrive finest-last, so this only ever moves towards 0).
+    pub(crate) fn note_loaded_from(&self, first: u32) {
+        let had = self.loaded_from();
+        if first < had {
+            self.loaded_from.store(first, Ordering::Release);
+        }
+    }
+
+    /// The title mip level a view of `level` shows first: a level the copy
+    /// does not hold starts at the finest one it does.
+    #[inline]
+    pub(crate) fn view_base(&self, level: u32) -> u32 {
+        level.max(self.first_mip).max(self.loaded_from())
     }
 
     /// Read the current console backing and detile a mip into the Metal
@@ -3332,18 +3463,45 @@ impl StagingBatch {
 }
 
 /// mac: bytes of the textures larp's streamed-texture port fills itself
-/// ([`external_texture`]), counted apart from [`COPY_BYTES`]: they stand
+/// ([`external_texture_chain`]), counted apart from [`COPY_BYTES`]: they stand
 /// for title memory the title no longer holds, so the copy cap does not
 /// refuse them.
 pub(crate) static EXTERNAL_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// mac: a texture of `desc` holding title levels `first..` that larp's
-/// streamed-texture port (`crate::larp_mips`) fills by its own uploads and
-/// copies. Made like a sampled copy but never refreshed from title memory:
-/// it has no layout ([`MetalTexture::take_dirty_inner`] stops there), and
-/// `name` (a handle, not an address) is its memory for the maps. `None`
+/// mac: a texture of `desc` for larp's streamed-texture port
+/// (`crate::larp_mips`), holding title levels `from..` and filled by its own
+/// uploads and copies. Made like a sampled copy but never refreshed from title
+/// memory: it has no layout ([`MetalTexture::take_dirty_inner`] stops there),
+/// and `name` (a handle, not an address) is its memory for the maps. `None`
 /// where Metal has no texture of the description.
-pub(crate) fn external_texture(name: usize, desc: &ResourceDesc, first: u32) -> Option<MetalTexture> {
+///
+/// Level 0 of the texture is title level `from` — the levels a change brings,
+/// and the headroom a cap allows ([`crate::larp_mips::chain_floor`]) — and it
+/// holds title levels `loaded_from..` so far: a later change of the handle
+/// uploads the levels it brings into this same texture
+/// ([`MetalTexture::loaded_from`]) instead of making another one and copying
+/// the levels it keeps (`VICTORY_LARP_MIPS_IN_PLACE`). `from` 0 is the whole
+/// chain; `loaded_from` 0 is "nothing uploaded yet", which no view shifts.
+pub(crate) fn external_texture_chain(
+    name: usize,
+    desc: &ResourceDesc,
+    from: u32,
+    loaded_from: u32,
+) -> Option<MetalTexture> {
+    external(name, desc, from, loaded_from)
+}
+
+/// mac: whether `desc` is a texture the GPU draws or writes into (a render
+/// target, or one shaders write): made a target and never refreshed from
+/// title memory.
+pub(crate) fn gpu_target(desc: &ResourceDesc) -> bool {
+    desc.flags & (RENDER_TARGET | UNORDERED) != 0
+}
+
+/// mac: a texture of `desc` for larp's streamed-texture port: title levels
+/// `from..`, level 0 of the texture being title level `from`, with `first` as
+/// the finest level uploaded into it so far.
+fn external(name: usize, desc: &ResourceDesc, from: u32, first: u32) -> Option<MetalTexture> {
     let m = super::metal()?;
     let raw_format = storage_pixel(desc);
     if raw_format == mtl::INVALID {
@@ -3356,7 +3514,7 @@ pub(crate) fn external_texture(name: usize, desc: &ResourceDesc, first: u32) -> 
     // A texture the GPU draws or writes into (a phone's screen the title
     // renders its interface to): made a target, which MIXVI never refreshes
     // from title memory either. Refused before, it showed black.
-    let target = desc.flags & (RENDER_TARGET | UNORDERED) != 0;
+    let target = gpu_target(desc);
     let format = raw_format;
     let layers = if desc.dimension == TEXTURE_3D { 1 } else { u32::from(desc.depth_or_array_size).max(1) };
     let kind = match desc.dimension {
@@ -3372,13 +3530,13 @@ pub(crate) fn external_texture(name: usize, desc: &ResourceDesc, first: u32) -> 
         usage &= !2;
     }
     let mips = crate::resource::mip_count(desc);
-    if first >= mips {
+    if from >= mips {
         return None;
     }
     let depth = if desc.dimension == TEXTURE_3D { u32::from(desc.depth_or_array_size) } else { 1 };
-    let level = |n: u32| (n >> first).max(1);
+    let level = |n: u32| (n >> from).max(1);
     let (width, height, tex_depth, levels) =
-        (level(desc.width as u32), level(desc.height.max(1)), level(depth), mips - first);
+        (level(desc.width as u32), level(desc.height.max(1)), level(depth), mips - from);
     let (made, bytes) = m.texture_sized(TextureArgs {
         kind,
         format,
@@ -3427,7 +3585,8 @@ pub(crate) fn external_texture(name: usize, desc: &ResourceDesc, first: u32) -> 
         last_used: AtomicU64::new(crate::frame::current()),
         material_polled: AtomicU64::new(u64::MAX),
         est_bytes: bytes,
-        first_mip: first,
+        first_mip: from,
+        loaded_from: AtomicU32::new(first),
         full_bytes: bytes,
         needed: AtomicBool::new(true),
         out: AtomicBool::new(false),
@@ -3452,7 +3611,7 @@ impl MetalTexture {
 }
 
 /// mac: what [`upload_externals`] uploads for one texture: `t` (an
-/// [`external_texture`] holding title levels `t.first_mip..`), its console
+/// [`external_texture_chain`] holding title levels `t.first_mip..`), its console
 /// `layout`, its title memory `tiled` as laid out from its start (the levels
 /// below `t.first_mip` may be absent) and its slices.
 pub(crate) struct ExternalUpload<'a> {
@@ -3515,7 +3674,7 @@ fn upload_one(item: &ExternalUpload<'_>, batch: &mut StagingBatch, stream: &mut 
 }
 
 /// mac: copies, on the GPU, title levels `[from, mips)` of every slice from
-/// `old` into `new` (both [`external_texture`]s of one description): the
+/// `old` into `new` (both [`external_texture_chain`]s of one description): the
 /// levels a change of a larp handle keeps.
 pub(crate) fn copy_external_levels(old: &MetalTexture, new: &MetalTexture, from: u32, slices: u32, stream: &mut super::Stream) {
     let level = |n: u32, k: u32| (n >> k).max(1);
@@ -3724,20 +3883,13 @@ fn sampled_sum(at: usize, len: usize, sparse: bool) -> u64 {
 }
 
 impl MetalTexture {
-    /// The copy's levels `[level, level + levels)` names: the same range for a
-    /// copy of the whole chain, else shifted onto the smaller mips it keeps
-    /// (`VICTORY_METAL_TEXTURE_LOW_KB`).
+    /// The levels `[start, start + count)` of a copy that a view of title
+    /// levels `[level, level + levels)` shows: the same range for a copy of a
+    /// whole chain, else shifted onto the levels it holds — the smaller mips
+    /// a low-detail copy keeps (`first_mip`), or the levels uploaded so far
+    /// into a handle's whole chain (`loaded_from`).
     fn copy_levels(&self, level: u32, levels: u32) -> (u32, u32) {
-        if self.first_mip == 0 || self.mips == 0 {
-            return (level, levels.max(1));
-        }
-        let start = level.saturating_sub(self.first_mip).min(self.mips - 1);
-        let end = level
-            .saturating_add(levels.max(1))
-            .saturating_sub(self.first_mip)
-            .max(start + 1)
-            .min(self.mips);
-        (start, end - start)
+        crate::larp_mips::view_levels(level, levels, self.first_mip, self.loaded_from(), self.mips)
     }
 
     /// A view of it in `format` (a Metal pixel format) as `kind`, over
@@ -3889,6 +4041,7 @@ impl MetalTexture {
                         material_polled: AtomicU64::new(u64::MAX),
                         est_bytes: bytes,
                         first_mip: 0,
+                        loaded_from: AtomicU32::new(0),
                         full_bytes: bytes,
                         needed: AtomicBool::new(true),
                         out: AtomicBool::new(false),
@@ -4181,6 +4334,13 @@ impl MetalTexture {
     fn take_dirty(self: &Arc<Self>, frame: u64) -> Option<DirtyWork> {
         let (tracked, tried, copy, zero, sum) = self.take_dirty_inner(frame, false)?;
         Some(DirtyWork { tex: self.clone(), tracked, tried, copy, zero, sum })
+    }
+
+    /// The bytes of title memory this texture's copy covers (0: no layout):
+    /// what a frame's upload budget charges for it
+    /// (`VICTORY_METAL_UPLOAD_MB`).
+    fn copy_bytes(&self) -> u64 {
+        self.layout.as_ref().map_or(0, |layout| layout.size)
     }
 
     fn take_dirty_inner(&self, frame: u64, force_check: bool) -> Option<DirtyTake> {
@@ -4980,6 +5140,24 @@ impl MetalTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_METAL_SAFE_RETIRE`: a retired heap target's space goes back
+    /// now (the switch off, unchanged), or only once the submission that may
+    /// still read it has finished (on). A texture that is no target never
+    /// gives any back. No GPU needed: this is the decision alone.
+    #[test]
+    fn a_retired_targets_space_waits_for_its_submission_only_when_asked() {
+        assert_eq!(release_timing(false, true, true), Release::Never);
+        assert_eq!(release_timing(false, false, true), Release::Never);
+        assert_eq!(release_timing(false, false, false), Release::Never);
+        // The switch off: as before, at once, finished or not.
+        assert_eq!(release_timing(true, false, false), Release::Now);
+        assert_eq!(release_timing(true, true, false), Release::Now);
+        // The switch on: at once when nothing can still be reading it.
+        assert_eq!(release_timing(true, true, true), Release::Now);
+        // The switch on, work in flight: not until that work is done.
+        assert_eq!(release_timing(true, false, true), Release::OnCompletion);
+    }
 
     #[test]
     fn low_mip_heap_retires_without_disturbing_a_full_copy() {
@@ -5905,7 +6083,7 @@ mod tests {
         // Pop our synthetic future token so it doesn't pollute later tests.
         {
             let mut q = REMADE.lock().unwrap_or_else(|e| e.into_inner());
-            q.retain(|(tok, _)| *tok != future_tok);
+            q.retain(|(tok, ..)| *tok != future_tok);
         }
         assert!(weak_up.upgrade().is_none(), "target dropped cleanly");
         drop((t1, t2, t3));
@@ -6283,12 +6461,12 @@ mod tests {
         let before = EXTERNAL_BYTES.load(Ordering::Acquire);
         let copies = copy_bytes();
         let name = (crate::larp_mips::HANDLE | 7) as usize;
-        let t = external_texture(name, &desc, 1).expect("an external texture");
+        let t = external_texture_chain(name, &desc, 1, 0).expect("an external texture");
         assert_eq!((t.width, t.height, t.mips, t.first_mip, t.memory), (32, 32, 3, 1, name));
         assert!(EXTERNAL_BYTES.load(Ordering::Acquire) > before, "counted as external bytes");
         assert_eq!(copy_bytes(), copies, "not charged to the copy cap");
         assert!(t.take_dirty_inner(1, true).is_none(), "never refreshed from title memory");
-        assert!(external_texture(name, &desc, 4).is_none(), "no levels from past the last");
+        assert!(external_texture_chain(name, &desc, 4, 0).is_none(), "no levels from past the last");
         m.release(t.handle);
     }
 }

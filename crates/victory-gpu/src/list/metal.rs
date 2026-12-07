@@ -361,6 +361,10 @@ pub(crate) struct Recording {
     topology: u32,
     blend: [f32; 4],
     stencil: u32,
+    /// `OMSetSampleMaskX`'s quad mask, four bits for the four pixels of a
+    /// 2x2 quad (`crate::mask_count::quads`); `None` keeps every pixel, as
+    /// at the list's start.
+    sample_mask: Option<u8>,
     index: Option<(u64, u32, u32)>,
     pass: Option<PassKey>,
     /// Thread counts of the dispatch being bound (`DispatchX` counted in threads).
@@ -1164,7 +1168,9 @@ impl Recording {
         // A shader taking views from the heap itself may sample any slot:
         // refresh any re-queued/woken slots immediately, and make deferred
         // copies (once a frame) into the cache's spare room
-        // (`VICTORY_METAL_TEXTURE_CULL`).
+        // (`VICTORY_METAL_TEXTURE_CULL`). A slot whose copy brought nothing for
+        // want of the title texture's memory is asked again here too, a bounded
+        // number a frame (`VICTORY_METAL_STANDIN_FIX`, `crate::standin_retry`).
         if t.heap
             && let Some((start, _, step, twin)) = self.heap_spans[0]
         {
@@ -1172,6 +1178,7 @@ impl Recording {
             if crate::metal::texture::cull_on() {
                 twin.make_all_deferred(crate::frame::current(), start, step);
             }
+            twin.retry_stand_ins(crate::frame::current(), start, step);
         }
         // Each table the stage reads: batch-mirror any newly written slots
         // (sharing one `BUILDING` read lock, `WrapCacheGuard`, stripe lock,
@@ -1204,6 +1211,33 @@ impl Recording {
                 let at = handle + u64::from(u.table_offset_dwords) * 4;
                 if at >= start && at < end {
                     let index = ((at - start) / step) as u32;
+                    // mac: this draw names this slot, so a stand-in in it is
+                    // content missing on screen, not a heap entry no draw
+                    // reads (`slots_stood_in_sampled`); whether the make the
+                    // mirror below does repairs it says whether the frame goes
+                    // on sampling black (`slots_stood_in_sampled_stuck`). A
+                    // slot whose record has not changed is never mirrored, so
+                    // nothing asks for its picture at all: that stand-in is
+                    // the lasting one.
+                    if twin.stands_in(index) {
+                        crate::descriptor::metal::note_sampled_stand_in();
+                        if !twin.needs_mirror(index, at) {
+                            crate::descriptor::metal::note_sampled_after_make();
+                            // Which programs that count is made of, so one
+                            // run can name what it is missing
+                            // (`VICTORY_STANDIN_BY_PROGRAM`). The pixel
+                            // program where the pipeline has one: it is what
+                            // samples a material's textures, and one per draw
+                            // rather than one per stage.
+                            let named = p
+                                .stages
+                                .iter()
+                                .rev()
+                                .find(|(_, v)| *v == Visibility::Pixel)
+                                .map_or(shader, |(s, _)| s);
+                            crate::standin_by_program::note(&named.hash);
+                        }
+                    }
                     // A draw reads this slot now, even where its record has not
                     // changed since it was mirrored: note the copy in use so it
                     // stays in (or goes back into) the GPU's residency set
@@ -1278,6 +1312,9 @@ impl Recording {
             if !dirty_heap.is_empty() {
                 twin.sync_indices(&mut dirty_heap, true);
                 for &(idx, _) in &dirty_heap {
+                    if twin.stands_in(idx) {
+                        crate::descriptor::metal::note_sampled_after_make();
+                    }
                     if let Some(dt) = twin.depth_at(idx) {
                         self.pending_twin_uses.push(dt);
                     }
@@ -1288,6 +1325,9 @@ impl Recording {
             } else if dirty_len > 0 {
                 twin.sync_indices(&mut dirty_stack[..dirty_len], true);
                 for &(idx, _) in &dirty_stack[..dirty_len] {
+                    if twin.stands_in(idx) {
+                        crate::descriptor::metal::note_sampled_after_make();
+                    }
                     if let Some(dt) = twin.depth_at(idx) {
                         self.pending_twin_uses.push(dt);
                     }
@@ -1350,6 +1390,11 @@ impl Recording {
             }
             // mac: the host's frame time, as f32 bits (`crate::exposure_rate`).
             (_, RootType::Other(victory_shader::emit::USER_FRAME_SECONDS)) => crate::exposure_rate::step_bits(),
+            // mac: the draw's quad sample mask, four bits for the pixels of
+            // its quad (`VICTORY_SAMPLE_MASK=1`, `crate::mask_count::quads`).
+            (_, RootType::Other(victory_shader::emit::USER_QUAD_SAMPLE_MASK)) => {
+                u32::from(self.sample_mask.unwrap_or(0xf))
+            }
             // A root view the shader reads through the heap
             // (`victory_shader::emit`, "Root SRVs and root UAVs"): the raw
             // view of the wrap (or contiguous multi-wrap span) holding the
@@ -1575,7 +1620,19 @@ impl Recording {
         expand: Expand,
         mesh_group_word: Option<u32>,
     ) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
-        let p = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)?;
+        let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| !p.compute)
+        else {
+            dropped(self.pipeline as This, crate::dropstat::Why::Pipeline);
+            return None;
+        };
+        // mac: one count per draw of it, by the pixel program where there is
+        // one, so a run says whether a program draws at all
+        // (`VICTORY_DRAWS_BY_PROGRAM`). Every graphics draw of this list comes
+        // through here, mesh draws included.
+        let drawn = p.stages.iter().rev().find(|(_, v)| *v == Visibility::Pixel).or(p.stages.first());
+        if let Some((shader, _)) = drawn {
+            crate::standin_by_program::note_draw(&shader.hash);
+        }
         self.pending_twin_uses.clear();
         let heaps = self.heap_handles();
         let n_stages = p.stages.len();
@@ -1604,6 +1661,7 @@ impl Recording {
         }
         if !ok_stages {
             self.stage_args = stages;
+            dropped(self.pipeline as This, crate::dropstat::Why::Bind);
             return None;
         }
         self.apply_pending_twin_uses();
@@ -2102,6 +2160,17 @@ extern "system" fn stencil_ref(this: This, reference: u32) {
     });
 }
 
+/// `OMSetSampleMaskX` (list method 0x470), for a draw whose pixel program
+/// reads the mask (`VICTORY_SAMPLE_MASK=1`): the four pixels of a quad,
+/// from [`crate::mask_count::quads`]. Full again at the list's start and
+/// after a reset.
+pub(super) fn sample_mask(this: This, mask: u64) {
+    if !crate::mac_switches::sample_mask() {
+        return;
+    }
+    with_state(this, |r| r.sample_mask = crate::mask_count::quads(mask));
+}
+
 extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
     if heaps.is_null() {
         return;
@@ -2264,9 +2333,11 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             return;
         }
         let Ok(geometry) = r.geometry_draw() else {
+            dropped(r.pipeline as This, crate::dropstat::Why::Rects);
             return;
         };
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
+            dropped(r.pipeline as This, crate::dropstat::Why::Primitive);
             return;
         };
         if r.bind_draw().is_some() {
@@ -2302,16 +2373,24 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
             return;
         }
         let Ok(geometry) = r.geometry_draw() else {
+            dropped(r.pipeline as This, crate::dropstat::Why::Rects);
             return;
         };
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
+            dropped(r.pipeline as This, crate::dropstat::Why::Primitive);
             return;
         };
-        let Some((address, size, format)) = r.index else { return };
+        let Some((address, size, format)) = r.index else {
+            dropped(r.pipeline as This, crate::dropstat::Why::Primitive);
+            return;
+        };
         crate::metal::pages::name_holding(address, u64::from(size));
         // R16_UINT (57) or R32_UINT (42).
         let wide = format == 42;
-        let Some(place) = r.translate_cached(address, u64::from(size)) else { return };
+        let Some(place) = r.translate_cached(address, u64::from(size)) else {
+            dropped(r.pipeline as This, crate::dropstat::Why::Place);
+            return;
+        };
         if r.bind_draw().is_some() {
             match geometry {
                 // The converter's emulation reads the indices from their
@@ -2357,6 +2436,14 @@ fn held_back(pipeline: This) -> bool {
     crate::pipeline::held_back(pipeline) || crate::pipeline::ray_pass_left_out(pipeline, false)
 }
 
+/// mac: counts a draw or dispatch this list dropped for `why` and names the
+/// pipeline it needed (`crate::dropstat`). The count the D3D12 path keeps
+/// (`crate::draw::note_drop`) is never reached by a Metal draw, so without
+/// this a class of meshes that vanishes leaves no trace on the frame line.
+fn dropped(pipeline: This, why: crate::dropstat::Why) {
+    crate::dropstat::note(why, || crate::pipeline::key_of(pipeline));
+}
+
 fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
     with(this, |r| {
         if held_back(r.pipeline as This) {
@@ -2382,6 +2469,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             .and(form.or_else(|| crate::pipeline::metal_pipeline(r.pipeline as This)))
             .filter(|p| p.compute)
         else {
+            dropped(r.pipeline as This, crate::dropstat::Why::Pipeline);
             return;
         };
         let alternate = p.shadow_comparison().filter(|_| probe::compare_checkerboard_this_frame());

@@ -357,6 +357,7 @@ impl TexCache {
     fn spawn_workers(self: &Arc<Self>) {
         let w = Arc::downgrade(self);
         let _ = std::thread::Builder::new().name("victory texcache writer".into()).spawn(move || {
+            victory_core::thread_qos::mark(victory_core::thread_qos::Role::Background);
             loop {
                 let job = {
                     let Some(c) = w.upgrade() else { return };
@@ -396,6 +397,7 @@ impl TexCache {
         });
         let v = Arc::downgrade(self);
         let _ = std::thread::Builder::new().name("victory texcache verify".into()).spawn(move || {
+            victory_core::thread_qos::mark(victory_core::thread_qos::Role::Background);
             let mut buf = vec![0u8; 64 << 10];
             loop {
                 let job = {

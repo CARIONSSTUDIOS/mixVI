@@ -140,7 +140,8 @@ pub(crate) mod model {
             }
             count.wrapping_mul(instances)
         } else if kind == 2 {
-            let mut g = [if w(0) <= widest { w(0) } else { 65_535 }, w(1).min(65_535), w(2).min(65_535)];
+            let capped = |v: u32| if v <= widest { v } else { 65_535 };
+            let mut g = [capped(w(0)), capped(w(1)), capped(w(2))];
             if (g[1] != 0 && g[0] > GROUPS / g[1]) || (g[2] != 0 && g[0].wrapping_mul(g[1]) > GROUPS / g[2]) {
                 g = [0; 3];
             }
@@ -547,6 +548,43 @@ pub(crate) mod tests {
         let under = alone(&[Spec { count: Some(3), ..garbage }], 0, 65_535);
         assert_eq!(under.0[..12].iter().step_by(4).copied().collect::<Vec<_>>(), [1 << 24, 1 << 24, 0]);
         assert!(under.0[12..].iter().all(|&w| w == FRESH));
+    }
+
+    /// The dispatch clamp's limit is a dimension's, not x's: exactly 65,535
+    /// groups in any dimension run as asked on every host, one group past it
+    /// runs where the host runs that many (2^20 under Wine) and is cut to
+    /// 65,535 in that dimension elsewhere, 2^20 groups in all still bound a
+    /// dispatch, and a dimension of no groups runs none.
+    #[test]
+    fn every_dimension_of_a_dispatch_takes_the_hosts_groups() {
+        let one = |words: [u32; 3], widest: u32| {
+            let spec = Spec { kind: 2, stride: 12, records: 1, words: words.to_vec(), count: None, source: 0, counter: 0 };
+            alone(&[spec], 0, widest)
+        };
+        // Exactly D3D12's limit: the same dispatch on every host.
+        for g in [[65_535, 1, 1], [1, 65_535, 1], [1, 1, 65_535]] {
+            assert_eq!(one(g, 65_535), (vec![g[0], g[1], g[2], FRESH], 65_535 * 64), "{g:?}");
+            assert_eq!(one(g, 1 << 20).0[..3], g, "{g:?}");
+        }
+        // One group past it, in each dimension: cut there, or run whole.
+        for g in [[65_536, 1, 1], [1, 65_536, 1], [1, 1, 65_536]] {
+            let cut = g.map(|v| v.min(65_535));
+            assert_eq!(one(g, 65_535).0[..3], cut, "{g:?}");
+            assert_eq!(one(g, 1 << 20).0[..3], g, "{g:?}");
+        }
+        // 2^20 groups in all: exactly that many run, one more runs empty.
+        assert_eq!(one([1 << 10, 1 << 10, 1], 1 << 20).0[..3], [1 << 10, 1 << 10, 1]);
+        assert_eq!(one([1 << 10, 1 << 10, 1], 65_535).0[..3], [1 << 10, 1 << 10, 1]);
+        assert_eq!(one([1 << 10, (1 << 10) + 1, 1], 1 << 20).0[..3], [0, 0, 0]);
+        assert_eq!(one([1 << 10, (1 << 10) + 1, 1], 65_535).0[..3], [0, 0, 0]);
+        // A dimension of no groups runs none, whatever the other asks for.
+        assert_eq!(one([0, 0, 0], 1 << 20), (vec![0, 0, 0, FRESH], 0));
+        assert_eq!(one([0, 5, 1], 1 << 20), (vec![0, 5, 1, FRESH], 0));
+        assert_eq!(one([70_000, 0, 1], 65_535), (vec![65_535, 0, 1, FRESH], 0));
+        // y past the cut holds more groups than x would: under Wine it runs
+        // (and the whole count still cuts it), on D3D12 it is cut short.
+        assert_eq!(one([2, 1_000_001, 1], 1 << 20).0[..3], [0, 0, 0]);
+        assert_eq!(one([2, 1_000_001, 1], 65_535).0[..3], [2, 65_535, 1]);
     }
 
     /// mac: `VICTORY_DISPATCH_BATCH` (`crate::indirect::dispatch_batch`): a

@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 23;
+pub(crate) const ABI: u64 = 27;
 
 /// Pool flag bits packed in [`TextureArgs::exclusive`].
 pub(crate) const TEX_FLAG_EXCLUSIVE: u64 = 1;
@@ -53,6 +53,8 @@ pub(crate) enum Call {
     MakeAliasable = 18,
     LinearTexture = 19,
     FlushArchives = 20,
+    /// The window's GPU time per pipeline handle (`VICTORY_GPU_PASS_STATS`).
+    PassStats = 21,
 }
 
 /// The allocations behind `count` handles (a slice in this process's memory)
@@ -167,13 +169,60 @@ pub(crate) struct InitArgs {
     pub(crate) errors: u64,
     /// A PE word the library adds each command buffer's GPU time to (ns).
     pub(crate) gpu_ns: u64,
+    /// PE words the library adds the GPU's idle time between command buffers
+    /// to: the total (ns) and how many gaps. 0: not counted
+    /// (`VICTORY_METAL_WAIT_STATS`).
+    pub(crate) gap_ns: u64,
+    pub(crate) gaps: u64,
+    /// PE words for that gap split where the commit happened: the total (ns)
+    /// and count of command buffers committed after the previous one's GPU end
+    /// (the GPU had drained), then the total (ns) and count of commits made
+    /// while the GPU was busy, timed from the commit to the GPU starting it.
+    /// 0: not counted (`VICTORY_METAL_WAIT_STATS`).
+    pub(crate) late_ns: u64,
+    pub(crate) late_count: u64,
+    pub(crate) busy_delay_ns: u64,
+    pub(crate) busy_delay_count: u64,
+    /// Where the library records each command buffer's `(start, end)` (ns),
+    /// and how many pairs fit: `crate::gpu_span`'s ring.
+    pub(crate) intervals: u64,
+    pub(crate) interval_count: u64,
+    pub(crate) interval_slots: u64,
     pub(crate) max_buffer: u64,
     pub(crate) working_set: u64,
     pub(crate) unified: u64,
     pub(crate) max_samplers: u64,
     /// The Mac's memory (the PE side cannot ask).
     pub(crate) physical_memory: u64,
+    /// Nonzero: the library samples its encoders' GPU time for
+    /// [`Call::PassStats`] (`VICTORY_GPU_PASS_STATS`). 0: not sampled.
+    pub(crate) pass_stats: u64,
     pub(crate) name: [u8; 64],
+    pub(crate) err: [u8; 128],
+}
+
+/// [`Call::PassStats`]: where the library packs the window's
+/// `(pipeline handle, GPU ticks, invocations)` triples, three words each, and
+/// what the window came to. It converts its counter ticks to nanoseconds
+/// itself (it has the device's two clocks), so the caller only scales.
+#[repr(C)]
+pub(crate) struct PassStatsArgs {
+    /// The caller's words: `capacity` triples.
+    pub(crate) buffer: u64,
+    pub(crate) capacity: u64,
+    /// How many triples were written.
+    pub(crate) count: u64,
+    /// The encoders whose sample pair the counter buffer did not have (a
+    /// dropped command buffer, a sample the driver refused).
+    pub(crate) lost: u64,
+    /// The ticks of the encoders that ran no draw or dispatch of a known
+    /// pipeline: blits, a pass's own clear.
+    pub(crate) unattributed: u64,
+    /// Nanoseconds one counter tick is, as float bits.
+    pub(crate) ns_per_tick: u64,
+    /// 0: this device cannot sample at a stage boundary, or the sampling
+    /// never started.
+    pub(crate) ok: u64,
     pub(crate) err: [u8; 128],
 }
 
@@ -361,8 +410,8 @@ pub(crate) struct TextureArgs {
 }
 
 /// `MTLSamplerMinMagFilter`, `MTLSamplerMipFilter`, `MTLSamplerAddressMode`,
-/// `MTLCompareFunction` and `MTLSamplerBorderColor` values; LOD clamps as
-/// float bits.
+/// `MTLCompareFunction` and `MTLSamplerBorderColor` values; the LOD clamps
+/// and the bias as float bits.
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct SamplerArgs {
@@ -377,6 +426,7 @@ pub(crate) struct SamplerArgs {
     pub(crate) lod_min: u64,
     pub(crate) lod_max: u64,
     pub(crate) border: u64,
+    pub(crate) lod_bias: u64,
     pub(crate) normalized: u64,
     pub(crate) ok: u64,
     pub(crate) handle: u64,

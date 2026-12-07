@@ -4,10 +4,13 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`thread_qos`]: which host cores a thread is asked to run on
+//!   (`VICTORY_THREAD_QOS`).
 
 pub mod config;
 pub mod logging;
 pub mod policy;
+pub mod thread_qos;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};

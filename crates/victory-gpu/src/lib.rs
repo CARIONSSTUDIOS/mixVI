@@ -83,6 +83,11 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+// mac: what the Metal list dropped instead of drawing, per reason; the D3D12
+// path's count (`draw`) never sees a Metal draw. Plain std, so its tests run
+// everywhere.
+#[cfg(any(windows, test))]
+mod dropstat;
 pub mod dxgi;
 // mac: `VICTORY_MASK_COUNT=1`, log only.
 mod mask_count;
@@ -91,6 +96,9 @@ mod mask_count;
 mod render_size;
 // mac: `VICTORY_EXPOSURE_REALTIME`; plain std, so its tests run everywhere.
 mod exposure_rate;
+// from Hydra 68ab1499: `VICTORY_GPU_RO_SKIP`; plain std, so its tests run
+// everywhere.
+mod gpu_ro;
 #[cfg(windows)]
 pub mod external;
 pub mod fence;
@@ -106,6 +114,14 @@ mod flicker;
 #[cfg(any(windows, test))]
 mod placed_read;
 pub mod frame;
+// mac: the GPU's busy time as the union of its command buffers' intervals
+// (`VICTORY_GPU=metal`); plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod gpu_span;
+// mac: which shader programs a frame's GPU time goes to
+// (`VICTORY_GPU_PASS_STATS`); plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod pass_stats;
 mod hold;
 #[cfg(windows)]
 mod host;
@@ -115,6 +131,10 @@ mod indirect;
 // plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod int_clear;
+// mac: `VICTORY_GHOST_FIX`, the narrowing of `VICTORY_METAL_KEEP_STALE`; plain
+// std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod keep_stale;
 pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;
@@ -126,6 +146,10 @@ pub(crate) mod metal;
 /// (`crate::metal`'s residency set); plain std, so its rules' tests run
 /// anywhere.
 pub(crate) mod metal_residency;
+/// mac: how much dirty texture-upload work a frame takes
+/// (`VICTORY_METAL_UPLOAD_MB`); plain std, so its rules' tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod metal_upload;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -202,6 +226,29 @@ mod switch;
 #[cfg(windows)]
 mod tdr;
 mod wait_probe;
+// mac: the title's waits on a fence value, the GPU's idle gap between command
+// buffers, and the CPU's present and flush waits (`VICTORY_METAL_WAIT_STATS`,
+// `notes/unmap-deferred.md`); plain std, so its tests run everywhere.
+mod waitstats;
+// mac: commit a frame's work in pieces as it is encoded, so the GPU starts on
+// the first part of a frame while the rest is encoded
+// (`VICTORY_METAL_EARLY_COMMIT`); plain std, so its tests run everywhere.
+mod metal_early;
+// mac: detile a frame's dirty textures on the submit worker instead of on the
+// render thread (`VICTORY_METAL_ASYNC_UPLOAD`); plain std, so its tests run
+// everywhere.
+mod metal_async_upload;
+// mac: ask again, at a bounded rate, for the slots whose copy brought nothing
+// for want of the title texture's memory (`VICTORY_METAL_STANDIN_FIX`); plain
+// std, so its tests run everywhere.
+mod standin_retry;
+// mac: which programs' draws named a slot still standing in after the draw's
+// make (`VICTORY_STANDIN_BY_PROGRAM`); plain std, so its tests run everywhere.
+mod standin_by_program;
+// mac: the site each thread is in, so a stall names the phase or the lock it
+// happened in (`VICTORY_METAL_STALL_DIAGNOSTICS`); plain std, so its tests run
+// everywhere.
+mod stall_watch;
 mod whole_changed;
 mod hot_pages;
 // Its rules are plain std, so their tests run everywhere.
@@ -356,6 +403,9 @@ pub use alias_physical::{
 pub use physical_runs::gpu_mode as physical_gpu_mode;
 // mac: `VICTORY_MEMORY_KINDS`.
 pub use memory_kinds::{on as memory_kinds, region as memory_kind_region};
+// from Hydra 68ab1499: `VICTORY_GPU_RO_SKIP`, fed by the title's console GPU
+// page protection (`victory_hle::modules::xmem`).
+pub use gpu_ro::{title_memory_gpu_freed, title_memory_gpu_readonly, title_memory_gpu_writable};
 #[cfg(windows)]
 pub use watch::{
     Writing as KernelWrite, fault_tracking, rosetta, stores_need_patching, title_memory_aliased,

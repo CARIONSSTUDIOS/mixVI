@@ -87,6 +87,17 @@ pub fn run(
         }
         None => println!("build          unknown ({hash})"),
     }
+    // mac: `VICTORY_THREAD_QOS=1` asks the host for the better cores for the
+    // title's threads and the ones that make a frame, and for the efficiency
+    // cores for compiling and writing.
+    println!(
+        "thread qos     {}",
+        if victory_core::thread_qos::enabled() {
+            "on: title and frame threads USER_INTERACTIVE, compiles and writers UTILITY"
+        } else {
+            "off (threads keep the class they start with; VICTORY_THREAD_QOS=1 turns it on)"
+        }
+    );
     // Rosetta cannot resume these when they fault partway (#14, #50).
     let masked = victory_loader::masked::masked_stores(&prepared.info, &original);
     println!("masked stores  {}", victory_loader::masked::summary(&masked));
@@ -161,8 +172,14 @@ pub fn run(
         let count = victory_loader::translate_clear_loops(image.base() as usize, image.info(), build.clear_line_loops);
         println!("clzero loops   {count} translated to ordinary stores");
     }
+    // Zen 2 has SSE4a and Rosetta does not: the title's `insertq` traps, and
+    // the handler's emulation costs an exception each time. It is the bulk of
+    // what is left after the clear loops (measured: 2,052 a second of the
+    // 2,615 the window takes, 78%, in the title's worker threads), and the
+    // translation is a register insert made of SSE2 beside the image, so it
+    // is on unless `VICTORY_NATIVE_SSE4A=0`.
     #[cfg(windows)]
-    if std::env::var("VICTORY_NATIVE_SSE4A").as_deref() == Ok("1")
+    if std::env::var("VICTORY_NATIVE_SSE4A").as_deref() != Ok("0")
         && let Some(build) = known
     {
         let count = victory_loader::translate_insertq(image.base() as usize, image.info(), build.insertq_sites);

@@ -410,7 +410,10 @@ pub(crate) fn kick(heap: &Heap) -> bool {
         });
         match std::thread::Builder::new()
             .name("victory-heap".into())
-            .spawn(worker)
+            .spawn(move || {
+                victory_core::thread_qos::mark(victory_core::thread_qos::Role::Background);
+                worker()
+            })
         {
             Ok(_) => {
                 tracing::info!(

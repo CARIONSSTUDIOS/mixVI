@@ -82,6 +82,75 @@ const PAGES_64K: u32 = PAGES_2M | PAGES_64K_BIT;
 /// adds GPU access bits (0x800-0x40000). Write-combining and uncached are
 /// dropped too: our GPU side reads this memory through the CPU.
 const HOST_PROTECTION: u32 = 0x1ff;
+/// The console's GPU access bits in `XMemVirtualAlloc`'s `protect`, from the
+/// SDK's `winnt.h` (from VIctory-Hydra `68ab1499`,
+/// `victory-hle/src/modules/xmem.rs` there). A range carrying a read-only GPU
+/// bit and none of the writable ones cannot be written by shaders on console
+/// hardware: `victory_gpu`'s GPU-read-only table takes it, and shader write
+/// declarations leave it out (`VICTORY_GPU_RO_SKIP`). `NOACCESS` (0x800) is
+/// left out of both masks: titles pass `PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS`
+/// on the empty reservations they split into placeholders.
+const PAGE_GRAPHICS_NOACCESS: u32 = 0x0000_0800;
+const PAGE_GRAPHICS_READONLY: u32 = 0x0000_1000;
+const PAGE_GRAPHICS_READWRITE: u32 = 0x0000_2000;
+const PAGE_GRAPHICS_EXECUTE: u32 = 0x0000_4000;
+const PAGE_GRAPHICS_EXECUTE_READ: u32 = 0x0000_8000;
+const PAGE_GRAPHICS_EXECUTE_READWRITE: u32 = 0x0001_0000;
+const PAGE_GRAPHICS_RO_MASK: u32 =
+    PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE | PAGE_GRAPHICS_EXECUTE_READ;
+const PAGE_GRAPHICS_RW_MASK: u32 = PAGE_GRAPHICS_READWRITE | PAGE_GRAPHICS_EXECUTE_READWRITE;
+
+/// What a console protection says about shader writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GpuProtection {
+    /// Shaders may only read it.
+    ReadOnly,
+    /// Shaders may write it (or the call says nothing, e.g. a plain
+    /// `PAGE_READWRITE` on a re-commit): a stale read-only record goes.
+    Clear,
+    /// Neither: the allocation says nothing about writes either way.
+    Keep,
+}
+
+fn classify_gpu_protection(asked: u32) -> GpuProtection {
+    if asked & PAGE_GRAPHICS_RO_MASK != 0 && asked & PAGE_GRAPHICS_RW_MASK == 0 {
+        GpuProtection::ReadOnly
+    } else if asked & PAGE_GRAPHICS_RW_MASK != 0
+        || asked & (PAGE_GRAPHICS_NOACCESS | PAGE_GRAPHICS_RO_MASK) == 0
+    {
+        GpuProtection::Clear
+    } else {
+        GpuProtection::Keep
+    }
+}
+
+/// The pages the host's protection calls change (4 KiB; the console's are 64).
+const HOST_PAGE: usize = 4096;
+
+/// `[at, at + size)` widened to the whole host pages the protection applies to.
+fn page_aligned_range(at: usize, size: usize) -> Option<(usize, usize)> {
+    if at == 0 || size == 0 {
+        return None;
+    }
+    let first = at & !(HOST_PAGE - 1);
+    let end = at.saturating_add(size);
+    let last = end.div_ceil(HOST_PAGE) * HOST_PAGE;
+    Some((first, last.max(first + HOST_PAGE)))
+}
+
+/// Tells `victory_gpu` what the title's protection says about shader writes
+/// to `[at, at + size)`.
+fn note_gpu_protection(at: usize, size: usize, asked: u32) {
+    let Some((at, size)) = page_aligned_range(at, size) else {
+        return;
+    };
+    match classify_gpu_protection(asked) {
+        GpuProtection::ReadOnly => victory_gpu::title_memory_gpu_readonly(at, size),
+        GpuProtection::Clear => victory_gpu::title_memory_gpu_writable(at, size),
+        GpuProtection::Keep => {}
+    }
+}
+
 /// XMem flags of memory both processors reach: all of ours.
 const GRAPHICS: u64 = 3;
 /// XMem flag bit of 32-bit graphics memory.
@@ -136,7 +205,12 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. It may give
+            // a sub-range its own console GPU protection all the same (from
+            // Hydra 68ab1499: e.g. read-only shader access on a split piece).
+            if !base.is_null() {
+                note_gpu_protection(base as usize, size, asked);
+            }
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -229,6 +303,17 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder && kind & MEM_COMMIT != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
         victory_gpu::title_memory_committed_kind(at as usize, size, asked, flags);
+    }
+    // from Hydra 68ab1499 (`VICTORY_GPU_RO_SKIP`): what this allocation's
+    // console protection says about shader writes. A fresh reservation first
+    // forgets the read-only ranges recorded at its addresses before.
+    if !at.is_null() {
+        if kind & MEM_RESERVE != 0
+            && let Some((page_at, page_size)) = page_aligned_range(at as usize, size)
+        {
+            victory_gpu::title_memory_gpu_writable(page_at, page_size);
+        }
+        note_gpu_protection(at as usize, size, asked);
     }
     if !at.is_null() && aliasing {
         let eligible = kind & MEM_COMMIT != 0
@@ -429,6 +514,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
                 victory_gpu::unalias_region(address as usize);
             }
             victory_gpu::metal_memory_unmapping(address as usize, 0);
+            // from Hydra 68ab1499 (`VICTORY_GPU_RO_SKIP`): the reservation's
+            // GPU-read-only records go with it.
+            victory_gpu::title_memory_gpu_freed(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -1923,6 +2011,10 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         }
         victory_gpu::metal_memory_unmapping(addr, size);
     } else {
+        // from Hydra 68ab1499 (`VICTORY_GPU_RO_SKIP`): the memory is given
+        // back, so its GPU-read-only records go with it (else a later
+        // allocation at the address would keep them).
+        victory_gpu::title_memory_gpu_freed(address as usize, if kind & MEM_RELEASE != 0 { 0 } else { size });
         if kind & MEM_RELEASE != 0 && size == 0 {
             let res_len = DIRECT_RESERVATIONS
                 .read()
@@ -1982,6 +2074,41 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// From Hydra 68ab1499: which console protections say shaders may only
+    /// read the memory, which say they may write it, and which say nothing
+    /// (`VICTORY_GPU_RO_SKIP` acts on the first).
+    #[test]
+    fn console_protections_say_whether_shaders_may_write() {
+        use GpuProtection::{Clear, Keep, ReadOnly};
+        // Read-only GPU bits alone: read-only, whatever the host bits.
+        assert_eq!(classify_gpu_protection(PAGE_GRAPHICS_READONLY), ReadOnly);
+        assert_eq!(classify_gpu_protection(PAGE_READWRITE | PAGE_GRAPHICS_EXECUTE), ReadOnly);
+        assert_eq!(classify_gpu_protection(PAGE_READONLY | PAGE_GRAPHICS_EXECUTE_READ), ReadOnly);
+        // A writable bit settles it, even beside a read-only one.
+        assert_eq!(classify_gpu_protection(PAGE_GRAPHICS_READWRITE), Clear);
+        assert_eq!(
+            classify_gpu_protection(PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_EXECUTE_READWRITE),
+            Clear
+        );
+        // No GPU bit at all (a plain re-commit or re-protect): clear, so that
+        // a stale record cannot stay.
+        assert_eq!(classify_gpu_protection(PAGE_READWRITE), Clear);
+        assert_eq!(classify_gpu_protection(0), Clear);
+        // `PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS`: an empty placeholder
+        // reservation, which says nothing. It neither marks nor clears.
+        assert_eq!(classify_gpu_protection(PAGE_NOACCESS | PAGE_GRAPHICS_NOACCESS), Keep);
+        assert_eq!(classify_gpu_protection(PAGE_GRAPHICS_NOACCESS), Keep);
+    }
+
+    #[test]
+    fn a_protection_covers_the_whole_host_pages_it_touches() {
+        assert_eq!(page_aligned_range(0, 0x1000), None);
+        assert_eq!(page_aligned_range(0x1000, 0), None);
+        assert_eq!(page_aligned_range(0x1000, 1), Some((0x1000, 0x2000)));
+        assert_eq!(page_aligned_range(0x1800, 0x1000), Some((0x1000, 0x3000)));
+        assert_eq!(page_aligned_range(0x1000, 0x1000), Some((0x1000, 0x2000)));
+    }
 
     /// A physical allocation is cut into sections of at most `cap` pages, in
     /// order and without losing one: on Metal each section is one Metal buffer

@@ -535,7 +535,10 @@ fn queue(p: Arc<Pending>, now: bool) {
             .filter(|i| {
                 let spawned = std::thread::Builder::new()
                     .name(format!("{name}-{i}"))
-                    .spawn(move || work(kind));
+                    .spawn(move || {
+                        victory_core::thread_qos::mark(victory_core::thread_qos::Role::Shader);
+                        work(kind)
+                    });
                 if let Err(e) = &spawned {
                     tracing::warn!(error = %e, "no pipeline worker");
                 }

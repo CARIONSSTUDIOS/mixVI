@@ -954,7 +954,11 @@ static void residency_add_locked(id<MTLAllocation> allocation)
     residency_added = 1;
     shard_ops[s]++;
     residency_ops++;
-    if (shard_ops[s] >= RESIDENCY_BATCH) residency_commit_shard_locked(s);
+    // Commit new MTLHeaps (shard 0) and standalone textures immediately so their
+    // gpuResourceID is guaranteed GPU-resident before descriptor sync writes it
+    // into the live descriptor heap while earlier CBs are still in flight.
+    if (s == 0 || residency_kind(allocation) == RES_TEXTURE || shard_ops[s] >= RESIDENCY_BATCH)
+        residency_commit_shard_locked(s);
 }
 
 /// Takes `allocation` out of its owning shard if it is resident.

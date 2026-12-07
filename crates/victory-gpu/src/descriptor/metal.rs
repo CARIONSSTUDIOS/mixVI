@@ -4113,7 +4113,7 @@ fn note_bias(bits: u32) {
             "VICTORY_MIP_BIAS_LOG: a bias the title's samplers ask for (MipLODBias, now Metal's lodBias)"
         );
     }
-    if biased == 1 || biased % 1000 == 0 {
+    if biased == 1 || biased.is_multiple_of(1000) {
         tracing::info!(biased, total, "VICTORY_MIP_BIAS_LOG: samplers with a non-zero bias");
     }
 }

@@ -838,37 +838,80 @@ impl Drop for Snapshot {
     }
 }
 
+/// The blocks a snapshot's coverage is summed in: columns, rows. A whole-frame
+/// total says a pass wrote something; it cannot say *where*, and the one
+/// picture on this path whose coverage is a question is the strand hair's own
+/// target - whether a head's crown is covered by ribbons or its ponytail is.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const BLOCKS: (u32, u32) = (16, 10);
+
+/// The texels of a `width` x `height` texture (each `texel` bytes, `pitch`
+/// bytes a row) that are not all zero, read out of a read-back buffer: the
+/// count, the mean of each texel's last dword, and how many of them fall in
+/// each of the [`BLOCKS`] blocks of the picture, row-major.
+///
+/// A read that runs past the bytes stops there and returns what it has, as the
+/// snapshot's own count always has: a short download is still a reading.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn coverage(bytes: &[u8], width: u32, height: u32, pitch: u64, texel: usize) -> (u64, u64, Vec<u64>) {
+    let texels = u64::from(width) * u64::from(height);
+    let mut blocks = vec![0u64; (BLOCKS.0 * BLOCKS.1) as usize];
+    if texels == 0 || texel == 0 {
+        return (0, 0, blocks);
+    }
+    let texel = texel.max(4);
+    let high_at = texel - 4;
+    let (mut nonzero, mut high) = (0u64, 0u64);
+    for y in 0..height {
+        let row = (y as u64 * pitch) as usize;
+        let band = usize::try_from(u64::from(y) * u64::from(BLOCKS.1) / u64::from(height)).unwrap_or(0).min((BLOCKS.1 - 1) as usize);
+        for x in 0..width {
+            let at = row + x as usize * texel;
+            let Some(word) = bytes.get(at..at + texel) else {
+                return (nonzero, high / texels.max(1), blocks);
+            };
+            if word.iter().any(|&b| b != 0) {
+                nonzero += 1;
+                let column = usize::try_from(u64::from(x) * u64::from(BLOCKS.0) / u64::from(width)).unwrap_or(0).min((BLOCKS.0 - 1) as usize);
+                blocks[band * BLOCKS.0 as usize + column] += 1;
+            }
+            let hi = u32::from_le_bytes([word[high_at], word[high_at + 1], word[high_at + 2], word[high_at + 3]]);
+            high = high.saturating_add(u64::from(hi));
+        }
+    }
+    (nonzero, high / texels, blocks)
+}
+
 #[cfg(windows)]
 impl Snapshot {
     /// The texels that are not zero and the mean of the last dword, read from
     /// the buffer the GPU copied into: `(nonzero, texels, mean high)`.
     pub(crate) fn count(&self) -> (u64, u64, u64) {
-        let texels = u64::from(self.width) * u64::from(self.height);
-        if texels == 0 {
-            return (0, 0, 0);
-        }
-        // SAFETY: the buffer's persistent mapping, `alloc_bytes` long, which the
-        // segment that recorded the copy has finished; the rows read are the
-        // texture's own, inside it.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(self.data as *const u8, self.alloc_bytes)
-        };
-        let texel = self.texel.max(4) as usize;
-        let high_at = texel - 4;
-        let (mut nonzero, mut high) = (0u64, 0u64);
-        for y in 0..self.height {
-            let row = (y as u64 * self.pitch) as usize;
-            for x in 0..self.width {
-                let at = row + x as usize * texel;
-                let Some(word) = bytes.get(at..at + texel) else { return (nonzero, texels, high / texels.max(1)) };
-                if word.iter().any(|&b| b != 0) {
-                    nonzero += 1;
-                }
-                let hi = u32::from_le_bytes([word[high_at], word[high_at + 1], word[high_at + 2], word[high_at + 3]]);
-                high = high.saturating_add(u64::from(hi));
-            }
-        }
-        (nonzero, texels, high / texels)
+        let (nonzero, mean, _) = coverage(self.bytes(), self.width, self.height, self.pitch, self.texel as usize);
+        (nonzero, u64::from(self.width) * u64::from(self.height), mean)
+    }
+
+    /// The same walk with where the texels are kept: the count in each of the
+    /// [`BLOCKS`] blocks of the picture, row-major ([`coverage`]).
+    pub(crate) fn blocks(&self) -> Vec<u64> {
+        coverage(self.bytes(), self.width, self.height, self.pitch, self.texel as usize).2
+    }
+
+    /// The picture's size, for a line that names a block in texels.
+    pub(crate) fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub(crate) fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The buffer's persistent mapping, `alloc_bytes` long, which the segment
+    /// that recorded the copy has finished; the rows read are the texture's
+    /// own, inside it.
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: as above, for as long as the snapshot holds the buffer.
+        unsafe { std::slice::from_raw_parts(self.data as *const u8, self.alloc_bytes) }
     }
 }
 
@@ -1030,6 +1073,49 @@ fn write_title(at: usize, bytes: &[u8]) {
 mod tests {
     use super::*;
     use victory_formats::texture::{Dimension, Error, Swizzle, Texture, TextureDesc};
+
+    #[test]
+    fn a_pictures_coverage_is_kept_by_the_block_it_lies_in() {
+        // 16 x 10 texels, 8 bytes each, no padding: one texel a block, so a
+        // block's count is exactly the texels written in its part of the
+        // picture. Without the blocks, a window could say a pass wrote 120
+        // texels and not that they are the left-hand column of the target the
+        // hair is resolved from.
+        let (w, h, texel) = (16u32, 10u32, 8usize);
+        let mut bytes = vec![0u8; w as usize * h as usize * texel];
+        // The top-left texel and the bottom-right one, the two extremes.
+        bytes[0] = 1;
+        bytes[((h - 1) as usize * w as usize + (w - 1) as usize) * texel] = 1;
+        let (nonzero, mean, blocks) = coverage(&bytes, w, h, u64::from(w) * texel as u64, texel);
+        assert_eq!(nonzero, 2, "two texels not zero");
+        assert_eq!(mean, 0, "their high dwords are zero");
+        assert_eq!(blocks.len(), (BLOCKS.0 * BLOCKS.1) as usize, "one count a block");
+        assert_eq!(blocks[0], 1, "the first block holds the top-left texel");
+        let last = (BLOCKS.0 * BLOCKS.1 - 1) as usize;
+        assert_eq!(blocks[last], 1, "the last block holds the bottom-right one");
+        assert_eq!(blocks.iter().sum::<u64>(), 2, "and nothing else is counted");
+    }
+
+    #[test]
+    fn a_short_read_keeps_the_blocks_it_reached() {
+        // The copy the GPU landed may be shorter than the texture: the walk
+        // stops where the bytes do and reports what it read, as the total
+        // always has, so a torn download still says which side of the picture
+        // was written.
+        let (w, h, texel) = (16u32, 10u32, 8usize);
+        let written = 3; // rows of the first bands: ten bands, so a row a band
+        let mut bytes = vec![0u8; w as usize * written * texel];
+        for at in (0..bytes.len()).step_by(texel) {
+            bytes[at] = 1;
+        }
+        let (nonzero, _, blocks) = coverage(&bytes, w, h, u64::from(w) * texel as u64, texel);
+        assert_eq!(nonzero, (w as usize * written) as u64, "the rows it has, whole");
+        let column = BLOCKS.0 as usize;
+        for band in 0..written {
+            assert_eq!(blocks[band * column], 1, "band {band}, first column");
+        }
+        assert_eq!(blocks[written * column], 0, "the band the read never reached");
+    }
 
     #[test]
     fn only_a_visibility_buffer_format_has_texels_to_count() {

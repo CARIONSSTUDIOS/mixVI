@@ -585,6 +585,12 @@ fn pay(owed: Owed) {
         if snapshot.strand {
             // The raster path's own target, the buffer its reader classifies.
             crate::vishair::note_strand_snapshot(nonzero, texels, mean);
+            // mac (`VICTORY_VISHAIR_PROBE`): and where its texels are, which a
+            // whole-frame total cannot say - a head's crown is a few blocks of
+            // this picture and a ponytail behind it is another few.
+            if crate::vishair::on() {
+                crate::vishair::note_strand_blocks(snapshot.blocks(), snapshot.width(), snapshot.height());
+            }
         } else {
             crate::vishair::note_snapshot(nonzero, texels, mean);
         }

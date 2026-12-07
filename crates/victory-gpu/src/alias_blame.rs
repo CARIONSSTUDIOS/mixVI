@@ -194,8 +194,17 @@ pub(crate) fn note_undecoded(memory: usize, unordered: bool, view_format: u64) {
 }
 
 /// A placed view took the resource of the title texture written at `address`
-/// (`resource::written_twin`).
-pub(crate) fn note_placed_took_written(address: u64) {
+/// (`resource::written_twin`): the view's console format, and the written
+/// resource's. This door's one pairing in run c7-a is view 67 of written 42,
+/// which is the title's own (its reflections history is written as `R32_UINT`
+/// and read back as `R9G9B9E5`, `written_twin`'s note), so the formats are named
+/// rather than classified, and the addresses tell the doors apart: c7-a's six
+/// placed addresses and its 43 sampled ones share none.
+///
+/// The program is whatever `program_scope` holds where a view is made, which is
+/// not the scope a draw's arguments are built in: `0` here is the gap and a
+/// hash is the attribution that was missing before.
+pub(crate) fn note_placed_took_written(address: u64, view_format: u32, written_format: u32) {
     if !on() {
         return;
     }
@@ -203,6 +212,9 @@ pub(crate) fn note_placed_took_written(address: u64) {
     if named(n) {
         tracing::info!(
             memory = format_args!("{address:#x}"),
+            view_format,
+            written_format,
+            program = format_args!("{:016x}", program()),
             n,
             "VICTORY_ALIAS_BLAME: a placed view took the title texture written at its memory"
         );

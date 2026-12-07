@@ -114,17 +114,59 @@ pub(crate) fn view_on() -> bool {
     })
 }
 
-/// Whether a shader-resource view whose own record says console format `dxgi`
-/// of a depth-stencil texture is bound as the **stencil** plane.
+/// Whether `VICTORY_STENCIL_VIEW`'s blanket takes a shader-resource view whose
+/// record says console format `dxgi` of a depth-stencil texture: every format-19
+/// view of one, whatever its plane slice. The switch's whole purpose, and
+/// nothing but it reads this — the port's own rule is [`view_asks_stencil`].
 ///
-/// The view's record is what a title asks with: `R32G8X24_TYPELESS` (19) is the
-/// depth/stencil texture itself and the port binds it as the depth plane, while
-/// `X32_TYPELESS_G8X24_UINT` (22) already asks for the stencil plane by name
-/// (and `metal::descriptor::texture_entry` binds 261 for it with no switch). So
-/// only 19 moves here, and only a shader resource's view: an unordered view
-/// writes, and a multisampled one has no single plane to read.
+/// `R32G8X24_TYPELESS` (19) is the depth/stencil texture itself, so a record
+/// naming it is what a title that means the depth plane and a title that means
+/// the stencil both write; only a shader resource's view and a single-sample one
+/// move, because an unordered view writes and a multisampled one has no single
+/// plane to read.
 pub(crate) fn stencil_plane_for(dxgi: u32, unordered: bool, samples: u32) -> bool {
     !unordered && samples == 1 && dxgi == TYPELESS_DEPTH_STENCIL
+}
+
+/// Whether a shader-resource view asks a depth-stencil texture for its
+/// **stencil** plane, which the host binds as [`X32_STENCIL8`] instead of the
+/// depth plane (`crate::descriptor::metal::texture_entry`).
+///
+/// # The rule
+/// The texture is two surfaces, and on the GPU they are two addresses: a title
+/// asks for one by pointing an image descriptor at that surface. A view record
+/// has no address of its own, so the same question is its **`PlaneSlice`** — 1
+/// is the stencil, 0 the depth — or, for a title that names the plane in the
+/// format instead, the two formats whose read *is* the stencil:
+/// `X32_TYPELESS_G8X24_UINT` (22) and `X24_TYPELESS_G8_UINT` (47), which
+/// `crate::metal::format::pixel` already binds as 261.
+///
+/// A record that names the texture's own typeless format (19) with plane 0 reads
+/// the depth plane, which is the plain `R32G8X24_TYPELESS` read and what most
+/// programs over such a texture want. No record at all reads the texture's own
+/// description, i.e. the depth plane.
+pub(crate) fn view_asks_stencil(desc: Option<&[u32; 10]>) -> bool {
+    desc.is_some_and(|d| plane_slice(d) == 1 || stencil_format(d[0]))
+}
+
+/// The `PlaneSlice` of a shader-resource view's record — the title's view
+/// description in the words `crate::descriptor::View::Shader` keeps.
+///
+/// Word 6 of a 2D view and word 8 of a 2D array one; the view kinds with no such
+/// field (a buffer, a 1D view, a multisampled one, a 3D one) have one plane to
+/// read and answer 0.
+pub(crate) fn plane_slice(desc: &[u32; 10]) -> u32 {
+    match desc[1] {
+        4 => desc[6],
+        5 => desc[8],
+        _ => 0,
+    }
+}
+
+/// Whether a view record's format names the stencil plane outright: the two
+/// `G8X24` / `G8` integer views, whose read puts the stencil in G.
+fn stencil_format(format: u32) -> bool {
+    matches!(crate::resource::pc_format(format), 22 | 47)
 }
 
 /// Whether a slot's texture is one this probe copies: a depth-stencil texture,
@@ -462,6 +504,68 @@ mod tests {
         assert!(!stencil_plane_for(0, false, 1), "no record keeps the texture's own format");
         assert!(!stencil_plane_for(19, true, 1), "an unordered view writes");
         assert!(!stencil_plane_for(19, false, 4), "a multisampled view has no single plane");
+    }
+
+    /// A record's words as the title writes them: format, dimension, component
+    /// mapping, padding, then the union.
+    fn record(format: u32, dimension: u32, plane: u32) -> [u32; 10] {
+        let mut d = [0u32; 10];
+        d[0] = format;
+        d[1] = dimension;
+        d[2] = 0x1688;
+        match dimension {
+            // TEX2D: MostDetailedMip, MipLevels, PlaneSlice, ResourceMinLODClamp.
+            4 => d[6] = plane,
+            // TEX2DArray: ..., FirstArraySlice, ArraySize, PlaneSlice, MinLOD.
+            5 => d[8] = plane,
+            _ => {}
+        }
+        d
+    }
+
+    /// The rule that replaces the blanket switch: the plane a record asks for is
+    /// its `PlaneSlice`, whatever format it spells out. The gap it closes is a
+    /// record that names the texture's own typeless format (19) **and** plane 1
+    /// — what an engine writes — which used to read the depth plane because only
+    /// a record with no format at all was asked for its plane.
+    #[test]
+    fn a_records_plane_slice_picks_the_surface() {
+        assert!(view_asks_stencil(Some(&record(19, 4, 1))), "a 2D view's PlaneSlice is word 6");
+        assert!(!view_asks_stencil(Some(&record(19, 4, 0))), "plane 0 of 19 is the depth plane");
+        assert!(view_asks_stencil(Some(&record(19, 5, 1))), "a 2D array view's PlaneSlice is word 8");
+        assert!(!view_asks_stencil(Some(&record(19, 5, 0))), "plane 0 of a 2D array view");
+        assert!(view_asks_stencil(Some(&record(20, 4, 1))), "the depth format's stencil plane");
+        assert!(!view_asks_stencil(Some(&record(21, 4, 0))), "21 asks for the depth plane");
+        assert!(!view_asks_stencil(None), "no record keeps the texture's own format");
+    }
+
+    /// An array view's first array slice (word 6) is not a plane: only word 8 is.
+    #[test]
+    fn an_array_views_first_slice_is_not_a_plane() {
+        let mut d = record(19, 5, 0);
+        d[6] = 1; // FirstArraySlice
+        assert_eq!(plane_slice(&d), 0, "word 6 of a 2D array view is its first slice");
+        assert!(!view_asks_stencil(Some(&d)));
+        d[8] = 1;
+        assert_eq!(plane_slice(&d), 1, "word 8 is its plane");
+        assert!(view_asks_stencil(Some(&d)));
+    }
+
+    /// The two formats whose read is the stencil ask for it with no plane slice
+    /// at all, and the view kinds without the field read the depth plane.
+    #[test]
+    fn a_stencil_format_asks_for_the_plane_by_name() {
+        assert!(view_asks_stencil(Some(&record(22, 4, 0))), "X32_TYPELESS_G8X24_UINT");
+        assert!(view_asks_stencil(Some(&record(47, 4, 0))), "X24_TYPELESS_G8_UINT");
+        assert!(!view_asks_stencil(Some(&record(19, 4, 0))), "the typeless format is the depth plane");
+        // Buffers, 1D views, multisampled ones and 3D ones have no PlaneSlice.
+        for dimension in [1, 2, 3, 6, 7, 8, 9, 10] {
+            let mut d = record(19, dimension, 0);
+            d[6] = 1;
+            d[8] = 1;
+            assert_eq!(plane_slice(&d), 0, "view dimension {dimension} has no plane field");
+            assert!(!view_asks_stencil(Some(&d)), "view dimension {dimension}");
+        }
     }
 
     fn plane(label: &str) -> Plane {

@@ -39,6 +39,17 @@
 //! live render target's span covers it, and — for the buffers it writes — a
 //! bounded scan of the memory for NaN and Inf words.
 //!
+//! It also prints the view's **record**, word for word (`record=`), because
+//! that is where a title says which plane of a depth/stencil texture it reads:
+//! `t213`/`t59` are console format 19 (`R32G8X24_TYPELESS`), Metal 260, whose
+//! shader read is the depth plane, so the pass's `image_load dmask:0x2` reads a
+//! constant 0 in G unless the record asks for the stencil plane — its
+//! `PlaneSlice`, word 6 of a 2D view and word 8 of a 2D array one
+//! (`crate::stencil_probe::plane_slice`), or a stencil format named outright
+//! (22, 47). `plane=` says which of the two the record asks for, so a run reads
+//! the title's own answer instead of a guess, and the bound `fmt=` beside it
+//! says whether the port gave it that plane.
+//!
 //! Plain std, so its rules' tests run everywhere. Off, nothing here is called
 //! but the switch's own read.
 
@@ -113,6 +124,15 @@ pub(crate) struct Input {
     /// case the view has to be built for.
     pub console_format: u32,
     pub metal_format: u64,
+    /// The view description the title wrote for this slot, word for word
+    /// (`None` for a record-less view, and for a buffer view, whose record
+    /// `out=` names): word 0 the format, 1 the view dimension, 2 the component
+    /// mapping, 5 the mip count, and the union from word 4.
+    pub record: Option<[u32; 10]>,
+    /// For a slot that holds a depth-stencil texture (`fmt=` 260 or 261): the
+    /// plane its record asks for, `Some(true)` the stencil, `Some(false)` the
+    /// depth one. `None` for every other slot.
+    pub plane: Option<bool>,
     /// The title memory the texture copies, and how many live Metal textures
     /// share that memory: the key collision `TexKey` allows.
     pub memory: u64,
@@ -198,8 +218,7 @@ impl std::fmt::Display for Input {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} {} s{} w{} i{} {}x{} m{} f{} fmt={}/{} mem={:#x} twins={} span={} placed={} \
-             target={} depth={} standin={}{} kept={} out={}",
+            "{} {} s{} w{} i{} {}x{} m{} f{} fmt={}/{} ",
             self.register,
             self.kind,
             self.slot,
@@ -210,7 +229,27 @@ impl std::fmt::Display for Input {
             self.mips,
             self.first_mip,
             self.console_format,
-            self.metal_format,
+            self.metal_format
+        )?;
+        match &self.record {
+            None => f.write_str("record=- ")?,
+            Some(words) => {
+                f.write_str("record=")?;
+                for (i, word) in words.iter().enumerate() {
+                    f.write_str(if i == 0 { "" } else { "," })?;
+                    write!(f, "{word}")?;
+                }
+                f.write_str(" ")?;
+            }
+        }
+        write!(
+            f,
+            "plane={} mem={:#x} twins={} span={} placed={} target={} depth={} standin={}{} kept={} out={}",
+            match self.plane {
+                None => "-",
+                Some(true) => "stencil",
+                Some(false) => "depth",
+            },
             self.memory,
             self.twins,
             yes(self.span),
@@ -391,6 +430,27 @@ mod tests {
         assert!(line.starts_with("t221 Srv s0 w168 i21 2048x1024 m5 f0 fmt=67/53"), "{line}");
         assert!(line.contains("mem=0x1c1a0000 twins=2 span=yes"), "{line}");
         assert!(line.ends_with("kept=- out=-"), "{line}");
+    }
+
+    #[test]
+    fn a_depth_stencil_input_names_its_record_and_the_plane_it_asks_for() {
+        let mut i = input();
+        let mut record = [0u32; 10];
+        (record[0], record[1], record[2], record[6]) = (19, 4, 0x1688, 1);
+        i.record = Some(record);
+        i.plane = Some(true);
+        assert!(
+            i.to_string().contains("fmt=67/53 record=19,4,5768,0,0,0,1,0,0,0 plane=stencil"),
+            "{i}"
+        );
+        i.plane = Some(false);
+        assert!(i.to_string().contains("plane=depth"), "{i}");
+        // A slot the port cannot ask a plane of: a buffer view's record is not
+        // printed (its `out=` names it), and a texture that is not
+        // depth/stencil has no plane to ask for.
+        i.record = None;
+        i.plane = None;
+        assert!(i.to_string().contains("fmt=67/53 record=- plane=- mem="), "{i}");
     }
 
     #[test]

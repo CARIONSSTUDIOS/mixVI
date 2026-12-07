@@ -15,8 +15,12 @@
 //!
 //! Input layouts are Metal's vertex fetch (`metal-bridge.sh`): each element
 //! by its semantic, the title's slot at buffer 6 + slot, strides with each
-//! draw's buffers. Not yet: input layouts in rectangle lists; such
-//! pipelines are refused and counted ([`refused`]).
+//! draw's buffers. A rectangle list is drawn as a triangle list either way:
+//! with an input layout, its rectangles are expanded from the vertices the
+//! draw names (`crate::primitive::expand_rects`), whatever topology the title
+//! made the pipeline with; without one, the pipeline gets the geometry shader
+//! for the fourth corner when it is made (`VICTORY_RECT_LIST_FIX`, on unless
+//! `0`, keeps the layout's elements for the first).
 
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -92,6 +96,10 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+    /// Whether `rect_inputs` was kept for a pipeline the title made with a
+    /// topology other than `RECTANGLES`: the draws a `RECTANGLE_LIST` now
+    /// expands and the port used to drop (`VICTORY_RECT_LIST_FIX`).
+    rect_inputs_by_fix: bool,
 }
 
 const CHECKERBOARD_SHADOW: &str = "5cf00dc39042edaf";
@@ -360,6 +368,13 @@ impl MetalPipeline {
                 m.release(handle);
             }
         }
+    }
+
+    /// Whether a `RECTANGLE_LIST` draw of this pipeline is one
+    /// `crate::rect_list::fix` draws where the port used to drop it: a
+    /// pipeline with an input layout the title made with another topology.
+    pub(crate) fn rect_list_fixed(&self) -> bool {
+        self.rect_inputs_by_fix
     }
 }
 
@@ -707,6 +722,7 @@ impl MetalPipeline {
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
+                    rect_inputs_by_fix: false,
                 })),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
@@ -720,7 +736,16 @@ impl MetalPipeline {
         let Some((inputs, vertex_slots, rect_elems)) = vertex_inputs(&g.inputs) else {
             return refuse(0, "an input layout Metal's vertex fetch cannot read", shaders);
         };
-        let rect_inputs = if !inputs.is_empty() && g.topology.0 == RECTANGLES { rect_elems } else { Vec::new() };
+        let rect_fix = crate::rect_list::fix();
+        let rect_inputs = if crate::rect_list::inputs_kept(!inputs.is_empty(), g.topology.0 == RECTANGLES, rect_fix) {
+            rect_elems
+        } else {
+            Vec::new()
+        };
+        // mac (`VICTORY_RECT_LIST_FIX`): the title draws `TRIANGLE` pipelines
+        // with `IASetPrimitiveTopology(RECTANGLE_LIST)`, so those draws are
+        // counted as the ones the port used to drop (`crate::dropstat`).
+        let rect_inputs_by_fix = !rect_inputs.is_empty() && g.topology.0 != RECTANGLES;
         // Rectangle lists without input layouts: the geometry shader that adds
         // each rectangle's fourth corner, as on the D3D12 path (which refuses
         // those whose pixel shader reads non-provoking vertex values too).
@@ -814,6 +839,7 @@ impl MetalPipeline {
             vertex_slots,
             rect_inputs,
             static_samplers,
+            rect_inputs_by_fix,
         }))
     }
 }

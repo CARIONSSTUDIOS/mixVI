@@ -22,6 +22,13 @@
 //! c6-b had nothing on the frame line to say what a diner shot was drawn
 //! without.
 //!
+//! One class of drop is gone the other way round: the title draws `TRIANGLE`
+//! pipelines with `IASetPrimitiveTopology(RECTANGLE_LIST)`, and the port used
+//! to drop every one of those draws (`Why::Rects`). `VICTORY_RECT_LIST_FIX`
+//! draws them; [`note_rect_list_draw`] counts them per frame under the same
+//! switch, so a run says how many the fix gave back rather than leaving them
+//! out of the frame line altogether.
+//!
 //! Counting costs one atomic add per dropped draw and the naming one lock in
 //! [`SAMPLE`] drops, since a run may drop thousands a frame.
 //!
@@ -99,20 +106,21 @@ pub(crate) fn note(why: Why, key: impl FnOnce() -> String) {
     }
 }
 
-/// Whether the draws a frame were over a vertex buffer of zeros is counted
+/// Whether what a frame lost and what a fix gave it back is counted
 /// (`VICTORY_DRAW_DROP_STATS=1`, off by default): one branch on the binding of
-/// a vertex slot the title named, and nothing when the switch is off.
-pub(crate) fn zeros_on() -> bool {
+/// a vertex slot the title named and one on a rectangle list's bind, and
+/// nothing when the switch is off.
+pub(crate) fn stats_on() -> bool {
     #[cfg(test)]
     if tests::DRAW_DROP_STATS_HERE.with(std::cell::Cell::get) {
         return true;
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = zeros_on_rule(std::env::var("VICTORY_DRAW_DROP_STATS").ok().as_deref());
+        let on = stats_on_rule(std::env::var("VICTORY_DRAW_DROP_STATS").ok().as_deref());
         if on {
             tracing::info!(
-                "VICTORY_DRAW_DROP_STATS=1: a draw the list drew over a vertex buffer of zeros (no wrap held its title memory, so every vertex is the origin) is counted per frame and named by its pipeline"
+                "VICTORY_DRAW_DROP_STATS=1: a draw the list drew over a vertex buffer of zeros (no wrap held its title memory, so every vertex is the origin), and a rectangle list `VICTORY_RECT_LIST_FIX` draws where it used to drop one, are counted per frame and named by their pipeline"
             );
         }
         on
@@ -120,7 +128,7 @@ pub(crate) fn zeros_on() -> bool {
 }
 
 /// `VICTORY_DRAW_DROP_STATS`'s rule: on only for `1`.
-fn zeros_on_rule(value: Option<&str>) -> bool {
+fn stats_on_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
 }
 
@@ -133,7 +141,7 @@ static ZEROED_NAMED: Mutex<u64> = Mutex::new(0);
 /// Counts a draw whose vertex buffer was zeros, and names the pipeline `key`
 /// gives for the first few, the same way a drop is named.
 pub(crate) fn note_zero_vertex_buffer(key: impl FnOnce() -> String) {
-    if !zeros_on() {
+    if !stats_on() {
         return;
     }
     let seen = ZEROED.fetch_add(1, Relaxed);
@@ -150,6 +158,35 @@ pub(crate) fn note_zero_vertex_buffer(key: impl FnOnce() -> String) {
     }
 }
 
+/// Rectangle lists `VICTORY_RECT_LIST_FIX` draws where the port used to drop
+/// them, since the last line.
+static RECT_LISTS: AtomicU64 = AtomicU64::new(0);
+
+/// How many of those have been named already ([`NAMED`]).
+static RECT_LISTS_NAMED: Mutex<u64> = Mutex::new(0);
+
+/// Counts a rectangle list drawn where the port used to drop it (a `TRIANGLE`
+/// pipeline the title draws with `IASetPrimitiveTopology(RECTANGLE_LIST)`,
+/// `VICTORY_RECT_LIST_FIX`), and names the pipeline `key` gives for the first
+/// few, the same way a drop is named.
+pub(crate) fn note_rect_list_draw(key: impl FnOnce() -> String) {
+    if !stats_on() {
+        return;
+    }
+    let seen = RECT_LISTS.fetch_add(1, Relaxed);
+    if seen >= u64::from(NAMED) && !seen.is_multiple_of(SAMPLE) {
+        return;
+    }
+    let mut named = RECT_LISTS_NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    if *named < u64::from(NAMED) {
+        *named += 1;
+        tracing::info!(
+            pipeline = %key(),
+            "metal list: a rectangle list drawn where the port used to drop it"
+        );
+    }
+}
+
 /// The line's tail: the drops per frame by reason since the last one, and
 /// what `counts` gave as (chunks Metal refused to wrap, ranges reaching past
 /// their wrap, lookups outside every wrap, pages wrapped on demand for a
@@ -162,8 +199,9 @@ pub(crate) fn report(frames: f64, counts: (u64, u64, u64, u64)) -> String {
         .collect();
     let dropped: f64 = per_frame.iter().map(|(_, n)| n).sum();
     let zeroed = ZEROED.swap(0, Relaxed) as f64 / frames.max(1.0);
+    let rects = RECT_LISTS.swap(0, Relaxed) as f64 / frames.max(1.0);
     let (refused, crossings, missings, wrapped_now) = counts;
-    if per_frame.is_empty() && zeroed == 0.0 && refused == 0 && crossings == 0 && missings == 0 && wrapped_now == 0 {
+    if per_frame.is_empty() && zeroed == 0.0 && rects == 0.0 && refused == 0 && crossings == 0 && missings == 0 && wrapped_now == 0 {
         return String::new();
     }
     let mut line = String::new();
@@ -177,6 +215,11 @@ pub(crate) fn report(frames: f64, counts: (u64, u64, u64, u64)) -> String {
     if zeroed != 0.0 {
         line.push_str(&format!(
             "; drew {zeroed:.0} draws and dispatches a frame over a vertex buffer of zeros"
+        ));
+    }
+    if rects != 0.0 {
+        line.push_str(&format!(
+            "; drew {rects:.0} rectangle lists a frame that used to drop"
         ));
     }
     if refused != 0 || crossings != 0 || missings != 0 || wrapped_now != 0 {
@@ -294,12 +337,12 @@ mod tests {
     #[test]
     fn draws_over_zero_vertex_buffers_are_counted_only_under_the_switch() {
         let _alone = alone();
-        assert!(!zeros_on(), "off by default");
+        assert!(!stats_on(), "off by default");
         let _ = report(1.0, (0, 0, 0, 0));
         note_zero_vertex_buffer(|| "1b6ed0fe".into());
         assert_eq!(report(1.0, (0, 0, 0, 0)), "", "the switch is off: nothing to say");
         let _on = DrawDropStatsHere::new();
-        assert!(zeros_on());
+        assert!(stats_on());
         note_zero_vertex_buffer(|| "1b6ed0fe".into());
         note_zero_vertex_buffer(|| "ac93e21c".into());
         note_zero_vertex_buffer(|| "39f0e9ae".into());
@@ -309,13 +352,32 @@ mod tests {
         assert_eq!(report(1.0, (0, 0, 0, 0)), "", "the line took the count");
     }
 
+    /// A rectangle list the fix draws where the port used to drop it is its
+    /// own count on the line, and nothing is counted while the switch is off.
+    #[test]
+    fn rectangle_lists_the_fix_draws_are_counted_under_the_switch() {
+        let _alone = alone();
+        assert!(!stats_on(), "off by default");
+        let _ = report(1.0, (0, 0, 0, 0));
+        note_rect_list_draw(|| "4b1c8f0a".into());
+        assert_eq!(report(1.0, (0, 0, 0, 0)), "", "the switch is off: nothing to say");
+        let _on = DrawDropStatsHere::new();
+        for _ in 0..3 {
+            note_rect_list_draw(|| "4b1c8f0a".into());
+        }
+        let line = report(3.0, (0, 0, 0, 0));
+        assert!(line.contains("drew 1 rectangle lists a frame that used to drop"), "{line}");
+        assert!(!line.contains("dropped"), "not a drop: {line}");
+        assert_eq!(report(1.0, (0, 0, 0, 0)), "", "the line took the count");
+    }
+
     /// The switch is `1` and nothing else.
     #[test]
     fn the_switch_is_one_and_nothing_else() {
-        assert!(zeros_on_rule(Some("1")));
-        assert!(zeros_on_rule(Some(" 1 ")));
-        assert!(!zeros_on_rule(Some("0")));
-        assert!(!zeros_on_rule(Some("yes")));
-        assert!(!zeros_on_rule(None));
+        assert!(stats_on_rule(Some("1")));
+        assert!(stats_on_rule(Some(" 1 ")));
+        assert!(!stats_on_rule(Some("0")));
+        assert!(!stats_on_rule(Some("yes")));
+        assert!(!stats_on_rule(None));
     }
 }

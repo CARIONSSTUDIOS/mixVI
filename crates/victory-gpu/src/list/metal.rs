@@ -2257,6 +2257,13 @@ impl Recording {
             }
         }
         let (depth, cull) = self.clothing_probe_raster(p);
+        // mac (`VICTORY_DRAW_DROP_STATS`): a rectangle list `VICTORY_RECT_LIST_FIX`
+        // draws where the port used to drop it - a pipeline with an input layout
+        // expanded at submission - counted per frame and named by its pipeline.
+        if self.topology == RECTANGLE_LIST && p.rect_list_fixed() {
+            let pipeline = self.pipeline as This;
+            crate::dropstat::note_rect_list_draw(|| crate::pipeline::key_of(pipeline));
+        }
         let s = &mut self.current.stream;
         if self.pass_rpipe != Some((p.handle, depth)) {
             s.render_pipeline(p.handle, depth);

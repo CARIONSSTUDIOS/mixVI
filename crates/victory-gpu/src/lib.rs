@@ -110,6 +110,10 @@ mod draw;
 // everywhere.
 #[cfg(any(windows, test))]
 mod dropstat;
+// mac: `VICTORY_RECT_LIST_FIX`, the rectangle lists the title draws through a
+// `TRIANGLE` pipeline; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod rect_list;
 pub mod dxgi;
 // mac: `VICTORY_MASK_COUNT=1`, log only.
 mod mask_count;

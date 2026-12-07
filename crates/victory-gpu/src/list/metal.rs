@@ -1212,9 +1212,15 @@ impl Recording {
                     // content missing on screen, not a heap entry no draw
                     // reads (`slots_stood_in_sampled`); whether the make the
                     // mirror below does repairs it says whether the frame goes
-                    // on sampling black (`slots_stood_in_sampled_stuck`).
+                    // on sampling black (`slots_stood_in_sampled_stuck`). A
+                    // slot whose record has not changed is never mirrored, so
+                    // nothing asks for its picture at all: that stand-in is
+                    // the lasting one.
                     if twin.stands_in(index) {
                         crate::descriptor::metal::note_sampled_stand_in();
+                        if !twin.needs_mirror(index, at) {
+                            crate::descriptor::metal::note_sampled_after_make();
+                        }
                     }
                     // A draw reads this slot now, even where its record has not
                     // changed since it was mirrored: note the copy in use so it

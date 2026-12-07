@@ -995,6 +995,9 @@ impl Metal {
             // mac: what the screen probes' ray activation reads, and what the
             // port bound for it, once a window (`VICTORY_RAY_PROBE`).
             crate::ray_probe::report(frames);
+            // mac: and what the stencil plane of a depth-stencil slot it reads
+            // holds, once a window (`VICTORY_STENCIL_PROBE`).
+            crate::stencil_probe::report(frames);
             // mac: the indirect light stand-in's passes, when they run here
             // (`VICTORY_AMBIENT=estimate`, or a plain on value under metal).
             crate::ambient_estimate::log(frames);

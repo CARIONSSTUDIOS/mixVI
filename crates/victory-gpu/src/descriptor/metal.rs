@@ -3300,7 +3300,16 @@ fn texture_entry(
         }
     };
     let format = if t.format == format::mtl::DEPTH32_FLOAT_STENCIL8
-        && (requested == format::mtl::X32_STENCIL8 || (dxgi == 0 && srv_plane == 1))
+        && (requested == format::mtl::X32_STENCIL8
+            || (dxgi == 0 && srv_plane == 1)
+            // `VICTORY_STENCIL_VIEW`: a record that names the depth/stencil
+            // texture's own typeless format (19) binds its stencil plane, so
+            // the G channel a typed load reads there holds a stencil mask
+            // instead of the depth plane's constant 0 (`crate::stencil_probe`;
+            // `srv_swizzle` already puts an `X32_Stencil8` view's stencil in
+            // G, which is where Metal's read of it puts R).
+            || (crate::stencil_probe::view_on()
+                && crate::stencil_probe::stencil_plane_for(dxgi, unordered, t.samples)))
     {
         format::mtl::X32_STENCIL8
     } else if dxgi == 0 {

@@ -206,6 +206,9 @@ pub(crate) struct Segment {
     /// mac (`VICTORY_VISHAIR_PROBE`): the hair's visibility output, downloaded
     /// once a window and counted on completion (never written back).
     pub(crate) snapshots: Vec<Arc<crate::texback::Snapshot>>,
+    /// mac (`VICTORY_STENCIL_PROBE`): the stencil planes copied out once a
+    /// window, tallied on completion (never written back).
+    stencil_reads: Vec<crate::stencil_probe::Read>,
     /// Title memory ranges written directly on the GPU (`copy_memory`, `t2b`),
     /// notified to `crate::watch` once the segment finishes.
     gpu_writes: Vec<(usize, usize)>,
@@ -280,6 +283,11 @@ impl Segment {
     /// `crate::watch` of any GPU writes into title memory.
     pub(crate) fn finish_downloads(&self) {
         for dump in &self.target_dumps { dump.finish(); }
+        // mac (`VICTORY_STENCIL_PROBE`): what the copied stencil planes hold, as
+        // the GPU left them, counted here and nowhere else (`crate::stencil_probe`).
+        for read in &self.stencil_reads {
+            crate::stencil_probe::note(read.plane());
+        }
         for d in &self.buffer_downloads {
             if d.len > 0 {
                 let _writing = crate::watch::writing(d.dst_va as usize, d.len);
@@ -841,6 +849,50 @@ impl Recording {
         self.current.keep.push(t.clone());
         self.current.snapshots.push(snapshot);
         true
+    }
+
+    /// mac (`VICTORY_STENCIL_PROBE`): copy the stencil plane of the
+    /// depth-stencil texture the slot at `index` holds, once a window, for the
+    /// window line (`crate::stencil_probe`). The pass reads that texture's depth
+    /// plane (its `.g` is a constant 0), so the plane is what says whether
+    /// binding the stencil instead would give the shader anything at all.
+    /// Nothing is bound differently and nothing is written back.
+    ///
+    /// Only ever reached for a compute stage (the `ray` line's), where the
+    /// compute and blit encoders this records are the ones a dispatch opens and
+    /// reopens itself; a render pass would be ended under the commands that
+    /// still mean to use it.
+    fn stencil_plane(
+        &mut self,
+        u: &victory_shader::UsedResource,
+        index: u32,
+        twin: &crate::descriptor::metal::MetalHeap,
+    ) {
+        if !crate::stencil_probe::probe_on() {
+            return;
+        }
+        let Some(t) = twin.tex_at(index) else { return };
+        if !crate::stencil_probe::stencil_plane_at(t.format) {
+            return;
+        }
+        let label = format!(
+            "{}{} {} i{index} {}x{} fmt={}/{}",
+            crate::standin_by_program::register_space(u.kind),
+            u.lower_bound,
+            crate::standin_by_program::view_kind(u.kind),
+            t.width,
+            t.height,
+            t.console_format,
+            t.format
+        );
+        if !crate::stencil_probe::copy_wanted(&label) {
+            return;
+        }
+        let Some(read) = crate::stencil_probe::record(&mut self.current.stream, &t, label) else {
+            return;
+        };
+        self.current.keep.push(t);
+        self.current.stencil_reads.push(read);
     }
 
     /// mac (`VICTORY_VISHAIR_PROBE`): the state the strand hair's draws of this
@@ -1457,6 +1509,11 @@ impl Recording {
                     // it: its own window line names the input that comes to
                     // the pass as another picture (`crate::ray_probe`).
                     if ray {
+                        // mac (`VICTORY_STENCIL_PROBE`): a depth-stencil slot's
+                        // stencil plane copied out once a window, for the line
+                        // that says whether the `.g` the pass reads from it
+                        // would hold a mask (`crate::stencil_probe`).
+                        self.stencil_plane(u, index, twin);
                         crate::ray_probe::note(ray_input(u, at, index, twin));
                     }
                     // mac: a writable slot holding the port's stand-in

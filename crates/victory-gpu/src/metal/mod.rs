@@ -667,6 +667,12 @@ struct Presenting {
     size: (u64, u64),
     /// Intervals between successful Metal present submissions.
     last_present: Option<Instant>,
+    /// Rolling HUD per-frame timing deltas (updated every ~4 frames).
+    hud_frames: u64,
+    hud_gpu_ns: u64,
+    hud_phase_ns: [u64; 6],
+    hud_cpu_ns: u64,
+    hud_us: [u64; 6],
     last_request: Option<Instant>,
     present_gaps: Vec<Duration>,
     queue_phase_ns: [u64; 6],
@@ -794,7 +800,44 @@ impl Metal {
             return;
         }
         HAS_LAYER.store(true, Ordering::Release);
-        let mut args = PresentArgs { frame, refit: u64::from(refit), texture, overlay, ..Default::default() };
+        if p.frames >= p.hud_frames + 4 || (p.frames > p.hud_frames && p.hud_us[0] == 0) {
+            let df = (p.frames - p.hud_frames).max(1);
+            let cur_gpu = GPU_NS.load(Ordering::Relaxed);
+            let cur_phase = queue::phase_ns(false); // [upload, complete, sync, pump, encode, reap]
+            let d_gpu = cur_gpu.saturating_sub(p.hud_gpu_ns) / df / 1000;
+            let d_up = cur_phase[0].saturating_sub(p.hud_phase_ns[0]) / df / 1000;
+            let d_sync = cur_phase[2].saturating_sub(p.hud_phase_ns[2]) / df / 1000;
+            let d_enc = cur_phase[4].saturating_sub(p.hud_phase_ns[4]) / df / 1000;
+            let d_reap = cur_phase[5].saturating_sub(p.hud_phase_ns[5]) / df / 1000;
+            let d_pres = p.cpu_ns.saturating_sub(p.hud_cpu_ns) / df / 1000;
+            // Smooth with 65/35 EMA so the HUD numbers are crisp and readable.
+            let ema = |old: u64, new: u64| if old == 0 { new } else { (old * 65 + new * 35) / 100 };
+            p.hud_us = [
+                ema(p.hud_us[0], d_gpu),
+                ema(p.hud_us[1], d_enc),
+                ema(p.hud_us[2], d_sync),
+                ema(p.hud_us[3], d_up),
+                ema(p.hud_us[4], d_reap),
+                ema(p.hud_us[5], d_pres),
+            ];
+            p.hud_frames = p.frames;
+            p.hud_gpu_ns = cur_gpu;
+            p.hud_phase_ns = cur_phase;
+            p.hud_cpu_ns = p.cpu_ns;
+        }
+        let mut args = PresentArgs {
+            frame,
+            refit: u64::from(refit),
+            texture,
+            overlay,
+            hud_gpu_us: p.hud_us[0],
+            hud_enc_us: p.hud_us[1],
+            hud_sync_us: p.hud_us[2],
+            hud_up_us: p.hud_us[3],
+            hud_reap_us: p.hud_us[4],
+            hud_pres_us: p.hud_us[5],
+            ..Default::default()
+        };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();
@@ -1070,6 +1113,10 @@ impl Metal {
             }
             p.report_gaps(frame);
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
+            p.hud_frames = 0;
+            p.hud_gpu_ns = 0;
+            p.hud_phase_ns = [0; 6];
+            p.hud_cpu_ns = 0;
         }
     }
 

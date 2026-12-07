@@ -1462,6 +1462,7 @@ static NTSTATUS make_layer(void *p)
                 NSView *view = (__bridge NSView *)metal_view;
                 NSWindow *window = view.window;
                 if (window) {
+                    window.title = @"mixVI";
                     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
                     for (NSString *event in @[NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification]) {
                         [center addObserverForName:event object:window queue:nil usingBlock:^(NSNotification *note) {
@@ -1520,9 +1521,13 @@ static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pi
 struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
-    float color[4];
-    uint32_t count0, fps_chars, count1, pad1;
-    uint8_t chars[64];
+    float fps_color[4];
+    float fg_color[4];
+    float vram_color[4];
+    uint32_t row_len[6];
+    uint32_t meta[6]; // [0]=fps_start, [1]=fps_end, [2]=fg_start, [3]=fg_end, [4]=vram_start, [5]=vram_end
+    uint8_t chars[192]; // 6 rows x 32 chars
+    uint8_t graph[48];  // 48 frame-time samples (0..255 -> 0..100ms)
 };
 static NSString *const PRESENT_SOURCE = @
     "#include <metal_stdlib>\n"
@@ -1547,11 +1552,15 @@ static NSString *const PRESENT_SOURCE = @
     "struct FpsHud {\n"
     "    float4 rect;\n"
     "    float4 inv_target;\n"
-    "    float4 color;\n"
-    "    uint count0, fps_chars, count1, pad1;\n"
-    "    uchar chars[64];\n"
+    "    float4 fps_color;\n"
+    "    float4 fg_color;\n"
+    "    float4 vram_color;\n"
+    "    uint row_len[6];\n"
+    "    uint meta[6];\n"
+    "    uchar chars[192];\n"
+    "    uchar graph[48];\n"
     "};\n"
-    "constant uchar kHudGlyphs[26][7] = {\n"
+    "constant uchar kHudGlyphs[45][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
     "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
     "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
@@ -1564,38 +1573,54 @@ static NSString *const PRESENT_SOURCE = @
     "    {0x0E,0x11,0x11,0x0F,0x01,0x01,0x0E},\n" // 9
     "    {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C},\n" // 10: .
     "    {0x00,0x00,0x00,0x00,0x00,0x00,0x00},\n" // 11: space
-    "    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10},\n" // 12: F
-    "    {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10},\n" // 13: P
-    "    {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E},\n" // 14: S
-    "    {0x00,0x00,0x1A,0x15,0x15,0x11,0x11},\n" // 15: m
-    "    {0x00,0x00,0x0F,0x10,0x0E,0x01,0x1E},\n" // 16: s
-    "    {0x00,0x00,0x00,0x1F,0x00,0x00,0x00},\n" // 17: -
-    "    {0x00,0x00,0x00,0x04,0x00,0x00,0x00},\n" // 18: dot sep
-    "    {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E},\n" // 19: C
-    "    {0x11,0x11,0x11,0x11,0x11,0x11,0x0E},\n" // 20: U
-    "    {0x18,0x19,0x02,0x04,0x08,0x13,0x03},\n" // 21: %
-    "    {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11},\n" // 22: R
-    "    {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11},\n" // 23: A
+    "    {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11},\n" // 12: A
+    "    {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E},\n" // 13: B
+    "    {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E},\n" // 14: C
+    "    {0x1E,0x11,0x11,0x11,0x11,0x11,0x1E},\n" // 15: D
+    "    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F},\n" // 16: E
+    "    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10},\n" // 17: F
+    "    {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F},\n" // 18: G
+    "    {0x11,0x11,0x11,0x1F,0x11,0x11,0x11},\n" // 19: H
+    "    {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E},\n" // 20: I
+    "    {0x07,0x02,0x02,0x02,0x02,0x12,0x0C},\n" // 21: J
+    "    {0x11,0x12,0x14,0x18,0x14,0x12,0x11},\n" // 22: K
+    "    {0x10,0x10,0x10,0x10,0x10,0x10,0x1F},\n" // 23: L
     "    {0x11,0x1B,0x15,0x15,0x11,0x11,0x11},\n" // 24: M
-    "    {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F},\n" // 25: G
+    "    {0x11,0x19,0x15,0x13,0x11,0x11,0x11},\n" // 25: N
+    "    {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E},\n" // 26: O
+    "    {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10},\n" // 27: P
+    "    {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D},\n" // 28: Q
+    "    {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11},\n" // 29: R
+    "    {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E},\n" // 30: S
+    "    {0x1F,0x04,0x04,0x04,0x04,0x04,0x04},\n" // 31: T
+    "    {0x11,0x11,0x11,0x11,0x11,0x11,0x0E},\n" // 32: U
+    "    {0x11,0x11,0x11,0x11,0x11,0x0A,0x04},\n" // 33: V
+    "    {0x11,0x11,0x11,0x15,0x15,0x1B,0x11},\n" // 34: W
+    "    {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11},\n" // 35: X
+    "    {0x11,0x11,0x0A,0x04,0x04,0x04,0x04},\n" // 36: Y
+    "    {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F},\n" // 37: Z
+    "    {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00},\n" // 38: :
+    "    {0x01,0x02,0x02,0x04,0x08,0x08,0x10},\n" // 39: /
+    "    {0x18,0x19,0x02,0x04,0x08,0x13,0x03},\n" // 40: %
+    "    {0x00,0x00,0x00,0x1F,0x00,0x00,0x00},\n" // 41: -
+    "    {0x00,0x00,0x1A,0x15,0x15,0x11,0x11},\n" // 42: m
+    "    {0x00,0x00,0x0F,0x10,0x0E,0x01,0x1E},\n" // 43: s
+    "    {0x00,0x00,0x11,0x0A,0x04,0x0A,0x11},\n" // 44: x
     "};\n"
-    "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out) {\n"
+    "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out, thread uchar &g_out) {\n"
     "    if (gp.x < 0 || gp.y < 0) return false;\n"
-    "    uint row, ry, cnt;\n"
-    "    if (gp.y < 7) {\n"
-    "        row = 0u; ry = uint(gp.y); cnt = h.count0;\n"
-    "    } else if (gp.y >= 10 && gp.y < 17) {\n"
-    "        row = 1u; ry = uint(gp.y - 10); cnt = h.count1;\n"
-    "    } else {\n"
-    "        return false;\n"
+    "    const int kRowY[6] = { 0, 10, 23, 33, 43, 56 };\n"
+    "    uint row = 99u, ry = 0u;\n"
+    "    for (uint r = 0u; r < 6u; r++) {\n"
+    "        if (gp.y >= kRowY[r] && gp.y < kRowY[r] + 7) { row = r; ry = uint(gp.y - kRowY[r]); break; }\n"
     "    }\n"
+    "    if (row >= 6u) return false;\n"
     "    uint ci = uint(gp.x) / 6u;\n"
     "    uint gx = uint(gp.x) % 6u;\n"
-    "    if (ci >= cnt || gx >= 5u) return false;\n"
+    "    if (ci >= h.row_len[row] || gx >= 5u) return false;\n"
     "    uchar g = h.chars[row * 32u + ci];\n"
-    "    if (g >= 26u) return false;\n"
-    "    row_out = row;\n"
-    "    ci_out = ci;\n"
+    "    if (g >= 45u) return false;\n"
+    "    row_out = row; ci_out = ci; g_out = g;\n"
     "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
     "}\n"
     "vertex V fps_hud_vertex(uint id [[vertex_id]], constant FpsHud &h [[buffer(0)]]) {\n"
@@ -1607,24 +1632,69 @@ static NSString *const PRESENT_SOURCE = @
     "}\n"
     "fragment float4 fps_hud_fragment(V v [[stage_in]], constant FpsHud &h [[buffer(0)]]) {\n"
     "    float sc = h.inv_target.z;\n"
-    "    float radius = 3.5 * sc;\n"
+    "    float radius = 6.0 * sc;\n"
     "    float2 half_sz = h.rect.zw * 0.5;\n"
     "    float2 q = abs(v.uv - half_sz) - (half_sz - radius);\n"
     "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;\n"
     "    if (d > 0.5) discard_fragment();\n"
     "    float edge_a = clamp(0.5 - d, 0.0, 1.0);\n"
-    "    float border = smoothstep(-1.5, -0.5, d);\n"
-    "    float4 bg = mix(float4(0.05, 0.07, 0.10, 0.76), float4(1.0, 1.0, 1.0, 0.24), border);\n"
+    "    float border = smoothstep(-1.4, -0.4, d);\n"
+    "    float grad = clamp(v.uv.y / max(h.rect.w, 1.0), 0.0, 1.0);\n"
+    "    float3 base_rgb = mix(float3(0.08, 0.09, 0.115), float3(0.04, 0.048, 0.065), grad);\n"
+    "    float4 bg = mix(float4(base_rgb, 0.80), float4(1.0, 1.0, 1.0, 0.18), border);\n"
+    "    float2 lp = (v.uv - float2(8.0 * sc, 6.0 * sc)) / sc;\n"
+    "    float inner_w = 28.0 * 6.0;\n"
+    "    // Subtle Apple Metal HUD hairline separators\n"
+    "    if (lp.x >= 0.0 && lp.x <= inner_w && (abs(lp.y - 20.0) < 0.55 || abs(lp.y - 53.0) < 0.55)) {\n"
+    "        bg = mix(bg, float4(1.0, 1.0, 1.0, 0.14), 0.75);\n"
+    "    }\n"
+    "    // Live status dot on Row 0 left\n"
+    "    float dot_d = length(lp - float2(2.5, 3.5)) - 2.3;\n"
+    "    if (dot_d < 0.5) {\n"
+    "        float da = clamp(0.5 - dot_d, 0.0, 1.0);\n"
+    "        bg = mix(bg, float4(h.fps_color.rgb, 0.98), da);\n"
+    "    }\n"
+    "    // Live 48-sample frame-time sparkline graph (y = 67..85)\n"
+    "    if (lp.x >= 0.0 && lp.x < inner_w && lp.y >= 67.0 && lp.y <= 85.0) {\n"
+    "        float gx = lp.x / inner_w;\n"
+    "        float gy = (85.0 - lp.y) / 18.0; // 0 = bottom (0ms), 1 = top (100ms)\n"
+    "        float4 gcol = float4(0.02, 0.025, 0.035, 0.65);\n"
+    "        // 33.3ms (30 FPS) and 66.7ms (15 FPS) reference guide lines\n"
+    "        if (abs(gy - 0.333) < 0.032) gcol = mix(gcol, float4(0.19, 0.82, 0.35, 0.40), 0.7);\n"
+    "        if (abs(gy - 0.667) < 0.032) gcol = mix(gcol, float4(1.00, 0.84, 0.04, 0.32), 0.7);\n"
+    "        uint bi = min(uint(gx * 48.0), 47u);\n"
+    "        float val = float(h.graph[bi]) / 255.0;\n"
+    "        float3 bar_rgb = (val <= 0.36) ? float3(0.19, 0.82, 0.35)\n"
+    "                       : (val <= 0.56) ? float3(0.39, 0.82, 1.00)\n"
+    "                       : (val <= 0.76) ? float3(1.00, 0.84, 0.04)\n"
+    "                                       : float3(1.00, 0.27, 0.23);\n"
+    "        if (gy <= val) {\n"
+    "            float top_hi = smoothstep(val - 0.12, val, gy);\n"
+    "            gcol = float4(mix(bar_rgb * 0.55, bar_rgb, top_hi), mix(0.60, 0.96, top_hi));\n"
+    "        }\n"
+    "        bg = mix(bg, gcol, gcol.a);\n"
+    "    }\n"
     "    bg.a *= edge_a;\n"
-    "    int2 gp = int2(floor((v.uv - float2(5.0 * sc, 3.0 * sc)) / sc));\n"
+    "    int2 gp = int2(floor(lp));\n"
     "    uint row = 0, ci = 0;\n"
-    "    if (hud_hit(gp, h, row, ci)) {\n"
-    "        float3 fg = (row == 0u) ? ((ci < h.fps_chars) ? h.color.rgb : float3(0.86, 0.90, 0.94)) : float3(0.76, 0.84, 0.92);\n"
+    "    uchar g = 0;\n"
+    "    if (hud_hit(gp, h, row, ci, g)) {\n"
+    "        bool is_num = (g <= 10u || g == 39u || g == 40u || g == 41u || g == 42u || g == 43u);\n"
+    "        float3 fg = is_num ? float3(0.95, 0.96, 0.98) : float3(0.58, 0.63, 0.70);\n"
+    "        if (row == 0u) {\n"
+    "            if (ci >= h.meta[0] && ci < h.meta[1]) fg = h.fps_color.rgb;\n"
+    "            else if (ci < 7u) fg = float3(0.86, 0.90, 0.95);\n"
+    "        } else if (row == 1u) {\n"
+    "            if (ci >= h.meta[2] && ci < h.meta[3]) fg = h.fg_color.rgb;\n"
+    "        } else if (row == 5u) {\n"
+    "            if (ci >= h.meta[4] && ci < h.meta[5]) fg = h.vram_color.rgb;\n"
+    "        }\n"
     "        return float4(fg, 0.98 * edge_a);\n"
     "    }\n"
     "    uint srow = 0, sci = 0;\n"
-    "    if (hud_hit(gp - int2(1, 1), h, srow, sci)) {\n"
-    "        return float4(0.0, 0.0, 0.0, 0.85 * edge_a);\n"
+    "    uchar sg = 0;\n"
+    "    if (hud_hit(gp - int2(1, 1), h, srow, sci, sg)) {\n"
+    "        return float4(0.0, 0.0, 0.0, 0.72 * edge_a);\n"
     "    }\n"
     "    return bg;\n"
     "}\n";
@@ -1642,123 +1712,172 @@ static int fps_overlay_enabled(void)
 static uint8_t hud_char_code(char ch)
 {
     if (ch >= '0' && ch <= '9') return (uint8_t)(ch - '0');
+    if (ch >= 'A' && ch <= 'Z') return (uint8_t)(12 + (ch - 'A'));
     switch (ch) {
     case '.': return 10;
     case ' ': return 11;
-    case 'F': return 12;
-    case 'P': return 13;
-    case 'S': return 14;
-    case 'm': return 15;
-    case 's': return 16;
-    case '-': return 17;
-    case '|': return 18;
-    case 'C': return 19;
-    case 'U': return 20;
-    case '%': return 21;
-    case 'R': return 22;
-    case 'A': return 23;
-    case 'M': return 24;
-    case 'G': return 25;
-    default:  return 11;
+    case ':': return 38;
+    case '/': return 39;
+    case '%': return 40;
+    case '-': return 41;
+    case 'm': return 42;
+    case 's': return 43;
+    case 'x': return 44;
+    default:
+        if (ch >= 'a' && ch <= 'z') return (uint8_t)(12 + (ch - 'a'));
+        return 11;
     }
 }
 
-static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h)
+static os_unfair_lock hud_lock = OS_UNFAIR_LOCK_INIT;
+static double hud_gpu_ms = 0.0, hud_enc_ms = 0.0, hud_sync_ms = 0.0;
+static double hud_up_ms = 0.0, hud_reap_ms = 0.0, hud_pres_ms = 0.0;
+
+static void hud_update_timings(u64 gpu_us, u64 enc_us, u64 sync_us, u64 up_us, u64 reap_us, u64 pres_us)
 {
-    static u64 ts[64];
-    static int head = 0, count = 0;
-    static double disp_fps = -1.0, disp_ms = -1.0;
-    static double disp_cpu = -1.0, disp_ram_gb = -1.0;
-    static u64 last_update = 0, last_sys_update = 0;
-    static int have_cpu = 0;
-    static u64 prev_active = 0, prev_total = 0;
+    os_unfair_lock_lock(&hud_lock);
+    hud_gpu_ms  = (double)gpu_us  * 1e-3;
+    hud_enc_ms  = (double)enc_us  * 1e-3;
+    hud_sync_ms = (double)sync_us * 1e-3;
+    hud_up_ms   = (double)up_us   * 1e-3;
+    hud_reap_ms = (double)reap_us * 1e-3;
+    hud_pres_ms = (double)pres_us * 1e-3;
+    os_unfair_lock_unlock(&hud_lock);
+}
 
+static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h, int is_fg_2nd, int did_fg)
+{
+    static u64 disp_ts[64], real_ts[64];
+    static int d_head = 0, d_count = 0, r_head = 0, r_count = 0;
+    static double disp_fps = -1.0, real_fps = -1.0, frame_ms = -1.0;
+    static double disp_ram_gb = -1.0, disp_mtl_gb = -1.0, disp_mtl_max_gb = -1.0;
+    static u64 last_update = 0, last_sys_update = 0, last_real_ns = 0;
+    static uint8_t graph_ring[48];
+    static int graph_head = 0;
+
+    os_unfair_lock_lock(&hud_lock);
     u64 now = now_ns();
-    ts[head] = now;
-    head = (head + 1) & 63;
-    if (count < 64) count++;
+    disp_ts[d_head] = now;
+    d_head = (d_head + 1) & 63;
+    if (d_count < 64) d_count++;
 
-    if (count >= 2 && (last_update == 0 || now - last_update >= 200000000ull)) {
-        // Walk back up to ~500 ms (at least 2 samples) for a smooth live reading.
-        int n = 1;
-        u64 oldest = now;
-        for (int i = 1; i < count; i++) {
-            u64 t = ts[(head - 1 - i) & 63];
-            if (now - t > 500000000ull && n >= 2) break;
-            oldest = t;
-            n++;
+    if (!is_fg_2nd) {
+        if (last_real_ns && now > last_real_ns) {
+            double fms = (double)(now - last_real_ns) * 1e-6;
+            if (fms > 0.5 && fms < 500.0) {
+                int q = (int)(fms * 2.55); // 0..100ms -> 0..255
+                if (q < 2) q = 2;
+                if (q > 255) q = 255;
+                graph_ring[graph_head] = (uint8_t)q;
+                graph_head = (graph_head + 1) % 48;
+            }
         }
-        if (n >= 2 && now > oldest) {
-            double dt = (double)(now - oldest) * 1e-9;
-            disp_fps = (double)(n - 1) / dt;
-            disp_ms = (disp_fps > 0.01) ? (1000.0 / disp_fps) : 999.9;
-            last_update = now;
+        last_real_ns = now;
+        real_ts[r_head] = now;
+        r_head = (r_head + 1) & 63;
+        if (r_count < 64) r_count++;
+    }
+
+    if (d_count >= 2 && (last_update == 0 || now - last_update >= 200000000ull)) {
+        int dn = 1;
+        u64 dold = now;
+        for (int i = 1; i < d_count; i++) {
+            u64 t = disp_ts[(d_head - 1 - i) & 63];
+            if (now - t > 500000000ull && dn >= 2) break;
+            dold = t;
+            dn++;
         }
+        if (dn >= 2 && now > dold) {
+            disp_fps = (double)(dn - 1) / ((double)(now - dold) * 1e-9);
+        }
+        int rn = 1;
+        u64 rold = now;
+        for (int i = 1; i < r_count; i++) {
+            u64 t = real_ts[(r_head - 1 - i) & 63];
+            if (now - t > 500000000ull && rn >= 2) break;
+            rold = t;
+            rn++;
+        }
+        if (rn >= 2 && now > rold) {
+            real_fps = (double)(rn - 1) / ((double)(now - rold) * 1e-9);
+            frame_ms = (real_fps > 0.01) ? (1000.0 / real_fps) : 999.9;
+        }
+        last_update = now;
     }
 
     if (last_sys_update == 0 || now - last_sys_update >= 500000000ull) {
         last_sys_update = now;
-        host_cpu_load_info_data_t cpu;
-        mach_msg_type_number_t ccnt = HOST_CPU_LOAD_INFO_COUNT;
-        if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&cpu, &ccnt) == KERN_SUCCESS) {
-            u64 active = (u64)cpu.cpu_ticks[CPU_STATE_USER]
-                       + (u64)cpu.cpu_ticks[CPU_STATE_SYSTEM]
-                       + (u64)cpu.cpu_ticks[CPU_STATE_NICE];
-            u64 total = active + (u64)cpu.cpu_ticks[CPU_STATE_IDLE];
-            if (have_cpu && total > prev_total) {
-                double pct = 100.0 * (double)(active - prev_active) / (double)(total - prev_total);
-                if (pct < 0.0) pct = 0.0;
-                if (pct > 100.0) pct = 100.0;
-                disp_cpu = pct;
-            }
-            prev_active = active;
-            prev_total = total;
-            have_cpu = 1;
-        }
         task_vm_info_data_t vm;
         mach_msg_type_number_t vcnt = TASK_VM_INFO_COUNT;
         if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &vcnt) == KERN_SUCCESS) {
             u64 bytes = vm.phys_footprint ? (u64)vm.phys_footprint : (u64)vm.resident_size;
             disp_ram_gb = (double)bytes / 1073741824.0;
         }
+        if (device) {
+            disp_mtl_gb = (double)device.currentAllocatedSize / 1073741824.0;
+            disp_mtl_max_gb = (double)device.recommendedMaxWorkingSetSize / 1073741824.0;
+        }
     }
 
-    char row0[32], row1[32];
-    int fps_len = 8;
-    if (disp_fps >= 0.0) {
-        double f = disp_fps > 999.9 ? 999.9 : disp_fps;
-        double m = disp_ms > 999.9 ? 999.9 : disp_ms;
-        snprintf(row0, sizeof(row0), "%4.1f FPS | %4.1f ms", f, m);
+    double g_ms = hud_gpu_ms, e_ms = hud_enc_ms, s_ms = hud_sync_ms;
+    double u_ms = hud_up_ms, r_ms = hud_reap_ms, p_ms = hud_pres_ms;
+    double dfps = disp_fps, rfps = real_fps, fms = frame_ms;
+    double ram_g = disp_ram_gb, mtl_g = disp_mtl_gb, mtl_max = disp_mtl_max_gb;
+    uint8_t graph_snap[48];
+    for (int i = 0; i < 48; i++) graph_snap[i] = graph_ring[(graph_head + i) % 48];
+    os_unfair_lock_unlock(&hud_lock);
+
+    int fg_on = 0;
+    const char *fg_label = !fg_on ? "OFF   " : ((did_fg || is_fg_2nd) ? "2x ON " : "BYPASS");
+
+    char rows[6][33];
+    if (dfps >= 0.0 && fg_on && (did_fg || is_fg_2nd) && rfps >= 0.0) {
+        snprintf(rows[0], sizeof(rows[0]), " METAL %5.1f FPS  %4.1f NAT", dfps > 999.9 ? 999.9 : dfps, rfps > 999.9 ? 999.9 : rfps);
+    } else if (dfps >= 0.0) {
+        snprintf(rows[0], sizeof(rows[0]), " METAL %5.1f FPS", dfps > 999.9 ? 999.9 : dfps);
     } else {
-        snprintf(row0, sizeof(row0), "--.- FPS | --.- ms");
+        snprintf(rows[0], sizeof(rows[0]), " METAL  --.- FPS");
     }
-    if (disp_cpu >= 0.0 && disp_ram_gb >= 0.0) {
-        double r = disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb;
-        snprintf(row1, sizeof(row1), "CPU %3.0f%% | RAM %4.1fG", disp_cpu, r);
-    } else if (disp_ram_gb >= 0.0) {
-        double r = disp_ram_gb > 99.9 ? 99.9 : disp_ram_gb;
-        snprintf(row1, sizeof(row1), "CPU  --%% | RAM %4.1fG", r);
+
+    if (fms >= 0.0) {
+        snprintf(rows[1], sizeof(rows[1]), "FG:%s    FRAME %5.1fms", fg_label, fms > 999.9 ? 999.9 : fms);
     } else {
-        snprintf(row1, sizeof(row1), "CPU  --%% | RAM --.-G");
+        snprintf(rows[1], sizeof(rows[1]), "FG:%s    FRAME  --.-ms", fg_label);
+    }
+
+    snprintf(rows[2], sizeof(rows[2]), "GPU  %5.1fms  ENC  %5.1fms", g_ms > 999.9 ? 999.9 : g_ms, e_ms > 999.9 ? 999.9 : e_ms);
+    snprintf(rows[3], sizeof(rows[3]), "SYNC %5.1fms  UP   %5.1fms", s_ms > 999.9 ? 999.9 : s_ms, u_ms > 999.9 ? 999.9 : u_ms);
+    snprintf(rows[4], sizeof(rows[4]), "REAP %5.1fms  PRES %5.1fms", r_ms > 999.9 ? 999.9 : r_ms, p_ms > 999.9 ? 999.9 : p_ms);
+
+    if (ram_g >= 0.0 && mtl_g >= 0.0 && mtl_max > 0.1) {
+        snprintf(rows[5], sizeof(rows[5]), "RAM %4.1fG  MTL %4.1f/%4.1fG", ram_g > 99.9 ? 99.9 : ram_g, mtl_g > 99.9 ? 99.9 : mtl_g, mtl_max > 99.9 ? 99.9 : mtl_max);
+    } else if (ram_g >= 0.0) {
+        snprintf(rows[5], sizeof(rows[5]), "RAM %4.1fG  MTL --.-/--.-G", ram_g > 99.9 ? 99.9 : ram_g);
+    } else {
+        snprintf(rows[5], sizeof(rows[5]), "RAM --.-G  MTL --.-/--.-G");
     }
 
     memset(hud, 0, sizeof(*hud));
-    uint32_t len0 = (uint32_t)strlen(row0);
-    uint32_t len1 = (uint32_t)strlen(row1);
-    if (len0 > 32) len0 = 32;
-    if (len1 > 32) len1 = 32;
-    for (uint32_t i = 0; i < len0; i++) hud->chars[i] = hud_char_code(row0[i]);
-    for (uint32_t i = 0; i < len1; i++) hud->chars[32u + i] = hud_char_code(row1[i]);
-    hud->count0 = len0;
-    hud->fps_chars = (uint32_t)fps_len;
-    hud->count1 = len1;
+    for (int r = 0; r < 6; r++) {
+        uint32_t len = (uint32_t)strlen(rows[r]);
+        if (len > 32) len = 32;
+        hud->row_len[r] = len;
+        for (uint32_t i = 0; i < len; i++) hud->chars[r * 32u + i] = hud_char_code(rows[r][i]);
+    }
+    memcpy(hud->graph, graph_snap, 48);
 
-    uint32_t max_len = len0 > len1 ? len0 : len1;
-    float sc = (target_h >= 1200.0f) ? 4.0f : ((target_h >= 800.0f) ? 3.0f : 2.0f);
-    float box_w = ((float)(max_len * 6u - 1u) + 10.0f) * sc;
-    float box_h = (17.0f + 6.0f) * sc;
-    float margin = 6.0f * sc;
-    hud->rect[0] = margin;
+    // Highlight spans: FPS value on row 0, FG state on row 1, MTL memory on row 5
+    hud->meta[0] = 7;  hud->meta[1] = 16; // " 15.7 FPS"
+    hud->meta[2] = 3;  hud->meta[3] = 9;  // "2x ON " / "BYPASS" / "OFF   "
+    hud->meta[4] = 15; hud->meta[5] = 26; // " 8.8/11.6G"
+
+    float sc = (target_h >= 1400.0f) ? 2.5f : ((target_h >= 900.0f) ? 2.0f : 1.5f);
+    float inner_w = 28.0f * 6.0f;
+    float box_w = (inner_w + 16.0f) * sc;
+    float box_h = (85.0f + 12.0f) * sc;
+    float margin = 10.0f * sc;
+    // Top-right corner (classic Apple Metal Performance HUD placement)
+    hud->rect[0] = (target_w > box_w + margin * 2.0f) ? (target_w - box_w - margin) : margin;
     hud->rect[1] = margin;
     hud->rect[2] = box_w;
     hud->rect[3] = box_h;
@@ -1767,12 +1886,30 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     hud->inv_target[2] = sc;
     hud->inv_target[3] = 0.0f;
 
-    if (disp_fps < 0.0 || disp_fps >= 28.0) {
-        hud->color[0] = 0.35f; hud->color[1] = 0.96f; hud->color[2] = 0.55f; hud->color[3] = 1.0f;
-    } else if (disp_fps >= 20.0) {
-        hud->color[0] = 1.00f; hud->color[1] = 0.82f; hud->color[2] = 0.25f; hud->color[3] = 1.0f;
+    // Apple system status colors
+    if (dfps < 0.0 || dfps >= 28.0) {
+        hud->fps_color[0] = 0.19f; hud->fps_color[1] = 0.82f; hud->fps_color[2] = 0.35f; hud->fps_color[3] = 1.0f; // Apple Green
+    } else if (dfps >= 18.0) {
+        hud->fps_color[0] = 1.00f; hud->fps_color[1] = 0.84f; hud->fps_color[2] = 0.04f; hud->fps_color[3] = 1.0f; // Apple Yellow
     } else {
-        hud->color[0] = 1.00f; hud->color[1] = 0.38f; hud->color[2] = 0.35f; hud->color[3] = 1.0f;
+        hud->fps_color[0] = 1.00f; hud->fps_color[1] = 0.27f; hud->fps_color[2] = 0.23f; hud->fps_color[3] = 1.0f; // Apple Red
+    }
+
+    if (!fg_on) {
+        hud->fg_color[0] = 0.56f; hud->fg_color[1] = 0.60f; hud->fg_color[2] = 0.66f; hud->fg_color[3] = 1.0f;
+    } else if (did_fg || is_fg_2nd) {
+        hud->fg_color[0] = 0.20f; hud->fg_color[1] = 0.84f; hud->fg_color[2] = 1.00f; hud->fg_color[3] = 1.0f; // Apple Cyan
+    } else {
+        hud->fg_color[0] = 1.00f; hud->fg_color[1] = 0.84f; hud->fg_color[2] = 0.04f; hud->fg_color[3] = 1.0f; // Apple Amber
+    }
+
+    double vram_ratio = (mtl_max > 0.1 && mtl_g >= 0.0) ? (mtl_g / mtl_max) : 0.0;
+    if (vram_ratio >= 0.94) {
+        hud->vram_color[0] = 1.00f; hud->vram_color[1] = 0.27f; hud->vram_color[2] = 0.23f; hud->vram_color[3] = 1.0f;
+    } else if (vram_ratio >= 0.84) {
+        hud->vram_color[0] = 1.00f; hud->vram_color[1] = 0.84f; hud->vram_color[2] = 0.04f; hud->vram_color[3] = 1.0f;
+    } else {
+        hud->vram_color[0] = 0.39f; hud->vram_color[1] = 0.82f; hud->vram_color[2] = 1.00f; hud->vram_color[3] = 1.0f; // Apple Blue/Teal
     }
 }
 
@@ -1812,7 +1949,10 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 // drawable. Every `refit` frames the drawable size follows the window.
 // Headless (`VICTORY_HEADLESS=1`) draws into a texture of the layer's size
 // instead of a drawable: nothing on the screen, and no display to wait for.
-struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
+struct present_args {
+    u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns;
+    u64 hud_gpu_us, hud_enc_us, hud_sync_us, hud_up_us, hud_reap_us, hud_pres_us;
+};
 static NTSTATUS present(void *p)
 {
     static _Thread_local int present_qos_set = 0;
@@ -1821,6 +1961,7 @@ static NTSTATUS present(void *p)
         present_qos_set = 1;
     }
     struct present_args *a = p;
+    hud_update_timings(a->hud_gpu_us, a->hud_enc_us, a->hud_sync_us, a->hud_up_us, a->hud_reap_us, a->hud_pres_us);
     @autoreleasepool {
         if (!layer) return 0;
         u64 start = now_ns();
@@ -1976,7 +2117,7 @@ static NTSTATUS present(void *p)
         }
         if (fps_overlay_enabled() && fps_hud_pipeline) {
             struct fps_hud_uniform hud;
-            fill_fps_hud(&hud, (float)target.width, (float)target.height);
+            fill_fps_hud(&hud, (float)target.width, (float)target.height, 0, 0);
             [encoder setRenderPipelineState:fps_hud_pipeline];
             [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
             [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];

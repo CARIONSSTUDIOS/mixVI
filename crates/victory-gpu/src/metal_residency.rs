@@ -194,6 +194,31 @@ pub(crate) const SPAN_SLACK: u64 = 8;
 /// the title goes to swap.
 pub(crate) const HEADROOM: u64 = 512 << 20;
 
+/// The Mac's memory at or below which the budget keeps room for what is not
+/// the GPU's: a 16 GB Mac's working set is about 11.8 GiB, which leaves 4.2 GiB
+/// of the machine for macOS, Wine and Rosetta, so the working set less
+/// [`HEADROOM`] holds the GPU above the point where macOS swaps (about 10 GiB
+/// allocated) before a sweep starts to trim.
+const TIGHT_MAC: u64 = 16 << 30;
+/// What a Mac at or below [`TIGHT_MAC`] keeps for the system, Wine and Rosetta:
+/// 6.5 GiB, so the device is held to 9.5 GiB and `device_mib` stays under the
+/// swap cliff (issue #94).
+const TIGHT_MAC_OS_RESERVE: u64 = 6_656 << 20;
+
+/// The device's budget where `VICTORY_METAL_WRAP_BUDGET_MB` says nothing: the
+/// working set less [`HEADROOM`], and at most the physical memory less
+/// [`TIGHT_MAC_OS_RESERVE`] on a Mac at or below [`TIGHT_MAC`]. Pure, so the
+/// sizes have tests; a Mac above that class, this one included, keeps the
+/// working set less the headroom.
+fn default_budget(physical: u64, working_set: u64) -> u64 {
+    let working_set_budget = working_set.saturating_sub(HEADROOM);
+    if physical != 0 && physical <= TIGHT_MAC {
+        working_set_budget.min(physical.saturating_sub(TIGHT_MAC_OS_RESERVE))
+    } else {
+        working_set_budget
+    }
+}
+
 /// The budget's margin at which a sweep must run its maintenance: the device
 /// is then three quarters of a GiB from the budget, which the title's next
 /// minutes of commits would spend.
@@ -347,10 +372,11 @@ pub(crate) fn announce(physical: u64, working_set: u64) {
             // not ours to take: the budget is answered on the device's own
             // count of what it has allocated (`Residency::allocated`), so the
             // heaps, the texture copies and what is outside the set all count
-            // against it and the wraps yield to them.
+            // against it and the wraps yield to them. A Mac with 16 GB keeps
+            // room for the system besides (`default_budget`).
             None => {
                 if small {
-                    working_set.saturating_sub(HEADROOM)
+                    default_budget(physical, working_set)
                 } else {
                     0
                 }
@@ -379,6 +405,7 @@ pub(crate) fn announce(physical: u64, working_set: u64) {
         Some(Settings { budget, idle, max_allocs }).filter(|s| s.budget != 0 || s.idle != 0 || s.max_allocs != 0)
     });
     let physical_mib = physical >> 20;
+    let tight_mac = physical != 0 && physical <= TIGHT_MAC;
     match *settings {
         Some(Settings { budget, idle, max_allocs }) => tracing::info!(
             small,
@@ -386,6 +413,8 @@ pub(crate) fn announce(physical: u64, working_set: u64) {
             working_set_mib = working_set >> 20,
             budget_mib = budget >> 20,
             headroom_mib = HEADROOM >> 20,
+            tight_mac,
+            os_reserve_mib = tight_mac.then_some(TIGHT_MAC_OS_RESERVE >> 20),
             idle_frames = idle,
             max_allocs,
             "metal residency: the device's allocated bytes are held to the working set less a headroom, and wraps and \
@@ -1045,9 +1074,21 @@ mod tests {
         assert!(!small(64 << 30));
         assert!(!small(0), "unknown memory keeps every allocation resident, as before");
         // The working set less the headroom left to the rest of the device,
-        // which on this Mac is 13.3 GiB.
+        // which on an 18 GB Mac is 13.3 GiB.
         let working_set = 13_320_007_324_u64;
         assert_eq!((working_set.saturating_sub(HEADROOM)) >> 20, 12_190);
+        assert_eq!(default_budget(18 << 30, working_set) >> 20, 12_190);
+        // On a 16 GB Mac the working set is about 11.8 GiB, and the budget the
+        // working set less the headroom gives (11,612 MiB) is past the point
+        // where macOS swaps with Wine and Rosetta in the machine: 6.5 GiB is
+        // kept for them, so the device is held to 9.5 GiB.
+        assert_eq!((12_124_u64 << 20).saturating_sub(HEADROOM) >> 20, 11_612, "what the rule gave before");
+        assert_eq!(default_budget(16 << 30, 12_124 << 20) >> 20, 9_728);
+        // This Mac (24 GB, 17.8 GiB of working set) is above the tight class and
+        // keeps the budget its measured run read: 17,674 MiB.
+        assert_eq!(default_budget(24 << 30, 18_186 << 20) >> 20, 17_674);
+        // A Mac whose memory the bridge did not report keeps the plain rule.
+        assert_eq!(default_budget(0, 12_124 << 20) >> 20, 11_612);
         assert_eq!(HEADROOM, 512 << 20);
     }
 }

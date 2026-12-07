@@ -108,12 +108,11 @@ It runs control, trial, control, trial ... and prints each arm's median together
 Run the same scripted route twice with `VICTORY_INPUT_SCRIPT` and `--shots-at`, then put the two shot folders side by side:
 
 ```sh
-VICTORY_INPUT_SCRIPT=~/MIXVI-runs/record/explore.txt \
-  tools/macos/bench/run.sh --seconds 600 --shots-at 60,120,300,600 --label ab-a \
+VICTORY_INPUT_SCRIPT=<route script> \
+  tools/macos/bench/run.sh --seconds 600 --shots-at 60,120,300,600 --label ab-a --out runs/ab-a \
   -- ~/Development/gta6-game/game_scarlett_master.exe --console series-s
-# ... the same for arm B into ~/MIXVI-runs/ab-b ...
-python3 tools/macos/bench/abdiff.py ~/MIXVI-runs/ab-a/shots ~/MIXVI-runs/ab-b/shots \
-  --out ~/MIXVI-runs/ab-a-vs-b
+# ... the same for arm B with --label ab-b --out runs/ab-b ...
+python3 tools/macos/bench/abdiff.py runs/ab-a/shots runs/ab-b/shots --out runs/ab-a-vs-b
 ```
 
 `abdiff.py` pairs the shots by game second when both folders have them, and otherwise by the nearest frame number, which is what today's `shot-` folders allow. Per pair it writes `<pair>-side.png` (A left, B right) and `<pair>-diff.png` (the difference, multiplied by `--gain`, 4 by default), and `report.md` lists every pair largest change first with the mean absolute difference of the luma, PSNR and SSIM, so the biggest changes are read first. `--pair wall` pairs equal wall seconds instead, which shows what the clock costs: the same two runs at the same wall second were 214 frames apart by 500 s. Check the tool with `tools/macos/bench/tests/test-abdiff.sh`, which makes known colours and asserts the scores; it needs `ffmpeg` and `ffprobe`.

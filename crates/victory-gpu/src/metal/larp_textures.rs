@@ -291,12 +291,17 @@ pub(crate) fn burst_fix() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_LARP_BURST_FIX"))
 }
 
-/// Drains run since the last report, the most changes one of them took and
-/// the longest one's time: a burst is read off these as a backlog (`waiting`)
-/// that a bounded drain works off over several frames.
-static DRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DRAIN_MAX_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static DRAIN_MAX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The window's drains, and its longest one's time, changes, texels and
+/// split ([`crate::larp_drain::Worst`]): a burst is read off these as a
+/// backlog (`waiting`) that a bounded drain works off over several frames, and
+/// a long drain says which part of it was long.
+static WORST: Mutex<crate::larp_drain::Worst> = Mutex::new(crate::larp_drain::Worst {
+    drains: 0,
+    ns: 0,
+    jobs: 0,
+    bytes: 0,
+    parts: crate::larp_drain::Parts { take: 0, make: 0, upload: 0, copy: 0 },
+});
 
 static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Textures made for a handle that already had one: a change grew it because
@@ -410,6 +415,9 @@ pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
     // The most changes this drain takes: all of them unless the burst fix is on.
     let most = if burst_fix() { crate::larp_mips::BURST_CHANGES } else { usize::MAX };
     let started = std::time::Instant::now();
+    // The take's own time, read by the fill's last step: it runs inside
+    // `larp_fill::fill`, under the handle state, so the closure keeps it.
+    let take_us = std::cell::Cell::new(0u64);
     // The handle state is held to take the changes and to record what the fill
     // made, never across the fill: a staging chunk Metal cannot pool is a
     // `VirtualAlloc` + `memory::wrap`, which takes the memory table's build
@@ -421,10 +429,16 @@ pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
     let made = crate::larp_fill::fill(
         &STATE,
         || crate::stall_watch::hold(crate::stall_watch::Lock::LarpState),
-        |s| take(s.get_or_insert_with(State::default), most),
+        |s| {
+            let at = std::time::Instant::now();
+            let taken = take(s.get_or_insert_with(State::default), most);
+            take_us.set(at.elapsed().as_micros() as u64);
+            taken
+        },
         |taken| fill(taken, in_place, cap, stream),
-        |s, taken, made| install(s.get_or_insert_with(State::default), taken, made, started),
+        |s, taken, made| install(s.get_or_insert_with(State::default), taken, made, started, take_us.get()),
         |made| {
+            count(made);
             if let Some(numbers) = made.numbers.take() {
                 report(numbers);
             }
@@ -477,6 +491,12 @@ struct Made {
     /// Changes the byte bound left for the next refresh.
     left: Vec<(u64, u32)>,
     handled: u64,
+    /// The texels the fill detiled and staged, and where its time went.
+    detiled: u64,
+    parts: crate::larp_drain::Parts,
+    /// The drain's own time, read at the end of [`install`]: the number
+    /// `drain_max_ms` is, so the parts are read against the same drain.
+    elapsed: std::time::Duration,
     /// The 5 s line's numbers, when it is due: read under the handle state,
     /// printed after it is released (the line asks the pager, which takes the
     /// memory table's build lock while it holds its own state).
@@ -527,6 +547,7 @@ fn take(s: &mut State, most: usize) -> Vec<Change> {
 fn fill(taken: &mut [Change], in_place: bool, cap: u64, stream: &mut super::Stream) -> Made {
     let mut made = Made::default();
     let mut bytes = 0u64;
+    let making = std::time::Instant::now();
     for c in taken.iter_mut() {
         if bytes >= DRAIN_BYTES {
             made.left.push((c.handle, c.first));
@@ -602,6 +623,8 @@ fn fill(taken: &mut [Change], in_place: bool, cap: u64, stream: &mut super::Stre
         c.into = Some(Fit::Made(Box::new(t)));
     }
     // One staging batch for every texture of this drain.
+    made.parts.make = making.elapsed().as_micros() as u64;
+    let uploading = std::time::Instant::now();
     let items: Vec<ExternalUpload<'_>> = taken
         .iter()
         .filter(|c| c.levels.1 > c.levels.0)
@@ -619,9 +642,12 @@ fn fill(taken: &mut [Change], in_place: bool, cap: u64, stream: &mut super::Stre
             })
         })
         .collect();
-    let (st, _done) = upload_externals(&items, stream);
+    let (st, _done, detiled) = upload_externals(&items, stream);
     drop(items);
     made.staging.extend(st);
+    made.detiled = detiled;
+    made.parts.upload = uploading.elapsed().as_micros() as u64;
+    let copying = std::time::Instant::now();
     for c in taken.iter_mut() {
         match c.into.as_mut() {
             Some(Fit::Kept(t)) => {
@@ -639,12 +665,14 @@ fn fill(taken: &mut [Change], in_place: bool, cap: u64, stream: &mut super::Stre
             None => {}
         }
     }
+    made.parts.copy = copying.elapsed().as_micros() as u64;
     made
 }
 
 /// Records what the fill made in the handles it made it for, under the handle
 /// state again ([`crate::larp_fill::fill`]'s last step).
-fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std::time::Instant) {
+fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std::time::Instant, take_us: u64) {
+    made.parts.take = take_us;
     for c in taken.drain(..) {
         if let Some(Fit::Made(t)) = c.into
             && let Some(old) = s.handles.get_mut(&c.handle).and_then(|h| h.shown.replace(Arc::new(*t)))
@@ -672,13 +700,19 @@ fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std
     let mut ready = std::mem::take(&mut made.left);
     ready.append(&mut s.ready);
     s.ready = ready;
-    // The drain's own line, taken before `report` so that the drain that prints
-    // is the one the window's largest is read against. Its numbers are read
-    // here, under the state, and printed after it is released.
-    DRAINS.fetch_add(1, Ordering::Relaxed);
-    DRAIN_MAX_JOBS.fetch_max(made.handled, Ordering::Relaxed);
-    DRAIN_MAX_NS.fetch_max(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    // The drain's own time, and the line's numbers when it is due: taken here,
+    // under the state, and counted and printed after it is released (`count`,
+    // `report`).
+    made.elapsed = started.elapsed();
     made.numbers = numbers(s);
+}
+
+/// The drain that just ran into the window's counters, before the line that
+/// may follow it: the longest one keeps its split and its texels beside its
+/// time, so the line's `drain_max_ms` says what that time went on.
+fn count(made: &Made) {
+    let mut worst = WORST.lock().unwrap_or_else(|e| e.into_inner());
+    worst.note(made.elapsed.as_nanos() as u64, made.handled, made.detiled, made.parts);
 }
 
 /// What the port's 5 s line says of the handle state, read under it: the line
@@ -736,13 +770,18 @@ fn report(n: Numbers) {
     // here.
     crate::larp_pager::line(frames);
     crate::larp_pager::sweep();
+    // The window's drains, and its longest one with them: this line is the
+    // drain that prints it, counted by `count` before `report` was called.
+    let worst = WORST.lock().unwrap_or_else(|e| e.into_inner()).take();
     tracing::info!(
         handles,
         loaded,
         waiting,
-        drains = DRAINS.swap(0, Ordering::Relaxed),
-        drain_max_jobs = DRAIN_MAX_JOBS.swap(0, Ordering::Relaxed),
-        drain_max_ms = format_args!("{:.2}", DRAIN_MAX_NS.swap(0, Ordering::Relaxed) as f64 / 1e6),
+        drains = worst.drains,
+        drain_max_jobs = worst.jobs,
+        drain_max_ms = format_args!("{:.2}", worst.max_ms()),
+        drain_max_mib = format_args!("{:.2}", worst.max_mib()),
+        drain_parts_ms = worst.parts.ms(),
         burst_fix = u8::from(burst_fix()),
         read_buffers,
         reads_opened = crate::larp_mips::take_reads_opened(),
@@ -1031,7 +1070,7 @@ mod burst {
         }
         assert_eq!(with(|s| s.ready.len()), 0, "the rest of the burst drains");
         assert!(
-            DRAIN_MAX_JOBS.load(Ordering::Relaxed) <= crate::larp_mips::BURST_CHANGES as u64,
+            WORST.lock().unwrap_or_else(|e| e.into_inner()).jobs <= crate::larp_mips::BURST_CHANGES as u64,
             "no drain went past the bound"
         );
     }

@@ -4012,22 +4012,34 @@ pub(crate) struct ExternalUpload<'a> {
 /// mac: uploads every level of each texture, detiled, through one staging
 /// batch (a batch per texture took a chunk per texture: a burst of thousands
 /// of small loaded textures asked for tens of GB of staging). Returns the
-/// staging to keep until the GPU has copied from it and, per texture,
-/// whether all its levels went.
-pub(crate) fn upload_externals(items: &[ExternalUpload<'_>], stream: &mut super::Stream) -> (Option<Staging>, Vec<bool>) {
+/// staging to keep until the GPU has copied from it, per texture whether all
+/// its levels went, and the bytes it detiled --- the texels staged, which is
+/// what this call's time is spent on, for larp's drain line
+/// (`larp_textures::drain`).
+pub(crate) fn upload_externals(items: &[ExternalUpload<'_>], stream: &mut super::Stream) -> (Option<Staging>, Vec<bool>, u64) {
     let mut batch = StagingBatch::default();
-    let done = items.iter().map(|item| upload_one(item, &mut batch, stream)).collect();
-    (batch.finish(), done)
+    let mut detiled = 0u64;
+    let done = items
+        .iter()
+        .map(|item| {
+            let (done, bytes) = upload_one(item, &mut batch, stream);
+            detiled += bytes;
+            done
+        })
+        .collect();
+    (batch.finish(), done, detiled)
 }
 
-fn upload_one(item: &ExternalUpload<'_>, batch: &mut StagingBatch, stream: &mut super::Stream) -> bool {
+/// Uploads one texture's levels; whether they all went, and the bytes detiled.
+fn upload_one(item: &ExternalUpload<'_>, batch: &mut StagingBatch, stream: &mut super::Stream) -> (bool, u64) {
+    let mut detiled = 0u64;
     let (t, layout) = (item.texture, item.layout);
     let element = u64::from(layout.desc.element_bytes);
     let level = |n: u32, k: u32| (n >> k).max(1);
     for slice in 0..item.slices {
         for mip in item.levels.0..item.levels.1.min(t.mips) {
             let lmip = t.first_mip + mip;
-            let Some(info) = layout.mips.get(lmip as usize) else { return false };
+            let Some(info) = layout.mips.get(lmip as usize) else { return (false, detiled) };
             let row = u64::from(info.width) * element;
             let image = row * u64::from(info.height);
             let depth = layout.subresource_depth(lmip);
@@ -4035,14 +4047,15 @@ fn upload_one(item: &ExternalUpload<'_>, batch: &mut StagingBatch, stream: &mut 
             if sub_bytes == 0 {
                 continue;
             }
-            let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else { return false };
+            let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else { return (false, detiled) };
             // SAFETY: `batch.alloc(sub_bytes)` returned a unique slice of at least `sub_bytes`.
             let linear = unsafe { std::slice::from_raw_parts_mut(ptr, sub_bytes) };
             if let Err(e) = layout.detile(item.tiled, lmip, slice, linear, row as usize, image as usize) {
                 batch.rewind(saved);
                 tracing::debug!(?e, mip = lmip, slice, "larp mips: a level not detiled");
-                return false;
+                return (false, detiled);
             }
+            detiled += sub_bytes as u64;
             stream.upload(
                 handle,
                 offset,
@@ -4056,7 +4069,7 @@ fn upload_one(item: &ExternalUpload<'_>, batch: &mut StagingBatch, stream: &mut 
             );
         }
     }
-    true
+    (true, detiled)
 }
 
 /// mac: copies, on the GPU, title levels `[from, mips)` of every slice from

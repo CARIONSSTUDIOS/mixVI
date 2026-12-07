@@ -1304,6 +1304,14 @@ impl Recording {
         // mac (`VICTORY_VISHAIR_CLEAR`, `VICTORY_VISHAIR_PROBE`): whether this
         // stage is the hair's visibility pass, whose output slot is `u10`.
         let vis = crate::vishair::counting() && crate::vishair::is_vis(&shader.hash);
+        // mac (`VICTORY_RAY_PROBE`): whether this stage is the screen probes'
+        // ray activation's, whose reads the window line prints
+        // (`crate::ray_probe`): once a stage, and nothing at all with the
+        // switch off.
+        let ray = compute && crate::ray_probe::on() && crate::ray_probe::watched(&named.hash);
+        if ray {
+            crate::ray_probe::note_dispatch();
+        }
         let mut dump_reads: Vec<crate::standin_by_program::DumpRead> = Vec::new();
         // mac: the descriptors this stage reads, as the title's converter
         // listed them (`crate::standin_by_program::read_of`): only a slot one
@@ -1343,6 +1351,13 @@ impl Recording {
                 let at = handle + u64::from(word) * 4;
                 if at >= start && at < end {
                     let index = ((at - start) / step) as u32;
+                    // mac (`VICTORY_RAY_PROBE`): what the screen probes' ray
+                    // activation reads, and what the port put in the slot for
+                    // it: its own window line names the input that comes to
+                    // the pass as another picture (`crate::ray_probe`).
+                    if ray {
+                        crate::ray_probe::note(ray_input(u, at, index, twin));
+                    }
                     // mac: one read of this stage of this draw, for a program
                     // the dump names: whether the slot stands in is what says
                     // whether the program's own input is missing.
@@ -4554,6 +4569,71 @@ fn strand_bytes(at: u64) -> Option<(*const u8, u64)> {
         }
         _ => None,
     }
+}
+
+/// mac (`VICTORY_RAY_PROBE`): one descriptor of the screen probes' ray
+/// activation's reads, with what the port bound for it — the Metal texture
+/// behind the slot, the alias doors that let it be another resource's picture,
+/// and, for a buffer the pass writes, whether its words are NaN or Inf.
+fn ray_input(
+    u: &victory_shader::UsedResource,
+    at: u64,
+    index: u32,
+    twin: &crate::descriptor::metal::MetalHeap,
+) -> crate::ray_probe::Input {
+    let texture = twin.tex_at(index);
+    let (twins, span) = texture
+        .as_ref()
+        .map_or((0, false), |t| crate::metal::texture::twins_at(t.memory));
+    let out = (u.kind == victory_shader::native::ResourceType::Uav)
+        .then(|| buffer_words(at))
+        .flatten()
+        .map(|(bytes, len)| {
+            // SAFETY: a title buffer is wrapped in place and readable at
+            // encode time, as the stand-in dump and the hair probe read them.
+            unsafe { crate::ray_probe::scan_bytes(bytes.cast_const(), len) }
+        });
+    crate::ray_probe::Input {
+        register: format!(
+            "{}{}",
+            crate::standin_by_program::register_space(u.kind),
+            u.lower_bound
+        ),
+        kind: crate::standin_by_program::view_kind(u.kind),
+        slot: u.slot,
+        word: u.table_offset_dwords,
+        index,
+        width: texture.as_ref().map_or(0, |t| t.width),
+        height: texture.as_ref().map_or(0, |t| t.height),
+        mips: texture.as_ref().map_or(0, |t| t.mips),
+        first_mip: texture.as_ref().map_or(0, |t| t.first_mip),
+        console_format: texture.as_ref().map_or(0, |t| t.console_format),
+        metal_format: texture.as_ref().map_or(0, |t| t.format),
+        memory: texture.as_ref().map_or(0, |t| t.memory as u64),
+        twins,
+        span,
+        placed: crate::descriptor::view(at)
+            .is_some_and(|v| matches!(&*v, crate::descriptor::View::Placed(..))),
+        target: texture.as_ref().is_some_and(|t| t.target),
+        depth: twin.depth_at(index).is_some(),
+        stand_in: twin.stands_in(index),
+        by_design: twin.buffer_by_design(index),
+        kept_stale: twin.kept_stale(index),
+        out,
+    }
+}
+
+/// The host memory and size of a buffer view at `at`, for a scan of what a
+/// dispatch left in it (`VICTORY_RAY_PROBE`): none for a texture, for a view
+/// of memory without a resource object, and for anything else.
+fn buffer_words(at: u64) -> Option<(*mut u8, u64)> {
+    let resource = match &*crate::descriptor::view(at)? {
+        crate::descriptor::View::Shader(resource, _) => *resource,
+        crate::descriptor::View::Unordered(resource, _, _) => *resource,
+        _ => return None,
+    };
+    let (bytes, len) = crate::resource::buffer_bytes(resource as This)?;
+    (!bytes.is_null() && len > 0).then_some((bytes, len))
 }
 
 /// What a read's record names and the size of its copy, for the dump

@@ -381,7 +381,7 @@ impl DumpRead {
 
 /// The register a read of `kind` is in: `t` for a shader resource, `u` for an
 /// unordered one, `b` for a constant buffer.
-fn register_space(kind: ResourceType) -> char {
+pub(crate) fn register_space(kind: ResourceType) -> char {
     match kind {
         ResourceType::Srv => 't',
         ResourceType::Uav => 'u',
@@ -391,7 +391,7 @@ fn register_space(kind: ResourceType) -> char {
 }
 
 /// The view's kind, as the dump names it.
-fn view_kind(kind: ResourceType) -> &'static str {
+pub(crate) fn view_kind(kind: ResourceType) -> &'static str {
     match kind {
         ResourceType::Srv => "Srv",
         ResourceType::Uav => "Uav",

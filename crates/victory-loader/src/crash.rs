@@ -1227,9 +1227,9 @@ fn memory_at(address: usize) -> String {
 }
 
 /// Whether the page at `address` is committed and readable (so a read of it
-/// will not fault inside this handler).
-#[cfg(feature = "diagnostics")]
-fn page_readable(address: usize) -> bool {
+/// will not fault: inside this handler, and in the prompts probe, which reads
+/// the title's strings with it).
+pub(crate) fn page_readable(address: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
@@ -1245,8 +1245,7 @@ fn page_readable(address: usize) -> bool {
 
 /// Reads up to `len` bytes from `address`, stopping at the first page that is
 /// not committed and readable, so a wild or partly-mapped pointer is safe.
-#[cfg(feature = "diagnostics")]
-fn read_guarded(address: usize, len: usize) -> Vec<u8> {
+pub(crate) fn read_guarded(address: usize, len: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let mut at = address;
     while out.len() < len {

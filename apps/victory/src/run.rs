@@ -285,6 +285,22 @@ pub fn run(
             Err(why) => println!("lookup guard   not applied: {why}"),
         }
     }
+    // macOS port: a probe that logs every Scaleform movie the title's UI
+    // store hands over, and dumps it (victory_loader::prompts_probe); off
+    // unless its switch names a folder outside this source tree.
+    if let Some(folder) =
+        victory_loader::prompts_probe::asked(std::env::var(victory_loader::prompts_probe::SWITCH).ok())
+    {
+        println!(
+            "prompts probe  {}",
+            victory_loader::prompts_probe::at_start(
+                image.base() as u64,
+                &image.info().sections,
+                &hash,
+                &folder,
+            )
+        );
+    }
     // macOS port: the title's time budget for placing map pieces, made
     // larger (victory_loader::map_budget); off unless asked for.
     if let Some(k) = victory_loader::map_budget::wanted(std::env::var(victory_loader::map_budget::SWITCH).ok().as_deref())

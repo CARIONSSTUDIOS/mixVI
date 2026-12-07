@@ -29,6 +29,7 @@ pub mod map_evict;
 pub mod masked;
 pub mod pool_watch;
 pub mod probe_guard;
+pub mod prompts_probe;
 pub mod srl_slice;
 pub mod time_step;
 pub mod wide;

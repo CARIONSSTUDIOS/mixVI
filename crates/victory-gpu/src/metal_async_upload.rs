@@ -1,6 +1,6 @@
 //! mac: where a frame's dirty textures are detiled, and which thread pays for
-//! it (`VICTORY_METAL_ASYNC_UPLOAD=1` and `VICTORY_DETILE_EARLY=1`, both off by
-//! default).
+//! it (`VICTORY_METAL_ASYNC_UPLOAD`, and `VICTORY_DETILE_EARLY`, whose default
+//! is the detile thread).
 //!
 //! `execute()` runs `upload_viewed()` before it submits any of a frame's
 //! segments ([`crate::metal::queue`]), and that call detiles every dirty
@@ -30,24 +30,42 @@
 //! `memory::BUILDING` as the batches' does -- so a deferred unmap still waits
 //! for the copy to have run.
 //!
-//! **`VICTORY_DETILE_EARLY=1`.** The order above is the whole reason a batch
-//! waits for the detile: Metal runs buffers in commit order, so a batch
-//! committed after the copies' buffer cannot execute before them, and nothing
-//! else about a batch is owed the detile's result -- a segment is encoded from
-//! words `pump` already cut, and no draw resolves a texture until the GPU runs
-//! it. What the CPU wait does buy is that the copies' buffer is committed only
-//! once its staging bytes exist. This switch keeps the FIFO place and moves
-//! that wait off the frame: the detile is made on a thread of its own
-//! (`crate::metal::queue`'s detile thread), started the moment the `Refresh`
-//! job is enqueued, so it runs while the submit worker is still committing
-//! what it has -- the frame before's tail, which is where the GPU goes idle --
-//! and the worker's `Refresh` job only commits copies that are already made.
-//! The wait that is left, the field `detile_wait_ms` on the 5 s line, is what
-//! the worker spent on them.
+//! **`VICTORY_DETILE_EARLY` (the detile thread, on by default).** The order
+//! above is the whole reason a batch waits for the detile: Metal runs buffers
+//! in commit order, so a batch committed after the copies' buffer cannot
+//! execute before them, and nothing else about a batch is owed the detile's
+//! result -- a segment is encoded from words `pump` already cut, and no draw
+//! resolves a texture until the GPU runs it. What the CPU wait does buy is that
+//! the copies' buffer is committed only once its staging bytes exist. This
+//! keeps the FIFO place and moves that wait off the frame: the detile is made
+//! on a thread of its own (`crate::metal::queue`'s detile thread), started the
+//! moment the `Refresh` job is enqueued, so it runs while the submit worker is
+//! still committing what it has -- the frame before's tail, which is where the
+//! GPU goes idle -- and the worker's `Refresh` job only commits copies that are
+//! already made. The wait that is left, the field `detile_wait_ms` on the 5 s
+//! line, is what the worker spent on them.
+//!
+//! **Why it is the default.** `w:detile` on the site line is the worker's
+//! whole `Refresh` job -- 3.2 ms a frame in `c8-a`, 12.4 ms in its slowest
+//! window -- and the detiling of bytes is 0.12 ms of it: with
+//! `VICTORY_TEXCACHE_STATS=1` the same replay detiles 0.08 MiB a frame
+//! (`cache-a`: 1,071 MiB over 13,449 frames, 1,577 ms of CPU, 1.47 ms a MiB).
+//! Nothing is detiled twice for nothing either: `up_cnt=[0, 1.4, 0]` a frame,
+//! no untracked poll ever finding a change, because the write watch and the
+//! per-page hashes already skip what the title did not rewrite. The rest of
+//! the job is the walk over the viewed textures, the page checks taken for
+//! them and larp's fill of its handles (110-440 drains a 5 s window, 1.5 ms
+//! each, 45.96 ms at worst in `c8-a`) -- CPU work that has to happen before
+//! the frame's draws, and must not happen between the frame's batches on the
+//! one thread that commits them. `VICTORY_DETILE_EARLY=0` puts it back on that
+//! thread, which is what the switch meant before this became the default; with
+//! `VICTORY_METAL_ASYNC_UPLOAD=0` as well the detile is the render thread's
+//! again.
 //!
 //! The rules are plain std, so their tests run everywhere.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use std::ffi::OsStr;
 use std::sync::OnceLock;
 
 const ASYNC_UPLOAD: &str = "VICTORY_METAL_ASYNC_UPLOAD";
@@ -109,12 +127,13 @@ pub(crate) fn route(full: bool, pending: bool, mode: Mode) -> Route {
 pub(crate) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = mode_of(crate::switch::on(EARLY), crate::switch::on(ASYNC_UPLOAD));
+        let async_upload = crate::switch::on(ASYNC_UPLOAD);
+        let mode = mode_of(early_on(std::env::var_os(EARLY).as_deref(), async_upload), async_upload);
         match mode {
             Mode::Early => tracing::info!(
-                "{EARLY}=1: the frame's dirty textures are detiled on a thread of their own, started where the \\
+                "{EARLY}: the frame's dirty textures are detiled on a thread of their own, started where the \\
                  Refresh job is enqueued and committed by the submit worker in queue order before the frame's \\
-                 batches, instead of by the worker between its own commits"
+                 batches, instead of by the worker between its own commits (=0 puts them back on the worker)"
             ),
             Mode::Worker => tracing::info!(
                 "{ASYNC_UPLOAD}=1: the frame's dirty textures are detiled and committed as uploads on the submit \\
@@ -124,6 +143,24 @@ pub(crate) fn mode() -> Mode {
         }
         mode
     })
+}
+
+/// Whether the frame's detile leaves the submit worker (`EARLY`), given the
+/// switch's value and whether the async route is on at all.
+///
+/// Unset is the default and it leaves the worker: what that job spends its
+/// 3.2 ms a frame on is not the detiling of bytes (0.08 MiB a frame, 0.12 ms
+/// of it) but the walk over the viewed textures, the page checks taken for
+/// them and larp's fill of its handles, and none of that may sit between the
+/// frame's batches on the one thread that commits them. `0` puts it back on
+/// that thread, as it was before this became the default. Without the async
+/// route the detile never reaches the worker to be placed anywhere else, so
+/// there is nothing to move and the render thread keeps it.
+fn early_on(early: Option<&OsStr>, async_upload: bool) -> bool {
+    match early {
+        Some(value) => value != "0",
+        None => async_upload,
+    }
 }
 
 /// [`mode`] of the two switches already read. The early one wins when both are
@@ -166,7 +203,32 @@ pub(crate) fn front(made: Option<u64>, frame: u64) -> Front {
 
 #[cfg(test)]
 mod tests {
-    use super::{Front, Mode, Route, front, mode_of, route};
+    use super::{Front, Mode, Route, early_on, front, mode_of, route};
+    use std::ffi::OsStr;
+
+    /// The route the launcher runs (`VICTORY_METAL_ASYNC_UPLOAD=1`) puts the
+    /// frame's detile on the detile thread without being told to, and `0` is
+    /// the worker it was on before that became the default.
+    #[test]
+    fn the_detile_leaves_the_submit_worker_unless_it_is_told_not_to() {
+        // Unset, with the async route on: the detile thread.
+        assert!(early_on(None, true));
+        assert_eq!(mode_of(early_on(None, true), true), Mode::Early);
+        // Unset, without it: the render thread has the detile already, so there
+        // is nothing for the worker to place.
+        assert!(!early_on(None, false));
+        assert_eq!(mode_of(early_on(None, false), false), Mode::Inline);
+        // `0`: the submit worker again, as before this was the default.
+        assert!(!early_on(Some(OsStr::new("0")), true));
+        assert_eq!(mode_of(early_on(Some(OsStr::new("0")), true), true), Mode::Worker);
+        // `0` on both: the render thread.
+        assert_eq!(mode_of(early_on(Some(OsStr::new("0")), false), false), Mode::Inline);
+        // Any other value keeps the meaning the switch always had: on.
+        for value in ["", "1", "true", "yes", "2"] {
+            assert!(early_on(Some(OsStr::new(value)), true), "{value:?}");
+            assert_eq!(mode_of(early_on(Some(OsStr::new(value)), true), true), Mode::Early, "{value:?}");
+        }
+    }
 
     #[test]
     fn the_full_refresh_leaves_the_render_thread_only_under_a_switch() {

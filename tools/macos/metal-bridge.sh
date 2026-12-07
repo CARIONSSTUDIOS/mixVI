@@ -3881,6 +3881,15 @@ static NTSTATUS submit(void *p)
             const char *v = getenv("VICTORY_METAL_SERIAL_COMPUTE");
             serial_compute = (v && strcmp(v, "1") == 0);
         }
+        // Keep the compute encoder open across a clamp batch instead of ending and
+        // restarting it (`VICTORY_METAL_CLAMP_NO_RESTART=1`), which removes ~103 of
+        // a frame's ~200 compute encoders: one buffer barrier orders the indirect
+        // command processor's fetch of the clamped args (see the clamp batch below).
+        static int clamp_no_restart = -1;
+        if (clamp_no_restart < 0) {
+            const char *v = getenv("VICTORY_METAL_CLAMP_NO_RESTART");
+            clamp_no_restart = (v && strcmp(v, "1") == 0);
+        }
         static id<MTLDepthStencilState> default_depth = nil;
         if (!default_depth) {
             MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
@@ -4102,12 +4111,22 @@ static NTSTATUS submit(void *p)
                             }
                             dispatch_clamp_batch(compute, scratch, jobs_off, ji);
                             st_icb++;
-                            // End and restart the compute encoder so the indirect command
-                            // processor waits on the MTLFence before reading clamped args
-                            // from `scratch` (`MTLBarrierScopeBuffers` only orders shader
-                            // buffer reads, not indirect dispatch fetches).
-                            END_COMPUTE
-                            COMPUTE
+                            if (clamp_no_restart) {
+                                // A buffer barrier does order the indirect command
+                                // processor's fetch of the clamped args, so the
+                                // encoder can stay open (dispatching 0 threadgroups
+                                // in 4054 of 4096 iterations without it). The batch
+                                // bound its own pipeline and buffers, so drop the
+                                // cache it invalidated.
+                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                                RESET_COMPUTE_CACHE();
+                            } else {
+                                // End and restart the compute encoder so the indirect
+                                // command processor waits on the MTLFence before reading
+                                // clamped args from `scratch`, instead of on a barrier.
+                                END_COMPUTE
+                                COMPUTE
+                            }
                         }
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }

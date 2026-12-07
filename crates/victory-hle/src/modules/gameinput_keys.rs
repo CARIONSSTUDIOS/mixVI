@@ -349,13 +349,13 @@ mod tests {
     #[test]
     fn the_console_layout_ignores_the_layer() {
         let console = layout(Configured::Console);
-        for key in [b'I', b'J', b'K', b'L'] {
+        for key in *b"IJKL" {
             assert_eq!(
                 fold(&console, Layer::Driving, &[key]),
                 fold(&console, Layer::OnFoot, &[key]),
             );
         }
-        assert_ne!(fold(&console, Layer::Driving, &[b'I']), PadState::default());
+        assert_ne!(fold(&console, Layer::Driving, b"I"), PadState::default());
     }
 
     fn axes(pad: PadState) -> (f32, f32, f32, f32) {
@@ -378,7 +378,7 @@ mod tests {
                 // And that name is the one the config can move it by.
                 assert_eq!(PadInput::from_name(named.unwrap()), Some(*input));
                 // One row per key name: nothing is shadowed.
-                assert!(!seen.contains(&name), "{name} is in the table twice");
+                assert!(!seen.contains(name), "{name} is in the table twice");
                 seen.push(name);
             }
         }
@@ -414,16 +414,16 @@ mod tests {
         let pc = pc();
         // WASD walks and strafes.
         assert_eq!(
-            axes(fold(&pc, Layer::OnFoot, &[b'W'])),
+            axes(fold(&pc, Layer::OnFoot, b"W")),
             (0.0, 1.0, 0.0, 0.0)
         );
         assert_eq!(
-            axes(fold(&pc, Layer::OnFoot, &[b'A'])),
+            axes(fold(&pc, Layer::OnFoot, b"A")),
             (-1.0, 0.0, 0.0, 0.0)
         );
         // W and D at once are a full diagonal.
         assert_eq!(
-            axes(fold(&pc, Layer::OnFoot, &[b'W', b'D'])),
+            axes(fold(&pc, Layer::OnFoot, b"WD")),
             (1.0, 1.0, 0.0, 0.0)
         );
         // The mouse buttons are the triggers on foot: right aims, left fires.
@@ -437,14 +437,14 @@ mod tests {
         assert_eq!(fold(&pc, Layer::OnFoot, &[0xA0]).buttons, A);
         assert_eq!(fold(&pc, Layer::OnFoot, &[0xA1]).buttons, A);
         assert_eq!(fold(&pc, Layer::OnFoot, &[0x20]).buttons, X);
-        assert_eq!(fold(&pc, Layer::OnFoot, &[b'R']).buttons, B);
-        assert_eq!(fold(&pc, Layer::OnFoot, &[b'F']).buttons, Y);
-        assert_eq!(fold(&pc, Layer::OnFoot, &[b'E']).buttons, RIGHT);
-        assert_eq!(fold(&pc, Layer::OnFoot, &[b'Q']).buttons, RIGHT_SHOULDER);
+        assert_eq!(fold(&pc, Layer::OnFoot, b"R").buttons, B);
+        assert_eq!(fold(&pc, Layer::OnFoot, b"F").buttons, Y);
+        assert_eq!(fold(&pc, Layer::OnFoot, b"E").buttons, RIGHT);
+        assert_eq!(fold(&pc, Layer::OnFoot, b"Q").buttons, RIGHT_SHOULDER);
         assert_eq!(fold(&pc, Layer::OnFoot, &[0x09]).buttons, LEFT_SHOULDER);
         assert_eq!(fold(&pc, Layer::OnFoot, &[0xA2]).buttons, LEFT_STICK);
-        assert_eq!(fold(&pc, Layer::OnFoot, &[b'C']).buttons, RIGHT_STICK);
-        assert_eq!(fold(&pc, Layer::OnFoot, &[b'V']).buttons, VIEW);
+        assert_eq!(fold(&pc, Layer::OnFoot, b"C").buttons, RIGHT_STICK);
+        assert_eq!(fold(&pc, Layer::OnFoot, b"V").buttons, VIEW);
         // The arrows are the d-pad; Enter and Backspace are A and B.
         for (key, button) in [
             (0x26, UP),
@@ -466,18 +466,18 @@ mod tests {
         let pc = pc();
         // In a car W is the throttle and the left stick stays centred, so
         // walking forward cannot fire.
-        let throttle = fold(&pc, Layer::Driving, &[b'W']);
+        let throttle = fold(&pc, Layer::Driving, b"W");
         assert_eq!(throttle.right_trigger, 1.0);
         assert_eq!(throttle.left_y, 0.0);
         assert_eq!(throttle.left_trigger, 0.0);
         // On foot, the other way round.
-        let walk = fold(&pc, Layer::OnFoot, &[b'W']);
+        let walk = fold(&pc, Layer::OnFoot, b"W");
         assert_eq!((walk.right_trigger, walk.left_y), (0.0, 1.0));
-        let brake = fold(&pc, Layer::Driving, &[b'S']);
+        let brake = fold(&pc, Layer::Driving, b"S");
         assert_eq!((brake.left_trigger, brake.left_y), (1.0, 0.0));
         // A and D steer; Space is the handbrake; Shift and Ctrl lean.
         assert_eq!(
-            axes(fold(&pc, Layer::Driving, &[b'A'])),
+            axes(fold(&pc, Layer::Driving, b"A")),
             (-1.0, 0.0, 0.0, 0.0)
         );
         assert_eq!(fold(&pc, Layer::Driving, &[0x20]).buttons, RIGHT_SHOULDER);
@@ -493,12 +493,12 @@ mod tests {
         // stick's click; Q the radio and H the headlights.
         assert_eq!(fold(&pc, Layer::Driving, &[0x01]).buttons, LEFT_SHOULDER);
         assert_eq!(fold(&pc, Layer::Driving, &[0x02]).buttons, LEFT_SHOULDER);
-        assert_eq!(fold(&pc, Layer::Driving, &[b'E']).buttons, LEFT_STICK);
-        assert_eq!(fold(&pc, Layer::Driving, &[b'Q']).buttons, LEFT);
-        assert_eq!(fold(&pc, Layer::Driving, &[b'H']).buttons, RIGHT);
+        assert_eq!(fold(&pc, Layer::Driving, b"E").buttons, LEFT_STICK);
+        assert_eq!(fold(&pc, Layer::Driving, b"Q").buttons, LEFT);
+        assert_eq!(fold(&pc, Layer::Driving, b"H").buttons, RIGHT);
         // Rows the driving layer does not name fall through to on foot.
-        assert_eq!(fold(&pc, Layer::Driving, &[b'R']).buttons, B);
-        assert_eq!(fold(&pc, Layer::Driving, &[b'C']).buttons, RIGHT_STICK);
+        assert_eq!(fold(&pc, Layer::Driving, b"R").buttons, B);
+        assert_eq!(fold(&pc, Layer::Driving, b"C").buttons, RIGHT_STICK);
         assert_eq!(fold(&pc, Layer::Driving, &[0x1B]).buttons, MENU);
     }
 
@@ -507,13 +507,13 @@ mod tests {
         let mut flip = Flipper::default();
         assert_eq!(flip.layer(), Layer::OnFoot);
         // Held: not yet.
-        assert_eq!(flip.step(&[b'F']), None);
+        assert_eq!(flip.step(b"F"), None);
         assert_eq!(flip.layer(), Layer::OnFoot);
         // Released: driving.
         assert_eq!(flip.step(&[]), Some(Layer::Driving));
         assert_eq!(flip.layer(), Layer::Driving);
         // Held and released again: on foot.
-        assert_eq!(flip.step(&[b'F']), None);
+        assert_eq!(flip.step(b"F"), None);
         assert_eq!(flip.step(&[]), Some(Layer::OnFoot));
         // `` ` `` flips on its press, and only once while it is held.
         assert_eq!(flip.step(&[RESYNC]), Some(Layer::Driving));
@@ -572,19 +572,19 @@ mod tests {
         }
         // I J K L are the right stick, and the mouse is not a device here.
         assert_eq!(
-            axes(fold(&console, Layer::OnFoot, &[b'I'])),
+            axes(fold(&console, Layer::OnFoot, b"I")),
             (0.0, 0.0, 0.0, 1.0)
         );
         assert_eq!(
-            axes(fold(&console, Layer::OnFoot, &[b'J'])),
+            axes(fold(&console, Layer::OnFoot, b"J")),
             (0.0, 0.0, -1.0, 0.0)
         );
         assert_eq!(
-            axes(fold(&console, Layer::OnFoot, &[b'K'])),
+            axes(fold(&console, Layer::OnFoot, b"K")),
             (0.0, 0.0, 0.0, -1.0)
         );
         assert_eq!(
-            axes(fold(&console, Layer::OnFoot, &[b'L'])),
+            axes(fold(&console, Layer::OnFoot, b"L")),
             (0.0, 0.0, 1.0, 0.0)
         );
         assert_eq!(fold(&console, Layer::OnFoot, &[0x01]), PadState::default());
@@ -613,15 +613,15 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            axes(fold(&pc, Layer::OnFoot, &[b'W'])),
+            axes(fold(&pc, Layer::OnFoot, b"W")),
             (0.0, 0.0, 0.0, 1.0)
         );
         assert_eq!(
-            axes(fold(&pc, Layer::Driving, &[b'W'])),
+            axes(fold(&pc, Layer::Driving, b"W")),
             (0.0, 0.0, 0.0, -1.0)
         );
         // A key the table does not name works too.
-        assert_eq!(fold(&pc, Layer::OnFoot, &[b'I']).left_trigger, 1.0);
+        assert_eq!(fold(&pc, Layer::OnFoot, b"I").left_trigger, 1.0);
         // And the driving row of a key stays what it was unless moved.
         let mut keys = BTreeMap::new();
         keys.insert("A".to_owned(), "B".to_owned());
@@ -629,9 +629,9 @@ mod tests {
             keys,
             ..Default::default()
         });
-        assert_eq!(fold(&pc, Layer::OnFoot, &[b'A']).buttons, B);
+        assert_eq!(fold(&pc, Layer::OnFoot, b"A").buttons, B);
         assert_eq!(
-            axes(fold(&pc, Layer::Driving, &[b'A'])),
+            axes(fold(&pc, Layer::Driving, b"A")),
             (-1.0, 0.0, 0.0, 0.0)
         );
     }
@@ -646,7 +646,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            axes(fold(&pc, Layer::OnFoot, &[b'W'])),
+            axes(fold(&pc, Layer::OnFoot, b"W")),
             (0.0, 1.0, 0.0, 0.0)
         );
         // The console layout has one layer, so 'drive.' names nothing.
@@ -658,7 +658,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            axes(fold(&console, Layer::OnFoot, &[b'W'])),
+            axes(fold(&console, Layer::OnFoot, b"W")),
             (0.0, 1.0, 0.0, 0.0)
         );
     }
@@ -668,12 +668,12 @@ mod tests {
     fn the_defaults_are_the_pc_layout() {
         let pc = Layout::new(&Input::default());
         // Two layers: W drives in a car and walks out of one.
-        assert_eq!(fold(&pc, Layer::Driving, &[b'W']).right_trigger, 1.0);
-        assert_eq!(fold(&pc, Layer::OnFoot, &[b'W']).left_y, 1.0);
+        assert_eq!(fold(&pc, Layer::Driving, b"W").right_trigger, 1.0);
+        assert_eq!(fold(&pc, Layer::OnFoot, b"W").left_y, 1.0);
         assert_eq!(Input::default().layout, Configured::Pc);
         assert_eq!(Input::default().mouse, Mouse::Raw);
         assert_eq!(
-            axes(fold(&pc, Layer::OnFoot, &[b'W'])),
+            axes(fold(&pc, Layer::OnFoot, b"W")),
             (0.0, 1.0, 0.0, 0.0)
         );
     }

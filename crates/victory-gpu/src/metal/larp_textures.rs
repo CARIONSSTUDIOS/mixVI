@@ -265,6 +265,24 @@ pub(crate) fn pending() -> bool {
 /// many textures at a scene's start) cannot ask for its whole size at once.
 const DRAIN_BYTES: u64 = 256 << 20;
 
+/// Whether one [`drain`] stops at [`crate::larp_mips::BURST_CHANGES`]
+/// changes as well as at [`DRAIN_BYTES`] (`VICTORY_LARP_BURST_FIX=1`, off by
+/// default: a bounded drain spreads a burst over the frames that follow
+/// instead of making it all in one hold of `STATE` -- the lock every view of
+/// a handle takes, [`texture`] and [`note_view`]). [`DRAIN_BYTES`] bounds the
+/// bytes one drain uploads but not how many textures it makes.
+pub(crate) fn burst_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_LARP_BURST_FIX"))
+}
+
+/// Drains run since the last report, the most changes one of them took and
+/// the longest one's time: a burst is read off these as a backlog (`waiting`)
+/// that a bounded drain works off over several frames.
+static DRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DRAIN_MAX_JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DRAIN_MAX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Textures made for a handle that already had one: a change grew it because
 /// it brought a level finer than the texture was allocated for.
@@ -364,8 +382,9 @@ enum Fit {
 }
 
 /// Makes and uploads the textures of the changes complete since the last
-/// call, into `stream`, up to [`DRAIN_BYTES`]; the handles show them from now
-/// on. A handle with several changes complete gets the last one's only.
+/// call, into `stream`, up to [`DRAIN_BYTES`] and (with [`burst_fix`])
+/// [`crate::larp_mips::BURST_CHANGES`] changes; the handles show them from
+/// now on. A handle with several changes complete gets the last one's only.
 pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
     if !on() {
         return Vec::new();
@@ -373,19 +392,20 @@ pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
     let in_place = in_place();
     // The most a handle's texture may hold; None is the whole chain (v1).
     let cap = chain_cap().unwrap_or(u64::MAX);
+    // The most changes this drain takes: all of them unless the burst fix is on.
+    let most = if burst_fix() { crate::larp_mips::BURST_CHANGES } else { usize::MAX };
     let mut staging = Vec::new();
     let mut retired = Vec::new();
     let mut requeued: Vec<Arc<MetalTexture>> = Vec::new();
+    let mut handled = 0u64;
     with(|s| {
-        // The last completed change of each handle, in completion order.
-        let mut latest: Vec<(u64, u32)> = Vec::new();
-        for (handle, first) in std::mem::take(&mut s.ready) {
-            if let Some(at) = latest.iter().position(|(h, _)| *h == handle) {
-                latest.remove(at);
-                SUPERSEDED.fetch_add(1, Ordering::Relaxed);
-            }
-            latest.push((handle, first));
-        }
+        let started = std::time::Instant::now();
+        // The last completed change of each handle, in completion order: the
+        // ready list a scene's burst fills (15,641 changes at once in
+        // `c5-warm`) is one pass and a bound, both rules of `larp_mips`.
+        let (latest, superseded) = crate::larp_mips::latest_changes(&std::mem::take(&mut s.ready));
+        SUPERSEDED.fetch_add(superseded, Ordering::Relaxed);
+        let (taken, mut rest) = crate::larp_mips::take_changes(latest, most);
         // What each change takes: the texture it goes into, the levels to
         // upload (the texture's own, so title levels where its level 0 is
         // title level 0), and the texture a new one copies its kept levels
@@ -406,12 +426,12 @@ pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
         // upload, only their staging to let go.
         let mut nothing: Vec<u64> = Vec::new();
         let mut bytes = 0u64;
-        let mut rest = Vec::new();
-        for (handle, first) in latest {
+        for (handle, first) in taken {
             if bytes >= DRAIN_BYTES {
                 rest.push((handle, first));
                 continue;
             }
+            handled += 1;
             let Some(h) = s.handles.get(&handle) else { continue };
             let Some(layout) = h.layout.as_ref() else { continue };
             let kept = h.shown.clone();
@@ -535,6 +555,11 @@ pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
             }
         }
         s.ready = rest;
+        // The drain's own line, taken before `report` so that the drain that
+        // prints is the one the window's largest is read against.
+        DRAINS.fetch_add(1, Ordering::Relaxed);
+        DRAIN_MAX_JOBS.fetch_max(handled, Ordering::Relaxed);
+        DRAIN_MAX_NS.fetch_max(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         report(s);
     });
     for t in requeued {
@@ -573,6 +598,10 @@ fn report(s: &State) {
         handles = s.handles.len(),
         loaded = s.loaded.len(),
         waiting = s.ready.len(),
+        drains = DRAINS.swap(0, Ordering::Relaxed),
+        drain_max_jobs = DRAIN_MAX_JOBS.swap(0, Ordering::Relaxed),
+        drain_max_ms = format_args!("{:.2}", DRAIN_MAX_NS.swap(0, Ordering::Relaxed) as f64 / 1e6),
+        burst_fix = u8::from(burst_fix()),
         read_buffers = s.mips.open_buffers(),
         reads_opened = crate::larp_mips::take_reads_opened(),
         reads_unrouted = UNROUTED.swap(0, Ordering::Relaxed),
@@ -789,3 +818,79 @@ mod tests {
     }
 }
 
+/// The burst the two frozen runs had: a scene's stream-in completes tens of
+/// thousands of changes between two drains, and one drain made every one of
+/// their textures inside one hold of `STATE`. Needs the bridge, so it runs on
+/// the Windows target only; the ready list's own rules (the one-pass dedup and
+/// the bound) are tested on the host in [`crate::larp_mips`].
+#[cfg(all(test, windows))]
+mod burst {
+    use super::*;
+
+    /// The handles a scene's stream-in completes at once (`c5-warm` 15,641,
+    /// `c5-a` 41,053).
+    const HANDLES: usize = 40_000;
+
+    /// The 14 words of a 16 x 16 two-level texture description: one
+    /// [`hand_out`] knows the console layout of, small enough that 40,000 of
+    /// them are a few MiB of staging.
+    fn words() -> [u32; 14] {
+        // dimension TEXTURE_2D, padding, alignment, width 16, height 16,
+        // depth_or_array_size 1 and mip_levels 2, format 28, one sample, no
+        // quality, console layout 1, no flags, padding.
+        [3, 0, 0, 0, 16, 0, 16, 1 | (2 << 16), 28, 1, 0, 1, 0, 0]
+    }
+
+    /// A handle whose change has completed: handed out, read into, landed and
+    /// issued, as the title's reads and its residency update do.
+    fn a_completed_change(words: [u32; 14], size: u64) -> u64 {
+        let range = Range { kind: crate::larp_mips::Kind::InPlace, desc: words, first: 0, size, ..Range::default() };
+        let handle = hand_out(range).expect("a handle");
+        let at = read_into(handle, 0, size as usize, 0).expect("a read buffer");
+        // SAFETY: the read buffer's own `size` bytes, as a storage request writes them.
+        unsafe { std::ptr::write_bytes(at, 0x5a, size as usize) };
+        landed(at as usize, size as usize, true);
+        issued(handle);
+        handle
+    }
+
+    #[test]
+    fn a_scenes_burst_of_handles_is_drained_in_bounded_work() {
+        // SAFETY: set before the switches are first read; nothing else in this
+        // binary hands a handle out.
+        unsafe { std::env::set_var("VICTORY_LARP_MIPS", "1") };
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_LARP_BURST_FIX", "1") };
+        assert!(burst_fix());
+        let words = words();
+        let size = crate::resource::texture_layout(&desc_of(&words))
+            .expect("a console layout")
+            .planes[0]
+            .layout
+            .size;
+        for _ in 0..HANDLES {
+            a_completed_change(words, size);
+        }
+        assert_eq!(with(|s| s.ready.len()), HANDLES, "every change waits for a drain");
+
+        let mut stream = super::super::Stream::default();
+        let started = std::time::Instant::now();
+        let _ = drain(&mut stream);
+        let held = started.elapsed();
+        assert_eq!(
+            with(|s| s.ready.len()),
+            HANDLES - crate::larp_mips::BURST_CHANGES,
+            "one drain takes the bound's changes and the rest wait for the frames that follow"
+        );
+        assert!(held < std::time::Duration::from_millis(250), "a drain of the bound held STATE for {held:?}");
+        // The backlog works off, and no drain goes past the bound.
+        while pending() {
+            let _ = drain(&mut stream);
+        }
+        assert_eq!(with(|s| s.ready.len()), 0, "the rest of the burst drains");
+        assert!(
+            DRAIN_MAX_JOBS.load(Ordering::Relaxed) <= crate::larp_mips::BURST_CHANGES as u64,
+            "no drain went past the bound"
+        );
+    }
+}

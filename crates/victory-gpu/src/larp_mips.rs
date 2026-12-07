@@ -465,6 +465,99 @@ pub fn view_levels(level: u32, levels: u32, first_mip: u32, loaded_from: u32, mi
     (start, end - start)
 }
 
+/// The most changes one refresh takes off the ready list when the burst fix
+/// is on (`VICTORY_LARP_BURST_FIX`): a scene's stream-in completes a whole
+/// texture set between two refreshes (15,641 handles inside one 5 s report in
+/// `c5-warm`, 41,053 in `c5-a`), and every one of those is a Metal texture
+/// made and a level set detiled inside one hold of the layer's own lock.
+pub const BURST_CHANGES: usize = 1024;
+
+/// A completed change waiting for its refresh: the handle, and the first
+/// title level it brings (the `Change` above is the open one).
+pub type Completed = (u64, u32);
+
+/// The last completed change of each handle, in the order the handles last
+/// completed, and how many changes an earlier one of the same handle
+/// superseded.
+///
+/// One pass from the end of the list: a handle completed twice keeps its last
+/// change, in the place that completion had. The scan this replaces asked
+/// `position` and then `remove`d for every change, which is quadratic in the
+/// ready list -- 122M comparisons for the 15,641 changes of a scene's burst,
+/// under the lock every view of a handle takes.
+pub fn latest_changes(ready: &[Completed]) -> (Vec<Completed>, u64) {
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::with_capacity(ready.len());
+    let mut latest: Vec<Completed> = Vec::with_capacity(ready.len());
+    let mut superseded = 0u64;
+    for &(handle, first) in ready.iter().rev() {
+        if seen.insert(handle) {
+            latest.push((handle, first));
+        } else {
+            superseded += 1;
+        }
+    }
+    latest.reverse();
+    (latest, superseded)
+}
+
+/// The changes one refresh takes (`BURST_CHANGES`) and the ones that wait for
+/// the next, both in completion order.
+pub fn take_changes(mut latest: Vec<Completed>, most: usize) -> (Vec<Completed>, Vec<Completed>) {
+    if latest.len() <= most {
+        return (latest, Vec::new());
+    }
+    let rest = latest.split_off(most);
+    (latest, rest)
+}
+
+#[cfg(test)]
+mod bursts {
+    use super::*;
+
+    /// The ready list a scene's stream-in leaves: `n` handles, each completed
+    /// once, in the order they completed.
+    fn a_burst(n: u64) -> Vec<Completed> {
+        (0..n).map(|i| (HANDLE | i, 0)).collect()
+    }
+
+    /// A handle completed twice keeps its last change only.
+    #[test]
+    fn a_handle_completed_twice_keeps_its_last_change_where_it_completed() {
+        let ready = vec![(1, 0), (2, 0), (1, 4), (3, 0), (2, 7)];
+        let (latest, superseded) = latest_changes(&ready);
+        assert_eq!(latest, vec![(1, 4), (3, 0), (2, 7)], "last change of each, at its last place");
+        assert_eq!(superseded, 2);
+        let (taken, rest) = take_changes(latest, 2);
+        assert_eq!(taken, vec![(1, 4), (3, 0)], "the bound takes from the front");
+        assert_eq!(rest, vec![(2, 7)], "the rest waits for the next refresh");
+    }
+
+    /// The burst the two frozen runs had, the pass a refresh runs under the
+    /// lock on it: 40,000 completed changes, which the scan this replaces made
+    /// quadratic (840M comparisons) and one hold of the lock of.
+    #[test]
+    fn a_scenes_burst_of_changes_is_one_pass_and_a_bounded_take() {
+        let ready = a_burst(40_000);
+        let started = std::time::Instant::now();
+        let (latest, superseded) = latest_changes(&ready);
+        let (taken, rest) = take_changes(latest, BURST_CHANGES);
+        let took = started.elapsed();
+        assert_eq!(superseded, 0, "no handle completed twice");
+        assert_eq!(taken.len(), BURST_CHANGES, "one refresh takes the bound");
+        assert_eq!(rest.len(), 40_000 - BURST_CHANGES, "the rest waits");
+        assert!(took < std::time::Duration::from_millis(100), "the pass took {took:?} over 40,000 changes");
+        // The backlog works off a bound at a time, in order.
+        let mut rest = rest;
+        let mut refreshes = 1;
+        while !rest.is_empty() {
+            let (_, next) = take_changes(rest, BURST_CHANGES);
+            rest = next;
+            refreshes += 1;
+        }
+        assert_eq!(refreshes, 40, "40,000 changes at 1,024 a refresh");
+    }
+}
+
 #[cfg(test)]
 mod levels {
     use super::*;

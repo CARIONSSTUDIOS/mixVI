@@ -965,6 +965,11 @@ impl Metal {
             // mac: and how many draws each program ran this window, so a run
             // says whether a program draws at all (`VICTORY_DRAWS_BY_PROGRAM`).
             let draws_by_program = crate::standin_by_program::draws_line(6);
+            // mac: and how many dispatches each compute program ran, the passes
+            // the draws line cannot name (`VICTORY_DISPATCHES_BY_PROGRAM`), and
+            // the ones the switch named by hash, `0` for one that did not run.
+            let dispatches_by_program = crate::standin_by_program::dispatches_line(6);
+            let dispatches_named = crate::standin_by_program::dispatches_named_line();
             // mac: and the reads that named a slot holding a picture its bind
             // kept (`VICTORY_METAL_KEEP_STALE`), by program: `same` when that
             // picture is of the memory the slot's record names, `other` when
@@ -1208,6 +1213,20 @@ impl Metal {
             // mac: what the window drew, by program (`VICTORY_DRAWS_BY_PROGRAM`).
             if crate::standin_by_program::draws_on() {
                 tracing::info!(frame, programs = ?draws_by_program, "metal draws by program");
+            }
+            // mac: what the window dispatched, by program
+            // (`VICTORY_DISPATCHES_BY_PROGRAM`), and the programs the switch
+            // named whatever their count.
+            if crate::standin_by_program::dispatches_on() {
+                if crate::standin_by_program::watched().is_empty() {
+                    tracing::info!(frame, programs = ?dispatches_by_program, "metal dispatches by program");
+                } else {
+                    tracing::info!(
+                        frame,
+                        programs = ?dispatches_named,
+                        "metal dispatches of the programs named"
+                    );
+                }
             }
             // mac: what the window's reads named a kept picture through, by
             // program (`VICTORY_STANDIN_BY_PROGRAM`): `<program>:<same>/<other>`

@@ -53,6 +53,25 @@
 //! named program, every descriptor its stages read: the register, the table
 //! word, whether the slot stands in, and what the record is. One run then
 //! says whether the program's own inputs are the stand-ins it is blamed for.
+//!
+//! `VICTORY_DISPATCHES_BY_PROGRAM` counts the window's dispatches by the
+//! compute program that ran, on one more line of the same shape. The draws
+//! line names graphics programs only, and the passes whose output a picture
+//! problem is read against are dispatches (the shadow mask, the screen
+//! probes, the air's in-scattering), so no run so far could say from the
+//! frame line whether one of them ran at all: in `c8-a`'s dayroom windows the
+//! draws line names six materials and nothing else, and the six windows of
+//! the dayroom say nothing about the passes that light it.
+//!
+//! `=1` names the window's largest six. `=<hash>[,<hash>]` instead names the
+//! programs asked for and prints their counts in that order, `0` included, so
+//! a pass that runs once a frame — a fog march, a shadow trace — reads on the
+//! line whether or not it is among the largest, and a run answers "did this
+//! pass run in this window" for exactly the programs it names. The hash is
+//! the one the frame line already prints: the first 16 hex digits of the
+//! Blake3 of the program's container, which is also the first 16 of its file
+//! name in `~/Library/Caches/victory-macos/cache/shader-containers/<xx>/`, so
+//! a hash in an old run's log can be named offline.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -206,6 +225,8 @@ impl Tally {
 static TALLY: Mutex<Option<Tally>> = Mutex::new(None);
 /// The window's draws by program ([`note_draw`]).
 static DRAWS: Mutex<Option<Tally>> = Mutex::new(None);
+/// The window's dispatches by program ([`note_dispatch`]).
+static DISPATCHES: Mutex<Option<Tally>> = Mutex::new(None);
 
 /// A draw of the program the title names `program` named a slot holding a
 /// stand-in that its own make did not repair. A no-op unless [`on`].
@@ -248,6 +269,128 @@ pub(crate) fn note_draw(program: &str) {
 pub(crate) fn draws_line(n: usize) -> ByProgram {
     let (top, dropped) = take_in(&DRAWS, n);
     ByProgram(top, dropped, 0)
+}
+
+/// The window's dispatches of the programs the switch named ([`watched`]).
+static NAMED: Mutex<Option<Vec<(u64, u64)>>> = Mutex::new(None);
+
+/// What `VICTORY_DISPATCHES_BY_PROGRAM` says: `None` is off, `Some(programs)`
+/// is on with the programs to name (empty: the window's largest six). `1`,
+/// `on` and `true` are the largest; a comma-separated list of the title's own
+/// hex hashes names those; `0`, `off`, empty and a word that is not a hash are
+/// off.
+fn rule(value: Option<&str>) -> Option<Vec<u64>> {
+    let value = value.map(str::trim).unwrap_or_default();
+    if value.is_empty() || value == "0" || value.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    if matches!(value, "1") || value.eq_ignore_ascii_case("on") || value.eq_ignore_ascii_case("true")
+    {
+        return Some(Vec::new());
+    }
+    let mut programs = Vec::new();
+    for part in value.split(',').map(str::trim) {
+        match u64::from_str_radix(part, 16) {
+            Ok(program) => programs.push(program),
+            Err(_) => {
+                tracing::warn!(
+                    value = value,
+                    "VICTORY_DISPATCHES_BY_PROGRAM takes 1 or a list of hex program hashes: nothing \
+                     is counted"
+                );
+                return None;
+            }
+        }
+    }
+    Some(programs)
+}
+
+/// Whether the dispatches of the window are counted by program
+/// (`VICTORY_DISPATCHES_BY_PROGRAM`): `1` for the largest of them, or the
+/// programs to name.
+pub(crate) fn dispatches_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = std::env::var("VICTORY_DISPATCHES_BY_PROGRAM").ok();
+        let named = rule(value.as_deref());
+        if let Some(programs) = named.as_deref() {
+            if programs.is_empty() {
+                tracing::info!(
+                    "VICTORY_DISPATCHES_BY_PROGRAM=1: the frame line counts the window's \
+                     dispatches by the compute program that ran, largest first"
+                );
+            } else {
+                tracing::info!(
+                    programs = programs.len(),
+                    "VICTORY_DISPATCHES_BY_PROGRAM: the frame line counts these programs' \
+                     dispatches, `0` for one that did not run"
+                );
+            }
+        }
+        named.is_some()
+    })
+}
+
+/// The programs the switch named, empty when it asked for the largest six.
+pub(crate) fn watched() -> &'static [u64] {
+    static WATCHED: OnceLock<Vec<u64>> = OnceLock::new();
+    WATCHED.get_or_init(|| {
+        rule(std::env::var("VICTORY_DISPATCHES_BY_PROGRAM").ok().as_deref()).unwrap_or_default()
+    })
+}
+
+/// One dispatch of `program`, when it is one the switch named.
+fn count_watched(slot: &'static Mutex<Option<Vec<(u64, u64)>>>, watched: &[u64], program: u64) {
+    if !watched.contains(&program) {
+        return;
+    }
+    let mut named = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let counts = named.get_or_insert_with(|| watched.iter().map(|&p| (p, 0)).collect());
+    if let Some((_, n)) = counts.iter_mut().find(|(p, _)| *p == program) {
+        *n += 1;
+    }
+}
+
+/// The named programs' counts of the window, in the order they were named, and
+/// the next window starts from zero.
+fn take_watched(slot: &'static Mutex<Option<Vec<(u64, u64)>>>, watched: &[u64]) -> Vec<(u64, u64)> {
+    let mut named = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let counts = named.get_or_insert_with(|| watched.iter().map(|&p| (p, 0)).collect());
+    let taken = counts.clone();
+    for (_, n) in counts.iter_mut() {
+        *n = 0;
+    }
+    taken
+}
+
+/// One dispatch of the compute program the title names `program`
+/// (`VICTORY_DISPATCHES_BY_PROGRAM`): the number that says whether a pass ran
+/// at all, where the draws line names graphics programs only. When the switch
+/// names programs, one of those is all that is counted.
+pub(crate) fn note_dispatch(program: &str) {
+    if !dispatches_on() {
+        return;
+    }
+    let Ok(program) = u64::from_str_radix(program, 16) else { return };
+    let watched = watched();
+    if watched.is_empty() {
+        note_in(&DISPATCHES, true, &format!("{program:016x}"));
+    } else {
+        count_watched(&NAMED, watched, program);
+    }
+}
+
+/// The window's dispatches by program, largest first, for the frame line.
+pub(crate) fn dispatches_line(n: usize) -> ByProgram {
+    let (top, dropped) = take_in(&DISPATCHES, n);
+    ByProgram(top, dropped, 0)
+}
+
+/// The window's dispatches of the programs the switch named, in the order it
+/// named them and `0` for one that did not run: a cheap pass that the largest
+/// six would crowd out still reads on the line.
+pub(crate) fn dispatches_named_line() -> ByProgram {
+    ByProgram(take_watched(&NAMED, watched()), 0, 0)
 }
 
 fn note_in(slot: &'static Mutex<Option<Tally>>, enabled: bool, program: &str) {
@@ -611,6 +754,67 @@ mod tests {
         assert_eq!(
             format!("{:?}", ByProgram(vec![(0xa, 3)], 7, 12)),
             "000000000000000a:3 dropped:7 unbounded:12"
+        );
+    }
+
+    /// The two lines are two counts of one program: a compute pass that never
+    /// draws is only on the dispatches line, and a material that never
+    /// dispatches only on the draws line. Both read `-` before a window counts
+    /// anything, and a pipeline named by something that is not a hash is
+    /// counted by neither.
+    #[test]
+    fn dispatches_are_counted_apart_from_draws() {
+        let _ = take_in(&DRAWS, KEPT);
+        let _ = take_in(&DISPATCHES, KEPT);
+        assert_eq!(format!("{:?}", dispatches_line(6)), "-");
+        note_in(&DISPATCHES, false, "2d0cace65bc05bb2");
+        assert_eq!(format!("{:?}", dispatches_line(6)), "-", "off, the line costs nothing");
+        note_in(&DISPATCHES, true, "2d0cace65bc05bb2");
+        note_in(&DISPATCHES, true, "2d0cace65bc05bb2");
+        note_in(&DRAWS, true, "2d0cace65bc05bb2");
+        note_in(&DRAWS, true, "not-a-hash");
+        assert_eq!(format!("{:?}", dispatches_line(6)), "2d0cace65bc05bb2:2");
+        assert_eq!(format!("{:?}", draws_line(6)), "2d0cace65bc05bb2:1");
+        let _ = take_in(&DRAWS, KEPT);
+        let _ = take_in(&DISPATCHES, KEPT);
+    }
+
+    /// The value says whether anything is counted at all, and whether the line
+    /// names the window's largest or the programs it was given: a cheap pass
+    /// the largest six would crowd out is the whole point of naming one.
+    #[test]
+    fn the_switch_is_off_unless_it_says_1_or_names_programs() {
+        assert_eq!(rule(None), None);
+        assert_eq!(rule(Some("  ")), None);
+        assert_eq!(rule(Some("0")), None);
+        assert_eq!(rule(Some("off")), None, "off is off");
+        assert_eq!(rule(Some("yes")), None, "a word that is not a hash counts nothing");
+        assert_eq!(rule(Some("1")), Some(Vec::new()), "1 is the window's largest");
+        assert_eq!(rule(Some("on")), Some(Vec::new()));
+        assert_eq!(
+            rule(Some("39f0e9aeb156a61c, 0ae87df57872cddb")),
+            Some(vec![0x39f0_e9ae_b156_a61c, 0x0ae8_7df5_7872_cddb])
+        );
+    }
+
+    /// A named program reads its count even when that is zero, and a dispatch of
+    /// a program the switch did not name is not counted: the line answers "did
+    /// this pass run in this window" for exactly the programs asked for.
+    #[test]
+    fn a_named_program_reads_its_count_and_zero_when_it_did_not_run() {
+        let watched = [0xa_u64, 0xb];
+        let _ = take_watched(&NAMED, &watched);
+        count_watched(&NAMED, &watched, 0xa);
+        count_watched(&NAMED, &watched, 0xa);
+        count_watched(&NAMED, &watched, 0xc);
+        assert_eq!(
+            format!("{:?}", ByProgram(take_watched(&NAMED, &watched), 0, 0)),
+            "000000000000000a:2 000000000000000b:0"
+        );
+        assert_eq!(
+            format!("{:?}", ByProgram(take_watched(&NAMED, &watched), 0, 0)),
+            "000000000000000a:0 000000000000000b:0",
+            "a window takes its counts"
         );
     }
 

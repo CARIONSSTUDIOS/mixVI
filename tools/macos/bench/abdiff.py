@@ -39,10 +39,6 @@ import tempfile
 
 SHOT = re.compile(r"^(shot|game)-(\d+)-frame-(\d+)\.png$")
 
-# What `--pair auto` chooses, and what a pair's key is: the game second (the
-# route's own clock), the wall second (`--pair wall`), or the A frame.
-KINDS = ("game", "shot")
-
 
 class Shot:
     """One PNG: which clock named it, its reading, and the title's frame."""

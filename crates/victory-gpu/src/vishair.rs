@@ -289,6 +289,14 @@ pub(crate) const REC_INSTANCE: usize = 0x58;
 pub(crate) const REC_MASK: usize = 0x8c;
 pub(crate) const REC_A: usize = 0x104;
 pub(crate) const REC_B: usize = 0x10c;
+/// Where the object's strands start in `t73`, as the two programs read it:
+/// `+0x6c` when the first root constant is 0, else `+0x7c + +0x80 * (flag - 1)`
+/// (`VS_HairStrandGeometry` `0x00a4`-`0x00f0`, `CS_VisHair` `0x0176`-`0x01bc`).
+/// A window's buffer holds every object's strands, so a walk that starts at the
+/// buffer's head samples whichever object comes first.
+pub(crate) const REC_BASE: usize = 0x7c;
+pub(crate) const REC_BASE_STEP: usize = 0x80;
+pub(crate) const REC_BASE_ONE: usize = 0x6c;
 
 /// The value `CS_VisHair` decides a whole strand from: the last record of a
 /// strand in `t73` (16 bytes a record) must hold an `f16` above `1e-4` at
@@ -315,6 +323,10 @@ pub(crate) struct Gates {
     /// Strands the object has, the two counts at `0x104` and `0x10c` added: the
     /// shader asks for `strands * (n - 1)` threads, one a segment.
     pub(crate) strands: u32,
+    /// Where the object's strands start in the strand buffer
+    /// ([`strand_base`]): a walk that starts at the buffer's head reads
+    /// another object's strands.
+    pub(crate) base: u64,
     /// The 2x2 pixel parity mask in the record's top byte at `0x8c`: a pixel
     /// whose bit is clear is never written (`0xb40`..`0xb70`).
     pub(crate) mask: u32,
@@ -367,31 +379,58 @@ pub(crate) fn strand_count(record: &[u8], flag: u32) -> Option<u32> {
     })
 }
 
+/// Where the object's strands start in the strand buffer: `+0x6c` when the
+/// first root constant is 0, else `+0x7c + +0x80 * (flag - 1)`, the two forms
+/// `VS_HairStrandGeometry` (`0x00a4`-`0x00f0`) and `CS_VisHair`
+/// (`0x0176`-`0x01bc`) take. The buffer a window reads holds every object's
+/// strands, so a walk that starts at its head samples whichever object comes
+/// first, not the one the draw reads.
+pub(crate) fn strand_base(record: &[u8], flag: u32) -> Option<u64> {
+    if flag == 0 {
+        return Some(u64::from(word(record, REC_BASE_ONE)?));
+    }
+    let base = u64::from(word(record, REC_BASE)?);
+    let step = u64::from(word(record, REC_BASE_STEP)?);
+    Some(base.wrapping_add(step.wrapping_mul(u64::from(flag.wrapping_sub(1)))))
+}
+
+/// The byte offset of strand `i`'s tail in the object's strand buffer:
+/// `base + i * stride + (n - 1) * 16 + 12`, which is what the vertex program
+/// loads at `0x02d4`-`0x02ec` and the compute pass at `0x020c`-`0x0224`.
+fn tail_at(base: u64, stride: usize, n: u32, i: usize) -> Option<usize> {
+    let at = usize::try_from(base).ok()?;
+    at.checked_add(i.checked_mul(stride)?)?
+        .checked_add((n as usize - 1).checked_mul(STRAND_RECORD)? + STRAND_TAIL)
+}
+
 /// What the pass's own bytes say about this dispatch's work: `None` when the
 /// record is not all there, which is what a record outside the buffer or a
 /// buffer without the slot looks like. `flag` is the root constants' first
 /// dword (`s6`), which picks the byte of `0x54` that is the record count
-/// ([`strand_count`]).
+/// ([`strand_count`]) and which form the strand base takes ([`strand_base`]).
 pub(crate) fn gates(record: &[u8], strands: &[u8], flag: u32) -> Option<Gates> {
     let n = strand_count(record, flag)?;
     let mut out = Gates {
         task: 0,
         n,
+        base: 0,
         strands: word(record, REC_A)?.wrapping_add(word(record, REC_B)?),
         mask: (word(record, REC_MASK)? >> 24) & 0xf,
         instance: word(record, REC_INSTANCE)?,
         alive: 0,
         looked: 0,
     };
+    let base = strand_base(record, flag)?;
+    out.base = base;
     // A strand is `n` records of 16 bytes; the cull reads the last of them.
     let stride = STRAND_RECORD.checked_mul(n as usize)?;
     if stride == 0 {
         return Some(out);
     }
-    let tails = strands.len() / stride;
-    out.looked = tails.min(LOOKED) as u32;
+    let tails = (strands.len() as u64).saturating_sub(base) / stride as u64;
+    out.looked = tails.min(LOOKED as u64) as u32;
     for i in 0..out.looked as usize {
-        let at = i * stride + (n as usize - 1) * STRAND_RECORD + STRAND_TAIL;
+        let Some(at) = tail_at(base, stride, n, i) else { break };
         let Some(half) = strands.get(at..at + 2) else { break };
         if tail_kept(u16::from_le_bytes([half[0], half[1]])) {
             out.alive += 1;
@@ -422,6 +461,9 @@ pub(crate) struct Strands {
     /// Records a strand (`strand_count`), so the bytes between one strand and
     /// the next are `n * 16`.
     pub(crate) n: u32,
+    /// Where the object's strands start in the captured bytes
+    /// ([`strand_base`]), as the line prints it.
+    pub(crate) base: u64,
     /// Strands looked at.
     pub(crate) looked: u32,
     /// Of those, the ones whose own half is at or below `1e-4`: the program
@@ -449,18 +491,22 @@ fn value16(bits: u16) -> f32 {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn strand_widths(record: &[u8], strands: &[u8], flag: u32) -> Option<Strands> {
     let n = strand_count(record, flag)?;
+    let base = strand_base(record, flag)?;
     let mut out = Strands {
         n,
+        base,
         ..Strands::default()
     };
     let stride = STRAND_RECORD.checked_mul(n as usize)?;
     if stride == 0 {
         return Some(out);
     }
-    let tails = strands.len() / stride;
+    let tails = ((strands.len() as u64).saturating_sub(base) / stride as u64) as usize;
     let mut halves: Vec<f32> = Vec::new();
     for i in 0..tails.min(LOOKED) {
-        let at = i * stride + (n as usize - 1) * STRAND_RECORD + STRAND_TAIL;
+        let Some(at) = tail_at(base, stride, n, i) else {
+            break;
+        };
         let Some(half) = strands.get(at..at + 2) else {
             break;
         };
@@ -580,9 +626,11 @@ fn widths_text(seeds: &WidthSeeds, objects: Option<&[u8]>, strands: Option<&[u8]
         .zip(strands)
         .and_then(|(record, strands)| strand_widths(record, strands, first[0]));
     let mut out = format!(
-        "draws={} seed={seed_low:.6}..{seed_high:.6} bits={bits:#06x} \
+        "draws={} obj={} flag={:#010x} seed={seed_low:.6}..{seed_high:.6} bits={bits:#06x} \
          per_unit={:.6}..{:.6} cap_len={}..{} floor_len={}..{}",
         seeds.draws,
+        first[3],
+        first[0],
         per_unit(seed_low),
         per_unit(seed_high),
         bind(seed_low),
@@ -592,8 +640,9 @@ fn widths_text(seeds: &WidthSeeds, objects: Option<&[u8]>, strands: Option<&[u8]
     );
     match widths {
         Some(w) => out.push_str(&format!(
-            " n={} stride={} culled={}/{} halves={:.6}/{:.6}/{:.6}",
+            " n={} base={:#x} stride={} culled={}/{} halves={:.6}/{:.6}/{:.6}",
             w.n,
+            w.base,
             w.n as usize * STRAND_RECORD,
             w.culled,
             w.looked,
@@ -601,9 +650,97 @@ fn widths_text(seeds: &WidthSeeds, objects: Option<&[u8]>, strands: Option<&[u8]
             w.halves.1,
             w.halves.2
         )),
-        None => out.push_str(" n=- culled=- halves=-"),
+        // Which of the two reads the window did not make: the object records
+        // (`t71`, kept by the first strand draw that reads it) or the strand
+        // records (`t73`, kept by the window's first such draw).
+        None => out.push_str(&format!(
+            " n=- culled=- halves=- rec={} t73={}",
+            u8::from(record.is_some()),
+            u8::from(strands.is_some())
+        )),
     }
     out
+}
+
+/// One window's strand draws' own counts: what the title asked each draw to
+/// launch. The scalp question this answers is whether a strand draw launches
+/// the strands its object record says exist - the frame line's `strand_state`
+/// `strands=` and [`widths_line`]'s `n=` against this line's `inst=`. A draw
+/// that asks for fewer instances than the record names draws only part of the
+/// hair, whatever the ribbons' width and whatever the records' tails say.
+#[derive(Debug, Default)]
+pub(crate) struct DrawCounts {
+    /// Strand draws the window encoded, record-table ones included.
+    pub(crate) draws: u64,
+    /// The least and the most vertices one of them asked for.
+    pub(crate) verts: Option<(u32, u32)>,
+    /// And the least and the most instances.
+    pub(crate) instances: Option<(u32, u32)>,
+    /// Draws issued from a record table: their arguments are title memory and
+    /// are read on the GPU at submission, so their counts are in neither span
+    /// here - this count is all the line says about them.
+    pub(crate) indirect: u64,
+}
+
+/// The window's strand draws' counts, as [`take_counts`] gives them up.
+static COUNTS: Mutex<DrawCounts> = Mutex::new(DrawCounts {
+    draws: 0,
+    verts: None,
+    instances: None,
+    indirect: 0,
+});
+
+/// mac (`VICTORY_VISHAIR_PROBE`): one strand draw's counts, as the title asked
+/// for them. `indirect` is a draw whose arguments are a record table's.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn note_counts(vertices: u32, instances: u32, indirect: bool) {
+    if !on() {
+        return;
+    }
+    let mut c = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    c.draws += 1;
+    if indirect {
+        c.indirect += 1;
+        return;
+    }
+    let widen = |span: Option<(u32, u32)>, v: u32| match span {
+        Some((low, high)) => Some((low.min(v), high.max(v))),
+        None => Some((v, v)),
+    };
+    let verts = widen(c.verts, vertices);
+    let instances = widen(c.instances, instances);
+    c.verts = verts;
+    c.instances = instances;
+}
+
+/// [`take_counts`]'s reading of a window: `-` when it encoded no strand draw,
+/// else what the least and the most of them asked for.
+pub(crate) fn counts_text(counts: &DrawCounts) -> String {
+    if counts.draws == 0 {
+        return "-".to_string();
+    }
+    let span = |span: Option<(u32, u32)>| match span {
+        Some((low, high)) => format!("{low}..{high}"),
+        None => "-".to_string(),
+    };
+    let indirect = match counts.indirect {
+        0 => String::new(),
+        n => format!(" indirect={n}"),
+    };
+    format!(
+        "draws={} verts={} inst={}{indirect}",
+        counts.draws,
+        span(counts.verts),
+        span(counts.instances),
+    )
+}
+
+/// The window's strand draws' counts for its line, and the next window's.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn take_counts() -> String {
+    let mut c = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+    let taken = std::mem::take(&mut *c);
+    counts_text(&taken)
 }
 
 /// One `CS_VisHair` dispatch as the window's line prints it: what the port
@@ -641,8 +778,8 @@ pub(crate) fn work_line(
     };
     let need = u64::from(g.strands).saturating_mul(u64::from(g.n.saturating_sub(1)));
     out.push_str(&format!(
-        " task={} n={} strands={} need={need} mask={:#x} inst={} tails={}/{}",
-        g.task, g.n, g.strands, g.mask, g.instance, g.alive, g.looked
+        " task={} n={} strands={} base={:#x} need={need} mask={:#x} inst={} tails={}/{}",
+        g.task, g.n, g.strands, g.base, g.mask, g.instance, g.alive, g.looked
     ));
     out
 }
@@ -1262,11 +1399,26 @@ static WIDTH: Mutex<WidthSeeds> = Mutex::new(WidthSeeds {
     draws: 0,
 });
 
-/// Whether this draw's `t73` is worth copying: on, and only until the window's
-/// first strand draw has named the record it reads (`note_strand_constants`).
+/// Whether a strand draw's `t73` read is copied for [`widths_line`]: the
+/// vis-hair probe is on and the draw has the hair's programs.
+///
+/// The hair probe's own switch is not part of this rule. It used to be, through
+/// the draw's `hair` flag in `crate::list::metal` (which is
+/// `VICTORY_HAIR_PROBE && a hair stage`), and that is why runs c7-a and c7-b -
+/// both of which set `VICTORY_VISHAIR_PROBE` and not `VICTORY_HAIR_PROBE`
+/// (`header.txt`) - printed `n=- culled=- halves=-` in every window: the
+/// records the line reads were never copied. `hair_program` is the same stage
+/// test without a switch.
+pub(crate) fn copies_strands(on: bool, hair_program: bool) -> bool {
+    on && hair_program
+}
+
+/// Whether this draw's `t73` is worth copying: [`copies_strands`], and only
+/// until the window's first strand draw has named the record it reads
+/// (`note_strand_constants`).
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn wants_strands() -> bool {
-    on() && WIDTH.lock().unwrap_or_else(|e| e.into_inner()).first.is_none()
+pub(crate) fn wants_strands(hair_program: bool) -> bool {
+    copies_strands(on(), hair_program) && WIDTH.lock().unwrap_or_else(|e| e.into_inner()).first.is_none()
 }
 
 /// mac (`VICTORY_VISHAIR_PROBE`): the bytes of `t73` a hair draw reads at
@@ -1436,6 +1588,9 @@ pub(crate) fn report(frame: u64) {
     // mac: what the strand records and the draws' own constants say the
     // ribbon width is (`widths_line`).
     let strand_widths = widths_line();
+    // mac (`VICTORY_VISHAIR_PROBE`): what the window's strand draws asked to
+    // launch, against what their records say the work is (`take_counts`).
+    let strand_counts = take_counts();
     // mac (`VICTORY_CONSERVATIVE_EMULATE`): the window's draws that were encoded
     // a second time as their triangles' edges, for the pipelines that asked for
     // conservative rasterization (`crate::conservative`).
@@ -1465,6 +1620,7 @@ pub(crate) fn report(frame: u64) {
         strand_state = raster,
         strand_depth_always = raster_always,
         strand_widths,
+        strand_counts,
         cons_emulated,
         strand_snapshot = strand_snapshot,
         "hair locks held taken in the bitmap buffer, lanes that gave up waiting for one in the \
@@ -1708,7 +1864,7 @@ mod tests {
         // The nibble `rec[0x8c] >> 24` is the pixel program's first kill: one
         // bit a pixel of each 2x2 quad, and a nibble of zero is no pixel at all.
         let mut s = state();
-        s.record = Some((7, 0, Gates { task: 7, n: 4, strands: 9, mask: 0, instance: 3, alive: 0, looked: 0 }));
+        s.record = Some((7, 0, Gates { task: 7, n: 4, base: 0, strands: 9, mask: 0, instance: 3, alive: 0, looked: 0 }));
         let line = raster_line(&s);
         assert!(line.contains("rec=7 dither=0x0 n=4 strands=9 inst=3"), "{line}");
         s.record.as_mut().expect("a record").2.mask = 0b0101;
@@ -1846,12 +2002,17 @@ mod tests {
         let line = widths_text(&seeds, Some(&objects), Some(&strands));
         for want in [
             "draws=4",
+            // Which object record and which count byte the reading is: the
+            // fourth root constant indexes `t71`, the first picks the byte of
+            // `0x54` that is a strand's record count.
+            "obj=3",
+            "flag=0x00000000",
             "seed=1.000000..1.000000",
             "bits=0x3c00",
             "per_unit=0.003906..0.003906",
             "cap_len=2.5600..2.5600",
             "floor_len=0.000256..0.000256",
-            "n=2 stride=32 culled=1/2 halves=0.000000/1.000000/1.000000",
+            "n=2 base=0x0 stride=32 culled=1/2 halves=0.000000/1.000000/1.000000",
         ] {
             assert!(line.contains(want), "{want:?} not in {line:?}");
         }
@@ -1864,9 +2025,96 @@ mod tests {
         let line = widths_text(&zero, Some(&objects), Some(&strands));
         assert!(line.contains("cap_len=never..never"), "{line}");
         assert!(line.contains("floor_len=never..never"), "{line}");
-        // No records read: the seed's part still prints, the rest says so.
+        // No strand records read: the seed's part still prints, the rest says
+        // so - and which of the two reads is the one the window did not make.
         let line = widths_text(&seeds, Some(&objects), None);
-        assert!(line.contains("n=- culled=- halves=-"), "{line}");
+        assert!(line.contains("n=- culled=- halves=- rec=1 t73=0"), "{line}");
+        let line = widths_text(&seeds, None, Some(&strands));
+        assert!(line.contains("n=- culled=- halves=- rec=0 t73=1"), "{line}");
+    }
+
+    #[test]
+    fn a_strand_sample_starts_where_the_object_s_record_says_its_strands_start() {
+        // One strand buffer holds every object's strands, so a walk from its
+        // head reads whichever object comes first. Here another object's three
+        // strands sit at the head with zero tails (every one of them culled),
+        // and this object's two are kept: a sample that starts at 0 says
+        // `culled=2/2` about the wrong strands.
+        let n = 2usize;
+        let stride = STRAND_RECORD * n;
+        let head = 3 * stride;
+        let mut bytes = vec![0u8; head + 2 * stride];
+        for s in 0..2 {
+            let at = head + s * stride + (n - 1) * STRAND_RECORD + STRAND_TAIL;
+            bytes[at..at + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+        }
+        // The first root constant 0: the base is the dword at `0x6c`.
+        let mut record = object(n as u32, (1, 1), 0xf, 1);
+        record[REC_BASE_ONE..REC_BASE_ONE + 4].copy_from_slice(&(head as u32).to_le_bytes());
+        let widths = strand_widths(&record, &bytes, 0).expect("a record");
+        assert_eq!(widths.base, head as u64, "0x6c when the constant is 0");
+        assert_eq!((widths.culled, widths.looked), (0, 2), "this object's, not the head's");
+        assert_eq!(widths.halves, (1.0, 1.0, 1.0));
+        // Anything else: `+0x7c + +0x80 * (flag - 1)`, so a flag of 2 steps
+        // once from `0x7c` and lands on the same strands.
+        let mut record = object(n as u32, (1, 1), 0xf, 1);
+        record[REC_BASE_STEP..REC_BASE_STEP + 4].copy_from_slice(&(head as u32).to_le_bytes());
+        let widths = strand_widths(&record, &bytes, 2).expect("a record");
+        assert_eq!(widths.base, head as u64, "0x7c + 0x80 * (flag - 1)");
+        assert_eq!((widths.culled, widths.looked), (0, 2));
+        // The compute path's reading of the same record agrees, and its own
+        // line prints the base it walked from.
+        let gates = gates(&record, &bytes, 2).expect("a record");
+        assert_eq!((gates.base, gates.alive, gates.looked), (head as u64, 2, 2));
+        assert!(work_line(Some([1, 1, 1]), [64, 1, 1], None, Some(gates)).contains("base=0x60"));
+        // A base past the captured bytes is no sample at all, not a wrong one.
+        let mut record = object(n as u32, (1, 1), 0xf, 1);
+        record[REC_BASE_ONE..REC_BASE_ONE + 4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        let widths = strand_widths(&record, &bytes, 0).expect("a record");
+        assert_eq!((widths.culled, widths.looked), (0, 0));
+    }
+
+    #[test]
+    fn the_strand_records_are_copied_for_the_vis_hair_probe_alone() {
+        // c7-a and c7-b set `VICTORY_VISHAIR_PROBE` and not `VICTORY_HAIR_PROBE`
+        // (`header.txt`) and printed `n=- culled=- halves=-` in every window.
+        // The copy of `t73` was gated on the hair probe's switch through the
+        // draw's `hair` flag, so the records the line reads were never taken:
+        // the rule is the vis-hair probe and the draw's programs, nothing else.
+        assert!(copies_strands(true, true), "the vis-hair probe, a hair draw");
+        assert!(!copies_strands(false, true), "off: nothing is copied");
+        assert!(!copies_strands(true, false), "another draw reads other slots");
+    }
+
+    #[test]
+    fn a_window_s_strand_counts_are_what_its_draws_asked_for() {
+        // The two numbers the scalp question compares: what a draw launches
+        // (`inst=`) against the strands its record names (`strands=`).
+        let mut counts = DrawCounts {
+            draws: 0,
+            verts: None,
+            instances: None,
+            indirect: 0,
+        };
+        assert_eq!(counts_text(&counts), "-", "a window without a strand draw");
+        counts.draws = 3;
+        counts.verts = Some((178, 178));
+        counts.instances = Some((67, 5579));
+        assert_eq!(counts_text(&counts), "draws=3 verts=178..178 inst=67..5579");
+        // A draw issued from a record table has no counts of its own here: it
+        // is counted apart rather than read twice.
+        counts.indirect = 2;
+        let line = counts_text(&counts);
+        assert!(line.ends_with(" indirect=2"), "{line}");
+        let steps_only = DrawCounts {
+            draws: 2,
+            verts: None,
+            instances: None,
+            indirect: 2,
+        };
+        assert_eq!(counts_text(&steps_only), "draws=2 verts=- inst=- indirect=2");
+        let none = DrawCounts::default();
+        assert_eq!(counts_text(&none), "-", "no draw, no counts");
     }
 
     #[test]

@@ -360,6 +360,9 @@ mod waterfall_tests;
 mod walk;
 #[cfg(test)]
 mod walk_tests;
+mod width_scale;
+#[cfg(test)]
+mod width_scale_tests;
 #[cfg(test)]
 mod whole_wave_tests;
 mod wave;
@@ -1089,6 +1092,16 @@ pub struct Options {
     /// buffer almost empty. Not exact, and not for a default. The shader cache
     /// keys on it. Applied where the structure is built, not in `lower`.
     pub strand_no_kill: bool,
+    /// The strand hair's vertex program's ribbon width is multiplied by this
+    /// factor (an `f32`'s bits, since [`Options`] is `Eq`): the three literals
+    /// the program composes its width out of are rewritten to `k` times what
+    /// they are, which is `k` times the width it computes after its clamp
+    /// ([`width_scale`]). Set for one program only, the strand hair's vertex
+    /// program (`VICTORY_HAIR_WIDTH_SCALE=<k>`, mac), whose ribbons are
+    /// sub-pixel in a close-up whatever the pipeline covers; `None` (the
+    /// default) is the console's own program. Not exact - a literal rounds -
+    /// and not for a default. The shader cache keys on it.
+    pub strand_width_scale: Option<u32>,
     /// In halves, the analysis of which values are the same in every lane
     /// of a console wave (`lower::halves::lane_uniform`, what a first-lane
     /// read is kept for) no longer takes three lane-dependent inputs as
@@ -1334,6 +1347,11 @@ fn prepare_for(container: &[u8], options: Options) -> Result<Prepared<'_>, Shade
     let mut code = native.patched_code();
     if options.pppc_wave64 {
         pppc::keep_empty_waves(&native, options, &mut code)?;
+    }
+    // mac (`Options::strand_width_scale`): the strand hair's ribbon width,
+    // scaled after the clamp its own program applies to it.
+    if let Some(k) = options.strand_width_scale {
+        width_scale::apply(&mut code, f32::from_bits(k));
     }
     let (mut p, mut st) = crate::range::build(&code, native.wave64, native.vgprs)?;
     if options.thread_counts && native.stage == HwStage::Cs {

@@ -67,9 +67,14 @@ fn next_wrap_id() -> u64 {
 
 /// Wraps by their start.
 static WRAPS: RwLock<BTreeMap<usize, Wrap>> = RwLock::new(BTreeMap::new());
-/// Ranges asked for that ran past their wrap, and lookups that found none.
+/// Ranges asked for that ran past their wrap, lookups that found none, and
+/// lookups of an address of 0.
 static CROSSINGS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
+/// Lookups that asked where an address of 0 is: an unset slot, not title
+/// memory a wrap could hold. Counted apart from [`MISSES`], which is what the
+/// title named and the port could not place.
+static MISS_AT_ZERO: AtomicU64 = AtomicU64::new(0);
 /// Pages wrapped on demand for a draw's buffer slot, where a lookup found no
 /// wrap and the title had the memory there ([`translate_slot`]).
 static ON_DEMAND_WRAPS: AtomicU64 = AtomicU64::new(0);
@@ -875,7 +880,11 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
 #[track_caller]
 fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(Place, bool)> {
     if va == 0 {
-        MISSES.fetch_add(1, Ordering::Relaxed);
+        // An unset slot: the title named no address at all, so no wrap could
+        // hold it and none is missing (`wrap_page_holding` has no page at 0
+        // either). Counted apart, so the frame line's misses stay the
+        // addresses the title named and the port could not place.
+        MISS_AT_ZERO.fetch_add(1, Ordering::Relaxed);
         if !fine_on() {
             note_miss();
         }
@@ -3357,9 +3366,10 @@ fn most_of(map: &BTreeMap<usize, Wrap>, lo: usize, hi: usize) -> Option<(u32, u3
 }
 
 /// (bytes wrapped now, wraps, wraps refused, ranges past their wrap,
-/// lookups outside every wrap, pages wrapped on demand for a draw's buffer)
-/// so far.
-pub(crate) fn counts() -> (u64, usize, u64, u64, u64, u64) {
+/// lookups outside every wrap, lookups of an address of 0, pages wrapped on
+/// demand for a draw's buffer) so far - all since the run began, none of them
+/// per frame or per line.
+pub(crate) fn counts() -> (u64, usize, u64, u64, u64, u64, u64) {
     let wraps = WRAPS.read().unwrap_or_else(|e| e.into_inner()).len();
     (
         WRAPPED.load(Ordering::Relaxed),
@@ -3367,6 +3377,7 @@ pub(crate) fn counts() -> (u64, usize, u64, u64, u64, u64) {
         REFUSED.load(Ordering::Relaxed),
         CROSSINGS.load(Ordering::Relaxed),
         MISSES.load(Ordering::Relaxed),
+        MISS_AT_ZERO.load(Ordering::Relaxed),
         ON_DEMAND_WRAPS.load(Ordering::Relaxed),
     )
 }
@@ -3393,6 +3404,22 @@ mod tests {
     }
 
     use super::*;
+
+    /// A lookup of an address of 0 is an unset slot, not a wrap the port
+    /// failed to make: it is counted apart, so the frame line's misses stay
+    /// what the title named and the port could not place. Before this, every
+    /// unset slot in every descriptor heap and every vertex slot of a draw
+    /// raised the "found no wrap" count that show-ow2 was read for.
+    #[test]
+    fn a_lookup_of_an_address_of_zero_is_not_a_missing_wrap() {
+        let _held = counting_tests();
+        let (.., misses, at_zero, _) = counts();
+        assert!(translate_checked(0, 4096).is_none(), "an address of 0 is nowhere");
+        assert!(translate_checked(0, 4).is_none());
+        let (.., misses_after, at_zero_after, _) = counts();
+        assert_eq!(at_zero_after - at_zero, 2, "counted apart");
+        assert_eq!(misses_after, misses, "and not among the missing wraps");
+    }
 
     #[test]
     fn shader_feedback_leaves_cpu_only_commits_lazy() {

@@ -799,10 +799,17 @@ fn fill(
 fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std::time::Instant, take_us: u64) {
     made.parts.take = take_us;
     for c in taken.drain(..) {
-        if let Some(Fit::Made(t)) = c.into
-            && let Some(old) = s.handles.get_mut(&c.handle).and_then(|h| h.shown.replace(Arc::new(*t)))
-        {
-            made.retired.push((old, if c.grow { Slots::Keep } else { Slots::Strip }));
+        if let Some(Fit::Made(t)) = c.into {
+            let fresh = Arc::new(*t);
+            match s.handles.get_mut(&c.handle).and_then(|h| h.shown.replace(fresh.clone())) {
+                Some(old) => made.retired.push((old, if c.grow { Slots::Keep } else { Slots::Strip })),
+                // The handle went while the fill ran with the state released: the
+                // title released the texture it was placed at
+                // ([`loaded_texture_released`]). The texture this drain made for it
+                // is no one's, so it goes back and its bytes with it, instead of
+                // staying counted in `texture_mib` for the rest of the run.
+                None => made.retired.push((fresh, Slots::Leave)),
+            }
         }
         if let Some(h) = s.handles.get_mut(&c.handle)
             && !h.cpu_read

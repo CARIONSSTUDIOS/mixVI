@@ -1,5 +1,6 @@
-//! mac: detile a frame's dirty textures on the submit worker instead of on the
-//! render thread (`VICTORY_METAL_ASYNC_UPLOAD=1`, off by default).
+//! mac: where a frame's dirty textures are detiled, and which thread pays for
+//! it (`VICTORY_METAL_ASYNC_UPLOAD=1` and `VICTORY_DETILE_EARLY=1`, both off by
+//! default).
 //!
 //! `execute()` runs `upload_viewed()` before it submits any of a frame's
 //! segments ([`crate::metal::queue`]), and that call detiles every dirty
@@ -29,10 +30,43 @@
 //! `memory::BUILDING` as the batches' does -- so a deferred unmap still waits
 //! for the copy to have run.
 //!
+//! **`VICTORY_DETILE_EARLY=1`.** The order above is the whole reason a batch
+//! waits for the detile: Metal runs buffers in commit order, so a batch
+//! committed after the copies' buffer cannot execute before them, and nothing
+//! else about a batch is owed the detile's result -- a segment is encoded from
+//! words `pump` already cut, and no draw resolves a texture until the GPU runs
+//! it. What the CPU wait does buy is that the copies' buffer is committed only
+//! once its staging bytes exist. This switch keeps the FIFO place and moves
+//! that wait off the frame: the detile is made on a thread of its own
+//! (`crate::metal::queue`'s detile thread), started the moment the `Refresh`
+//! job is enqueued, so it runs while the submit worker is still committing
+//! what it has -- the frame before's tail, which is where the GPU goes idle --
+//! and the worker's `Refresh` job only commits copies that are already made.
+//! The wait that is left, the field `detile_wait_ms` on the 5 s line, is what
+//! the worker spent on them.
+//!
 //! The rules are plain std, so their tests run everywhere.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::sync::OnceLock;
+
+const ASYNC_UPLOAD: &str = "VICTORY_METAL_ASYNC_UPLOAD";
+const EARLY: &str = "VICTORY_DETILE_EARLY";
+
+/// Who detiles and uploads the frame's viewed textures, as the switches say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// The render thread detiles and enqueues the uploads itself, as it always
+    /// has.
+    Inline,
+    /// The render thread enqueues a `Refresh` job; the submit worker detiles
+    /// it and commits the uploads that produced before it pops anything else.
+    Worker,
+    /// The render thread enqueues the `Refresh` job in the same place and
+    /// starts the detile on a thread of its own; the worker commits the copies
+    /// that thread made, waiting for them only as long as they are not ready.
+    Early,
+}
 
 /// Who detiles and uploads the frame's viewed textures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,67 +80,156 @@ pub(crate) enum Route {
     /// The render thread enqueues a `Refresh` job; the submit worker detiles
     /// it and commits the uploads that produced before it pops anything else.
     Worker,
+    /// The same `Refresh` job, for copies a thread of its own is making
+    /// ([`Mode::Early`]).
+    Early,
 }
 
 /// Which way `upload_viewed` takes: `full` for the frame's one full refresh
 /// (a new frame), `pending` when something partial is waiting for this
 /// submission (an untried texture, a material poll, a viewed-mip copy or a
-/// larp handle's change), `async_upload` as [`on`] returned.
+/// larp handle's change), `mode` as [`mode`] returned.
 ///
-/// Only the full refresh goes to the worker. The partial ones are made by a
-/// mid-frame `sync_heaps` precisely so that *this* submission's lists find
+/// Only the full refresh leaves the render thread. The partial ones are made by
+/// a mid-frame `sync_heaps` precisely so that *this* submission's lists find
 /// them (see `upload_viewed`'s comment on `refresh_untried`), they are rare,
 /// and they are not the measured cost: leaving them inline keeps that path
 /// exactly as it was.
-pub(crate) fn route(full: bool, pending: bool, async_upload: bool) -> Route {
-    match (full, pending, async_upload) {
-        (true, _, true) => Route::Worker,
-        (true, _, false) => Route::Inline,
+pub(crate) fn route(full: bool, pending: bool, mode: Mode) -> Route {
+    match (full, pending, mode) {
+        (true, _, Mode::Early) => Route::Early,
+        (true, _, Mode::Worker) => Route::Worker,
+        (true, _, Mode::Inline) => Route::Inline,
         (false, true, _) => Route::Inline,
         (false, false, _) => Route::Nothing,
     }
 }
 
-/// Whether `VICTORY_METAL_ASYNC_UPLOAD=1`.
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = crate::switch::on("VICTORY_METAL_ASYNC_UPLOAD");
-        if on {
-            tracing::info!(
-                "VICTORY_METAL_ASYNC_UPLOAD=1: the frame's dirty textures are detiled and committed as uploads on the submit worker, in queue order, instead of on the render thread before the frame's first submission"
-            );
+/// Which switch is on, read once.
+pub(crate) fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = mode_of(crate::switch::on(EARLY), crate::switch::on(ASYNC_UPLOAD));
+        match mode {
+            Mode::Early => tracing::info!(
+                "{EARLY}=1: the frame's dirty textures are detiled on a thread of their own, started where the \\
+                 Refresh job is enqueued and committed by the submit worker in queue order before the frame's \\
+                 batches, instead of by the worker between its own commits"
+            ),
+            Mode::Worker => tracing::info!(
+                "{ASYNC_UPLOAD}=1: the frame's dirty textures are detiled and committed as uploads on the submit \\
+                 worker, in queue order, instead of on the render thread before the frame's first submission"
+            ),
+            Mode::Inline => {}
         }
-        on
+        mode
     })
+}
+
+/// [`mode`] of the two switches already read. The early one wins when both are
+/// set: it is the same order with less of the detile on the paths that matter.
+fn mode_of(early: bool, async_upload: bool) -> Mode {
+    match (early, async_upload) {
+        (true, _) => Mode::Early,
+        (false, true) => Mode::Worker,
+        (false, false) => Mode::Inline,
+    }
+}
+
+/// What the front of the detile thread's results means for the frame whose
+/// `Refresh` job the submit worker is on. The thread is handed frames in the
+/// order their jobs were enqueued and hands them back in the same order, so the
+/// front is either this frame's, one that is already past, or one that is not
+/// yet -- and each of those has exactly one thing the worker may do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Front {
+    /// Nothing is made yet: wait for it.
+    Nothing,
+    /// This frame's copies, ready to commit.
+    Its,
+    /// A later frame's: this one's was never asked for, so the worker makes it.
+    Later,
+    /// An earlier frame's, whose job will never come back for it: drop it.
+    Older,
+}
+
+/// [`Front`] of a result queue whose front is `made` (`None` when it is empty),
+/// for the frame `frame`.
+pub(crate) fn front(made: Option<u64>, frame: u64) -> Front {
+    match made {
+        None => Front::Nothing,
+        Some(made) if made == frame => Front::Its,
+        Some(made) if made > frame => Front::Later,
+        Some(_) => Front::Older,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Route, route};
+    use super::{Front, Mode, Route, front, mode_of, route};
 
     #[test]
-    fn the_full_refresh_goes_to_the_worker_only_under_the_switch() {
-        assert_eq!(route(true, false, false), Route::Inline);
-        assert_eq!(route(true, false, true), Route::Worker);
+    fn the_full_refresh_leaves_the_render_thread_only_under_a_switch() {
+        assert_eq!(route(true, false, Mode::Inline), Route::Inline);
+        assert_eq!(route(true, false, Mode::Worker), Route::Worker);
+        assert_eq!(route(true, false, Mode::Early), Route::Early);
         // Untried textures waiting make no difference: the full refresh takes
         // them all, wherever it runs.
-        assert_eq!(route(true, true, false), Route::Inline);
-        assert_eq!(route(true, true, true), Route::Worker);
+        assert_eq!(route(true, true, Mode::Inline), Route::Inline);
+        assert_eq!(route(true, true, Mode::Worker), Route::Worker);
+        assert_eq!(route(true, true, Mode::Early), Route::Early);
     }
 
     #[test]
     fn a_mid_frame_partial_upload_stays_on_the_render_thread() {
         // It exists so that this submission's own lists find it: same
-        // thread, before this submission's batches, with or without the
-        // switch.
-        assert_eq!(route(false, true, false), Route::Inline);
-        assert_eq!(route(false, true, true), Route::Inline);
+        // thread, before this submission's batches, whatever the switch.
+        for mode in [Mode::Inline, Mode::Worker, Mode::Early] {
+            assert_eq!(route(false, true, mode), Route::Inline, "{mode:?}");
+        }
     }
 
     #[test]
     fn nothing_pending_uploads_nothing() {
-        assert_eq!(route(false, false, false), Route::Nothing);
-        assert_eq!(route(false, false, true), Route::Nothing);
+        for mode in [Mode::Inline, Mode::Worker, Mode::Early] {
+            assert_eq!(route(false, false, mode), Route::Nothing, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn the_early_switch_wins_when_both_are_set() {
+        assert_eq!(mode_of(false, false), Mode::Inline);
+        assert_eq!(mode_of(false, true), Mode::Worker);
+        assert_eq!(mode_of(true, false), Mode::Early);
+        assert_eq!(mode_of(true, true), Mode::Early);
+    }
+
+    #[test]
+    fn the_result_queue_only_ever_offers_this_frames_copies() {
+        // The frame the worker is on, with that frame's result at the front:
+        // the one case it may commit.
+        assert_eq!(front(Some(41), 41), Front::Its);
+        // An empty queue is a wait, never a "nothing to do".
+        assert_eq!(front(None, 41), Front::Nothing);
+        // A frame the thread has run past, whose job was never enqueued: the
+        // worker makes the copies itself rather than waiting for ever.
+        assert_eq!(front(Some(42), 41), Front::Later);
+        assert_eq!(front(Some(100), 41), Front::Later);
+        // A frame the worker is already past, whose copies nobody will commit:
+        // they are dropped and the next one looked at, not committed.
+        assert_eq!(front(Some(40), 41), Front::Older);
+    }
+
+    #[test]
+    fn the_worker_walks_the_results_in_the_order_they_were_asked_for() {
+        // Three frames handed over in order (7, 8, 9) and taken by their own
+        // jobs in the same order: the front is that frame's every time, and the
+        // queue behind it is never mistaken for it.
+        let mut made: Vec<u64> = vec![7, 8, 9];
+        for frame in [7u64, 8, 9] {
+            assert_eq!(front(made.first().copied(), frame), Front::Its, "frame {frame}");
+            made.remove(0);
+        }
+        assert_eq!(front(made.first().copied(), 9), Front::Nothing, "drained");
     }
 }

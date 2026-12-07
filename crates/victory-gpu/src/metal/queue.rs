@@ -115,10 +115,13 @@ enum SubmitJob {
     },
     /// `VICTORY_METAL_ASYNC_UPLOAD=1`: the frame's detile, in the place the
     /// [`Self::Uploads`] job used to take (see [`upload_viewed`]). The worker
-    /// runs it and commits what it made before it pops anything else.
+    /// runs it and commits what it made before it pops anything else. Under
+    /// `VICTORY_DETILE_EARLY=1` (`early`) a thread of its own has made the
+    /// copies already, and the worker only commits them.
     Refresh {
         seq: u64,
         frame: u64,
+        early: bool,
     },
     Signal {
         fence: usize,
@@ -835,9 +838,13 @@ static SYNC_HEAPS_NS: AtomicU64 = AtomicU64::new(0);
 static PUMP_NS: AtomicU64 = AtomicU64::new(0);
 static ENCODE_NS: AtomicU64 = AtomicU64::new(0);
 static REAP_NS: AtomicU64 = AtomicU64::new(0);
-/// CPU time in the submit worker's [`SubmitJob::Refresh`] detile
-/// (`VICTORY_METAL_ASYNC_UPLOAD=1`).
+/// CPU time in the frame's detile
+/// (`VICTORY_METAL_ASYNC_UPLOAD=1`, `VICTORY_DETILE_EARLY=1`), wherever it ran.
 static UPLOAD_JOB_NS: AtomicU64 = AtomicU64::new(0);
+/// CPU time the submit worker's [`SubmitJob::Refresh`] job spent on the frame's
+/// detile: all of it when it makes the copies itself, the wait for the detile
+/// thread when that thread made them. The frame line's `detile_wait_ms`.
+static DETILE_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Command buffers committed to Metal's one queue, and the segments they
 /// encoded, since the last frame summary: the frame line's buffers a frame and
@@ -859,9 +866,9 @@ pub(super) fn buffer_counts(clear: bool) -> (u64, u64) {
 
 /// Upload, completion, heap sync, queue pump, encode and reap CPU time
 /// accumulated since the last summary. `UPLOAD_NS` is the render thread's
-/// `upload_viewed()`; under `VICTORY_METAL_ASYNC_UPLOAD=1` the detile's time
-/// is [`UPLOAD_JOB_NS`] on the submit worker instead, so the two add up to
-/// what `upload_ms` used to be.
+/// `upload_viewed()`; under `VICTORY_METAL_ASYNC_UPLOAD=1` and
+/// `VICTORY_DETILE_EARLY=1` the detile's time is [`UPLOAD_JOB_NS`] off that
+/// thread instead, so the two add up to what `upload_ms` used to be.
 pub(super) fn phase_ns(clear: bool) -> [u64; 6] {
     [&UPLOAD_NS, &COMPLETE_NS, &SYNC_HEAPS_NS, &PUMP_NS, &ENCODE_NS, &REAP_NS].map(|counter| {
         if clear {
@@ -873,12 +880,23 @@ pub(super) fn phase_ns(clear: bool) -> [u64; 6] {
 }
 
 /// CPU time the submit worker spent detiling a frame's viewed textures
-/// (`VICTORY_METAL_ASYNC_UPLOAD=1`), cleared when `clear`.
+/// (`VICTORY_METAL_ASYNC_UPLOAD=1`, `VICTORY_DETILE_EARLY=1`), cleared when
+/// `clear`.
 pub(super) fn upload_job_ns(clear: bool) -> u64 {
     if clear {
         UPLOAD_JOB_NS.swap(0, Ordering::Relaxed)
     } else {
         UPLOAD_JOB_NS.load(Ordering::Relaxed)
+    }
+}
+
+/// CPU time the submit worker spent on a frame's detile: making it, or waiting
+/// for the detile thread that made it, cleared when `clear`.
+pub(super) fn detile_wait_ns(clear: bool) -> u64 {
+    if clear {
+        DETILE_WAIT_NS.swap(0, Ordering::Relaxed)
+    } else {
+        DETILE_WAIT_NS.load(Ordering::Relaxed)
     }
 }
 
@@ -891,7 +909,8 @@ pub(super) fn upload_job_ns(clear: bool) -> u64 {
 /// the frame's uploads are on the submit queue before submitting its batch.
 /// `VICTORY_METAL_ASYNC_UPLOAD=1` takes it on the submit worker instead, for
 /// the frame's full refresh ([`crate::metal_async_upload`]): a job here, the
-/// detile and its commit there.
+/// detile and its commit there. `VICTORY_DETILE_EARLY=1` takes it on the
+/// detile thread: the job here, the detile there, its commit on the worker.
 static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
 
 fn upload_viewed() {
@@ -920,26 +939,37 @@ fn upload_viewed() {
         || super::texture::viewedmips::has_work()
         || super::larp_textures::pending();
     use crate::metal_async_upload::{self, Route};
-    let full_on_worker = match metal_async_upload::route(full, pending, metal_async_upload::on()) {
-        Route::Nothing => return,
-        Route::Worker => true,
-        Route::Inline => false,
-    };
+    let route = metal_async_upload::route(full, pending, metal_async_upload::mode());
+    if route == Route::Nothing {
+        return;
+    }
     if super::metal().is_none() {
         return;
     }
-    if full_on_worker {
-        // Detiled and committed on the submit worker, in the queue's own
-        // order: nothing enqueued after this job can reach the GPU first
+    if let Route::Worker | Route::Early = route {
+        // Detiled and committed in the queue's own order: the copies are
+        // committed by the submit worker before the frame's batches, so
+        // nothing enqueued after this job can reach the GPU first
         // (`crate::metal_async_upload`).
         //
         // `BUILDING.read()` across the enqueue, as `pump` holds it across its
         // own (`submit_chunk`): a deferred unmap takes `BUILDING.write()`
         // before it samples `pending_token()`, so it captures a token at or
         // after this job's, and cannot free the title's pages while the
-        // worker's copy is still to read them.
+        // detile's copy is still to read them. The detile below therefore
+        // starts only after that token exists.
         let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
-        enqueue_submit(SubmitJob::Refresh { seq: 0, frame });
+        // A frame the detile thread could not be handed stays the worker's, so
+        // that the job ahead of the frame's batches is run, not waited on.
+        let early = route == Route::Early && detile_thread();
+        enqueue_submit(SubmitJob::Refresh { seq: 0, frame, early });
+        if early {
+            // `VICTORY_DETILE_EARLY=1`: the detile starts here, on a thread of
+            // its own, so it runs while the worker is still committing what it
+            // has and the worker's `Refresh` job only commits copies that are
+            // already made.
+            post_detile(frame);
+        }
         return;
     }
     let started = std::time::Instant::now();
@@ -949,6 +979,122 @@ fn upload_viewed() {
         return;
     }
     enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+}
+
+/// A frame's detile made on a thread of its own (`VICTORY_DETILE_EARLY=1`):
+/// the frames whose detile is to be made, in the order their `Refresh` jobs
+/// were enqueued, and the copies each made, in the same order.
+struct Detiles {
+    wanted: VecDeque<u64>,
+    made: VecDeque<(u64, super::Stream, Vec<super::texture::Staging>)>,
+}
+static DETILES: Mutex<Detiles> = Mutex::new(Detiles { wanted: VecDeque::new(), made: VecDeque::new() });
+/// Wakes the detile thread when a frame is wanted and the submit worker when
+/// one is made. One condition variable for both, notified with `notify_all`
+/// so that neither can be the one whose wake-up is lost.
+static DETILES_CV: Condvar = Condvar::new();
+/// Detiles the detile thread panicked out of, so the panic is said once and
+/// counted rather than logged on every frame.
+static DETILE_PANICS: AtomicU64 = AtomicU64::new(0);
+
+/// Starts the detile thread, once, and says whether it runs. A thread that
+/// could not be started is not an error to hide: every frame it was handed
+/// would be a frame the submit worker waited for for ever, so the caller keeps
+/// the copies on the worker instead ([`Mode::Worker`]'s path).
+///
+/// [`Mode::Worker`]: crate::metal_async_upload::Mode::Worker
+fn detile_thread() -> bool {
+    static RUNNING: OnceLock<bool> = OnceLock::new();
+    *RUNNING.get_or_init(|| {
+        let spawned = std::thread::Builder::new().name("victory metal detile".into()).spawn(|| {
+            victory_core::thread_qos::mark(victory_core::thread_qos::Role::Frame);
+            loop {
+                let frame = {
+                    let mut d = DETILES.lock().unwrap_or_else(|e| e.into_inner());
+                    while d.wanted.is_empty() {
+                        d = DETILES_CV.wait(d).unwrap_or_else(|e| e.into_inner());
+                    }
+                    d.wanted.pop_front().unwrap()
+                };
+                let started = std::time::Instant::now();
+                let guard = {
+                    let _lock = stall_watch::enter(Site::UploadLock);
+                    UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+                };
+                let made = {
+                    let _detile = stall_watch::enter(Site::Detile);
+                    // A detile that panics must not take the frame's copies with
+                    // it: the submit worker is waiting on this queue and would
+                    // wait for ever. It gets an empty result, so the frame keeps
+                    // the pictures it had, once, with the panic said out loud.
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        collect_uploads(frame, true)
+                    }))
+                    .unwrap_or_else(|_| {
+                        if DETILE_PANICS.fetch_add(1, Ordering::Relaxed) == 0 {
+                            tracing::error!(
+                                frame,
+                                "metal detile: the detile thread panicked; the frame's copies are skipped"
+                            );
+                        }
+                        (super::Stream::default(), Vec::new())
+                    })
+                };
+                drop(guard);
+                // The detile's own CPU time, wherever it ran: this plus the
+                // render thread's `UPLOAD_NS` is what `upload_ms` used to be.
+                UPLOAD_JOB_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let mut d = DETILES.lock().unwrap_or_else(|e| e.into_inner());
+                let (stream, staging) = made;
+                d.made.push_back((frame, stream, staging));
+                DETILES_CV.notify_all();
+            }
+        });
+        match spawned {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::error!(
+                    ?e,
+                    "metal detile: the detile thread did not start; the frame's copies stay on the submit worker"
+                );
+                false
+            }
+        }
+    })
+}
+
+/// Hands frame `frame`'s detile to the detile thread. Called with the
+/// `Refresh` job already enqueued and only when [`detile_thread`] says it runs:
+/// the job's token is what keeps the title's pages until the copy has run, so
+/// the read must not start before it exists.
+fn post_detile(frame: u64) {
+    DETILES.lock().unwrap_or_else(|e| e.into_inner()).wanted.push_back(frame);
+    DETILES_CV.notify_all();
+}
+
+/// The copies the detile thread made for `frame`, waiting for them while it is
+/// still on them. `None` when it holds nothing for this frame, so that the
+/// caller makes them itself: the queue's order is what makes the copies safe,
+/// and it must not depend on the thread having taken the job.
+fn take_detile(frame: u64) -> Option<(super::Stream, Vec<super::texture::Staging>)> {
+    use crate::metal_async_upload::Front;
+    let _wait = stall_watch::enter(Site::DetileWait);
+    let mut d = DETILES.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        match crate::metal_async_upload::front(d.made.front().map(|&(f, _, _)| f), frame) {
+            Front::Nothing => d = DETILES_CV.wait(d).unwrap_or_else(|e| e.into_inner()),
+            Front::Its => {
+                let (_, stream, staging) = d.made.pop_front().unwrap();
+                return Some((stream, staging));
+            }
+            Front::Later => return None,
+            // Its job will never come back for it, so its copies would never be
+            // committed: they go with the stream.
+            Front::Older => {
+                d.made.pop_front();
+            }
+        }
+    }
 }
 
 /// The uploads frame `frame`'s viewed textures need, detiled into a stream of
@@ -1215,19 +1361,30 @@ fn workers() {
                         };
                         record_committed_token(seq, s);
                     }
-                    SubmitJob::Refresh { seq, frame } => {
+                    SubmitJob::Refresh { seq, frame, early } => {
                         // `VICTORY_METAL_ASYNC_UPLOAD=1`: the frame's detile,
                         // run and committed here so that nothing enqueued
                         // behind this job -- the frame's batches above all --
                         // can reach the GPU before the copies its draws read
-                        // (`crate::metal_async_upload`).
+                        // (`crate::metal_async_upload`). Under
+                        // `VICTORY_DETILE_EARLY=1` the detile thread made them
+                        // already, and what is left here is committing them.
                         let job_t0 = std::time::Instant::now();
-                        let (mut stream, staging) = {
-                            let _guard = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                            let _detile = stall_watch::enter(Site::Detile);
-                            collect_uploads(frame, true)
+                        let made = if early { take_detile(frame) } else { None };
+                        let (mut stream, staging) = match made {
+                            Some(made) => made,
+                            None => {
+                                let _guard = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                                let _detile = stall_watch::enter(Site::Detile);
+                                let made = collect_uploads(frame, true);
+                                UPLOAD_JOB_NS.fetch_add(job_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                made
+                            }
                         };
-                        UPLOAD_JOB_NS.fetch_add(job_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        // What the frame's detile cost this thread: all of it
+                        // when it made the copies, the wait for them when the
+                        // detile thread did.
+                        DETILE_WAIT_NS.fetch_add(job_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         let enc_t0 = std::time::Instant::now();
                         let _enc = stall_watch::enter(Site::Encode);
                         let res = if stream.is_empty() {

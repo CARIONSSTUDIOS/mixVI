@@ -260,9 +260,9 @@ mod waitstats;
 // the first part of a frame while the rest is encoded
 // (`VICTORY_METAL_EARLY_COMMIT`); plain std, so its tests run everywhere.
 mod metal_early;
-// mac: detile a frame's dirty textures on the submit worker instead of on the
-// render thread (`VICTORY_METAL_ASYNC_UPLOAD`); plain std, so its tests run
-// everywhere.
+// mac: where a frame's dirty textures are detiled -- the submit worker or a
+// thread of its own instead of the render thread (`VICTORY_METAL_ASYNC_UPLOAD`,
+// `VICTORY_DETILE_EARLY`); plain std, so its tests run everywhere.
 mod metal_async_upload;
 // mac: wait, per slot, for the title texture's memory a failed copy wanted, and
 // wake the slot the frame it arrives (`VICTORY_METAL_STANDIN_FIX`); plain std,

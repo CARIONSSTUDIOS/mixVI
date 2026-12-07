@@ -1198,6 +1198,11 @@ impl Recording {
             .find(|(_, v)| *v == Visibility::Pixel)
             .map_or(shader, |(s, _)| s);
         let dumping = crate::standin_by_program::dumping(&named.hash);
+        // mac: whether this draw's stages include the hair's, whose strand
+        // buffers the line fingerprints (`crate::hair_probe`); once a stage,
+        // and nothing at all with the switch off.
+        let hair = crate::hair_probe::on()
+            && p.stages.iter().any(|(shader, _)| crate::hair_probe::draws_hair(&shader.hash));
         let mut dump_reads: Vec<crate::standin_by_program::DumpRead> = Vec::new();
         // mac: the descriptors this stage reads, as the title's converter
         // listed them (`crate::standin_by_program::read_of`): only a slot one
@@ -1248,6 +1253,15 @@ impl Recording {
                             twin.needs_mirror(index, at),
                             read_picture(twin, index, at),
                         ));
+                    }
+                    // mac: a strand buffer a hair draw reads, fingerprinted at
+                    // encode time (`crate::hair_probe`): what the draw is
+                    // about to draw from, since a title buffer is wrapped in
+                    // place and these are the title's own bytes.
+                    if hair && u.kind == victory_shader::native::ResourceType::Srv
+                        && let Some((bytes, len)) = strand_bytes(at)
+                    {
+                        crate::hair_probe::note_strand(u.lower_bound, bytes, len);
                     }
                     // mac: this draw names this slot, so a stand-in in it is
                     // content missing on screen, not a heap entry no draw
@@ -2380,7 +2394,8 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
         {
             let rects = vertices / 3;
-            if rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first, None)), None).is_some() {
+            if rects > 0 && instances > 0 && let Some(p) = r.bind_draw_rects(Some((rects, first, None)), None) {
+                hair_draw(p, rects * 6, instances);
                 r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
                 r.probe_character_draw(None);
             }
@@ -2394,7 +2409,8 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             dropped(r.pipeline as This, crate::dropstat::Why::Primitive);
             return;
         };
-        if r.bind_draw().is_some() {
+        if let Some(p) = r.bind_draw() {
+            hair_draw(p, vertices, instances);
             match geometry {
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
                 None => r.current.stream.draw(kind, first, vertices, instances, first_instance),
@@ -2418,8 +2434,9 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                 let wide = idx_fmt == 42;
                 let skip = u64::from(first) * if wide { 4 } else { 2 };
                 if skip < u64::from(idx_size)
-                    && r.bind_draw_rects(Some((rects, 0, Some((idx_addr + skip, wide, base)))), None).is_some()
+                    && let Some(p) = r.bind_draw_rects(Some((rects, 0, Some((idx_addr + skip, wide, base)))), None)
                 {
+                    hair_draw(p, rects * 6, instances);
                     r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
                     r.probe_character_draw(None);
                 }
@@ -2445,7 +2462,8 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
             dropped(r.pipeline as This, crate::dropstat::Why::Place);
             return;
         };
-        if r.bind_draw().is_some() {
+        if let Some(p) = r.bind_draw() {
+            hair_draw(p, indices, instances);
             match geometry {
                 // The converter's emulation reads the indices from their
                 // start, at the first index.
@@ -2526,6 +2544,12 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             dropped(r.pipeline as This, crate::dropstat::Why::Pipeline);
             return;
         };
+        // mac: the hair probe counts the hair's own compute and the strand
+        // solver by program (`VICTORY_HAIR_PROBE`), by the pipeline the title
+        // dispatched.
+        if let Some((shader, _)) = p.stages.first() {
+            crate::hair_probe::note_dispatch(&shader.hash);
+        }
         let alternate = p.shadow_comparison().filter(|_| probe::compare_checkerboard_this_frame());
         let shadow_sample = p.shadow_sample_pipeline(probe::compare_checkerboard_this_frame)
             .and_then(|pipeline| probe::checkerboard_sample_capture().map(|dump| (pipeline, dump)));
@@ -3016,6 +3040,9 @@ impl Recording {
             let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.compute) else {
                 return true;
             };
+            if let Some((shader, _)) = p.stages.first() {
+                crate::hair_probe::note_dispatch(&shader.hash);
+            }
             let trace_capture = if max == 1 {
                 probe::gather_store_capture(p).or_else(|| p.pppc_trace_pipeline()
                     .and_then(|pipeline| probe::pppc_trace_capture().map(|dump| (pipeline, dump))))
@@ -3090,6 +3117,7 @@ impl Recording {
                 None
             };
             let Some(p) = self.bind_draw() else { return true };
+            hair_indirect(p, records_va, stride, max, count_va);
             let mut expands = Vec::new();
             for slot in 0..16u32 {
                 if p.vertex_slots & (1 << slot) == 0 {
@@ -3182,6 +3210,7 @@ impl Recording {
             None
         };
         let Some(p) = self.bind_draw_rects(None, direct_groups.map(|(_, word)| word)) else { return true };
+        hair_indirect(p, records_va, stride, max, count_va);
         if let Some((groups, _)) = direct_groups {
             self.current.stream.draw_mesh([groups, 1, 1], p.threads);
             tracing::info!(frame = crate::frame::current(), groups,
@@ -4166,6 +4195,56 @@ fn table_reach() -> u32 {
     *REACH.get_or_init(|| {
         std::env::var("VICTORY_METAL_TABLE_REACH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16)
     })
+}
+
+/// mac: one graphics draw's counts for the hair probe
+/// (`crate::hair_probe`, `VICTORY_HAIR_PROBE`): whether any of its stages is
+/// one of the hair's, and what it asked for.
+fn hair_draw(p: &crate::pipeline::metal::MetalPipeline, vertices: u32, instances: u32) {
+    crate::hair_probe::note_draw(
+        p.stages.iter().map(|(shader, _)| shader.hash.as_str()),
+        u64::from(vertices),
+        u64::from(instances),
+    );
+}
+
+/// mac: one hair draw issued from a record table (`crate::hair_probe`): the
+/// records are title memory, so what they ask for is read without a readback.
+fn hair_indirect(
+    p: &crate::pipeline::metal::MetalPipeline,
+    records: u64,
+    stride: u32,
+    max: u32,
+    count: Option<u64>,
+) {
+    if p.stages.iter().any(|(shader, _)| crate::hair_probe::draws_hair(&shader.hash)) {
+        crate::hair_probe::note_records(
+            records as *const u8,
+            stride,
+            max,
+            count.map(|va| va as *const u8),
+        );
+    }
+}
+
+/// mac: the title memory a strand read names, as the CPU sees it — a buffer's
+/// own memory (`buffer_bytes`), or the memory a placed buffer's view points
+/// at with its size (`descriptor::metal`'s `entry`, which lays a placed
+/// buffer out this way). The bytes the GPU reads are these, since a title
+/// buffer is wrapped in place with no copy (`crate::hair_probe`).
+fn strand_bytes(at: u64) -> Option<(*const u8, u64)> {
+    match &*crate::descriptor::view(at)? {
+        crate::descriptor::View::Shader(resource, _) => {
+            let (bytes, len) = crate::resource::buffer_bytes(*resource as This)?;
+            (!bytes.is_null() && len > 0).then_some((bytes.cast_const(), len))
+        }
+        crate::descriptor::View::Placed(_, resource, desc) if resource[0] == 1 => {
+            let va = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            (va != 0 && len > 0).then_some((va as *const u8, len))
+        }
+        _ => None,
+    }
 }
 
 /// What a read's record names and the size of its copy, for the dump

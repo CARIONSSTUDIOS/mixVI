@@ -1077,6 +1077,13 @@ impl Metal {
             if crate::standin_by_program::draws_on() {
                 tracing::info!(frame, programs = ?draws_by_program, "metal draws by program");
             }
+            // mac: whether the character's strand hair was drawn this window and
+            // what its strand buffers held (`VICTORY_HAIR_PROBE`): one run then
+            // says whether buzzed hair is a draw that did not happen, strand
+            // bytes that were not there, or neither.
+            if crate::hair_probe::on() {
+                crate::hair_probe::report(frame);
+            }
             p.report_gaps(frame);
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
         }

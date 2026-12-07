@@ -663,30 +663,39 @@ fn shader_opt_wide(value: Option<&str>) -> bool {
 
 /// The clean-up passes over each translated module
 /// (`victory_shader::emit::Options::shader_clean`; from notmytempo's
-/// `emit/bitcode/opt.rs`): `VICTORY_SHADER_CLEAN=1` turns them on, every
-/// pass unless `VICTORY_SHADER_CLEAN_PASSES` names some (a mask of
-/// `victory_shader::emit::clean`'s bits, decimal or `0x` hex: 1 dead code,
-/// 2 constants and identities, 4 one instruction for one value, 8 what a
-/// branch taken says, 16 one read for one place within a block). Off by
-/// default. Exact: fewer instructions, the same results. It changes every
-/// translation, so the first run with it translates every program again.
+/// `emit/bitcode/opt.rs`): every pass, unless `VICTORY_SHADER_CLEAN_PASSES`
+/// names some (a mask of `victory_shader::emit::clean`'s bits, decimal or
+/// `0x` hex: 1 dead code, 2 constants and identities, 4 one instruction for
+/// one value, 8 what a branch taken says, 16 one read for one place within a
+/// block). On unless `VICTORY_SHADER_CLEAN` reads `0`
+/// ([`crate::switch::on_unless_off`]): they are the translation, not an
+/// experiment, so a run compares them by switching them off. Exact, and the
+/// same results: their own tests, and `capture_scan::shader_clean_scan`'s
+/// check of the SSA form and of what a program does, over the recorded
+/// containers. On this sample they are 26.7 % of the translation. They change
+/// every translation, so the first run with them translates every program
+/// again.
 pub(crate) fn shader_clean() -> u32 {
     static PASSES: OnceLock<u32> = OnceLock::new();
     *PASSES.get_or_init(|| {
-        let on = std::env::var("VICTORY_SHADER_CLEAN").ok();
+        let on = crate::switch::on_unless_off("VICTORY_SHADER_CLEAN");
         let passes = std::env::var("VICTORY_SHADER_CLEAN_PASSES").ok();
-        let passes = shader_clean_passes(on.as_deref(), passes.as_deref());
+        let passes = shader_clean_passes(on, passes.as_deref());
         if passes != 0 {
-            tracing::info!(passes, "VICTORY_SHADER_CLEAN=1: translated modules get the clean-up passes (notmytempo)");
+            tracing::info!(
+                passes,
+                "the clean-up passes are on (VICTORY_SHADER_CLEAN=0 turns them off; notmytempo)"
+            );
         }
         passes
     })
 }
 
-/// [`shader_clean`]'s passes from the two variables; 0 (off) unless the
-/// first is `1`, every pass unless the second is a number.
-fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
-    if on.map(str::trim) != Some("1") {
+/// [`shader_clean`]'s passes from the two variables; 0 when
+/// `VICTORY_SHADER_CLEAN` reads `0`, every pass unless the second names a
+/// mask.
+fn shader_clean_passes(on: bool, passes: Option<&str>) -> u32 {
+    if !on {
         return 0;
     }
     let all = victory_shader::emit::clean::ALL;
@@ -700,19 +709,31 @@ fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
 #[cfg(test)]
 mod shader_clean_tests {
     use super::shader_clean_passes;
+    use crate::switch::value_is_on_by_default;
+    use std::ffi::OsStr;
 
+    /// The passes are the translation and not an experiment: a run that says
+    /// nothing about `VICTORY_SHADER_CLEAN` gets every one of them, and a run
+    /// turns them off by spelling `0`, and only so.
+    /// `VICTORY_SHADER_CLEAN_PASSES` still names a mask.
     #[test]
-    fn the_clean_up_switch_is_off_or_names_its_passes() {
+    fn the_clean_up_passes_are_on_unless_the_switch_says_off() {
         let all = victory_shader::emit::clean::ALL;
-        assert_eq!(shader_clean_passes(None, None), 0);
-        assert_eq!(shader_clean_passes(Some("0"), Some("31")), 0);
-        assert_eq!(shader_clean_passes(Some("on"), None), 0);
-        assert_eq!(shader_clean_passes(Some(" 1 "), None), all);
-        assert_eq!(shader_clean_passes(Some("1"), Some("lots")), all);
-        assert_eq!(shader_clean_passes(Some("1"), Some("6")), 6);
-        assert_eq!(shader_clean_passes(Some("1"), Some("0x1")), 1);
-        assert_eq!(shader_clean_passes(Some("1"), Some("0xffff")), all);
-        assert_eq!(shader_clean_passes(Some("1"), Some("0")), 0);
+        let passes = |on: Option<&str>, mask: Option<&str>| {
+            shader_clean_passes(value_is_on_by_default(on.map(OsStr::new)), mask)
+        };
+        assert_eq!(passes(None, None), all);
+        assert_eq!(passes(Some("1"), None), all);
+        assert_eq!(passes(Some("0"), None), 0);
+        assert_eq!(passes(Some("0"), Some("31")), 0);
+        assert_eq!(passes(None, Some("6")), 6);
+        assert_eq!(passes(Some("1"), Some("0x1")), 1);
+        assert_eq!(passes(Some("1"), Some("lots")), all);
+        assert_eq!(passes(Some("1"), Some("0xffff")), all);
+        assert_eq!(passes(None, Some("0")), 0);
+        for value in ["", "on", "true", " 0"] {
+            assert_eq!(passes(Some(value), None), all, "{value:?}");
+        }
     }
 }
 

@@ -1127,13 +1127,16 @@ pub struct Options {
     /// The shader cache keys on it. Mac.
     pub halves_order: bool,
     /// The clean-up passes run over each translated module before it is
-    /// written ([`clean`]: a set of its bits; 0, the default: none, the
-    /// module as lowering made it). Every pass is exact: the program
+    /// written ([`clean`]: a set of its bits; 0: none, the module as
+    /// lowering made it). Every pass is exact: the program
     /// computes the same values and has the same effects for every input,
     /// with fewer instructions (unread values and duplicates left out,
     /// integer constants folded, guards a branch already decided taken as
     /// decided). From notmytempo (ryriiiigh), `emit/bitcode/opt.rs`. The
-    /// shader cache keys on it. Mac.
+    /// shader cache keys on it. Mac: the port asks for every pass
+    /// (`victory-gpu`'s `mac_switches::shader_clean`, `VICTORY_SHADER_CLEAN=0`
+    /// turns them off); this crate's default is 0, the translation of the
+    /// rounds before.
     pub shader_clean: u32,
     /// With [`Options::halves_whole_wave`]: a first-lane read under a
     /// narrowed EXEC is handed over across the halves at one group barrier

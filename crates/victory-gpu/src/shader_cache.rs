@@ -509,6 +509,16 @@ fn settings_key(build: &[u8; 32], options: victory_shader::emit::Options) -> [u8
     } else {
         key
     };
+    // And the exact first-lane read under a narrowed EXEC
+    // (`VICTORY_FIRST_LANE_EXACT=0` keeps the host wave's); off, nothing.
+    let key = if options.first_lane_exact {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"first lane exact");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the BVH tests that all miss (`VICTORY_BVH_MISS=1`); off, nothing.
     let key = if options.bvh_miss {
         let mut h = blake3::Hasher::new();
@@ -896,6 +906,9 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
         lds_rounds: crate::mac_switches::lds_rounds(),
+        // A first-lane read under a narrowed EXEC answers that EXEC's first
+        // lane (`VICTORY_FIRST_LANE_EXACT=0` keeps the host wave's).
+        first_lane_exact: crate::mac_switches::first_lane_exact(),
         descriptor_as_data: descriptor_as_data(),
         halves_whole_wave: crate::mac_switches::whole_wave(),
         // Per program (`host_shader_with`, `VICTORY_HALVES_WHOLE_WAVE_LDS`).
@@ -1544,6 +1557,16 @@ mod tests {
         assert!(!rounds_on(true, Some("0")), "0 goes back to the turns");
         assert!(!rounds_on(false, None), "no rounds without the locks");
         assert!(!rounds_on(false, Some("1")), "nor when asked for");
+    }
+
+    /// `VICTORY_FIRST_LANE_EXACT` changes the translation, so the cache keys
+    /// on it; off, the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_the_exact_first_lane_read() {
+        let off = victory_shader::emit::Options::default();
+        let on = victory_shader::emit::Options { first_lane_exact: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { first_lane_exact: false, ..off }));
     }
 
     /// `VICTORY_BVH_MISS` changes the translation, so the cache keys on it;

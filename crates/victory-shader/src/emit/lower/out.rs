@@ -81,6 +81,11 @@ pub(crate) struct Lowered {
     /// Written block indices of `dx.op.waveActiveBallot` calls.
     #[cfg(test)]
     pub wave_ballot_blocks: Vec<usize>,
+    /// Written first-lane reads: the host's `waveReadLaneFirst`, and the
+    /// lane reads (`waveReadLaneAt`) of the console's own EXEC
+    /// (`Options::first_lane_exact`).
+    #[cfg(test)]
+    pub first_lane_reads: [usize; 2],
     /// Written typed-buffer calls, for structural tests of the dynamic path.
     #[cfg(test)]
     pub typed_buffer_calls: TypedBufferCalls,

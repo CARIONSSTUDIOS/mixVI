@@ -992,6 +992,16 @@ pub struct Options {
     /// LakshanSivakumar/Native-Victory-macOS 0ae6cfcd. Mac; the shader cache
     /// keys on it.
     pub thread_counts: bool,
+    /// A `v_readfirstlane_b32` whose site narrows EXEC answers the first set
+    /// bit of the console's EXEC there — a ballot of the site's guard, then
+    /// `Fbits`, then that lane's value — instead of the first lane the host's
+    /// wave has live (`waveReadLaneFirst`; `lower::first_lane`). A read
+    /// without such a guard keeps the single host read, which is exact and
+    /// cheaper, so the emitted code changes only at a site that narrows EXEC
+    /// around a first-lane read. It rests on the module's waves being one
+    /// console wave of 32 lanes in the console's lane order; a program
+    /// without that is left as it was. Mac; the shader cache keys on it.
+    pub first_lane_exact: bool,
     /// With [`Options::halves_walk`]: the walk also opens a region whose
     /// whole-wave code (EXEC set to every lane, as the console's compiler
     /// does for a wave's sums and prefix sums) runs in lanes outside the
@@ -1578,6 +1588,16 @@ pub fn code_table_loads() -> u32 {
     lower::take_code_table_loads()
 }
 
+/// First-lane reads whose site narrows EXEC but whose EXEC has no mask, in
+/// the translations this thread made since the last call
+/// (`Options::first_lane_exact` is what asks; mac). Such a read is left as
+/// it was rather than refused, so that the setting cannot make a program
+/// untranslatable; this is what it leaves. A program lowered twice counts
+/// twice: only none or some is meant.
+pub fn first_lane_left() -> u32 {
+    lower::take_first_lane_left()
+}
+
 /// What paired wave64 lowering ([`Options::paired_waves`]) did with a
 /// program ([`take_paired_waves`]), and what the module it made holds.
 pub use lower::Paired as PairedWaves;
@@ -1850,6 +1870,7 @@ fn emit_form_with(
             frame_seconds_at: options.frame_seconds_at,
             quad_sample_mask: options.quad_sample_mask,
             lds_rounds: options.lds_rounds,
+            first_lane_exact: options.first_lane_exact,
             whole_wave: options.halves_whole_wave,
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
             uniform_strict: options.halves_uniform_strict,

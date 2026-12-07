@@ -208,6 +208,28 @@ pub(crate) fn fast_first() -> bool {
     })
 }
 
+/// Whether a `v_readfirstlane_b32` whose site narrows `EXEC` answers the
+/// first set bit of that `EXEC`, balloted, and that lane's value
+/// (`victory_shader::emit::Options::first_lane_exact`, `lower::first_lane`),
+/// instead of the first lane the host's wave has live there: on by default,
+/// `VICTORY_FIRST_LANE_EXACT=0` turns it off. A read whose site narrows
+/// nothing keeps the single host read, which is exact there and cheaper, so
+/// the emitted code moves only where it was wrong (the ray audit's §8: the
+/// `CS_RaytracingResolve_*` passes read a foreign lane's descriptor dword
+/// under a narrowed `EXEC`). The shader cache keys on it
+/// (`shader_cache::settings_key`).
+pub(crate) fn first_lane_exact() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("VICTORY_FIRST_LANE_EXACT").ok().as_deref(), true);
+        tracing::info!(
+            on,
+            "VICTORY_FIRST_LANE_EXACT: a first-lane read under a narrowed EXEC answers the first set bit of the console's EXEC"
+        );
+        on
+    })
+}
+
 /// From trustno1-coder/VIctory-NVIDIA #2389 (FIocker, 8dd30fc6): whether
 /// the analysis of values one per console wave in halves leaves out three
 /// lane-dependent inputs (`v_div_fmas`'s VCC, the inline sources 251-254

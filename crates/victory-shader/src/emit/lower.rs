@@ -35,6 +35,7 @@ mod exchange;
 mod f64_cvt;
 mod f64_sum;
 mod fast_math;
+mod first_lane;
 mod gather_trace;
 mod ray_miss_trace;
 mod probe_allocation_trace;
@@ -69,6 +70,7 @@ pub(crate) use mac::take_uav_size_queries;
 #[cfg(test)]
 pub(crate) use quad_swap::{QuadForm, quad_form, swizzle_pattern};
 pub(crate) use code_table::take_code_table_loads;
+pub(crate) use first_lane::take_first_lane_left;
 pub(crate) use uav_order::take_halves_order;
 pub use paired::{Paired, Waves};
 pub(crate) use paired::refused as paired_refused;
@@ -340,6 +342,10 @@ struct Lower<'a> {
     has_discard: bool,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
+    /// The guard of the current instruction's site, where a first-lane read
+    /// needs it: the console's EXEC there, narrower than the lanes the host
+    /// runs ([`first_lane`]).
+    exec_guard: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
     /// lanes, so lane n is console lane n (in [`Lower::halves`], console
     /// lane n of the half the host wave holds).
@@ -1028,6 +1034,7 @@ impl<'a> Lower<'a> {
             uav_handle: false,
             has_discard: false,
             src0: None,
+            exec_guard: None,
             console_lanes,
             halves,
             paired,
@@ -1937,6 +1944,12 @@ impl<'a> Lower<'a> {
                 .map(|f| self.s.m.written_calls(f)),
             #[cfg(test)]
             wave_ballot_blocks: self.s.m.written_call_blocks("dx.op.waveActiveBallot"),
+            #[cfg(test)]
+            first_lane_reads: [
+                "dx.op.waveReadLaneFirst.i32",
+                "dx.op.waveReadLaneAt.i32",
+            ]
+            .map(|f| self.s.m.written_calls(f)),
             #[cfg(test)]
             typed_buffer_calls: TypedBufferCalls {
                 loads: [
@@ -6690,6 +6703,14 @@ impl<'a> Lower<'a> {
             }
             return r;
         }
+        // Mac (`Options::first_lane_exact`): the guard of a first-lane read's
+        // site is the console's EXEC there, which the read needs even though
+        // a scalar result is written whatever EXEC holds ([`first_lane`]). A
+        // guard the masks cannot answer leaves the read as it was.
+        self.exec_guard = match name {
+            "v_readfirstlane_b32" if self.x.mac.first_lane_exact => self.guard(b, i).ok().flatten(),
+            _ => None,
+        };
         // A scalar result (`v_readlane`, `v_readfirstlane`) is written
         // whatever EXEC holds.
         let mut guard = match v.dst {
@@ -6707,6 +6728,7 @@ impl<'a> Lower<'a> {
         }
         let r = self.valu_op(inst, guard);
         self.src0 = None;
+        self.exec_guard = None;
         r
     }
 
@@ -7714,6 +7736,13 @@ impl<'a> Lower<'a> {
                         return int(self, r);
                     }
                     self.same_half(halves::FIRST_ACROSS)?;
+                }
+                // Mac (`Options::first_lane_exact`): where the site's guard
+                // narrows EXEC, the console's first lane is the first set bit
+                // of that EXEC ([`first_lane`]); elsewhere the single host
+                // wave read below is already exact.
+                if let Some(r) = self.first_lane_of_exec(inst)? {
+                    return int(self, r);
                 }
                 let a = s(self, 0)?;
                 // shortcut: without console lanes, the first lane of the host

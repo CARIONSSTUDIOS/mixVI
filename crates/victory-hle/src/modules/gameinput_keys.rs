@@ -478,9 +478,12 @@ mod tests {
         (pad.left_x, pad.left_y, pad.right_x, pad.right_y)
     }
 
+    /// Every row is a key name and a pad input with a name of its own, and no
+    /// name is used twice, so `[input.keys]` can move any row of either layer.
     #[test]
     fn every_row_is_a_key_and_a_pad_input_we_can_name() {
         for table in [&ON_FOOT[..], &DRIVING[..], &CONSOLE[..]] {
+            let mut seen: Vec<&str> = Vec::new();
             for (name, input) in table {
                 assert!(virtual_keys(name).is_some(), "{name} is not a key");
                 let named = NAMED
@@ -490,7 +493,35 @@ mod tests {
                 assert!(named.is_some(), "{name} sends an input with no name");
                 // And that name is the one the config can move it by.
                 assert_eq!(PadInput::from_name(named.unwrap()), Some(*input));
+                // One row per key name: nothing is shadowed.
+                assert!(!seen.contains(&name), "{name} is in the table twice");
+                seen.push(name);
             }
+        }
+        // The names themselves are unique ...
+        let mut named: Vec<&str> = NAMED.iter().map(|(name, _)| *name).collect();
+        let all = named.len();
+        named.sort_unstable();
+        named.dedup();
+        assert_eq!(named.len(), all);
+        // ... and the pc tables together send every one of them but the right
+        // stick's own edges, which are the mouse's.
+        let name_of = |input: &PadInput| -> &'static str {
+            NAMED
+                .iter()
+                .find(|(_, each)| each == input)
+                .map(|(name, _)| *name)
+                .unwrap()
+        };
+        let mut sent: Vec<&str> = ON_FOOT
+            .iter()
+            .chain(DRIVING.iter())
+            .map(|(_, input)| name_of(input))
+            .collect();
+        sent.sort_unstable();
+        sent.dedup();
+        for (name, _) in NAMED.iter().filter(|(name, _)| !name.starts_with("RightStick")) {
+            assert!(sent.contains(name), "{name} is sent by no row");
         }
     }
 

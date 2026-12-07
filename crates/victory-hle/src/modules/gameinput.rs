@@ -2402,7 +2402,9 @@ mod tests {
         let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(r).right_x, 0.5);
         release(r);
-        // Cmd-Tab away: what was pending goes with the focus.
+        // Cmd-Tab away: what was pending goes with the focus, buttons too.
+        host.lock().unwrap().mouse = Some(holding(&[keys::LEFT_BUTTON]));
+        hub.poll();
         host.lock().unwrap().mouse = Some(motion(12.0, 0.0));
         hub.poll();
         host.lock().unwrap().mouse = None;

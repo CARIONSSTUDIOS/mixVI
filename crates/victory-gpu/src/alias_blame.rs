@@ -121,8 +121,16 @@ pub(crate) fn overlaps(start: usize, len: usize, span: (usize, usize)) -> bool {
 /// format, and the Metal format the shown texture is in. A view of the same
 /// resource (a render target read through a shader-resource view, the ordinary
 /// case) names the texture's own format here; the two disagree where the text
-/// memory holds two resources.
-pub(crate) fn note_view(shows_a_target: bool, memory: usize, view_format: u32, shown_format: u64) {
+/// memory holds two resources. `shown_console` is the console format the
+/// texture was made for, which is what says which of the two it is: the same as
+/// the view's, or another resource's.
+pub(crate) fn note_view(
+    shows_a_target: bool,
+    memory: usize,
+    view_format: u32,
+    shown_format: u64,
+    shown_console: u32,
+) {
     if !shows_a_target || !on() {
         return;
     }
@@ -132,6 +140,7 @@ pub(crate) fn note_view(shows_a_target: bool, memory: usize, view_format: u32, s
             memory = format_args!("{memory:#x}"),
             view_format,
             shown_format,
+            shown_console,
             program = format_args!("{:016x}", program()),
             n,
             "VICTORY_ALIAS_BLAME: a sampled view shows a render target's own texture at its address"

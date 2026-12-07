@@ -61,6 +61,11 @@ pub(crate) struct MetalPipeline {
     /// pixel program writes a visibility buffer a later pass classifies).
     pub(crate) targets: RenderTargets,
     pub(crate) depth_args: DepthArgs,
+    /// The program that writes this pipeline's colour and depth (its pixel
+    /// stage, else its only stage) as the number its hash names, parsed once:
+    /// the probe's `last=` for a depth texture names it per draw
+    /// (`crate::vishair::note_depth_writer`). 0 when the title names none.
+    pub(crate) pixel_program: u64,
     /// Where each stage's bindings are (the stages in `stages`' order).
     pub(crate) layout: Layout,
     pub(crate) stages: Vec<(Arc<Shader>, Visibility)>,
@@ -680,6 +685,7 @@ impl MetalPipeline {
                     raster: Raster::default(),
                     targets: RenderTargets::default(),
                     depth_args: DepthArgs::default(),
+                    pixel_program: 0,
                     layout,
                     stages,
                     geometry: None,
@@ -726,6 +732,14 @@ impl MetalPipeline {
             Ok(t) => t,
             Err(why) => return refuse(2, why, shaders),
         };
+        // mac: the program that writes this pipeline's colour and depth, parsed
+        // once, so a draw can name it without parsing its hash again.
+        let pixel_program = stages
+            .iter()
+            .find(|(_, v)| *v == Visibility::Pixel)
+            .or(stages.first())
+            .and_then(|(s, _)| crate::hair_probe::program(&s.hash))
+            .unwrap_or(0);
         let containers: Option<Vec<Vec<u8>>> = host.iter().map(|&(s, v)| container(s, v).ok()).collect();
         let Some(containers) = containers else {
             return refuse(2, "container", shaders);
@@ -755,6 +769,7 @@ impl MetalPipeline {
             raster,
             targets,
             depth_args,
+            pixel_program,
             layout,
             stages,
             geometry: geometry.map(|_| pipeline.threads),

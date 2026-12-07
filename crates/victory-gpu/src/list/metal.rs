@@ -849,6 +849,21 @@ impl Recording {
                 target = Some(t);
             }
         }
+        // The depth the draw's depth test reads against and writes: the pass's
+        // own depth attachment, and the program that last wrote it with a depth
+        // write on this texture (`crate::vishair::note_depth_writer`).
+        let depth_attachment =
+            self.depth
+                .and_then(|r| attachment(&r, true))
+                .map(|(a, t, size, _, format)| crate::vishair::DepthAttachment {
+                    handle: a.texture,
+                    format,
+                    size,
+                    samples: t.samples,
+                    memory: t.memory,
+                });
+        let depth_writer =
+            self.depth.and_then(|r| crate::vishair::depth_writer(r.resource as usize));
         // The object record the pixel program reads its dither nibble from: the
         // fourth graphics root constant indexes `t71`, the first picks the byte
         // of the record count (as the compute path's `hair work` line reads
@@ -862,6 +877,8 @@ impl Recording {
             alpha_to_coverage: p.targets.alpha_to_coverage,
             depth_compare: p.depth_args.compare,
             depth_write: p.depth_args.write,
+            depth_attachment,
+            depth_writer,
             attached,
             size,
             sample_mask: self.sample_mask,
@@ -2055,6 +2072,16 @@ impl Recording {
             s.fix_bytes(fixes);
         }
         self.stage_args = stages;
+        // mac (`VICTORY_VISHAIR_PROBE`): the program this draw writes depth
+        // through, so a strand draw after it says what its own depth test reads
+        // (`crate::vishair`, the frame line's `depth_att=`; nothing while the
+        // probe is off).
+        if crate::vishair::on()
+            && p.depth_args.write != 0
+            && let Some(d) = self.depth
+        {
+            crate::vishair::note_depth_writer(d.resource as usize, p.pixel_program);
+        }
         if crate::ambient_estimate::on()
             && crate::pipeline::ambient_role(self.pipeline as This) & crate::ambient::DRAWS_SKY != 0
             && let Some(Some(sky)) = self.colors.first()

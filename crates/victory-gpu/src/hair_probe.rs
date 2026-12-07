@@ -129,7 +129,7 @@ fn solve_set() -> &'static [u64] {
 }
 
 /// The program `hash` names, when the title names one.
-fn program(hash: &str) -> Option<u64> {
+pub(crate) fn program(hash: &str) -> Option<u64> {
     u64::from_str_radix(hash.trim(), 16).ok()
 }
 

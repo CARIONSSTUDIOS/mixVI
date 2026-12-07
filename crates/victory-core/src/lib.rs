@@ -6,8 +6,12 @@
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`thread_qos`]: which host cores a thread is asked to run on
 //!   (`VICTORY_THREAD_QOS`).
+//! * [`input`]: the `[input]` layout's pad, the key that stands for each pad
+//!   input on foot and in a car, and what a button prompt's key cap says
+//!   (`docs/plans/key-prompts.md`).
 
 pub mod config;
+pub mod input;
 pub mod logging;
 pub mod policy;
 pub mod thread_qos;

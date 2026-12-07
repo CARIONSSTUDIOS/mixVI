@@ -5,7 +5,9 @@
 //! it, the rule here is plain Rust.
 //!
 //! Two layers over one pad: **on foot** (the base) and **driving**, which
-//! replaces only the rows that clash. A car's throttle and brake are the
+//! replaces only the rows that clash. The tables, the pad's bits and the
+//! layers are `victory-core`'s (`victory_core::input`), so the key caps the
+//! prompts draw read the same rows this fold sends. A car's throttle and brake are the
 //! triggers on a GTA-style pad, not the left stick, so `W` has to send the
 //! left stick on foot and the right trigger in a car, and `F` flips the layer
 //! on its release. The layer shows in the window title and in one log line.
@@ -18,8 +20,10 @@
 use std::collections::BTreeMap;
 
 use victory_core::config::{Input, Layout as Configured};
+use victory_core::input::{Axis, DRIVING, Layer, ON_FOOT, PadInput, button, stick, trigger};
 
-use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT};
+use super::PadState;
+use super::{A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, RIGHT};
 use super::{RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X, Y};
 
 /// `` ` ``, the key under Esc: flips the layer and sends nothing.
@@ -31,115 +35,22 @@ pub(super) const BUTTONS: [u8; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
 /// The left button: the one a click takes the pointer back with.
 pub(super) const LEFT_BUTTON: u8 = BUTTONS[0];
 
-/// Which layer of the layout is in force.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Layer {
-    /// Out of a car: the base table.
-    #[default]
-    OnFoot,
-    /// In a car: the base table with the driving rows over it.
-    Driving,
-}
-
-impl Layer {
-    /// What the window title and the log line call it.
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Layer::OnFoot => "On foot",
-            Layer::Driving => "Driving",
-        }
-    }
-}
-
-/// A pad axis the layout can push, and which way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Axis {
-    LeftX,
-    LeftY,
-    RightX,
-    RightY,
-}
-
-/// A pad input the layout sends: one of the pad's buttons, a trigger held
-/// down, or a stick pushed to an edge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PadInput {
-    Button(u32),
-    Trigger { left: bool },
-    Axis { axis: Axis, direction: i8 },
-}
-
-/// A button of the pad.
-const fn button(bit: u32) -> PadInput {
-    PadInput::Button(bit)
-}
-
-/// A trigger held down.
-const fn trigger(left: bool) -> PadInput {
-    PadInput::Trigger { left }
-}
-
-/// A stick pushed to an edge.
-const fn stick(axis: Axis, direction: i8) -> PadInput {
-    PadInput::Axis { axis, direction }
-}
-
-/// Every pad input, by the name `[input.keys]` uses; tests beside the fold
-/// check that each one is a table's own too.
-const NAMED: [(&str, PadInput); 24] = [
-    ("Menu", button(MENU)),
-    ("View", button(VIEW)),
-    ("A", button(A)),
-    ("B", button(B)),
-    ("X", button(X)),
-    ("Y", button(Y)),
-    ("Up", button(UP)),
-    ("Down", button(DOWN)),
-    ("Left", button(LEFT)),
-    ("Right", button(RIGHT)),
-    ("LeftShoulder", button(LEFT_SHOULDER)),
-    ("RightShoulder", button(RIGHT_SHOULDER)),
-    ("LeftStick", button(LEFT_STICK)),
-    ("RightStick", button(RIGHT_STICK)),
-    ("LeftTrigger", trigger(true)),
-    ("RightTrigger", trigger(false)),
-    ("LeftStickUp", stick(Axis::LeftY, 1)),
-    ("LeftStickDown", stick(Axis::LeftY, -1)),
-    ("LeftStickLeft", stick(Axis::LeftX, -1)),
-    ("LeftStickRight", stick(Axis::LeftX, 1)),
-    ("RightStickUp", stick(Axis::RightY, 1)),
-    ("RightStickDown", stick(Axis::RightY, -1)),
-    ("RightStickLeft", stick(Axis::RightX, -1)),
-    ("RightStickRight", stick(Axis::RightX, 1)),
-];
-
-impl PadInput {
-    /// The input `name` stands for, as `[input.keys]` spells it.
-    fn from_name(name: &str) -> Option<PadInput> {
-        let name = name.trim();
-        NAMED
-            .iter()
-            .find(|(named, _)| named.eq_ignore_ascii_case(name))
-            .map(|&(_, input)| input)
-    }
-
-    /// Sends this input on `pad`; two keys on one input do not add up past
-    /// full deflection.
-    fn apply(self, pad: &mut PadState) {
-        match self {
-            PadInput::Button(bit) => pad.buttons |= bit,
-            PadInput::Trigger { left: true } => pad.left_trigger = 1.0,
-            PadInput::Trigger { left: false } => pad.right_trigger = 1.0,
-            PadInput::Axis { axis, direction } => {
-                let sent = f32::from(direction);
-                let axis = match axis {
-                    Axis::LeftX => &mut pad.left_x,
-                    Axis::LeftY => &mut pad.left_y,
-                    Axis::RightX => &mut pad.right_x,
-                    Axis::RightY => &mut pad.right_y,
-                };
-                *axis = (*axis + sent).clamp(-1.0, 1.0);
-            }
+/// Sends one of the layout's inputs on `pad`; two keys on one input do not add
+/// up past full deflection.
+fn apply(input: PadInput, pad: &mut PadState) {
+    match input {
+        PadInput::Button(bit) => pad.buttons |= bit,
+        PadInput::Trigger { left: true } => pad.left_trigger = 1.0,
+        PadInput::Trigger { left: false } => pad.right_trigger = 1.0,
+        PadInput::Axis { axis, direction } => {
+            let sent = f32::from(direction);
+            let axis = match axis {
+                Axis::LeftX => &mut pad.left_x,
+                Axis::LeftY => &mut pad.left_y,
+                Axis::RightX => &mut pad.right_x,
+                Axis::RightY => &mut pad.right_y,
+            };
+            *axis = (*axis + sent).clamp(-1.0, 1.0);
         }
     }
 }
@@ -183,50 +94,6 @@ struct Row {
     keys: Vec<u8>,
     input: PadInput,
 }
-
-/// On foot: the base table (`docs/plans/keyboard-mouse.md`, "The layout").
-const ON_FOOT: [(&str, PadInput); 24] = [
-    ("W", stick(Axis::LeftY, 1)),
-    ("S", stick(Axis::LeftY, -1)),
-    ("A", stick(Axis::LeftX, -1)),
-    ("D", stick(Axis::LeftX, 1)),
-    ("MouseRight", trigger(true)),
-    ("MouseLeft", trigger(false)),
-    ("Shift", button(A)),
-    ("Space", button(X)),
-    ("R", button(B)),
-    ("F", button(Y)),
-    ("E", button(RIGHT)),
-    ("Q", button(RIGHT_SHOULDER)),
-    ("Tab", button(LEFT_SHOULDER)),
-    ("Ctrl", button(LEFT_STICK)),
-    ("C", button(RIGHT_STICK)),
-    ("V", button(VIEW)),
-    ("Up", button(UP)),
-    ("Down", button(DOWN)),
-    ("Left", button(LEFT)),
-    ("Right", button(RIGHT)),
-    ("Esc", button(MENU)),
-    ("P", button(MENU)),
-    ("Enter", button(A)),
-    ("Backspace", button(B)),
-];
-
-/// Driving: the rows that clash, by name; every other row stays as on foot.
-const DRIVING: [(&str, PadInput); 12] = [
-    ("W", trigger(false)),
-    ("S", trigger(true)),
-    ("A", stick(Axis::LeftX, -1)),
-    ("D", stick(Axis::LeftX, 1)),
-    ("Space", button(RIGHT_SHOULDER)),
-    ("Shift", stick(Axis::LeftY, 1)),
-    ("Ctrl", stick(Axis::LeftY, -1)),
-    ("MouseLeft", button(LEFT_SHOULDER)),
-    ("MouseRight", button(LEFT_SHOULDER)),
-    ("E", button(LEFT_STICK)),
-    ("Q", button(LEFT)),
-    ("H", button(RIGHT)),
-];
 
 /// `console`: the keys keyboard play had before keyboard and mouse support,
 /// row for row.
@@ -323,7 +190,7 @@ impl Layout {
         let mut pad = PadState::default();
         for row in self.table(layer) {
             if row.keys.iter().any(|key| held.contains(key)) {
-                row.input.apply(&mut pad);
+                apply(row.input, &mut pad);
             }
         }
         pad
@@ -459,6 +326,7 @@ impl Flipper {
 mod tests {
     use super::*;
     use victory_core::config::Mouse;
+    use victory_core::input::NAMED;
 
     fn layout(layout: Configured) -> Layout {
         Layout::new(&Input {

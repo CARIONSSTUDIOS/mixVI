@@ -195,6 +195,56 @@ pub(crate) fn no_cull_for(hash: &str, on: bool) -> bool {
     on && program(hash) == Some(PIXEL)
 }
 
+/// `VICTORY_HAIR_WIDTH_SCALE=<k>`, off by default: the strand hair's *vertex*
+/// program is translated with its ribbon width multiplied by `k`.
+///
+/// The vertex program composes the width it offsets a ribbon by out of a half
+/// float in the draw's own root constants (bits 16-31 of the third), `1/256` and
+/// the segment's length, clamped to `[1e-6, 0.01]` world units (`crate::vishair`'s
+/// `strand_widths=` line measures what those numbers are in a run). At the distances a third-person
+/// close-up shows a head, `0.01` world units is a fraction of a pixel, so a
+/// port that fed the program a smaller width than the console did would draw
+/// ribbons narrower than one sample - which is what a buzzed head with only
+/// the scalp visible looks like. With this at `4` the width is up to four
+/// times what the program computes and the ribbons up to four times as wide:
+/// if the hair comes back full, the width the program works with is what
+/// covers nothing, and the next question is where that width comes from.
+///
+/// The scale is the translation's (`victory_shader::emit::Options`'
+/// `strand_width_scale`, whose bits the shader cache keys on), so it reaches
+/// the one program named here and no other, and it is exact up to the
+/// literals' rounding.
+pub(crate) fn width_scale() -> Option<f32> {
+    static K: OnceLock<Option<f32>> = OnceLock::new();
+    *K.get_or_init(|| {
+        let set = std::env::var("VICTORY_HAIR_WIDTH_SCALE").ok();
+        let k = set.as_deref().and_then(|v| v.trim().parse::<f32>().ok());
+        let k = k.filter(|k| *k > 0.0 && k.is_finite());
+        match (set.as_deref(), k) {
+            (Some(v), None) => tracing::warn!(
+                "VICTORY_HAIR_WIDTH_SCALE={v}: not a positive number; the strand hair's \
+                 vertex program is translated as the console's"
+            ),
+            (Some(_), Some(k)) => tracing::info!(
+                "VICTORY_HAIR_WIDTH_SCALE={k}: the vertex program {VERTEX:016x} is translated \
+                 with its ribbon width {k} times what the program computes, after its own \
+                 clamp; no other program changes"
+            ),
+            (None, _) => {}
+        }
+        k
+    })
+}
+
+/// The scale the program named `hash` is translated with, as the bits
+/// `Options::strand_width_scale` carries them: `scale`'s, for the strand
+/// hair's vertex program only.
+pub(crate) fn width_scale_for(hash: &str, scale: Option<f32>) -> Option<u32> {
+    scale
+        .filter(|_| program(hash) == Some(VERTEX))
+        .map(f32::to_bits)
+}
+
 /// The compare a pipeline whose pixel stage is `pixel` is made with: the
 /// title's `compare`, or Always for the strand hair's pixel program while
 /// `VICTORY_HAIR_DEPTH_ALWAYS` is on. `None` when the title's compare stands,
@@ -610,6 +660,23 @@ mod tests {
         }
         assert!(!no_cull_for(&hair, false), "off by default");
         assert!(!no_cull_for("", true), "an unnamed program");
+    }
+
+    #[test]
+    fn the_width_scale_is_the_strand_hairs_vertex_program_only() {
+        let hair = format!("{VERTEX:016x}");
+        assert_eq!(width_scale_for(&hair, Some(4.0)), Some(4.0f32.to_bits()));
+        // The pixel program draws the ribbons and does not size them, and no
+        // other program of the title has a width to scale.
+        for other in [
+            format!("{PIXEL:016x}"),
+            format!("{VIS:016x}"),
+            "5d2c3a1f9e770b14".into(),
+        ] {
+            assert_eq!(width_scale_for(&other, Some(4.0)), None, "{other}");
+        }
+        assert_eq!(width_scale_for(&hair, None), None, "off by default");
+        assert_eq!(width_scale_for("", Some(4.0)), None, "an unnamed program");
     }
 
     #[test]

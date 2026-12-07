@@ -870,6 +870,12 @@ impl Recording {
         // them).
         let (flag, index) = vis_constants(&self.roots[0]).unwrap_or((0, 0));
         let record = crate::vishair::object_record(index, flag).map(|g| (index, flag, g));
+        // The draw's root constants, which is where the vertex program's width
+        // seed is: the third of them, its high half as an `f16`
+        // (`crate::vishair`, the line's `strand_widths`).
+        if let Some(constants) = strand_constants(&self.roots[0]) {
+            crate::vishair::note_strand_constants(constants);
+        }
         crate::vishair::note_raster(&crate::vishair::RasterState {
             made: p.targets.colors,
             blend: p.targets.blend,
@@ -1457,6 +1463,23 @@ impl Recording {
                         && let Some((bytes, len)) = strand_bytes(at)
                     {
                         crate::hair_probe::note_strand(u.lower_bound, bytes, len);
+                    }
+                    // mac (`VICTORY_VISHAIR_PROBE`): the strand records a hair
+                    // draw reads (`t73`), the bytes the vertex program takes
+                    // its two half floats out of - the strand's own width and
+                    // the ribbon's seed - copied once a window for the frame
+                    // line's `strand_widths` (`crate::vishair`).
+                    if hair
+                        && u.kind == victory_shader::native::ResourceType::Srv
+                        && u.lower_bound == 73
+                        && crate::vishair::wants_strands()
+                        && let Some((bytes, len)) = strand_bytes(at)
+                    {
+                        // SAFETY: a title buffer is wrapped in place and the
+                        // bytes are readable at encode time, as the hair probe
+                        // reads them.
+                        let bytes = unsafe { std::slice::from_raw_parts(bytes, len as usize) };
+                        crate::vishair::note_strands(bytes);
                     }
                     // mac (`VICTORY_VISHAIR_PROBE`): the object records the
                     // strand hair's pixel program dithered through (`t71`'s
@@ -4643,6 +4666,15 @@ fn hair_indirect(
 /// record count, and `s9` (the fourth) is the object record the shader
 /// multiplies by 336 bytes. The last constant root is the one the console keeps
 /// its 4 immediate dwords in.
+/// mac: the four dwords of the draw's first root parameters, when it has as
+/// many (the strand hair's vertex program reads its width out of the third).
+fn strand_constants(roots: &[Root]) -> Option<[u32; 4]> {
+    roots.iter().find_map(|r| match r {
+        Root::Constants(c) if c.len() >= 4 => Some([c[0], c[1], c[2], c[3]]),
+        _ => None,
+    })
+}
+
 fn vis_constants(roots: &[Root]) -> Option<(u32, u32)> {
     roots.iter().find_map(|r| match r {
         Root::Constants(c) if c.len() >= 4 => Some((c[0], c[3])),

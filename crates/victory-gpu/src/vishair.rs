@@ -337,21 +337,43 @@ fn word(bytes: &[u8], at: usize) -> Option<u32> {
 /// constant, which rounds to `0x068e` in `f16` (1678, one above the nearest
 /// `f16` at or below it), so anything above is greater and anything else is
 /// not.
+/// The strands a window's reading of `t73` looks at: the first of them, a
+/// sample of the work rather than all of it (each is `n` records of 16 bytes).
+pub(crate) const LOOKED: usize = 64;
+
 pub(crate) fn tail_kept(bits: u16) -> bool {
     bits & 0x8000 == 0 && bits > 1677
+}
+
+/// The records a strand has, out of its object record's `0x54`: `flag` (the
+/// root constants' first dword) picks the byte, and the two programs that read
+/// it pick the same one the same way. `CS_VisHair` (`vishair.sp3.txt`) loads
+/// `0x54` into `s0` at code offset 92, takes bits 16-23 with
+/// `s_bfe_u32 s8, s0, lit(0x00080010)` at 104 and bits 24-31 with
+/// `s_lshr_b32 s3, s0, 24` at 112, then keeps bits 16-23 when `s6` is 0
+/// (`s_cselect_b64 s[0:1], exec, 0` at 124, `v_cndmask_b32 v1, s3, v1,
+/// s[0:1]` at 160) and bits 24-31 otherwise. `VS_HairStrandGeometry` branches
+/// the other way round on the same question: `s_cmp_eq_u32 s10, 0` at `0x0088`
+/// with `s_cbranch_scc1` at `0x00a0` takes the bits 16-23 path
+/// (`s_bfe_u32 s12, s10, lit(0x00080010)` at `0x011c`) when the first root
+/// constant is 0, and `s_lshr_b32 s12, s12, 24` at `0x00d8` when it is not.
+/// One rule for both, and it is the byte the programs use, not the other one.
+pub(crate) fn strand_count(record: &[u8], flag: u32) -> Option<u32> {
+    let counts = word(record, REC_N)?;
+    Some(if flag == 0 {
+        (counts >> 16) & 0xff
+    } else {
+        counts >> 24
+    })
 }
 
 /// What the pass's own bytes say about this dispatch's work: `None` when the
 /// record is not all there, which is what a record outside the buffer or a
 /// buffer without the slot looks like. `flag` is the root constants' first
-/// dword (`s6`), which picks the byte of `0x54` that is the record count.
+/// dword (`s6`), which picks the byte of `0x54` that is the record count
+/// ([`strand_count`]).
 pub(crate) fn gates(record: &[u8], strands: &[u8], flag: u32) -> Option<Gates> {
-    let counts = word(record, REC_N)?;
-    let n = if flag == 0 {
-        counts >> 24
-    } else {
-        (counts >> 16) & 0xff
-    };
+    let n = strand_count(record, flag)?;
     let mut out = Gates {
         task: 0,
         n,
@@ -362,8 +384,6 @@ pub(crate) fn gates(record: &[u8], strands: &[u8], flag: u32) -> Option<Gates> {
         looked: 0,
     };
     // A strand is `n` records of 16 bytes; the cull reads the last of them.
-    // The first `LOOKED` strands are a sample of the work, not all of it.
-    const LOOKED: usize = 64;
     let stride = STRAND_RECORD.checked_mul(n as usize)?;
     if stride == 0 {
         return Some(out);
@@ -378,6 +398,212 @@ pub(crate) fn gates(record: &[u8], strands: &[u8], flag: u32) -> Option<Gates> {
         }
     }
     Some(out)
+}
+
+/// What the strand records say about the two half floats the strand hair's
+/// vertex program reads its ribbon width from (`VS_HairStrandGeometry`,
+/// `1df91ec81a678fd0`, `~/MIXVI-runs/vishair/hairstrand.vs.txt`):
+///
+/// - each strand's own half is the low 16 bits of the dword at [`STRAND_TAIL`]
+///   of its **last** record, loaded at `0x02e0` and widened at `0x02ec`; a
+///   strand at or below `1e-4` takes the `v_cndmask` path at `0x0604`-`0x0614`
+///   and exports `(-4, -4, 0, 1)`, which clips away (the test is `0x03d4`);
+/// - the ribbon's **seed** is not in the records at all: it is bits 16-31 of
+///   the draw's third root constant, shifted down at `0x0084` and widened at
+///   `0x02b4`, and the program scales it by `1/256` (`0x0350`) and by the
+///   segment's length before clamping the product to `[1e-6, 0.01]` world
+///   units (`0x0500`, `0x0510`).
+///
+/// The seed is per draw, so it is the window's ([`WidthSeeds`]); this is the
+/// records' own half, sampled over the first [`LOOKED`] strands of the
+/// captured bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct Strands {
+    /// Records a strand (`strand_count`), so the bytes between one strand and
+    /// the next are `n * 16`.
+    pub(crate) n: u32,
+    /// Strands looked at.
+    pub(crate) looked: u32,
+    /// Of those, the ones whose own half is at or below `1e-4`: the program
+    /// clips them away whatever the ribbon width is.
+    pub(crate) culled: u32,
+    /// The own half of those strands, the least, the median and the most, as
+    /// the `f16` values they are.
+    pub(crate) halves: (f32, f32, f32),
+}
+
+/// `bits` as an `f16`'s value.
+fn value16(bits: u16) -> f32 {
+    let (sign, exp, man) = ((bits >> 15) as u32, ((bits >> 10) & 0x1f) as i32, (bits & 0x3ff) as f32);
+    let v = match exp {
+        0 => man * 2f32.powi(-24),
+        31 if man != 0.0 => f32::NAN,
+        31 => f32::INFINITY,
+        e => (1.0 + man / 1024.0) * 2f32.powi(e - 15),
+    };
+    if sign == 1 { -v } else { v }
+}
+
+/// The strands' own half out of the captured `t73` bytes: `None` when the
+/// object record is not there to say how many records a strand has.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn strand_widths(record: &[u8], strands: &[u8], flag: u32) -> Option<Strands> {
+    let n = strand_count(record, flag)?;
+    let mut out = Strands {
+        n,
+        ..Strands::default()
+    };
+    let stride = STRAND_RECORD.checked_mul(n as usize)?;
+    if stride == 0 {
+        return Some(out);
+    }
+    let tails = strands.len() / stride;
+    let mut halves: Vec<f32> = Vec::new();
+    for i in 0..tails.min(LOOKED) {
+        let at = i * stride + (n as usize - 1) * STRAND_RECORD + STRAND_TAIL;
+        let Some(half) = strands.get(at..at + 2) else {
+            break;
+        };
+        let bits = u16::from_le_bytes([half[0], half[1]]);
+        if !tail_kept(bits) {
+            out.culled += 1;
+        }
+        halves.push(value16(bits));
+    }
+    out.looked = halves.len() as u32;
+    if !halves.is_empty() {
+        halves.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        out.halves = (halves[0], halves[halves.len() / 2], halves[halves.len() - 1]);
+    }
+    Some(out)
+}
+
+/// One window's strand draws' ribbon width seeds: the `f16` in bits 16-31 of
+/// each draw's third root constant merged into a translation override
+/// (`VICTORY_HAIR_WIDTH_SCALE`, `victory_shader::emit`).
+#[derive(Debug, Default)]
+struct WidthSeeds {
+    /// The least and the most seed the window's draws asked for.
+    low: Option<f32>,
+    high: Option<f32>,
+    /// The last one's bits, as the line prints them.
+    bits: Option<u16>,
+    /// The window's first draw's four root constants: which object record
+    /// (`[3]`) and which count byte (`[0]`) the copied records belong to.
+    first: Option<[u32; 4]>,
+    draws: u64,
+}
+
+/// mac (`VICTORY_VISHAIR_PROBE`): the root constants of one strand draw, whose
+/// third dword holds the ribbon width's seed in its high half.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn note_strand_constants(constants: [u32; 4]) {
+    if !on() {
+        return;
+    }
+    let seed = value16((constants[2] >> 16) as u16);
+    let mut w = WIDTH.lock().unwrap_or_else(|e| e.into_inner());
+    w.draws += 1;
+    w.bits = Some((constants[2] >> 16) as u16);
+    w.low = Some(w.low.map_or(seed, |low| low.min(seed)));
+    w.high = Some(w.high.map_or(seed, |high| high.max(seed)));
+    w.first.get_or_insert(constants);
+}
+
+/// One window's width reading as its line prints it: what the strand records'
+/// own half is, what the draw's seed is, and the segment length at which the
+/// program's clamp takes over.
+///
+/// The width the program renders is `min(0.01, max(1e-6, seed / 256 * length))`
+/// world units, with `length` the segment's in the space the program measures
+/// it - after the object's own matrix, which this does not read. So the line
+/// prints the seed and `per_unit` (the seed over 256: the width per unit of
+/// segment length) and `cap_len`/`floor_len`, the segment lengths at which the
+/// cap and the floor bind: a segment longer than `cap_len` is capped at `0.01`
+/// world units, which is a fraction of a pixel at any third-person distance,
+/// and a segment shorter than `floor_len` is at least `1e-6`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn widths_line() -> String {
+    let taken = {
+        let mut w = WIDTH.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = WidthSeeds {
+            low: w.low.take(),
+            high: w.high.take(),
+            bits: w.bits.take(),
+            first: w.first.take(),
+            draws: w.draws,
+        };
+        w.draws = 0;
+        taken
+    };
+    let objects = OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    let strands = STRANDS_DRAWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    widths_text(&taken, objects.as_deref(), strands.as_deref())
+}
+
+/// [`widths_line`]'s reading of one window's seeds, object records and strand
+/// records: the seed the draws asked for, the segment lengths at which the
+/// program's own clamps bind, and the halves the strands' records hold.
+fn widths_text(seeds: &WidthSeeds, objects: Option<&[u8]>, strands: Option<&[u8]>) -> String {
+    let Some(first) = seeds.first else {
+        return "-".to_string();
+    };
+    let (seed_low, seed_high) = (seeds.low.unwrap_or(0.0), seeds.high.unwrap_or(0.0));
+    let bits = seeds.bits.unwrap_or(0);
+    // The seed as the program uses it: over 256, the width per unit of segment
+    // length, and the lengths at which its own clamps bind.
+    let per_unit = |seed: f32| seed / 256.0;
+    let bind = |v: f32| {
+        let u = per_unit(v);
+        if u > 0.0 {
+            format!("{:.4}", 0.01 / u)
+        } else {
+            "never".to_string()
+        }
+    };
+    let floor = |v: f32| {
+        let u = per_unit(v);
+        if u > 0.0 {
+            format!("{:.6}", 1e-6 / u)
+        } else {
+            "never".to_string()
+        }
+    };
+    let record = objects.and_then(|bytes| {
+        let at = first[3] as usize * RECORD;
+        bytes.get(at..at + RECORD)
+    });
+    let widths = record
+        .zip(strands)
+        .and_then(|(record, strands)| strand_widths(record, strands, first[0]));
+    let mut out = format!(
+        "draws={} seed={seed_low:.6}..{seed_high:.6} bits={bits:#06x} \
+         per_unit={:.6}..{:.6} cap_len={}..{} floor_len={}..{}",
+        seeds.draws,
+        per_unit(seed_low),
+        per_unit(seed_high),
+        bind(seed_low),
+        bind(seed_high),
+        floor(seed_low),
+        floor(seed_high),
+    );
+    match widths {
+        Some(w) => out.push_str(&format!(
+            " n={} stride={} culled={}/{} halves={:.6}/{:.6}/{:.6}",
+            w.n,
+            w.n as usize * STRAND_RECORD,
+            w.culled,
+            w.looked,
+            w.halves.0,
+            w.halves.1,
+            w.halves.2
+        )),
+        None => out.push_str(" n=- culled=- halves=-"),
+    }
+    out
 }
 
 /// One `CS_VisHair` dispatch as the window's line prints it: what the port
@@ -1019,6 +1245,42 @@ pub(crate) fn object_record(index: u32, flag: u32) -> Option<Gates> {
     Some(g)
 }
 
+/// The strand records a *hair draw* reads at encode time (`t73`), kept for
+/// [`widths_line`]: the first [`GATE_BYTES`] of the window's first such draw
+/// (the same bound the work line's sample keeps: [`LOOKED`] strands of up to
+/// 256 records). [`STRANDS`] is the compute pass's copy of the same buffer,
+/// which [`note_work`] takes; the raster path's draws are another reader, so
+/// they keep their own.
+static STRANDS_DRAWN: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+/// The window's width seeds and the constants of its first strand draw.
+static WIDTH: Mutex<WidthSeeds> = Mutex::new(WidthSeeds {
+    low: None,
+    high: None,
+    bits: None,
+    first: None,
+    draws: 0,
+});
+
+/// Whether this draw's `t73` is worth copying: on, and only until the window's
+/// first strand draw has named the record it reads (`note_strand_constants`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn wants_strands() -> bool {
+    on() && WIDTH.lock().unwrap_or_else(|e| e.into_inner()).first.is_none()
+}
+
+/// mac (`VICTORY_VISHAIR_PROBE`): the bytes of `t73` a hair draw reads at
+/// encode time, capped at [`GATE_BYTES`], for [`widths_line`]'s reading of the
+/// strands' own half.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn note_strands(bytes: &[u8]) {
+    if !on() {
+        return;
+    }
+    let keep = bytes.len().min(GATE_BYTES);
+    *STRANDS_DRAWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes[..keep].to_vec());
+}
+
 static RASTER: Mutex<RasterWindow> = Mutex::new(RasterWindow {
     first: None,
     last: None,
@@ -1171,6 +1433,9 @@ pub(crate) fn report(frame: u64) {
     let snapshot = snapshot_line();
     let strand_snapshot = strand_snapshot_line();
     let (raster, raster_draws, raster_states, raster_always) = take_raster();
+    // mac: what the strand records and the draws' own constants say the
+    // ribbon width is (`widths_line`).
+    let strand_widths = widths_line();
     // mac (`VICTORY_CONSERVATIVE_EMULATE`): the window's draws that were encoded
     // a second time as their triangles' edges, for the pipelines that asked for
     // conservative rasterization (`crate::conservative`).
@@ -1199,6 +1464,7 @@ pub(crate) fn report(frame: u64) {
         strand_states = raster_states,
         strand_state = raster,
         strand_depth_always = raster_always,
+        strand_widths,
         cons_emulated,
         strand_snapshot = strand_snapshot,
         "hair locks held taken in the bitmap buffer, lanes that gave up waiting for one in the \
@@ -1542,6 +1808,70 @@ mod tests {
         assert_eq!(gates.mask, 0b0101, "the 2x2 parity mask is the top byte of `0x8c`");
         assert_eq!(gates.instance, 12);
         assert_eq!((gates.alive, gates.looked), (2, 3), "one strand's tail is zero");
+    }
+
+    #[test]
+    fn the_record_count_is_the_byte_the_programs_read() {
+        // `CS_VisHair` takes bits 16-23 into `s8` (code offset 104) and bits
+        // 24-31 into `s3` (112), and keeps `s8` when its `s6` is 0 (124, 160);
+        // `VS_HairStrandGeometry` branches on its `s10` the same way (0x0088,
+        // 0x00a0, 0x011c, 0x00d8). One rule for the two: the low byte when the
+        // first root constant is 0, the top one when it is not.
+        let mut record = vec![0u8; RECORD];
+        record[REC_N..REC_N + 4].copy_from_slice(&(7u32 << 24 | 4 << 16).to_le_bytes());
+        assert_eq!(strand_count(&record, 0), Some(4), "bits 16-23");
+        assert_eq!(strand_count(&record, 1), Some(7), "bits 24-31");
+        assert_eq!(strand_count(&record, 0x8000_0000), Some(7), "anything but 0");
+        assert_eq!(strand_count(&[0u8; 8], 0), None, "a record cut short");
+    }
+
+    #[test]
+    fn a_window_s_widths_are_the_seed_the_records_and_the_lengths_the_clamps_bind_at() {
+        // Two records a strand, two strands: the first keeps itself, the
+        // second's own half is zero and the program clips it away.
+        let strands = strand_records(2, 2, |s| if s == 0 { 0x3c00 } else { 0 });
+        let mut objects = vec![0u8; RECORD * 4];
+        let record = object(2, (1, 1), 0xf, 1);
+        objects[3 * RECORD..4 * RECORD].copy_from_slice(&record);
+        // The draw's third root constant, its high half a half float of 1.0:
+        // 1/256 world units a unit of segment length, so the 0.01 cap binds at
+        // 2.56 and the 1e-6 floor at 0.000256.
+        let seeds = WidthSeeds {
+            low: Some(1.0),
+            high: Some(1.0),
+            bits: Some(0x3c00),
+            first: Some([0, 0, 0x3c00_0000, 3]),
+            draws: 4,
+        };
+        let line = widths_text(&seeds, Some(&objects), Some(&strands));
+        for want in [
+            "draws=4",
+            "seed=1.000000..1.000000",
+            "bits=0x3c00",
+            "per_unit=0.003906..0.003906",
+            "cap_len=2.5600..2.5600",
+            "floor_len=0.000256..0.000256",
+            "n=2 stride=32 culled=1/2 halves=0.000000/1.000000/1.000000",
+        ] {
+            assert!(line.contains(want), "{want:?} not in {line:?}");
+        }
+        // A seed of 0 never reaches the cap, and the floor is where it starts.
+        let zero = WidthSeeds {
+            low: Some(0.0),
+            high: Some(0.0),
+            ..seeds
+        };
+        let line = widths_text(&zero, Some(&objects), Some(&strands));
+        assert!(line.contains("cap_len=never..never"), "{line}");
+        assert!(line.contains("floor_len=never..never"), "{line}");
+        // No records read: the seed's part still prints, the rest says so.
+        let line = widths_text(&seeds, Some(&objects), None);
+        assert!(line.contains("n=- culled=- halves=-"), "{line}");
+    }
+
+    #[test]
+    fn a_window_without_a_strand_draw_prints_no_widths() {
+        assert_eq!(widths_text(&WidthSeeds::default(), None, None), "-");
     }
 
     #[test]

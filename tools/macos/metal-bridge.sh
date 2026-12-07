@@ -1599,6 +1599,13 @@ static id<MTLTexture> fg_ensure_overlay(id<MTLTexture> ovl, int slot)
 struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
+    float fps_color[4];
+    float fg_color[4];
+    float vram_color[4];
+    uint32_t row_len[6];
+    uint32_t meta[6]; // [0]=fps_start, [1]=fps_end, [2]=fg_start, [3]=fg_end, [4]=vram_start, [5]=vram_end
+    uint8_t chars[192]; // 6 rows x 32 chars
+    uint8_t graph[48];  // 48 frame-time samples (0..255 -> 0..100ms)
 };
 static NSString *const PRESENT_SOURCE = @
     "#include <metal_stdlib>\n"
@@ -1623,17 +1630,151 @@ static NSString *const PRESENT_SOURCE = @
     "struct FpsHud {\n"
     "    float4 rect;\n"
     "    float4 inv_target;\n"
+    "    float4 fps_color;\n"
+    "    float4 fg_color;\n"
+    "    float4 vram_color;\n"
+    "    uint row_len[6];\n"
+    "    uint meta[6];\n"
+    "    uchar chars[192];\n"
+    "    uchar graph[48];\n"
     "};\n"
+    "constant uchar kHudGlyphs[45][7] = {\n"
+    "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
+    "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
+    "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
+    "    {0x0E,0x11,0x01,0x06,0x01,0x11,0x0E},\n" // 3
+    "    {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02},\n" // 4
+    "    {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E},\n" // 5
+    "    {0x0E,0x10,0x1E,0x11,0x11,0x11,0x0E},\n" // 6
+    "    {0x1F,0x01,0x02,0x04,0x08,0x08,0x08},\n" // 7
+    "    {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E},\n" // 8
+    "    {0x0E,0x11,0x11,0x0F,0x01,0x01,0x0E},\n" // 9
+    "    {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C},\n" // 10: .
+    "    {0x00,0x00,0x00,0x00,0x00,0x00,0x00},\n" // 11: space
+    "    {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11},\n" // 12: A
+    "    {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E},\n" // 13: B
+    "    {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E},\n" // 14: C
+    "    {0x1E,0x11,0x11,0x11,0x11,0x11,0x1E},\n" // 15: D
+    "    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F},\n" // 16: E
+    "    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10},\n" // 17: F
+    "    {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F},\n" // 18: G
+    "    {0x11,0x11,0x11,0x1F,0x11,0x11,0x11},\n" // 19: H
+    "    {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E},\n" // 20: I
+    "    {0x07,0x02,0x02,0x02,0x02,0x12,0x0C},\n" // 21: J
+    "    {0x11,0x12,0x14,0x18,0x14,0x12,0x11},\n" // 22: K
+    "    {0x10,0x10,0x10,0x10,0x10,0x10,0x1F},\n" // 23: L
+    "    {0x11,0x1B,0x15,0x15,0x11,0x11,0x11},\n" // 24: M
+    "    {0x11,0x19,0x15,0x13,0x11,0x11,0x11},\n" // 25: N
+    "    {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E},\n" // 26: O
+    "    {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10},\n" // 27: P
+    "    {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D},\n" // 28: Q
+    "    {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11},\n" // 29: R
+    "    {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E},\n" // 30: S
+    "    {0x1F,0x04,0x04,0x04,0x04,0x04,0x04},\n" // 31: T
+    "    {0x11,0x11,0x11,0x11,0x11,0x11,0x0E},\n" // 32: U
+    "    {0x11,0x11,0x11,0x11,0x11,0x0A,0x04},\n" // 33: V
+    "    {0x11,0x11,0x11,0x15,0x15,0x1B,0x11},\n" // 34: W
+    "    {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11},\n" // 35: X
+    "    {0x11,0x11,0x0A,0x04,0x04,0x04,0x04},\n" // 36: Y
+    "    {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F},\n" // 37: Z
+    "    {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00},\n" // 38: :
+    "    {0x01,0x02,0x02,0x04,0x08,0x08,0x10},\n" // 39: /
+    "    {0x18,0x19,0x02,0x04,0x08,0x13,0x03},\n" // 40: %
+    "    {0x00,0x00,0x00,0x1F,0x00,0x00,0x00},\n" // 41: -
+    "    {0x00,0x00,0x1A,0x15,0x15,0x11,0x11},\n" // 42: m
+    "    {0x00,0x00,0x0F,0x10,0x0E,0x01,0x1E},\n" // 43: s
+    "    {0x00,0x00,0x11,0x0A,0x04,0x0A,0x11},\n" // 44: x
+    "};\n"
+    "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out, thread uchar &g_out) {\n"
+    "    if (gp.x < 0 || gp.y < 0) return false;\n"
+    "    const int kRowY[6] = { 0, 10, 23, 33, 43, 56 };\n"
+    "    uint row = 99u, ry = 0u;\n"
+    "    for (uint r = 0u; r < 6u; r++) {\n"
+    "        if (gp.y >= kRowY[r] && gp.y < kRowY[r] + 7) { row = r; ry = uint(gp.y - kRowY[r]); break; }\n"
+    "    }\n"
+    "    if (row >= 6u) return false;\n"
+    "    uint ci = uint(gp.x) / 6u;\n"
+    "    uint gx = uint(gp.x) % 6u;\n"
+    "    if (ci >= h.row_len[row] || gx >= 5u) return false;\n"
+    "    uchar g = h.chars[row * 32u + ci];\n"
+    "    if (g >= 45u) return false;\n"
+    "    row_out = row; ci_out = ci; g_out = g;\n"
+    "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
+    "}\n"
     "vertex V fps_hud_vertex(uint id [[vertex_id]], constant FpsHud &h [[buffer(0)]]) {\n"
     "    const float2 c[6] = { float2(0,0), float2(1,0), float2(0,1), float2(1,0), float2(1,1), float2(0,1) };\n"
     "    float2 k = c[id];\n"
     "    float2 px = h.rect.xy + k * h.rect.zw;\n"
     "    float2 ndc = float2(px.x * h.inv_target.x * 2.0 - 1.0, 1.0 - px.y * h.inv_target.y * 2.0);\n"
-    "    V o; o.position = float4(ndc, 0.0, 1.0); o.uv = k; return o;\n"
+    "    V o; o.position = float4(ndc, 0.0, 1.0); o.uv = k * h.rect.zw; return o;\n"
     "}\n"
-    "fragment float4 fps_hud_fragment(V v [[stage_in]], texture2d<float> hud_tex [[texture(0)]]) {\n"
-    "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
-    "    return hud_tex.sample(s, v.uv);\n"
+    "fragment float4 fps_hud_fragment(V v [[stage_in]], constant FpsHud &h [[buffer(0)]]) {\n"
+    "    float sc = h.inv_target.z;\n"
+    "    float radius = 6.0 * sc;\n"
+    "    float2 half_sz = h.rect.zw * 0.5;\n"
+    "    float2 q = abs(v.uv - half_sz) - (half_sz - radius);\n"
+    "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;\n"
+    "    if (d > 0.5) discard_fragment();\n"
+    "    float edge_a = clamp(0.5 - d, 0.0, 1.0);\n"
+    "    float border = smoothstep(-1.4, -0.4, d);\n"
+    "    float grad = clamp(v.uv.y / max(h.rect.w, 1.0), 0.0, 1.0);\n"
+    "    float3 base_rgb = mix(float3(0.08, 0.09, 0.115), float3(0.04, 0.048, 0.065), grad);\n"
+    "    float4 bg = mix(float4(base_rgb, 0.80), float4(1.0, 1.0, 1.0, 0.18), border);\n"
+    "    float2 lp = (v.uv - float2(8.0 * sc, 6.0 * sc)) / sc;\n"
+    "    float inner_w = 28.0 * 6.0;\n"
+    "    // Subtle Apple Metal HUD hairline separators\n"
+    "    if (lp.x >= 0.0 && lp.x <= inner_w && (abs(lp.y - 20.0) < 0.55 || abs(lp.y - 53.0) < 0.55)) {\n"
+    "        bg = mix(bg, float4(1.0, 1.0, 1.0, 0.14), 0.75);\n"
+    "    }\n"
+    "    // Live status dot on Row 0 left\n"
+    "    float dot_d = length(lp - float2(2.5, 3.5)) - 2.3;\n"
+    "    if (dot_d < 0.5) {\n"
+    "        float da = clamp(0.5 - dot_d, 0.0, 1.0);\n"
+    "        bg = mix(bg, float4(h.fps_color.rgb, 0.98), da);\n"
+    "    }\n"
+    "    // Live 48-sample frame-time sparkline graph (y = 67..85)\n"
+    "    if (lp.x >= 0.0 && lp.x < inner_w && lp.y >= 67.0 && lp.y <= 85.0) {\n"
+    "        float gx = lp.x / inner_w;\n"
+    "        float gy = (85.0 - lp.y) / 18.0; // 0 = bottom (0ms), 1 = top (100ms)\n"
+    "        float4 gcol = float4(0.02, 0.025, 0.035, 0.65);\n"
+    "        // 33.3ms (30 FPS) and 66.7ms (15 FPS) reference guide lines\n"
+    "        if (abs(gy - 0.333) < 0.032) gcol = mix(gcol, float4(0.19, 0.82, 0.35, 0.40), 0.7);\n"
+    "        if (abs(gy - 0.667) < 0.032) gcol = mix(gcol, float4(1.00, 0.84, 0.04, 0.32), 0.7);\n"
+    "        uint bi = min(uint(gx * 48.0), 47u);\n"
+    "        float val = float(h.graph[bi]) / 255.0;\n"
+    "        float3 bar_rgb = (val <= 0.36) ? float3(0.19, 0.82, 0.35)\n"
+    "                       : (val <= 0.56) ? float3(0.39, 0.82, 1.00)\n"
+    "                       : (val <= 0.76) ? float3(1.00, 0.84, 0.04)\n"
+    "                                       : float3(1.00, 0.27, 0.23);\n"
+    "        if (gy <= val) {\n"
+    "            float top_hi = smoothstep(val - 0.12, val, gy);\n"
+    "            gcol = float4(mix(bar_rgb * 0.55, bar_rgb, top_hi), mix(0.60, 0.96, top_hi));\n"
+    "        }\n"
+    "        bg = mix(bg, gcol, gcol.a);\n"
+    "    }\n"
+    "    bg.a *= edge_a;\n"
+    "    int2 gp = int2(floor(lp));\n"
+    "    uint row = 0, ci = 0;\n"
+    "    uchar g = 0;\n"
+    "    if (hud_hit(gp, h, row, ci, g)) {\n"
+    "        bool is_num = (g <= 10u || g == 39u || g == 40u || g == 41u || g == 42u || g == 43u);\n"
+    "        float3 fg = is_num ? float3(0.95, 0.96, 0.98) : float3(0.58, 0.63, 0.70);\n"
+    "        if (row == 0u) {\n"
+    "            if (ci >= h.meta[0] && ci < h.meta[1]) fg = h.fps_color.rgb;\n"
+    "            else if (ci < 7u) fg = float3(0.86, 0.90, 0.95);\n"
+    "        } else if (row == 1u) {\n"
+    "            if (ci >= h.meta[2] && ci < h.meta[3]) fg = h.fg_color.rgb;\n"
+    "        } else if (row == 5u) {\n"
+    "            if (ci >= h.meta[4] && ci < h.meta[5]) fg = h.vram_color.rgb;\n"
+    "        }\n"
+    "        return float4(fg, 0.98 * edge_a);\n"
+    "    }\n"
+    "    uint srow = 0, sci = 0;\n"
+    "    uchar sg = 0;\n"
+    "    if (hud_hit(gp - int2(1, 1), h, srow, sci, sg)) {\n"
+    "        return float4(0.0, 0.0, 0.0, 0.72 * edge_a);\n"
+    "    }\n"
+    "    return bg;\n"
     "}\n";
 
 static int fps_overlay_enabled(void)
@@ -1646,19 +1787,29 @@ static int fps_overlay_enabled(void)
     return on;
 }
 
+static uint8_t hud_char_code(char ch)
+{
+    if (ch >= '0' && ch <= '9') return (uint8_t)(ch - '0');
+    if (ch >= 'A' && ch <= 'Z') return (uint8_t)(12 + (ch - 'A'));
+    switch (ch) {
+    case '.': return 10;
+    case ' ': return 11;
+    case ':': return 38;
+    case '/': return 39;
+    case '%': return 40;
+    case '-': return 41;
+    case 'm': return 42;
+    case 's': return 43;
+    case 'x': return 44;
+    default:
+        if (ch >= 'a' && ch <= 'z') return (uint8_t)(12 + (ch - 'a'));
+        return 11;
+    }
+}
+
 static os_unfair_lock hud_lock = OS_UNFAIR_LOCK_INIT;
 static double hud_gpu_ms = 0.0, hud_enc_ms = 0.0, hud_sync_ms = 0.0;
 static double hud_up_ms = 0.0, hud_reap_ms = 0.0, hud_pres_ms = 0.0;
-static id<MTLTexture> hud_tex = nil;
-static uint8_t *hud_pixels = NULL;
-static CGContextRef hud_cg = NULL;
-static dispatch_queue_t hud_draw_queue = nil;
-static _Atomic int hud_drawing = 0;
-#define HUD_LOGICAL_W 276
-#define HUD_LOGICAL_H 156
-#define HUD_SCALE 2
-#define HUD_TEX_W (HUD_LOGICAL_W * HUD_SCALE)
-#define HUD_TEX_H (HUD_LOGICAL_H * HUD_SCALE)
 
 static void hud_update_timings(u64 gpu_us, u64 enc_us, u64 sync_us, u64 up_us, u64 reap_us, u64 pres_us)
 {
@@ -1672,32 +1823,15 @@ static void hud_update_timings(u64 gpu_us, u64 enc_us, u64 sync_us, u64 up_us, u
     os_unfair_lock_unlock(&hud_lock);
 }
 
-static void hud_draw_str(NSString *str, CGFloat x, CGFloat y, NSFont *font, NSColor *color, NSTextAlignment align, CGFloat width)
-{
-    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
-    ps.alignment = align;
-    NSDictionary *attrs = @{
-        NSFontAttributeName: font,
-        NSForegroundColorAttributeName: color,
-        NSParagraphStyleAttributeName: ps
-    };
-    [str drawInRect:NSMakeRect(x, y, width, 20.0) withAttributes:attrs];
-}
-
-static id<MTLTexture> fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h, int is_fg_2nd, int did_fg)
+static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h, int is_fg_2nd, int did_fg)
 {
     static u64 disp_ts[64], real_ts[64];
     static int d_head = 0, d_count = 0, r_head = 0, r_count = 0;
     static double disp_fps = -1.0, real_fps = -1.0, frame_ms = -1.0;
     static double disp_ram_gb = -1.0, disp_mtl_gb = -1.0, disp_mtl_max_gb = -1.0;
-    static u64 last_update = 0, last_sys_update = 0, last_real_ns = 0, last_draw_ns = 0;
-    static float graph_ring[48];
+    static u64 last_update = 0, last_sys_update = 0, last_real_ns = 0;
+    static uint8_t graph_ring[48];
     static int graph_head = 0;
-
-    int need_redraw = 0;
-    double g_ms, e_ms, s_ms, u_ms, r_ms, p_ms;
-    double dfps, rfps, fms, ram_g, mtl_g, mtl_max;
-    float graph_snap[48];
 
     os_unfair_lock_lock(&hud_lock);
     u64 now = now_ns();
@@ -1707,9 +1841,12 @@ static id<MTLTexture> fill_fps_hud(struct fps_hud_uniform *hud, float target_w, 
 
     if (!is_fg_2nd) {
         if (last_real_ns && now > last_real_ns) {
-            double ms = (double)(now - last_real_ns) * 1e-6;
-            if (ms > 0.5 && ms < 500.0) {
-                graph_ring[graph_head] = (float)ms;
+            double fms = (double)(now - last_real_ns) * 1e-6;
+            if (fms > 0.5 && fms < 500.0) {
+                int q = (int)(fms * 2.55); // 0..100ms -> 0..255
+                if (q < 2) q = 2;
+                if (q > 255) q = 255;
+                graph_ring[graph_head] = (uint8_t)q;
                 graph_head = (graph_head + 1) % 48;
             }
         }
@@ -1728,7 +1865,9 @@ static id<MTLTexture> fill_fps_hud(struct fps_hud_uniform *hud, float target_w, 
             dold = t;
             dn++;
         }
-        if (dn >= 2 && now > dold) disp_fps = (double)(dn - 1) / ((double)(now - dold) * 1e-9);
+        if (dn >= 2 && now > dold) {
+            disp_fps = (double)(dn - 1) / ((double)(now - dold) * 1e-9);
+        }
         int rn = 1;
         u64 rold = now;
         for (int i = 1; i < r_count; i++) {
@@ -1758,197 +1897,64 @@ static id<MTLTexture> fill_fps_hud(struct fps_hud_uniform *hud, float target_w, 
         }
     }
 
-    if (!hud_tex && device) {
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                      width:HUD_TEX_W
-                                                                                     height:HUD_TEX_H
-                                                                                  mipmapped:NO];
-        td.storageMode = MTLStorageModeShared;
-        td.usage = MTLTextureUsageShaderRead;
-        hud_tex = [device newTextureWithDescriptor:td];
-        hud_pixels = (uint8_t *)calloc(HUD_TEX_W * HUD_TEX_H, 4);
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        hud_cg = CGBitmapContextCreate(hud_pixels, HUD_TEX_W, HUD_TEX_H, 8, HUD_TEX_W * 4, cs,
-                                       kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-        CGColorSpaceRelease(cs);
-        dispatch_queue_attr_t ha = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
-        hud_draw_queue = dispatch_queue_create("victory.metal.hud.draw", ha);
-    }
-
-    if (hud_tex && hud_cg && hud_draw_queue && (last_draw_ns == 0 || now - last_draw_ns >= 250000000ull)) {
-        if (!atomic_exchange(&hud_drawing, 1)) {
-            last_draw_ns = now;
-            need_redraw = 1;
-            g_ms = hud_gpu_ms; e_ms = hud_enc_ms; s_ms = hud_sync_ms;
-            u_ms = hud_up_ms; r_ms = hud_reap_ms; p_ms = hud_pres_ms;
-            dfps = disp_fps; rfps = real_fps; fms = frame_ms;
-            ram_g = disp_ram_gb; mtl_g = disp_mtl_gb; mtl_max = disp_mtl_max_gb;
-            for (int i = 0; i < 48; i++) graph_snap[i] = graph_ring[(graph_head + i) % 48];
-        }
-    }
-    id<MTLTexture> out_tex = hud_tex;
+    double g_ms = hud_gpu_ms, e_ms = hud_enc_ms, s_ms = hud_sync_ms;
+    double u_ms = hud_up_ms, r_ms = hud_reap_ms, p_ms = hud_pres_ms;
+    double dfps = disp_fps, rfps = real_fps, fms = frame_ms;
+    double ram_g = disp_ram_gb, mtl_g = disp_mtl_gb, mtl_max = disp_mtl_max_gb;
+    uint8_t graph_snap[48];
+    for (int i = 0; i < 48; i++) graph_snap[i] = graph_ring[(graph_head + i) % 48];
     os_unfair_lock_unlock(&hud_lock);
 
-    if (need_redraw) {
-        int fg_on_cap = framegen_enabled();
-        int fg_act_cap = fg_on_cap && (did_fg || is_fg_2nd);
-        float *gbuf = (float *)malloc(48 * sizeof(float));
-        if (gbuf) memcpy(gbuf, graph_snap, 48 * sizeof(float));
-        dispatch_async(hud_draw_queue, ^{
-            @autoreleasepool {
-                memset(hud_pixels, 0, HUD_TEX_W * HUD_TEX_H * 4);
-                CGContextSaveGState(hud_cg);
-                // Flip to top-left origin in logical points (2x Retina scale)
-                CGContextTranslateCTM(hud_cg, 0, HUD_TEX_H);
-                CGContextScaleCTM(hud_cg, HUD_SCALE, -HUD_SCALE);
-                NSGraphicsContext *gctx = [NSGraphicsContext graphicsContextWithCGContext:hud_cg flipped:YES];
-                [NSGraphicsContext saveGraphicsState];
-                [NSGraphicsContext setCurrentContext:gctx];
+    int fg_on = framegen_enabled();
+    const char *fg_label = !fg_on ? "OFF   " : ((did_fg || is_fg_2nd) ? "2x ON " : "BYPASS");
 
-                CGFloat W = HUD_LOGICAL_W, H = HUD_LOGICAL_H;
-                NSBezierPath *card = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(0.5, 0.5, W - 1.0, H - 1.0) xRadius:11.0 yRadius:11.0];
-                NSGradient *bgGrad = [[NSGradient alloc] initWithStartingColor:[NSColor colorWithSRGBRed:0.085 green:0.095 blue:0.115 alpha:0.84]
-                                                                   endingColor:[NSColor colorWithSRGBRed:0.045 green:0.052 blue:0.068 alpha:0.88]];
-                [bgGrad drawInBezierPath:card angle:90.0];
-                [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.15] setStroke];
-                card.lineWidth = 1.0;
-                [card stroke];
-
-                // Apple system fonts (SF Pro + SF Pro tabular digits)
-                static NSFont *fTitle = nil, *fFps = nil, *fSub = nil, *fLabel = nil, *fVal = nil, *fBadge = nil;
-                if (!fTitle) {
-                    fTitle = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
-                    fFps   = [NSFont monospacedDigitSystemFontOfSize:13.0 weight:NSFontWeightBold];
-                    fSub   = [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightMedium];
-                    fLabel = [NSFont systemFontOfSize:10.0 weight:NSFontWeightMedium];
-                    fVal   = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightSemibold];
-                    fBadge = [NSFont systemFontOfSize:9.5 weight:NSFontWeightSemibold];
-                }
-
-                NSColor *cWhite  = [NSColor colorWithSRGBRed:0.95 green:0.96 blue:0.98 alpha:0.98];
-                NSColor *cMuted  = [NSColor colorWithSRGBRed:0.60 green:0.64 blue:0.71 alpha:0.95];
-                NSColor *cGreen  = [NSColor colorWithSRGBRed:0.19 green:0.82 blue:0.35 alpha:1.0];
-                NSColor *cYellow = [NSColor colorWithSRGBRed:1.00 green:0.84 blue:0.04 alpha:1.0];
-                NSColor *cRed    = [NSColor colorWithSRGBRed:1.00 green:0.27 blue:0.23 alpha:1.0];
-                NSColor *cCyan   = [NSColor colorWithSRGBRed:0.20 green:0.84 blue:1.00 alpha:1.0];
-
-                NSColor *cFps = (dfps < 0.0 || dfps >= 28.0) ? cGreen : ((dfps >= 18.0) ? cYellow : cRed);
-
-                // Row 0: Status dot + "Metal" + FPS (+ native FPS if FG active)
-                [cFps setFill];
-                [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(12.0, 12.5, 6.5, 6.5)] fill];
-                hud_draw_str(@"Metal", 23.0, 9.0, fTitle, cWhite, NSTextAlignmentLeft, 50.0);
-
-                NSString *fpsStr = (dfps >= 0.0) ? [NSString stringWithFormat:@"%.1f FPS", dfps > 999.9 ? 999.9 : dfps] : @"--.- FPS";
-                hud_draw_str(fpsStr, 68.0, 7.5, fFps, cFps, NSTextAlignmentLeft, 100.0);
-                if (fg_act_cap && rfps >= 0.0) {
-                    NSString *natStr = [NSString stringWithFormat:@"%.1f native", rfps > 999.9 ? 999.9 : rfps];
-                    hud_draw_str(natStr, W - 98.0, 10.0, fSub, cMuted, NSTextAlignmentRight, 86.0);
-                } else if (fms >= 0.0) {
-                    NSString *msStr = [NSString stringWithFormat:@"%.1f ms", fms > 999.9 ? 999.9 : fms];
-                    hud_draw_str(msStr, W - 88.0, 10.0, fSub, cMuted, NSTextAlignmentRight, 76.0);
-                }
-
-                // Row 1: FrameGen pill badge + Frame ms
-                hud_draw_str(@"FrameGen", 12.0, 29.0, fLabel, cMuted, NSTextAlignmentLeft, 60.0);
-                NSString *fgText = !fg_on_cap ? @"OFF" : (fg_act_cap ? @"2x ON" : @"BYPASS");
-                NSColor *fgCol = !fg_on_cap ? cMuted : (fg_act_cap ? cCyan : cYellow);
-                NSColor *fgPillBg = !fg_on_cap ? [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.08]
-                                               : (fg_act_cap ? [NSColor colorWithSRGBRed:0.20 green:0.84 blue:1.00 alpha:0.18]
-                                                             : [NSColor colorWithSRGBRed:1.00 green:0.84 blue:0.04 alpha:0.18]);
-                [fgPillBg setFill];
-                [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(67.0, 28.0, 44.0, 14.5) xRadius:4.0 yRadius:4.0] fill];
-                hud_draw_str(fgText, 67.0, 29.2, fBadge, fgCol, NSTextAlignmentCenter, 44.0);
-
-                hud_draw_str(@"Frame", 150.0, 29.0, fLabel, cMuted, NSTextAlignmentLeft, 44.0);
-                NSString *fmsStr = (fms >= 0.0) ? [NSString stringWithFormat:@"%.1f ms", fms > 999.9 ? 999.9 : fms] : @"--.- ms";
-                hud_draw_str(fmsStr, W - 82.0, 28.5, fVal, cWhite, NSTextAlignmentRight, 70.0);
-
-                // Divider 1
-                [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.10] setFill];
-                NSRectFillUsingOperation(NSMakeRect(12.0, 48.0, W - 24.0, 0.75), NSCompositingOperationSourceOver);
-
-                // Rows 2-4: Per-stage ms timings (2 clean columns)
-                CGFloat col1L = 12.0, col1V = 62.0, col2L = 150.0, col2V = 194.0, valW = 70.0;
-                hud_draw_str(@"GPU",  col1L, 53.0, fLabel, cMuted, NSTextAlignmentLeft, 46.0);
-                hud_draw_str([NSString stringWithFormat:@"%.1f ms", g_ms > 999.9 ? 999.9 : g_ms], col1V, 52.5, fVal, cWhite, NSTextAlignmentRight, valW);
-                hud_draw_str(@"Enc",  col2L, 53.0, fLabel, cMuted, NSTextAlignmentLeft, 40.0);
-                hud_draw_str([NSString stringWithFormat:@"%.1f ms", e_ms > 999.9 ? 999.9 : e_ms], col2V, 52.5, fVal, cWhite, NSTextAlignmentRight, valW);
-
-                hud_draw_str(@"Sync", col1L, 68.5, fLabel, cMuted, NSTextAlignmentLeft, 46.0);
-                hud_draw_str([NSString stringWithFormat:@"%.1f ms", s_ms > 999.9 ? 999.9 : s_ms], col1V, 68.0, fVal, cWhite, NSTextAlignmentRight, valW);
-                hud_draw_str(@"Up",   col2L, 68.5, fLabel, cMuted, NSTextAlignmentLeft, 40.0);
-                hud_draw_str([NSString stringWithFormat:@"%.1f ms", u_ms > 999.9 ? 999.9 : u_ms], col2V, 68.0, fVal, cWhite, NSTextAlignmentRight, valW);
-
-                hud_draw_str(@"Reap", col1L, 84.0, fLabel, cMuted, NSTextAlignmentLeft, 46.0);
-                hud_draw_str([NSString stringWithFormat:@"%.1f ms", r_ms > 999.9 ? 999.9 : r_ms], col1V, 83.5, fVal, cWhite, NSTextAlignmentRight, valW);
-                hud_draw_str(@"Pres", col2L, 84.0, fLabel, cMuted, NSTextAlignmentLeft, 40.0);
-                hud_draw_str([NSString stringWithFormat:@"%.1f ms", p_ms > 999.9 ? 999.9 : p_ms], col2V, 83.5, fVal, cWhite, NSTextAlignmentRight, valW);
-
-                // Divider 2
-                [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.10] setFill];
-                NSRectFillUsingOperation(NSMakeRect(12.0, 102.0, W - 24.0, 0.75), NSCompositingOperationSourceOver);
-
-                // Row 5: RAM + Metal Memory
-                hud_draw_str(@"RAM", 12.0, 106.5, fLabel, cMuted, NSTextAlignmentLeft, 34.0);
-                NSString *ramStr = (ram_g >= 0.0) ? [NSString stringWithFormat:@"%.1f GB", ram_g > 99.9 ? 99.9 : ram_g] : @"--.- GB";
-                hud_draw_str(ramStr, 46.0, 106.0, fVal, cWhite, NSTextAlignmentLeft, 66.0);
-
-                double vram_ratio = (mtl_max > 0.1 && mtl_g >= 0.0) ? (mtl_g / mtl_max) : 0.0;
-                NSColor *cVram = (vram_ratio >= 0.94) ? cRed : ((vram_ratio >= 0.84) ? cYellow : cCyan);
-                hud_draw_str(@"Metal", 126.0, 106.5, fLabel, cMuted, NSTextAlignmentLeft, 38.0);
-                NSString *mtlStr = (mtl_g >= 0.0 && mtl_max > 0.1)
-                    ? [NSString stringWithFormat:@"%.1f / %.1f GB", mtl_g > 99.9 ? 99.9 : mtl_g, mtl_max > 99.9 ? 99.9 : mtl_max]
-                    : @"--.- GB";
-                hud_draw_str(mtlStr, W - 108.0, 106.0, fVal, cVram, NSTextAlignmentRight, 96.0);
-
-                // Bottom Sparkline Graph (48 samples, 0..100ms)
-                NSRect gRect = NSMakeRect(12.0, 124.0, W - 24.0, 22.0);
-                [[NSColor colorWithSRGBRed:0.0 green:0.0 blue:0.0 alpha:0.35] setFill];
-                [[NSBezierPath bezierPathWithRoundedRect:gRect xRadius:4.0 yRadius:4.0] fill];
-                CGFloat y30 = gRect.origin.y + gRect.size.height * (1.0 - 0.333);
-                CGFloat y15 = gRect.origin.y + gRect.size.height * (1.0 - 0.667);
-                [[NSColor colorWithSRGBRed:0.19 green:0.82 blue:0.35 alpha:0.30] setFill];
-                NSRectFillUsingOperation(NSMakeRect(gRect.origin.x + 2.0, y30, gRect.size.width - 4.0, 0.5), NSCompositingOperationSourceOver);
-                [[NSColor colorWithSRGBRed:1.00 green:0.84 blue:0.04 alpha:0.24] setFill];
-                NSRectFillUsingOperation(NSMakeRect(gRect.origin.x + 2.0, y15, gRect.size.width - 4.0, 0.5), NSCompositingOperationSourceOver);
-
-                if (gbuf) {
-                    CGFloat barStep = (gRect.size.width - 4.0) / 48.0;
-                    CGFloat barW = barStep > 1.5 ? (barStep - 1.0) : barStep;
-                    for (int i = 0; i < 48; i++) {
-                        float ms = gbuf[i];
-                        if (ms <= 0.1f) continue;
-                        float norm = ms / 100.0f;
-                        if (norm > 1.0f) norm = 1.0f;
-                        CGFloat bh = norm * (gRect.size.height - 3.0);
-                        if (bh < 1.5) bh = 1.5;
-                        NSColor *bc = (ms <= 36.0f) ? cGreen : ((ms <= 56.0f) ? cCyan : ((ms <= 76.0f) ? cYellow : cRed));
-                        [[bc colorWithAlphaComponent:0.88] setFill];
-                        CGFloat bx = gRect.origin.x + 2.0 + i * barStep;
-                        CGFloat by = gRect.origin.y + gRect.size.height - 1.5 - bh;
-                        [[NSBezierPath bezierPathWithRoundedRect:NSMakeRect(bx, by, barW, bh) xRadius:1.0 yRadius:1.0] fill];
-                    }
-                    free(gbuf);
-                }
-
-                [NSGraphicsContext restoreGraphicsState];
-                CGContextRestoreGState(hud_cg);
-                [out_tex replaceRegion:MTLRegionMake2D(0, 0, HUD_TEX_W, HUD_TEX_H)
-                           mipmapLevel:0
-                             withBytes:hud_pixels
-                           bytesPerRow:HUD_TEX_W * 4];
-                atomic_store(&hud_drawing, 0);
-            }
-        });
+    char rows[6][33];
+    if (dfps >= 0.0 && fg_on && (did_fg || is_fg_2nd) && rfps >= 0.0) {
+        snprintf(rows[0], sizeof(rows[0]), " METAL %5.1f FPS  %4.1f NAT", dfps > 999.9 ? 999.9 : dfps, rfps > 999.9 ? 999.9 : rfps);
+    } else if (dfps >= 0.0) {
+        snprintf(rows[0], sizeof(rows[0]), " METAL %5.1f FPS", dfps > 999.9 ? 999.9 : dfps);
+    } else {
+        snprintf(rows[0], sizeof(rows[0]), " METAL  --.- FPS");
     }
 
-    float sc = target_h / 720.0f;
-    if (sc < 0.85f) sc = 0.85f;
-    if (sc > 1.55f) sc = 1.55f;
-    float box_w = (float)HUD_LOGICAL_W * sc;
-    float box_h = (float)HUD_LOGICAL_H * sc;
-    float margin = 12.0f * sc;
+    if (fms >= 0.0) {
+        snprintf(rows[1], sizeof(rows[1]), "FG:%s    FRAME %5.1fms", fg_label, fms > 999.9 ? 999.9 : fms);
+    } else {
+        snprintf(rows[1], sizeof(rows[1]), "FG:%s    FRAME  --.-ms", fg_label);
+    }
+
+    snprintf(rows[2], sizeof(rows[2]), "GPU  %5.1fms  ENC  %5.1fms", g_ms > 999.9 ? 999.9 : g_ms, e_ms > 999.9 ? 999.9 : e_ms);
+    snprintf(rows[3], sizeof(rows[3]), "SYNC %5.1fms  UP   %5.1fms", s_ms > 999.9 ? 999.9 : s_ms, u_ms > 999.9 ? 999.9 : u_ms);
+    snprintf(rows[4], sizeof(rows[4]), "REAP %5.1fms  PRES %5.1fms", r_ms > 999.9 ? 999.9 : r_ms, p_ms > 999.9 ? 999.9 : p_ms);
+
+    if (ram_g >= 0.0 && mtl_g >= 0.0 && mtl_max > 0.1) {
+        snprintf(rows[5], sizeof(rows[5]), "RAM %4.1fG  MTL %4.1f/%4.1fG", ram_g > 99.9 ? 99.9 : ram_g, mtl_g > 99.9 ? 99.9 : mtl_g, mtl_max > 99.9 ? 99.9 : mtl_max);
+    } else if (ram_g >= 0.0) {
+        snprintf(rows[5], sizeof(rows[5]), "RAM %4.1fG  MTL --.-/--.-G", ram_g > 99.9 ? 99.9 : ram_g);
+    } else {
+        snprintf(rows[5], sizeof(rows[5]), "RAM --.-G  MTL --.-/--.-G");
+    }
+
+    memset(hud, 0, sizeof(*hud));
+    for (int r = 0; r < 6; r++) {
+        uint32_t len = (uint32_t)strlen(rows[r]);
+        if (len > 32) len = 32;
+        hud->row_len[r] = len;
+        for (uint32_t i = 0; i < len; i++) hud->chars[r * 32u + i] = hud_char_code(rows[r][i]);
+    }
+    memcpy(hud->graph, graph_snap, 48);
+
+    // Highlight spans: FPS value on row 0, FG state on row 1, MTL memory on row 5
+    hud->meta[0] = 7;  hud->meta[1] = 16; // " 15.7 FPS"
+    hud->meta[2] = 3;  hud->meta[3] = 9;  // "2x ON " / "BYPASS" / "OFF   "
+    hud->meta[4] = 15; hud->meta[5] = 26; // " 8.8/11.6G"
+
+    float sc = (target_h >= 1400.0f) ? 2.5f : ((target_h >= 900.0f) ? 2.0f : 1.5f);
+    float inner_w = 28.0f * 6.0f;
+    float box_w = (inner_w + 16.0f) * sc;
+    float box_h = (85.0f + 12.0f) * sc;
+    float margin = 10.0f * sc;
+    // Top-right corner (classic Apple Metal Performance HUD placement)
     hud->rect[0] = (target_w > box_w + margin * 2.0f) ? (target_w - box_w - margin) : margin;
     hud->rect[1] = margin;
     hud->rect[2] = box_w;
@@ -1957,7 +1963,32 @@ static id<MTLTexture> fill_fps_hud(struct fps_hud_uniform *hud, float target_w, 
     hud->inv_target[1] = target_h > 0.0f ? (1.0f / target_h) : 0.0f;
     hud->inv_target[2] = sc;
     hud->inv_target[3] = 0.0f;
-    return out_tex;
+
+    // Apple system status colors
+    if (dfps < 0.0 || dfps >= 28.0) {
+        hud->fps_color[0] = 0.19f; hud->fps_color[1] = 0.82f; hud->fps_color[2] = 0.35f; hud->fps_color[3] = 1.0f; // Apple Green
+    } else if (dfps >= 18.0) {
+        hud->fps_color[0] = 1.00f; hud->fps_color[1] = 0.84f; hud->fps_color[2] = 0.04f; hud->fps_color[3] = 1.0f; // Apple Yellow
+    } else {
+        hud->fps_color[0] = 1.00f; hud->fps_color[1] = 0.27f; hud->fps_color[2] = 0.23f; hud->fps_color[3] = 1.0f; // Apple Red
+    }
+
+    if (!fg_on) {
+        hud->fg_color[0] = 0.56f; hud->fg_color[1] = 0.60f; hud->fg_color[2] = 0.66f; hud->fg_color[3] = 1.0f;
+    } else if (did_fg || is_fg_2nd) {
+        hud->fg_color[0] = 0.20f; hud->fg_color[1] = 0.84f; hud->fg_color[2] = 1.00f; hud->fg_color[3] = 1.0f; // Apple Cyan
+    } else {
+        hud->fg_color[0] = 1.00f; hud->fg_color[1] = 0.84f; hud->fg_color[2] = 0.04f; hud->fg_color[3] = 1.0f; // Apple Amber
+    }
+
+    double vram_ratio = (mtl_max > 0.1 && mtl_g >= 0.0) ? (mtl_g / mtl_max) : 0.0;
+    if (vram_ratio >= 0.94) {
+        hud->vram_color[0] = 1.00f; hud->vram_color[1] = 0.27f; hud->vram_color[2] = 0.23f; hud->vram_color[3] = 1.0f;
+    } else if (vram_ratio >= 0.84) {
+        hud->vram_color[0] = 1.00f; hud->vram_color[1] = 0.84f; hud->vram_color[2] = 0.04f; hud->vram_color[3] = 1.0f;
+    } else {
+        hud->vram_color[0] = 0.39f; hud->vram_color[1] = 0.82f; hud->vram_color[2] = 1.00f; hud->vram_color[3] = 1.0f; // Apple Blue/Teal
+    }
 }
 
 static id<MTLRenderPipelineState> make_present_pipeline(void)
@@ -1982,11 +2013,9 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     d.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
     d.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
     overlay_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
-    // Live FPS HUD overlay (premultiplied alpha from CoreGraphics Retina texture).
+    // Live FPS HUD overlay (drawn on top of game & UI overlay).
     d.vertexFunction = [library newFunctionWithName:@"fps_hud_vertex"];
     d.fragmentFunction = [library newFunctionWithName:@"fps_hud_fragment"];
-    d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
-    d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     fps_hud_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     return present_pipeline;
 }
@@ -2224,13 +2253,11 @@ static NTSTATUS present(void *p)
                 }
                 if (fps_overlay_enabled() && fps_hud_pipeline) {
                     struct fps_hud_uniform hud;
-                    id<MTLTexture> htex = fill_fps_hud(&hud, (float)target.width, (float)target.height, 0, 1);
-                    if (htex) {
-                        [enc1 setRenderPipelineState:fps_hud_pipeline];
-                        [enc1 setVertexBytes:&hud length:sizeof(hud) atIndex:0];
-                        [enc1 setFragmentTexture:htex atIndex:0];
-                        [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-                    }
+                    fill_fps_hud(&hud, (float)target.width, (float)target.height, 0, 1);
+                    [enc1 setRenderPipelineState:fps_hud_pipeline];
+                    [enc1 setVertexBytes:&hud length:sizeof(hud) atIndex:0];
+                    [enc1 setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
+                    [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                 }
                 [enc1 updateFence:fence afterStages:MTLRenderStageFragment];
                 [enc1 endEncoding];
@@ -2262,13 +2289,11 @@ static NTSTATUS present(void *p)
             }
             if (fps_overlay_enabled() && fps_hud_pipeline) {
                 struct fps_hud_uniform hud;
-                id<MTLTexture> htex = fill_fps_hud(&hud, (float)target.width, (float)target.height, 0, 0);
-                if (htex) {
-                    [encoder setRenderPipelineState:fps_hud_pipeline];
-                    [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
-                    [encoder setFragmentTexture:htex atIndex:0];
-                    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-                }
+                fill_fps_hud(&hud, (float)target.width, (float)target.height, 0, 0);
+                [encoder setRenderPipelineState:fps_hud_pipeline];
+                [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
+                [encoder setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
             }
             [encoder updateFence:fence afterStages:MTLRenderStageFragment];
             [encoder endEncoding];
@@ -2343,13 +2368,11 @@ static NTSTATUS present(void *p)
                         }
                         if (fps_overlay_enabled() && fps_hud_pipeline) {
                             struct fps_hud_uniform hud;
-                            id<MTLTexture> htex = fill_fps_hud(&hud, (float)d2.texture.width, (float)d2.texture.height, 1, 1);
-                            if (htex) {
-                                [enc2 setRenderPipelineState:fps_hud_pipeline];
-                                [enc2 setVertexBytes:&hud length:sizeof(hud) atIndex:0];
-                                [enc2 setFragmentTexture:htex atIndex:0];
-                                [enc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-                            }
+                            fill_fps_hud(&hud, (float)d2.texture.width, (float)d2.texture.height, 1, 1);
+                            [enc2 setRenderPipelineState:fps_hud_pipeline];
+                            [enc2 setVertexBytes:&hud length:sizeof(hud) atIndex:0];
+                            [enc2 setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
+                            [enc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                         }
                         [enc2 endEncoding];
                         atomic_fetch_add(&fg_2nd_shown, 1);

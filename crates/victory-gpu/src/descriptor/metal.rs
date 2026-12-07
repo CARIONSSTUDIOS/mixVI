@@ -1446,11 +1446,12 @@ impl MetalHeap {
             None => unwritten(self.sampler),
         };
         let null_view = meta.null_view;
-        // mac: a texture slot whose new picture is not made yet keeps the one it
-        // showed (`VICTORY_METAL_KEEP_STALE`), as a replaced larp handle's
-        // slots do, instead of a 1x1 stand-in over zeros. The picture is wrong
-        // in place where black was not right either, and the slot is still
-        // marked FORGOTTEN, so the next draw that samples it makes the copy.
+        // mac: a texture slot whose own new picture is not made yet keeps the
+        // one it showed (`VICTORY_METAL_KEEP_STALE`), as a replaced larp
+        // handle's slots do, instead of a 1x1 stand-in over zeros. The slot is
+        // still marked FORGOTTEN, so the next draw that samples it makes the
+        // copy. A slot the title has rebound to a *different* texture keeps
+        // nothing (`crate::keep_stale`): see the rule below.
         // A writable view, a depth slot and a texback slot keep the stand-in:
         // a write into a picture the title no longer owns, or into a copy the
         // cache holds, is worse than zeros.
@@ -1458,45 +1459,66 @@ impl MetalHeap {
             view.as_deref(),
             Some(super::View::Unordered(..)) | Some(super::View::Placed(true, ..))
         );
-        let (keeps, other) = if meta.deferred && !writable && keep_stale() {
+        let (keeps, other, refused_other) = if meta.deferred && !writable && keep_stale() {
             let bit = 1u64 << (idx_u & 63);
             // SAFETY: inside our entries.
             let prev = unsafe { self.entries.add(idx_u).read() };
             let prev_null = self.slot_nulls[idx_u].load(Ordering::Relaxed);
             // Whether the picture this slot shows is another texture's than
-            // the one its record now names: the case a shader reads what
-            // D3D12's null view would have read as zeros.
+            // the one its record now names: the case the rule below refuses, so
+            // that a shader reads the texture that resource is, or its null
+            // view's zeros, as D3D12 would.
             let shows = stripe.get(&index).map(|t| t.memory);
             let other = crate::keep_stale::other_texture(meta.deferred_memory, shows);
-            // `VICTORY_GHOST_FIX` narrows that case for every slot, and
-            // `VICTORY_KEEP_STALE_STRICT` for the programs it names (the binds
-            // under way, `crate::keep_stale::strict_now`).
-            let foreign = crate::keep_stale::foreign(
+            // The picture may stand in only for the slot's own texture, whose
+            // copy or target is late: `VICTORY_GHOST_FIX` (on by default) drops
+            // it where the title has rebound the slot to another texture, so
+            // the draw shows that texture — made by its own recording, which
+            // mirrors a slot without a picture before it encodes
+            // (`needs_mirror`) — or D3D12's zeros while there is nothing to
+            // make. `VICTORY_KEEP_STALE_STRICT` narrows the same case for the
+            // programs it names.
+            let own = !crate::keep_stale::refuse_rebound(
                 ghost_fix() || crate::keep_stale::strict_now(),
                 meta.deferred_memory,
                 shows,
             );
-            let keeps = self.depth_bits[idx_u >> 6].load(Ordering::Relaxed) & bit == 0
+            // The keep the slot's own picture would get: the narrowing above
+            // removes only the case where it is not, which is what the frame
+            // line counts as a refused one.
+            let would_keep = self.depth_bits[idx_u >> 6].load(Ordering::Relaxed) & bit == 0
                 && self.texback_bits[idx_u >> 6].load(Ordering::Relaxed) & bit == 0
                 && crate::keep_stale::keeps_last_picture(
                     had_tex,
                     prev.view != 0 && prev.view != prev_null,
                     prev_null,
                     null_view,
-                    foreign,
+                    true,
                 );
-            (keeps, other)
+            (would_keep && own, other, would_keep && !own)
         } else {
-            (false, false)
+            (false, false, false)
         };
         let (entry, new_tex) = if keeps {
             KEPT_STALE.fetch_add(1, Ordering::Relaxed);
+            // Of those, the ones kept because that picture is the texture the
+            // view names (`slots_kept_same`): every keep with `VICTORY_GHOST_FIX`
+            // on, and the rest of the KEEP_STALE case a run turned it off for.
+            if !other {
+                KEPT_SAME.fetch_add(1, Ordering::Relaxed);
+            }
             // The entry keeps the old picture's view, and its texture stays in
             // the slot's own map (`same_tex` below), so nothing is taken out.
             // SAFETY: inside our entries.
             let kept = unsafe { self.entries.add(idx_u).read() };
             (kept, stripe.get(&index).cloned())
         } else {
+            // A picture the slot could have kept were it the slot's own
+            // texture, refused because it is another resource's
+            // (`slots_refused_other`): the slots this rule changes.
+            if refused_other {
+                REFUSED_OTHER.fetch_add(1, Ordering::Relaxed);
+            }
             if let Some(why) = meta.stand_in {
                 stood_in(why);
             }
@@ -2339,9 +2361,9 @@ pub(crate) fn keep_stale() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_METAL_KEEP_STALE"))
 }
 
-/// `VICTORY_GHOST_FIX=1` (off by default): narrows [`keep_stale`] to what its
-/// own purpose asks for — a slot may keep the picture it showed while its view
-/// is not made yet only if that picture is of the console memory the view
+/// `VICTORY_GHOST_FIX` (on by default, `0` off): narrows [`keep_stale`] to what
+/// its own purpose asks for — a slot may keep the picture it showed while its
+/// view is not made yet only if that picture is of the console memory the view
 /// names. See `crate::keep_stale`, where the rule and its tests live.
 pub(crate) use crate::keep_stale::ghost_fix;
 
@@ -2350,6 +2372,17 @@ pub(crate) use crate::keep_stale::ghost_fix;
 /// wanted was not made and they had none of their own to keep.
 static KEPT_STALE: AtomicU64 = AtomicU64::new(0);
 static STOOD_IN: AtomicU64 = AtomicU64::new(0);
+
+/// Of [`KEPT_STALE`], the slots whose picture is the texture their view now
+/// names (`crate::keep_stale::same_texture`): the case `VICTORY_METAL_KEEP_STALE`
+/// was written for, and the one the black pops of a camera cut need.
+static KEPT_SAME: AtomicU64 = AtomicU64::new(0);
+/// Slots whose picture was another texture's and is not kept
+/// (`crate::keep_stale::refuse_rebound`, `VICTORY_GHOST_FIX` on by default):
+/// the slots this rule changes. They take the stand-in, and the draw that
+/// samples one makes that texture before it encodes, or reads zeros as D3D12
+/// would where it cannot be made.
+static REFUSED_OTHER: AtomicU64 = AtomicU64::new(0);
 
 /// Slots a draw named in its root table while they held a stand-in
 /// ([`MetalHeap::stands_in`]), and how many of those still held one after the
@@ -2485,6 +2518,14 @@ pub(crate) fn stale_stats() -> (u64, u64, crate::standin_why::WhyCounts) {
     )
 }
 
+/// What the window's slots without a new picture were: `(kept_same,
+/// refused_other)`, the slots it kept because the picture is the texture their
+/// view names, and the slots whose picture was another texture's and was
+/// dropped (`VICTORY_GHOST_FIX`).
+pub(crate) fn kept_stats() -> (u64, u64) {
+    (KEPT_SAME.swap(0, Ordering::Relaxed), REFUSED_OTHER.swap(0, Ordering::Relaxed))
+}
+
 /// Wrap instance `wrap_id` is gone: every slot still made from it is null
 /// until made again (a typed view's texture buffer and the wrap's GPU
 /// addresses are gone), but for the slots that showed a texture of their own,
@@ -2523,6 +2564,10 @@ fn forget_uses(wrap_id: u64) {
                     && (h.tex_bits[slot >> 6].load(Ordering::Relaxed) & (1u64 << (slot & 63))) != 0;
                 if keeps {
                     KEPT_STALE.fetch_add(1, Ordering::Relaxed);
+                    // The record still names the memory the picture is of (its
+                    // wrap went, not the view): counted as the slot's own
+                    // picture, never as another texture's.
+                    KEPT_SAME.fetch_add(1, Ordering::Relaxed);
                     h.note_stand(slot, None);
                 } else {
                     stood_in(StandIn::WrapGone);
@@ -5177,12 +5222,14 @@ mod tests {
         unsafe { VirtualFree(start as *mut _, 0, MEM_RELEASE) };
     }
 
-    /// `VICTORY_METAL_KEEP_STALE`: a slot whose new picture is not made yet
-    /// keeps the one it showed, still marked to be made again, and the draw
-    /// that samples it makes the copy as before.
+    /// `VICTORY_METAL_KEEP_STALE`: a slot whose *own* picture is not made yet
+    /// (the copy went, the record still names that texture) keeps the one it
+    /// showed, still marked to be made again, and the draw that samples it
+    /// makes the copy as before. This is the case the switch was written for:
+    /// a camera cut needs many pictures at once and the stand-in reads black.
     #[test]
-    fn a_slot_whose_new_picture_is_not_made_keeps_its_own_with_keep_stale() {
-        let name = "a_slot_whose_new_picture_is_not_made_keeps_its_own_with_keep_stale";
+    fn a_slot_whose_own_picture_is_pending_keeps_the_one_it_shows() {
+        let name = "a_slot_whose_own_picture_is_pending_keeps_the_one_it_shows";
         // SAFETY: set before the switches are first read in this process.
         unsafe { std::env::set_var("VICTORY_METAL_KEEP_STALE", "1") };
         // A draw's sync leaves a copy it may not make (`VICTORY_METAL_TEXTURE_CULL`).
@@ -5203,6 +5250,77 @@ mod tests {
         // SAFETY: a fresh page for the title heap records.
         let address = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
         assert_ne!(address, 0);
+        let own = crate::resource::test_texture_mips(64, 64, 28, 0, 4);
+        let (memory, _) = crate::resource::texture_memory(own).unwrap();
+
+        super::super::record(address, super::super::View::Shader(own as usize, None));
+        heap.sync_indices(&mut [(0, address)], true);
+        let shown = heap.tex_at(0).expect("the picture it shows");
+        let shown_view = heap.probe_entry(0).unwrap().1.view;
+
+        // The copy goes and the slot is made again, with the record still
+        // naming that same texture: the slot's own picture is late, which is
+        // not another texture's.
+        crate::metal::texture::forget_at(memory as u64);
+        assert_eq!(heap.requeue_texture(&shown), 1, "the slot is made again");
+        heap.mirror(0, address);
+        assert!(heap.deferred_at(0), "the slot is still to be made again");
+        assert!(
+            heap.tex_at(0).is_some_and(|t| Arc::ptr_eq(&t, &shown)),
+            "and keeps the picture it showed rather than reading zeros"
+        );
+        assert_eq!(
+            heap.probe_entry(0).unwrap().1.view,
+            shown_view,
+            "a draw samples that same texture's last picture, not zeros"
+        );
+
+        // The draw that samples it makes the new copy, as before.
+        heap.sync_indices(&mut [(0, address)], true);
+        assert_eq!(heap.tex_at(0).unwrap().memory, memory as usize);
+        assert!(!heap.deferred_at(0));
+
+        drop(heap);
+        crate::metal::texture::forget_at(memory as u64);
+        // SAFETY: the heap is dropped and the records are no longer used.
+        unsafe { VirtualFree(address as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `VICTORY_GHOST_FIX` (on by default): a slot the title has rebound to a
+    /// *different* texture keeps no picture at all, so a draw shows that
+    /// texture — made by its own recording before it encodes — or D3D12's
+    /// zeros, never the previous texture's. This test used to assert the
+    /// opposite on two different textures ("a draw samples its own picture, not
+    /// zeros" over `assert_ne!(first_memory, later_memory)`): a rebound slot
+    /// kept the first texture's picture, so a temporal resolve reading its
+    /// history through the slot blended toward another resource's image and
+    /// never rejected it — defect 13's ghost trails.
+    #[test]
+    fn a_slot_rebound_to_another_texture_shows_it_not_the_old_picture() {
+        let name = "a_slot_rebound_to_another_texture_shows_it_not_the_old_picture";
+        // SAFETY: set before the switches are first read in this process.
+        unsafe { std::env::set_var("VICTORY_METAL_KEEP_STALE", "1") };
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_METAL_TEXTURE_CULL", "1") };
+        if !keep_stale() {
+            println!("SKIPPED {name}: the switch was read off before this test");
+            return;
+        }
+        if !crate::metal::texture::cull_on() {
+            println!("SKIPPED {name}: culling is off");
+            return;
+        }
+        if !ghost_fix() {
+            println!("SKIPPED {name}: VICTORY_GHOST_FIX=0 keeps the old rule");
+            return;
+        }
+        let Some(heap) = MetalHeap::new(false, 16) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        // SAFETY: a fresh page for the title heap records.
+        let address = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(address, 0);
         let first = crate::resource::test_texture_mips(64, 64, 28, 0, 4);
         let later = crate::resource::test_texture_mips(32, 32, 28, 0, 4);
         let (first_memory, _) = crate::resource::texture_memory(first).unwrap();
@@ -5211,21 +5329,26 @@ mod tests {
 
         super::super::record(address, super::super::View::Shader(first as usize, None));
         heap.sync_indices(&mut [(0, address)], true);
-        let shown = heap.tex_at(0).expect("the picture it shows");
         let shown_view = heap.probe_entry(0).unwrap().1.view;
 
-        // A view of a texture whose copy is not made: a draw's sync (no
-        // creating) leaves the slot to be made again.
+        // A view of a different texture, whose copy a draw's sync (no
+        // creating) may not make: the slot is rebound, and the picture it
+        // holds is of the texture it no longer names.
         super::super::record(address, super::super::View::Shader(later as usize, None));
         heap.mirror(0, address);
         assert!(heap.deferred_at(0), "the slot is still to be made again");
         assert!(
-            heap.tex_at(0).is_some_and(|t| Arc::ptr_eq(&t, &shown)),
-            "and keeps the texture it showed rather than dropping it"
+            heap.tex_at(0).is_none(),
+            "another texture's picture is not kept: the slot holds none of its own"
         );
-        assert_eq!(heap.probe_entry(0).unwrap().1.view, shown_view, "a draw samples its own picture, not zeros");
+        assert_ne!(
+            heap.probe_entry(0).unwrap().1.view,
+            shown_view,
+            "a draw reads the stand-in over zeros, not the first texture's picture"
+        );
+        assert!(heap.needs_mirror(0, address), "the draw that samples it makes that texture");
 
-        // The draw that samples it makes the new copy, as before.
+        // The draw's own recording makes it, so the frame shows that texture.
         heap.sync_indices(&mut [(0, address)], true);
         assert_eq!(heap.tex_at(0).unwrap().memory, later_memory as usize);
         assert_ne!(heap.probe_entry(0).unwrap().1.view, shown_view);

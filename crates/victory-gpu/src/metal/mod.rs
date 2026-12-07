@@ -925,6 +925,13 @@ impl Metal {
             // (`slots_stood_in_why`).
             let (slots_kept_stale, slots_stood_in, slots_stood_in_why) =
                 crate::descriptor::metal::stale_stats();
+            // mac: and of those kept, what the window kept them for
+            // (`VICTORY_GHOST_FIX`): `slots_kept_same` is a slot whose picture
+            // is the texture its view now names (the case the keep was written
+            // for), `slots_refused_other` a slot rebound to another texture
+            // whose picture is therefore not kept — the slots this rule
+            // changes.
+            let (slots_kept_same, slots_refused_other) = crate::descriptor::metal::kept_stats();
             // mac: of those, the stand-ins a draw actually named, and the ones
             // its make did not repair - what is on screen, where
             // `slots_stood_in` is mostly heap entries no draw reads.
@@ -1106,6 +1113,8 @@ impl Metal {
                 targets_deferred,
                 targets_deferred_slots,
                 slots_kept_stale,
+                slots_kept_same,
+                slots_refused_other,
                 slots_stood_in,
                 slots_stood_in_why = ?slots_stood_in_why,
                 slots_stood_in_sampled,

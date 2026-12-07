@@ -220,9 +220,12 @@ fn default_budget(physical: u64, working_set: u64) -> u64 {
 }
 
 /// The budget's margin at which a sweep must run its maintenance: the device
-/// is then three quarters of a GiB from the budget, which the title's next
-/// minutes of commits would spend.
-pub(crate) const PRESSURE_HEADROOM: u64 = 768 << 20;
+/// is then a quarter of a GiB from the budget, which covers the 2 s a sweep can
+/// wait (`crate::metal::memory::SWEEP_MS`) several times over. Three quarters
+/// of a GiB had the maintenance — 60-70 ms a sweep, holding `WRAPS.write()`
+/// over every wrap — running while the device was still 700 MiB of the title's
+/// commits away from the budget.
+pub(crate) const PRESSURE_HEADROOM: u64 = 256 << 20;
 
 /// The allocation cap's margin at which a sweep must run its maintenance: a
 /// frame adds a few hundred allocations, so the set stays that far ahead of
@@ -861,8 +864,13 @@ mod tests {
         let small = Settings { budget: 17_674 << 20, idle: SMALL_MAC_IDLE, max_allocs: MAX_ALLOCS };
         let allocated = 8_969_u64 << 20;
         assert!(!pressure(small, 0, allocated, 3_000), "half the budget and a thousand allocations under the cap");
-        // The budget's own margin: 768 MiB, no more.
-        let edge = (17_674 - 768) << 20;
+        // The budget's own margin: 256 MiB, no more. Three quarters of a GiB
+        // had the maintenance (60-70 ms a sweep, `WRAPS.write()` over every
+        // wrap) running while the device was still 700 MiB of commits away
+        // from the budget; a quarter of one covers the 2 s a sweep can wait
+        // (`crate::metal::memory::SWEEP_MS`) several times over.
+        assert_eq!(PRESSURE_HEADROOM, 256 << 20);
+        let edge = (17_674 << 20) - PRESSURE_HEADROOM;
         assert!(pressure(small, 0, edge, 3_000), "within the budget's margin");
         assert!(!pressure(small, 0, edge - (1 << 20), 3_000), "a MiB further off");
         // The cap's: 256 allocations, no more.

@@ -2767,7 +2767,25 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                     && rects[0].right >= size.0 as i32
                     && rects[0].bottom >= size.1 as i32);
             let first = a.slice;
-            if !full_clear && format::shader_writable(view_format) && t.usage & 2 != 0 {
+            let type_off = match view_format {
+                format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
+                | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
+                | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => 1,
+                format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
+                | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
+                | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
+                _ => 0,
+            };
+            // An integer clear a load action's colour cannot carry exactly
+            // (R32_UINT cleared to +inf, which D3D saturates to all
+            // ones) is written as integers instead.
+            let inexact = type_off != 0 && colour.iter().any(|c| !(c.abs() < 16_777_216.0));
+            if (!full_clear || inexact) && format::shader_writable(view_format) && t.usage & 2 != 0 {
+                let rects: &[super::Rect] = if full_clear {
+                    &[super::Rect { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 }]
+                } else {
+                    rects
+                };
                 r.end_pass();
                 r.flush_clears_for_handle(t.handle);
                 let kind = if slice_count > 1 && t.kind != crate::metal::texture::kind::THREE {
@@ -2783,15 +2801,6 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                         crate::metal::texture::kind::TWO_ARRAY => 4,
                         crate::metal::texture::kind::THREE => 7,
                         _ => 1,
-                    };
-                    let type_off = match view_format {
-                        format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
-                        | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
-                        | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => 1,
-                        format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
-                        | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
-                        | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
-                        _ => 0,
                     };
                     let vals = clear_words(view_format, type_off, colour);
                     let z_param = if kind == crate::metal::texture::kind::THREE {

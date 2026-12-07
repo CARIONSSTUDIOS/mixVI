@@ -975,6 +975,15 @@ impl Recording {
         arg_fixes.clear();
         let (shader, visibility) = &p.stages[stage];
         let Some(translated) = shader.translated() else { return false };
+        // mac: the draw's pixel program (or this stage's when it has none),
+        // which is the program the frame line names and the dump names
+        // (`VICTORY_STANDIN_DUMP`).
+        let named = p
+            .stages
+            .iter()
+            .rev()
+            .find(|(_, v)| *v == Visibility::Pixel)
+            .map_or(shader, |(s, _)| s);
         if compute {
             self.name_screen_probe_trees(p);
         }
@@ -1188,16 +1197,10 @@ impl Recording {
         let mut dirty_stack = [(0u32, 0u64); 32];
         let mut dirty_len = 0usize;
         let mut dirty_heap: Vec<(u32, u64)> = Vec::new();
-        // mac: the draw's pixel program (or this stage's when it has none),
-        // which is the program the frame line names and the dump names
-        // (`VICTORY_STANDIN_DUMP`).
-        let named = p
-            .stages
-            .iter()
-            .rev()
-            .find(|(_, v)| *v == Visibility::Pixel)
-            .map_or(shader, |(s, _)| s);
         let dumping = crate::standin_by_program::dumping(&named.hash);
+        // mac: whether this window counts the slots a program reads a kept
+        // picture through (`VICTORY_STANDIN_BY_PROGRAM`'s kept-stale line).
+        let kept_stale_counted = crate::keep_stale::count_on();
         let mut dump_reads: Vec<crate::standin_by_program::DumpRead> = Vec::new();
         // mac: the descriptors this stage reads, as the title's converter
         // listed them (`crate::standin_by_program::read_of`): only a slot one
@@ -1248,6 +1251,15 @@ impl Recording {
                             twin.needs_mirror(index, at),
                             read_picture(twin, index, at),
                         ));
+                    }
+                    // mac: whether this slot shows a picture its bind kept
+                    // because the view it now names is not made yet, and
+                    // whether that picture is another texture's: the frame
+                    // line's count by program, so one run says whether a
+                    // program reads what D3D12's null view would have read as
+                    // zeros (`VICTORY_STANDIN_BY_PROGRAM`, kept-stale line).
+                    if kept_stale_counted && let Some(other) = twin.kept_stale(index) {
+                        crate::keep_stale::note(&named.hash, other);
                     }
                     // mac: this draw names this slot, so a stand-in in it is
                     // content missing on screen, not a heap entry no draw

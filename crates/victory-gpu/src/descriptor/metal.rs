@@ -292,6 +292,16 @@ pub(crate) struct MetalHeap {
     /// The slots whose view is a raw or structured buffer, given a stand-in
     /// texture buffer by design ([`SlotMeta::buffer_by_design`]).
     buffer_bits: Box<[AtomicU64]>,
+    /// The slots showing a picture their bind kept because the view they now
+    /// name is not made yet (`VICTORY_METAL_KEEP_STALE`), for the frame line's
+    /// count by program (`VICTORY_STANDIN_BY_PROGRAM`,
+    /// [`crate::keep_stale::by_program_line`]).
+    kept_bits: Box<[AtomicU64]>,
+    /// Of those, the slots whose kept picture is another texture's than the one
+    /// their record now names ([`crate::keep_stale::other_texture`]): what
+    /// D3D12's null view would have read as zeros, and what
+    /// `VICTORY_KEEP_STALE_STRICT` drops.
+    kept_other_bits: Box<[AtomicU64]>,
     /// The frame of the last whole scan.
     scanned: AtomicU64,
     /// The frame a heap-direct draw last made every deferred slot
@@ -390,6 +400,8 @@ impl MetalHeap {
             slot_locks: (0..SLOT_LOCKS).map(|_| Mutex::new(HashMap::new())).collect(),
             tex_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             buffer_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            kept_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            kept_other_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             scanned: AtomicU64::new(u64::MAX),
             made_all: AtomicU64::new(u64::MAX),
             retried: AtomicU64::new(u64::MAX),
@@ -638,6 +650,49 @@ impl MetalHeap {
     pub(crate) fn buffer_by_design(&self, index: u32) -> bool {
         index < self.count
             && (self.buffer_bits[index as usize >> 6].load(Ordering::Relaxed) & (1u64 << (index & 63))) != 0
+    }
+
+    /// Whether slot `index` shows a picture its bind kept because the view it
+    /// now names is not made yet (`VICTORY_METAL_KEEP_STALE`), and whether that
+    /// picture is another texture's than the one the slot's record names
+    /// (`Some(true)`: [`crate::keep_stale::other_texture`]). What the frame
+    /// line's by-program count is made of (`VICTORY_STANDIN_BY_PROGRAM`).
+    #[inline]
+    pub(crate) fn kept_stale(&self, index: u32) -> Option<bool> {
+        if index >= self.count {
+            return None;
+        }
+        let idx = index as usize;
+        let bit = 1u64 << (idx & 63);
+        if (self.kept_bits[idx >> 6].load(Ordering::Acquire) & bit) == 0 {
+            return None;
+        }
+        Some((self.kept_other_bits[idx >> 6].load(Ordering::Acquire) & bit) != 0)
+    }
+
+    /// Notes that slot `idx` now shows a picture its bind kept, `other` when it
+    /// is another texture's than the one its record names, or (`None`) its own
+    /// picture or a stand-in. Nothing while the count is off.
+    #[inline]
+    fn note_kept(&self, idx: usize, kept: Option<bool>) {
+        if !crate::keep_stale::count_on() {
+            return;
+        }
+        let bit = 1u64 << (idx & 63);
+        match kept {
+            Some(other) => {
+                self.kept_bits[idx >> 6].fetch_or(bit, Ordering::Release);
+                if other {
+                    self.kept_other_bits[idx >> 6].fetch_or(bit, Ordering::Release);
+                } else {
+                    self.kept_other_bits[idx >> 6].fetch_and(!bit, Ordering::Release);
+                }
+            }
+            None => {
+                self.kept_bits[idx >> 6].fetch_and(!bit, Ordering::Release);
+                self.kept_other_bits[idx >> 6].fetch_and(!bit, Ordering::Release);
+            }
+        }
     }
 
     /// Maximum deferred texture slots resolved per frame during speculative
@@ -1180,6 +1235,8 @@ impl MetalHeap {
         self.buffer_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
         // SAFETY: inside our entries.
         unsafe { write_entry(self.entries.add(idx_u), unwritten(self.sampler)) };
+        // A cleared slot shows no picture at all, kept or otherwise.
+        self.note_kept(idx_u, None);
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write([0; 4]) };
@@ -1268,6 +1325,9 @@ impl MetalHeap {
         let wrap_noted = (wrap_id != 0 && !self.chunk_has_wrap(chunk, wrap_id)).then_some((wrap_id, chunk));
         // SAFETY: inside our entries.
         unsafe { write_entry(self.entries.add(idx_u), entry) };
+        // This path keeps no picture (`write_view_in_stripe` is where a slot
+        // keeps one): whatever it kept before is replaced here.
+        self.note_kept(idx_u, None);
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
             unsafe { addresses.at.cast::<[u32; 4]>().add(idx_u).write(words) };
@@ -1344,19 +1404,21 @@ impl MetalHeap {
             view.as_deref(),
             Some(super::View::Unordered(..)) | Some(super::View::Placed(true, ..))
         );
-        let keeps = meta.deferred && !writable && keep_stale() && {
+        let (keeps, other) = if meta.deferred && !writable && keep_stale() {
             let bit = 1u64 << (idx_u & 63);
             // SAFETY: inside our entries.
             let prev = unsafe { self.entries.add(idx_u).read() };
             let prev_null = self.slot_nulls[idx_u].load(Ordering::Relaxed);
-            // `VICTORY_GHOST_FIX`: the picture this slot shows is another
-            // texture's when the slot has been rebound to a memory of its own.
-            let foreign = crate::keep_stale::foreign(
-                ghost_fix(),
-                meta.deferred_memory,
-                stripe.get(&index).map(|t| t.memory),
-            );
-            self.depth_bits[idx_u >> 6].load(Ordering::Relaxed) & bit == 0
+            // Whether the picture this slot shows is another texture's than
+            // the one its record now names: the case a shader reads what
+            // D3D12's null view would have read as zeros.
+            let shows = stripe.get(&index).map(|t| t.memory);
+            let other = crate::keep_stale::other_texture(meta.deferred_memory, shows);
+            // `VICTORY_GHOST_FIX` narrows that case for every slot, and
+            // `VICTORY_KEEP_STALE_STRICT` for the programs it names (the binds
+            // under way, `crate::keep_stale::strict_now`).
+            let foreign = crate::keep_stale::foreign(ghost_fix(), meta.deferred_memory, shows);
+            let keeps = self.depth_bits[idx_u >> 6].load(Ordering::Relaxed) & bit == 0
                 && self.texback_bits[idx_u >> 6].load(Ordering::Relaxed) & bit == 0
                 && crate::keep_stale::keeps_last_picture(
                     had_tex,
@@ -1364,7 +1426,10 @@ impl MetalHeap {
                     prev_null,
                     null_view,
                     foreign,
-                )
+                );
+            (keeps, other)
+        } else {
+            (false, false)
         };
         let (entry, new_tex) = if keeps {
             KEPT_STALE.fetch_add(1, Ordering::Relaxed);
@@ -1379,6 +1444,10 @@ impl MetalHeap {
             }
             (entry, meta.texture)
         };
+        // Which slots a draw reads a kept picture through, and which of those
+        // are another texture's, for the frame line's count by program
+        // (`VICTORY_STANDIN_BY_PROGRAM`).
+        self.note_kept(idx_u, keeps.then_some(other));
         let new_depth = meta.depth;
         let new_texback = meta.texback;
         let wrap_id = meta.wrap_id;
@@ -1707,6 +1776,9 @@ impl MetalHeap {
                     }
                     // SAFETY: inside our entries.
                     unsafe { write_entry(self.entries.add(idx), fallback) };
+                    // The texture the picture came from is gone: the slot shows
+                    // a stand-in, not a kept picture any more.
+                    self.note_kept(idx, None);
                     self.keys[idx].store(FORGOTTEN_KEY, Ordering::Release);
                     if demote && !self.sampler {
                         demoted.push(index);
@@ -1785,6 +1857,9 @@ impl MetalHeap {
                     // no shader can read a dead `MTLResourceID` after `t` drops.
                     // SAFETY: inside our entries.
                     unsafe { write_entry(self.entries.add(idx), fallback) };
+                    // The texture the picture came from is gone: the slot shows
+                    // a stand-in, not a kept picture any more.
+                    self.note_kept(idx, None);
                     // The record has not changed: mark the slot to be made again.
                     self.keys[idx].store(FORGOTTEN_KEY, Ordering::Release);
                 }
@@ -2443,6 +2518,10 @@ fn forget_uses(wrap_id: u64) {
                     // SAFETY: inside its entries.
                     unsafe { write_entry(h.entries.add(slot), Entry { view, ..Entry::default() }) };
                 }
+                // The record still names the memory the picture is of (its
+                // wrap went, not the view): this keep is never another
+                // texture's.
+                h.note_kept(slot, keeps.then_some(false));
                 added.push(slot as u32);
             }
         }

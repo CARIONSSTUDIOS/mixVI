@@ -892,6 +892,13 @@ impl Metal {
             // mac: and how many draws each program ran this window, so a run
             // says whether a program draws at all (`VICTORY_DRAWS_BY_PROGRAM`).
             let draws_by_program = crate::standin_by_program::draws_line(6);
+            // mac: and the reads that named a slot holding a picture its bind
+            // kept (`VICTORY_METAL_KEEP_STALE`), by program: `same` when that
+            // picture is of the memory the slot's record names, `other` when
+            // it is another texture's — what D3D12's null view would have read
+            // as zeros. One run then says whether a program reads another
+            // texture's picture (`crate::keep_stale`).
+            let kept_stale_by_program = crate::keep_stale::by_program_line(crate::keep_stale::KEPT);
             // mac: of the makes that brought nothing, the ones whose record
             // names a title texture at all (the only ones a retry can repair,
             // `VICTORY_METAL_STANDIN_FIX`), and that retry's ask/landed/dropped
@@ -1076,6 +1083,16 @@ impl Metal {
             // mac: what the window drew, by program (`VICTORY_DRAWS_BY_PROGRAM`).
             if crate::standin_by_program::draws_on() {
                 tracing::info!(frame, programs = ?draws_by_program, "metal draws by program");
+            }
+            // mac: what the window's reads named a kept picture through, by
+            // program (`VICTORY_STANDIN_BY_PROGRAM`): `<program>:<same>/<other>`
+            // from the most reads.
+            if crate::keep_stale::count_on() {
+                tracing::info!(
+                    frame,
+                    programs = ?kept_stale_by_program,
+                    "metal kept stale by program"
+                );
             }
             p.report_gaps(frame);
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));

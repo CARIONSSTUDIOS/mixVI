@@ -1624,8 +1624,9 @@ static NSString *const PRESENT_SOURCE = @
     "    return float4(plane.read(present_texel(v.uv, cover, size)).rgb, 1);\n"
     "}\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]], constant float2 &cover [[buffer(0)]]) {\n"
-    "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
-    "    return plane.read(present_texel(v.uv, cover, size));\n"
+    "    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);\n"
+    "    float2 cropped = v.uv * cover + 0.5 * (1.0 - cover);\n"
+    "    return plane.sample(s, cropped);\n"
     "}\n"
     "struct FpsHud {\n"
     "    float4 rect;\n"
@@ -4646,17 +4647,12 @@ static NTSTATUS submit(void *p)
                         compute_dirty &= ~want;
                     }
                 }
-                if (render) {
-                    int want = render_dirty & (int)sc;
-                    if (want) {
-                        MTLBarrierScope bs = ((want & 1) ? MTLBarrierScopeBuffers : 0)
-                                           | ((want & 2) ? MTLBarrierScopeTextures : 0);
-                        [render memoryBarrierWithScope:bs
-                                           afterStages:ALL_RENDER
-                                          beforeStages:ALL_RENDER];
-                        st_br++;
-                        render_dirty &= ~want;
-                    }
+                if (render && render_dirty) {
+                    [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
+                                       afterStages:ALL_RENDER
+                                      beforeStages:ALL_RENDER];
+                    st_br++;
+                    render_dirty = 0;
                 }
                 END_BLIT
                 break;

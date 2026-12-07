@@ -4666,7 +4666,7 @@ fn strand_bytes(at: u64) -> Option<(*const u8, u64)> {
 /// mac (`VICTORY_RAY_PROBE`): one descriptor of the screen probes' ray
 /// activation's reads, with what the port bound for it — the Metal texture
 /// behind the slot, the alias doors that let it be another resource's picture,
-/// and, for a buffer the pass writes, whether its words are NaN or Inf.
+/// and, for a buffer the pass writes, what the words of its own range hold.
 fn ray_input(
     u: &victory_shader::UsedResource,
     at: u64,
@@ -4679,12 +4679,7 @@ fn ray_input(
         .map_or((0, false), |t| crate::metal::texture::twins_at(t.memory));
     let out = (u.kind == victory_shader::native::ResourceType::Uav)
         .then(|| buffer_words(at))
-        .flatten()
-        .map(|(bytes, len)| {
-            // SAFETY: a title buffer is wrapped in place and readable at
-            // encode time, as the stand-in dump and the hair probe read them.
-            unsafe { crate::ray_probe::scan_bytes(bytes.cast_const(), len) }
-        });
+        .flatten();
     crate::ray_probe::Input {
         register: format!(
             "{}{}",
@@ -4715,17 +4710,40 @@ fn ray_input(
     }
 }
 
-/// The host memory and size of a buffer view at `at`, for a scan of what a
-/// dispatch left in it (`VICTORY_RAY_PROBE`): none for a texture, for a view
-/// of memory without a resource object, and for anything else.
-fn buffer_words(at: u64) -> Option<(*mut u8, u64)> {
-    let resource = match &*crate::descriptor::view(at)? {
-        crate::descriptor::View::Shader(resource, _) => *resource,
-        crate::descriptor::View::Unordered(resource, _, _) => *resource,
+/// mac (`VICTORY_RAY_PROBE`): what a buffer view at `at` holds, for a scan of
+/// what a dispatch left in it — the words NaN and Inf read as floats, the
+/// range and the record they were read from (`crate::ray_probe::Out`).
+///
+/// The range is the **view's** own: its first element and element count, from
+/// its record (`descriptor::metal::buffer_range`), not the whole allocation
+/// from its base. A title buffer is wrapped whole and a view can start
+/// anywhere in it, so a scan from the base can read another resource's words
+/// and count them as this one's. The record comes along because a NaN count
+/// means nothing without it: an integer or raw record's words are not floats.
+///
+/// None for a texture, for a view of memory without a resource object, and
+/// for anything else.
+fn buffer_words(at: u64) -> Option<crate::ray_probe::Out> {
+    let (resource, desc, unordered) = match &*crate::descriptor::view(at)? {
+        crate::descriptor::View::Shader(resource, desc) => (*resource, *desc, false),
+        crate::descriptor::View::Unordered(resource, _, desc) => (*resource, *desc, true),
         _ => return None,
     };
     let (bytes, len) = crate::resource::buffer_bytes(resource as This)?;
-    (!bytes.is_null() && len > 0).then_some((bytes, len))
+    if bytes.is_null() || len == 0 {
+        return None;
+    }
+    // The view's own range of it, as its record names it: the same fields
+    // `buffer_view` lays the bound view out with.
+    let (offset, size) = desc.map_or((0, len), |d| crate::descriptor::metal::buffer_range(&d, unordered, len));
+    let (format, stride, raw) = desc.map_or((0, 0, false), |d| {
+        let at = if unordered { 5 } else { 7 };
+        (d[0], d[at], d[8] & 1 != 0)
+    });
+    // SAFETY: a title buffer is wrapped in place and readable at encode time,
+    // as the stand-in dump and the hair probe read them, and `offset` is
+    // inside the range `buffer_range` clamped to it.
+    Some(unsafe { crate::ray_probe::scan_view(bytes.wrapping_add(offset as usize).cast_const(), size, format, stride, raw) })
 }
 
 /// What a read's record names and the size of its copy, for the dump

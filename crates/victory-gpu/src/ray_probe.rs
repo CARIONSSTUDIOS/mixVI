@@ -59,6 +59,11 @@ pub(crate) const KEPT_INPUTS: usize = 40;
 /// whether the pass makes NaN or Inf at all, which is what the question is.
 pub(crate) const SCAN_WORDS: usize = 1024;
 
+/// Words of that scan the line prints as they are. A NaN count alone cannot
+/// say what the words hold — a raw or integer record's words are not floats,
+/// and `0xffff_ffff` reads as a NaN — so a reader needs four of them.
+pub(crate) const HEAD_WORDS: usize = 4;
+
 /// Whether the probe is on (`VICTORY_RAY_PROBE=1`).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -128,10 +133,61 @@ pub(crate) struct Input {
     /// `Some(other)` when the slot kept a picture and `other` says whether it
     /// is another texture's; `None` when nothing was kept.
     pub kept_stale: Option<bool>,
-    /// NaN and Inf words in the memory behind a buffer the program writes, as
-    /// the last dispatch left it. `None` when the slot is not a buffer this
-    /// can read.
-    pub out: Option<(u64, u64)>,
+    /// What the words of a buffer the program writes hold, as the last
+    /// dispatch left them. `None` when the slot is not a buffer this can read.
+    pub out: Option<Out>,
+}
+
+/// One buffer the program writes, scanned (`out=`): the words it read, the
+/// range and record it read them from, and how many were NaN or Inf read as
+/// floats.
+///
+/// All of it is needed to read the counts. A record with a format of its own
+/// is a typed view — the words are floats only if that format's kind is a
+/// float kind, and `R32G32B32A32_UINT` holding `0xffff_ffff` (an empty bin,
+/// say) reads as a NaN. A raw view (`raw=1`) or a structured one (`stride`
+/// nonzero) has no element format at all, so its words are index or packing
+/// data and every NaN in it is the scan's reading, not the pass's. And the
+/// range is the view's own — `words=<read>/<the view's bytes>` — not the
+/// allocation's: a title buffer is wrapped whole, and a view of it can start
+/// anywhere.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Out {
+    pub nan: u64,
+    pub inf: u64,
+    /// Words read: `0` for an empty range or a null pointer.
+    pub words: u64,
+    /// Bytes the view names, of which [`Self::words`] were read.
+    pub len: u64,
+    /// The view's element format (0 when it has no record of its own).
+    pub format: u32,
+    /// The view's element stride in bytes (0 for a typed or raw view).
+    pub stride: u32,
+    /// Whether the record's flags say raw: four bytes an element, no format.
+    pub raw: bool,
+    /// The first [`HEAD_WORDS`] words, as they are.
+    pub head: [u32; HEAD_WORDS],
+}
+
+impl std::fmt::Display for Out {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "nan={},inf={} words={}/{}B fmt={} stride={} raw={} head=",
+            self.nan,
+            self.inf,
+            self.words,
+            self.len,
+            self.format,
+            self.stride,
+            if self.raw { 1 } else { 0 }
+        )?;
+        for (i, word) in self.head.iter().enumerate() {
+            f.write_str(if i == 0 { "" } else { "," })?;
+            write!(f, "{word:08x}")?;
+        }
+        Ok(())
+    }
 }
 
 fn yes(flag: bool) -> &'static str {
@@ -168,9 +224,9 @@ impl std::fmt::Display for Input {
                 Some(true) => "other",
                 Some(false) => "same",
             },
-            match self.out {
+            match &self.out {
                 None => "-".to_string(),
-                Some((nan, inf)) => format!("nan={nan},inf={inf}"),
+                Some(out) => out.to_string(),
             }
         )
     }
@@ -282,21 +338,27 @@ pub(crate) fn scan(words: &[u32]) -> (u64, u64) {
     (nan, inf)
 }
 
-/// The first [`SCAN_WORDS`] words of `bytes`, or as many as it holds.
+/// The first [`SCAN_WORDS`] words of a view's `len` bytes at `bytes`, with the
+/// record that makes them what they are ([`Out`]).
 ///
 /// # Safety
 /// `bytes` must point at that many readable bytes for the length given: a
 /// title buffer is wrapped in place and is readable at encode time, as
 /// `VICTORY_STANDIN_DUMP` and the hair probe read them.
-pub(crate) unsafe fn scan_bytes(bytes: *const u8, len: u64) -> (u64, u64) {
-    let words = (len / 4).min(SCAN_WORDS as u64) as usize;
-    if bytes.is_null() || words == 0 {
-        return (0, 0);
+pub(crate) unsafe fn scan_view(bytes: *const u8, len: u64, format: u32, stride: u32, raw: bool) -> Out {
+    let read = (len / 4).min(SCAN_WORDS as u64) as usize;
+    let mut out = Out { len, format, stride, raw, ..Out::default() };
+    if bytes.is_null() || read == 0 {
+        return out;
     }
     // SAFETY: the caller's contract, word by word from a four-byte aligned
     // title address.
-    let words = unsafe { std::slice::from_raw_parts(bytes.cast::<u32>(), words) };
-    scan(words)
+    let words = unsafe { std::slice::from_raw_parts(bytes.cast::<u32>(), read) };
+    (out.nan, out.inf) = scan(words);
+    out.words = words.len() as u64;
+    let head = words.len().min(HEAD_WORDS);
+    out.head[..head].copy_from_slice(&words[..head]);
+    out
 }
 
 #[cfg(test)]
@@ -350,11 +412,47 @@ mod tests {
     }
 
     #[test]
-    fn a_buffers_output_reads_as_two_counts() {
+    fn a_buffers_output_reads_as_its_counts() {
         let mut i = input();
         assert!(i.to_string().ends_with("out=-"));
-        i.out = Some((3, 0));
-        assert!(i.to_string().ends_with("out=nan=3,inf=0"), "{}", i);
+        i.out = Some(Out { nan: 3, words: 1024, ..Out::default() });
+        assert!(i.to_string().contains("out=nan=3,inf=0 words=1024/0B"), "{}", i);
+    }
+
+    #[test]
+    fn a_buffers_output_says_its_range_and_its_record() {
+        // A typed view: the format makes the words floats or not.
+        let typed = Out { format: 42, len: 0x4000, words: 1024, ..Out::default() };
+        assert!(typed.to_string().ends_with("words=1024/16384B fmt=42 stride=0 raw=0 head=00000000,00000000,00000000,00000000"), "{typed}");
+        // A raw view: no format at all, four bytes an element.
+        let raw = Out { raw: true, ..Out::default() };
+        assert!(raw.to_string().contains("fmt=0 stride=0 raw=1"), "{raw}");
+        // A structured one: an element of several words.
+        let structured = Out { stride: 288, ..Out::default() };
+        assert!(structured.to_string().contains("stride=288 raw=0"), "{structured}");
+    }
+
+    #[test]
+    fn a_sentinel_word_of_an_integer_record_reads_as_a_nan_and_its_bits_say_so() {
+        // What an integer bin list's empty bin looks like: not a float at all,
+        // but the scan counts it, and `head=` is what tells the reader that.
+        let words = [0xffff_ffffu32, 0x0000_ffff, 0xffff_ffff, 0x0000_ffff];
+        // SAFETY: the array holds the bytes the length names.
+        let out = unsafe { scan_view(words.as_ptr().cast::<u8>(), words.len() as u64 * 4, 42, 0, false) };
+        assert_eq!((out.nan, out.inf, out.words), (2, 0, 4));
+        assert_eq!(out.head, words, "the words as they are");
+        assert!(out.to_string().contains("head=ffffffff,0000ffff,ffffffff,0000ffff"), "{out}");
+    }
+
+    #[test]
+    fn a_scan_of_a_views_own_range_reads_no_other_words() {
+        // Two views of one allocation: only the words the view names count.
+        let words: Vec<u32> = (0..8).map(|k| if k < 4 { 0x7fc0_0000 } else { 0x3f80_0000 }).collect();
+        let second = words[4..].as_ptr().cast::<u8>();
+        // SAFETY: the second half of the vector, as `len` names it.
+        let out = unsafe { scan_view(second, 16, 0, 0, false) };
+        assert_eq!((out.nan, out.inf, out.words), (0, 0, 4), "the view's own four words");
+        assert_eq!(out.head[0], 0x3f80_0000);
     }
 
     #[test]
@@ -392,15 +490,18 @@ mod tests {
     fn a_scan_of_nothing_is_no_words_and_no_counts() {
         assert_eq!(scan(&[]), (0, 0));
         // SAFETY: a null pointer with no length reads nothing.
-        assert_eq!(unsafe { scan_bytes(std::ptr::null(), 0) }, (0, 0));
+        let out = unsafe { scan_view(std::ptr::null(), 0, 42, 0, false) };
+        assert_eq!((out.nan, out.inf, out.words), (0, 0, 0));
+        assert_eq!(out.format, 42, "a range of nothing still names its record");
     }
 
     #[test]
     fn a_scan_reads_at_most_its_cap_of_a_long_buffer() {
         let words: Vec<u32> = std::iter::repeat_n(0x7fc0_0000u32, SCAN_WORDS * 2).collect();
         // SAFETY: the vector holds the bytes the length names.
-        let (nan, inf) = unsafe { scan_bytes(words.as_ptr().cast::<u8>(), words.len() as u64 * 4) };
-        assert_eq!((nan, inf), (SCAN_WORDS as u64, 0), "a cap, not the whole buffer");
+        let out = unsafe { scan_view(words.as_ptr().cast::<u8>(), words.len() as u64 * 4, 0, 0, true) };
+        assert_eq!((out.nan, out.inf, out.words), (SCAN_WORDS as u64, 0, SCAN_WORDS as u64), "a cap, not the whole buffer");
+        assert_eq!(out.len, SCAN_WORDS as u64 * 8, "the range it was asked about, not the range it read");
     }
 
     #[test]

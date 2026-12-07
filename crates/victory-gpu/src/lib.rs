@@ -57,6 +57,10 @@ mod alias_plan;
 mod batch;
 #[cfg(windows)]
 mod bindless;
+// mac: the order larp's streamed-texture fill takes its locks in
+// (`larp_textures::drain`); plain std, so its rule's test runs anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod larp_fill;
 // mac: larp's streamed-texture handles (`VICTORY_LARP_MIPS`).
 pub mod larp_mips;
 #[cfg(windows)]

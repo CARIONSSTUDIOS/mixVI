@@ -25,6 +25,7 @@
 use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long a thread may sit in one site before the stall log names it.
@@ -109,6 +110,132 @@ impl Site {
             Self::Resolve => "resolve",
         }
     }
+}
+
+/// Every site, so that whoever holds a lock can keep its site in an atomic
+/// ([`hold`]) and the report can still name it. One place, so that the sites'
+/// names and their places cannot drift apart.
+const SITES: [Site; 18] = [
+    Site::Idle,
+    Site::Execute,
+    Site::Complete,
+    Site::DrainBitmap,
+    Site::SyncHeaps,
+    Site::UploadViewed,
+    Site::UploadLock,
+    Site::State,
+    Site::Pump,
+    Site::Present,
+    Site::PresentCap,
+    Site::Flush,
+    Site::Wrap,
+    Site::Unwrap,
+    Site::Detile,
+    Site::Encode,
+    Site::Commit,
+    Site::Resolve,
+];
+
+impl Site {
+    /// The site at `index` in [`SITES`], or [`Site::Idle`] past its end.
+    fn at(index: u8) -> Self {
+        SITES.get(usize::from(index)).copied().unwrap_or(Self::Idle)
+    }
+
+    /// This site's place in [`SITES`].
+    fn index(self) -> u8 {
+        SITES.iter().position(|&site| site == self).map_or(0, |place| place as u8)
+    }
+}
+
+/// A lock of ours that a stall can be *in* without any site naming it: a
+/// thread waiting for it sits in another thread's site, so the report says who
+/// holds it and where that thread was when it took it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lock {
+    /// larp's handle state (`metal::larp_textures::STATE`). A drain holds it
+    /// while it makes and uploads the textures of the changes it took, and
+    /// every view of a handle takes it (`texture`, `note_view`, `landed`). A
+    /// recording thread that waits for it holds `memory::BUILDING` for read,
+    /// which is the cycle `c6-a` froze in.
+    LarpState,
+}
+
+impl Lock {
+    /// The name the stall line prints.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::LarpState => "larp_state",
+        }
+    }
+
+    /// How many there are: one per row of the tables below.
+    const COUNT: usize = 1;
+}
+
+/// Who holds each [`Lock`], 0 for nobody, the site that thread was in when it
+/// took it, and when it did (milliseconds since [`epoch`]). Atomics rather
+/// than a mutex: `hold` runs on every acquisition of a lock the diagnostic is
+/// watching, and it must not itself become a wait.
+static HELD_THREAD: [AtomicU32; Lock::COUNT] = [const { AtomicU32::new(0) }; Lock::COUNT];
+static HELD_SITE: [AtomicU8; Lock::COUNT] = [const { AtomicU8::new(0) }; Lock::COUNT];
+static HELD_AT: [AtomicU64; Lock::COUNT] = [const { AtomicU64::new(0) }; Lock::COUNT];
+
+/// The clock the holders' ages are measured from.
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// Records that this thread now holds `lock`, and the site it was in when it
+/// took it, until the returned guard drops. Bind it to a name
+/// (`let _held = …`), after the lock and before the work, so the record is
+/// cleared before the lock is let go.
+pub(crate) fn hold(lock: Lock) -> Hold {
+    if !on() {
+        return Hold { slot: None };
+    }
+    let index = lock as usize;
+    let site = current_site();
+    HELD_SITE[index].store(site.index(), Ordering::Relaxed);
+    HELD_AT[index].store(epoch().elapsed().as_millis() as u64, Ordering::Relaxed);
+    HELD_THREAD[index].store(thread_id(), Ordering::Release);
+    Hold { slot: Some(index) }
+}
+
+/// What [`hold`] returns: the lock is nobody's when this drops.
+pub(crate) struct Hold {
+    /// The lock's row in the tables, or `None` when the switch is off.
+    slot: Option<usize>,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if let Some(index) = self.slot {
+            HELD_THREAD[index].store(0, Ordering::Release);
+        }
+    }
+}
+
+/// Who holds `lock` now, the site that thread was in when it took it, and how
+/// long ago that was: what the stall line prints, or `None` where nobody holds
+/// it (the diagnostic thread never waits for one to report a stall).
+pub(crate) fn holder(lock: Lock) -> Option<(u32, &'static str, Duration)> {
+    let index = lock as usize;
+    let thread = HELD_THREAD[index].load(Ordering::Acquire);
+    if thread == 0 {
+        return None;
+    }
+    let site = Site::at(HELD_SITE[index].load(Ordering::Relaxed));
+    let taken = Duration::from_millis(HELD_AT[index].load(Ordering::Relaxed));
+    Some((thread, site.name(), epoch().elapsed().saturating_sub(taken)))
+}
+
+/// The site this thread is in now, [`Site::Idle`] between calls of ours.
+fn current_site() -> Site {
+    let index = slot();
+    let slots = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    slots.get(index).and_then(|(_, stack)| stack.current()).map_or(Site::Idle, |(site, _)| site)
 }
 
 /// Whether `VICTORY_METAL_STALL_DIAGNOSTICS=1`, the switch the stall line and
@@ -246,7 +373,7 @@ fn held_out(current: Option<(Site, Instant)>, now: Instant, limit: Duration) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{Site, Stack, held_out};
+    use super::{Lock, SITES, Site, Stack, held_out, hold, holder};
     use std::time::{Duration, Instant};
 
     const TWO_SECONDS: Duration = Duration::from_secs(2);
@@ -297,31 +424,28 @@ mod tests {
     }
 
     #[test]
-    fn every_site_has_its_own_name() {
-        let sites = [
-            Site::Idle,
-            Site::Execute,
-            Site::Complete,
-            Site::DrainBitmap,
-            Site::SyncHeaps,
-            Site::UploadViewed,
-            Site::UploadLock,
-            Site::State,
-            Site::Pump,
-            Site::Present,
-            Site::PresentCap,
-            Site::Flush,
-            Site::Wrap,
-            Site::Unwrap,
-            Site::Detile,
-            Site::Encode,
-            Site::Commit,
-            Site::Resolve,
-        ];
-        let mut names: Vec<&str> = sites.iter().map(|site| site.name()).collect();
+    fn every_site_has_its_own_name_and_its_own_place() {
+        let mut names: Vec<&str> = SITES.iter().map(|site| site.name()).collect();
         let count = names.len();
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), count);
+        // A holder keeps its site as a place in `SITES`, so the places and the
+        // sites have to be one to one.
+        for (place, &site) in SITES.iter().enumerate() {
+            assert_eq!(usize::from(site.index()), place);
+            assert_eq!(Site::at(place as u8), site);
+        }
+        assert_eq!(Site::at(u8::MAX), Site::Idle);
+    }
+
+    #[test]
+    fn a_lock_nobody_holds_is_not_reported() {
+        // The holder's thread id is the host's 0 without Windows (`thread_id`),
+        // and 0 is "nobody", so this is the empty case only: the record itself
+        // needs a Windows thread id to have one.
+        assert_eq!(holder(Lock::LarpState), None);
+        drop(hold(Lock::LarpState));
+        assert_eq!(holder(Lock::LarpState), None);
     }
 }

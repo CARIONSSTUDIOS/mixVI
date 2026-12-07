@@ -10,6 +10,7 @@ mod larp_mips;
 mod larp_mips_hooks;
 #[cfg(windows)]
 mod larp_pager_hooks;
+#[cfg(windows)]
 mod larp_rain_hooks;
 #[cfg(windows)]
 mod prebuild;

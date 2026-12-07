@@ -61,6 +61,11 @@ impl Lower<'_> {
     fn max_min_flushed(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
+        // An operand that holds no zero and no denormal cannot be one of the
+        // two zeros the fix-up decides, so the host's answer stands.
+        if self.known_no_zero(a) || self.known_no_zero(b) {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         // Of two zeros, +0 unless both are -0 (max), -0 unless neither
         // (min). Both are zeros when the two operands' bits hold nothing but

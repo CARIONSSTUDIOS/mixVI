@@ -17,12 +17,21 @@ impl Lower<'_> {
         }
         let c = self.cur;
         let m = self.s.m.bin(c, Bin::Mul, a, b);
-        let az = self.exponent_zero(a);
-        let z = if a == b {
-            az
-        } else {
-            let bz = self.exponent_zero(b);
-            self.s.m.bin(c, Bin::Or, az, bz)
+        // An operand whose exponent bits are not all zeros is no zero and no
+        // denormal, so it cannot be the one the rule fires on: its own test,
+        // and the `or` that would have combined the two, are left out
+        // (`fast_math`, "Values known flushed"). With both, no test is left
+        // and the answer is the product.
+        let z = match (self.known_no_zero(a), self.known_no_zero(b)) {
+            (true, true) => return m,
+            (true, false) => self.exponent_zero(b),
+            (false, true) => self.exponent_zero(a),
+            (false, false) if a == b => self.exponent_zero(a),
+            (false, false) => {
+                let az = self.exponent_zero(a);
+                let bz = self.exponent_zero(b);
+                self.s.m.bin(c, Bin::Or, az, bz)
+            }
         };
         let zero = self.s.m.f32(0);
         self.s.m.select(c, z, zero, m)

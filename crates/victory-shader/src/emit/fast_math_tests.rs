@@ -173,6 +173,44 @@ fn legacy_mul_known(h: Host, a: u32, b: u32, constant: Option<usize>, int: bool)
     (a == b && constant.is_none() || positive_normal && int).then(|| h.mul(a, b))
 }
 
+/// [`legacy_mul`](super::lower::denormal) as it writes it, with every
+/// shortcut: `constant` and `int` as [`legacy_mul_known`]'s, and the
+/// known-no-zero fact ([`Lower::known_no_zero`]) of an operand that is a
+/// constant whose exponent bits are not all zeros — its own test and the
+/// `or` are left out, and with both of them the plain product is the answer.
+fn legacy_mul_short(h: Host, a: u32, b: u32, constant: Option<usize>, int: bool) -> u32 {
+    if let Some(r) = legacy_mul_known(h, a, b, constant, int) {
+        return r;
+    }
+    let no_zero = |c: usize| constant == Some(c) && (if c == 1 { b } else { a }) & EXP != 0;
+    let product = h.mul(a, b);
+    let zero = |x: u32| x & EXP == 0;
+    match (no_zero(0), no_zero(1)) {
+        (true, true) => product,
+        (true, false) => {
+            if zero(b) {
+                0
+            } else {
+                product
+            }
+        }
+        (false, true) => {
+            if zero(a) {
+                0
+            } else {
+                product
+            }
+        }
+        (false, false) => {
+            if zero(a) || zero(b) {
+                0
+            } else {
+                product
+            }
+        }
+    }
+}
+
 /// Floats at the edges of the console's float mode: zeros, denormals,
 /// the smallest normals, ordinary numbers, the largest, infinities, NaNs.
 fn edges() -> Vec<u32> {
@@ -437,6 +475,64 @@ fn a_legacy_multiply_with_a_known_operand_is_the_console_multiply() {
     assert!(cases > 50_000, "{cases}");
 }
 
+/// A legacy multiply whose known operand holds no zero and no denormal is
+/// the console's multiply: the other operand's test alone decides, and where
+/// both hold none the product is the answer (`0 × inf` and `0 × NaN` are +0
+/// because the *other* operand is the zero, and a zero constant of either
+/// sign took the +0 branch of [`legacy_mul_known`]). Every constant the rule
+/// can fire on, in either operand's place, on all four hosts — the constant
+/// being no zero is read off its exponent bits, as the lowering reads it.
+#[test]
+fn a_legacy_multiply_with_an_operand_that_holds_no_zero_is_the_console_multiply() {
+    let ints = from_ints();
+    let mut operands = edges();
+    operands.extend(&ints);
+    let constants = rule_constants();
+    let mut cases = 0;
+    for h in HOSTS {
+        for &x in &operands {
+            let int = ints.contains(&x);
+            for &k in &constants {
+                for constant in [0, 1] {
+                    let (a, b) = if constant == 1 { (x, k) } else { (k, x) };
+                    let got = legacy_mul_short(h, a, b, Some(constant), int);
+                    assert_eq!(
+                        got,
+                        legacy_mul(h, a, b),
+                        "{h:?} {a:#x} * {b:#x}, constant {constant} int {int}"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert!(cases > 500_000, "{cases}");
+}
+
+/// The `-0`/`+0` fix-up a minimum or maximum with an operand that holds no
+/// zero leaves out is the identity: the fix-up answers only where both
+/// flushed operands are zeros, and a value whose exponent bits are not all
+/// zeros is no zero on any input.
+#[test]
+fn the_fix_up_an_operand_that_holds_no_zero_leaves_out_is_the_identity() {
+    let mut cases = 0;
+    for h in HOSTS {
+        for max in [false, true] {
+            for &a in &edges() {
+                for &b in &edges() {
+                    if a & EXP == 0 && b & EXP == 0 {
+                        continue;
+                    }
+                    let skipped = h.max_min(max, ftz(a), ftz(b));
+                    assert_eq!(skipped, max_min(h, max, a, b), "{h:?} max={max} {a:#x} {b:#x}");
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert!(cases > 2_000, "{cases}");
+}
+
 /// The legacy zero rule changes nothing about a square: the product of a
 /// zero or a denormal with itself is already the +0 the rule gives, in
 /// either denormal mode (a denormal's square is at most 2^-252, below the
@@ -632,7 +728,7 @@ fn the_test_programs_are_what_their_comments_say() {
 /// the shortcuts are where [`lowered`]'s own decisions put them.
 #[test]
 fn a_known_operand_costs_fewer_instructions() {
-    let pairs: [(&str, Vec<u32>, &str, Vec<u32>); 8] = [
+    let pairs: [(&str, Vec<u32>, &str, Vec<u32>); 10] = [
         // One operand twice: one flush, no fix-up.
         (
             "max of one value twice",
@@ -675,11 +771,20 @@ fn a_known_operand_costs_fewer_instructions() {
             vec![vop2(V_MUL_LEGACY_F32, 0, vg(1), 1)],
         ),
         // A positive normal constant times a converted integer: no test.
+        // Both sides convert, so the conversion is not what tells them apart.
         (
             "0.5 by a converted u32",
             vec![CVT_V2_V1, vop2(V_MUL_LEGACY_F32, 0, HALF, 2)],
-            "0.5 by v1",
+            "v3 by a converted u32",
+            vec![CVT_V2_V1, vop2(V_MUL_LEGACY_F32, 0, vg(3), 2)],
+        ),
+        // A legacy multiply by a constant whose exponent bits are not all
+        // zeros: that operand's own test, and the `or`, are left out.
+        (
+            "legacy by 0.5",
             vec![vop2(V_MUL_LEGACY_F32, 0, HALF, 1)],
+            "legacy by v2",
+            vec![vop2(V_MUL_LEGACY_F32, 0, vg(2), 1)],
         ),
         // A value the program's own instructions made no denormal is not
         // flushed again: two maxima in a row, and a maximum then a clamp.
@@ -691,11 +796,36 @@ fn a_known_operand_costs_fewer_instructions() {
             "min of max with v2 and v3",
             vec![vop2(V_MAX_F32, 0, vg(2), 1), vop2(V_MIN_F32, 0, vg(3), 0)],
         ),
+        // A maximum with a constant that beats every denormal holds no zero
+        // either, so the maximum of it and another value needs no fix-up.
+        (
+            "max of a max with 1.0 and v3",
+            vec![vop2(V_MAX_F32, 0, ONE, 1), vop2(V_MAX_F32, 0, vg(3), 0)],
+            "max of a max with v2 and v3",
+            vec![vop2(V_MAX_F32, 0, vg(2), 1), vop2(V_MAX_F32, 0, vg(3), 0)],
+        ),
     ];
     for (fewer, a, more, b) in pairs {
         let (x, y) = (cost(&a), cost(&b));
         assert!(x < y, "{fewer} ({x}) is not fewer than {more} ({y})");
     }
+    // What the two rules are worth, exactly. A legacy multiply by a constant
+    // that is no zero leaves out that constant's `and` and `icmp`, and with
+    // one test left no `or`: 6 fewer than the same multiply by a value the
+    // block has not tested.
+    let (by_value, by_half) = (
+        cost(&[vop2(V_MUL_LEGACY_F32, 0, vg(2), 1)]),
+        cost(&[vop2(V_MUL_LEGACY_F32, 0, HALF, 1)]),
+    );
+    assert_eq!(by_value - by_half, 6, "{by_value} {by_half}");
+    // A maximum with an operand that holds no zero leaves out the `-0`/`+0`
+    // fix-up: 8 fewer than one over two values nothing is known of (five
+    // instructions and three bitcasts).
+    let (unknown, no_zero) = (
+        cost(&[vop2(V_MAX_F32, 0, vg(2), 1), vop2(V_MAX_F32, 0, vg(3), 0)]),
+        cost(&[vop2(V_MAX_F32, 0, ONE, 1), vop2(V_MAX_F32, 0, vg(3), 0)]),
+    );
+    assert_eq!(unknown - no_zero, 30, "{unknown} {no_zero}");
     // The same three values, one maximum after the other, cost what
     // `v_max3_f32` costs: its first result is no denormal, so its second
     // step flushes nothing (a flush of it would be six more).
@@ -709,7 +839,7 @@ fn a_known_operand_costs_fewer_instructions() {
 /// times a value that is not converted from an integer is not either.
 #[test]
 fn a_rule_that_must_not_fire_costs_what_it_did() {
-    let pairs: [(&str, Vec<u32>, &str, Vec<u32>); 3] = [
+    let pairs: [(&str, Vec<u32>, &str, Vec<u32>); 4] = [
         (
             "min with 1.0",
             vec![vop2(V_MIN_F32, 0, ONE, 1)],
@@ -722,11 +852,21 @@ fn a_rule_that_must_not_fire_costs_what_it_did() {
             "0.5 by a converted u32",
             vec![CVT_V2_V1, vop2(V_MUL_LEGACY_F32, 0, HALF, 2)],
         ),
+        // A constant that is no zero is no zero constant: it still tests the
+        // other operand, so it costs more than the +0 that `0 × anything` is.
         (
-            "0.5 by v1",
+            "legacy by 0.5",
             vec![vop2(V_MUL_LEGACY_F32, 0, HALF, 1)],
-            "0.5 by a converted u32",
-            vec![CVT_V2_V1, vop2(V_MUL_LEGACY_F32, 0, HALF, 2)],
+            "legacy by 0",
+            vec![vop2(V_MUL_LEGACY_F32, 0, ZERO, 1)],
+        ),
+        // Only a constant that beats every denormal holds no zero: a minimum
+        // with 1.0 keeps its fix-up where a maximum with it leaves it out.
+        (
+            "max of a min with 1.0 and v3",
+            vec![vop2(V_MIN_F32, 0, ONE, 1), vop2(V_MAX_F32, 0, vg(3), 0)],
+            "max of a max with 1.0 and v3",
+            vec![vop2(V_MAX_F32, 0, ONE, 1), vop2(V_MAX_F32, 0, vg(3), 0)],
         ),
     ];
     for (more, a, fewer, b) in pairs {
@@ -810,3 +950,4 @@ fn a_known_flushed_value_is_not_flushed() {
         assert!(x < y, "{what}: {x} is not fewer than {y}");
     }
 }
+

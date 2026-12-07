@@ -27,7 +27,14 @@
 //! * a legacy multiply of a positive normal constant and a value converted
 //!   from an integer ([`Known::from_int`]: +0, or finite and at least 1 in
 //!   size, never -0): the plain product is +0 exactly where the integer is
-//!   0, and the legacy test says the same.
+//!   0, and the legacy test says the same;
+//! * a legacy multiply with a constant whose exponent bits are not all 0 —
+//!   a normal, an infinity or a NaN: that operand is no zero and no
+//!   denormal, so the rule cannot fire on it, and its own exponent test and
+//!   the `or` that would have combined the two are left out
+//!   ([`Lower::known_no_zero`]). With two such constants no test is left and
+//!   the product is the answer: `0 × inf` is +0 and `0 × NaN` is +0 in D3D9,
+//!   and a zero constant of either sign took the +0 branch above.
 //!
 //! Constants are known as the lowering makes float operands of literals and
 //! inline constants: an integer constant cast to a float
@@ -85,13 +92,22 @@ pub(super) struct Known {
     /// Values that are no denormal (the module notes, "Values known
     /// flushed").
     pub flushed: Set<V>,
+    /// Values known to hold no zero and no denormal: their exponent bits are
+    /// not all zeros (the module notes, the same section). The legacy
+    /// multiply's rule cannot fire on one, and neither can a minimum's or a
+    /// maximum's `-0`/`+0` fix-up.
+    pub no_zero: Set<V>,
 }
 
 impl Lower<'_> {
     /// Notes that `f`, a float cast of `x`, is a constant where `x` is one.
     pub(super) fn note_float_const(&mut self, x: V, f: V) {
         if let Some(k) = self.s.m.int_value(x) {
-            self.known.consts.insert(f, k as u32);
+            let k = k as u32;
+            self.known.consts.insert(f, k);
+            if k & EXP != 0 {
+                self.known.no_zero.insert(f);
+            }
         }
     }
 
@@ -109,7 +125,7 @@ impl Lower<'_> {
     /// [`Lower::ftz`] of a value known: itself, or a constant's flush as a
     /// constant; `None` otherwise.
     pub(super) fn ftz_known(&mut self, f: V) -> Option<V> {
-        if self.known.flushed.contains(&f) {
+        if self.known.flushed.contains(&f) || self.known.no_zero.contains(&f) {
             return Some(f);
         }
         if self.known.from_int.contains(&f) {
@@ -139,6 +155,13 @@ impl Lower<'_> {
     /// The bits of a float constant operand.
     fn known_bits(&self, v: V) -> Option<u32> {
         self.known.consts.get(&v).copied()
+    }
+
+    /// Whether `v` holds no zero and no denormal: its exponent bits are not
+    /// all zeros (a normal, an infinity or a NaN), so the legacy multiply's
+    /// rule and a minimum's or maximum's fix-up cannot fire on it.
+    pub(super) fn known_no_zero(&self, v: V) -> bool {
+        self.known.no_zero.contains(&v)
     }
 
     /// Whether sources 0 and 1 of `inst` are one value: the same operand
@@ -178,8 +201,18 @@ impl Lower<'_> {
                 continue;
             };
             let other = if beats(k) { other } else { self.ftz(other) };
-            let (x, y) = if constant_second { (other, constant) } else { (constant, other) };
-            return Some(self.binary(op, x, y));
+            let (x, y) = if constant_second {
+                (other, constant)
+            } else {
+                (constant, other)
+            };
+            let r = self.binary(op, x, y);
+            // The answer is at least that constant in size, so it holds no
+            // zero and no denormal either.
+            if beats(k) {
+                self.known.no_zero.insert(r);
+            }
+            return Some(r);
         }
         None
     }

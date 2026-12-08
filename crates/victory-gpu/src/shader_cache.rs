@@ -528,6 +528,16 @@ fn settings_key(build: &[u8; 32], options: victory_shader::emit::Options) -> [u8
     } else {
         key
     };
+    // And a node test that runs only its type's path
+    // (`VICTORY_BVH_BRANCH_GUARD=0` computes both); off, nothing.
+    let key = if options.bvh_branch_guard {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"bvh branch guard");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the LDS order across loop rounds (`VICTORY_HALVES_LDS_ROUNDS=1`);
     // off, it adds nothing.
     let key = if options.lds_rounds {
@@ -905,6 +915,9 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         f16_host: crate::mac_switches::f16_host(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
+        // A node test runs only the path its node's type picks
+        // (`VICTORY_BVH_BRANCH_GUARD=0` computes both, as before).
+        bvh_branch_guard: crate::mac_switches::bvh_branch_guard(),
         lds_rounds: crate::mac_switches::lds_rounds(),
         // A first-lane read under a narrowed EXEC answers that EXEC's first
         // lane (`VICTORY_FIRST_LANE_EXACT=0` keeps the host wave's).
@@ -1577,6 +1590,19 @@ mod tests {
         let on = victory_shader::emit::Options { bvh_miss: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { bvh_miss: false, ..off }));
+    }
+
+    /// `VICTORY_BVH_BRANCH_GUARD` changes the translation, so the cache keys
+    /// on it; off, the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_the_node_type_guard() {
+        let off = victory_shader::emit::Options::default();
+        let on = victory_shader::emit::Options { bvh_branch_guard: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(victory_shader::emit::Options { bvh_branch_guard: false, ..off })
+        );
     }
 
     /// `VICTORY_DESCRIPTOR_AS_DATA` changes the translation, so the cache

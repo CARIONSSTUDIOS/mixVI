@@ -6987,7 +6987,13 @@ mod tests {
                     *b = ((i.wrapping_mul(17) ^ (i >> 3)) | 1) as u8;
                 }
             }
-            let cap_low = copy_bytes() + (64 << 10);
+            // Room for a low-detail copy and no more: the whole chain (1 MiB
+            // at 512²) is refused, and the copy is made of the smaller mips it
+            // may hold (`low_detail_bytes`, 256 KiB on a Mac under 32 GiB of
+            // memory, 512 KiB above it). What `try_reserve` counts against the
+            // cap is `copy_bytes` plus the copies retired and not yet released
+            // (`grave_copy_bytes`), so the room is measured over both.
+            let cap_low = copy_bytes() + grave_copy_bytes() + super::low_detail_bytes();
             TEST_CAP.store(cap_low, Ordering::Release);
             let low = texture_of(mem_hi as usize, &desc_hi).expect("low-detail copy");
             assert!(low.detail().0 > 0, "made as low-detail copy");

@@ -416,6 +416,49 @@ pub(crate) fn note_target(list: &crate::host::HostList, resource: crate::object:
     }
 }
 
+/// mac (`VICTORY_DUMP_TARGETS`): whether a Metal list should note what it
+/// renders to: the dump is on, and the frame being built is listed. Asked
+/// once a frame, `listed` logging the present counter every 500, where a
+/// frame builds thousands of target lists.
+pub(crate) fn metal_targets_wanted() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    static ASKED: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LISTED: AtomicBool = AtomicBool::new(false);
+    if !dump_on() {
+        return false;
+    }
+    let frame = crate::queue::presented() + 1;
+    if ASKED.load(Relaxed) != frame {
+        LISTED.store(listed(frame), Relaxed);
+        ASKED.store(frame, Relaxed);
+    }
+    LISTED.load(Relaxed)
+}
+
+/// mac (`VICTORY_DUMP_TARGETS`): the textures the frame being built renders
+/// to on Metal, with the resources that name them. Held: the title may
+/// release a target before the frame is presented, as on D3D12.
+#[allow(clippy::type_complexity)]
+static METAL_TARGETS: std::sync::Mutex<
+    Vec<(usize, std::sync::Arc<crate::metal::texture::MetalTexture>)>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// mac (`VICTORY_DUMP_TARGETS`): notes title resource `resource`, whose
+/// Metal texture `t` the frame being built renders to. [`note_target`] never
+/// sees it: the host texture it holds is never made under Metal.
+pub(crate) fn note_metal_target(
+    resource: crate::object::This,
+    t: &std::sync::Arc<crate::metal::texture::MetalTexture>,
+) {
+    if resource.is_null() || !metal_targets_wanted() {
+        return;
+    }
+    let mut targets = METAL_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    if !targets.iter().any(|(r, _)| *r == resource as usize) {
+        targets.push((resource as usize, t.clone()));
+    }
+}
+
 /// Whether textures wait to be dumped at this present.
 pub(crate) fn has_targets() -> bool {
     !TARGETS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
@@ -455,6 +498,11 @@ pub(crate) fn dump_targets(frame: u64) {
             "a buffer the named pipeline writes, at the present"
         );
     }
+    // mac (`VICTORY_DUMP_TARGETS`): the listed frame's Metal targets, read
+    // with a blit of our own: the host copies below never exist there.
+    if dump_on() && crate::metal::on() {
+        dump_metal_targets(frame);
+    }
     let Some(host) = crate::host::host() else { return };
     for (i, (resource, copy, by)) in targets.iter().enumerate() {
         let texture = &copy.texture;
@@ -468,6 +516,105 @@ pub(crate) fn dump_targets(frame: u64) {
         let target = (i, *resource as crate::object::This, by.as_str());
         dump_one(host, texture, state, &format!("frame-{frame}"), target, &d);
     }
+}
+
+/// mac (`VICTORY_DUMP_TARGETS`): at the present of `frame`, saves what its
+/// Metal targets hold, named and decoded as the D3D12 dump names and decodes
+/// them.
+fn dump_metal_targets(frame: u64) {
+    let targets = std::mem::take(&mut *METAL_TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
+    let Some(metal) = crate::metal::metal() else { return };
+    for (i, (resource, t)) in targets.iter().enumerate() {
+        dump_metal_one(metal, frame, i, *resource as crate::object::This, t);
+    }
+}
+
+/// mac: the DXGI format a Metal target's rows are in, and its texel's bytes:
+/// the one the title named, where the texture holds that format's texels as
+/// they are ([`crate::metal::format::pixel`]). `None` where Metal holds
+/// another layout - a packed 16-bit target is RGBA8 there, a 24-bit depth
+/// 32-bit float with stencil - whose bytes this decode would misread.
+fn metal_format(t: &crate::metal::texture::MetalTexture) -> Option<(u32, usize)> {
+    let (format, held) = (crate::resource::pc_format(t.console_format), t.format);
+    if crate::metal::format::has_depth(held) || crate::metal::format::pixel(format) != held {
+        return None;
+    }
+    let (bytes, blocks) = crate::resource::element(format)?;
+    (blocks == 1).then_some((format, bytes as usize))
+}
+
+/// mac: `t`'s level 0 copied into a shared buffer, read on the CPU and saved
+/// as the D3D12 dump saves a target (`frame-<n>-<i>-<resource>-<w>x<h>-f<format>`,
+/// `-black` when its colour is all zeros).
+fn dump_metal_one(
+    metal: &crate::metal::Metal,
+    frame: u64,
+    i: usize,
+    resource: crate::object::This,
+    t: &crate::metal::texture::MetalTexture,
+) {
+    let Some((format, texel)) = metal_format(t) else {
+        tracing::info!(
+            frame,
+            ?resource,
+            metal_format = t.format,
+            console_format = t.console_format,
+            "target not dumped: Metal holds it in another format"
+        );
+        return;
+    };
+    if t.width == 0 || t.height == 0 || t.samples > 1 {
+        return;
+    }
+    let (w, h) = (t.width as usize, t.height as usize);
+    // Rows a multiple of 256 bytes, as every copy here rounds them (`texback`).
+    let pitch = (w * texel).next_multiple_of(256);
+    let bytes = pitch * h;
+    let Some(buffer) = metal.new_buffer(bytes.next_multiple_of(65536)) else { return };
+    let mut stream = crate::metal::Stream::default();
+    stream.download(
+        t.handle,
+        0,
+        0,
+        [0, 0, 0],
+        [t.width, t.height, 1],
+        buffer.handle,
+        0,
+        pitch as u64,
+        bytes as u64,
+    );
+    // Blocking: the present waits for the dump, as the D3D12 one does.
+    let read = metal
+        .submit(&mut stream)
+        .is_ok_and(|serial| metal.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+    if read {
+        // SAFETY: the copy has run; `cpu` maps the buffer, `bytes` long.
+        let rows = unsafe { std::slice::from_raw_parts(buffer.cpu as *const u8, bytes) };
+        if let Some(rgba) = to_rgba(format, w, h, pitch, rows) {
+            let black = rgba.chunks(4).all(|p| p[..3] == [0, 0, 0]);
+            let mut name =
+                format!("frame-{frame}-{i:02}-{resource:?}-{}x{}-f{format}", t.width, t.height);
+            if black {
+                name.push_str("-black");
+            }
+            tracing::info!(
+                frame,
+                ?resource,
+                width = t.width,
+                height = t.height,
+                format,
+                black,
+                name = name.as_str(),
+                "a target a listed frame rendered to, read back"
+            );
+            save_as(&name, t.width, t.height, w * 4, false, &rgba);
+        } else {
+            tracing::info!(frame, ?resource, format, "target not dumped: format");
+        }
+    } else {
+        tracing::info!(frame, ?resource, "target not read: the copy did not finish");
+    }
+    crate::metal::memory::bury(buffer.handle);
 }
 
 /// After submission `sub` of a listed frame has run: the textures its lists

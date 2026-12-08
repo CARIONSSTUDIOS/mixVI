@@ -3123,6 +3123,17 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
     }
     // SAFETY: a depth handle or null.
     let depth = (!depth.is_null()).then(|| crate::descriptor::dsv_record(unsafe { *depth })).flatten();
+    // mac (`VICTORY_DUMP_TARGETS`): what a listed frame renders to, noted
+    // with the Metal texture's handle: the D3D12 note asks for a host
+    // texture, which is never made under Metal.
+    #[cfg(feature = "diagnostics")]
+    if crate::capture::metal_targets_wanted() {
+        for record in colors.iter().flatten() {
+            if let Some(t) = crate::metal::texture::texture(record.resource) {
+                crate::capture::note_metal_target(record.resource, &t);
+            }
+        }
+    }
     with_state(this, |r| {
         r.colors = colors;
         r.depth = depth;

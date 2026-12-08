@@ -22,7 +22,24 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
 /// first, whose number depends on how fast the title loaded).
 pub(crate) fn listed(n: u64) -> bool {
     static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    LIST.get_or_init(|| numbers("VICTORY_CAPTURE_FRAMES")).contains(&n)
+    let list = LIST.get_or_init(|| {
+        let list = numbers("VICTORY_CAPTURE_FRAMES");
+        if !list.is_empty() {
+            tracing::info!(
+                frames = ?list,
+                world = WORLD.get().copied(),
+                "capture: the frames listed, as the counter `host` asks about counts them"
+            );
+        }
+        list
+    });
+    // How far that counter gets, once every five hundred: a frame list the run
+    // never reaches dumps nothing and used to say nothing either (run
+    // `n12b-dump` asked for frame 7200, wrote no file, and left no clue).
+    if n % 500 == 0 {
+        tracing::info!(frame = n, "capture: the present counter reached this frame");
+    }
+    list.contains(&n)
         || WORLD
             .get()
             .is_some_and(|&w| world_offsets().iter().any(|&k| w + k == n))

@@ -4875,6 +4875,14 @@ mod tests {
         h.slot_wraps[1].store(meta.wrap_id, Ordering::Relaxed);
         assert!(!wrap_uav_viewed(meta.wrap_id));
         crate::metal::pages::buffer_released(at, 1 << 16);
+        // The view named the page (`pages::name_holding` makes it a window), and
+        // a page a live window still names keeps the wrap named whatever idle it
+        // is. A frame ages such a window out before its sweep (`pages::age`,
+        // which the frame loop calls; the first call spends the "named since the
+        // last look" bit and the second expires it), so this is what two frames
+        // do to the one this test's own view made.
+        crate::metal::pages::age(1_000, 100);
+        crate::metal::pages::age(1_000, 100);
         crate::metal::memory::evict_idle(1_000, m, 100, &pinned);
         assert!(!crate::metal::pages::named_at(at + 0x100), "an unordered view was all that kept it");
         crate::metal::pages::buffer_released(at, 1 << 16);

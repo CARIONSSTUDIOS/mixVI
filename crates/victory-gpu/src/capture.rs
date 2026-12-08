@@ -36,7 +36,7 @@ pub(crate) fn listed(n: u64) -> bool {
     // How far that counter gets, once every five hundred: a frame list the run
     // never reaches dumps nothing and used to say nothing either (run
     // `n12b-dump` asked for frame 7200, wrote no file, and left no clue).
-    if n % 500 == 0 {
+    if n.is_multiple_of(500) {
         tracing::info!(frame = n, "capture: the present counter reached this frame");
     }
     list.contains(&n)

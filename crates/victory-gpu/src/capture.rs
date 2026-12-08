@@ -506,6 +506,13 @@ pub(crate) fn dump_submission(sub: u64, targets: &[(usize, String)]) {
 /// `VICTORY_PEEK=<address>[:<bytes>],...` (hex addresses, 16 bytes by
 /// default): those bytes of title memory, as dwords and floats, after each
 /// submission of a listed frame.
+/// mac (`VICTORY_PEEK`): the same bytes, at the present of a listed frame.
+/// `peek` was written for the D3D12 submission path, which never runs when
+/// Metal is on, so a listed frame would never print them here otherwise.
+pub(crate) fn peek_at_present() {
+    peek("at the present");
+}
+
 fn peek(when: &str) {
     static LIST: std::sync::OnceLock<Vec<(u64, usize)>> = std::sync::OnceLock::new();
     let list = LIST.get_or_init(|| {
@@ -522,6 +529,7 @@ fn peek(when: &str) {
     for &(at, len) in list {
         let mut bytes = vec![0u8; len.min(256)];
         if !crate::host::read_into(at as *const u8, &mut bytes) {
+            tracing::info!("peek {when} {at:#x}: not readable here");
             continue;
         }
         let words: Vec<String> = bytes

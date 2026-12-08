@@ -921,6 +921,9 @@ extern "system" fn present(
             // mac (`VICTORY_LANDER=2`): the targets as the flights left them.
             crate::host::present_ahead::settle_late(crate::host::present_ahead::S_CAPTURE);
             crate::capture::dump_targets(frame);
+            // mac (`VICTORY_PEEK`): the bytes a listed frame asks for, read at
+            // its present - the submission-path peek never runs under Metal.
+            crate::capture::peek_at_present();
         }
     }
     #[cfg(windows)]

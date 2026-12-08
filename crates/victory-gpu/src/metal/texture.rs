@@ -2244,6 +2244,22 @@ pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
     texture_of(memory as usize, &desc)
 }
 
+/// The texture already made for title texture `resource`, `None` when none
+/// is: a dump holding an `Arc` from an earlier frame asks whether it is still
+/// the resource's own, and a make here would allocate on the thread that asks.
+/// A texture the title remade has left this map (`retire_aliasable`), so an
+/// `Arc` that is no longer its entry has had its space handed back.
+pub(crate) fn texture_if_made(resource: This) -> Option<Arc<MetalTexture>> {
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    if crate::larp_mips::is_handle(memory as u64) {
+        return super::larp_textures::texture(memory as u64);
+    }
+    let is_target = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0;
+    let key = tex_key(memory as usize, &desc, is_target)?;
+    let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()?.get(&key).cloned()
+}
+
 /// The Metal texture of title texture `resource` read in DXGI format
 /// `dxgi`: its own where Metal views it so, else one of its memory in that
 /// format (block formats of another class), made on first use.

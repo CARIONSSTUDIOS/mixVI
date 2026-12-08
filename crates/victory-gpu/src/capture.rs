@@ -564,9 +564,54 @@ fn dump_metal_targets(frame: u64) {
     if !wait_enqueued(metal, frame) {
         return;
     }
+    // What to copy and where: one buffer holds every target's rows, so the
+    // frame's targets take one submit and one wait between them.
+    let mut copies: Vec<MetalCopy> = Vec::with_capacity(targets.len());
+    let mut total = 0;
     for (i, (resource, t, _)) in targets.iter().enumerate() {
-        dump_metal_one(metal, frame, i, *resource as crate::object::This, t);
+        let Some(copy) = metal_copy(frame, i, *resource as crate::object::This, t, total) else {
+            continue;
+        };
+        total = copy.offset + copy.bytes;
+        copies.push(copy);
     }
+    if copies.is_empty() {
+        return;
+    }
+    let Some(buffer) = metal.new_buffer(total.next_multiple_of(65536)) else {
+        tracing::info!(frame, bytes = total, "targets not read: no buffer of that size");
+        return;
+    };
+    let mut stream = crate::metal::Stream::default();
+    for copy in &copies {
+        stream.download(
+            copy.texture.handle,
+            0,
+            0,
+            [0, 0, 0],
+            [copy.texture.width, copy.texture.height, 1],
+            buffer.handle,
+            copy.offset as u64,
+            copy.pitch as u64,
+            copy.bytes as u64,
+        );
+    }
+    // Blocking: the present waits for the dump, as the D3D12 one does, and the
+    // copies were committed after the frame's own work had run
+    // (`wait_enqueued`).
+    let read = metal
+        .submit(&mut stream)
+        .is_ok_and(|serial| metal.wait(serial, METAL_WAIT) >= serial);
+    if read {
+        // SAFETY: the copies have run; `cpu` maps the buffer, `total` long.
+        let rows = unsafe { std::slice::from_raw_parts(buffer.cpu as *const u8, total) };
+        for copy in &copies {
+            save_metal_copy(frame, copy, &rows[copy.offset..][..copy.bytes]);
+        }
+    } else {
+        tracing::info!(frame, copies = copies.len(), "targets not read: the copy did not finish");
+    }
+    crate::metal::memory::bury(buffer.handle);
 }
 
 /// mac: whether the GPU has run everything the submit queue held here.
@@ -612,16 +657,56 @@ fn metal_format(t: &crate::metal::texture::MetalTexture) -> Option<(u32, usize)>
     (blocks == 1).then_some((format, bytes as usize))
 }
 
-/// mac: `t`'s level 0 copied into a shared buffer, read on the CPU and saved
-/// as the D3D12 dump saves a target (`frame-<n>-<i>-<resource>-<w>x<h>-f<format>`,
-/// `-black` when its colour is all zeros).
-fn dump_metal_one(
-    metal: &crate::metal::Metal,
+/// mac (`VICTORY_DUMP_TARGETS`): one target of a dump and where its rows land
+/// in the read-back buffer.
+struct MetalCopy {
+    /// Its place in the order the targets were noted, which names the PNG.
+    i: usize,
+    resource: crate::object::This,
+    texture: std::sync::Arc<crate::metal::texture::MetalTexture>,
+    /// The DXGI format its rows hold, and its texel's bytes.
+    format: u32,
+    width: usize,
+    height: usize,
+    /// Bytes a row, and the bytes of the whole copy.
+    pitch: usize,
+    bytes: usize,
+    /// Where its rows start in the buffer.
+    offset: usize,
+}
+
+/// mac: the copy of one noted target, at the next 256-byte boundary after
+/// `after`, or the line saying why it is not copied.
+fn metal_copy(
     frame: u64,
     i: usize,
     resource: crate::object::This,
-    t: &crate::metal::texture::MetalTexture,
-) {
+    t: &std::sync::Arc<crate::metal::texture::MetalTexture>,
+    after: usize,
+) -> Option<MetalCopy> {
+    // The `Arc` pins the texture, not its texels: a target the title remade has
+    // had its space handed back to the alias pool (`retire_aliasable`), and a
+    // copy read now would show whatever took it under this resource's name. A
+    // texture the title did not remake is still the one the resource names.
+    match crate::metal::texture::texture_if_made(resource) {
+        Some(live) if live.handle == t.handle => {}
+        Some(_) => {
+            tracing::info!(
+                frame,
+                ?resource,
+                "target not dumped: Metal remade its texture since it was noted"
+            );
+            return None;
+        }
+        None => {
+            tracing::info!(
+                frame,
+                ?resource,
+                "target not dumped: it is no longer the resource's texture"
+            );
+            return None;
+        }
+    }
     let Some((format, texel)) = metal_format(t) else {
         tracing::info!(
             frame,
@@ -630,7 +715,7 @@ fn dump_metal_one(
             console_format = t.console_format,
             "target not dumped: Metal holds it in another format"
         );
-        return;
+        return None;
     };
     if t.width == 0 || t.height == 0 {
         tracing::info!(
@@ -640,62 +725,57 @@ fn dump_metal_one(
             height = t.height,
             "target not dumped: no texels"
         );
-        return;
+        return None;
     }
     if t.samples > 1 {
         tracing::info!(frame, ?resource, samples = t.samples, "target not dumped: multi-sampled");
+        return None;
+    }
+    let (width, height) = (t.width as usize, t.height as usize);
+    // Rows a multiple of 256 bytes, as every copy here rounds them (`texback`),
+    // and every copy starts on one.
+    let pitch = (width * texel).next_multiple_of(256);
+    let bytes = pitch * height;
+    Some(MetalCopy {
+        i,
+        resource,
+        texture: t.clone(),
+        format,
+        width,
+        height,
+        pitch,
+        bytes,
+        offset: after.next_multiple_of(256),
+    })
+}
+
+/// mac: one copy's rows decoded and saved as the D3D12 dump saves a target
+/// (`frame-<n>-<i>-<resource>-<w>x<h>-f<format>`, `-black` when its colour is
+/// all zeros).
+fn save_metal_copy(frame: u64, copy: &MetalCopy, rows: &[u8]) {
+    let Some(rgba) = to_rgba(copy.format, copy.width, copy.height, copy.pitch, rows) else {
+        tracing::info!(frame, ?copy.resource, format = copy.format, "target not dumped: format");
         return;
-    }
-    let (w, h) = (t.width as usize, t.height as usize);
-    // Rows a multiple of 256 bytes, as every copy here rounds them (`texback`).
-    let pitch = (w * texel).next_multiple_of(256);
-    let bytes = pitch * h;
-    let Some(buffer) = metal.new_buffer(bytes.next_multiple_of(65536)) else { return };
-    let mut stream = crate::metal::Stream::default();
-    stream.download(
-        t.handle,
-        0,
-        0,
-        [0, 0, 0],
-        [t.width, t.height, 1],
-        buffer.handle,
-        0,
-        pitch as u64,
-        bytes as u64,
+    };
+    let black = rgba.chunks(4).all(|p| p[..3] == [0, 0, 0]);
+    let mut name = format!(
+        "frame-{frame}-{:02}-{:?}-{}x{}-f{}",
+        copy.i, copy.resource, copy.texture.width, copy.texture.height, copy.format
     );
-    // Blocking: the present waits for the dump, as the D3D12 one does, and the
-    // copy was committed after the frame's own work had run (`wait_enqueued`).
-    let read = metal
-        .submit(&mut stream)
-        .is_ok_and(|serial| metal.wait(serial, METAL_WAIT) >= serial);
-    if read {
-        // SAFETY: the copy has run; `cpu` maps the buffer, `bytes` long.
-        let rows = unsafe { std::slice::from_raw_parts(buffer.cpu as *const u8, bytes) };
-        if let Some(rgba) = to_rgba(format, w, h, pitch, rows) {
-            let black = rgba.chunks(4).all(|p| p[..3] == [0, 0, 0]);
-            let mut name =
-                format!("frame-{frame}-{i:02}-{resource:?}-{}x{}-f{format}", t.width, t.height);
-            if black {
-                name.push_str("-black");
-            }
-            tracing::info!(
-                frame,
-                ?resource,
-                width = t.width,
-                height = t.height,
-                format,
-                black,
-                name = name.as_str(),
-                "a target noted before this present, read back at a listed frame"
-            );
-            save_as(&name, t.width, t.height, w * 4, false, &rgba);
-        } else {
-            tracing::info!(frame, ?resource, format, "target not dumped: format");
-        }
-    } else {
-        tracing::info!(frame, ?resource, "target not read: the copy did not finish");
+    if black {
+        name.push_str("-black");
     }
-    crate::metal::memory::bury(buffer.handle);
+    tracing::info!(
+        frame,
+        resource = ?copy.resource,
+        width = copy.texture.width,
+        height = copy.texture.height,
+        format = copy.format,
+        black,
+        name = name.as_str(),
+        "a target noted before this present, read back at a listed frame"
+    );
+    save_as(&name, copy.texture.width, copy.texture.height, copy.width * 4, false, &rgba);
 }
 
 /// After submission `sub` of a listed frame has run: the textures its lists

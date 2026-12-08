@@ -1234,7 +1234,7 @@ impl MetalHeap {
                     }
                 }
                 if !batch_keys.is_empty() {
-                    let pins = super::views_at_batch(&batch_keys);
+                    let pins = super::views_at_batch(batch_keys);
                     for ((idx, key), pin) in stripe_live.iter().copied().zip(pins) {
                         // With the fast path off this is the whole sync, so it reads the
                         // epoch per slot, as it did before the fast path hoisted it.
@@ -3875,7 +3875,7 @@ fn note_bias(bits: u32) {
             "VICTORY_MIP_BIAS_LOG: a bias the title's samplers ask for (MipLODBias, now Metal's lodBias)"
         );
     }
-    if biased == 1 || biased % 1000 == 0 {
+    if biased == 1 || biased.is_multiple_of(1000) {
         tracing::info!(biased, total, "VICTORY_MIP_BIAS_LOG: samplers with a non-zero bias");
     }
 }

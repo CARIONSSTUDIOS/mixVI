@@ -1829,7 +1829,9 @@ static PRESENTS: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
 /// Page-table ids removed from unmapped wraps whose GPU work has not yet
 /// completed: freed once their submission token has finished on the GPU so no
 /// in-flight shader can read a reused pair slot.
-static DEFERRED_IDS: Mutex<VecDeque<(u64, Vec<u32>, Vec<u64>)>> = Mutex::new(VecDeque::new());
+type DeferredIdBatch = (u64, Vec<u32>, Vec<u64>);
+
+static DEFERRED_IDS: Mutex<VecDeque<DeferredIdBatch>> = Mutex::new(VecDeque::new());
 
 fn drain_deferred_ids() {
     super::queue::advance_finished_tokens();

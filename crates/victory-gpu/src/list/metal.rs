@@ -2779,7 +2779,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
             // An integer clear a load action's colour cannot carry exactly
             // (R32_UINT cleared to +inf, which D3D saturates to all
             // ones) is written as integers instead.
-            let inexact = type_off != 0 && colour.iter().any(|c| !(c.abs() < 16_777_216.0));
+            let inexact = type_off != 0 && colour.iter().any(|c| c.is_nan() || c.abs() >= 16_777_216.0);
             if (!full_clear || inexact) && format::shader_writable(view_format) && t.usage & 2 != 0 {
                 let rects: &[super::Rect] = if full_clear {
                     &[super::Rect { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 }]

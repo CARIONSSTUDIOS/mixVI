@@ -79,7 +79,9 @@ fn from_frame() -> u64 {
 
 /// Lines and view lines said for each traced address, and the state its
 /// copy was in at its last `material` line.
-static KEYS: Mutex<Option<HashMap<usize, (u32, u32, u64)>>> = Mutex::new(None);
+type TraceKeyMap = HashMap<usize, (u32, u32, u64)>;
+
+static KEYS: Mutex<Option<TraceKeyMap>> = Mutex::new(None);
 /// Whether any address is traced: what an untraced event asks first.
 static ANY: AtomicBool = AtomicBool::new(false);
 
@@ -148,7 +150,7 @@ pub(crate) fn mark_state(t: &MetalTexture, ev: &str, detail: std::fmt::Arguments
     if !on() || t.target {
         return;
     }
-    let state = (t.handle as u64) << 8
+    let state = t.handle << 8
         | u64::from(t.first_mip.min(31)) << 2
         | u64::from(t.tried.load(Ordering::Relaxed)) << 1
         | u64::from(t.gpu_written.load(Ordering::Relaxed));

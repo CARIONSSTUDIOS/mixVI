@@ -76,7 +76,8 @@ if [ "${VICTORY_LOG_WINDOW:-0}" = 1 ]; then
         -e 'on run argv' \
         -e 'set logDir to item 1 of argv' \
         -e 'tell application "Terminal"' \
-        -e 'set w to do script "printf '\''\\033]0;MIXVI Live Log\\007'\''; tail -q -n +1 -F " & quoted form of (logDir & "/stdout.log") & " " & quoted form of (logDir & "/game.log")' \
+        -e 'activate' \
+        -e 'do script "printf '\''\\033]0;MIXVI Live Log\\007'\''; tail -q -n +1 -F " & quoted form of (logDir & "/stdout.log") & " " & quoted form of (logDir & "/game.log")' \
         -e 'end tell' \
         -e 'end run' \
         "$log_dir" >/dev/null 2>&1 || true

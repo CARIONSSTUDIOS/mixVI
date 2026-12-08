@@ -241,6 +241,8 @@ impl Lower<'_> {
         let pairs: Vec<(V, V)> = tail.iter().map(|&t| (t, zero)).collect();
         let tail = self.end_guarded(at, &pairs);
         let w: Vec<V> = w.into_iter().chain(tail).collect();
+        let boxes = self.bvh_box(&w, ty, ray);
+        let tri = self.bvh_triangle(&w, ty, ray);
         let c = self.cur;
         let four = self.s.m.i32(4);
         let six = self.s.m.i32(6);
@@ -248,30 +250,10 @@ impl Lower<'_> {
         let t6 = self.s.m.bin(c, Bin::And, ty, six);
         let is_box = self.s.m.cmp(c, pred::EQ, t6, four);
         let none = self.s.m.i32(INVALID);
-        // Mac (`Mac::bvh_branch_guard`, `VICTORY_BVH_BRANCH_GUARD=0`): each
-        // test runs only in the lanes whose node is of its type, so a
-        // triangle node does not run the four boxes and a box node does not
-        // run the triangle. The values are the ones the selects gave: the box
-        // path's is `INVALID` outside its lanes (a box node is a type 4 or 5
-        // pointer), and the triangle path's is the box path's, which is what
-        // a lane of any other type keeps.
-        let result = if self.x.mac.bvh_branch_guard {
-            let at = self.begin_guarded(Some(is_box));
-            let boxes = self.bvh_box(&w, ty, ray);
-            let boxes = self.end_guarded(at, &boxes.map(|x| (x, none)));
-            let at = self.begin_guarded(Some(is_tri));
-            let tri = self.bvh_triangle(&w, ty, ray);
-            let pairs: [(V, V); 4] = std::array::from_fn(|k| (tri[k], boxes[k]));
-            let out = self.end_guarded(at, &pairs);
-            std::array::from_fn(|k| out[k])
-        } else {
-            let boxes = self.bvh_box(&w, ty, ray);
-            let tri = self.bvh_triangle(&w, ty, ray);
-            std::array::from_fn(|k| {
-                let x = self.s.m.select(c, is_box, boxes[k], none);
-                self.s.m.select(c, is_tri, tri[k], x)
-            })
-        };
+        let result = std::array::from_fn(|k| {
+            let x = self.s.m.select(c, is_box, boxes[k], none);
+            self.s.m.select(c, is_tri, tri[k], x)
+        });
         use crate::emit::GatherStoreTrace::{PrimaryTraversal, PrimaryWinding};
         if let (Nodes::Raw(address), Some(head)) = (nodes, head) {
             match self.x.mac.gather_store_trace {

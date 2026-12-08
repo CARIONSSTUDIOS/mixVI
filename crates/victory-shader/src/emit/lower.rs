@@ -1968,7 +1968,6 @@ impl<'a> Lower<'a> {
                     blocks,
                     instructions,
                     branches,
-                    sizes: self.s.m.written_block_sizes(),
                     atomics: self.s.m.written_call_blocks("dx.op.atomicBinOp.i32"),
                     loads: self.s.m.written_calls("dx.op.rawBufferLoad.f32"),
                 }

@@ -634,29 +634,6 @@ pub(crate) fn bvh_miss() -> bool {
     })
 }
 
-/// Whether a BVH node test runs only the path its node's type picks
-/// (`victory_shader::emit::Options::bvh_branch_guard`, `lower::bvh`): the
-/// four-box slab test in the lanes whose pointer is a box node (types 4 and
-/// 5), the triangle test in the lanes whose pointer is a triangle (0-3), each
-/// in a block of its own behind the branch on the type, instead of both
-/// computed and one selected away (after srt54558 977f78b). Same values,
-/// fewer of them: one node test was 629 DXIL instructions, more than half of
-/// them the path its type does not take
-/// (`docs/plans/open-world-bvh-cost.md` item 1). On by default;
-/// `VICTORY_BVH_BRANCH_GUARD=0` is the emission before it. The shader cache
-/// keys on it (`shader_cache::settings_key`).
-pub(crate) fn bvh_branch_guard() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("VICTORY_BVH_BRANCH_GUARD").ok().as_deref(), true);
-        tracing::info!(
-            on,
-            "VICTORY_BVH_BRANCH_GUARD: a BVH node test runs only the box or the triangle path its node's type picks, not both"
-        );
-        on
-    })
-}
-
 /// Whether a vector buffer load through a descriptor a program builds
 /// around its own constant table reads the table
 /// (`victory_shader::emit::Options::code_table_loads`):

@@ -20,8 +20,6 @@ pub(crate) struct Shape {
     pub blocks: usize,
     pub instructions: usize,
     pub branches: usize,
-    /// Instructions per block, in the module's block order.
-    pub sizes: Vec<usize>,
     /// The blocks of the `atomicBinOp` calls (0 is the entry).
     pub atomics: Vec<usize>,
     /// `rawBufferLoad` calls.

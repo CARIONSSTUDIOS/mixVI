@@ -217,6 +217,13 @@ pub(crate) struct Mac {
     /// structures are never built here (the builder held back): its walks
     /// then end at the root instead of in whatever lies in that memory.
     pub bvh_miss: bool,
+    /// A node test runs only the path its node's type picks (`lower::bvh`,
+    /// `emit::Options::bvh_branch_guard`): the four-box slab test in the
+    /// lanes whose pointer is a box node (types 4 and 5), the triangle test
+    /// in the lanes whose pointer is a triangle (0-3), each in a block of its
+    /// own, instead of both computed and one selected away. The values are
+    /// the ones the selects gave; the type a lane is not costs nothing.
+    pub bvh_branch_guard: bool,
     /// A descriptor's dwords that the program only reads as numbers come
     /// from the descriptor's own source rather than stopping the program
     /// (`emit::Options::descriptor_as_data`, [`Lower::view_addresses`],

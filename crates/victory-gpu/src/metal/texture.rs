@@ -6479,7 +6479,16 @@ mod tests {
 
         // The refused texture would exceed the three-quarter speculative limit
         // while existing copies are still below the pressure sweep's limit.
-        let cap = (copy_bytes() + 4096) * 4 / 3;
+        // The sweep weighs the copies' estimated bytes (`cache_bytes`), not the
+        // reservation counter `copy_bytes` keeps, and the two differ: a copy is
+        // reserved for the chain it asks for and then holds the mips it got. A
+        // cap built from the counter lands above what the sweep compares and
+        // frees nothing.
+        let held = || {
+            let (live, unused, out) = cache_bytes();
+            live + unused + out
+        };
+        let cap = (held() + 4096) * 4 / 3;
         TEST_CAP.store(cap, Ordering::Release);
         assert!(speculative(|| texture_of(oversized_mem as usize, &oversized_desc)).is_none(), "oversized 1-mip refused past 3/4 cap");
         // Advance sweep frame by 2 so `dead` (live_slots == 0) is eligible.
@@ -6491,7 +6500,7 @@ mod tests {
 
         // Simulate filling the 7/8 speculative limit after the live copy has
         // gone unused long enough to be eligible for demotion.
-        let tight_cap = copy_bytes() * 8 / 7 + 4096;
+        let tight_cap = held() * 8 / 7 + 4096;
         TEST_CAP.store(tight_cap, Ordering::Release);
         PRESSURE_SPARE_FULL.store(true, Ordering::Release);
         cull(crate::frame::current().saturating_add(30));

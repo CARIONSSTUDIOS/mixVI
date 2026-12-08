@@ -897,8 +897,9 @@ mod tests {
         assert_eq!(w[9], base);
         assert_eq!(w[10], 20);
         assert_eq!(&w[11..17], &[2, 1, 1, 64, 1, 1]);
-        assert_eq!(w[17], 2 | 1 << 16);
-        assert_eq!(w[18], 3 | 6 << 16);
+        assert_eq!(w[17], 2 | 2 << 16);
+        assert_eq!(w[18], 0x10 | 3);
+        assert_eq!(w[19], 3 | 6 << 16);
         // SAFETY: the sealed address points at the stream's own bytes.
         let copied = unsafe { std::slice::from_raw_parts(w[9] as *const u8, 20) };
         assert_eq!(copied, &[1u8; 20]);

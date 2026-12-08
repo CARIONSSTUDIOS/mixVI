@@ -1081,10 +1081,41 @@ pub(crate) fn pages_held() -> std::sync::MutexGuard<'static, ()> {
 mod tests {
     use super::*;
 
-    /// Pages of our own, so no other test's memory (and no window over it) can
-    /// be at this test's addresses: `VirtualFree` them when done.
+    /// Pages of our own below [`TOP`], so no other test's memory (and no
+    /// window over it) can be at this test's addresses: `VirtualFree` them
+    /// when done.
     fn our_pages(count: usize) -> u64 {
-        // SAFETY: fresh pages of ours, freed by the test.
+        use windows_sys::Win32::System::Memory::{
+            MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER, MEM_EXTENDED_PARAMETER_0,
+            MEM_EXTENDED_PARAMETER_1, MemExtendedParameterAddressRequirements, VirtualAlloc2,
+        };
+        let mut req = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: std::ptr::null_mut(),
+            HighestEndingAddress: (TOP - 1) as usize as *mut _,
+            Alignment: 0,
+        };
+        let mut ext = MEM_EXTENDED_PARAMETER {
+            Anonymous1: MEM_EXTENDED_PARAMETER_0 {
+                _bitfield: MemExtendedParameterAddressRequirements as u64,
+            },
+            Anonymous2: MEM_EXTENDED_PARAMETER_1 { Pointer: (&raw mut req).cast() },
+        };
+        // SAFETY: fresh pages of ours below TOP, freed by the test.
+        let p = unsafe {
+            VirtualAlloc2(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                count << PAGE_SHIFT,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+                &mut ext,
+                1,
+            )
+        };
+        if !p.is_null() {
+            return p as u64;
+        }
+        // SAFETY: fallback allocation, freed by the test.
         unsafe { VirtualAlloc(std::ptr::null(), count << PAGE_SHIFT, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as u64 }
     }
 

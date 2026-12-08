@@ -44,7 +44,11 @@ fn one_render_pass_carries_a_clear_per_colour_attachment() {
     for (i, &colour) in colours.iter().enumerate() {
         let a = &words[HEADER + PER_ATTACHMENT * i..][..PER_ATTACHMENT];
         assert_eq!(a[0], 100 + i as u64, "attachment {i}'s own texture");
-        assert_eq!(a[1], i as u64, "its own slice");
+        // `Attachment::place`: the level in the low half, the slice in the high
+        // one, which is how the bridge decodes it (`metal-bridge.sh`, `c[1] >>
+        // 16 & 0xffff`).
+        assert_eq!(a[1] & 0xffff, 0, "attachment {i}'s own level");
+        assert_eq!(a[1] >> 16 & 0xffff, i as u64, "its own slice");
         assert_eq!(a[2], 1, "clear, and store: what the flush asked for");
         let pair = |x: f32, y: f32| u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32;
         assert_eq!(a[3], pair(colour[0], colour[1]), "attachment {i}'s own colour");

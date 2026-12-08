@@ -6479,7 +6479,16 @@ mod tests {
 
         // The refused texture would exceed the three-quarter speculative limit
         // while existing copies are still below the pressure sweep's limit.
-        let cap = (copy_bytes() + 4096) * 4 / 3;
+        // The sweep weighs the copies' estimated bytes (`cache_bytes`), not the
+        // reservation counter `copy_bytes` keeps, and the two differ: a copy is
+        // reserved for the chain it asks for and then holds the mips it got. A
+        // cap built from the counter lands above what the sweep compares and
+        // frees nothing.
+        let held = || {
+            let (live, unused, out) = cache_bytes();
+            live + unused + out
+        };
+        let cap = (held() + 4096) * 4 / 3;
         TEST_CAP.store(cap, Ordering::Release);
         assert!(speculative(|| texture_of(oversized_mem as usize, &oversized_desc)).is_none(), "oversized 1-mip refused past 3/4 cap");
         // Advance sweep frame by 2 so `dead` (live_slots == 0) is eligible.
@@ -6491,7 +6500,7 @@ mod tests {
 
         // Simulate filling the 7/8 speculative limit after the live copy has
         // gone unused long enough to be eligible for demotion.
-        let tight_cap = copy_bytes() * 8 / 7 + 4096;
+        let tight_cap = held() * 8 / 7 + 4096;
         TEST_CAP.store(tight_cap, Ordering::Release);
         PRESSURE_SPARE_FULL.store(true, Ordering::Release);
         cull(crate::frame::current().saturating_add(30));
@@ -6987,7 +6996,13 @@ mod tests {
                     *b = ((i.wrapping_mul(17) ^ (i >> 3)) | 1) as u8;
                 }
             }
-            let cap_low = copy_bytes() + (64 << 10);
+            // Room for a low-detail copy and no more: the whole chain (1 MiB
+            // at 512²) is refused, and the copy is made of the smaller mips it
+            // may hold (`low_detail_bytes`, 256 KiB on a Mac under 32 GiB of
+            // memory, 512 KiB above it). What `try_reserve` counts against the
+            // cap is `copy_bytes` plus the copies retired and not yet released
+            // (`grave_copy_bytes`), so the room is measured over both.
+            let cap_low = copy_bytes() + grave_copy_bytes() + super::low_detail_bytes();
             TEST_CAP.store(cap_low, Ordering::Release);
             let low = texture_of(mem_hi as usize, &desc_hi).expect("low-detail copy");
             assert!(low.detail().0 > 0, "made as low-detail copy");

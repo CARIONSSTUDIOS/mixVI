@@ -1204,6 +1204,21 @@ impl Module {
         shape
     }
 
+    /// [`Module::written_shape`]'s instructions, per block, in the module's
+    /// block order.
+    #[cfg(test)]
+    pub fn written_block_sizes(&self) -> Vec<usize> {
+        let plan = self.plan();
+        let live = |&&i: &&u32| plan.live[i as usize];
+        plan.layout
+            .iter()
+            .map(|&b| {
+                let blk = &self.blocks[b];
+                blk.phis.iter().chain(&blk.body).filter(live).count()
+            })
+            .collect()
+    }
+
     /// The globals and functions [`Module::write`] declares, each kept
     /// one's new index and their number: functions declared and not called,
     /// and constant globals nothing reads, are left out (the validator

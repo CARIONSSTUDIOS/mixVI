@@ -269,6 +269,8 @@ mod census_tests;
 mod capture_scan_tests;
 #[cfg(all(test, windows))]
 mod bvh_tests;
+#[cfg(test)]
+mod bvh_emit_tests;
 mod container;
 #[cfg(test)]
 mod code_table_tests;
@@ -964,6 +966,19 @@ pub struct Options {
     /// 24a479d3, `VICTORY_BVH_MISS`). For hosts where the title's
     /// structures are never built. The shader cache keys on it. Mac.
     pub bvh_miss: bool,
+    /// A BVH node test (`image_bvh_intersect_ray`, `_bvh64_`) runs only the
+    /// path its node's type picks: the four-box slab test where the pointer
+    /// is a box node (types 4 and 5), the triangle test where it is a
+    /// triangle (0-3), each in a block of its own behind the branch on the
+    /// type, instead of computing both and selecting one away
+    /// (`lower::bvh`; after srt54558 977f78b). The values are the same; the
+    /// type a lane's node is not costs nothing, which is most of the 629
+    /// instructions a node test was (`docs/plans/open-world-bvh-cost.md`).
+    /// The shader cache keys on it. Mac: the port asks for it
+    /// (`victory-gpu`'s `mac_switches::bvh_branch_guard`,
+    /// `VICTORY_BVH_BRANCH_GUARD=0` turns it off); this crate's default is
+    /// the emission before it.
+    pub bvh_branch_guard: bool,
     /// A descriptor's dwords the program only reads as numbers come from
     /// the descriptor's source instead of stopping it at the first dword
     /// the source cannot answer (`lower::mac`, "Descriptor dwords read as
@@ -1856,6 +1871,7 @@ fn emit_form_with(
             f16_host: options.f16_host,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
+            bvh_branch_guard: options.bvh_branch_guard,
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
             cross_page_reads: options.cross_page_reads,

@@ -40,7 +40,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Sampled views that were served a render target's own Metal texture in a
@@ -67,8 +67,13 @@ static SAMPLES_UNDECODED: AtomicU64 = AtomicU64::new(0);
 /// written as floats or read as unsigned integers.
 static WRITES_UNDECODED: AtomicU64 = AtomicU64::new(0);
 
-/// How many of each are logged in full before only the counts are kept.
-const NAMED: u64 = 16;
+/// How many notes of a kind one program may have logged in full, and how many
+/// programs may be named at all. A single budget for the whole run was spent by
+/// the title's own texture loading in its first second, so a note made later -
+/// the office clock at frame 9,200, a character's material - was counted but
+/// never named, which is the half of this switch that says *which* program.
+const NAMED_PER_PROGRAM: u64 = 8;
+const PROGRAMS_NAMED: usize = 64;
 
 std::thread_local! {
     /// The program the title calls by `hash` whose binds are being made
@@ -105,10 +110,26 @@ pub(crate) fn program_scope(hash: &str) -> Option<ProgramScope> {
     Some(ProgramScope(PROGRAM.with(|p| p.replace(now))))
 }
 
-/// Whether the `n`th note of a kind (1-based) is logged in full: the first
-/// [`NAMED`] of each, so a run's log names the addresses without filling it.
-fn named(n: u64) -> bool {
-    n <= NAMED
+/// Whether a note made under `program` is logged in full: that program's first
+/// [`NAMED_PER_PROGRAM`] of the kind, and only while fewer than
+/// [`PROGRAMS_NAMED`] programs have been named. Bounded either way, so a run's
+/// log names addresses without being filled by them, and the notes made after
+/// loading are named rather than only counted.
+fn named(program: u64) -> bool {
+    static NAMED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    let room = named.len() < PROGRAMS_NAMED;
+    match named.iter_mut().find(|(p, _)| *p == program) {
+        Some((_, count)) => {
+            *count += 1;
+            *count <= NAMED_PER_PROGRAM
+        }
+        None if room => {
+            named.push((program, 1));
+            true
+        }
+        None => false,
+    }
 }
 
 /// Whether `VICTORY_ALIAS_BLAME` is on: `1` only, so that a run says so.
@@ -157,7 +178,7 @@ pub(crate) fn note_view(
         return;
     }
     let n = VIEWS_SHOWN_A_TARGET.fetch_add(1, Relaxed) + 1;
-    if named(n) {
+    if named(program()) {
         tracing::info!(
             memory = format_args!("{memory:#x}"),
             view_format,
@@ -181,7 +202,7 @@ pub(crate) fn note_undecoded(memory: usize, unordered: bool, view_format: u64) {
     }
     let counter = if unordered { &WRITES_UNDECODED } else { &SAMPLES_UNDECODED };
     let n = counter.fetch_add(1, Relaxed) + 1;
-    if named(n) {
+    if named(program()) {
         tracing::info!(
             memory = format_args!("{memory:#x}"),
             unordered,
@@ -209,7 +230,7 @@ pub(crate) fn note_placed_took_written(address: u64, view_format: u32, written_f
         return;
     }
     let n = PLACED_TOOK_WRITTEN.fetch_add(1, Relaxed) + 1;
-    if named(n) {
+    if named(program()) {
         tracing::info!(
             memory = format_args!("{address:#x}"),
             view_format,
@@ -228,7 +249,7 @@ pub(crate) fn note_copy(memory: usize, size: usize, span: (usize, usize)) {
         return;
     }
     let n = COPIES_OVER_LIVE_TARGET.fetch_add(1, Relaxed) + 1;
-    if named(n) {
+    if named(program()) {
         tracing::info!(
             memory = format_args!("{memory:#x}"),
             size,
@@ -345,14 +366,25 @@ mod tests {
         );
     }
 
-    /// The first `NAMED` notes of a kind are named in full, the rest counted
-    /// only: a run's log carries addresses without being filled by them.
+    /// Each program names its own first notes, so a note made long after the
+    /// title loaded its textures is named; and only so many programs are named,
+    /// so a title with thousands cannot fill the log.
     #[test]
-    fn the_first_notes_of_a_kind_are_named_and_the_rest_counted() {
-        assert!(named(1), "the first");
-        assert!(named(NAMED), "the last one named");
-        assert!(!named(NAMED + 1), "the first one counted only");
-        assert!(!named(u64::MAX), "and every one after it");
+    fn each_program_names_its_first_notes_and_only_so_many_programs_are_named() {
+        for n in 1..=NAMED_PER_PROGRAM {
+            assert!(named(0x10), "a program's own budget, note {n}");
+        }
+        assert!(!named(0x10), "and no more of it");
+        assert!(named(0x20), "another program has its own budget");
+        assert!(named(0x0), "the gap between a draw and a view names its notes too");
+        let mut refused = 0;
+        for program in 0..(PROGRAMS_NAMED as u64 * 2) {
+            if !named(0x1_0000 + program) {
+                refused += 1;
+            }
+        }
+        assert_eq!(refused, PROGRAMS_NAMED as u64 * 2 - (PROGRAMS_NAMED as u64 - 3),
+                   "every program past the cap is counted only");
     }
 
     /// A program is named for the binds under way and no longer: the notes made

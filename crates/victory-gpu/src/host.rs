@@ -2526,6 +2526,19 @@ impl Host {
         // A listed frame: what this submission's lists drew, as it is now
         // (the dumps submit lists of their own).
         #[cfg(feature = "diagnostics")]
+        if traced {
+            let seen: usize = runs
+                .iter()
+                .map(|r| r.targets.lock().unwrap_or_else(|e| e.into_inner()).len())
+                .sum();
+            tracing::info!(
+                frame = crate::queue::presented(),
+                submitted = submitted.is_some(),
+                targets = seen,
+                "capture: a listed frame is here; this is what the dump would have"
+            );
+        }
+        #[cfg(feature = "diagnostics")]
         if traced && let Some(submitted) = submitted {
             let sub = *submitted;
             drop(submitted);

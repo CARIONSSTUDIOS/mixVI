@@ -40,6 +40,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -75,39 +76,61 @@ static WRITES_UNDECODED: AtomicU64 = AtomicU64::new(0);
 const NAMED_PER_PROGRAM: u64 = 8;
 const PROGRAMS_NAMED: usize = 64;
 
+/// One stage of the pipeline whose binds are under way: the title's name for
+/// the stage (`"vertex"`, `"mesh"`, `"pixel"`, `"compute"`), the number its
+/// container hash spells, and whether it is the pipeline's pixel stage (the
+/// draw's writing program).
+type Stage = (&'static str, u64, bool);
+
 std::thread_local! {
-    /// The program the title calls by `hash` whose binds are being made
-    /// ([`program_scope`]), as its 16 hex digits read as a number: 0 outside
-    /// one.
-    static PROGRAM: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The stages of the pipeline whose binds are being made
+    /// ([`program_scope`]), in its order, `""` where a pipeline has fewer:
+    /// two is all a pipeline has — a compute stage, or a vertex or mesh
+    /// stage and a pixel one (`pipeline::metal`'s `build`) — and the joined
+    /// name is what identifies the draw, which one stage's hash does not.
+    static STAGES: std::cell::Cell<[Stage; 2]> =
+        const { std::cell::Cell::new([("", 0, false), ("", 0, false)]) };
 }
 
-/// Names the program the title calls `hash` for notes made while the guard
-/// lives, and puts back what was named before; none when the switch is off
-/// (nothing is parsed then).
-pub(crate) struct ProgramScope(u64);
+/// Names the pipeline's stages for notes made while the guard lives, and puts
+/// back what was named before; none when the switch is off (nothing is parsed
+/// then).
+pub(crate) struct ProgramScope([Stage; 2]);
 
 impl Drop for ProgramScope {
     fn drop(&mut self) {
-        PROGRAM.with(|p| p.set(self.0));
+        STAGES.with(|s| s.set(self.0));
     }
 }
 
 /// The program whose binds are under way on this thread, as the number its
-/// hash spells (`0` when none is named).
+/// hash spells (`0` when none is named): the pipeline's pixel stage, else its
+/// only stage, which is the draw's writing program.
 pub(crate) fn program() -> u64 {
-    PROGRAM.with(std::cell::Cell::get)
+    let stages = STAGES.with(std::cell::Cell::get);
+    stages
+        .iter()
+        .find(|(_, _, pixel)| *pixel)
+        .or(stages.first())
+        .map_or(0, |(_, hash, _)| *hash)
 }
 
-/// Names `hash`'s program until the guard drops: the draws and dispatches of
-/// one stage's arguments (`list::metal::arguments_into`), which is where the
-/// slots these notes are made for are made.
-pub(crate) fn program_scope(hash: &str) -> Option<ProgramScope> {
+/// Names the pipeline until the guard drops: the draws and dispatches of one
+/// stage's arguments (`list::metal::arguments_into`), which is where the slots
+/// these notes are made for are made. `stages` is the pipeline's own, as
+/// `(stage, hash, is its pixel stage)`: two for a draw, one for a dispatch or
+/// for a caller that knows only that.
+pub(crate) fn program_scope<'a>(
+    stages: impl Iterator<Item = (&'static str, &'a str, bool)>,
+) -> Option<ProgramScope> {
     if !on() {
         return None;
     }
-    let now = u64::from_str_radix(hash, 16).unwrap_or(0);
-    Some(ProgramScope(PROGRAM.with(|p| p.replace(now))))
+    let mut named = [("", 0, false); 2];
+    for (slot, (stage, hash, pixel)) in named.iter_mut().zip(stages) {
+        *slot = (stage, u64::from_str_radix(hash, 16).unwrap_or(0), pixel);
+    }
+    Some(ProgramScope(STAGES.with(|s| s.replace(named))))
 }
 
 /// Whether a note made under `program` is logged in full: that program's first
@@ -136,6 +159,61 @@ fn named(program: u64) -> bool {
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_ALIAS_BLAME"))
+}
+
+/// The program each container names, by its hash: the same reading of a
+/// container `crate::pass_stats` keeps, kept here so that a note names the draw
+/// in that report's words whether or not its own switch is on.
+static NAMES: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+/// `hash`'s container, seen the first time: remembered if it names its program,
+/// so the notes made later name it.
+pub(crate) fn note_container(hash: &str, container: &[u8]) {
+    if !on() {
+        return;
+    }
+    let Some(name) = crate::pass_stats::program_name(container) else {
+        return;
+    };
+    NAMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(hash.to_owned(), name);
+}
+
+/// How a note names the pipeline whose binds are under way: its stages' program
+/// names where their containers named them ([`note_container`]), else
+/// `stage:hash`, joined with `+` as `VICTORY_GPU_PASS_STATS` joins a pipeline's
+/// (`MS_VS_PedTransformPreSkinD+PS_DeferredPedTexturedNC`). The single program
+/// number when no stage is known, which is what a note made outside a bind
+/// prints.
+fn joined(stages: &[Stage; 2], names: Option<&HashMap<String, String>>) -> String {
+    let mut joined = String::new();
+    for (stage, hash, _) in stages.iter().filter(|(stage, _, _)| !stage.is_empty()) {
+        if !joined.is_empty() {
+            joined.push('+');
+        }
+        let hex = format!("{hash:016x}");
+        match names.and_then(|names| names.get(&hex)) {
+            Some(name) => joined.push_str(name),
+            None => {
+                joined.push_str(stage);
+                joined.push(':');
+                joined.push_str(&hex);
+            }
+        }
+    }
+    if joined.is_empty() {
+        return format!("{:016x}", program());
+    }
+    joined
+}
+
+/// [`joined`] for the pipeline whose binds are under way on this thread.
+fn pipeline() -> String {
+    let names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    joined(&STAGES.with(std::cell::Cell::get), names.as_ref())
 }
 
 /// Whether a view shows a render target's own texture: the view asks for
@@ -184,7 +262,7 @@ pub(crate) fn note_view(
             view_format,
             shown_format,
             shown_console,
-            program = format_args!("{:016x}", program()),
+            program = %pipeline(),
             n,
             "VICTORY_ALIAS_BLAME: a sampled view shows a render target's own texture at its address"
         );
@@ -207,7 +285,7 @@ pub(crate) fn note_undecoded(memory: usize, unordered: bool, view_format: u64) {
             memory = format_args!("{memory:#x}"),
             unordered,
             view_format,
-            program = format_args!("{:016x}", program()),
+            program = %pipeline(),
             n,
             "VICTORY_ALIAS_BLAME: an R9G9B9E5 copy is viewed without its shared exponent"
         );
@@ -223,8 +301,8 @@ pub(crate) fn note_undecoded(memory: usize, unordered: bool, view_format: u64) {
 /// placed addresses and its 43 sampled ones share none.
 ///
 /// The program is whatever `program_scope` holds where a view is made, which is
-/// not the scope a draw's arguments are built in: `0` here is the gap and a
-/// hash is the attribution that was missing before.
+/// not always the scope a draw's arguments are built in: a stage is an
+/// attribution, and the zero a note outside every bind prints is the gap.
 pub(crate) fn note_placed_took_written(address: u64, view_format: u32, written_format: u32) {
     if !on() {
         return;
@@ -235,7 +313,7 @@ pub(crate) fn note_placed_took_written(address: u64, view_format: u32, written_f
             memory = format_args!("{address:#x}"),
             view_format,
             written_format,
-            program = format_args!("{:016x}", program()),
+            program = %pipeline(),
             n,
             "VICTORY_ALIAS_BLAME: a placed view took the title texture written at its memory"
         );
@@ -254,6 +332,7 @@ pub(crate) fn note_copy(memory: usize, size: usize, span: (usize, usize)) {
             memory = format_args!("{memory:#x}"),
             size,
             target = format_args!("{:#x}..{:#x}", span.0, span.1),
+            program = %pipeline(),
             n,
             "VICTORY_ALIAS_BLAME: a copy is made in memory a live render target covers"
         );
@@ -387,18 +466,76 @@ mod tests {
                    "every program past the cap is counted only");
     }
 
+    /// A draw's two stages, as `MS_VS_PedTransformPreSkinD` and
+    /// `PS_DeferredPedTexturedNC`'s hashes in the run that named them.
+    const DRAW: [Stage; 2] = [
+        ("vertex", 0x39f0_e9ae_b156_a61c, false),
+        ("pixel", 0x8906_9e13_1eab_ee03, true),
+    ];
+    /// A compute pipeline's one stage, which is the program it runs.
+    const COMPUTE: [Stage; 2] = [("compute", 0x39f0_e9ae_b156_a61c, true), ("", 0, false)];
+    /// No stage: the gap between a draw and the view it makes.
+    const NONE: [Stage; 2] = [("", 0, false); 2];
+
     /// A program is named for the binds under way and no longer: the notes made
     /// outside one name none, and a stage's leaves the one before it.
     #[test]
     fn a_program_is_named_only_while_its_binds_are_made() {
         assert_eq!(program(), 0, "nothing is named outside a bind");
-        let outer = ProgramScope(PROGRAM.with(|p| p.replace(0x39f0_e9ae_b156_a61c)));
-        assert_eq!(program(), 0x39f0_e9ae_b156_a61c, "the outer stage's");
-        let inner = ProgramScope(PROGRAM.with(|p| p.replace(0x8906_9e13_1eab_ee03)));
-        assert_eq!(program(), 0x8906_9e13_1eab_ee03, "the inner one's");
+        let outer = ProgramScope(STAGES.with(|s| s.replace(DRAW)));
+        assert_eq!(program(), 0x8906_9e13_1eab_ee03, "the draw's pixel stage");
+        let inner = ProgramScope(STAGES.with(|s| s.replace(COMPUTE)));
+        assert_eq!(program(), 0x39f0_e9ae_b156_a61c, "the inner one's");
         drop(inner);
-        assert_eq!(program(), 0x39f0_e9ae_b156_a61c, "the outer's again");
+        assert_eq!(program(), 0x8906_9e13_1eab_ee03, "the draw's again");
         drop(outer);
         assert_eq!(program(), 0, "and none when both are done");
+    }
+
+    /// A note made outside every bind names no draw, as it always has: the zero
+    /// program, not an empty name.
+    #[test]
+    fn a_note_outside_a_bind_names_no_draw() {
+        assert_eq!(
+            joined(&NONE, None),
+            "0000000000000000",
+            "no stage, so the number and not a name"
+        );
+    }
+
+    /// With one stage known a note still names that program, by its stage and
+    /// hash: a dispatch's, whose pipeline has the one stage.
+    #[test]
+    fn a_note_names_the_program_of_the_one_stage_it_knows() {
+        let _only = ProgramScope(STAGES.with(|s| s.replace(COMPUTE)));
+        assert_eq!(program(), 0x39f0_e9ae_b156_a61c, "the only stage's program");
+        assert_eq!(
+            joined(&COMPUTE, None),
+            "compute:39f0e9aeb156a61c",
+            "the one stage is the whole name"
+        );
+    }
+
+    /// With both stages known a note names the joined pipeline, which is what
+    /// `VICTORY_GPU_PASS_STATS` names the draw by: the containers' program names
+    /// where they gave one, else both stages' hashes.
+    #[test]
+    fn a_note_names_the_joined_pipeline_when_both_stages_are_known() {
+        let _draw = ProgramScope(STAGES.with(|s| s.replace(DRAW)));
+        assert_eq!(program(), 0x8906_9e13_1eab_ee03, "the draw's writing program");
+        assert_eq!(
+            joined(&DRAW, None),
+            "vertex:39f0e9aeb156a61c+pixel:89069e131eabee03",
+            "both stages, as the hashes a container without a name is known by"
+        );
+        let names = HashMap::from([
+            ("39f0e9aeb156a61c".to_owned(), "MS_VS_PedTransformPreSkinD".to_owned()),
+            ("89069e131eabee03".to_owned(), "PS_DeferredPedTexturedNC".to_owned()),
+        ]);
+        assert_eq!(
+            joined(&DRAW, Some(&names)),
+            "MS_VS_PedTransformPreSkinD+PS_DeferredPedTexturedNC",
+            "the draw the report names"
+        );
     }
 }

@@ -131,6 +131,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 // while `VICTORY_GPU_PASS_STATS` is off).
                 #[cfg(windows)]
                 crate::pass_stats::note_container(&full.to_hex()[..16], bytes);
+                // mac: the same name, for `VICTORY_ALIAS_BLAME`'s notes, so
+                // one says which draw rather than which hash (`crate::alias_blame`;
+                // nothing while it is off).
+                #[cfg(windows)]
+                crate::alias_blame::note_container(&full.to_hex()[..16], bytes);
                 Arc::new(Shader::with_hash(stage, bytes, full))
             })
             .clone()

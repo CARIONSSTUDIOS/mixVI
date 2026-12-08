@@ -1421,10 +1421,13 @@ impl Recording {
         // texture's picture (`crate::keep_stale::strict_now`), held while this
         // stage's slots are made and written below.
         let _strict = crate::keep_stale::strict_scope(&named.hash);
-        // mac: the program these binds are for, named on the notes
+        // mac: the pipeline these binds are for — both its stages, so a note
+        // names the draw and not one hash of it — named on the notes
         // `VICTORY_ALIAS_BLAME` makes while they are made (the switches are
         // off in an ordinary run, and nothing is parsed then).
-        let _program = crate::alias_blame::program_scope(&named.hash);
+        let _program = crate::alias_blame::program_scope(
+            p.stages.iter().map(|(s, v)| (s.stage, s.hash.as_str(), *v == Visibility::Pixel)),
+        );
         if compute {
             self.name_screen_probe_trees(p);
         }

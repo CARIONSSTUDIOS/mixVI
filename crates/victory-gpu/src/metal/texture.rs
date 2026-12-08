@@ -2249,6 +2249,9 @@ pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
 /// the resource's own, and a make here would allocate on the thread that asks.
 /// A texture the title remade has left this map (`retire_aliasable`), so an
 /// `Arc` that is no longer its entry has had its space handed back.
+/// Only `crate::capture` asks, and only under the diagnostics feature: without
+/// it there is no caller and the workspace clippy counts the function dead.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn texture_if_made(resource: This) -> Option<Arc<MetalTexture>> {
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     if crate::larp_mips::is_handle(memory as u64) {

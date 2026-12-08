@@ -5877,7 +5877,17 @@ mod tests {
         // Every slot naming one of eight records: the batch makes eight.
         let duplicates = sync(&|slot| slot % 8, false, "duplicates");
         assert_eq!(duplicates, SLOTS as usize);
-        assert!(once.tex_at(0).is_some() && once.tex_at(511).is_some(), "the slots have their copies");
+        // Whether a scan that may not make copies makes them or leaves the slot
+        // to the draw that samples it (`VICTORY_METAL_TEXTURE_CULL`, on by
+        // default on a Mac under 32 GiB of memory).
+        if crate::metal::texture::cull_on() {
+            assert!(
+                once.tex_at(0).is_none() && once.stands_in(0),
+                "a scan that may not make copies leaves slot 0 to its draw"
+            );
+        } else {
+            assert!(once.tex_at(0).is_some() && once.tex_at(511).is_some(), "the slots have their copies");
+        }
         // Every slot its own record.
         sync(&|slot| slot % SLOTS, false, "all distinct");
         // Runs of four naming one record, the rest their own.
@@ -5901,9 +5911,13 @@ mod tests {
         once.sync_changed_batch(&changed, false, true, &mut Batches::new(true));
         each.sync_changed_batch(&changed, false, true, &mut Batches::new(false));
         compare("constant buffer views");
-        let words = |h: &MetalHeap, slot: u32| h.probe_view_address(slot).expect("the address words");
-        assert_eq!(words(&once, 0), words(&once, 1), "the slots of one constant buffer view name one buffer");
-        assert_ne!(words(&once, 0), words(&once, 8), "the next run names its own");
+        // What a shader reads for a slot is the address its entry binds. A
+        // record the batch names whole has its address-word journal written as
+        // zeros with stride 4 (`write_inline_made`), so that table is not where
+        // a constant buffer view's address shows.
+        let address = |h: &MetalHeap, slot: u32| h.probe_entry(slot).expect("an entry").1.gpu;
+        assert_eq!(address(&once, 0), address(&once, 1), "the slots of one constant buffer view name one buffer");
+        assert_ne!(address(&once, 0), address(&once, 8), "the next run names its own");
         // A record that changed: slot 3 stops naming its batch's record and
         // names another's, and is made from that, in both heaps.
         let changed = [(3u32, start + 3 * step)];

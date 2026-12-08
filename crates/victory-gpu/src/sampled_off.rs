@@ -37,8 +37,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// The largest a texture may be, in texels, for this probe to refuse it.
 const DEFAULT_MAX_TEXELS: u64 = 65_536;
 
-/// The most refusal lines one run names.
-const NAMED: u64 = 16;
+/// The most distinct surfaces one run names. A count of *events* spent the
+/// budget on the same 32x32 texture refused a few times while the title loaded,
+/// and named nothing after it; one line a surface is what a probe reads.
+const NAMED_ADDRESSES: usize = 128;
 
 /// Why a sampled view's pixels are what they are: where its texture came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,29 +159,36 @@ pub(crate) fn texels(width: u32, height: u32, layers: u32, mips: u32) -> u64 {
         .saturating_mul(u64::from(mips.max(1)))
 }
 
-/// Refusals this run: the first [`NAMED`] are logged one by one, the rest counted.
+/// Refusals this run, all of them counted.
 static REFUSED: AtomicU64 = AtomicU64::new(0);
 
-/// Notes a refusal, and names the first [`NAMED`] with the address, the shape
-/// and the kind — the address a later probe or run asks about.
+/// Names a refusal once per surface, with the address, the shape and the kind —
+/// the address a later probe or run asks about. Bounded by
+/// [`NAMED_ADDRESSES`], so a run that refuses thousands of views still logs at
+/// most that many lines, and the distinct surfaces it names are the ones a
+/// probe can act on.
 pub(crate) fn note(memory: usize, width: u32, height: u32, mips: u32, kind: Kind) {
-    let seen = REFUSED.fetch_add(1, Relaxed);
-    if seen < NAMED {
-        tracing::info!(
-            address = format_args!("{memory:#x}"),
-            width,
-            height,
-            mips,
-            kind = ?kind,
-            "sampled off: a sampled view was not served this texture"
-        );
+    static NAMED: std::sync::Mutex<Vec<(usize, Kind)>> = std::sync::Mutex::new(Vec::new());
+    REFUSED.fetch_add(1, Relaxed);
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    if named.contains(&(memory, kind)) {
+        return;
     }
-    if seen == NAMED {
-        tracing::info!(
-            named = NAMED,
-            "sampled off: the refusals past these are counted, not named"
-        );
+    if named.len() >= NAMED_ADDRESSES {
+        return;
     }
+    named.push((memory, kind));
+    let seen = named.len();
+    drop(named);
+    tracing::info!(
+        address = format_args!("{memory:#x}"),
+        width,
+        height,
+        mips,
+        kind = ?kind,
+        seen,
+        "sampled off: a sampled view was not served this texture"
+    );
 }
 
 #[cfg(test)]

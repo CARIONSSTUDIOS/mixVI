@@ -66,14 +66,25 @@ touch "$log_dir/stdout.log" "$log_dir/game.log"
 env_args=()
 while IFS= read -r key; do
     case "$key" in
-        VICTORY_*|WINE*|ROSETTA_*|MTL_*|SDL_*|RUST_LOG|DXC_LIB)
+        VICTORY_*|WINE*|ROSETTA_*|MTL_*|SDL_*|RUST_LOG|DXC_LIB|TMPDIR)
             env_args+=(--env "$key=${!key}") ;;
     esac
 done < <(compgen -e)
 
+if [ "${VICTORY_LOG_WINDOW:-0}" = 1 ]; then
+    /usr/bin/osascript \
+        -e 'on run argv' \
+        -e 'set logDir to item 1 of argv' \
+        -e 'tell application "Terminal"' \
+        -e 'set w to do script "printf '\''\\033]0;MIXVI Live Log\\007'\''; tail -q -n +1 -F " & quoted form of (logDir & "/stdout.log") & " " & quoted form of (logDir & "/game.log")' \
+        -e 'end tell' \
+        -e 'end run' \
+        "$log_dir" >/dev/null 2>&1 || true
+fi
+
 tail -q -n +1 -F "$log_dir/stdout.log" "$log_dir/game.log" &
 log_reader=$!
-trap 'kill "$log_reader" 2>/dev/null || true' EXIT
+trap 'printf "\n--- MIXVI exited ---\n" >> "$log_dir/stdout.log" 2>/dev/null || true; kill "$log_reader" 2>/dev/null || true' EXIT
 /usr/bin/open -n -W --arch x86_64 -a "$app" --stdout "$log_dir/stdout.log" \
     --stderr "$log_dir/game.log" "${env_args[@]}" --args "$@" &
 launch=$!

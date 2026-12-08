@@ -5,10 +5,13 @@
 # Set VICTORY_PREWARM=1 to require a prepared native Metal cache before play.
 # Any switch you set yourself before running this wins over the defaults below.
 prebuild=0
-if [ "${1:-}" = --prebuild ]; then
-  prebuild=1
-  shift
-fi
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --prebuild) prebuild=1; shift ;;
+    --log-window) export VICTORY_LOG_WINDOW=1; shift ;;
+    *) break ;;
+  esac
+done
 [ -n "${1:-}" ] || { echo "usage: $0 <game executable> [run options] or $0 --prebuild <shader pack> [translate options]" >&2; exit 2; }
 input="$1"; shift
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
@@ -250,7 +253,10 @@ d VICTORY_VIEW_INLINE all
 # Presses Enter on the first screens (20, 30 and 40 s in). Set VICTORY_KEYS= to turn it off.
 d VICTORY_KEYS 20:Enter,30:Enter,40:Enter
 # Series S profile (--console series-s): show the world's plane, with the subtitles drawn over it.
-case " $* " in *series-s*) d VICTORY_PRESENT_PLANE 0; d VICTORY_PRESENT_COMPOSITE 1;; esac
+case " $* " in
+  *" series-s "*) d VICTORY_PRESENT_PLANE 0; d VICTORY_PRESENT_COMPOSITE 1; d VICTORY_CONSOLE series-s ;;
+  *" series-x "*) d VICTORY_CONSOLE series-x ;;
+esac
 # Faster, lower resolution: VICTORY_OUTPUT=1920x1080
 # Slow state (README "Optional: the wire limit"): raising the limit needs root, so only a hint,
 # and only on Macs with 48 GB or more (the only size measured).

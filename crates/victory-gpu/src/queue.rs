@@ -184,8 +184,13 @@ pub(crate) fn pump_held(why: Why) {
     // Shuliak): on Metal the held work is `metal::queue`'s, so a CPU Signal or
     // a fence read has to pump that, or a held segment waits for the
     // completion thread's poll (50 ms).
+    //
+    // The backend is asked about as well as the switch: a process can have the
+    // bridge loaded without `VICTORY_GPU=metal` (the test harness loads it to
+    // test it), and then the work a CPU Signal is asked to run is the Metal
+    // queue's, not the D3D12 list's.
     #[cfg(windows)]
-    if crate::metal::on() {
+    if crate::metal::on() || crate::metal::queue::any_held() {
         crate::metal::queue::run_ready();
     } else {
         pump(&mut held(), why);
@@ -200,7 +205,7 @@ pub(crate) fn pump_held_if_free(why: Why) {
     // From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola
     // Shuliak): as above, for the calls that must not wait for the queue.
     #[cfg(windows)]
-    if crate::metal::on() {
+    if crate::metal::on() || crate::metal::queue::any_held() {
         crate::metal::queue::run_ready_if_free();
     } else if let Ok(mut held) = HELD.try_lock() {
         pump(&mut held, why);

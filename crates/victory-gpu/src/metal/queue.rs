@@ -1485,6 +1485,13 @@ pub(crate) fn holds(queue: This) -> bool {
     state().held.holds_work(queue as usize)
 }
 
+/// Whether any queue holds work, which is what `crate::queue::pump_held` asks
+/// before it pumps this queue instead of the D3D12 list (`VICTORY_GPU` names a
+/// backend; a process can have this one's bridge loaded without the switch).
+pub(crate) fn any_held() -> bool {
+    !state().held.is_empty()
+}
+
 /// Starts, once, the dedicated Metal submit worker and completion worker.
 fn workers() {
     static STARTED: OnceLock<()> = OnceLock::new();

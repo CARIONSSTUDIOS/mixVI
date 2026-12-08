@@ -133,6 +133,37 @@ pub(crate) fn program_scope<'a>(
     Some(ProgramScope(STAGES.with(|s| s.replace(named))))
 }
 
+/// The pipelines that asked for a render target's own picture this window, and
+/// how often. `NAMED_PER_PROGRAM` saturates every program at its budget, so the
+/// log's note lines cannot rank asks; this can, and `log` prints the top three.
+static ASKED: Mutex<Vec<([Stage; 2], u64)>> = Mutex::new(Vec::new());
+
+/// Counts one target-shown note against the pipeline whose binds are under way.
+fn count_ask() {
+    let stages = STAGES.with(std::cell::Cell::get);
+    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    match asked.iter_mut().find(|(s, _)| *s == stages) {
+        Some((_, count)) => *count += 1,
+        None => asked.push((stages, 1)),
+    }
+}
+
+/// The top `limit` pipelines of `asked` as `name:count`, most asked first: the
+/// ranking `log` prints. Pure, so its order and its naming are tested.
+fn rank(asked: &[([Stage; 2], u64)], names: Option<&HashMap<String, String>>, limit: usize) -> String {
+    let mut sorted: Vec<&([Stage; 2], u64)> = asked.iter().collect();
+    sorted.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    sorted
+        .into_iter()
+        // The empty key is a note made outside a bind: it is dropped before the
+        // limit is taken, or it would hold a place in the top three.
+        .filter(|(stages, _)| stages.iter().any(|(stage, _, _)| !stage.is_empty()))
+        .take(limit)
+        .map(|(stages, count)| format!("{}:{count}", joined(stages, names)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// Whether a note made under `program` is logged in full: that program's first
 /// [`NAMED_PER_PROGRAM`] of the kind, and only while fewer than
 /// [`PROGRAMS_NAMED`] programs have been named. Bounded either way, so a run's
@@ -256,6 +287,7 @@ pub(crate) fn note_view(
         return;
     }
     let n = VIEWS_SHOWN_A_TARGET.fetch_add(1, Relaxed) + 1;
+    count_ask();
     if named(program()) {
         tracing::info!(
             memory = format_args!("{memory:#x}"),
@@ -354,6 +386,12 @@ pub(crate) fn log(frames: f64) {
     ]
     .map(|c| c.swap(0, Relaxed));
     let [views, placed, copies, samples, writes, shared] = counts;
+    let asked = {
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        let taken = std::mem::take(&mut *asked);
+        let names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        rank(&taken, names.as_ref(), 3)
+    };
     tracing::info!(
         frames = format_args!("{frames:.0}"),
         views_shown_a_target = views,
@@ -364,6 +402,9 @@ pub(crate) fn log(frames: f64) {
         // The views of 1 that were one resource's own storage, not another
         // resource's texels (`crate::alias_format`).
         views_shared_storage = shared,
+        // The three pipelines that asked most for a target's own picture: the
+        // ranking the note lines cannot give, because each program's budget is 8.
+        top_asked = %asked,
         "metal alias blame"
     );
 }
@@ -443,6 +484,24 @@ mod tests {
             !overlaps(0, 0x1000, (0x1000, 0x2000)),
             "a resource at no address"
         );
+    }
+
+    /// The ranking names the pipelines that asked most, in order, and says
+    /// nothing when no pipeline is known (a note made outside a bind).
+    #[test]
+    fn the_ranking_names_the_pipelines_that_asked_most() {
+        let names = HashMap::new();
+        let asked = [
+            ([("vertex", 0x11, false), ("pixel", 0xaa, true)], 2u64),
+            ([("vertex", 0x22, false), ("pixel", 0xbb, true)], 5),
+            ([("", 0, false), ("", 0, false)], 9),
+        ];
+        assert_eq!(
+            rank(&asked, Some(&names), 2),
+            "vertex:0000000000000022+pixel:00000000000000bb:5,vertex:0000000000000011+pixel:00000000000000aa:2",
+            "most asked first, and a pipeline nobody named is left out"
+        );
+        assert_eq!(rank(&asked[2..], Some(&names), 3), "", "nothing known, nothing said");
     }
 
     /// Each program names its own first notes, so a note made long after the

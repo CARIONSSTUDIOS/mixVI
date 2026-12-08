@@ -561,8 +561,7 @@ fn dump_metal_targets(frame: u64) {
     // `settle_for_present` return at once under Metal (no host), and
     // `queue::present` runs after this dump, so a copy committed here would
     // reach the GPU before the passes that fill what it copies.
-    if !wait_enqueued(metal) {
-        tracing::warn!(frame, "the frame's enqueued work did not finish: targets not read");
+    if !wait_enqueued(metal, frame) {
         return;
     }
     for (i, (resource, t, _)) in targets.iter().enumerate() {
@@ -574,12 +573,27 @@ fn dump_metal_targets(frame: u64) {
 /// `pending_token` counts every commit of the process, `serial_for_token`
 /// flushes the queue and names the serial that outlives them all, so a copy
 /// committed after this one returns reads what the frame left behind.
-fn wait_enqueued(metal: &crate::metal::Metal) -> bool {
+fn wait_enqueued(metal: &crate::metal::Metal, frame: u64) -> bool {
+    // Work still held has not been enqueued at all (`pump_held` runs only what
+    // may run), so the token below would name an older frame and the dump would
+    // read texels this frame has not written yet.
+    if crate::metal::queue::any_held() {
+        tracing::info!(
+            frame,
+            "targets not read: the frame's work is still held, so what the targets hold is a \
+             frame behind"
+        );
+        return false;
+    }
     let token = crate::metal::queue::pending_token();
     let Some(serial) = crate::metal::queue::serial_for_token(token) else {
         return true;
     };
-    metal.wait(serial, METAL_WAIT) >= serial
+    if metal.wait(serial, METAL_WAIT) >= serial {
+        return true;
+    }
+    tracing::warn!(frame, "targets not read: the frame's enqueued work did not finish");
+    false
 }
 
 /// mac: the DXGI format a Metal target's rows are in, and its texel's bytes:
@@ -672,7 +686,7 @@ fn dump_metal_one(
                 format,
                 black,
                 name = name.as_str(),
-                "a target a listed frame rendered to, read back"
+                "a target noted before this present, read back at a listed frame"
             );
             save_as(&name, t.width, t.height, w * 4, false, &rgba);
         } else {

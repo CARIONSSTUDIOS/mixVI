@@ -375,6 +375,43 @@ pub(crate) fn take(start: u64) -> Vec<(u32, u32)> {
     runs
 }
 
+/// Slot `handle` of the marked heap was taken by a draw's own bind: its told
+/// mark is cleared, that the sync before the submission does not look at it
+/// again (`MIX_HEAP_UNTOLD`, on by default; `crate::mac_switches`).
+///
+/// Why it may be cleared. The caller reads the slot's record after this and
+/// leaves the slot made from it — `MetalHeap::needs_mirror` finds it made, or
+/// `sync_indices` makes it from the record it reads under the slot's stripe
+/// lock — so the sync's look would find what the draw found and make nothing.
+/// A store of the title's writes its record before its mark: one that lands
+/// after this sets the mark again, and the next sync finds it. Nothing outside
+/// the marked heap is touched.
+pub(crate) fn untold(handle: u64) {
+    if !crate::mac_switches::heap_untold() {
+        return;
+    }
+    let len = MARKS.len.load(Relaxed);
+    if len == 0 {
+        return;
+    }
+    let start = MARKS.start.load(Relaxed);
+    let at = handle.wrapping_sub(start);
+    if handle < start || at >= len {
+        return;
+    }
+    let slot = (at >> 5) as usize;
+    // SAFETY: the map is leaked and as long as the length checked above.
+    let mark = unsafe { &*MARKS.slots.load(Relaxed).add(slot) };
+    // Most slots a draw names are not told of: a load, and no write to the
+    // map the title's stores write.
+    if mark.load(Relaxed) == 0 {
+        return;
+    }
+    if mark.swap(0, AcqRel) != 0 {
+        COUNTS[UNTOLD].fetch_add(1, Relaxed);
+    }
+}
+
 /// The told slots of the heap at `start` whose record is not the one their
 /// host slot was made from, each mark taken, appended to `changed` as
 /// `(index, handle)` in ascending order; nothing if it is not the marked
@@ -729,7 +766,10 @@ const REGIONS: usize = 15;
 /// were given one.
 const MAKES: usize = 16;
 const MADE_SLOTS: usize = 17;
-static COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+/// Told marks a draw cleared because it took the slot's record itself
+/// ([`untold`]).
+const UNTOLD: usize = 18;
+static COUNTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 
 /// A heap sync's batch made `makes` makes for `slots` slots: the count of
 /// what a batch with duplicates in it saves (each distinct record once,
@@ -753,7 +793,7 @@ pub(crate) fn log(frames: f64) {
     if mode == Mode::Off {
         return;
     }
-    let c: [f64; 18] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
+    let c: [f64; 19] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
     let [patched, sites] = [2, 3].map(|i| IMAGE[i].load(Relaxed));
     let told = ADOPTED.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a.told);
     let writers = {
@@ -789,7 +829,8 @@ pub(crate) fn log(frames: f64) {
              stores, {:.0} by copies) in {:.1} takings/frame, {:.0} of them changed and made (their record read and \
              compared once: {:.0} records read a frame, {:.0} regions asked of the guard) in {:.0} makes for {:.0} \
              slots a frame ({}: {:.0} of those slots were given a make their batch had already made), {:.0} put back \
-             by rounds cut short; the fallback, every {} frames: {found}; {since}",
+             by rounds cut short; {:.0} told marks/frame cleared by the draws that took their slot's record \
+             ({}); the fallback, every {} frames: {found}; {since}",
             c[TOLD_BY_STORE] + c[TOLD_BY_COPY],
             c[TOLD_BY_STORE],
             c[TOLD_BY_COPY],
@@ -806,6 +847,12 @@ pub(crate) fn log(frames: f64) {
             },
             (c[MADE_SLOTS] - c[MAKES]).max(0.0),
             c[PUT_BACK],
+            c[UNTOLD],
+            if crate::mac_switches::heap_untold() {
+                "MIX_HEAP_UNTOLD"
+            } else {
+                "MIX_HEAP_UNTOLD=0, the syncs look at them as before"
+            },
             every(),
         ),
         Some(_) => tracing::info!(
@@ -995,6 +1042,60 @@ pub(crate) mod tests {
         take_changed(start, 32, |index| made[index as usize], |_| (0, false), &mut again);
         assert!(again.is_empty() && c(READ) == 0 && c(REGIONS) == 1);
         assert_eq!(take(start), [], "the mark was taken");
+    }
+
+    /// A draw that takes a slot's record clears its told mark: the sync finds
+    /// nothing at that slot, while a store that lands after the taking is
+    /// looked at as ever; handles outside the marked heap, and a heap that
+    /// went, are touched by nothing.
+    #[test]
+    fn a_slot_a_draw_took_is_not_looked_at_again() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        const SLOTS: usize = 64;
+        let records: Vec<[u32; 8]> = (0..SLOTS as u32).map(|n| [VIEW_TAG, n, 1, 0, 0, 0, 0, 0]).collect();
+        let start = records.as_ptr() as u64;
+        let made = |_index: u32| 0u64;
+        assert!(adopt_as(start, SLOTS as u32, Mode::Use, true));
+        let guard = AdoptedGuard(start);
+        for count in &COUNTS {
+            count.store(0, Relaxed);
+        }
+        let c = |i: usize| COUNTS[i].load(Relaxed);
+        let look = || {
+            let mut changed = Vec::new();
+            take_changed(start, 32, made, |_| (u64::MAX, true), &mut changed);
+            changed.len()
+        };
+        // A draw takes slot 7's record: the store's mark goes with it, and the
+        // sync before the submission reads no record at all.
+        store_marks(start + 7 * 32);
+        untold(start + 7 * 32);
+        assert_eq!(look(), 0, "the slot the draw made is not looked at again");
+        assert_eq!((c(READ), c(UNTOLD)), (0, 1), "no record read, one mark cleared");
+        // A store of the title's after the taking is looked at: the record it
+        // wrote is not the one the slot was made from.
+        untold(start + 7 * 32);
+        store_marks(start + 7 * 32);
+        assert_eq!(look(), 1, "a mark set after the taking stays");
+        assert_eq!(c(UNTOLD), 1, "and nothing more was cleared");
+        // Handles outside the marked heap are touched by nothing.
+        untold(start - 32);
+        untold(start + SLOTS as u64 * 32);
+        untold(0);
+        assert_eq!(c(UNTOLD), 1);
+        assert_eq!(take(start), [], "nothing was marked there either");
+        // A heap that went is marked no more.
+        drop(guard);
+        store_marks(start + 7 * 32);
+        untold(start + 7 * 32);
+        assert_eq!(c(UNTOLD), 1, "nothing is cleared for a heap that went");
+    }
+
+    #[test]
+    fn the_untold_switch_is_on_unless_asked() {
+        assert!(crate::mac_switches::heap_untold_rule(None));
+        assert!(crate::mac_switches::heap_untold_rule(Some("1")));
+        assert!(!crate::mac_switches::heap_untold_rule(Some("0")));
     }
 
     #[test]

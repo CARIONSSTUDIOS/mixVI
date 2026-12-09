@@ -1957,6 +1957,29 @@ pub(crate) fn heap_makes_once() -> bool {
     })
 }
 
+/// `MIX_HEAP_UNTOLD`'s rule (`crate::descriptor::reports::untold`): whether
+/// a draw that takes a heap slot's record clears the slot's told mark, so the
+/// sync before the submission does not look at a slot the draw already made;
+/// `0` leaves the mark, as before, for an A/B.
+pub(crate) fn heap_untold_rule(value: Option<&str>) -> bool {
+    setting(value, true)
+}
+
+/// `MIX_HEAP_UNTOLD`, read once.
+pub(crate) fn heap_untold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = heap_untold_rule(std::env::var("MIX_HEAP_UNTOLD").ok().as_deref());
+        if !on {
+            tracing::info!(
+                "MIX_HEAP_UNTOLD=0: a draw that takes a heap slot's record leaves its told mark set, so \
+                 heap syncs look at the slots the draws made as before (the frame line's \"heap reports\")"
+            );
+        }
+        on
+    })
+}
+
 /// mac: why `MIX_AB` (`crate::ab`) cannot flip switch `name` in this
 /// run (side B's `value`, if given), asked at the first present: a side
 /// the switch's own rules refuse would measure nothing, or a picture the

@@ -7,8 +7,8 @@ larp keeps the pager's entry points (offsets and first instructions) and the
 globals its allocator uses in crates/larp-game/src/hooks.rs (`stream_pager`). The
 instructions are the title's own bytes, so the table is never part of this
 repository: write it outside the checkout (for example
-~/Library/Caches/mixVI/larp/pager-table.rs) and build with VICTORY_LARP_PAGER_TABLE
-naming it (crates/victory-game/build.rs).
+~/Library/Caches/mixVI/larp/pager-table.rs) and build with MIX_LARP_PAGER_TABLE
+naming it (crates/mix_game/build.rs).
 """
 import sys
 from pathlib import Path

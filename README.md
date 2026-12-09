@@ -79,14 +79,14 @@ mixVI's own fixes to the texture system keep a handle's texture in place until a
 
 ```sh
 game_dir="/Volumes/YourDrive/YourGameFolder"
-export VICTORY_GAME_DIR="Z:$game_dir"
-export VICTORY_MIXVI_PROFILE=1
+export MIX_GAME_DIR="Z:$game_dir"
+export MIX_MIXVI_PROFILE=1
 tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console series-s
 ```
 
 The first launch translates every shader and builds every Metal pipeline. That takes about 11 minutes on an M4, and later launches reuse the result. At the start the game log prints `larp mips on`, `larp rain on` and the code patches applied.
 
-To rebuild every shader and pipeline from scratch, set `VICTORY_PREWARM_REBUILD=1`. Each larp piece can be turned off for a comparison: `VICTORY_LARP_MIPS=0`, `VICTORY_LARP_LANE_PAIRS=0`, `VICTORY_LARP_RAIN=0`. [docs/macos.md](docs/macos.md) lists every switch.
+To rebuild every shader and pipeline from scratch, set `MIX_PREWARM_REBUILD=1`. Each larp piece can be turned off for a comparison: `MIX_LARP_MIPS=0`, `MIX_LARP_LANE_PAIRS=0`, `MIX_LARP_RAIN=0`. [docs/macos.md](docs/macos.md) lists every switch.
 
 ## Documentation
 

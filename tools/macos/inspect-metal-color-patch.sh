@@ -12,7 +12,7 @@ import struct
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path, help="runtime log with INFO diagnostics")
-    parser.add_argument("captures", type=Path, help="VICTORY_METAL_POST_PROBE_DIR")
+    parser.add_argument("captures", type=Path, help="MIX_METAL_POST_PROBE_DIR")
     args = parser.parse_args()
 
     pair = re.compile(r"metal completed color patch pair frame=(\d+) sequence=(\d+)")

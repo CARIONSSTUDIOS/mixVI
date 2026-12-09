@@ -80,7 +80,7 @@ What one node test costs, from the instruction census of the shader round
 (`gpucost/report5.md`, ray-tracing class, 8 containers, one occurrence each):
 
 - one `image_bvh64_intersect_ray` expands to **628.8 DXIL instructions**
-  (818.4 before `VICTORY_SHADER_CLEAN`).
+  (818.4 before `MIX_SHADER_CLEAN`).
 - It is one ray against one node. The title's own loop calls it once per node
   it visits, so per-visited-node is the unit of the walk's cost.
 - Of those instructions, from the code: the four-box slab test including the
@@ -120,9 +120,9 @@ the cost collapses, not like a fixed extra cost.
 
 ### 1. Compute only the path a node's type asks for, and take the NaN chain out of the slab test
 
-- Where: `crates/victory-shader/src/emit/lower/bvh.rs:244-245` (guard the box
+- Where: `crates/mix_shader/src/emit/lower/bvh.rs:244-245` (guard the box
   and triangle tests, one per node type); `:413-494` (the slab test's per-axis
-  NaN/plane selects); `crates/victory-shader/src/emit/bitcode/opt.rs` (loop
+  NaN/plane selects); `crates/mix_shader/src/emit/bitcode/opt.rs` (loop
   invariant hoisting and immutable-handle CSE, which the fork also needed).
 - Why: it is the only lever on the unit of cost the walk actually pays — 629
   instructions a node.
@@ -140,9 +140,9 @@ the cost collapses, not like a fixed extra cost.
 
 ### 2. Measure and then decide about the 64-bit image atomic lock loop
 
-- Where: `crates/victory-gpu/src/shader_cache.rs:123` (`atomic_locks`, on
+- Where: `crates/mix_gpu/src/shader_cache.rs:123` (`atomic_locks`, on
   whenever we run under Wine — and both runs print
-  `VICTORY_ATOMIC_LOCK_WRITERS: ... stay out of the lock loop of 64-bit image
+  `MIX_ATOMIC_LOCK_WRITERS: ... stay out of the lock loop of 64-bit image
   atomics helpers=true keys=true`), `emit` "Atomic locks".
 - Why: the code's own note records what this loop costs: a world frame 7.9 →
   2.5 s on an M2 Max, 5.29 → 0.71 s on an M4 Pro, 2.9 → 0.88 s on an M4, with
@@ -152,7 +152,7 @@ the cost collapses, not like a fixed extra cost.
   thread" — the 12 lines that appear in the frame the cost starts.
 - Saving: unknown, possibly the whole 2.3 s in that state, possibly nothing.
 - Risk: the locks exist because the atomics were silently dropped somewhere.
-  Turning them off is an experiment (`VICTORY_ATOMIC_LOCKS=0`), not a fix: it
+  Turning them off is an experiment (`MIX_ATOMIC_LOCKS=0`), not a fix: it
   must be judged on the picture.
 - This is one run, and it is the cheapest thing in this document.
 
@@ -203,16 +203,16 @@ the cost collapses, not like a fixed extra cost.
 
 One open-world run, the bench profile, plus:
 
-- `VICTORY_GPU_PASS_STATS=1` and `VICTORY_METAL_PROFILE_LABELS=1` — per-program
+- `MIX_GPU_PASS_STATS=1` and `MIX_METAL_PROFILE_LABELS=1` — per-program
   and per-encoder GPU time (this is what `n-ow` already did successfully).
-- `VICTORY_ATOMIC_LOCKS=0` in a second run of the same save and the same input
+- `MIX_ATOMIC_LOCKS=0` in a second run of the same save and the same input
   script, to answer fix 2.
 
 Checks, in this order:
 
 1. `metal frame summary ... gpu_ms=... gpu_longest_ms=...` — is the longest
    single command buffer back under 10 ms, or is it 1.3 s again?
-2. `VICTORY_GPU_PASS_STATS: program rank=1 program=CS_RaytracingResolve ...
+2. `MIX_GPU_PASS_STATS: program rank=1 program=CS_RaytracingResolve ...
    gpu_ms=... calls=...` — in the bad state this is the line that names it. In
    `n-ow` it reads 6.0-8.4 ms over 713-923 calls; a few hundred ms over ~900
    calls means the walk itself; a few hundred ms over ~9,000 calls means the
@@ -233,7 +233,7 @@ saving has to be argued in.
   a program whose node type is a triangle; for the slab test, the existing
   edge cases (ray in a plane, NaN extent, zero-area triangle) must keep their
   answers.
-- `cargo test -p victory-shader --lib`, the Windows-target clippy for that
+- `cargo test -p mix_shader --lib`, the Windows-target clippy for that
   crate, `cargo xtask policy`.
 - A switch that is on by default plus one that turns it off, and the two runs
   that compare them.

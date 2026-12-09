@@ -23,10 +23,10 @@
 #
 # Rules this script exists to enforce:
 #   * one game process at a time, through `/usr/bin/lockf` on
-#     ~/Library/Caches/victory-macos/game.lock (a queued run waits, it never fails);
+#     ~/Library/Caches/mix-macos/game.lock (a queued run waits, it never fails);
 #   * the switches are scrubbed to a known set, so a stray export cannot make one
 #     arm differ in more than the switch it means to compare;
-#   * the header (commit, dirty flag, every live VICTORY_*, chip, macOS, cache
+#   * the header (commit, dirty flag, every live MIX_*, chip, macOS, cache
 #     state) is written into the run's log, so a log found later explains itself;
 #   * swap and memory pressure are sampled every 10 s;
 #   * the row goes to ~/mixVI-reports/results.tsv, and the log and screenshots to
@@ -37,7 +37,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
 runs_root="${MIXVI_RUNS:-$HOME/mixVI-runs}"
 reports="${MIXVI_REPORTS:-$HOME/mixVI-reports}"
-lock="${VICTORY_GAME_LOCK:-$HOME/Library/Caches/victory-macos/game.lock}"
+lock="${MIX_GAME_LOCK:-$HOME/Library/Caches/mix-macos/game.lock}"
 
 seconds=600
 window="60:590"
@@ -83,13 +83,13 @@ done
 [ -f "$exe" ] && [ -r "$exe" ] || { echo "run.sh: not a readable file: $exe" >&2; exit 2; }
 
 # A run is only comparable with a known environment: keep what a Mac needs, drop
-# every inherited VICTORY_*, then set this bench's own profile.
-# `VICTORY_INPUT_SCRIPT` is kept because a route is an input to the run, not a
+# every inherited MIX_*, then set this bench's own profile.
+# `MIX_INPUT_SCRIPT` is kept because a route is an input to the run, not a
 # performance switch: `--set` would work too, but a route already exported before
 # the run means what it says.
 kept() {
     case "$1" in
-        VICTORY_GAME_DIR|VICTORY_CONFIG|VICTORY_METAL_CACHE|VICTORY_CACHE_DIR|VICTORY_METAL_BRIDGE_DIR|VICTORY_MSC_LIB|VICTORY_INPUT_SCRIPT|WINEPREFIX|WINE) return 0 ;;
+        MIX_GAME_DIR|MIX_CONFIG|MIX_METAL_CACHE|MIX_CACHE_DIR|MIX_METAL_BRIDGE_DIR|MIX_MSC_LIB|MIX_INPUT_SCRIPT|WINEPREFIX|WINE) return 0 ;;
     esac
     for wanted in ${keeps[@]+"${keeps[@]}"}; do
         [ "$1" = "$wanted" ] && return 0
@@ -101,22 +101,22 @@ for name in $(compgen -e); do
     kept "$name" && kept_list[${#kept_list[@]}]="$name=${!name}"
 done
 for name in $(compgen -e); do
-    case "$name" in VICTORY_*) unset "$name" ;; esac
+    case "$name" in MIX_*) unset "$name" ;; esac
 done
 for entry in ${kept_list[@]+"${kept_list[@]}"}; do export "$entry"; done
 
 # The measured profile, the same in every arm unless --set says otherwise.
-# VICTORY_PREWARM=0 is deliberate: the prepared caches are on disk and shared, and
+# MIX_PREWARM=0 is deliberate: the prepared caches are on disk and shared, and
 # the prewarm's completeness gate belongs before a session, not inside a timed run.
-export VICTORY_MIXVI_PROFILE=1
-export VICTORY_GPU=metal
-export VICTORY_HEADLESS=1
-export VICTORY_METAL_STATS=1
-export VICTORY_METAL_PIPELINE_MISS_LOG=1
-export VICTORY_PREWARM=0
+export MIX_MIXVI_PROFILE=1
+export MIX_GPU=metal
+export MIX_HEADLESS=1
+export MIX_METAL_STATS=1
+export MIX_METAL_PIPELINE_MISS_LOG=1
+export MIX_PREWARM=0
 # Unattended runs make no sound; the title still mixes its audio, so CPU load is
-# unchanged (crates/victory-hle/src/modules/audio/mute.rs). --set VICTORY_MUTE=0 plays it.
-export VICTORY_MUTE=1
+# unchanged (crates/mix_hle/src/modules/audio/mute.rs). --set MIX_MUTE=0 plays it.
+export MIX_MUTE=1
 for assignment in ${sets[@]+"${sets[@]}"}; do
     case "$assignment" in
         *=*) export "$assignment" ;;
@@ -130,7 +130,7 @@ mkdir -p "$out" || exit 1
 shots_dir="$out/shots"
 if [ "$shot_every" != 0 ] || [ -n "$shot_game" ]; then
     mkdir -p "$shots_dir"
-    export VICTORY_SHOTS="$shots_dir"
+    export MIX_SHOTS="$shots_dir"
 fi
 if [ "$shot_every" != 0 ]; then
     times=""
@@ -139,13 +139,13 @@ if [ "$shot_every" != 0 ]; then
         times="${times:+$times,}$at"
         at=$((at + shot_every))
     done
-    export VICTORY_SHOT_TIMES="$times"
+    export MIX_SHOT_TIMES="$times"
 fi
 # The game clock's list goes through as it was given: it is the route's own
 # clock, not a wall clock the bound could turn into a list.
-[ -z "$shot_game" ] || export VICTORY_SHOT_GAME="$shot_game"
+[ -z "$shot_game" ] || export MIX_SHOT_GAME="$shot_game"
 
-switches="$(env | grep '^VICTORY_' | sort)"
+switches="$(env | grep '^MIX_' | sort)"
 switches_hash="$(printf '%s\n' "$switches" | shasum -a 256 | cut -c1-16)"
 commit="$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo -)"
 dirty="$(git -C "$repo" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
@@ -154,16 +154,16 @@ memory_gb="$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 ))"
 macos="$(sw_vers -productVersion 2>/dev/null || echo -) ($(sw_vers -buildVersion 2>/dev/null || echo -))"
 wine="${WINE:-}"
 if [ -z "$wine" ]; then
-    for candidate in "$repo/target/wine-cx/bin/wine" "$HOME/Library/Caches/victory-macos/target/wine-cx/bin/wine"; do
+    for candidate in "$repo/target/wine-cx/bin/wine" "$HOME/Library/Caches/mix-macos/target/wine-cx/bin/wine"; do
         [ -x "$candidate" ] && { wine="$candidate"; break; }
     done
 fi
 [ -n "$wine" ] || wine=-
 wine_version="$([ "$wine" = - ] && echo - || "$wine" --version 2>/dev/null || echo -)"
 gptk="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
-    "$HOME/Library/Caches/victory-macos/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/Info.plist" \
+    "$HOME/Library/Caches/mix-macos/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/Info.plist" \
     2>/dev/null || echo -)"
-metal_cache="${VICTORY_METAL_CACHE:-$HOME/Library/Caches/mixVI/Radicle}"
+metal_cache="${MIX_METAL_CACHE:-$HOME/Library/Caches/mixVI/Radicle}"
 cache_state() {
     [ -d "$1" ] || { echo "-"; return; }
     printf '%s MiB in %s files, newest %s' \
@@ -174,12 +174,12 @@ cache_state() {
 receipts="$(find "$metal_cache/prewarm" -name '*.ready' 2>/dev/null | wc -l | tr -d ' ')"
 # The native bridge is half of what a Metal run measures, and it is a build
 # product: name it and hash it, so a row says which one it ran.
-bridge="${VICTORY_METAL_BRIDGE_DIR:-$repo/target/metal}/x86_64-unix/victory_metal.so"
+bridge="${MIX_METAL_BRIDGE_DIR:-$repo/target/metal}/x86_64-unix/mix_metal.so"
 bridge_state="$bridge"
 [ -f "$bridge" ] && bridge_state="$bridge ($(shasum -a 256 "$bridge" | cut -c1-16), $(stat -f '%Sm' -t '%Y-%m-%dT%H:%M' "$bridge"))"
 # The route a run plays, with its hash: the same path can hold a different route.
-input_script="${VICTORY_INPUT_SCRIPT:--}"
-[ -f "${VICTORY_INPUT_SCRIPT:-}" ] && input_script="$VICTORY_INPUT_SCRIPT ($(shasum -a 256 "$VICTORY_INPUT_SCRIPT" | cut -c1-16))"
+input_script="${MIX_INPUT_SCRIPT:--}"
+[ -f "${MIX_INPUT_SCRIPT:-}" ] && input_script="$MIX_INPUT_SCRIPT ($(shasum -a 256 "$MIX_INPUT_SCRIPT" | cut -c1-16))"
 # The lock is taken outside the bound, so a queued run waits for the game lock
 # without spending the bound it was given: `--seconds` counts the run, never the
 # queue. It also means the lock is held for exactly the game's life.
@@ -201,7 +201,7 @@ invocation=(/usr/bin/lockf -k "$lock" python3 "$here/bounded.py" --seconds "$sec
     echo "metal_cache      $metal_cache"
     echo "metal_bridge     $bridge_state"
     echo "metal_cache_state $([ -d "$metal_cache" ] && cache_state "$metal_cache" || echo -)"
-    echo "shader_cache_state $([ -d "$HOME/Library/Caches/victory-macos/cache" ] && cache_state "$HOME/Library/Caches/victory-macos/cache" || echo -)"
+    echo "shader_cache_state $([ -d "$HOME/Library/Caches/mix-macos/cache" ] && cache_state "$HOME/Library/Caches/mix-macos/cache" || echo -)"
     echo "prewarm_receipts $receipts"
     echo "input_script     $input_script"
     echo "lock             $lock"

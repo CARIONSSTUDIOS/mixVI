@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds VIctory for Windows (gnullvm) on macOS and runs its tests under Wine.
+# Builds Mix for Windows (gnullvm) on macOS and runs its tests under Wine.
 # Usage: tools/macos/test-wine.sh [cargo test arguments]
 # WINE names the wine binary. Cargo splits the runner on spaces, so the
 # runner is a wrapper script in a temporary folder without spaces.
@@ -8,7 +8,7 @@ cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 # Homebrew's rustup is keg-only, so another cargo, such as Homebrew's rust,
 # can come first on PATH. That one has no gnullvm standard library, and the
-# first build below fails. victory.sh puts rustup first in the same way.
+# first build below fails. mix.sh puts rustup first in the same way.
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 # Unset, WINE is this checkout's own Wine (setup.sh builds it into
 # target/wine-cx), else the one behind the space-free link in the cache
@@ -16,7 +16,7 @@ export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 # checkout), else a wine on PATH. The link names whichever checkout ran
 # setup last, a fleet task's too, so this checkout's own comes first.
 if [ -z "${WINE:-}" ]; then
-    for wine in "$ROOT/target/wine-cx/bin/wine" "$HOME/Library/Caches/victory-macos/target/wine-cx/bin/wine"; do
+    for wine in "$ROOT/target/wine-cx/bin/wine" "$HOME/Library/Caches/mix-macos/target/wine-cx/bin/wine"; do
         [ -x "$wine" ] && { WINE="$wine"; break; }
     done
 fi
@@ -26,7 +26,7 @@ TARGET=x86_64-pc-windows-gnullvm
 mkdir -p target/macos
 # A wrapper rather than a symlink: some Wine builds find their loader next
 # to the path they were started from.
-RUNNER_DIR="$(mktemp -d /tmp/victory-wine.XXXXXX)"
+RUNNER_DIR="$(mktemp -d /tmp/mix-wine.XXXXXX)"
 LINK="$RUNNER_DIR/wine"
 trap 'rm -f "$LINK" && rmdir "$RUNNER_DIR" || true' EXIT
 printf '#!/bin/sh\nexec "%s" "$@"\n' "$WINE" > "$LINK"
@@ -39,27 +39,27 @@ export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d${WINEDLLOVERRIDES:+;$WINE
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUNNER="$LINK"
 cargo build --quiet --manifest-path tests/fixtures/hle-probe/Cargo.toml \
     --target-dir target/fixtures --target "$TARGET"
-VICTORY_HLE_PROBE="Z:$(printf '%s' "$ROOT" | tr / '\\')\\target\\fixtures\\$TARGET\\debug\\hle_probe.dll"
-export VICTORY_HLE_PROBE
-# Tests must not inherit the game launchers' defaults: VICTORY_NULL_PAGE=1
-# (a launcher default since 28 Nov) and VICTORY_POINTER_PAGES change what the
+MIX_HLE_PROBE="Z:$(printf '%s' "$ROOT" | tr / '\\')\\target\\fixtures\\$TARGET\\debug\\hle_probe.dll"
+export MIX_HLE_PROBE
+# Tests must not inherit the game launchers' defaults: MIX_NULL_PAGE=1
+# (a launcher default since 28 Nov) and MIX_POINTER_PAGES change what the
 # memory tests expect, and memory::tests fail under them.
-unset VICTORY_NULL_PAGE VICTORY_POINTER_PAGES
+unset MIX_NULL_PAGE MIX_POINTER_PAGES
 # With the bridge on the paths the tests can convert DXIL to Metal IR, which is
 # what the shader tests need: give them the converter the game's launcher gives
 # itself (play-main-mac.sh). Without it every one of those tests fails in
 # `compute_pipeline` instead of running. It is only looked for when the bridge
 # is there: with no bridge the tests still print SKIPPED and pass.
 have_bridge=0
-if [ -n "${VICTORY_METAL_DLL:-}" ]; then
-    [ -f "$VICTORY_METAL_DLL" ] && have_bridge=1
-    [ -f "$(printf '%s' "$VICTORY_METAL_DLL" | sed 's/^[A-Za-z]:[\\/]//; s,\\,/,g')" ] && have_bridge=1
+if [ -n "${MIX_METAL_DLL:-}" ]; then
+    [ -f "$MIX_METAL_DLL" ] && have_bridge=1
+    [ -f "$(printf '%s' "$MIX_METAL_DLL" | sed 's/^[A-Za-z]:[\\/]//; s,\\,/,g')" ] && have_bridge=1
 fi
-if [ "$have_bridge" = 1 ] && [ -z "${VICTORY_MSC_LIB:-}" ]; then
-    for wine_root in "$ROOT/target/wine-cx" "$HOME/Library/Caches/victory-macos/target/wine-cx"; do
+if [ "$have_bridge" = 1 ] && [ -z "${MIX_MSC_LIB:-}" ]; then
+    for wine_root in "$ROOT/target/wine-cx" "$HOME/Library/Caches/mix-macos/target/wine-cx"; do
         converter="$wine_root/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
         if [ -f "$converter" ]; then
-            export VICTORY_MSC_LIB="$converter"
+            export MIX_MSC_LIB="$converter"
             break
         fi
     done

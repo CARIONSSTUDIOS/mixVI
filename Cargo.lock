@@ -695,7 +695,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
-name = "victory"
+name = "mix"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -703,18 +703,18 @@ dependencies = [
  "clap",
  "memchr",
  "tracing",
- "victory-core",
- "victory-game",
- "victory-gpu",
- "victory-hle",
- "victory-loader",
- "victory-pe",
- "victory-shader",
+ "mix_core",
+ "mix_game",
+ "mix_gpu",
+ "mix_hle",
+ "mix_loader",
+ "mix_pe",
+ "mix_shader",
  "walkdir",
 ]
 
 [[package]]
-name = "victory-core"
+name = "mix_core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -728,24 +728,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "victory-formats"
+name = "mix_formats"
 version = "0.1.0"
 
 [[package]]
-name = "victory-game"
+name = "mix_game"
 version = "0.1.0"
 dependencies = [
  "memchr",
  "miniz_oxide",
  "tracing",
- "victory-core",
- "victory-formats",
- "victory-loader",
+ "mix_core",
+ "mix_formats",
+ "mix_loader",
  "windows-sys",
 ]
 
 [[package]]
-name = "victory-gpu"
+name = "mix_gpu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -755,35 +755,35 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
- "victory-core",
- "victory-formats",
- "victory-gpu",
- "victory-pipeline",
- "victory-shader",
+ "mix_core",
+ "mix_formats",
+ "mix_gpu",
+ "mix_pipeline",
+ "mix_shader",
  "windows",
  "windows-sys",
 ]
 
 [[package]]
-name = "victory-hle"
+name = "mix_hle"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide",
  "opus-pure",
  "tempfile",
  "tracing",
- "victory-core",
- "victory-formats",
- "victory-gpu",
- "victory-loader",
- "victory-pe",
+ "mix_core",
+ "mix_formats",
+ "mix_gpu",
+ "mix_loader",
+ "mix_pe",
  "windows",
  "windows-core",
  "windows-sys",
 ]
 
 [[package]]
-name = "victory-loader"
+name = "mix_loader"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -791,13 +791,13 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
- "victory-core",
- "victory-pe",
+ "mix_core",
+ "mix_pe",
  "windows-sys",
 ]
 
 [[package]]
-name = "victory-pe"
+name = "mix_pe"
 version = "0.1.0"
 dependencies = [
  "object",
@@ -805,18 +805,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "victory-pipeline"
+name = "mix_pipeline"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
  "tempfile",
  "tracing",
- "victory-core",
+ "mix_core",
 ]
 
 [[package]]
-name = "victory-shader"
+name = "mix_shader"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide",

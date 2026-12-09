@@ -107,7 +107,7 @@ def main():
     parser.add_argument('--base', type=Path, required=True, help='Existing cache directory with index.txt and pages.dat')
     parser.add_argument('--archive', type=Path, required=True, help='Original archive file named by the cache index')
     parser.add_argument('--output-parent', type=Path, required=True, help='Directory on the internal SSD outside the repository')
-    parser.add_argument('logs', type=Path, nargs='+', help='Logs collected with VICTORY_DSTORAGE_TRACE_READ_MS enabled')
+    parser.add_argument('logs', type=Path, nargs='+', help='Logs collected with MIX_DSTORAGE_TRACE_READ_MS enabled')
     args = parser.parse_args(sys.argv[2:])
     try:
         output_parent = args.output_parent.resolve(strict=True)

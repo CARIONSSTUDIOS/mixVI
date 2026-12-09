@@ -11,7 +11,7 @@ if [ "$(sw_vers -productVersion | cut -d. -f1)" -lt 26 ]; then
     printf 'This probe requires macOS 26 or later.\n' >&2
     exit 2
 fi
-scratch="$(mktemp -d "${TMPDIR:-/tmp}/victory-metal-sparse.XXXXXX")"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/mix-metal-sparse.XXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 cat > "$scratch/probe.m" <<'OBJC'
 #import <Foundation/Foundation.h>

@@ -8,8 +8,8 @@ functions its streamed-texture layer replaces (crates/larp-game/src/mips.rs,
 `MIPS`). Those instructions are the title's own bytes, so the table is never part
 of this repository: write it outside the checkout (for example
 ~/Library/Caches/mixVI/larp/mips-table.rs) and build with
-VICTORY_LARP_MIPS_TABLE naming it (crates/victory-game/build.rs). Without it the
-table is empty and VICTORY_LARP_MIPS reports that it is not usable.
+MIX_LARP_MIPS_TABLE naming it (crates/mix_game/build.rs). Without it the
+table is empty and MIX_LARP_MIPS reports that it is not usable.
 """
 import sys
 from pathlib import Path

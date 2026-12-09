@@ -8,7 +8,7 @@ Metal's own trace data is the only reliable source of GPU time on this Mac
 samples at encoder boundaries). `metal-gpu-intervals` holds one row per GPU
 execution interval with its duration and encoder id; the encoders table holds
 the same ids with the labels `metal-bridge.sh` sets under
-`VICTORY_METAL_PROFILE_LABELS=1` (`c<handle>` for a compute encoder, `r<handle>`
+`MIX_METAL_PROFILE_LABELS=1` (`c<handle>` for a compute encoder, `r<handle>`
 for a render one, `blit`, `present`, `metalfx`). Joining the two attributes GPU
 time to the label, and the Rust side's `metal pipeline identity` lines turn a
 handle into shader hashes.

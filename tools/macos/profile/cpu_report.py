@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Turns a `sample <pid> <seconds>` report into per-function and per-thread time.
 
-    cpu_report.py <sample.txt> [--module victory.exe] [--json out.json]
+    cpu_report.py <sample.txt> [--module mix.exe] [--json out.json]
 
 The call graph `sample` prints is a tree of stacks with a sample count per node,
 so a node's own time is its count minus its children's. Each node is placed in
@@ -123,7 +123,7 @@ def own_samples(frame):
     return max(frame["count"] - frame["children"], 0)
 
 
-def attribute(report, module="victory.exe"):
+def attribute(report, module="mix.exe"):
     """Splits own samples into (module RVA, name) and everything else."""
     start, end = module_of(report["images"], module)
     own, waiting = {}, {}
@@ -169,7 +169,7 @@ def _symbol(name):
     return name.strip() or "???"
 
 
-def top(report, module="victory.exe", count=20):
+def top(report, module="mix.exe", count=20):
     own, waiting, base = attribute(report, module)
     total = sum(thread["total"] for thread in report["threads"]) or 1
     rows = sorted(own.items(), key=lambda kv: -kv[1])[:count]
@@ -275,7 +275,7 @@ def main(argv):
     if len(argv) < 2:
         sys.exit(__doc__)
     text = open(argv[1], errors="replace").read()
-    module = "victory.exe"
+    module = "mix.exe"
     out = None
     rest = argv[2:]
     for index, arg in enumerate(rest):

@@ -8,7 +8,7 @@ is in it, and nothing here was run against the game.
 
 In: the mouse as a look device and two mouse buttons as pad inputs; a PC key
 layout over the stand-in pad; mouse capture and release; an `[input]` section of
-`victory.toml` for the layout and sensitivity.
+`mix.toml` for the layout and sensitivity.
 
 Out: anything that needs the title's own PC input support, or a pointer drawn by
 the title. See "Out of scope".
@@ -16,7 +16,7 @@ the title. See "Out of scope".
 ## What the code shows today
 
 - The title reads input only through our `gameinput.dll`
-  (`crates/victory-hle/src/modules/gameinput.rs`, one export). Pads come from
+  (`crates/mix_hle/src/modules/gameinput.rs`, one export). Pads come from
   XInput slots 0-3. While no pad is connected the keyboard drives one stand-in
   pad (`FALLBACK_BUTTONS`, `fallback`), and the keyboard is also handed out as
   a device of its own.
@@ -33,9 +33,9 @@ the title. See "Out of scope".
 - Would the title use a keyboard or mouse device of its own if we offered one?
   The code cannot say: our keyboard device is created and given key readings,
   but nothing shows the title acting on them, while what gets the title past its
-  screens is the pad reading (`VICTORY_KEYS` presses drive the pad). The mouse
+  screens is the pad reading (`MIX_KEYS` presses drive the pad). The mouse
   reading would return nothing today even if the title asked. One log line
-  settles it (`VICTORY_INPUT_KINDS`, below).
+  settles it (`MIX_INPUT_KINDS`, below).
 - Open question while reading: `KEYBOARD_KIND` is 0x10. In GameInput's published
   enum the keyboard is 0x04 and 0x10 is touch; the pad kind 0x40000 matches it.
   If 0x10 is wrong, no title can see our keyboard device, which would explain
@@ -49,22 +49,22 @@ which a console build does not have to have.
 
 ## Files
 
-- `crates/victory-hle/src/modules/gameinput_keys.rs` (new): the layout table, its
+- `crates/mix_hle/src/modules/gameinput_keys.rs` (new): the layout table, its
   parse, and the keys plus mouse buttons to pad-input fold. Pure, tests beside
   it. A child of `gameinput`, like `gameinput_menu.rs` and `gameinput_script.rs`,
   so the upstream shape of `gameinput.rs` survives.
-- `crates/victory-hle/src/modules/gameinput_mouse.rs` (new): the motion to stick
+- `crates/mix_hle/src/modules/gameinput_mouse.rs` (new): the motion to stick
   maths, pure; and, under `cfg(windows)`, capture, raw input and cursor calls.
-- `crates/victory-hle/src/modules/gameinput.rs`: `Source` gains `mouse`,
+- `crates/mix_hle/src/modules/gameinput.rs`: `Source` gains `mouse`,
   `fallback` becomes the layout's fold, the accumulator resets on hand-out, and
-  the `VICTORY_INPUT_KINDS` line.
-- `crates/victory-hle/Cargo.toml`: feature `Win32_UI_Input` for
+  the `MIX_INPUT_KINDS` line.
+- `crates/mix_hle/Cargo.toml`: feature `Win32_UI_Input` for
   `RegisterRawInputDevices` and `GetRawInputData` (the rest is already in use
   under `Win32_UI_WindowsAndMessaging`).
-- `crates/victory-hle/src/modules/lifecycle.rs`: the stand-in's procedure answers
+- `crates/mix_hle/src/modules/lifecycle.rs`: the stand-in's procedure answers
   `WM_INPUT` and `WM_SETCURSOR` and passes them to `gameinput`.
-- `crates/victory-core/src/config.rs`, `apps/victory/src/run.rs`,
-  `victory.example.toml`: the `[input]` section and the setter that hands it to
+- `crates/mix_core/src/config.rs`, `apps/mix/src/run.rs`,
+  `mix.example.toml`: the `[input]` section and the setter that hands it to
   the runtime.
 - `docs/macos.md`: the Controls table gains the mouse and the new keys, the
   switch table gains the new row.
@@ -241,8 +241,8 @@ mouse_deadzone = 0.15
 # [input.keys]
 ```
 
-- Parsed in `victory-core` (its `deny_unknown_fields` extended), handed to the
-  runtime from `run.rs`. `VICTORY_MOUSE_SENSITIVITY` overrides the file for
+- Parsed in `mix_core` (its `deny_unknown_fields` extended), handed to the
+  runtime from `run.rs`. `MIX_MOUSE_SENSITIVITY` overrides the file for
   tuning; the layout has no env var, so it cannot be mistyped at a console.
 - On by default (`layout = 'pc'`), accepted 2026-12-07: today's keys are I J K L
   and no mouse, which nobody plays with. `'console'` brings them back.
@@ -265,14 +265,14 @@ Host tests, `cargo test --workspace` on the Mac, no game and no Wine:
   the radial clamp; no motion gives 0; the `dy` sign; the accumulator survives
   picks and clears on hand-out; the cursor mode drops a 400 px jump;
 - focus off: no motion, no buttons, pending motion dropped;
-- `[input]`: defaults hold, an unknown key still fails, `VICTORY_MOUSE_SENSITIVITY`
+- `[input]`: defaults hold, an unknown key still fails, `MIX_MOUSE_SENSITIVITY`
   overrides the file.
 
 Manual checks, in game, normal launch, no pad connected (the user does these;
 this plan ran nothing):
 
 1. the camera turns with the mouse; 10 s of a still mouse leaves it still, and
-   the `VICTORY_INPUT_WATCH=1` line shows the right stick back at 0.00;
+   the `MIX_INPUT_WATCH=1` line shows the right stick back at 0.00;
 2. right button aims, left fires, R reloads; walking, sprint held, Space jumps;
 3. Esc opens the pause menu with the pointer free; arrows and Enter move it; a
    click in the window recaptures without firing;
@@ -305,10 +305,10 @@ this plan ran nothing):
   that cap is reached by a modest sweep, so sensitivity tuned at 30 fps turns
   less at 5 fps. The accumulator keeps motion, not rate.
 - Aim assist acts on mouse aim, because the title sees a stick.
-- A tap the title samples once a frame can still be missed; `VICTORY_INPUT_LATCH`
+- A tap the title samples once a frame can still be missed; `MIX_INPUT_LATCH`
   already handles that and stays as it is.
 - Mouse buttons read with `GetAsyncKeyState` have the same Wine focus problem
-  `VICTORY_INPUT_REFOCUS` fixes for keys: a button let go in another app can stay
+  `MIX_INPUT_REFOCUS` fixes for keys: a button let go in another app can stay
   down. The same filter has to cover the buttons.
 
 ## What changes, why, what could go wrong

@@ -21,7 +21,7 @@ pad picture, per-icon art beyond a cap and a label, live re-labelling in branch 
 
 Port, not research, all on the loading thread:
 
-1. **Install** at `apps/victory/src/run.rs`, beside the larp hooks and before any title
+1. **Install** at `apps/mix/src/run.rs`, beside the larp hooks and before any title
    thread: check the build's BLAKE3, read the pointer at `+0x62f3388`, require it lands
    in `.text`, write ours. Anything else refuses and the pad pictures stay.
 2. **Recognise.** Our function calls the title's, reads the request record
@@ -35,7 +35,7 @@ Port, not research, all on the loading thread:
    changes its icons on screen with this much.
 4. **Hand back.** A kind 3 request (another movie loads the icon movie by name) is
    answered with our address text through the title's own string assign
-   (`+0xebba60`), tagged `victory:<name>` — with the store's tag the fork measured a
+   (`+0xebba60`), tagged `mix:<name>` — with the store's tag the fork measured a
    black screen. Our movies are never freed (≤8, 28 KB each).
 5. **If the probe shows kind 0 and no kind 3**, the store's address is used directly:
    then overwrite the store's buffer instead (same address), only when ours is not
@@ -45,22 +45,22 @@ Port, not research, all on the loading thread:
 
 | Piece | Lines | Port or fresh |
 |---|---|---|
-| `victory-formats/src/gfx.rs`: tag stream, sprites, class names, `shape()`, `replace_shapes` | ~950 (≈350 tests) | port whole, GPL header as `detour.rs` |
-| `victory-game/src/prompts/hook.rs`: pointer, keep, redraw, serve | ~350 | front half from the probe's reader (`prompts_probe.rs`); keep/serve fresh |
-| `victory-game/src/prompts.rs`: icon table, cap and label geometry, `key_caps` | ~750 (≈400 tests) | port; the PlayStation half (~1440) not needed |
-| `victory-game/src/prompts/font.rs`: glyph outlines | ~180 | port, one face |
-| `victory-core/src/input.rs`: layer tables, `labels()`, `device()`, `layer()` | ~250 (≈120 tests) | tables and state moved from `gameinput_keys.rs`/`gameinput.rs`; labels fresh |
-| `victory-game/src/lib.rs`, `run.rs`, `docs/macos.md`, `victory.example.toml` | ~40 | offsets per build, install line, switch |
+| `mix_formats/src/gfx.rs`: tag stream, sprites, class names, `shape()`, `replace_shapes` | ~950 (≈350 tests) | port whole, GPL header as `detour.rs` |
+| `mix_game/src/prompts/hook.rs`: pointer, keep, redraw, serve | ~350 | front half from the probe's reader (`prompts_probe.rs`); keep/serve fresh |
+| `mix_game/src/prompts.rs`: icon table, cap and label geometry, `key_caps` | ~750 (≈400 tests) | port; the PlayStation half (~1440) not needed |
+| `mix_game/src/prompts/font.rs`: glyph outlines | ~180 | port, one face |
+| `mix_core/src/input.rs`: layer tables, `labels()`, `device()`, `layer()` | ~250 (≈120 tests) | tables and state moved from `gameinput_keys.rs`/`gameinput.rs`; labels fresh |
+| `mix_game/src/lib.rs`, `run.rs`, `docs/macos.md`, `mix.example.toml` | ~40 | offsets per build, install line, switch |
 
 ≈2500 lines with tests, most of it a port.
 
 **Seams.** The pointer is the only place the title asks for a movie's address, and the
 answer string is all we change about a request, so no store, loader or render code is
 touched. `replace_shapes` works on the movie's own tag stream, so no material or draw
-path is involved. `victory-core`'s tables are one source of truth for the fold and the
+path is involved. `mix_core`'s tables are one source of truth for the fold and the
 labels; `gameinput` writes `device`/`layer` where `LAST_DEVICE` and `show_layer` already
-are (an atomic each), so the hook reads them without a lock and without `victory-game`
-depending on `victory-hle`.
+are (an atomic each), so the hook reads them without a lock and without `mix_game`
+depending on `mix_hle`.
 
 ## 2. How we draw a key picture
 
@@ -112,7 +112,7 @@ anyone who prefers one picture.
 
 ## 4. Tests, and what proves what
 
-Host only (`cargo test -p victory-formats -p victory-game -p victory-core`), no game, no
+Host only (`cargo test -p mix_formats -p mix_game -p mix_core`), no game, no
 Wine:
 
 - **Well-formed:** the redrawn bytes re-parse as a movie, the tag stream reaches its end
@@ -159,7 +159,7 @@ changes and none of the title's files is needed.
 What could go wrong: the title may cache the movie in a way only the probe shows (then
 labels stop following the device), Wine's outlines may look poor, and a wrong picture is
 a black screen or a wrong letter rather than a failed test — so the first real check is
-a before/after pair of the store's hold-to-aim prompt, with `VICTORY_KEY_PROMPTS=0` as
+a before/after pair of the store's hold-to-aim prompt, with `MIX_KEY_PROMPTS=0` as
 the way back.
 
 ## Decision (2026-12-07)

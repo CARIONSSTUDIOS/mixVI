@@ -1849,10 +1849,12 @@ impl MetalHeap {
         // texture's memory: it keeps its stand-in under its own key (nothing
         // re-mirrors it) and waits there for that memory, to be woken when it
         // arrives (`VICTORY_METAL_STANDIN_FIX`, [`Self::wake_stand_ins`]).
-        if meta.retry_resource != 0
-            && !self.retry.lock().unwrap_or_else(|e| e.into_inner()).note(index, meta.retry_resource)
-        {
-            note_retry_dropped();
+        if meta.retry_resource != 0 {
+            match self.retry.lock().unwrap_or_else(|e| e.into_inner()).note(index, meta.retry_resource) {
+                crate::standin_retry::Noted::Queued => note_retry_queued(),
+                crate::standin_retry::Noted::Dropped => note_retry_dropped(),
+                crate::standin_retry::Noted::Held | crate::standin_retry::Noted::Given => {}
+            }
         }
         (drop_item, wrap_noted)
     }
@@ -1875,6 +1877,9 @@ impl MetalHeap {
         // cache: waking these now would only be refused, and they would leave
         // the queue marked as repaired (`VICTORY_METAL_TEXTURE_CACHE_MB`).
         if crate::metal::texture::waiting_after_refusal() || !crate::metal::texture::speculative_room() {
+            // Counted, so a window that woke nothing says whether it was held
+            // back here every frame or had no slot to ask for.
+            RETRIES_REFUSED.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let woken = {
@@ -1910,8 +1915,10 @@ impl MetalHeap {
             // held, or it would be dropped for good.
             let mut retry = self.retry.lock().unwrap_or_else(|e| e.into_inner());
             for &(index, resource) in &unmapped {
-                if !retry.note(index, resource) {
-                    note_retry_dropped();
+                match retry.note(index, resource) {
+                    crate::standin_retry::Noted::Queued => note_retry_queued(),
+                    crate::standin_retry::Noted::Dropped => note_retry_dropped(),
+                    crate::standin_retry::Noted::Held | crate::standin_retry::Noted::Given => {}
                 }
             }
         }
@@ -2638,6 +2645,17 @@ static RETRIES_LANDED: AtomicU64 = AtomicU64::new(0);
 static RETRIES_UNREPAIRED: AtomicU64 = AtomicU64::new(0);
 static RETRIES_DROPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Slots a heap took in to wake (`standin_queued` on the frame line): a window
+/// whose `make_failed_why` names textures and whose `standin_queued` is 0 says
+/// the queue was never fed, which is what `n18-last`'s `standin_woken=0` was —
+/// every failed make there named no texture at all.
+static RETRIES_QUEUED: AtomicU64 = AtomicU64::new(0);
+
+/// Frames the stand-in wake was held back (`standin_refused_room`): a refusal
+/// still holds new copies off, or the cache had no room, so the queue was not
+/// asked and its slots are still waiting.
+static RETRIES_REFUSED: AtomicU64 = AtomicU64::new(0);
+
 /// Counts a make that brought nothing, with the reason that decides whether a
 /// retry can ever repair it ([`crate::mac_switches::retry_failed_make`]).
 fn note_make_failed(with_texture: bool) {
@@ -2660,6 +2678,17 @@ pub(crate) fn make_failed_stats() -> (u64, u64) {
 /// on its stand-in (`crate::standin_retry::Pending::note`).
 fn note_retry_dropped() {
     RETRIES_DROPPED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Counts a slot a heap took in to wake, `standin_queued` on the frame line.
+fn note_retry_queued() {
+    RETRIES_QUEUED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `(queued, refused_a_frame)` since the last call: the slots the stand-in fix
+/// is waiting for, and the frames it could not ask for them.
+pub(crate) fn standin_queue_stats() -> (u64, u64) {
+    (RETRIES_QUEUED.swap(0, Ordering::Relaxed), RETRIES_REFUSED.swap(0, Ordering::Relaxed))
 }
 
 /// `(asked, landed, unrepaired, dropped)` since the last call: the slots a

@@ -1008,6 +1008,11 @@ impl Metal {
             // needed has arrived (`VICTORY_METAL_STANDIN_FIX`), which is the
             // wake that replaces a retry that asked nothing.
             let standin_woken = crate::descriptor::metal::standin_woken_stats();
+            // mac: and the slots the same fix is waiting for, and the frames it
+            // could not ask for them (a refusal or no room in the cache), so a
+            // window that woke nothing says which of the three it was: nothing
+            // queued, nothing wakeable, or nothing asked.
+            let (standin_queued, standin_refused_room) = crate::descriptor::metal::standin_queue_stats();
             let set = self.residency();
             let (shadows, shadows_bytes, shadow_blocks_bytes) = crate::descriptor::metal::shadow_stats();
             let device_budget = budget::settings().map_or(0, |s| s.budget);
@@ -1148,6 +1153,8 @@ impl Metal {
                 make_failed_why = ?make_failed_why,
                 standin_retries = ?standin_retries,
                 standin_woken,
+                standin_queued,
+                standin_refused_room,
                 resolve_neg = format_args!("{neg_answered}/{neg_asked}"),
                 resolve_neg_held = neg_held,
                 resolve_miss,

@@ -5871,7 +5871,16 @@ static NTSTATUS submit(void *p)
                             if (!clamped_at[k] && w[i + 5] && w[i + 2]) n_jobs++;
                             k++;
                         } else if (sk == K_BARRIER) {
-                            if (((h >> 32) & 3u) != 2u) break;
+                            // Bit 32 of the header is the port's texture-only
+                            // barrier (`K_BARRIER_NO_IND`, stream.rs
+                            // `BARRIER_NO_INDIRECT_BIT`): a barrier that names
+                            // no buffer cannot be what made an indirect
+                            // command's argument buffer visible, so the batch
+                            // may cross it (macbox-gdk 8dd23d1, c9 6110489).
+                            // Any other barrier stops the batch here. The scope
+                            // itself, when the list records one, is an operand
+                            // word, never the header's bits 32-33.
+                            if ((h & K_BARRIER_NO_IND) == 0) break;
                         } else if (sk == K_DISPATCH || sk == K_COPY || sk == K_FILL || sk == K_UPLOAD
                                    || sk == K_DOWNLOAD || sk == K_COPY_TEXTURE || sk == K_SYNC_DEPTH
                                    || sk == K_AMBIENT || sk == K_CLEAR_UAV) {
@@ -5912,7 +5921,9 @@ static NTSTATUS submit(void *p)
                                 }
                                 k++;
                             } else if (sk == K_BARRIER) {
-                                if (((h >> 32) & 3u) != 2u) break;
+                                // See the first walk above: only a texture-only
+                                // barrier may be crossed.
+                                if ((h & K_BARRIER_NO_IND) == 0) break;
                             } else if (sk == K_DISPATCH || sk == K_COPY || sk == K_FILL || sk == K_UPLOAD
                                        || sk == K_DOWNLOAD || sk == K_COPY_TEXTURE || sk == K_SYNC_DEPTH
                                        || sk == K_AMBIENT || sk == K_CLEAR_UAV) {

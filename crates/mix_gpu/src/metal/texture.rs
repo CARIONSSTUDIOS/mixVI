@@ -26,6 +26,7 @@ use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, P
 
 use super::format::{self, mtl};
 use super::{Handle, Object, Stream, TextureArgs, ViewArgs};
+use crate::copy_index::CopyIndex;
 use crate::object::This;
 use crate::resource::ResourceDesc;
 
@@ -359,8 +360,11 @@ fn tex_key(memory: usize, desc: &ResourceDesc, normalize_target: bool) -> Option
 /// one memory in block formats Metal makes no views between.
 static TEXTURES: RwLock<Option<HashMap<TexKey, Arc<MetalTexture>>>> = RwLock::new(None);
 /// Secondary index from base memory address to `TEXTURES` keys for O(1) eviction
-/// (tracks both sampled copies and GPU targets).
-static BY_MEMORY: Mutex<Option<HashMap<usize, Vec<TexKey>>>> = Mutex::new(None);
+/// (tracks both sampled copies and GPU targets): [`crate::copy_index`], which
+/// also bounds how far back from a range a copy reaching into it can begin, so
+/// [`drop_copies_overlapping`] visits the addresses a barrier can overlap and
+/// not every copy the cache holds.
+static BY_MEMORY: Mutex<Option<CopyIndex<TexKey>>> = Mutex::new(None);
 /// Live GPU target console-memory intervals `(start, end, key)` for O(targets)
 /// placed-resource overlap detection (`makeAliasable`), always updated while
 /// holding `TEXTURES.write()`.
@@ -385,13 +389,16 @@ fn unlink_texture_addresses(removed: &[(usize, TexKey)]) {
     let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     let Some(index) = by.as_mut() else { return };
     for (address, key) in removed {
-        if let Some(entries) = index.get_mut(address) {
-            entries.retain(|entry| entry != key);
-            if entries.is_empty() {
-                index.remove(address);
-            }
-        }
+        index.take_at(*address, |entry| entry == key);
     }
+}
+
+/// Whether [`BY_MEMORY`] files a key where a copy could reach
+/// `start .. start + size` — the question [`drop_copies_overlapping`] asks
+/// before it takes the texture map's write lock.
+fn has_copies_near(start: usize, size: usize) -> bool {
+    let by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    by.as_ref().is_some_and(|index| index.any_near(start, size))
 }
 
 /// Whether overlapping placed render targets alias via `makeAliasable` in
@@ -494,6 +501,16 @@ pub(crate) fn changed_hands(memory: usize, size: usize) {
 /// that named a dropped copy are stripped and it is retired, as [`forget_at`]
 /// leaves them, so no draw reads a resource id on its way out.
 fn drop_copies_overlapping(start: usize, size: usize) {
+    // A frame's aliasing barriers are counted in the thousands, and every copy
+    // the cache holds used to be looked for on each of them, under the write
+    // lock every lookup takes. The copies that can reach this range are the
+    // ones filed between its start minus the widest copy's span and its end, so
+    // nothing filed where one could reach it means nothing to drop: asked with
+    // only `BY_MEMORY` held, since taking it before `TEXTURES` would invert the
+    // order every other update keeps.
+    if !has_copies_near(start, size) {
+        return;
+    }
     let mut evicted = Vec::new();
     {
         let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
@@ -504,10 +521,8 @@ fn drop_copies_overlapping(start: usize, size: usize) {
         let Some(index) = by.as_mut() else {
             return;
         };
-        let mut over: Vec<TexKey> = Vec::new();
-        for keys in index.values() {
-            for &k in keys {
-                let Some(t) = m.get(&k) else { continue };
+        let over = index.overlapping(start, size, |k| {
+            m.get(k).map(|t| {
                 // A copy covers its layout's bytes from `memory`: the range
                 // test needs no walk over its subresources. One whose layout is
                 // unknown is taken to cover nothing here.
@@ -515,20 +530,12 @@ fn drop_copies_overlapping(start: usize, size: usize) {
                     .layout
                     .as_ref()
                     .map_or(t.memory, |l| t.memory.saturating_add(l.size as usize));
-                if !t.target && crate::alias_blame::overlaps(start, size, (t.memory, end)) {
-                    over.push(k);
-                }
-            }
-        }
+                (t.memory, end, t.target)
+            })
+        });
         for k in over {
             let Some(t) = m.remove(&k) else { continue };
-            let address = t.memory;
-            if let Some(keys) = index.get_mut(&address) {
-                keys.retain(|x| *x != k);
-                if keys.is_empty() {
-                    index.remove(&address);
-                }
-            }
+            index.take_at(t.memory, |x| *x == k);
             gputrace::ev(
                 &t,
                 "forgotten",
@@ -585,7 +592,7 @@ pub(crate) fn placed_over_cached(memory: usize, size: usize) {
     }
     let cached = {
         let by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-        by.as_ref().is_some_and(|index| index.get(&memory).is_some_and(|keys| !keys.is_empty()))
+        by.as_ref().is_some_and(|index| index.at(memory).is_some_and(|keys| !keys.is_empty()))
     };
     if cached {
         changed_hands(memory, size);
@@ -619,7 +626,7 @@ pub(crate) fn twins_at(memory: usize) -> (usize, bool) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .and_then(|by| by.get(&memory))
+        .and_then(|by| by.at(memory))
         .map_or(0, |keys| keys.len());
     let span = TARGET_SPANS
         .lock()
@@ -672,7 +679,7 @@ pub(crate) fn target_epoch() -> u64 {
 
 pub(crate) fn has_target_at(memory: usize) -> bool {
     let by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(keys) = by.as_ref().and_then(|m| m.get(&memory)) else {
+    let Some(keys) = by.as_ref().and_then(|m| m.at(memory)) else {
         return false;
     };
     let keys = keys.clone();
@@ -708,7 +715,7 @@ pub(crate) fn forget_at(memory: u64) {
         let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
         let keys = {
             let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-            by.as_mut().and_then(|m| m.remove(&mem))
+            by.as_mut().map(|m| m.take_at(mem, |_| true)).filter(|keys| !keys.is_empty())
         };
         if let (Some(m), Some(keys)) = (map.as_mut(), keys) {
             for k in keys {
@@ -756,21 +763,7 @@ fn retire_stale(
             return (Vec::new(), 0);
         };
         let address = exact_key.address as usize;
-        let Some(keys) = index.get_mut(&address) else {
-            return (Vec::new(), 0);
-        };
-        let mut stale = Vec::new();
-        keys.retain(|k| {
-            let old = crate::tex_epoch::stale(k.epoch, exact_key.epoch);
-            if old {
-                stale.push(*k);
-            }
-            !old
-        });
-        if keys.is_empty() {
-            index.remove(&address);
-        }
-        stale
+        index.take_at(address, |k| crate::tex_epoch::stale(k.epoch, exact_key.epoch))
     };
     if stale.is_empty() {
         return (Vec::new(), 0);
@@ -835,11 +828,8 @@ pub(crate) fn evict_idle_targets(frame: u64) -> u64 {
                 });
                 if ok && let Some(t) = m.remove(&k) {
                     remove_target_span(k);
-                    if let Some(v) = by.as_mut().and_then(|bm| bm.get_mut(&t.memory)) {
-                        v.retain(|x| *x != k);
-                        if v.is_empty() {
-                            by.as_mut().unwrap().remove(&t.memory);
-                        }
+                    if let Some(index) = by.as_mut() {
+                        index.take_at(t.memory, |entry| *entry == k);
                     }
                     evicted.push(t);
                 }
@@ -1258,7 +1248,7 @@ pub(crate) fn evict_linear_wraps(wrap_ids: &[u64]) {
         let by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(bm), Some(tm)) = (by.as_ref(), map.as_ref()) {
             for mem in mems {
-                if let Some(keys) = bm.get(&mem) {
+                if let Some(keys) = bm.at(mem) {
                     for k in keys {
                         if let Some(t) = tm.get(k)
                             && !t.target
@@ -2426,7 +2416,7 @@ pub(crate) fn irradiance_backings(memory: usize, desc: &ResourceDesc) -> Vec<(Ha
     let textures = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
     let by_memory = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     let Some(textures) = textures.as_ref() else { return Vec::new() };
-    let Some(keys) = by_memory.as_ref().and_then(|entries| entries.get(&memory)) else { return Vec::new() };
+    let Some(keys) = by_memory.as_ref().and_then(|entries| entries.at(memory)) else { return Vec::new() };
     keys.iter().filter_map(|key| {
         let normalized = TexKey { mips: shape.mips, swizzle: 0, ..*key };
         if normalized != shape {
@@ -2808,7 +2798,7 @@ fn forget_indexed_copies(batch: &[Arc<MetalTexture>], ptrs: &std::collections::H
     let mut keys = std::collections::HashSet::new();
     let complete = by.as_ref().is_some_and(|index| {
         batch.iter().all(|t| {
-            let Some(known) = index.get(&t.memory) else { return false };
+            let Some(known) = index.at(t.memory) else { return false };
             let mut found = false;
             for key in known {
                 if textures.get(key).is_some_and(|stored| Arc::ptr_eq(stored, t)) {
@@ -2830,13 +2820,8 @@ fn forget_indexed_copies(batch: &[Arc<MetalTexture>], ptrs: &std::collections::H
         if let Some(old) = textures.remove(&key) {
             gputrace::ev(&old, "forgotten", format_args!("taken out of the cache (cull, sweep or upgrade)"));
             unreserve(&old);
-            if let Some(index) = by.as_mut()
-                && let Some(entries) = index.get_mut(&old.memory)
-            {
-                entries.retain(|entry| *entry != key);
-                if entries.is_empty() {
-                    index.remove(&old.memory);
-                }
+            if let Some(index) = by.as_mut() {
+                index.take_at(old.memory, |entry| *entry == key);
             }
         }
     }
@@ -3032,11 +3017,8 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
                 let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
                 for ok in overlap_keys {
                     if let Some(old) = map.remove(&ok) {
-                        if let Some(v) = by.as_mut().and_then(|bm| bm.get_mut(&old.memory)) {
-                            v.retain(|x| *x != ok);
-                            if v.is_empty() {
-                                by.as_mut().unwrap().remove(&old.memory);
-                            }
+                        if let Some(index) = by.as_mut() {
+                            index.take_at(old.memory, |entry| *entry == ok);
                         }
                         aliased_evicted.push(old);
                     }
@@ -3145,16 +3127,9 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         let mut upgraded_keys: Vec<TexKey> = Vec::new();
         if is_target_desc {
             let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(keys) = by.as_mut().and_then(|bm| bm.get_mut(&memory)) {
-                keys.retain(|k| {
-                    let same_shape = k.swizzle != 0
-                        && TexKey { swizzle: 0, ..*k } == target_key;
-                    if same_shape {
-                        upgraded_keys.push(*k);
-                        false
-                    } else {
-                        true
-                    }
+            if let Some(index) = by.as_mut() {
+                upgraded_keys = index.take_at(memory, |k| {
+                    k.swizzle != 0 && TexKey { swizzle: 0, ..*k } == target_key
                 });
             }
         }
@@ -3217,10 +3192,11 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             replaced.push(old);
         } else {
             let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-            let list = by.get_or_insert_with(HashMap::new).entry(memory).or_default();
-            if !list.contains(&key) {
-                list.push(key);
-            }
+            // The span the index keeps its window by: a copy covers its
+            // layout's bytes from `memory` ([`drop_copies_overlapping`]). A
+            // replacement at a key already filed covers the same ones.
+            let span = t.layout.as_ref().map_or(0, |l| l.size as usize);
+            by.get_or_insert_with(CopyIndex::new).insert(memory, span, key);
         }
         if t.target {
             record_target_span(memory, t.console_size, key);

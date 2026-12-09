@@ -322,6 +322,137 @@ dependencies = [
 ]
 
 [[package]]
+name = "mix"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "clap",
+ "memchr",
+ "mix_core",
+ "mix_game",
+ "mix_gpu",
+ "mix_hle",
+ "mix_loader",
+ "mix_pe",
+ "mix_shader",
+ "tracing",
+ "walkdir",
+]
+
+[[package]]
+name = "mix_core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+ "windows-sys",
+]
+
+[[package]]
+name = "mix_formats"
+version = "0.1.0"
+
+[[package]]
+name = "mix_game"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "miniz_oxide",
+ "mix_core",
+ "mix_formats",
+ "mix_loader",
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
+name = "mix_gpu"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "miniz_oxide",
+ "mix_core",
+ "mix_formats",
+ "mix_gpu",
+ "mix_pipeline",
+ "mix_shader",
+ "rayon",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
+name = "mix_hle"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
+ "mix_core",
+ "mix_formats",
+ "mix_gpu",
+ "mix_loader",
+ "mix_pe",
+ "opus-pure",
+ "tempfile",
+ "tracing",
+ "windows",
+ "windows-core",
+ "windows-sys",
+]
+
+[[package]]
+name = "mix_loader"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "mix_core",
+ "mix_pe",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "windows-sys",
+]
+
+[[package]]
+name = "mix_pe"
+version = "0.1.0"
+dependencies = [
+ "object",
+ "thiserror",
+]
+
+[[package]]
+name = "mix_pipeline"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "mix_core",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "mix_shader"
+version = "0.1.0"
+dependencies = [
+ "miniz_oxide",
+ "thiserror",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -693,137 +824,6 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
-
-[[package]]
-name = "mix"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "clap",
- "memchr",
- "tracing",
- "mix_core",
- "mix_game",
- "mix_gpu",
- "mix_hle",
- "mix_loader",
- "mix_pe",
- "mix_shader",
- "walkdir",
-]
-
-[[package]]
-name = "mix_core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "tempfile",
- "thiserror",
- "toml",
- "tracing",
- "tracing-subscriber",
- "windows-sys",
-]
-
-[[package]]
-name = "mix_formats"
-version = "0.1.0"
-
-[[package]]
-name = "mix_game"
-version = "0.1.0"
-dependencies = [
- "memchr",
- "miniz_oxide",
- "tracing",
- "mix_core",
- "mix_formats",
- "mix_loader",
- "windows-sys",
-]
-
-[[package]]
-name = "mix_gpu"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "miniz_oxide",
- "rayon",
- "tempfile",
- "tracing",
- "tracing-subscriber",
- "mix_core",
- "mix_formats",
- "mix_gpu",
- "mix_pipeline",
- "mix_shader",
- "windows",
- "windows-sys",
-]
-
-[[package]]
-name = "mix_hle"
-version = "0.1.0"
-dependencies = [
- "miniz_oxide",
- "opus-pure",
- "tempfile",
- "tracing",
- "mix_core",
- "mix_formats",
- "mix_gpu",
- "mix_loader",
- "mix_pe",
- "windows",
- "windows-core",
- "windows-sys",
-]
-
-[[package]]
-name = "mix_loader"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "tempfile",
- "thiserror",
- "tracing",
- "mix_core",
- "mix_pe",
- "windows-sys",
-]
-
-[[package]]
-name = "mix_pe"
-version = "0.1.0"
-dependencies = [
- "object",
- "thiserror",
-]
-
-[[package]]
-name = "mix_pipeline"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "tempfile",
- "tracing",
- "mix_core",
-]
-
-[[package]]
-name = "mix_shader"
-version = "0.1.0"
-dependencies = [
- "miniz_oxide",
- "thiserror",
- "windows",
- "windows-sys",
-]
 
 [[package]]
 name = "walkdir"

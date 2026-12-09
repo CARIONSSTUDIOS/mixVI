@@ -532,37 +532,6 @@ fn trace_stalls() {
     });
 }
 
-/// How long the submit worker waits for the frame's next piece before it
-/// commits the one it holds alone: `MIX_METAL_COALESCE_US`, in
-/// microseconds, `None` (off, the default) unless set.
-///
-/// A piece becomes a command buffer, and a buffer costs its driver-side
-/// create, its signal event, its commit and one encoder open, so a frame of 52
-/// of them pays that 52 times. Two pieces with no `Signal`, `Present`,
-/// `Refresh`, `Uploads` or `Sync` job between them are one order on one queue
-/// and can be one buffer, but only if the worker still holds the first when the
-/// second arrives — and it commits each one as soon as it is given. The window
-/// gives it something to merge: it waits this long for the next piece while the
-/// queue is empty. The GPU order of what it encodes is the same either way;
-/// what moves is when the GPU is handed the first piece, so the window is off
-/// unless a run asks for it (the night A/B).
-fn coalesce_us() -> Option<Duration> {
-    static WINDOW: OnceLock<Option<Duration>> = OnceLock::new();
-    *WINDOW.get_or_init(|| {
-        let us = std::env::var("MIX_METAL_COALESCE_US")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&us| us > 0)?;
-        tracing::info!(
-            us,
-            "MIX_METAL_COALESCE_US: with nothing queued behind a command buffer, the submit worker \
-             waits this many microseconds for the frame's next piece and encodes both into it, until the \
-             first Signal, Present, Refresh, Uploads or Sync job in front of them"
-        );
-        Some(Duration::from_micros(us))
-    })
-}
-
 /// A memory value the title's waits read. Counted (`READS`): it is a kernel
 /// read of the title's memory, paid once per wait per pump, and the pump's
 /// time after the pending search is what one of these costs.
@@ -1064,12 +1033,10 @@ pub(super) enum Cut {
     /// Batches the worker merged into the buffer it was about to commit
     /// (`MIX_METAL_EARLY_COMMIT` and the 56k-word cap aside).
     Merges,
-    /// `MIX_METAL_COALESCE_US`: batches the worker waited for and merged.
-    Coalesced,
 }
 
 /// The most [`Cut`], for the counters below.
-const CUTS: usize = Cut::Coalesced as usize + 1;
+const CUTS: usize = Cut::Merges as usize + 1;
 
 /// [`Cut`] counters since the last frame summary, cleared when read.
 static CUT: [AtomicU64; CUTS] = [const { AtomicU64::new(0) }; CUTS];
@@ -1136,7 +1103,6 @@ pub(super) fn report_cuts(frame: u64, frames: f64) {
         blocked_fence = format_args!("{:.1}", at(Cut::BlockedFence)),
         signals = format_args!("{:.1}", at(Cut::Signals)),
         merges = format_args!("{:.1}", at(Cut::Merges)),
-        coalesced = format_args!("{:.1}", at(Cut::Coalesced)),
         held_poll = format_args!("{held_poll:.1}"),
         // What deciding a held head's waits cost: one search of the writes the
         // GPU has not paid for each wait, and how many writes that search
@@ -1666,20 +1632,6 @@ fn workers() {
                         // A queued `Batch` is merged into this one, up to the
                         // word cap and the early cut, with a barrier word
                         // between the two pieces' segments.
-                        //
-                        // `MIX_METAL_COALESCE_US=<us>`: with nothing queued
-                        // behind this buffer, wait up to that long for the
-                        // frame's next piece instead of committing this one
-                        // alone. Two pieces with no `Signal`, `Present`,
-                        // `Refresh`, `Uploads` or `Sync` between them are one
-                        // order on one queue, so one buffer of them gives the
-                        // same GPU order as two; what changes is when the GPU
-                        // is handed the first of them.
-                        let window = coalesce_us().map(|us| Instant::now() + us);
-                        // Whether the last thing this loop did was wait for the
-                        // next piece: the batch it then merges is the one the
-                        // window bought (`Cut::Coalesced`).
-                        let mut waited = false;
                         loop {
                             if full {
                                 break;
@@ -1705,10 +1657,6 @@ fn workers() {
                                 owed.pins.extend_from(next_owed.pins);
                                 owed.staging.extend(next_owed.staging);
                                 note(Cut::Merges as usize);
-                                if waited {
-                                    note(Cut::Coalesced as usize);
-                                    waited = false;
-                                }
                                 full = early.is_some_and(|early| {
                                     early.full(owed.segments.len(), crate::metal_early::estimate_us(words.len(), 0))
                                 });
@@ -1716,19 +1664,7 @@ fn workers() {
                             }
                             // A `Signal` or any other job in front keeps its
                             // place: this buffer is committed first.
-                            let Some(deadline) = window else { break };
-                            if !q.is_empty() {
-                                break;
-                            }
-                            let now = Instant::now();
-                            if now >= deadline {
-                                break;
-                            }
-                            let (next, _) = SUBMIT_CV
-                                .wait_timeout(q, deadline - now)
-                                .unwrap_or_else(|e| e.into_inner());
-                            q = next;
-                            waited = true;
+                            break;
                         }
                     }
                     // Nothing is queued behind it, so it becomes a command

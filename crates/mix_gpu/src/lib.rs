@@ -328,6 +328,12 @@ mod waitstats;
 // the first part of a frame while the rest is encoded
 // (`MIX_METAL_EARLY_COMMIT`); plain std, so its tests run everywhere.
 mod metal_early;
+// mac: which console addresses hold a cached copy of a title texture, in
+// address order, so an aliasing barrier finds the copies it must drop by
+// looking at the range rather than at every copy the cache holds; plain std, so
+// its tests run everywhere.
+#[cfg(any(windows, test))]
+mod copy_index;
 // mac: where a frame's dirty textures are detiled -- the submit worker or a
 // thread of its own instead of the render thread (`MIX_METAL_ASYNC_UPLOAD`,
 // `MIX_DETILE_EARLY`); plain std, so its tests run everywhere.

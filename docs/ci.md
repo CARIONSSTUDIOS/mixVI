@@ -16,8 +16,9 @@ free and skip that billing gate. See `docs/macos.md` for building locally.
 | `Fleet leases` | same | hourly, manual |
 | `CI (Windows)` | `windows-latest` | manual only |
 
-`CI` runs Rustfmt-free native Clippy (default and all-features, `-D warnings`)
-and the full test suite, including the serialized WARP `mix_gpu` tests.
+`CI` runs native Clippy (default and all-features, `-D warnings`) and the
+full test suite, including the serialized WARP `mix_gpu` tests.
+Rustfmt is not enforced (the tree is not currently rustfmt-clean).
 The Windows/WARP run is kept as `CI (Windows)` for manual use; it consumes
 hosted minutes, so it will not start until the allowance resets or a payment
 method is added.

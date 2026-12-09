@@ -679,15 +679,16 @@ fn take(s: &mut State, most: usize) -> Vec<Change> {
     let (taken, rest) = crate::larp_mips::take_changes(latest, most);
     s.ready = rest;
     // The changes a drain before this one stopped at a piece are older than any
-    // that completed since: they are taken again, first, from the piece they
-    // stopped at, with the bytes they came with (in the `Change`, not in the
-    // handle). A handle whose newer change is here now drops its partial one:
-    // the newer change's bytes are the handle's, and the partial texture was
-    // never shown.
+    // that completed since --- those this drain takes and those it leaves in
+    // `s.ready` both, since the leftovers are the later completions --- so a
+    // handle with either drops its partial one: the newer change's bytes are the
+    // handle's, and the partial texture was never shown. Two changes of one
+    // handle are never in flight: that is how a texture came to be made for a
+    // handle whose bytes had gone (`n-warm`, `n-a`, `n-e`).
     let mut partial = std::mem::take(&mut s.partial);
     let mut changes = Vec::with_capacity(partial.len() + taken.len());
     for c in partial.drain(..) {
-        if taken.iter().any(|(handle, _)| *handle == c.handle) {
+        if taken.iter().any(|(handle, _)| *handle == c.handle) || s.ready.iter().any(|(handle, _)| *handle == c.handle) {
             if let Some(Fit::Made(t)) = c.into {
                 s.retired.push(Arc::new(*t));
             }
@@ -830,6 +831,16 @@ fn fill(
                 (t, (0, new_to), grow)
             }
         };
+        // A change with levels to upload and no bytes of its own: the handle's
+        // staging went with a change before it, and a texture made from nothing
+        // is what `n-warm` showed (`275d43d`). Nothing is uploaded, so nothing
+        // is shown: the texture goes back to the copy heap and the handle keeps
+        // the picture it has.
+        if c.tiled.is_none() && levels.1 > levels.0 {
+            tracing::debug!(handle = format_args!("{:#x}", c.handle), "larp mips: a change with no bytes to upload");
+            made.retired.push((Arc::new(t), Slots::Leave));
+            continue;
+        }
         // What this change detiles: the levels it brings, which is what the
         // frame's room ([`crate::larp_drain::room`]) is spent on and what
         // `drain_max_mib` prints.
@@ -1636,6 +1647,100 @@ mod burst {
         }
         drop(held);
         for (_, _, buffer, _, _) in &buffers {
+            m.release(buffer.handle);
+        }
+    }
+
+    /// A change a drain stopped at a piece of is the oldest a handle has: when a
+    /// newer change of the same handle completes, the next take drops the
+    /// partial one and the handle shows the newer change's bytes, whole. Two
+    /// changes of one handle in flight at once is how a texture came to be made
+    /// for a handle whose bytes had gone (`n-warm`, `n-a`, `n-e`): the partial
+    /// one holds those bytes, and the texture the newer one is made in would be
+    /// uploaded from nothing.
+    #[test]
+    fn a_newer_change_of_a_handle_drops_the_partial_one_and_shows_its_own_bytes() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED a_newer_change_of_a_handle_drops_the_partial_one_and_shows_its_own_bytes: no Metal bridge");
+            return;
+        };
+        let _one = one_at_a_time();
+        // SAFETY: set before the switches are first read.
+        unsafe { std::env::set_var("VICTORY_LARP_MIPS", "1") };
+        let words = words();
+        let layout = crate::resource::texture_layout(&desc_of(&words)).expect("a console layout").planes[0].layout.clone();
+        let size = layout.size as usize;
+        let range = Range { kind: crate::larp_mips::Kind::InPlace, desc: words, first: 0, size: size as u64, ..Range::default() };
+        let handle = hand_out(range).expect("a handle");
+        let mut stream = super::super::Stream::default();
+        // The staging of every drain, held until the stream is submitted.
+        let mut held = Vec::new();
+        // A pattern per change, so a texture made of the other change's bytes, of
+        // half of each, or of the copy heap cannot pass.
+        let older: Vec<u8> = (0..size).map(|i| (i * 29 % 241) as u8).collect();
+        let newer: Vec<u8> = (0..size).map(|i| ((i * 53 + 7) % 251) as u8).collect();
+        let at = read_into(handle, 0, size, 0).expect("a read buffer");
+        // SAFETY: the read buffer's own `size` bytes, as a storage request writes them.
+        unsafe { std::ptr::copy_nonoverlapping(older.as_ptr(), at, size) };
+        landed(at as usize, size, true);
+        issued(handle);
+        // A frame with no room: one piece of the change, and the handle shows
+        // nothing of it.
+        let budget = std::time::Duration::from_nanos(1);
+        held.extend(drain_in(&mut stream, 1, budget));
+        assert_eq!(with(|s| s.partial.len()), 1, "the change is a piece of the way in");
+        assert!(texture(handle).is_none(), "a change stopped at a piece is not shown");
+        // The handle's newer change: the title opens one for its levels and
+        // reads into it, and it completes.
+        assert!(set_levels(handle, 0), "a change for the newer levels");
+        let at = read_into(handle, 0, size, 0).expect("a read buffer for the newer change");
+        // SAFETY: the read buffer's own `size` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(newer.as_ptr(), at, size) };
+        landed(at as usize, size, true);
+        issued(handle);
+        let mut drains = 1;
+        while pending() && drains < 1_000 {
+            drains += 1;
+            held.extend(drain_in(&mut stream, drains, budget));
+        }
+        assert!(!pending(), "every change is installed, in {drains} drains");
+        assert_eq!(with(|s| s.partial.len()), 0, "the partial change went with the newer one");
+        // What the handle shows is the newer change's bytes, its levels both, read
+        // back from the GPU: none of the older change's, and none of the copy
+        // heap's.
+        let t = texture(handle).expect("the newer change is shown");
+        assert_eq!((t.width, t.height, t.mips), (16, 16, 2), "a handle shows a whole texture");
+        let element = layout.desc.element_bytes as usize;
+        let mut buffers = Vec::new();
+        for level in 0..2u32 {
+            let info = &layout.mips[level as usize];
+            let row = info.width as usize * element;
+            let image = row * info.height as usize;
+            let buffer = m.new_buffer(image).expect("readback buffer");
+            stream.download(
+                t.handle,
+                level,
+                0,
+                [0; 3],
+                [info.width.max(1), info.height.max(1), 1],
+                buffer.handle,
+                0,
+                row as u64,
+                image as u64,
+            );
+            buffers.push((level, buffer, row, image));
+        }
+        let serial = m.submit(&mut stream).expect("submitted");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        for (level, buffer, row, image) in &buffers {
+            let mut expected = vec![0u8; *image];
+            layout.detile(&newer, *level, 0, &mut expected, *row, *image).expect("detiled");
+            // SAFETY: the GPU has finished writing the shared buffer.
+            let got = unsafe { std::slice::from_raw_parts(buffer.cpu as *const u8, *image) };
+            assert_eq!(got, &expected[..], "{handle:#x} level {level} shows bytes the older change brought");
+        }
+        drop(held);
+        for (_, buffer, _, _) in &buffers {
             m.release(buffer.handle);
         }
     }

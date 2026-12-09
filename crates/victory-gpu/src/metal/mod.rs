@@ -1109,6 +1109,10 @@ impl Metal {
                 completed = self.completed(),
                 "metal frame summary"
             );
+            // mac: which path made the shadows alive (leak diagnosis).
+            let [unwrapped, widened, unaligned] = crate::descriptor::metal::shadow_made();
+            let released = crate::descriptor::metal::shadow_released();
+            tracing::info!(frame, unwrapped, widened, unaligned, released, "metal shadows made");
             // from Hydra 68ab1499: what `VICTORY_GPU_RO_SKIP` left out of the
             // shader write declarations and what `VICTORY_GPU_RO_CHECK` saw.
             match crate::gpu_ro::report(frames).as_str() {

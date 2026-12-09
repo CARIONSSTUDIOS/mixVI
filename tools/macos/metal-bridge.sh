@@ -1780,15 +1780,18 @@ static NTSTATUS make_layer(void *p)
                     [window setFrameOrigin:frame.origin];
                 });
             } else if (game_mode && strcmp(game_mode, "1") == 0) {
-                // AppKit enters a native fullscreen Space after Wine finishes
-                // attaching the view. macOS manages Game Mode for this Space.
-                NSView *view = (__bridge NSView *)metal_view;
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    NSWindow *window = view.window;
-                    if (window && !(window.styleMask & NSWindowStyleMaskFullScreen)) {
-                        [window toggleFullScreen:nil];
-                    }
-                });
+                const char *fs = getenv("VICTORY_FULLSCREEN");
+                if (fs && strcmp(fs, "1") == 0) {
+                    // AppKit enters a native fullscreen Space after Wine finishes
+                    // attaching the view. macOS manages Game Mode for this Space.
+                    NSView *view = (__bridge NSView *)metal_view;
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        NSWindow *window = view.window;
+                        if (window && !(window.styleMask & NSWindowStyleMaskFullScreen)) {
+                            [window toggleFullScreen:nil];
+                        }
+                    });
+                }
             }
         }
         CGSize size = fit_layer();

@@ -653,6 +653,12 @@ struct WrapCache {
     /// The eviction epoch the entries were made in: a sweep that unnamed a
     /// wrap's pages (`evict_idle`) changes every pair id under them.
     epoch: u64,
+    /// The wrap epoch the cached misses were made in. A wrap can be made
+    /// inside the same batch (`wrap_lazy_chunk` takes no `BUILDING`, and
+    /// `translate_root_view` bypasses this cache), and it bumps `WRAP_EPOCH`,
+    /// not `EVICT_EPOCH`: a miss that outlived it would answer `Miss` for an
+    /// address `WRAPS` now holds.
+    wrap_epoch: u64,
     entries: [CachedWrap; 32],
     /// Negative cache of `(va, max_checked_len)` that missed both `WRAPS` and
     /// `LAZY_RANGES` while `BUILDING.read()` is held.
@@ -666,6 +672,7 @@ impl WrapCache {
             next: 0,
             miss_next: 0,
             epoch: 0,
+            wrap_epoch: 0,
             entries: [CachedWrap {
                 start: 0,
                 end: 0,
@@ -928,6 +935,14 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
             for e in &mut c.entries {
                 e.end = 0;
             }
+            c.misses = [(0, 0); 16];
+        }
+        let wrap_epoch = WRAP_EPOCH.load(Ordering::Acquire);
+        if c.wrap_epoch != wrap_epoch {
+            // A wrap was made since these misses were cached: the address one
+            // of them answered `Miss` for may be in it now, this batch's own
+            // wrap included. Only the misses go; the places still hold.
+            c.wrap_epoch = wrap_epoch;
             c.misses = [(0, 0); 16];
         }
         let Some(end_need) = va.checked_add(len.max(1)) else {
@@ -3506,6 +3521,53 @@ mod tests {
         assert!(touch_shader_page(at as u64).is_some());
         unwrap(at, len);
         // SAFETY: the bridge no longer retains this test allocation.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A miss cached early in a batch must not answer for a wrap the same batch
+    /// made later. The guest can commit and the GPU reach memory while the pump
+    /// holds `BUILDING.read()`: `wrap_committed` writes `LAZY_COMMITS` with no
+    /// `BUILDING` write, and `wrap_lazy_chunk` deliberately takes none either,
+    /// so a wrap can arrive inside an active `WrapCacheGuard`. The negative
+    /// cache used to be invalidated by `EVICT_EPOCH` only, which a wrap does not
+    /// bump: it bumps `WRAP_EPOCH`.
+    #[test]
+    fn a_wrap_made_after_a_miss_in_the_same_batch_still_translates() {
+        let _held = counting_tests();
+        let _m = match super::super::metal() {
+            Some(m) => m,
+            None => {
+                println!("SKIPPED a_wrap_made_after_a_miss_in_the_same_batch_still_translates: no Metal bridge");
+                return;
+            }
+        };
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const LEN: usize = 1 << 20;
+        // SAFETY: our own allocation, released after the wrap is removed.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        let guard = WrapCacheGuard::enter();
+        // The GPU names this address before the guest has committed it for the
+        // GPU: the lookup misses, and the miss is cached for this batch.
+        assert!(translate(at as u64, 16).is_none());
+        // Mid-batch the guest commits it (`wrap_committed` puts it in
+        // `LAZY_COMMITS`) and the GPU reaches it (`pages::name_buffer` ->
+        // `reachable`), so a wrap over it exists from now on.
+        LAZY_COMMITS.write().unwrap_or_else(|e| e.into_inner()).insert(at, LEN);
+        LAZY_NONEMPTY.store(true, Ordering::Release);
+        reachable(at as u64, LEN as u64);
+        // `ensure_lazy_wrapped` normally consumes the range; belt and braces.
+        remove_lazy_range(at, LEN);
+        assert!(wrapped_run_end(at).is_some(), "the batch made a wrap over the address");
+        // The same address, later in the same batch: the cached miss answers
+        // without looking at `WRAPS`, so the wrap just made is invisible.
+        assert!(
+            translate(at as u64, 16).is_some(),
+            "a wrap made in this batch is still translated"
+        );
+        drop(guard);
+        unwrap(at, LEN);
+        // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 

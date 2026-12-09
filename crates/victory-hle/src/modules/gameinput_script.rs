@@ -45,7 +45,7 @@
 //!
 //! - `game`: seconds of the title's own timestep, `min(real frame time, its
 //!   clamp)` summed over the frames presented; the clamp is
-//!   `VICTORY_TIME_STEP_MAX`'s (0.25 s in the MIXVI profile) and 1/15 s
+//!   `VICTORY_TIME_STEP_MAX`'s (0.25 s in the mixVI profile) and 1/15 s
 //!   without it, the title's own (`victory-loader`'s `time_step`). A frame's
 //!   movement is the speed times that step, so this is the clock a route keeps
 //!   its distance under whatever the frame rate: at 4 fps a route of 30 game
@@ -805,7 +805,7 @@ mod tests {
         let (_, slow_after, slow_pad) = play(s, 1.0 / 15.0, 0.4, 12.5);
         assert_eq!((fast_pad.left_y, slow_pad.left_y), (0.0, 0.0));
         assert!(fast_after.abs_diff(slow_after) <= 1);
-        // With the MIXVI profile's 0.25 s clamp a frame of 0.1 s counts in
+        // With the mixVI profile's 0.25 s clamp a frame of 0.1 s counts in
         // full, so the route takes fewer frames for the same game time.
         let (_, clamped, _) = play(s, 0.25, 0.1, 11.5);
         assert!(

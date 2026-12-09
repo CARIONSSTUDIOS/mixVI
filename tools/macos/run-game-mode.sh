@@ -1,16 +1,16 @@
 #!/bin/bash
-# Use an app bundle so Launch Services can identify the existing Wine process as MIXVI.
+# Use an app bundle so Launch Services can identify the existing Wine process as mixVI.
 set -eu
 wine="$1"; app="$2"; shift 2
 if [ -n "$(/usr/bin/lsappinfo find bundleID=org.mixvi.game)" ]; then
-    echo 'MIXVI is already running.' >&2
+    echo 'mixVI is already running.' >&2
     exit 1
 fi
 wine_root="$(cd "$(dirname "$wine")/.." && pwd -P)"
 contents="$app/Contents"
 host="$contents/MacOS/wine"
 stamp="${app}.stamp"
-icon="$HOME/Library/Application Support/MIXVI/launcher.icns"
+icon="$HOME/Library/Application Support/mixVI/launcher.icns"
 fingerprint=$(
     shasum -a 256 "$wine" "$0"
     if [ -f "$icon" ]; then shasum -a 256 "$icon"; fi
@@ -25,7 +25,7 @@ if [ "$(cat "$stamp" 2>/dev/null || true)" != "$fingerprint" ] || ! codesign --v
 <dict>
     <key>CFBundleExecutable</key><string>wine</string>
     <key>CFBundleIdentifier</key><string>org.mixvi.game</string>
-    <key>CFBundleName</key><string>MIXVI</string>
+    <key>CFBundleName</key><string>mixVI</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>CFBundleVersion</key><string>1</string>
@@ -37,10 +37,10 @@ if [ "$(cat "$stamp" 2>/dev/null || true)" != "$fingerprint" ] || ! codesign --v
 PLIST
     if [ -f "$icon" ]; then
         mkdir -p "$contents/Resources"
-        install -m 644 "$icon" "$contents/Resources/MIXVI.icns"
-        /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string MIXVI.icns' "$contents/Info.plist"
-    elif [ -f "$contents/Resources/MIXVI.icns" ]; then
-        unlink "$contents/Resources/MIXVI.icns"
+        install -m 644 "$icon" "$contents/Resources/mixVI.icns"
+        /usr/libexec/PlistBuddy -c 'Add :CFBundleIconFile string mixVI.icns' "$contents/Info.plist"
+    elif [ -f "$contents/Resources/mixVI.icns" ]; then
+        unlink "$contents/Resources/mixVI.icns"
     fi
     plutil -lint -s "$contents/Info.plist"
     codesign --force --sign - "$app"
@@ -61,7 +61,7 @@ fi
 # A direct exec leaves Wine anonymous in RunningBoard, even in fullscreen.
 # Launch the signed bundle with Launch Services and forward runtime settings.
 log_dir=$(mktemp -d /tmp/mixvi-play.XXXXXX)
-printf 'MIXVI logs at %s\n' "$log_dir" >&2
+printf 'mixVI logs at %s\n' "$log_dir" >&2
 touch "$log_dir/stdout.log" "$log_dir/game.log"
 env_args=()
 while IFS= read -r key; do
@@ -77,7 +77,7 @@ if [ "${VICTORY_LOG_WINDOW:-0}" = 1 ]; then
         -e 'set logDir to item 1 of argv' \
         -e 'tell application "Terminal"' \
         -e 'activate' \
-        -e 'do script "printf '\''\\033]0;MIXVI Live Log\\007'\''; tail -q -n +1 -F " & quoted form of (logDir & "/stdout.log") & " " & quoted form of (logDir & "/game.log")' \
+        -e 'do script "printf '\''\\033]0;mixVI Live Log\\007'\''; tail -q -n +1 -F " & quoted form of (logDir & "/stdout.log") & " " & quoted form of (logDir & "/game.log")' \
         -e 'end tell' \
         -e 'end run' \
         "$log_dir" >/dev/null 2>&1 || true
@@ -85,12 +85,12 @@ fi
 
 tail -q -n +1 -F "$log_dir/stdout.log" "$log_dir/game.log" &
 log_reader=$!
-trap 'printf "\n--- MIXVI exited ---\n" >> "$log_dir/stdout.log" 2>/dev/null || true; kill "$log_reader" 2>/dev/null || true' EXIT
+trap 'printf "\n--- mixVI exited ---\n" >> "$log_dir/stdout.log" 2>/dev/null || true; kill "$log_reader" 2>/dev/null || true' EXIT
 /usr/bin/open -n -W --arch x86_64 -a "$app" --stdout "$log_dir/stdout.log" \
     --stderr "$log_dir/game.log" "${env_args[@]}" --args "$@" &
 launch=$!
 stop() {
-    # This invocation checked that no MIXVI process was running before launch.
+    # This invocation checked that no mixVI process was running before launch.
     app_pid=$(/usr/bin/lsappinfo info -only pid org.mixvi.game | sed -n 's/^"pid"=\([0-9][0-9]*\)$/\1/p')
     if [ -n "$app_pid" ]; then
         kill -TERM "$app_pid" 2>/dev/null || true

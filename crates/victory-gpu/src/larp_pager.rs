@@ -562,7 +562,7 @@ impl State {
         }
         add(COMMITS, 1);
         COMMITTED.fetch_add(len as u64, Relaxed);
-        // mac: the GPU reads title memory through wraps, which MIXVI makes
+        // mac: the GPU reads title memory through wraps, which mixVI makes
         // where memory is committed (xmem's commits say so): streamed
         // buffers in the arena would be outside any wrap, and their draws
         // empty, without it.
@@ -579,13 +579,13 @@ impl State {
         
         let started = std::time::Instant::now();
         let (at, len) = (self.address(page), pages as usize * PAGE);
-        // mac: the GPU may still read the pages through MIXVI's wraps over
+        // mac: the GPU may still read the pages through mixVI's wraps over
         // them. Their wraps go now without a wait (`unwrap_deferred`); the
         // pages go once the GPU work queued so far has finished
         // ([`sweep`]). Waiting here, under the title's pager lock, hung the
         // title until its watchdog ended it (6 December).
         // What they showed goes first: pending texture copy-backs into them
-        // are called off and MIXVI's copies of them forget them, as when the
+        // are called off and mixVI's copies of them forget them, as when the
         // runtime unmaps memory. Without it a copy-back could land in pages
         // freed meanwhile, faulting while it held its lock, and the next
         // hand-out (under the title's pager lock) waited on that lock for

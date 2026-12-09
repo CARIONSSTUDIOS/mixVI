@@ -1,5 +1,5 @@
 #!/bin/bash
-# One bounded, measured MIXVI run: a fixed duration, a fixed measurement window,
+# One bounded, measured mixVI run: a fixed duration, a fixed measurement window,
 # a self-describing log, and one row in the results table.
 #
 #   tools/macos/bench/run.sh [options] -- <game executable> [launcher arguments]
@@ -9,7 +9,7 @@
 #   --window A:B     the measurement window, seconds after `gameinput: GameInputCreate`
 #                    in the log (default 60:590: skip the loading, stop with margin)
 #   --label NAME     the run's id (default bench-<utc>)
-#   --out DIR        the run's folder (default ~/MIXVI-runs/<label>)
+#   --out DIR        the run's folder (default ~/mixVI-runs/<label>)
 #   --arm NAME       which arm of a batch this is (default control)
 #   --batch ID       the batch id, so a summary can find its rows
 #   --scene NAME     the scene label recorded in the row (default -)
@@ -29,14 +29,14 @@
 #   * the header (commit, dirty flag, every live VICTORY_*, chip, macOS, cache
 #     state) is written into the run's log, so a log found later explains itself;
 #   * swap and memory pressure are sampled every 10 s;
-#   * the row goes to ~/MIXVI-reports/results.tsv, and the log and screenshots to
-#     ~/MIXVI-runs/<label>/: never into Git.
+#   * the row goes to ~/mixVI-reports/results.tsv, and the log and screenshots to
+#     ~/mixVI-runs/<label>/: never into Git.
 set -u
 
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../../.." && pwd)"
-runs_root="${MIXVI_RUNS:-$HOME/MIXVI-runs}"
-reports="${MIXVI_REPORTS:-$HOME/MIXVI-reports}"
+runs_root="${MIXVI_RUNS:-$HOME/mixVI-runs}"
+reports="${MIXVI_REPORTS:-$HOME/mixVI-reports}"
 lock="${VICTORY_GAME_LOCK:-$HOME/Library/Caches/victory-macos/game.lock}"
 
 seconds=600
@@ -163,7 +163,7 @@ wine_version="$([ "$wine" = - ] && echo - || "$wine" --version 2>/dev/null || ec
 gptk="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
     "$HOME/Library/Caches/victory-macos/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/Info.plist" \
     2>/dev/null || echo -)"
-metal_cache="${VICTORY_METAL_CACHE:-$HOME/Library/Caches/MIXVI/Radicle}"
+metal_cache="${VICTORY_METAL_CACHE:-$HOME/Library/Caches/mixVI/Radicle}"
 cache_state() {
     [ -d "$1" ] || { echo "-"; return; }
     printf '%s MiB in %s files, newest %s' \
@@ -188,7 +188,7 @@ invocation=(/usr/bin/lockf -k "$lock" python3 "$here/bounded.py" --seconds "$sec
     --samples "$out/samples.tsv" --status "$out/status.txt" -- "${command_line[@]}")
 
 {
-    echo "# MIXVI bench run $label"
+    echo "# mixVI bench run $label"
     echo "utc              $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "commit           $commit"
     echo "dirty_files      $dirty"

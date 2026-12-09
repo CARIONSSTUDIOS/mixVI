@@ -326,7 +326,7 @@ impl Module {
                             self.types[inst.ty.0 as usize],
                             TypeDef::Int(32) | TypeDef::Float
                         );
-                        // (MIXVI's modules have no 64-bit floats)
+                        // (mixVI's modules have no 64-bit floats)
                         let double = false;
                         let ok = match (code, op) {
                             (_, Some(0)) => plain,

@@ -3514,7 +3514,7 @@ fn external(name: usize, desc: &ResourceDesc, from: u32, first: u32) -> Option<M
         return None;
     }
     // A texture the GPU draws or writes into (a phone's screen the title
-    // renders its interface to): made a target, which MIXVI never refreshes
+    // renders its interface to): made a target, which mixVI never refreshes
     // from title memory either. Refused before, it showed black.
     let target = gpu_target(desc);
     let format = raw_format;

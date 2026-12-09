@@ -9,7 +9,7 @@ title=$3
 fail() {
     printf 'Metal prewarm: %s\n' "$1" >&2
     if [ -n "${window_pid:-}" ]; then
-        printf '\nMIXVI prewarm failed: %s\n' "$1" >>"$log"
+        printf '\nmixVI prewarm failed: %s\n' "$1" >>"$log"
         wait "$window_pid" || :
     fi
     exit 1
@@ -34,7 +34,7 @@ start_loading() {
 
 finish_loading() {
     if [ -n "${window_pid:-}" ]; then
-        printf '\nMIXVI prewarm ready\n' >>"$log"
+        printf '\nmixVI prewarm ready\n' >>"$log"
         wait "$window_pid" || :
     fi
 }
@@ -129,7 +129,7 @@ if [ -s "$receipt" ]; then
         printf 'Metal prewarm: using the prepared shader and pipeline caches\n' >&2
         if [ "${VICTORY_PREWARM_WINDOW:-1}" != 0 ]; then
             log=$(mktemp "$receipts/prewarm.XXXXXXXX")
-            printf 'MIXVI prewarm reused\n' >"$log"
+            printf 'mixVI prewarm reused\n' >"$log"
             start_loading
             finish_loading
         fi

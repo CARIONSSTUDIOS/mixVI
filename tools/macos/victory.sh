@@ -77,6 +77,6 @@ if [ "${1:-}" = run ] && [ "${VICTORY_METAL_HUD:-0}" = 1 ]; then
     export VICTORY_METAL_FPS_OVERLAY=0
 fi
 if [ "${1:-}" = run ] && [ "${VICTORY_GPU:-}" = metal ] && [ "${VICTORY_GAME_MODE:-1}" = 1 ]; then
-    exec /bin/bash tools/macos/run-game-mode.sh "$WINE" "$target_dir/MIXVI.app" "$exe" "$@"
+    exec /bin/bash tools/macos/run-game-mode.sh "$WINE" "$target_dir/mixVI.app" "$exe" "$@"
 fi
 exec "$WINE" "$exe" "$@"

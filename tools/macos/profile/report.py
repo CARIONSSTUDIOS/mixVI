@@ -322,7 +322,7 @@ def build(args):
     # the profiler attached, which is what any change has to be judged against.
     earlier = frame_budget(before, limit=12)
     parts = []
-    parts.append(f"# MIXVI profile {os.path.basename(args.report).replace('profile-', '').replace('.md', '')}\n")
+    parts.append(f"# mixVI profile {os.path.basename(args.report).replace('profile-', '').replace('.md', '')}\n")
     parts.append(f"- commit `{args.commit}`, window `{args.window_spec}` from the {args.anchor} "
                  f"({'epoch ' + str(args.window_start)} to {args.window_end}, "
                  f"{args.window_end - args.window_start}s)")

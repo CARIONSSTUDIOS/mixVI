@@ -50,7 +50,7 @@ index = '\n'.join((
 if len(index) > 1 << 20:
     raise SystemExit('The read index exceeds the runtime limit.')
 
-root = Path.home() / 'Library/Caches/MIXVI/storage-trials'
+root = Path.home() / 'Library/Caches/mixVI/storage-trials'
 root.mkdir(parents=True, exist_ok=True)
 if shutil.disk_usage(root).free < size:
     raise SystemExit('The internal SSD lacks space for the copied blocks.')

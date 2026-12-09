@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Reads one MIXVI run log and reports the run's frame numbers.
+"""Reads one mixVI run log and reports the run's frame numbers.
 
     python3 tools/macos/bench/logparse.py <log> [--window A:B] [--json]
 
-The numbers come from the log lines MIXVI already prints (`VICTORY_METAL_STATS=1`
+The numbers come from the log lines mixVI already prints (`VICTORY_METAL_STATS=1`
 gives both), and the times are counted from the log's `gameinput: GameInputCreate`
 line, which `docs/reproduce-mixvi.md` uses as the run's anchor:
 
@@ -14,7 +14,7 @@ line, which `docs/reproduce-mixvi.md` uses as the run's anchor:
 
 So `median_fps` is the median of the windows' median interval, `low5_fps` the median
 of their 95th percentiles, and `low1_fps` the worst interval of the whole window -
-not per-frame percentiles, which MIXVI does not print yet. A field the log never
+not per-frame percentiles, which mixVI does not print yet. A field the log never
 printed is `None` and reports as `-`.
 """
 

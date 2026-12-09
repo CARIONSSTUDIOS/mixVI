@@ -1,5 +1,5 @@
 //! From larp (GIMZZY build, GPL-3.0-or-later) `apps/larp/src/mips.rs`; mac: the
-//! title side of the streamed-texture port (`VICTORY_LARP_MIPS=1`), over MIXVI's
+//! title side of the streamed-texture port (`VICTORY_LARP_MIPS=1`), over mixVI's
 //! `victory_gpu::larp_layer`, without larp's replacement of the stream pager.
 //!
 //! Mip streaming's functions that name memory, replaced whole.

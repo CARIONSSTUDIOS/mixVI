@@ -7,7 +7,7 @@ larp keeps its per-program code fixes in crates/larp-shader/src/emit/by_hash/cod
 (with the shared word lists of by_hash.rs and by_hash/defrag_scan.rs). Those words
 are the title's own code with a few instructions changed, so the table is never part
 of this repository: write it outside the checkout (for example under
-~/Library/Caches/MIXVI) and point VICTORY_CODE_PATCHES at it. The format is in
+~/Library/Caches/mixVI) and point VICTORY_CODE_PATCHES at it. The format is in
 crates/victory-shader/src/code_patches.rs.
 """
 import re

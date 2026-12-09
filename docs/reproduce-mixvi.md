@@ -1,6 +1,6 @@
-# Reproduce MIXVI on Apple Silicon
+# Reproduce mixVI on Apple Silicon
 
-Use the private MIXVI repository's `main` branch and the launcher in that checkout. This is the profile used for the M4 Series S tests. It runs the x86-64 game and CrossOver Wine under Rosetta 2 and submits graphics through MIXVI's Metal bridge. The title uses a 1280×720 output and UI setting, a 1066×600 internal scene, and 1920×1080 spatial MetalFX. The profile keeps the original ray settings.
+Use the private mixVI repository's `main` branch and the launcher in that checkout. This is the profile used for the M4 Series S tests. It runs the x86-64 game and CrossOver Wine under Rosetta 2 and submits graphics through mixVI's Metal bridge. The title uses a 1280×720 output and UI setting, a 1066×600 internal scene, and 1920×1080 spatial MetalFX. The profile keeps the original ray settings.
 
 ## Set up once
 
@@ -10,8 +10,8 @@ Use the private MIXVI repository's `main` branch and the launcher in that checko
 
    ```sh
    repo_url="PASTE_PRIVATE_REPO_CLONE_URL_HERE"
-   git clone --branch main "$repo_url" MIXVI
-   cd MIXVI
+   git clone --branch main "$repo_url" mixVI
+   cd mixVI
    ./setup.sh
    sh tools/macos/metal-bridge.sh target/metal tools/macos/gnullvm-cc.sh
    file target/wine-cx/bin/wine target/metal/x86_64-unix/victory_metal.so \
@@ -34,13 +34,13 @@ export VICTORY_METAL_HUD=1
 
 tools/macos/victory.sh config
 
-mkdir -p "$HOME/Library/Logs/MIXVI"
-run_log="$HOME/Library/Logs/MIXVI/opening-$(date +%Y%m%d-%H%M%S).log"
+mkdir -p "$HOME/Library/Logs/mixVI"
+run_log="$HOME/Library/Logs/mixVI/opening-$(date +%Y%m%d-%H%M%S).log"
 tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" \
   --console series-s 2>&1 | tee "$run_log"
 ```
 
-The first launch of each MIXVI build and profile opens a preparation window and uses available shader and native Metal archive entries. The terminal prints the preparation log path and totals. Use the same executable, bridge, converter, profile and Wine prefix to reuse the completed preparation on later launches. The normal launcher uses `target/wineprefix-play` and keeps preparation receipts under `~/Library/Caches/MIXVI/Radicle/prewarm` by default.
+The first launch of each mixVI build and profile opens a preparation window and uses available shader and native Metal archive entries. The terminal prints the preparation log path and totals. Use the same executable, bridge, converter, profile and Wine prefix to reuse the completed preparation on later launches. The normal launcher uses `target/wineprefix-play` and keeps preparation receipts under `~/Library/Caches/mixVI/Radicle/prewarm` by default.
 
 For a cold test, set `VICTORY_PREWARM_REBUILD=1` so the launcher attempts every distinct shader in the pack and resolves the queued pipelines into a fresh native Metal archive. Set `VICTORY_PREWARM_BUILD_ROOT` to an absolute path outside the repository to place new cache builds on a volume with room for the generated files.
 
@@ -48,7 +48,7 @@ If preparation stops with fewer resolved pipelines than it queued, retain the fi
 
 The opening visual trial used `VICTORY_METAL_CULL_ON_REFUSAL=1` for early texture-cache cleanup and `VICTORY_METAL_PPPC_SCALAR_ORIGINS=1` for four tiled sun-shadow shaders. Both are opt-in. Record the settings and compare them against the normal renderer on the same scene.
 
-The game opens in macOS fullscreen through Launch Services. Check the Metal HUD for Game Mode and leave the game in the foreground for measurements. If the app stops before printing a runtime log, check for a macOS file-access dialog for MIXVI. For a deliberately windowed comparison, set `VICTORY_GAME_MODE=0` for every run in that comparison and record it. For manual controller testing, set `VICTORY_KEYS=` to disable scheduled Enter presses and leave `VICTORY_HOST_PADS` at its profile default.
+The game opens in macOS fullscreen through Launch Services. Check the Metal HUD for Game Mode and leave the game in the foreground for measurements. If the app stops before printing a runtime log, check for a macOS file-access dialog for mixVI. For a deliberately windowed comparison, set `VICTORY_GAME_MODE=0` for every run in that comparison and record it. For manual controller testing, set `VICTORY_KEYS=` to disable scheduled Enter presses and leave `VICTORY_HOST_PADS` at its profile default.
 
 The approximate opening reference is the diner dialogue and phone close-up, the prison title, then the first controllable cell view facing the window. Start from the same story state and compare the same shot when a transition loads at a different wall-clock time.
 
@@ -90,7 +90,7 @@ tools/macos/bench/run.sh --seconds 600 --window 60:590 --shots 30 \
   -- ~/Development/gta6-game/game_scarlett_master.exe --console series-s
 ```
 
-One bounded run, one row. The runner holds `~/Library/Caches/victory-macos/game.lock` with `/usr/bin/lockf`, so only one game runs on the Mac and a queued run waits instead of failing. It drops every inherited `VICTORY_*` except `VICTORY_GAME_DIR`, `VICTORY_CONFIG`, `VICTORY_METAL_BRIDGE_DIR`, `VICTORY_MSC_LIB`, `WINEPREFIX`, `WINE` (add more with `--keep`), sets the measured profile, and writes the commit, the dirty flag, every live switch, the chip, macOS, Wine, the Toolkit version and the cache sizes into the head of the run's log. Swap and memory pressure are sampled every 10 s. The row goes to `~/MIXVI-reports/results.tsv` and the log, samples and screenshots to `~/MIXVI-runs/<run>/`: nothing lands in the checkout.
+One bounded run, one row. The runner holds `~/Library/Caches/victory-macos/game.lock` with `/usr/bin/lockf`, so only one game runs on the Mac and a queued run waits instead of failing. It drops every inherited `VICTORY_*` except `VICTORY_GAME_DIR`, `VICTORY_CONFIG`, `VICTORY_METAL_BRIDGE_DIR`, `VICTORY_MSC_LIB`, `WINEPREFIX`, `WINE` (add more with `--keep`), sets the measured profile, and writes the commit, the dirty flag, every live switch, the chip, macOS, Wine, the Toolkit version and the cache sizes into the head of the run's log. Swap and memory pressure are sampled every 10 s. The row goes to `~/mixVI-reports/results.tsv` and the log, samples and screenshots to `~/mixVI-runs/<run>/`: nothing lands in the checkout.
 
 The frame numbers come from the lines the log already prints, measured inside `--window`: `metal frame summary` for the passes in each five-second window and `metal present intervals` for their percentiles. `median_fps` is the median of the windows' median interval, `low5_fps` the median of their 95th percentiles, `low1_fps` the worst interval of the window; a field the run never printed is `-`.
 
@@ -174,7 +174,7 @@ This run reached prison gate A106 with zero Metal command errors, 11,941 MiB pea
 
 ### Reproduce the flashback failure
 
-Use the extended profile and route above. For turns and short movement holds during the replay, set `VICTORY_KEYS_FILE` to a dedicated Wine-visible local text file before launching. For example, set `keys_file="$HOME/Library/Logs/MIXVI/replay.keys"` and export `VICTORY_KEYS_FILE="Z:$keys_file"`. From a second terminal, write space-separated keys to that file. `W A S D` move, `I J K L` turn the camera, and `Enter` is the stand-in pad's A button. Each write lasts up to two seconds. Write again to extend a hold, or clear the file to release the keys.
+Use the extended profile and route above. For turns and short movement holds during the replay, set `VICTORY_KEYS_FILE` to a dedicated Wine-visible local text file before launching. For example, set `keys_file="$HOME/Library/Logs/mixVI/replay.keys"` and export `VICTORY_KEYS_FILE="Z:$keys_file"`. From a second terminal, write space-separated keys to that file. `W A S D` move, `I J K L` turn the camera, and `Enter` is the stand-in pad's A button. Each write lasts up to two seconds. Write again to extend a hold, or clear the file to release the keys.
 
 Follow the guard from the cell through the dayroom. Give the guard room to pass at A106 and follow through the open gate. At A107, turn into the open side door on the left and let the prison office conversation run. Confirm the outdoor flashback on screen. Continue toward the teller only while the Metal log is free of out-of-memory errors.
 
@@ -241,12 +241,12 @@ Two pieces of larp (a GPL-3.0 Windows fork of VIctory, GIMZZY build) run on the 
 **Code patches** (`VICTORY_CODE_PATCHES=<file>`). larp swaps stretches of single programs' console code before translation, for wave64 code with no exact form on 32-lane waves. Examples are the water tile list's slot election, which drew black blocks in the water reflection, the waterline transmission programs, tiled local lights, the character cut-out shaders and the GPU heap defrag scan. The table holds the title's instruction words, so it never enters the repository. Write it once from your copy of the larp source:
 
 ```sh
-python3 -I tools/macos/larp-code-patches.py <larp source folder> ~/Library/Caches/MIXVI/larp/code-patches.txt
+python3 -I tools/macos/larp-code-patches.py <larp source folder> ~/Library/Caches/mixVI/larp/code-patches.txt
 ```
 
 `play-main-mac.sh` passes the file when it exists. The translation cache keys on the table, so the first launch after a new table translates every shader again (about 5 minutes on M4). The prewarm log's `code patches N applied:` line names the programs that matched.
 
-**DirectStorage store** (`VICTORY_DSTORAGE_STORE=<Windows path of a folder>`). Every finished read from a file is kept in the folder, in `data.bin` and `index.bin`. The same request later is served from the internal SSD instead of the game's archive on the external drive. `VICTORY_DSTORAGE_STORE_GB` caps it: 16 GB by default, and 32 GB from `play-main-mac.sh` when the disk has 40 GB free. The store stops adding entries at the cap, and a store found 95% full at a start begins again empty (there is no eviction of single entries). A replayed bank route with a 32 GB cap kept the 16.4 GB store, grew it to 20.6 GB and served 94% of requests from it. `VICTORY_DSTORAGE_STORE_KINDS=bcpack` keeps only BCPack requests, as larp does. `play-main-mac.sh` uses `~/Library/Caches/MIXVI/dstorage-store` when that folder exists or the disk has 24 GB free. Set `VICTORY_DSTORAGE_STORE=` to turn it off. A `dstorage store (10 s)` line reports what it served and stored.
+**DirectStorage store** (`VICTORY_DSTORAGE_STORE=<Windows path of a folder>`). Every finished read from a file is kept in the folder, in `data.bin` and `index.bin`. The same request later is served from the internal SSD instead of the game's archive on the external drive. `VICTORY_DSTORAGE_STORE_GB` caps it: 16 GB by default, and 32 GB from `play-main-mac.sh` when the disk has 40 GB free. The store stops adding entries at the cap, and a store found 95% full at a start begins again empty (there is no eviction of single entries). A replayed bank route with a 32 GB cap kept the 16.4 GB store, grew it to 20.6 GB and served 94% of requests from it. `VICTORY_DSTORAGE_STORE_KINDS=bcpack` keeps only BCPack requests, as larp does. `play-main-mac.sh` uses `~/Library/Caches/mixVI/dstorage-store` when that folder exists or the disk has 24 GB free. Set `VICTORY_DSTORAGE_STORE=` to turn it off. A `dstorage store (10 s)` line reports what it served and stored.
 
 Measured on the 16 GB M4 bank route (420 s, Series S profile, raised wired limit):
 
@@ -282,8 +282,8 @@ An earlier pair measured 54.4 / 70.6 / 60.3 against 51.7 / 69.1 / 53.3 ms. With 
 The table of the replaced functions holds the title's own instructions, so it stays out of the repository. Write it once and build with it:
 
 ```sh
-python3 -I tools/macos/larp-mips-table.py <larp source folder> ~/Library/Caches/MIXVI/larp/mips-table.rs
-export VICTORY_LARP_MIPS_TABLE=$HOME/Library/Caches/MIXVI/larp/mips-table.rs   # at build time
+python3 -I tools/macos/larp-mips-table.py <larp source folder> ~/Library/Caches/mixVI/larp/mips-table.rs
+export VICTORY_LARP_MIPS_TABLE=$HOME/Library/Caches/mixVI/larp/mips-table.rs   # at build time
 VICTORY_LARP_MIPS=1 tools/macos/play-main-mac.sh <game executable>
 ```
 
@@ -297,17 +297,17 @@ Bank route, 16 GB M4, 420 s, after the fixes below:
 | Longest gap after +70 s | 609 ms | 538 ms |
 | Peak sampled Metal allocation | 11,459 MiB | 11,709 MiB |
 | Peak swap | 1,647 MiB | 2,548 MiB |
-| MIXVI texture copies / larp textures | 1,707 / 0 MiB | 37 / 1,711 MiB |
+| mixVI texture copies / larp textures | 1,707 / 0 MiB | 37 / 1,711 MiB |
 | Title sections mapped | 8,883 MiB | 9,656 MiB |
 
-Neither run recorded GPU errors or an out-of-memory error. About 57,000 handles were handed out and 251,000 textures made. In the captures, characters' clothing showed no torn patches in the scenes reached. Texture memory moved from MIXVI's copies to larp's textures, and the title's own memory did not shrink: that saving needs larp's stream pager too. Three earlier runs found and fixed out-of-memory failures: a texture per completed change in one refresh, a staging chunk per texture (26 GB for a burst of 8,700 loaded textures), and per-handle CPU staging kept for the handle's life (8.4 GB). It is on by default whenever the table is present.
+Neither run recorded GPU errors or an out-of-memory error. About 57,000 handles were handed out and 251,000 textures made. In the captures, characters' clothing showed no torn patches in the scenes reached. Texture memory moved from mixVI's copies to larp's textures, and the title's own memory did not shrink: that saving needs larp's stream pager too. Three earlier runs found and fixed out-of-memory failures: a texture per completed change in one refresh, a staging chunk per texture (26 GB for a burst of 8,700 loaded textures), and per-handle CPU staging kept for the handle's life (8.4 GB). It is on by default whenever the table is present.
 
 ### larp's stream pager
 
-With larp's streamed-texture system on, `play-main-mac.sh` also replaces the title's streaming pager with larp's allocator (`crates/victory-gpu/src/larp_pager.rs`, `apps/victory/src/larp_pager_hooks.rs`) whenever its table exists. On the console the pager maps the whole stream pool, 63,632 pages or 3,977 MiB as a Series S, under its windows at the graphics init, so MIXVI backed all of it with Metal heaps. larp's allocator publishes one arena of plain title memory as both windows instead. It commits pages only where it hands memory out, and texture levels take none of it because they live under handles. Each commit is wrapped for the GPU. A block given back has its wraps removed without a wait, and its pages are freed once the GPU work queued before that has finished. A hand-out of such pages takes them as they are. DirectStorage keeps the destinations of requests in flight, so a block a read still writes is not handed out again. Write the table once:
+With larp's streamed-texture system on, `play-main-mac.sh` also replaces the title's streaming pager with larp's allocator (`crates/victory-gpu/src/larp_pager.rs`, `apps/victory/src/larp_pager_hooks.rs`) whenever its table exists. On the console the pager maps the whole stream pool, 63,632 pages or 3,977 MiB as a Series S, under its windows at the graphics init, so mixVI backed all of it with Metal heaps. larp's allocator publishes one arena of plain title memory as both windows instead. It commits pages only where it hands memory out, and texture levels take none of it because they live under handles. Each commit is wrapped for the GPU. A block given back has its wraps removed without a wait, and its pages are freed once the GPU work queued before that has finished. A hand-out of such pages takes them as they are. DirectStorage keeps the destinations of requests in flight, so a block a read still writes is not handed out again. Write the table once:
 
 ```sh
-python3 -I tools/macos/larp-pager-table.py <larp source folder> ~/Library/Caches/MIXVI/larp/pager-table.rs
+python3 -I tools/macos/larp-pager-table.py <larp source folder> ~/Library/Caches/mixVI/larp/pager-table.rs
 ```
 
 Bank route, 16 GB M4, 420 s, with the texture system:
@@ -324,7 +324,7 @@ Neither run recorded GPU errors, an out-of-memory error or a hang, and the chara
 
 ### larp's lights and shadows
 
-larp marks 20 of the title's lighting and shadow programs whose console waves must be computed whole on a host of 32-lane waves (larp's `by_hash` `WHOLE`). One wave there is a tile or a probe, and each half-wave on its own computes half-tile results. Adding larp's 13 wave-wide and console-branches programs to `VICTORY_HALVES_WHOLE_WAVE_LDS` (not a default: see below), MIXVI's list of programs whose whole-wave walk orders the wave's group memory. They are hair shadow masks, irradiance-cache shading and its secondary pass, world-space cluster lights, tiled local lights, the deferred sky-probe fallback, the particle light atlas, projected decal resolve, density readback gathering, shader-bin offsets, diffusion gathering and opaque tiling. larp's six lane-pairs programs, the tiled cascade-shadow passes, have their own form (next section).
+larp marks 20 of the title's lighting and shadow programs whose console waves must be computed whole on a host of 32-lane waves (larp's `by_hash` `WHOLE`). One wave there is a tile or a probe, and each half-wave on its own computes half-tile results. Adding larp's 13 wave-wide and console-branches programs to `VICTORY_HALVES_WHOLE_WAVE_LDS` (not a default: see below), mixVI's list of programs whose whole-wave walk orders the wave's group memory. They are hair shadow masks, irradiance-cache shading and its secondary pass, world-space cluster lights, tiled local lights, the deferred sky-probe fallback, the particle light atlas, projected decal resolve, density readback gathering, shader-bin offsets, diffusion gathering and opaque tiling. larp's six lane-pairs programs, the tiled cascade-shadow passes, have their own form (next section).
 
 Bank route, 16 GB M4, 420 s, with larp's texture system and pager:
 
@@ -341,7 +341,7 @@ Watching the run live, the phone screen did not light up and characters' hair di
 
 ### larp's lane pairs for tiled shadows
 
-larp translates the six tiled cascade-shadow programs (`CS_ShadowRenderTiledCascades*` and `CS_ShadowRenderTiledMiscAlphaPPPC`, larp's `Rule::LanePairs`) as the console runs them, with every host thread carrying two console lanes. Each console wave is one 8 x 8 tile whose depth range and votes are wave-wide. Split into two 32-lane waves, each half gets its own. Paired, one 32-lane host wave holds the whole console wave, so nothing crosses between host waves. MIXVI now has the same form: the structurizer keeps each branch on a lane mask as the wave's one decision (`structure::structure_wide`), the lowering lowers the program for 64-lane waves with those branches as wave votes, and larp's pass (`emit/bitcode/pairs.rs`) rewrites the module for 32-lane waves (`Shader::pair_lanes`). It is on by default for those six programs (`crates/victory-gpu/src/mac_switches.rs`). `VICTORY_LARP_LANE_PAIRS=0` turns it off. A program the pairing refuses keeps its other forms. `victory translate --cache` prints a `lane pairs` line naming each of the six as paired or refused, when the translation is fresh.
+larp translates the six tiled cascade-shadow programs (`CS_ShadowRenderTiledCascades*` and `CS_ShadowRenderTiledMiscAlphaPPPC`, larp's `Rule::LanePairs`) as the console runs them, with every host thread carrying two console lanes. Each console wave is one 8 x 8 tile whose depth range and votes are wave-wide. Split into two 32-lane waves, each half gets its own. Paired, one 32-lane host wave holds the whole console wave, so nothing crosses between host waves. mixVI now has the same form: the structurizer keeps each branch on a lane mask as the wave's one decision (`structure::structure_wide`), the lowering lowers the program for 64-lane waves with those branches as wave votes, and larp's pass (`emit/bitcode/pairs.rs`) rewrites the module for 32-lane waves (`Shader::pair_lanes`). It is on by default for those six programs (`crates/victory-gpu/src/mac_switches.rs`). `VICTORY_LARP_LANE_PAIRS=0` turns it off. A program the pairing refuses keeps its other forms. `victory translate --cache` prints a `lane pairs` line naming each of the six as paired or refused, when the translation is fresh.
 
 Fresh build, every cache made again (shaders, pipelines, textures), opening route from the arrest, 16 GB M4, 250 s, with larp's texture system, pager, rain fix and lane pairs, against the same route on main before them:
 
@@ -365,7 +365,7 @@ The pager can still hang. The same fresh build on the bank route, which also sta
 In rain the title draws a top-down depth map around the camera and turns it into the world heights that the fog march and the weathering read. The build reads the height range from the rain phase when the render thread records it, and by then the next tick may have written the next frame's range, so the ground fog jumps for a frame whenever the range changes. larp copies the range at the phase's prepare, where the view is copied, and points the build's two reads at the copy (`apps/victory/src/larp_rain_hooks.rs`). Its table holds the title's code, so write it once outside the checkout; `play-main-mac.sh` builds it in whenever it exists, and `VICTORY_LARP_RAIN=0` leaves the title's reads:
 
 ```sh
-python3 -I tools/macos/larp-rain-table.py <larp source folder> ~/Library/Caches/MIXVI/larp/rain-table.rs
+python3 -I tools/macos/larp-rain-table.py <larp source folder> ~/Library/Caches/mixVI/larp/rain-table.rs
 ```
 
 The game prints `larp rain      on` at the start when the hooks are placed.

@@ -1621,7 +1621,7 @@ static void window_frame_path(char *buf, size_t n)
 {
     const char *home = getenv("HOME");
     if (!home || !home[0]) { buf[0] = '\0'; return; }
-    snprintf(buf, n, "%s/Library/Caches/MIXVI/window-frame.txt", home);
+    snprintf(buf, n, "%s/Library/Caches/mixVI/window-frame.txt", home);
 }
 
 static void save_window_frame(NSWindow *window)
@@ -1632,7 +1632,7 @@ static void save_window_frame(NSWindow *window)
     char dir[PATH_MAX], path[PATH_MAX];
     const char *home = getenv("HOME");
     if (!home || !home[0]) return;
-    snprintf(dir, sizeof(dir), "%s/Library/Caches/MIXVI", home);
+    snprintf(dir, sizeof(dir), "%s/Library/Caches/mixVI", home);
     mkdir(dir, 0755);
     window_frame_path(path, sizeof(path));
     FILE *fp = fopen(path, "w");
@@ -2653,7 +2653,7 @@ static void *discord_rpc_loop(void *arg)
                 snprintf(state, sizeof(state), "%s", console_name);
             }
             char det_esc[128], st_esc[256], payload[768], resp[1024];
-            discord_escape_json("MIXVI (Apple Silicon)", det_esc, sizeof(det_esc));
+            discord_escape_json("mixVI (Apple Silicon)", det_esc, sizeof(det_esc));
             discord_escape_json(state, st_esc, sizeof(st_esc));
             int plen = snprintf(payload, sizeof(payload),
                 "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%u,\"activity\":{\"details\":\"%s\",\"state\":\"%s\",\"timestamps\":{\"start\":%lld}}},\"nonce\":\"%llu\"}",

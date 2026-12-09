@@ -825,17 +825,6 @@ fn settings_key(build: &[u8; 32], options: mix_shader::emit::Options) -> [u8; 32
     } else {
         key
     };
-    // And the strand hair's vertex program's ribbon width scaled
-    // (`MIX_HAIR_WIDTH_SCALE=<k>`, mac); off, nothing.
-    let key = if let Some(k) = options.strand_width_scale {
-        let mut h = blake3::Hasher::new();
-        h.update(&key);
-        h.update(b"strand width scale");
-        h.update(&k.to_le_bytes());
-        *h.finalize().as_bytes()
-    } else {
-        key
-    };
     // And the strand hair's pixel program without its own kills
     // (`MIX_HAIR_NO_CULL=1`, mac); off, nothing.
     let key = if options.strand_no_kill {
@@ -950,8 +939,6 @@ pub(crate) fn runtime_options() -> mix_shader::emit::Options {
         quad_sample_mask: crate::mac_switches::sample_mask(),
         // Per program (`host_shader_with`, `MIX_HAIR_NO_CULL`).
         strand_no_kill: false,
-        // Per program (`host_shader_with`, `MIX_HAIR_WIDTH_SCALE`).
-        strand_width_scale: None,
         // Only for the BVH builder's pipelines, which ask for it
         // (`crate::pipeline::builder`).
         thread_counts: false,

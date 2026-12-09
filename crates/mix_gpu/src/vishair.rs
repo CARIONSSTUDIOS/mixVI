@@ -543,8 +543,7 @@ pub(crate) fn strand_widths(record: &[u8], strands: &[u8], flag: u32) -> Option<
 }
 
 /// One window's strand draws' ribbon width seeds: the `f16` in bits 16-31 of
-/// each draw's third root constant merged into a translation override
-/// (`MIX_HAIR_WIDTH_SCALE`, `mix_shader::emit`).
+/// each draw's third root constant, as the vertex program takes them.
 #[derive(Debug, Default)]
 struct WidthSeeds {
     /// The least and the most seed the window's draws asked for.

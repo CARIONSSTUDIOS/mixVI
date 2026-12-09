@@ -1360,6 +1360,41 @@ fn take_detile(frame: u64) -> Option<(super::Stream, Vec<super::texture::Staging
     }
 }
 
+/// mac: a change of larp's streamed handles landed between two refreshes
+/// (`MIX_LARP_STREAM_AHEAD=1`, `larp_textures::stream_ahead`): its drain runs
+/// now, on the thread that landed it, instead of at the frame's next refresh.
+///
+/// This is what `queue::upload_viewed` does for a mid-frame `sync_heaps` upload,
+/// on the same lock and through the same job: the copies it records are
+/// committed in `SUBMIT`'s order like every other buffer, so a batch enqueued
+/// before them cannot run after, and the copies read bytes of ours (the handle's
+/// staging), not title pages. Only the drain runs, not the frame's own refresh:
+/// `refresh_untried` and the frame's textures are not this thread's business.
+///
+/// The budget is the frame's, not this thread's: `larp_textures::hand_over` is
+/// the frame's own `drain`, with the frame's `Slot` and the frame's `Room`, so a
+/// frame detiles no more than it did and the render thread is not asked for
+/// anything new --- it waits for `UPLOAD_LOCK`, as it already does for another
+/// thread's mid-frame upload, and only for what the frame's budget already
+/// allowed.
+pub(super) fn ahead() {
+    if super::metal().is_none() || !super::larp_textures::pending() {
+        return;
+    }
+    let _guard = {
+        let _at = stall_watch::enter(Site::UploadLock);
+        UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    let _at = stall_watch::enter(Site::UploadViewed);
+    let frame = crate::frame::current();
+    let mut uploads = super::Stream::default();
+    let staging = super::larp_textures::hand_over(&mut uploads, frame);
+    if uploads.is_empty() {
+        return;
+    }
+    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: Box::new(uploads), staging });
+}
+
 /// The uploads frame `frame`'s viewed textures need, detiled into a stream of
 /// their own, and the staging memory to keep until the GPU has run it: the
 /// whole refresh when `full`, else what a mid-frame `sync_heaps` queued since.

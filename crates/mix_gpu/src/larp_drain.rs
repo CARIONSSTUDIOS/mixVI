@@ -182,6 +182,135 @@ pub fn room(per_frame: Duration) -> u64 {
 /// lands in is not the one the drain is long.
 pub const BAND_BYTES: u64 = 1 << 20;
 
+/// The bytes one frame may detile, across **every** drain of it: opened by the
+/// frame's first drain and spent by each drain of the frame after it.
+///
+/// The [`Slot`] was already the frame's --- one deadline, however many drains
+/// the frame has --- but the bytes were one drain's ([`room`]), which was enough
+/// while a frame had one drain. A frame has more: `queue::upload_viewed` routes
+/// a mid-frame submission to `collect_uploads` when a change is pending, so
+/// `c8-a`'s windows show 1.5-3.5 drains a frame and up to 7.4. What stopped the
+/// second drain of a frame was the *time* allowance being spent, which leaves it
+/// making one change. A drain handed over at the landing (`MIX_LARP_STREAM_AHEAD`,
+/// `larp_textures::hand_over`) runs early in a frame, while that allowance is
+/// fresh, so without this it would detile a room of its own: two rooms, about
+/// 8 ms of detile a frame behind a budget that says 4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    frame: u64,
+    room: u64,
+    spent: u64,
+}
+
+impl Room {
+    /// A room opened for no frame yet: the first [`Room::open`] is a new one.
+    pub const fn new() -> Self {
+        Room { frame: u64::MAX, room: 0, spent: 0 }
+    }
+
+    /// The room of `frame`: `room` is what one frame may detile
+    /// ([`room`], `u64::MAX` where there is no bound). A frame this has not
+    /// seen starts again from nothing spent; a frame it has keeps what its
+    /// drains left.
+    pub fn open(&mut self, frame: u64, room: u64) -> &mut Self {
+        if self.frame != frame {
+            self.frame = frame;
+            self.room = room;
+            self.spent = 0;
+        }
+        self
+    }
+
+    /// The bytes this frame has left to detile.
+    pub fn left(&self) -> u64 {
+        self.room.saturating_sub(self.spent)
+    }
+
+    /// Charges the `bytes` a drain of this frame detiled.
+    pub fn spend(&mut self, bytes: u64) {
+        self.spent = self.spent.saturating_add(bytes);
+    }
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Room::new()
+    }
+}
+
+/// The buckets of [`Wait`]'s histogram: a change that waited 0..=32 frames is
+/// counted where it waited, and one that waited longer than 32 is counted in
+/// the last bucket.
+const WAIT_BUCKETS: usize = 33;
+
+/// How long the changes of a window waited between landing and their hand-over,
+/// in frames: counted by the drain that takes a change, from the frame the
+/// change completed in to the frame the drain is in.
+///
+/// This is the wait this port had no number for. The logs before it had
+/// `waiting` --- the ready list at the moment the 5 s line printed, a backlog
+/// count and not a latency --- and `drains`; nothing said how many frames a
+/// change sat in the ready list. A change that lands just before a submission
+/// of its own frame is taken within a fraction of a frame (`upload_viewed`
+/// routes a mid-frame submission when one is pending); one that lands after the
+/// frame's last submission waits for the next frame's refresh, which is a
+/// refresh it did not need to wait for (`MIX_LARP_STREAM_AHEAD`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wait {
+    /// The changes this window counted.
+    pub taken: u64,
+    /// The longest one waited, frames.
+    pub max: u32,
+    /// How many changes waited 0..=32 frames, and how many waited more
+    /// (the last bucket).
+    buckets: [u32; WAIT_BUCKETS],
+}
+
+impl Default for Wait {
+    fn default() -> Self {
+        Wait::new()
+    }
+}
+
+impl Wait {
+    /// A window with nothing in it.
+    pub const fn new() -> Self {
+        Wait { taken: 0, max: 0, buckets: [0; WAIT_BUCKETS] }
+    }
+
+    /// Notes one change that waited `frames` frames for its hand-over.
+    pub fn note(&mut self, frames: u32) {
+        self.taken += 1;
+        self.max = self.max.max(frames);
+        let bucket = (frames as usize).min(WAIT_BUCKETS - 1);
+        self.buckets[bucket] = self.buckets[bucket].saturating_add(1);
+    }
+
+    /// The wait of the middle change, frames: the lower median, so half the
+    /// changes of the window waited this many frames or fewer. A median of 32
+    /// is "32 frames or more" --- the last bucket --- and `max` says how much
+    /// more.
+    pub fn med(&self) -> u32 {
+        if self.taken == 0 {
+            return 0;
+        }
+        let middle = self.taken.div_ceil(2);
+        let mut seen = 0u64;
+        for (frames, &count) in self.buckets.iter().enumerate() {
+            seen += u64::from(count);
+            if seen >= middle {
+                return frames as u32;
+            }
+        }
+        WAIT_BUCKETS as u32 - 1
+    }
+
+    /// The window so far, and a new one started: what the line reads.
+    pub fn take(&mut self) -> Wait {
+        std::mem::take(self)
+    }
+}
+
 /// Where one change's upload got to: the slice, the texture's own level and the
 /// first row of it still to upload. [`At::default`] is nothing uploaded yet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -546,6 +675,240 @@ mod tests {
         let next = take_pieces(&pieces, At { slice: last.slice, level: last.level, row: last.rows.end }, BAND_BYTES, true);
         assert_eq!(next.start, three.end, "the frame after starts where this one stopped");
         assert_eq!(next.len(), 1);
+    }
+
+    /// A small change: a 1024 x 1024 BC7 texture's two levels, 1.25 MiB, so it
+    /// fits in what a frame's room has left after an ordinary refresh.
+    fn a_small_change() -> (Vec<Piece>, u64) {
+        let blocks = |level: u32| (256u32 >> level).max(1);
+        let at = move |level: u32| Level { rows: blocks(level), row_bytes: u64::from(blocks(level)) * 16, one_slice: true };
+        let pieces = pieces((0, 2), 1, at);
+        let bytes = pieces.iter().map(|p| p.bytes).sum();
+        (pieces, bytes)
+    }
+
+    /// A change that lands between two refreshes is handed over in the frame it
+    /// landed in, out of what that frame has left --- not out of a room of its
+    /// own. The frame's one drain used to be the reason this never came up: a
+    /// frame has 1.5-3.5 drains in `c8-a`'s windows, and a hand-over at the
+    /// landing runs early in a frame, where the time allowance is still fresh.
+    ///
+    /// Fails on the drain that read [`room`] a drain (`left` returning `self.room`):
+    /// every assertion about `left` here is the difference.
+    #[test]
+    fn a_change_that_lands_while_the_frame_has_room_is_handed_over_in_that_frame() {
+        let budget = ms(4);
+        let room = room(budget);
+        let mut frame = Room::new();
+        // The frame's refresh took one band of a change, and no more.
+        frame.open(41, room).spend(BAND_BYTES);
+        assert_eq!(frame.open(41, room).left(), room - BAND_BYTES, "a second drain of a frame opened a room of its own");
+        // The change that lands after it takes the leftovers, and all of it
+        // fits: it is whole before the next refresh.
+        let (pieces, bytes) = a_small_change();
+        assert!(bytes < frame.open(41, room).left(), "the change is what the frame had left");
+        let taken = take_pieces(&pieces, At::default(), frame.open(41, room).left(), true);
+        assert_eq!(taken, 0..pieces.len(), "a change that landed between two refreshes was not handed over in its own frame");
+        frame.spend(bytes);
+        // What the frame has left is its one room less both drains' bytes: the
+        // hand-over did not open a second one.
+        assert_eq!(frame.open(41, room).left(), room - BAND_BYTES - bytes, "the frame's own total");
+        // The next frame is a whole room again, so the wait is one frame's, not for ever.
+        assert_eq!(frame.open(42, room).left(), room);
+    }
+
+    /// A frame's bytes are the frame's: its refresh and every drain it hands
+    /// over come out of one room, so no frame detiles two. This is the test the
+    /// brief's "the frame's bytes never exceed the room" is read from, with the
+    /// change a piece of the way in at the end of each frame and no byte going
+    /// twice.
+    #[test]
+    fn no_frames_drains_detile_more_than_its_one_room() {
+        let (pieces, total) = a_4k_change();
+        let room = room(ms(4));
+        // Each drain's first change takes a piece whatever the room, so a frame
+        // of three drains may go a piece past its room --- and no further.
+        let slack = 3 * BAND_BYTES;
+        let mut frame = Room::new();
+        let mut at = At::default();
+        let mut frames = Vec::new();
+        let mut reached = false;
+        for number in 1..=8u64 {
+            // The frame's refresh, then, in the same frame, two changes handed
+            // over at their landings: three drains, one room.
+            let mut bytes = 0u64;
+            for _ in 0..3 {
+                if reached {
+                    break;
+                }
+                let taken = take_pieces(&pieces, at, frame.open(number, room).left(), true);
+                if taken.is_empty() {
+                    break;
+                }
+                let last = &pieces[taken.end - 1];
+                at = At { slice: last.slice, level: last.level, row: last.rows.end };
+                let took = pieces[taken.clone()].iter().map(|p| p.bytes).sum::<u64>();
+                bytes += took;
+                // The drain's bytes are the frame's the moment it detiled them.
+                frame.spend(took);
+                reached = taken.end == pieces.len();
+            }
+            frames.push(bytes);
+            if reached {
+                break;
+            }
+        }
+        assert!(reached, "the frames did not reach the end of the change: {frames:?}");
+        assert_eq!(frames.iter().sum::<u64>(), total, "every byte of the change went, once");
+        for (number, bytes) in frames.iter().enumerate() {
+            assert!(
+                *bytes <= room + slack,
+                "frame {} detiled {bytes} bytes of a {room} byte room plus a piece a drain",
+                number + 1
+            );
+        }
+        assert!(frames.len() > 1, "one frame paid for the whole change: {frames:?}");
+    }
+
+    /// The wait a change has for its hand-over, as the window keeps it: every
+    /// change counted, the longest, and the middle one's --- the number the
+    /// logs did not have (`waiting` is a backlog, not a latency).
+    #[test]
+    fn a_windows_waits_are_the_frames_its_changes_waited_and_the_median_of_them() {
+        let mut window = Wait::default();
+        assert_eq!((window.taken, window.max, window.med()), (0, 0, 0), "no change took, no wait");
+        for frames in [0, 0, 1, 3] {
+            window.note(frames);
+        }
+        assert_eq!(window.taken, 4);
+        assert_eq!(window.max, 3, "the longest wait is the window's");
+        assert_eq!(window.med(), 0, "the middle change of [0, 0, 1, 3] waited no frame");
+        // A change that waits for the frame's next refresh, which is the case a
+        // hand-over at the landing takes away: one frame, every one of them.
+        let mut refresh = Wait::default();
+        for _ in 0..10 {
+            refresh.note(1);
+        }
+        assert_eq!((refresh.med(), refresh.max), (1, 1));
+        // Past the last bucket the histogram counts it there and `max` says how
+        // much more: 32 is "32 frames or more".
+        let mut far = Wait::default();
+        far.note(100);
+        assert_eq!((far.med(), far.max), (32, 100));
+        // What the line reads is this window, and the next starts at nothing.
+        let taken = window.take();
+        assert_eq!(taken.taken, 4, "the window that went is the one that had the changes");
+        assert_eq!(window, Wait::default(), "a window taken is an empty one");
+        assert_eq!(window.take().taken, 0);
+    }
+
+    /// Stream-ahead's content test, in the style of the change-a-piece-a-frame
+    /// one above: a frame's refresh detiles part of one change, and **another**
+    /// change lands after that refresh and is handed over in the same frame. The
+    /// hand-over takes what the frame has left, not a room of its own, and each
+    /// level of the second change assembles to exactly the bytes its whole level
+    /// detiles to --- none of the first change's, no row twice, no row skipped.
+    ///
+    /// Fails on the drain that read [`room`] a drain: the second change would
+    /// take a whole room of its own and the frame's total would be two.
+    #[test]
+    fn a_change_handed_over_at_its_landing_detiles_to_the_bytes_its_whole_level_detiles_to() {
+        use mix_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+        let layout = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex2d,
+            width: 2048,
+            height: 2048,
+            depth_or_array: 1,
+            mips: 4,
+            format: 77,
+            samples: 1,
+            swizzle: Swizzle::SW_4KB_S,
+        })
+        .expect("a console layout")
+        .planes[0]
+            .layout
+            .clone();
+        let element = layout.desc.element_bytes as usize;
+        let levels = (0, 4);
+        let pieces = pieces(levels, 1, of_layout(&layout, 0));
+        // Two changes of one shape, each with bytes of its own, so a band of the
+        // frame's refresh landing in the hand-over's image shows.
+        let tiled = |step: usize| -> Vec<u8> { (0..layout.size as usize).map(|i| (i.wrapping_mul(step) >> 13) as u8).collect() };
+        let refresh_bytes = tiled(2_654_435_761);
+        let landed_bytes = tiled(1_103_515_245);
+        // A room of three bands, so the frame's refresh takes one and its
+        // hand-over the two that are left: the exact numbers the two drains are
+        // read against.
+        let room_bytes = 3 << 20;
+        let mut frame = Room::new();
+        // Frame 41's refresh: one band of the change that was already there.
+        let half = 1 << 20;
+        let refresh = take_pieces(&pieces, At::default(), half, true);
+        let took = pieces[refresh.clone()].iter().map(|p| p.bytes).sum::<u64>();
+        assert!(took <= half, "the refresh detiled {took} of {half} bytes");
+        frame.open(41, room_bytes).spend(took);
+        // The change that lands after it, a frame's leftovers to be handed over
+        // with: a piece at a time, from where the frame's own drain stopped.
+        let mut got: Vec<Vec<u8>> = (levels.0..levels.1)
+            .map(|level| {
+                let info = &layout.mips[level as usize];
+                vec![0u8; info.width as usize * element * info.height as usize]
+            })
+            .collect();
+        let mut at = At::default();
+        let mut frames = Vec::new();
+        let mut number = 41u64;
+        let mut went = 0usize;
+        loop {
+            let taken = take_pieces(&pieces, at, frame.open(number, room_bytes).left(), true);
+            if taken.is_empty() {
+                break;
+            }
+            let mut bytes = 0u64;
+            for piece in &pieces[taken.clone()] {
+                let info = &layout.mips[piece.level as usize];
+                let row = info.width as usize * element;
+                let mut band = vec![0u8; piece.bytes as usize];
+                layout
+                    .detile_rows_band(&landed_bytes, piece.level, 0, &mut band, row, piece.rows.clone())
+                    .expect("detiled");
+                let from = piece.rows.start as usize * row;
+                got[piece.level as usize][from..from + band.len()].copy_from_slice(&band);
+                bytes += piece.bytes;
+                at = At { slice: piece.slice, level: piece.level, row: piece.rows.end };
+            }
+            frame.spend(bytes);
+            frames.push((number, bytes));
+            went = taken.end;
+            number += 1;
+            assert!(frames.len() < 100, "the hand-over did not reach the end of the change");
+        }
+        let (landing_frame, landing_bytes) = frames[0];
+        assert_eq!(landing_frame, 41, "a change that landed between two refreshes waited for the next one");
+        // It took the frame's leftovers, and the frame's two drains are one room.
+        assert_eq!(landing_bytes, room_bytes - took, "the hand-over took what the frame had left");
+        assert_eq!(frames[0].1 + took, room_bytes, "frame 41 detiled its room between its two drains");
+        assert_eq!(frames.iter().map(|(_, bytes)| bytes).sum::<u64>(), pieces.iter().map(|p| p.bytes).sum::<u64>(), "every byte of the change went, once");
+        assert_eq!(went, pieces.len(), "the frames reached the end of the change");
+        // The bytes, not the sizes: each level of the change the landing brought
+        // is what its whole level detiles to.
+        for (level, got) in got.iter().enumerate() {
+            let info = &layout.mips[level];
+            let row = info.width as usize * element;
+            let image = row * info.height as usize;
+            let mut whole = vec![0u8; image];
+            layout.detile(&landed_bytes, level as u32, 0, &mut whole, row, image).expect("detiled");
+            assert_eq!(got, &whole, "level {level} of a change handed over at its landing is not the level whole");
+        }
+        // The frame's refresh brought bytes of its own, and a level made from
+        // those is not this one: the hand-over assembled the change that landed,
+        // not the one the frame was already on.
+        let info = &layout.mips[0];
+        let row = info.width as usize * element;
+        let image = row * info.height as usize;
+        let mut refreshed = vec![0u8; image];
+        layout.detile(&refresh_bytes, 0, 0, &mut refreshed, row, image).expect("detiled");
+        assert_ne!(got[0], refreshed, "the hand-over's image is the frame's refresh instead of the change that landed");
     }
 
     #[test]

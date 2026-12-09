@@ -98,6 +98,11 @@ struct State {
     loaded: std::collections::HashSet<u64>,
     /// Changes complete and not yet uploaded: (handle, first level).
     ready: Vec<(u64, u32)>,
+    /// The frame each handle's last change completed in, for the wait it has
+    /// for its drain (`crate::larp_drain::Wait`): the number the 5 s line's
+    /// `ready_wait_med` and `ready_wait_max` are read from. A handle's entry is
+    /// its last change's, and it goes when a drain takes the handle.
+    landed_at: HashMap<u64, u64>,
     /// Changes whose texture is made and only part of its levels uploaded: the
     /// drain stopped at a [`crate::larp_drain::Piece`]. Their bytes are in the
     /// `Change` itself, so nothing of them is lost while they wait, and the
@@ -201,12 +206,21 @@ pub(crate) fn is_read_buffer(at: usize, len: usize) -> bool {
     on() && with(|s| s.mips.buffer_of(at, len).is_some())
 }
 
-/// A storage request into a handle's read buffer has ended.
+/// A storage request into a handle's read buffer has ended. With
+/// [`stream_ahead`] on, a change this completes is handed over now, on this
+/// thread, instead of at the frame's next refresh ([`hand_over`]).
 pub(crate) fn landed(at: usize, len: usize, ok: bool) {
-    with(|s| {
+    let completed = with(|s| {
+        let before = s.ready.len();
         let events = s.mips.landed(at, len, ok);
         apply(s, events);
+        // `apply` pushes a change of a handle when its last read lands, so a
+        // longer ready list is a change that is whole now.
+        stream_ahead() && s.ready.len() > before
     });
+    if completed {
+        super::queue::ahead();
+    }
 }
 
 fn apply(s: &mut State, events: Vec<Event>) {
@@ -226,7 +240,14 @@ fn apply(s: &mut State, events: Vec<Event>) {
                     }
                 }
             }
-            Event::Complete { handle, first, .. } => s.ready.push((handle, first)),
+            Event::Complete { handle, first, .. } => {
+                // The frame it completed in, which is the wait this change has
+                // for its drain (`crate::larp_drain::Wait`). A handle's newer
+                // change replaces the frame: the older one is the one the take
+                // drops.
+                s.landed_at.insert(handle, crate::frame::current());
+                s.ready.push((handle, first));
+            }
         }
     }
 }
@@ -253,6 +274,7 @@ pub(crate) fn release(handle: u64) {
     let (shown, partial) = with(|s| {
         let _ = s.mips.release(handle);
         s.ready.retain(|(h, _)| *h != handle);
+        s.landed_at.remove(&handle);
         s.loaded.remove(&handle);
         // A change the drain stopped at a piece of goes with the handle: its
         // texture was never shown, so nothing is left to show it, and the bytes
@@ -392,6 +414,15 @@ static WORST: Mutex<crate::larp_drain::Worst> = Mutex::new(crate::larp_drain::Wo
 });
 
 static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The window's waits for a hand-over, in frames
+/// ([`crate::larp_drain::Wait`]): the number the 5 s line's `ready_wait_med`
+/// and `ready_wait_max` are read from.
+static WAITS: Mutex<crate::larp_drain::Wait> = Mutex::new(crate::larp_drain::Wait::new());
+/// Drains a landed change asked for ([`hand_over`]), and the CPU time they took
+/// in the window: the cost the frame path does not pay, so it is not in
+/// `upload_parts_ms`.
+static AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AHEAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Textures made for a handle that already had one: a change grew it because
 /// it brought a level finer than the texture was allocated for.
 static REMAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -409,6 +440,26 @@ static IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// them ([`loaded_texture_released`]).
 static LOADED_NAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LOADED_RELEASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a change is handed over at its landing, on the thread that landed it,
+/// instead of at the frame's next refresh (`MIX_LARP_STREAM_AHEAD=1`; off by
+/// default until a game A/B).
+///
+/// The drain runs at the texture refresh ([`drain`], from `queue::upload_viewed`
+/// before a submission), so a change whose reads all land after the frame's last
+/// submission waits for the next frame's first one --- a refresh it did not need
+/// to wait for. `a21-ctl`/`a22-ctl` drain 1.6-2.1 times a frame at the median and
+/// 7.4 at the worst, so most changes already go in their own frame; what is left
+/// is that last gap, up to a `frame_ms` (44-49 ms at those runs' fps), which is
+/// what `crate::larp_drain::Wait` now measures. With this on, the change is
+/// drained where it lands, inside the same frame's budget: the same
+/// [`crate::larp_drain::Slot`] and the same [`crate::larp_drain::Room`], so a
+/// frame detiles no more than it did, and the work is on the dstorage worker's
+/// thread rather than the frame's ([`hand_over`]).
+pub(crate) fn stream_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MIX_LARP_STREAM_AHEAD"))
+}
 
 /// Whether a handle's texture is made once at its whole chain and later
 /// changes upload only the levels they bring into it (`MIX_LARP_MIPS_IN_PLACE=1`).
@@ -498,6 +549,25 @@ fn frame_allowance(frame: u64, per_frame: std::time::Duration) -> Option<crate::
     crate::larp_drain::allowance(&mut slot, frame, std::time::Instant::now(), per_frame)
 }
 
+/// The bytes of the frame this drain makes for are the frame's:
+/// [`crate::larp_drain::Room`], opened by its first drain and spent by each
+/// drain of it, so a frame that drains it, hands a change over at a landing and
+/// drains again detiles one room between them, not three. Every drain of the
+/// port runs under the queue's `UPLOAD_LOCK` (`upload_viewed`, its detile thread
+/// and `queue::ahead`), so the room is read and spent without a race.
+static ROOM: Mutex<crate::larp_drain::Room> = Mutex::new(crate::larp_drain::Room::new());
+
+/// What `frame` has left of its room: the bytes this drain may detile.
+fn frame_room(frame: u64, per_frame: std::time::Duration) -> u64 {
+    let mut room = ROOM.lock().unwrap_or_else(|e| e.into_inner());
+    room.open(frame, crate::larp_drain::room(per_frame)).left()
+}
+
+/// Charges what a drain of `frame` detiled against the frame's room.
+fn spend_room(bytes: u64) {
+    ROOM.lock().unwrap_or_else(|e| e.into_inner()).spend(bytes);
+}
+
 /// Whether `t` is a texture of `desc`'s shape, declared to the end of its
 /// chain: one a change of `desc` may upload into, once it holds that change's
 /// levels (else the change's texture replaces it).
@@ -566,9 +636,10 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
     let most = if burst_fix() { crate::larp_mips::BURST_CHANGES } else { usize::MAX };
     let started = std::time::Instant::now();
     // The bytes this frame may detile and upload: the same budget in bytes
-    // ([`crate::larp_drain::room`]). A change bigger than this is uploaded over
-    // the frames after it, a piece a frame, and is shown only when whole.
-    let room = crate::larp_drain::room(per_frame);
+    // ([`crate::larp_drain::room`]), less what the frame's drains before this
+    // one spent ([`ROOM`]). A change bigger than this is uploaded over the
+    // frames after it, a piece a frame, and is shown only when whole.
+    let room = frame_room(frame, per_frame);
     // The take's own time, read by the fill's last step: it runs inside
     // `larp_fill::fill`, under the handle state, so the closure keeps it.
     let take_us = std::cell::Cell::new(0u64);
@@ -609,7 +680,24 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
     for (old, slots) in made.retired {
         retire(old, slots);
     }
+    // What this drain detiled is the frame's now: the next drain of the same
+    // frame has what is left, and a frame detiles one room.
+    spend_room(made.detiled);
     made.staging
+}
+
+/// The drain a landed change asks for (`MIX_LARP_STREAM_AHEAD=1`,
+/// [`stream_ahead`]): the frame's own [`drain`], with the frame's own budget ---
+/// the same [`crate::larp_drain::Slot`] and the same [`crate::larp_drain::Room`]
+/// --- taken on the thread that landed the change instead of at the frame's next
+/// refresh. What it detiles is in `AHEAD_NS`, not in the frame's
+/// `upload_parts_ms`: the frame's own thread does not pay for it.
+pub(crate) fn hand_over(stream: &mut super::Stream, frame: u64) -> Vec<Staging> {
+    let started = std::time::Instant::now();
+    let made = drain_in(stream, frame, drain_ms());
+    AHEAD.fetch_add(1, Ordering::Relaxed);
+    AHEAD_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    made
 }
 
 /// What one change needs, read under the handle state before the fill runs
@@ -643,6 +731,9 @@ struct Change {
     grow: bool,
     /// The texture a made one copies its kept levels from.
     from: Option<Arc<MetalTexture>>,
+    /// The frames between its last read landing and the drain that took it
+    /// (`crate::larp_drain::Wait`): what `MIX_LARP_STREAM_AHEAD` shortens.
+    waited: u32,
 }
 
 #[derive(Default)]
@@ -652,6 +743,9 @@ struct Made {
     retired: Vec<(Arc<MetalTexture>, Slots)>,
     /// Changes the byte bound left for the next refresh.
     left: Vec<(u64, u32)>,
+    /// The frames each change this drain took waited for it, in frames
+    /// ([`crate::larp_drain::Wait`]).
+    waits: Vec<u32>,
     handled: u64,
     /// The texels the fill detiled and staged, and where its time went.
     detiled: u64,
@@ -696,7 +790,9 @@ fn take(s: &mut State, most: usize) -> Vec<Change> {
         }
         changes.push(c);
     }
+    let now = crate::frame::current();
     for (handle, first) in taken {
+        let waited = s.landed_at.remove(&handle).map_or(0, |landed| now.saturating_sub(landed) as u32);
         let Some(h) = s.handles.get_mut(&handle) else { continue };
         // A handle's bytes go once they are uploaded, unless the title reads
         // them on the CPU or the texture is whole in title memory: those are
@@ -717,6 +813,7 @@ fn take(s: &mut State, most: usize) -> Vec<Change> {
             incomplete: false,
             grow: false,
             from: None,
+            waited,
         });
     }
     changes
@@ -912,6 +1009,7 @@ fn fill(
 fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std::time::Instant, take_us: u64) {
     made.parts.take = take_us;
     for c in taken.drain(..) {
+        made.waits.push(c.waited);
         let Some(h) = s.handles.get_mut(&c.handle) else {
             // The handle went while the fill ran with the state released: the
             // title released the texture it was placed at
@@ -983,6 +1081,10 @@ fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std
 fn count(made: &Made) {
     let mut worst = WORST.lock().unwrap_or_else(|e| e.into_inner());
     worst.note(made.elapsed.as_nanos() as u64, made.handled, made.detiled, made.parts);
+    let mut waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    for frames in &made.waits {
+        waits.note(*frames);
+    }
 }
 
 /// What the port's 5 s line says of the handle state, read under it: the line
@@ -1061,6 +1163,9 @@ fn report(n: Numbers) {
     // The window's drains, and its longest one with them: this line is the
     // drain that prints it, counted by `count` before `report` was called.
     let worst = WORST.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // The window's waits for a hand-over: the changes it took, the middle
+    // one's wait and the longest, in frames.
+    let waits = WAITS.lock().unwrap_or_else(|e| e.into_inner()).take();
     tracing::info!(
         handles,
         loaded,
@@ -1073,6 +1178,12 @@ fn report(n: Numbers) {
         drain_budget_ms = format_args!("{:.2}", drain_ms().as_secs_f64() * 1e3),
         drain_room_mib = format_args!("{:.2}", crate::larp_drain::room(drain_ms()) as f64 / 1048576.0),
         drain_partial = partial,
+        ready_waits = waits.taken,
+        ready_wait_med = waits.med(),
+        ready_wait_max = waits.max,
+        stream_ahead = u8::from(stream_ahead()),
+        drains_ahead = AHEAD.swap(0, Ordering::Relaxed),
+        drain_ahead_ms = format_args!("{:.2}", AHEAD_NS.swap(0, Ordering::Relaxed) as f64 / 1e6),
         burst_fix = u8::from(burst_fix()),
         read_buffers,
         reads_opened = crate::larp_mips::take_reads_opened(),

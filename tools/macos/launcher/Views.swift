@@ -8,10 +8,10 @@ import SwiftUI
 extension View {
     @ViewBuilder func card(_ radius: CGFloat = 22) -> some View {
         if #available(macOS 26, *) {
-            padding(16).glassEffect(.regular.tint(.black.opacity(0.24)), in: .rect(cornerRadius: radius))
+            padding(16).glassEffect(.regular.tint(.black.opacity(0.38)), in: .rect(cornerRadius: radius))
         } else {
             padding(16)
-                .background(.black.opacity(0.24), in: RoundedRectangle(cornerRadius: radius))
+                .background(.black.opacity(0.38), in: RoundedRectangle(cornerRadius: radius))
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: radius))
         }
     }
@@ -66,12 +66,13 @@ struct Backdrop: View {
                 ],
                 colors: theme.colors)
         }
+        .overlay(.black.opacity(0.28))
         .ignoresSafeArea()
     }
 }
 
-/// The title's own splash from the game folder, darkened at the edges so the
-/// cards and the title stay readable.
+/// The title's own splash from the game folder, darkened so Liquid Glass cards
+/// and white typography stay crisp and legible everywhere.
 struct SplashBackdrop: View {
     let image: NSImage
 
@@ -81,9 +82,10 @@ struct SplashBackdrop: View {
                 .resizable()
                 .scaledToFill()
                 .frame(width: geo.size.width, height: geo.size.height)
+                .blur(radius: 2)
                 .clipped()
                 .overlay(
-                    LinearGradient(colors: [.black.opacity(0.58), .black.opacity(0.16), .black.opacity(0.55)],
+                    LinearGradient(colors: [.black.opacity(0.74), .black.opacity(0.52), .black.opacity(0.76)],
                                    startPoint: .top, endPoint: .bottom))
         }
         .ignoresSafeArea()
@@ -239,6 +241,9 @@ struct ContentView: View {
     private func homePage(wide: Bool) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             bannerCard
+            if model.isPrewarming {
+                prewarmCard
+            }
             if wide {
                 HStack(alignment: .top, spacing: 16) {
                     VStack(spacing: 16) {
@@ -258,6 +263,40 @@ struct ContentView: View {
                 if let run = model.lastRun { lastRun(run) }
             }
         }
+    }
+
+    private var prewarmCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(model.prewarmStage.isEmpty ? "Warming Metal shader cache…" : model.prewarmStage,
+                      systemImage: "flame.fill")
+                    .font(.headline)
+                    .foregroundStyle(model.theme.accent)
+                Spacer()
+                if let p = model.prewarmProgress {
+                    Text(String(format: "%.0f%%", p * 100))
+                        .font(.callout.monospacedDigit().weight(.semibold))
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            if let p = model.prewarmProgress {
+                ProgressView(value: p)
+                    .tint(model.theme.accent)
+            } else {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .tint(model.theme.accent)
+            }
+            if !model.prewarmDetail.isEmpty {
+                Text(model.prewarmDetail)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.white.opacity(0.72))
+                    .lineLimit(2)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card()
     }
 
     private var bannerCard: some View {

@@ -786,7 +786,7 @@ private final class PipeStream: @unchecked Sendable {
 
 @MainActor
 final class LauncherModel: ObservableObject {
-    enum Activity: Equatable { case idle, setup, update, playing, rebuild, larp }
+    enum Activity: Equatable { case idle, setup, update, playing, rebuild, larp, prewarm }
 
     @Published var page: AppPage = .home
     @Published var theme: LauncherTheme = Stored.theme() { didSet { save() } }
@@ -804,6 +804,9 @@ final class LauncherModel: ObservableObject {
     @Published var activity = Activity.idle
     @Published var output = ""
     @Published var status = ""
+    @Published var prewarmStage = ""
+    @Published var prewarmDetail = ""
+    @Published var prewarmProgress: Double?
     @Published var lastRun: RunSummary?
     @Published var lastLog: URL?
     /// The choices the last game was started with, for its report.
@@ -1605,15 +1608,84 @@ final class LauncherModel: ObservableObject {
         }
     }
 
+    var isPrewarming: Bool {
+        activity == .prewarm || (activity == .playing && !prewarmStage.isEmpty)
+    }
+
+    func prewarmShaders(rebuild: Bool = false) {
+        guard let gameDir else {
+            error = "Choose the game folder first."
+            return
+        }
+        if Mac.gameRunning { error = "Close mixVI before prewarming shaders."; return }
+        let env: [String: String]
+        do { env = try switches() } catch let e { error = e.localizedDescription; return }
+        var vars = env
+        vars["MIX_PREWARM"] = "1"
+        if rebuild { vars["MIX_PREWARM_REBUILD"] = "1" }
+        vars["MIXVI_GAME_DIR"] = gameDir
+        prewarmStage = rebuild ? "Rebuilding shader & pipeline cache…" : "Preparing Metal shader cache…"
+        prewarmDetail = "Scanning game shaders"
+        prewarmProgress = nil
+        page = .home
+        start(.prewarm, name: "prewarm",
+              command: """
+              pack="$MIXVI_GAME_DIR"
+              for candidate in "$MIXVI_GAME_DIR/shaders" "$MIXVI_GAME_DIR/shader_pack" "$MIXVI_GAME_DIR/game_scarlett_master.exe"; do
+                if [ -e "$candidate" ]; then pack="$candidate"; break; fi
+              done
+              exec tools/macos/play-main-mac.sh --prebuild "$pack"
+              """,
+              env: vars)
+    }
+
+    private func updatePrewarm(from line: String) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let lower = trimmed.lowercased()
+        if lower.contains("metal prewarm: using the prepared") {
+            prewarmStage = ""
+            prewarmDetail = ""
+            prewarmProgress = nil
+            return
+        }
+        if lower.contains("prewarm") || lower.contains("prebuild") || lower.contains("pipelines") || lower.contains("translating") || lower.contains("shader") {
+            if lower.contains("pipeline") {
+                prewarmStage = "Compiling Metal pipelines…"
+            } else if lower.contains("translat") || lower.contains("shader") {
+                prewarmStage = "Translating shaders for Apple Silicon…"
+            } else if prewarmStage.isEmpty {
+                prewarmStage = "Warming Metal shader cache…"
+            }
+            prewarmDetail = String(trimmed.prefix(120))
+            if let range = trimmed.range(of: #"\b([0-9]{1,5})\s*/\s*([0-9]{1,5})\b"#, options: .regularExpression) {
+                let parts = trimmed[range].split(separator: "/").map { $0.trimmingCharacters(in: .whitespaces) }
+                if parts.count == 2, let a = Double(parts[0]), let b = Double(parts[1]), b > 0, a <= b {
+                    prewarmProgress = a / b
+                    status = String(format: "Prewarming shaders · %.0f%% (%d/%d)", (a / b) * 100, Int(a), Int(b))
+                }
+            }
+        }
+    }
+
     private func append(chunk: String, lines: [String]) {
         if !chunk.isEmpty {
             output += chunk
             if output.count > 60_000 { output = String(output.suffix(40_000)) }
         }
+        if activity == .prewarm {
+            for line in lines { updatePrewarm(from: line) }
+            return
+        }
         guard activity == .playing else { return }
         for line in lines {
             if line.contains("metal frame summary"),
                let fps = RunSummary.field("fps", in: line).flatMap(Double.init) {
+                if !prewarmStage.isEmpty {
+                    prewarmStage = ""
+                    prewarmDetail = ""
+                    prewarmProgress = nil
+                }
                 let mib = RunSummary.field("device_mib", in: line).flatMap(Double.init)
                     ?? RunSummary.field("wrapped_mib", in: line).flatMap(Double.init)
                     ?? 0
@@ -1621,8 +1693,8 @@ final class LauncherModel: ObservableObject {
                 live.append(LivePoint(id: (live.last?.id ?? 0) + 1, fps: fps, gib: mib / 1024, gpuErrors: errors))
                 if live.count > 120 { live.removeFirst(live.count - 120) }
                 status = String(format: "Playing · %.1f fps", fps)
-            } else if line.contains("prewarm") {
-                status = "Preparing shaders…"
+            } else if live.isEmpty {
+                updatePrewarm(from: line)
             }
         }
     }
@@ -1631,6 +1703,9 @@ final class LauncherModel: ObservableObject {
         job = nil
         pipeStream = nil
         activity = .idle
+        prewarmStage = ""
+        prewarmDetail = ""
+        prewarmProgress = nil
         let buildLabel = currentCheckout.map { "\($0.name) · \($0.branch)" } ?? (root?.lastPathComponent ?? "mixVI")
         let settingsText = lastSettings ?? ""
         if kind == .playing {

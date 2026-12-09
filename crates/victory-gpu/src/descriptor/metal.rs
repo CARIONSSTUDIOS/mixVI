@@ -269,6 +269,9 @@ struct SlotMeta {
     uav: bool,
     null_view: u64,
     missed_va: u64,
+    /// The shadow typed view (`ShadowTyped::serial`) this slot's view is, with
+    /// a reference taken for it (`VICTORY_METAL_SHADOW_REFS=1`); 0 for none.
+    shadow: u64,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
     texback: Option<usize>,
@@ -310,6 +313,9 @@ pub(crate) struct MetalHeap {
     /// its top bit set when the slot's view is unordered ([`UAV_BIT`]), and the
     /// stand-in texture buffer id used if that wrap is forgotten.
     slot_wraps: Box<[AtomicU64]>,
+    /// The shadow each slot holds a reference to (`VICTORY_METAL_SHADOW_REFS=1`,
+    /// [`shadow_unref`]); 0 for none.
+    slot_shadows: Box<[AtomicU64]>,
     slot_nulls: Box<[AtomicU64]>,
     /// Per-chunk 8-entry lock-free cache of `wrap_id`s already registered in
     /// [`USES`] for `(self, chunk)` (`Release`-stored only after `USES` insert).
@@ -400,6 +406,7 @@ impl MetalHeap {
         };
         let keys = (0..count).map(|_| AtomicU64::new(0)).collect();
         let slot_wraps = (0..count).map(|_| AtomicU64::new(0)).collect();
+        let slot_shadows = (0..count).map(|_| AtomicU64::new(0)).collect();
         let slot_nulls = (0..count).map(|_| AtomicU64::new(0)).collect();
         let chunks = (count as usize).div_ceil(1 << WRAP_CHUNK_SHIFT);
         let chunk_seen = (0..chunks).map(|_| [const { AtomicU64::new(0) }; 8]).collect();
@@ -420,6 +427,7 @@ impl MetalHeap {
             handle: w.handle,
             keys,
             slot_wraps,
+            slot_shadows,
             slot_nulls,
             chunk_seen,
             slot_locks: (0..SLOT_LOCKS).map(|_| Mutex::new(SlotTextures::default())).collect(),
@@ -1264,6 +1272,18 @@ impl MetalHeap {
     }
 
     #[inline]
+    /// Slot `idx` now holds a reference to shadow `shadow` (0: none); the one
+    /// it held before goes back (`VICTORY_METAL_SHADOW_REFS=1`).
+    fn set_slot_shadow(&self, idx: usize, shadow: u64) {
+        if !shadow_refs() && shadow == 0 {
+            return;
+        }
+        let old = self.slot_shadows[idx].swap(shadow, Ordering::AcqRel);
+        if old != 0 {
+            shadow_unref(old);
+        }
+    }
+
     fn chunk_has_wrap(&self, chunk: u32, wrap_id: u64) -> bool {
         for s in &self.chunk_seen[chunk as usize] {
             if s.load(Ordering::Acquire) == wrap_id {
@@ -1321,6 +1341,7 @@ impl MetalHeap {
         }
         self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(0, Ordering::Relaxed);
+        self.set_slot_shadow(idx_u, 0);
         if let Some(strides) = &self.strides {
             // SAFETY: the stride table holds a dword per slot; clear before `entries`
             // so `buffer_guard` sees `stride == 0` before the entry becomes null.
@@ -1404,6 +1425,7 @@ impl MetalHeap {
         }
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id | uav, Ordering::Relaxed);
+        self.set_slot_shadow(idx_u, 0);
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = (wrap_id != 0 && !self.chunk_has_wrap(chunk, wrap_id)).then_some((wrap_id, chunk));
         // SAFETY: inside our entries.
@@ -1522,6 +1544,16 @@ impl MetalHeap {
         let new_depth = meta.depth;
         let new_texback = meta.texback;
         let wrap_id = meta.wrap_id;
+        // The entry kept is the old one: so is its shadow; the reference taken
+        // for the new view goes back.
+        let new_shadow = if keeps {
+            if meta.shadow != 0 {
+                shadow_unref(meta.shadow);
+            }
+            None
+        } else {
+            Some(meta.shadow)
+        };
         static BUFFER_METADATA_ONCE: OnceLock<bool> = OnceLock::new();
         let combined = if self.memory.is_some()
             && self.strides.is_some()
@@ -1554,6 +1586,9 @@ impl MetalHeap {
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         let uav = if meta.uav { UAV_BIT } else { 0 };
         self.slot_wraps[idx_u].store(wrap_id | uav, Ordering::Relaxed);
+        if let Some(shadow) = new_shadow {
+            self.set_slot_shadow(idx_u, shadow);
+        }
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = (wrap_id != 0 && !self.chunk_has_wrap(chunk, wrap_id)).then_some((wrap_id, chunk));
         if new_tex.is_some() || had_tex {
@@ -2743,6 +2778,13 @@ fn forget_deferred_target_heap(heap: usize) {
 impl Drop for MetalHeap {
     fn drop(&mut self) {
         let self_addr = self as *const MetalHeap as usize;
+        // The references its slots hold go back with them.
+        for shadow in self.slot_shadows.iter() {
+            let shadow = shadow.swap(0, Ordering::AcqRel);
+            if shadow != 0 {
+                shadow_unref(shadow);
+            }
+        }
         forget_missed_heap(self_addr);
         forget_deferred_target_heap(self_addr);
         for stripe in self.slot_locks.iter() {
@@ -3443,6 +3485,85 @@ struct ShadowTyped {
     bytes: u64,
     /// `buf_handle` is a block of [`shadow_pack`], shared with others.
     packed: bool,
+    /// Its number in [`SHADOW_SERIALS`] (`VICTORY_METAL_SHADOW_REFS=1`).
+    serial: u64,
+    /// Heap slots holding its view (`VICTORY_METAL_SHADOW_REFS=1`): taken under
+    /// `SHADOW_TYPED`'s read lock, and the shadow is released under its write
+    /// lock once none is left, so no slot is handed a released view.
+    refs: AtomicU32,
+}
+
+/// mac: `VICTORY_METAL_SHADOW_REFS=1` (off by default): a shadow typed view is
+/// released once no heap slot holds it, not only when its wrap goes. A wrap
+/// lives as long as the title's allocation: a long-lived buffer the title
+/// views at ever new offsets (RGB32 views, widened) made a shadow per offset
+/// that only the wrap's end released -- about 800 a minute, 50 MiB a minute of
+/// GPU memory, standing still at one spot.
+fn shadow_refs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_METAL_SHADOW_REFS");
+        if on {
+            tracing::info!("VICTORY_METAL_SHADOW_REFS=1: shadow typed views are released once no heap slot holds them");
+        }
+        on
+    })
+}
+
+/// Shadows by serial: the wrap and key they are kept under in [`SHADOW_TYPED`].
+static SHADOW_SERIALS: Mutex<Option<HashMap<u64, (u64, ShadowKey)>>> = Mutex::new(None);
+static SHADOW_SERIAL: AtomicU64 = AtomicU64::new(1);
+
+/// A heap slot no longer holds shadow `serial`: the last one releases it (its
+/// view and buffer go to [`crate::metal::memory::bury`], after the GPU work
+/// that may still read them).
+fn shadow_unref(serial: u64) {
+    let Some((wrap_id, key)) =
+        SHADOW_SERIALS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&serial).copied())
+    else {
+        return;
+    };
+    let last = {
+        let guard = SHADOW_TYPED.read().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref().and_then(|m| m.get(&wrap_id)).and_then(|w| w.get(&key)) {
+            Some(s) if s.serial == serial => {
+                let refs = s.refs.load(Ordering::Acquire);
+                refs != 0 && s.refs.fetch_sub(1, Ordering::AcqRel) == 1
+            }
+            _ => false,
+        }
+    };
+    if !last {
+        return;
+    }
+    let mut gone = Vec::new();
+    {
+        let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.as_mut() else { return };
+        let Some(w) = map.get_mut(&wrap_id) else { return };
+        // Taken again between the two locks: kept.
+        if !w.get(&key).is_some_and(|s| s.serial == serial && s.refs.load(Ordering::Acquire) == 0) {
+            return;
+        }
+        let s = w.remove(&key).expect("checked above");
+        if w.is_empty() {
+            map.remove(&wrap_id);
+        }
+        SHADOW_TYPED_COUNT.fetch_sub(1, Ordering::Relaxed);
+        SHADOW_SERIALS.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(|m| m.remove(&serial));
+        SHADOW_RELEASED.fetch_add(1, Ordering::Relaxed);
+        shadow_release(s, &mut gone);
+    }
+    for h in gone.into_iter().filter(|&h| h != 0) {
+        crate::metal::memory::bury(h);
+    }
+}
+
+/// Shadows [`shadow_unref`] released (the `metal shadows made` line).
+static SHADOW_RELEASED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn shadow_released() -> u64 {
+    SHADOW_RELEASED.load(Ordering::Relaxed)
 }
 
 /// Shadows alive and the bytes they hold (the frame line's `shadows`).
@@ -3450,6 +3571,15 @@ static SHADOW_TYPED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// The shadow typed views alive and the bytes they hold, and the bytes of
 /// the packed blocks (`VICTORY_METAL_SHADOW_PACK`) holding them.
+/// Shadows made since the start by the path that made them: outside any wrap
+/// (wrap id 0, never released by `wrap_gone`), an RGB32 widen, an unaligned
+/// typed view (the frame line's `shadows_made`, leak diagnosis).
+static SHADOW_MADE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn shadow_made() -> [u64; 3] {
+    [0, 1, 2].map(|i| SHADOW_MADE[i].load(Ordering::Relaxed))
+}
+
 pub(crate) fn shadow_stats() -> (usize, u64, u64) {
     (SHADOW_TYPED_COUNT.load(Ordering::Relaxed), SHADOW_TYPED_BYTES.load(Ordering::Relaxed), shadow_pack::block_bytes())
 }
@@ -3603,8 +3733,10 @@ fn shadow_typed_view(
     texels: u64,
     dst_elem_bytes: u64,
     widen_w: Option<u32>,
+    held: &mut u64,
 ) -> Result<u64, usize> {
     const MAX_SHADOW_BYTES: u64 = 16 << 20;
+    let refs = shadow_refs();
     let dst_bytes = texels.checked_mul(dst_elem_bytes).ok_or(0usize)?;
     if src_bytes == 0 || dst_bytes == 0 || dst_bytes > MAX_SHADOW_BYTES {
         return Err(0);
@@ -3616,7 +3748,15 @@ fn shadow_typed_view(
         .as_ref()
         .and_then(|m| m.get(&wrap_id))
         .and_then(|w| w.get(&key))
-        .map(|s| s.resource_id)
+        .map(|s| {
+            // Taken under the read lock: `shadow_unref` releases only under
+            // the write lock, after testing that none is held.
+            if refs {
+                s.refs.fetch_add(1, Ordering::AcqRel);
+                *held = s.serial;
+            }
+            s.resource_id
+        })
     {
         return Ok(id);
     }
@@ -3641,6 +3781,8 @@ fn shadow_typed_view(
         resource_id,
         bytes,
         packed: packed.is_some(),
+        serial: 0,
+        refs: AtomicU32::new(0),
     };
     let mut tmp = Vec::new();
     let _ = fill_shadow_typed(address, src_bytes as usize, cpu, widen_w, &mut tmp);
@@ -3659,6 +3801,10 @@ fn shadow_typed_view(
     let entry = guard.get_or_insert_with(HashMap::new).entry(wrap_id).or_default();
     if let Some(existing) = entry.get(&key) {
         let id = existing.resource_id;
+        if refs {
+            existing.refs.fetch_add(1, Ordering::AcqRel);
+            *held = existing.serial;
+        }
         drop(guard);
         let mut gone = Vec::new();
         shadow_release(shadow(v.handle, v.resource_id), &mut gone);
@@ -3668,8 +3814,17 @@ fn shadow_typed_view(
         return Ok(id);
     }
     let id = v.resource_id;
-    entry.insert(key, shadow(v.handle, id));
+    let mut made = shadow(v.handle, id);
+    if refs {
+        made.serial = SHADOW_SERIAL.fetch_add(1, Ordering::Relaxed);
+        made.refs = AtomicU32::new(1);
+        *held = made.serial;
+        SHADOW_SERIALS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(made.serial, (wrap_id, key));
+    }
+    entry.insert(key, made);
     SHADOW_TYPED_COUNT.fetch_add(1, Ordering::Relaxed);
+    let path = if wrap_id == 0 { 0 } else if widen_w.is_some() { 1 } else { 2 };
+    SHADOW_MADE[path].fetch_add(1, Ordering::Relaxed);
     Ok(id)
 }
 
@@ -3704,7 +3859,7 @@ fn typed_view(
                 if format != format::mtl::INVALID {
                     let width = size.min(avail) / bytes;
                     if width > 0 {
-                        return shadow_typed_view(0, address, width * bytes, dxgi, format, width, bytes, None);
+                        return shadow_typed_view(0, address, width * bytes, dxgi, format, width, bytes, None, &mut meta.shadow);
                     }
                 }
             }
@@ -3740,7 +3895,7 @@ fn typed_view(
             _ => (format::mtl::RGBA32_SINT, 1u32),
         };
         let texels = effective / 12;
-        return shadow_typed_view(place.wrap_id, address, texels * 12, dxgi, mtl_fmt, texels, 16, Some(w));
+        return shadow_typed_view(place.wrap_id, address, texels * 12, dxgi, mtl_fmt, texels, 16, Some(w), &mut meta.shadow);
     }
     let format = format::pixel(pc);
     if format == format::mtl::INVALID {
@@ -3751,7 +3906,7 @@ fn typed_view(
         if unordered {
             return Err(2);
         }
-        return shadow_typed_view(place.wrap_id, address, width * bytes, dxgi, format, width, bytes, None);
+        return shadow_typed_view(place.wrap_id, address, width * bytes, dxgi, format, width, bytes, None, &mut meta.shadow);
     }
     let key = (place.handle, place.offset, width, format);
     let shard = typed_shard(place.wrap_id);
@@ -3795,7 +3950,13 @@ pub(crate) fn take_wrap_views(wrap_id: u64) -> Vec<Handle> {
             .and_then(|m| m.remove(&wrap_id))
     {
         SHADOW_TYPED_COUNT.fetch_sub(removed.len(), Ordering::Relaxed);
+        let mut serials = SHADOW_SERIALS.lock().unwrap_or_else(|e| e.into_inner());
         for s in removed.into_values() {
+            // Slots still holding it give nothing back (`shadow_unref` finds
+            // no serial).
+            if let Some(m) = serials.as_mut() {
+                m.remove(&s.serial);
+            }
             shadow_release(s, &mut views);
         }
     }

@@ -3958,6 +3958,46 @@ fn fill_shadow_typed(address: u64, src_bytes: usize, dst_cpu: usize, widen_w: Op
     true
 }
 
+/// mac (`VICTORY_METAL_SHADOW_UNWRAPPED=1`, **off by default**): a typed view of
+/// memory **no wrap holds** is served by a copy of the title's bytes, which is
+/// how main's `e0a698ea` made it. Off, the view is refused (`Err(3)`, the
+/// stand-in and a slot waiting on the address) as it was before that commit.
+///
+/// Off, because the copy cannot be kept current and cannot be released:
+///
+/// - It is made once under `wrap_id` 0, and a shadow is refreshed by the wrap
+///   it was made from being released or re-read - and there is none, so nothing
+///   tells it the title wrote. `MetalHeap::mirror` does not even re-make a slot
+///   whose descriptor record is unchanged (the same generation and index), so
+///   the copy is not re-requested per frame either: a title that writes such a
+///   buffer every frame reads its first-frame contents for the life of the
+///   slot (a dynamic vertex buffer, a video plane, a phone screen).
+/// - `next_wrap_id` never returns 0 and `take_wrap_views` is only called with a
+///   real wrap id, so no path releases one: a session grows by a 64 KiB to 1 MiB
+///   buffer per distinct address, plus its view, and `device_mib` climbs.
+///
+/// Making it current needs a per-frame walk of these entries, and a long session
+/// holds thousands of shadows (`shadows=8061` in one run's frame line), so the
+/// walk would copy megabytes a frame on a path that is not a wrap's zero copy.
+/// Releasing one needs the slots that name its resource id, which nothing keeps
+/// (freeing it would leave a slot naming a buried resource, and the descriptor
+/// layer never re-makes that slot to notice). A refused view is bounded and never
+/// stale, and the wrap that later holds the memory repairs the slot through
+/// `missed_va` - the same way a cut view is repaired.
+fn shadow_unwrapped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_METAL_SHADOW_UNWRAPPED").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "VICTORY_METAL_SHADOW_UNWRAPPED=1: a typed view of memory no wrap holds copies the \
+                 title's bytes once, and keeps them (stale once it is written, never released)"
+            );
+        }
+        on
+    })
+}
+
 // A view's typed twin is described by the view's own fields; bundling them would only copy them.
 #[allow(clippy::too_many_arguments)]
 fn shadow_typed_view(
@@ -4087,7 +4127,7 @@ fn typed_view_inner(
         return Err(1);
     }
     let Some(place) = place else {
-        if !unordered && address >= 0x10000 && size <= (1 << 20) {
+        if !unordered && address >= 0x10000 && size <= (1 << 20) && shadow_unwrapped() {
             let (end, readable) = crate::host::source_region(address as usize);
             let avail = end.saturating_sub(address as usize) as u64;
             if readable && avail >= bytes {
@@ -4454,6 +4494,39 @@ mod tests {
         assert_eq!((map >> 24) & 0xff, 1, "A: 1");
         assert_ne!(map & (1 << 32), 0, "not the identity map");
         assert_eq!(srv_swizzle(mtl::DEPTH32_FLOAT_STENCIL8, 0x1688), 0, "the depth plane is D3D12's own order");
+    }
+
+    /// A typed view of memory **no wrap holds** is refused by default: the slot
+    /// takes the stand-in and waits on the address, and nothing is copied.
+    ///
+    /// Main's `e0a698ea` copied the title's bytes once under `wrap_id` 0 instead
+    /// (`VICTORY_METAL_SHADOW_UNWRAPPED=1` brings it back). Nothing can tell
+    /// that copy the title wrote - it is refreshed by its wrap, and it has none -
+    /// so it froze at its first-frame contents, and nothing released it
+    /// (`take_wrap_views` is only called with a real wrap id), so a session grew
+    /// by a buffer per distinct address. Refusing is bounded, is never stale, and
+    /// a wrap that arrives repairs the slot through `missed_va`.
+    #[test]
+    fn a_typed_view_of_memory_no_wrap_holds_is_refused_and_copies_nothing() {
+        if shadow_unwrapped() {
+            println!("SKIPPED a_typed_view_of_memory_no_wrap_holds_is_refused_and_copies_nothing: VICTORY_METAL_SHADOW_UNWRAPPED is set");
+            return;
+        }
+        // SAFETY: our own allocation, released at the end.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(at, 0);
+        let before = SHADOW_TYPED_COUNT.load(Ordering::Relaxed);
+        let mut meta = SlotMeta::default();
+        // R32_FLOAT over 16 elements, no wrap holding the memory.
+        assert_eq!(
+            typed_view_inner(None, at, 64, 41, false, &mut meta),
+            Err(3),
+            "a typed access has no texture buffer to name, so the slot takes the stand-in"
+        );
+        assert_eq!(SHADOW_TYPED_COUNT.load(Ordering::Relaxed), before, "and no copy is kept");
+        assert_eq!(meta.missed_va, 0, "the refusal path leaves the waiting address to `buffer_view`");
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
     /// Packed shadows (`VICTORY_METAL_SHADOW_PACK`) never share bytes, stay

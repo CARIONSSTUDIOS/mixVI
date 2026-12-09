@@ -90,7 +90,7 @@ The first launch translates every shader and builds every Metal pipeline. That t
 
 To rebuild every shader and pipeline from scratch, set `MIX_PREWARM_REBUILD=1`. Each larp piece can be turned off for a comparison: `MIX_LARP_MIPS=0`, `MIX_LARP_LANE_PAIRS=0`, `MIX_LARP_RAIN=0`. [docs/macos.md](docs/macos.md) lists every switch.
 
-If the frame rate drops when the game window is hidden or covered, try `MIX_METAL_NO_APP_NAP=1` with the native Metal launcher. It is off by default and applies only to the game process. [App Nap setup and measurements](docs/macos.md#app-nap).
+If the frame rate drops when the game window is hidden or covered, check that the log shows `App Nap held off (on)`: the mixVI profile sets `MIX_METAL_NO_APP_NAP=1`, which applies only to the game process. [App Nap setup and measurements](docs/macos.md#app-nap).
 
 ## Documentation
 

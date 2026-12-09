@@ -84,6 +84,26 @@ pub(crate) fn loses_writes(
     kind == victory_shader::native::ResourceType::Uav && stands_in && !buffer_by_design
 }
 
+/// Whether the port's dummy in a slot leaves a store nowhere, so leaving the
+/// dispatch out costs nothing: `address` is the slot's own GPU address
+/// (`MetalHeap::address_at`) and `why` the stand-in reason it recorded.
+///
+/// Only a **buffer** view's stand-in is a dummy with nothing behind it. Its
+/// data is at the title's own address, `gpu`, so a zero there says every
+/// byte-addressed store is lost and a formatted one lands in the 64 KiB
+/// stand-in; the dispatch could have written nothing. A **texture** view's
+/// stand-in is a 1×1 texture of the view's own type, and every texture slot
+/// carries `gpu` 0 whether its picture is there or not — the number says
+/// nothing about where its stores go, and leaving its dispatch out throws
+/// away the rest of that dispatch's work for a store the dummy already lost.
+///
+/// Which of the two a slot is shows in `why`: `texture_entry` is the only
+/// place a reason is recorded, so a slot that recorded none and is not by
+/// design is a typed buffer view `typed_view` refused.
+pub(crate) fn stores_land_nowhere(address: u64, why: Option<StandIn>) -> bool {
+    why.is_none() && address == 0
+}
+
 /// Stand-in UAV slots named since the last window line.
 static COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -260,11 +280,20 @@ impl std::fmt::Debug for Refusals {
 /// last dispatch that did run left, which is the last good data, where
 /// running would write into a dummy and change nothing at all.
 ///
-/// This is the one case where leaving a dispatch out loses nothing: the slot
-/// has no address either (`MetalHeap::address_at` is 0), so no store through
-/// it — formatted or byte-addressed — could have landed. A slot that is a
-/// dummy *with* its address is left to run and counted: its byte-addressed
-/// stores do land, and dropping them would be a new hole in place of the old.
+/// This is the one case where leaving a dispatch out loses nothing: a
+/// **buffer** view's stand-in that has no address either (its own `gpu`, see
+/// [`stores_land_nowhere`]), so no store through it — formatted or
+/// byte-addressed — could have landed. A buffer slot that is a dummy *with*
+/// its address is left to run and counted: its byte-addressed stores do land,
+/// and dropping them would be a new hole in place of the old.
+///
+/// A **texture** slot is left to run and counted too, whatever its `gpu`
+/// says. Every texture slot carries `gpu` 0 — a made one as much as a dummy —
+/// because a texture is reached through its resource id, not an address, so a
+/// zero there is not evidence that a store lands nowhere. Its dummy is a 1×1
+/// texture of the view's own type, which takes the store and loses it; the
+/// dispatch's other stores, to its real buffers and its real textures, land.
+/// Leaving it out would trade one lost store for the whole pass's work.
 ///
 /// Off by default because leaving a dispatch out is not free for every
 /// program: a pass that clears or seeds a buffer would leave the previous
@@ -311,6 +340,33 @@ mod tests {
         assert!(!loses_writes(ResourceType::Uav, false, false));
         assert!(!loses_writes(ResourceType::Srv, true, false));
         assert!(!loses_writes(ResourceType::Cbv, true, false));
+    }
+
+    /// Leaving a dispatch out is only free where the dummy is a buffer view
+    /// with no address behind it. Every texture slot carries `gpu` 0 — the
+    /// makes in `descriptor::metal`'s `texture_entry` all build
+    /// `Entry { gpu: 0, .. }` — so a zero there said nothing, and the switch
+    /// used to leave out every dispatch that named a stand-in *texture*,
+    /// throwing away the rest of that dispatch's work.
+    #[test]
+    fn only_a_buffer_view_with_no_address_leaves_a_store_nowhere() {
+        // A buffer view with its address: byte-addressed stores land.
+        assert!(!stores_land_nowhere(0x7f00_0000, None));
+        // A typed buffer view `typed_view` refused: nothing lands.
+        assert!(stores_land_nowhere(0, None));
+        // A texture slot: `gpu` is 0 with its picture and without it, and its
+        // dummy is a 1x1 texture of the view's own type, not an address.
+        for why in [
+            StandIn::NotCached,
+            StandIn::Refused,
+            StandIn::TargetWaiting,
+            StandIn::TargetDepth,
+            StandIn::MakeFailed,
+            StandIn::MakeNull,
+            StandIn::WrapGone,
+        ] {
+            assert!(!stores_land_nowhere(0, Some(why)), "{why:?} is a texture door");
+        }
     }
 
     /// The tally is the process's, so everything that touches it is one test:

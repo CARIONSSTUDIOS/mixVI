@@ -3,10 +3,13 @@
 //! every run. A child of `gameinput`, so that file keeps its upstream shape;
 //! the rules here are plain Rust and the frame count comes from the caller.
 //!
-//! While the script runs, its pad takes the host pads' place: the four XInput
-//! slots read empty (nothing a controller does reaches the title), and the
-//! keyboard's stand-in pad is the script's, which the keyboard and
-//! `MIX_KEYS` press into as usual (`MIX_ONE_PAD`'s pad too).
+//! From its first line to its end the script's pad is the title's pad and
+//! nothing else: the four XInput slots read empty, the keyboard's stand-in pad
+//! is the script's, and the keys the user holds, the mouse's look,
+//! `MIX_KEYS` and the pointer are all their own — the window does not
+//! capture or clip the mouse while a route runs, so a hand left on the desk
+//! cannot disturb a benchmark and the Mac stays usable. A route whose last line
+//! is behind us is spent (`Runner::running`) and the user's input comes back.
 //!
 //! ## The file
 //!
@@ -599,6 +602,14 @@ impl Runner {
             ));
         }
         (state(&self.script, at), lines)
+    }
+
+    /// Whether the timeline still has something to give: true until its last
+    /// line is behind us ([`Runner::spent`]). While it runs the title's pad is
+    /// the route's and the user's own input is ignored; once it is spent the
+    /// user's input comes back and the route's pad is no longer offered.
+    pub(super) fn running(&self) -> bool {
+        !self.spent
     }
 
     /// The clock's reading.

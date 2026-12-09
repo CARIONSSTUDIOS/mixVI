@@ -315,6 +315,9 @@ trait Source: Send {
 }
 
 /// Combines `extra` (from `MIX_KEYS`) onto `base` (a physical host pad).
+/// Only the scripted keys use it — `MIX_INPUT_SCRIPT`'s pad replaces the
+/// pad rather than adding to it — so it lives with them.
+#[cfg(any(test, feature = "diagnostics"))]
 fn merge_pad(base: PadState, extra: PadState) -> PadState {
     PadState {
         buttons: base.buttons | extra.buttons,
@@ -327,9 +330,10 @@ fn merge_pad(base: PadState, extra: PadState) -> PadState {
     }
 }
 
-/// The keyboard's stand-in pad: the layout's fold of the keys, the scripted
-/// ones (`MIX_KEYS`, always in the console table) over it, and the input
-/// script's pad (`MIX_INPUT_SCRIPT`) last.
+/// The keyboard's stand-in pad: the layout's fold of the keys, with the
+/// scripted ones (`MIX_KEYS`, always in the console table) over it — or,
+/// while an input script runs (`MIX_INPUT_SCRIPT`), that script's pad and
+/// nothing of the user's.
 fn stand_in(
     layout: &keys::Layout,
     layer: Layer,
@@ -338,6 +342,12 @@ fn stand_in(
     scripted: &[KeyState],
     script: Option<PadState>,
 ) -> PadState {
+    // macOS port: while a route runs its pad is the pad, exactly. The keys the
+    // user holds, the mouse's look and `MIX_KEYS` are their own input, and
+    // a benchmark must not be disturbed by a hand left on the desk.
+    if let Some(script) = script {
+        return script;
+    }
     let mut pad = layout.fold(layer, held);
     // The mouse turns the right stick (`[input] layout = 'pc'`); a key row
     // that sends it too adds to it.
@@ -353,10 +363,7 @@ fn stand_in(
     };
     #[cfg(not(any(test, feature = "diagnostics")))]
     let _ = scripted;
-    match script {
-        Some(script) => merge_pad(pad, script),
-        None => pad,
-    }
+    pad
 }
 
 /// Applies `scripted` keys to the first connected host pad, so `MIX_KEYS`
@@ -769,13 +776,15 @@ impl State {
         let mut events = std::mem::take(&mut self.pending);
         // macOS port: `MIX_INPUT_SCRIPT` (gameinput_script.rs): the pad a
         // route's timeline gives, and what it did since the last poll.
-        let script = self.script.as_mut().map(|script| {
+        let script = self.script.as_mut().and_then(|script| {
             let (frames, _) = mix_gpu::queue::last_presented();
             let (pad, lines) = script.step(now as f64 / 1_000_000.0, frames);
             for line in &lines {
                 tracing::info!("{line}");
             }
-            pad
+            // A route whose last line is behind us is over: its pad is no
+            // longer offered, and the user's own input comes back.
+            script.running().then_some(pad)
         });
         // A wireless receiver answers for a switched-off pad with an all-zero
         // report; ignore a slot until its current connection reports input.
@@ -805,8 +814,16 @@ impl State {
         let Motion { dx, dy, mut buttons } = mouse.unwrap_or_default();
         let esc = keys.iter().any(|key| key.virtual_key == 0x1B);
         let click = buttons.iter().any(|b| b.virtual_key == keys::LEFT_BUTTON);
+        // macOS port: while a route runs (`MIX_INPUT_SCRIPT`) the pointer
+        // is freed and never taken — asked off the focus, `Pointer::step` lets
+        // it go and waits for a click to take it back — so the window does not
+        // clip it (`keep_clipped` asks `may_clip(focused, captured)`) and the
+        // Mac stays usable through a scripted run.
+        let scripted_run = script.is_some();
         // The console layout has no mouse: the pointer stays the window's.
-        let step = if self.keys.pc() {
+        let step = if scripted_run {
+            self.pointer.step(false, false, false)
+        } else if self.keys.pc() {
             self.pointer.step(focused, esc, click)
         } else {
             mouse::Step::Nothing
@@ -842,6 +859,15 @@ impl State {
         // The mouse's buttons are the layout's; the keyboard's own reading
         // carries none of them.
         held.extend(buttons.iter().map(|button| button.virtual_key));
+        // macOS port: with a route running the title reads the route's pad and
+        // nothing else, so the keys it could read through the keyboard device
+        // are not the user's either — and with none held, no resync flip and
+        // no prompt-device switch comes from their hands.
+        let (keys, held) = if scripted_run {
+            (Vec::new(), Vec::new())
+        } else {
+            (keys, held)
+        };
         // Which device the prompts belong to now, and one line per change.
         let moved = self.pointer.captured() && dx.hypot(dy) >= MOVED;
         if let Some(active) = self.active.step(!held.is_empty() || moved, pad_used) {
@@ -2267,12 +2293,81 @@ mod tests {
         assert_eq!(current(hub, GAMEPAD_KIND, 0), Err(DEVICE_DISCONNECTED));
         release(routed);
 
-        // The keyboard still presses into the same pad, as `MIX_KEYS` does.
+        // The keyboard does not: while the route runs the title reads the
+        // route's pad and nothing the user holds.
         host.lock().unwrap().keys = vec![key(0x0D)];
         hub.poll();
-        let both = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        assert_eq!((pad(both).buttons, pad(both).left_y), (A, 1.0));
-        release(both);
+        let quiet = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!((pad(quiet).buttons, pad(quiet).left_y), (0, 1.0));
+        release(quiet);
+    }
+
+    /// `MIX_INPUT_SCRIPT`: while a route runs the title's own input is not
+    /// the user's. The keys they hold and the mouse's look are ignored, so a
+    /// hand left on the desk cannot disturb a benchmark.
+    #[test]
+    fn a_route_ignores_the_keys_and_the_mouse_the_user_holds() {
+        let (hub, host) = fake_with(true);
+        // The window has the focus, so the mouse would drive the view (30 px
+        // is half deflection at 1.0) if it were read.
+        host.lock().unwrap().mouse = Some(motion(30.0, 0.0));
+        let route = gameinput_script::parse("clock frame\n0.0 LY 1.0 600.0\n").expect("parses");
+        hub.state().script =
+            Some(gameinput_script::Runner::of("test.txt".into(), route, 1.0 / 15.0));
+        // Enter sends A through the pc layout's table.
+        host.lock().unwrap().keys = vec![key(0x0D)];
+        hub.poll();
+        let routed = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let state = pad(routed);
+        // The route's pad, exactly: no A from the keyboard, no look on the
+        // right stick.
+        assert_eq!(
+            (state.buttons, state.left_y, state.right_x, state.right_y),
+            (0, 1.0, 0.0, 0.0),
+            "the route's pad is the pad"
+        );
+        release(routed);
+    }
+
+    /// The other side of it: once the route's last line is behind us the keys
+    /// are the title's again.
+    #[test]
+    fn the_keys_come_back_when_the_route_is_spent() {
+        let (hub, host) = fake_with(true);
+        let route = gameinput_script::parse("clock frame\n0.0 LY 1.0 1.0\n").expect("parses");
+        let mut runner = gameinput_script::Runner::of("test.txt".into(), route, 1.0 / 15.0);
+        // Played past its last frame through the runner itself: the poll's
+        // frame count does not move on the host, so the clock cannot get there
+        // by polling.
+        let _ = runner.step(0.0, 2);
+        hub.state().script = Some(runner);
+        host.lock().unwrap().keys = vec![key(0x0D)];
+        hub.poll();
+        let back = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!((pad(back).buttons, pad(back).left_y), (A, 0.0));
+        release(back);
+    }
+
+    /// While a route runs the pointer is not captured, so the window does not
+    /// clip it and the Mac stays usable. Clipping asks `may_clip(focused,
+    /// captured)`, so a pointer that is not captured is never clipped.
+    #[test]
+    fn a_route_frees_the_pointer_and_a_click_takes_it_back_after() {
+        let (hub, host) = fake_with(true);
+        // The window has the focus, which is when the pc layout takes it.
+        host.lock().unwrap().mouse = Some(motion(0.0, 0.0));
+        let route = gameinput_script::parse("clock frame\n0.0 LY 1.0 600.0\n").expect("parses");
+        hub.state().script =
+            Some(gameinput_script::Runner::of("test.txt".into(), route, 1.0 / 15.0));
+        hub.poll();
+        assert!(!hub.state().pointer.captured(), "the pointer stays the user's");
+        hub.poll();
+        assert!(!hub.state().pointer.captured(), "still the user's");
+        // The route over, the next click takes it back as it always did.
+        hub.state().script = None;
+        host.lock().unwrap().mouse = Some(holding(&[keys::LEFT_BUTTON]));
+        hub.poll();
+        assert!(hub.state().pointer.captured(), "a click takes it back");
     }
 
     /// Off (the default), the stand-in has no motors and its rumble goes

@@ -1178,7 +1178,7 @@ pub(crate) fn standin_fix() -> bool {
         let on = standin_fix_rule(std::env::var("VICTORY_METAL_STANDIN_FIX").ok().as_deref());
         if on {
             tracing::info!(
-                "VICTORY_METAL_STANDIN_FIX=1: a slot whose copy brought nothing for want of the title texture's memory waits for that memory and is woken, and made again, the frame it arrives (a bounded batch a frame, counted as standin_woken), instead of settling on its 1x1 stand-in"
+                "VICTORY_METAL_STANDIN_FIX=1: a slot whose copy brought nothing for want of the title texture's memory waits for that memory and is woken, and made again, the frame it arrives (a bounded batch a frame, counted as standin_woken, with the slots it waits for as standin_queued and the frames it was held back as standin_refused_room), instead of settling on its 1x1 stand-in"
             );
         }
         on

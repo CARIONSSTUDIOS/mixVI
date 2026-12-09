@@ -4308,69 +4308,142 @@ pub(crate) struct ExternalUpload<'a> {
     pub(crate) slices: u32,
     /// The texture's own levels to upload, `[from, to)` (0 is its first).
     pub(crate) levels: (u32, u32),
+    /// Where the upload got to: the piece the frames before this one left, and
+    /// [`crate::larp_drain::At::default`] for a change not begun.
+    pub(crate) at: crate::larp_drain::At,
 }
 
-/// mac: uploads every level of each texture, detiled, through one staging
-/// batch (a batch per texture took a chunk per texture: a burst of thousands
-/// of small loaded textures asked for tens of GB of staging). Returns the
-/// staging to keep until the GPU has copied from it, per texture whether all
-/// its levels went, and the bytes it detiled --- the texels staged, which is
-/// what this call's time is spent on, for larp's drain line
+/// mac: how far one texture's upload got: where the frame after this one starts
+/// ([`crate::larp_drain::At`]), whether every one of its pieces went, and the
+/// bytes detiled.
+pub(crate) struct Progress {
+    pub(crate) at: crate::larp_drain::At,
+    /// Every piece of the change is in: it is whole, and the handle may show it.
+    /// A piece whose detile failed also ends the walk, as it always has: the
+    /// change is installed with the levels that went.
+    pub(crate) complete: bool,
+    pub(crate) bytes: u64,
+}
+
+/// mac: uploads each texture's levels, detiled, through one staging batch (a
+/// batch per texture took a chunk per texture: a burst of thousands of small
+/// loaded textures asked for tens of GB of staging), and no more than `room`
+/// bytes of them (0 is none left): the frame after uploads the rest of the
+/// change it stopped in, from the [`crate::larp_drain::At`] this returns.
+/// Returns the staging to keep until the GPU has copied from it, how far each
+/// texture got, and the bytes it detiled --- the texels staged, which is what
+/// this call's time is spent on, for larp's drain line
 /// (`larp_textures::drain`).
-pub(crate) fn upload_externals(items: &[ExternalUpload<'_>], stream: &mut super::Stream) -> (Option<Staging>, Vec<bool>, u64) {
+pub(crate) fn upload_externals(
+    items: &[ExternalUpload<'_>],
+    stream: &mut super::Stream,
+    room: u64,
+) -> (Option<Staging>, Vec<Progress>, u64) {
     let mut batch = StagingBatch::default();
     let mut detiled = 0u64;
-    let done = items
+    let mut left = room;
+    // The drain's first change takes its piece whatever the room says: a change
+    // always moves, and a burst whose room ran out on the frame before cannot
+    // stall.
+    let mut first = true;
+    let progress = items
         .iter()
         .map(|item| {
-            let (done, bytes) = upload_one(item, &mut batch, stream);
-            detiled += bytes;
-            done
+            let p = upload_one(item, &mut batch, stream, left, first);
+            left = left.saturating_sub(p.bytes);
+            first &= p.bytes == 0;
+            detiled += p.bytes;
+            p
         })
         .collect();
-    (batch.finish(), done, detiled)
+    (batch.finish(), progress, detiled)
 }
 
-/// Uploads one texture's levels; whether they all went, and the bytes detiled.
-fn upload_one(item: &ExternalUpload<'_>, batch: &mut StagingBatch, stream: &mut super::Stream) -> (bool, u64) {
-    let mut detiled = 0u64;
+/// Uploads the pieces of one texture's levels [`crate::larp_drain::take_pieces`]
+/// lets this drain have, from `item.at` on; how far it got, and the bytes
+/// detiled. A piece is a band of rows of one level of one slice when the level
+/// is a 2D subresource of one depth slice, and the whole level otherwise.
+fn upload_one(
+    item: &ExternalUpload<'_>,
+    batch: &mut StagingBatch,
+    stream: &mut super::Stream,
+    room: u64,
+    first: bool,
+) -> Progress {
     let (t, layout) = (item.texture, item.layout);
     let element = u64::from(layout.desc.element_bytes);
     let level = |n: u32, k: u32| (n >> k).max(1);
-    for slice in 0..item.slices {
-        for mip in item.levels.0..item.levels.1.min(t.mips) {
-            let lmip = t.first_mip + mip;
-            let Some(info) = layout.mips.get(lmip as usize) else { return (false, detiled) };
-            let row = u64::from(info.width) * element;
+    let block_h = if format::compressed(t.format) { 4u32 } else { 1u32 };
+    let levels = (item.levels.0, item.levels.1.min(t.mips));
+    // What the cut needs of one of the texture's own levels.
+    let geometry = |own: u32| {
+        let lmip = t.first_mip + own;
+        match layout.mips.get(lmip as usize) {
+            Some(info) => crate::larp_drain::Level {
+                rows: info.height,
+                row_bytes: u64::from(info.width) * element,
+                one_slice: layout.subresource_depth(lmip) == 1,
+            },
+            None => crate::larp_drain::Level { rows: 0, row_bytes: 0, one_slice: true },
+        }
+    };
+    let pieces = crate::larp_drain::pieces(levels, item.slices, geometry);
+    let taken = crate::larp_drain::take_pieces(&pieces, item.at, room, first);
+    let mut at = item.at;
+    let mut detiled = 0u64;
+    let mut complete = taken.end == pieces.len();
+    for piece in &pieces[taken] {
+        let lmip = t.first_mip + piece.level;
+        let Some(info) = layout.mips.get(lmip as usize) else { break };
+        let row = u64::from(info.width) * element;
+        let depth = layout.subresource_depth(lmip);
+        let mip_w = level(t.width, piece.level);
+        let mip_h = level(t.height, piece.level);
+        // A whole level: a volume's, whose row range `detile_rows_band` does not
+        // make, or one whose rows are a piece of their own.
+        let whole = piece.rows.start == 0 && piece.rows.end == info.height;
+        let (image, size, origin, rows, band_bytes) = if whole {
             let image = row * u64::from(info.height);
-            let depth = layout.subresource_depth(lmip);
-            let sub_bytes = (image * u64::from(depth)) as usize;
-            if sub_bytes == 0 {
+            (image, [mip_w, mip_h, depth], [0; 3], None, (image * u64::from(depth)) as usize)
+        } else {
+            let bytes = piece.rows.len() * row as usize;
+            let y_px = piece.rows.start.saturating_mul(block_h);
+            let h_px = piece.rows.end.saturating_mul(block_h).min(mip_h).saturating_sub(y_px);
+            if h_px == 0 || bytes == 0 {
+                // Nothing of this band: the walk goes on from it, so it cannot be
+                // the piece a frame stops at for ever.
+                at = crate::larp_drain::At { slice: piece.slice, level: piece.level, row: piece.rows.end };
                 continue;
             }
-            let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else { return (false, detiled) };
-            // SAFETY: `batch.alloc(sub_bytes)` returned a unique slice of at least `sub_bytes`.
-            let linear = unsafe { std::slice::from_raw_parts_mut(ptr, sub_bytes) };
-            if let Err(e) = layout.detile(item.tiled, lmip, slice, linear, row as usize, image as usize) {
-                batch.rewind(saved);
-                tracing::debug!(?e, mip = lmip, slice, "larp mips: a level not detiled");
-                return (false, detiled);
-            }
-            detiled += sub_bytes as u64;
-            stream.upload(
-                handle,
-                offset,
-                row,
-                image,
-                t.handle,
-                mip,
-                slice,
-                [0; 3],
-                [level(t.width, mip), level(t.height, mip), depth],
-            );
+            (bytes as u64, [mip_w, h_px, 1], [0, y_px, 0], Some(piece.rows.clone()), bytes)
+        };
+        if band_bytes == 0 {
+            at = crate::larp_drain::At { slice: piece.slice, level: piece.level, row: piece.rows.end };
+            continue;
         }
+        let Some((handle, offset, ptr, saved)) = batch.alloc(band_bytes) else {
+            // No staging for this piece: the change ends here, as it always has,
+            // and the frames after it show what went.
+            complete = true;
+            break;
+        };
+        // SAFETY: `batch.alloc(band_bytes)` returned a unique slice of at least `band_bytes`.
+        let linear = unsafe { std::slice::from_raw_parts_mut(ptr, band_bytes) };
+        let detiled_ok = match &rows {
+            Some(rows) => layout.detile_rows_band(item.tiled, lmip, piece.slice, linear, row as usize, rows.clone()),
+            None => layout.detile(item.tiled, lmip, piece.slice, linear, row as usize, image as usize),
+        };
+        if let Err(e) = detiled_ok {
+            batch.rewind(saved);
+            tracing::debug!(?e, mip = lmip, slice = piece.slice, "larp mips: a level not detiled");
+            complete = true;
+            break;
+        }
+        detiled += band_bytes as u64;
+        stream.upload(handle, offset, row, image, t.handle, piece.level, piece.slice, origin, size);
+        at = crate::larp_drain::At { slice: piece.slice, level: piece.level, row: piece.rows.end };
     }
-    (true, detiled)
+    Progress { at, complete, bytes: detiled }
 }
 
 /// mac: copies, on the GPU, title levels `[from, mips)` of every slice from

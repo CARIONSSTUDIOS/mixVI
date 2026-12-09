@@ -32,7 +32,10 @@
 //! not before. The wake is the one `StandIn::TargetWaiting` already uses — mark
 //! the slot and let the mirror make it (`MetalHeap::wake_stand_ins`) — so the
 //! ask is productive. A slot that brings nothing [`MAX_WAKES`] times is left
-//! alone, so nothing loops.
+//! alone, so nothing loops --- for *that* resource: the count is kept with the
+//! resource it was woken for, so a slot the title binds to another texture has
+//! its three goes again, where a count keyed by the slot alone kept another
+//! texture's stand-in over zeros for the rest of the run.
 //!
 //! The rules are plain std, so their tests run everywhere.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -74,6 +77,24 @@ pub(crate) fn memory_placed(memory: Option<usize>) -> bool {
     matches!(memory, Some(at) if at != 0)
 }
 
+/// What [`Pending::note`] did with a slot, which is what the frame line's
+/// `standin_queued` and the heap's dropped count are read off: a run whose
+/// `make_failed_why` names textures and whose `standin_queued` is 0 says the
+/// queue was never fed, and one whose `standin_refused_room` is every frame says
+/// the wake was held back before it could ask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Noted {
+    /// In the queue for the first time: it waits for its memory there.
+    Queued,
+    /// Already held: it keeps its place in the queue.
+    Held,
+    /// Woken [`MAX_WAKES`] times for this resource without its picture: left on
+    /// its stand-in for good.
+    Given,
+    /// The heap holds its [`MAX`] slots: this one is not remembered at all.
+    Dropped,
+}
+
 /// The slots of one heap whose copy is asked for again once their view's
 /// texture has memory, in the order they were first noticed.
 #[derive(Debug, Default)]
@@ -82,9 +103,14 @@ pub(crate) struct Pending {
     queue: VecDeque<(u32, usize)>,
     /// The slots in `queue`, so a slot is never held twice.
     queued: HashSet<u32>,
-    /// How many times each slot was woken without getting its picture
-    /// ([`MAX_WAKES`]).
-    wakes: HashMap<u32, u8>,
+    /// How many times a slot was woken without getting its picture, and the
+    /// resource it was woken for ([`MAX_WAKES`]). The count is the resource's
+    /// and not the slot's: a slot rebound to another resource has not been woken
+    /// for that one yet, and a count keyed by the slot alone kept another
+    /// resource's stand-in for the rest of the run --- a slot that brought
+    /// nothing three times at load was never made again, which is exactly the
+    /// static prop this is meant to repair.
+    wakes: HashMap<u32, (usize, u8)>,
     /// The most slots remembered at once.
     max: usize,
 }
@@ -95,19 +121,25 @@ impl Pending {
     }
 
     /// Notes `slot`'s view of `resource` as one whose copy brought nothing for
-    /// want of that texture's memory, once. `false` when the heap already holds
-    /// its `max` slots and this one is left out; `true` where the slot has
-    /// already been woken [`MAX_WAKES`] times and is left alone.
-    pub(crate) fn note(&mut self, slot: u32, resource: usize) -> bool {
-        if self.queued.contains(&slot) || self.wakes.get(&slot).copied().unwrap_or(0) >= MAX_WAKES {
-            return true;
+    /// want of that texture's memory, once, and says what it did with it.
+    pub(crate) fn note(&mut self, slot: u32, resource: usize) -> Noted {
+        // Another resource's count is not this one's: the slot was rebound, and
+        // what it brought nothing for is gone with it.
+        if self.wakes.get(&slot).is_some_and(|&(for_resource, _)| for_resource != resource) {
+            self.wakes.remove(&slot);
+        }
+        if self.queued.contains(&slot) {
+            return Noted::Held;
+        }
+        if self.wakes.get(&slot).is_some_and(|&(_, woken)| woken >= MAX_WAKES) {
+            return Noted::Given;
         }
         if self.queue.len() >= self.max {
-            return false;
+            return Noted::Dropped;
         }
         self.queued.insert(slot);
         self.queue.push_back((slot, resource));
-        true
+        Noted::Queued
     }
 
     /// The slots whose view's texture memory is there now ([`memory_placed`]),
@@ -136,7 +168,13 @@ impl Pending {
                 continue;
             }
             self.queued.remove(&slot);
-            *self.wakes.entry(slot).or_insert(0) += 1;
+            // Counted against the resource it is woken for: a slot this heap
+            // remembers for another resource starts its three goes again.
+            let woken_before = match self.wakes.get(&slot) {
+                Some(&(for_resource, woken)) if for_resource == resource => woken,
+                _ => 0,
+            };
+            self.wakes.insert(slot, (resource, woken_before + 1));
             woken.push((slot, resource));
         }
         self.queue.extend(passed);
@@ -171,7 +209,7 @@ mod tests {
     #[test]
     fn a_slot_made_with_no_memory_is_woken_when_its_texture_memory_arrives() {
         let mut p = Pending::new(MAX);
-        assert!(p.note(7, 0x1000));
+        assert_eq!(p.note(7, 0x1000), Noted::Queued);
         let mut placed = false;
         assert!(
             p.ready(|_| placed, 32).is_empty(),
@@ -206,11 +244,34 @@ mod tests {
         let mut p = Pending::new(MAX);
         let mut woken = 0;
         for _ in 0..10 {
-            assert!(p.note(9, 0x1000));
+            assert_ne!(p.note(9, 0x1000), Noted::Dropped);
             woken += p.ready(|_| true, 32).len();
         }
         assert_eq!(woken, usize::from(MAX_WAKES));
         assert!(p.is_empty(), "left on its stand-in, not queued again");
+        assert_eq!(p.note(9, 0x1000), Noted::Given, "and the heap can say so");
+    }
+
+    /// The three goes are the slot's *and* the resource's. Keyed by the slot
+    /// alone they were spent once for the whole run: a slot that brought nothing
+    /// at load, whose resource the title replaced, was never woken again and kept
+    /// another texture's stand-in over zeros --- the black prop the switch exists
+    /// to repair.
+    #[test]
+    fn a_slot_showing_another_resource_gets_its_three_goes_again() {
+        let mut p = Pending::new(MAX);
+        for _ in 0..MAX_WAKES {
+            assert_eq!(p.note(4, 0x1000), Noted::Queued);
+            assert_eq!(p.ready(|_| true, 32), vec![(4, 0x1000)]);
+        }
+        assert_eq!(p.note(4, 0x1000), Noted::Given, "three times for this resource: no more");
+        // The slot is bound to another texture's memory.
+        assert_eq!(
+            p.note(4, 0x2000),
+            Noted::Queued,
+            "another resource has not been woken for yet"
+        );
+        assert_eq!(p.ready(|resource| resource == 0x2000, 32), vec![(4, 0x2000)]);
     }
 
     #[test]
@@ -237,14 +298,14 @@ mod tests {
     #[test]
     fn a_slot_is_held_once_and_the_queue_is_bounded() {
         let mut p = Pending::new(2);
-        assert!(p.note(1, 0x1000));
-        assert!(p.note(1, 0x1000), "the same slot twice is still one");
+        assert_eq!(p.note(1, 0x1000), Noted::Queued);
+        assert_eq!(p.note(1, 0x1000), Noted::Held, "the same slot twice is still one");
         assert_eq!(p.len(), 1);
-        assert!(p.note(2, 0x2000));
-        assert!(!p.note(3, 0x3000), "at its cap");
+        assert_eq!(p.note(2, 0x2000), Noted::Queued);
+        assert_eq!(p.note(3, 0x3000), Noted::Dropped, "at its cap");
         assert_eq!(p.len(), 2);
         assert_eq!(p.ready(|r| r == 0x1000, 32), vec![(1, 0x1000)]);
-        assert!(p.note(3, 0x3000), "a slot that got its picture makes room");
+        assert_eq!(p.note(3, 0x3000), Noted::Queued, "a slot that got its picture makes room");
     }
 
     #[test]

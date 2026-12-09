@@ -4575,7 +4575,9 @@ impl Recording {
                     s.barrier();
                     s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, dst_size);
                     s.barrier();
-                    to.gpu_wrote();
+                    // One subresource: the others are still title memory's
+                    // (`MIX_CARD_MIPS_TRACK`, `crate::card_mips`).
+                    to.gpu_wrote_sub(to_level, to_slice);
                     if fb == 1 && tb == 4 {
                         Self::probe_block_upload(&from, &to, to_level, to_slice, dst_size);
                     }
@@ -4635,7 +4637,7 @@ impl Recording {
                 if bracket {
                     s.barrier();
                 }
-                to.gpu_wrote();
+                to.gpu_wrote_sub(to_level, to_slice);
                 self.current.keep.extend([from, to]);
                 self.note_texback(dst.resource);
                 true
@@ -4686,7 +4688,7 @@ impl Recording {
                         handle: buf.handle,
                     });
                 }
-                to.gpu_wrote();
+                to.gpu_wrote_sub(level, slice);
                 self.current.keep.push(to);
                 true
             }

@@ -145,6 +145,10 @@ pub(crate) struct MetalTexture {
     pub(crate) target: bool,
     /// Set if an aliased resource later uses this texture as a GPU target/UAV.
     gpu_written: AtomicBool,
+    /// The subresources of it the card wrote (`crate::card_mips`), when it
+    /// wrote some and not all: with `MIX_CARD_MIPS_TRACK`, the others are
+    /// uploaded from title memory as any title texture's are.
+    card: Mutex<crate::card_mips::Writes>,
     /// Its `MTLTextureUsage`: render targets and shader writes need theirs.
     pub(crate) usage: u64,
     pub(crate) memory: usize,
@@ -511,6 +515,10 @@ fn drop_copies_overlapping(start: usize, size: usize) {
     if !has_copies_near(start, size) {
         return;
     }
+    // `MIX_STALE_PACKED`'s narrower claim ([`crate::stale_packed`]), read
+    // once, and how many copies it spared this range.
+    let narrow = crate::stale_packed::on();
+    let mut spared = 0u64;
     let mut evicted = Vec::new();
     {
         let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
@@ -521,11 +529,13 @@ fn drop_copies_overlapping(start: usize, size: usize) {
         let Some(index) = by.as_mut() else {
             return;
         };
-        let over = index.overlapping(start, size, |k| {
+        // The range scan finds the candidates: `CopyIndex`'s window from the
+        // widest copy any address here has covered, and each copy's extent
+        // asked as its whole layout, so nothing that could reach the range is
+        // skipped. A copy covers its layout's bytes from `memory`; one whose
+        // layout is unknown is taken to cover nothing here.
+        let candidates = index.overlapping(start, size, |k| {
             m.get(k).map(|t| {
-                // A copy covers its layout's bytes from `memory`: the range
-                // test needs no walk over its subresources. One whose layout is
-                // unknown is taken to cover nothing here.
                 let end = t
                     .layout
                     .as_ref()
@@ -533,6 +543,39 @@ fn drop_copies_overlapping(start: usize, size: usize) {
                 (t.memory, end, t.target)
             })
         });
+        // `MIX_STALE_PACKED` makes the claim narrower than that extent: a
+        // copy made from a mip tail holds only the levels from the tail down
+        // ([`crate::stale_packed`]), and the title packs the next texture right
+        // behind a tail, so a neighbour there used to drop a copy whose bytes
+        // nobody wrote. Its bytes are inside the wide extent, so the scan above
+        // still sees every copy the narrow claim could reach and the narrowing
+        // is applied to its answer. With the switch off the scan's answer stands
+        // as it was.
+        let over: Vec<TexKey> = if narrow {
+            let mut kept = Vec::with_capacity(candidates.len());
+            for k in candidates {
+                let Some(t) = m.get(&k) else { continue };
+                let claims = |narrow: bool| {
+                    crate::stale_packed::claims(
+                        narrow,
+                        start,
+                        size,
+                        t.memory,
+                        t.layout.as_ref(),
+                        t.first_mip,
+                        t.loaded_from(),
+                    )
+                };
+                if claims(true) {
+                    kept.push(k);
+                } else if claims(false) {
+                    spared += 1;
+                }
+            }
+            kept
+        } else {
+            candidates
+        };
         for k in over {
             let Some(t) = m.remove(&k) else { continue };
             index.take_at(t.memory, |x| *x == k);
@@ -551,6 +594,7 @@ fn drop_copies_overlapping(start: usize, size: usize) {
         .unwrap_or_else(|e| e.into_inner())
         .extend(evicted);
     crate::tex_epoch::note_copies_dropped(n);
+    crate::stale_packed::note_kept(spared);
 }
 
 /// Copies whose memory changed hands and whose slots are yet to be stripped.
@@ -1861,7 +1905,7 @@ pub(crate) fn has_untried() -> bool {
 /// and coarser on `t`. If a previously uploaded texture gains a finer viewed
 /// mip, queues it for immediate upload before the next submission.
 pub(crate) fn note_viewed_mip(t: &Arc<MetalTexture>, level: u32) {
-    if t.target || t.gpu_written.load(Ordering::Relaxed) {
+    if t.target || (t.gpu_written.load(Ordering::Relaxed) && !t.card_partly()) {
         return;
     }
     let lvl = level.min(255) as u8;
@@ -1894,7 +1938,9 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) {
         if !t.listed.swap(true, Ordering::Relaxed) {
             VIEWED.write().unwrap_or_else(|e| e.into_inner()).push(t.clone());
         }
-        if !t.tried.load(Ordering::Relaxed) && !t.gpu_written.load(Ordering::Relaxed) {
+        if !t.tried.load(Ordering::Relaxed)
+            && (!t.gpu_written.load(Ordering::Relaxed) || t.card_partly())
+        {
             UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
             HAS_UNTRIED.store(true, Ordering::Release);
         }
@@ -2002,7 +2048,7 @@ fn refresh_list(todo: Vec<Arc<MetalTexture>>, frame: u64, stream: &mut Stream) -
     let mut work: Vec<DirtyWork> = Vec::new();
     for t in todo {
         if (!t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire))
-            && !t.gpu_written.load(Ordering::Relaxed)
+            && (!t.gpu_written.load(Ordering::Relaxed) || t.card_partly())
             && let Some(dw) = t.take_dirty(frame)
         {
             work.push(dw);
@@ -2073,7 +2119,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         const DETACH_AGE: u64 = 30;
         let mut i = 0usize;
         while i < viewed.len() {
-            let gpu_w = viewed[i].gpu_written.load(Ordering::Relaxed);
+            let gpu_w = viewed[i].gpu_written.load(Ordering::Relaxed) && !viewed[i].card_partly();
             let live = viewed[i].live_slots.load(Ordering::Relaxed);
             let dead = gpu_w
                 || (live == 0 && frame.saturating_sub(viewed[i].last_used.load(Ordering::Relaxed)) >= DETACH_AGE);
@@ -3499,6 +3545,7 @@ fn make_with_mip_policy(
                 samples: 1,
                 target: false,
                 gpu_written: AtomicBool::new(true),
+                card: Mutex::new(crate::card_mips::Writes::default()),
                 usage,
                 memory,
                 layout,
@@ -3757,6 +3804,7 @@ fn make_with_mip_policy(
         samples,
         target,
         gpu_written: AtomicBool::new(target),
+        card: Mutex::new(crate::card_mips::Writes::default()),
         usage,
         memory,
         layout,
@@ -4226,6 +4274,7 @@ fn external(name: usize, desc: &ResourceDesc, from: u32, first: u32) -> Option<M
         samples: 1,
         target,
         gpu_written: AtomicBool::new(target),
+        card: Mutex::new(crate::card_mips::Writes::default()),
         usage,
         memory: name,
         layout: None,
@@ -4920,6 +4969,7 @@ impl MetalTexture {
                         samples: 1,
                         target: true,
                         gpu_written: AtomicBool::new(true),
+                        card: Mutex::new(crate::card_mips::Writes::default()),
                         usage: 1 | 2 | 0x10,
                         memory: 0,
                         layout: None,
@@ -5185,6 +5235,45 @@ impl MetalTexture {
         trace_phone_surface(self, "gpu-copy-destination");
     }
 
+    /// The GPU wrote subresource `level` of array slice `slice` of it (a copy
+    /// into it). With `MIX_CARD_MIPS_TRACK` the other subresources are
+    /// still title memory's and are uploaded again when that memory changes
+    /// ([`crate::card_mips`]); without it this is [`gpu_wrote`] for the whole
+    /// texture, as before.
+    ///
+    /// [`gpu_wrote`]: MetalTexture::gpu_wrote
+    pub(crate) fn gpu_wrote_sub(&self, level: u32, slice: u32) {
+        let slices = if self.kind == 7 { 1 } else { self.depth_or_layers.max(1) };
+        let subresources = self.mips.max(1).saturating_mul(slices);
+        let sub = crate::card_mips::subresource(level, slice, self.mips.max(1));
+        let (was, partly) = {
+            let mut writes = self.card.lock().unwrap_or_else(|e| e.into_inner());
+            let was = writes.partly();
+            writes.note(sub, subresources);
+            (was, writes.partly())
+        };
+        if partly && !was {
+            crate::card_mips::became_partly(|| {
+                format!(
+                    "{}x{} mips {} slices {} (obj={:#x}, subresource {sub})",
+                    self.width, self.height, self.mips, slices, self.handle
+                )
+            });
+        }
+        self.gpu_wrote();
+    }
+
+    /// Whether the card wrote some of this copy's subresources and not all
+    /// (`MIX_CARD_MIPS_TRACK`): the rest is still title memory's.
+    fn card_partly(&self) -> bool {
+        crate::card_mips::on()
+            && self
+                .card
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .partly()
+    }
+
     /// Records into `stream` the upload of what the title wrote into the
     /// memory, if it was never uploaded or changed since (looked at once in
     /// frame `frame`); the staging memory to keep until the GPU has run the
@@ -5246,7 +5335,10 @@ impl MetalTexture {
     }
 
     fn take_dirty_inner(&self, frame: u64, force_check: bool) -> Option<DirtyTake> {
-        if self.target || self.gpu_written.load(Ordering::Relaxed) {
+        // The card wrote it: what it holds is the card's. With
+        // `MIX_CARD_MIPS_TRACK` only the subresources it wrote are
+        // (`card_partly`), and the rest is still uploaded from title memory.
+        if self.target || (self.gpu_written.load(Ordering::Relaxed) && !self.card_partly()) {
             return None;
         }
         let prev_frame = self.checked.swap(frame, Ordering::Relaxed);
@@ -5569,6 +5661,36 @@ impl MetalTexture {
             for sub in 0..sub_count {
                 plan.push((sub, None));
             }
+        }
+        // `MIX_CARD_MIPS_TRACK` (`crate::card_mips`): the subresources the
+        // card wrote keep the card's contents, and the ones it did not write are
+        // taken from title memory as any title texture's are, so a streamer
+        // that copies some mips on the card and writes the others into title
+        // memory finds those again instead of the zeros the copy left.
+        let card = self.card.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let card_on = crate::card_mips::on() && card.partly();
+        let mut card_skipped = 0u64;
+        if card_on {
+            let title_sub = |sub: usize| {
+                let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
+                crate::card_mips::subresource(first + mip, slice, lmips)
+            };
+            plan.retain(|&(sub, _)| {
+                let take = crate::card_mips::from_memory(true, &card, title_sub(sub));
+                card_skipped += u64::from(!take);
+                take
+            });
+            first_upload_subs.retain(|&sub| crate::card_mips::from_memory(true, &card, title_sub(sub)));
+            let mut planned: Vec<usize> = plan.iter().map(|&(sub, _)| sub).collect();
+            planned.sort_unstable();
+            planned.dedup();
+            crate::card_mips::uploaded(planned.len() as u64, card_skipped, || {
+                format!(
+                    "{}x{} mips {} slices {} (obj={:#x}, the card wrote {} subresources)",
+                    self.width, self.height, self.mips, slices, self.handle,
+                    card.named().len()
+                )
+            });
         }
         if plan.is_empty() {
             if is_tracked && tried {

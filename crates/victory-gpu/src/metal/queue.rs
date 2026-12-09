@@ -1521,7 +1521,9 @@ enum EncodeJob {
     Uploads {
         cb_handle: u64,
         serial: u64,
-        stream: super::Stream,
+        /// Boxed, as [`SubmitJob::Uploads`] has it: a `Stream` is 688 bytes,
+        /// which would otherwise be the size of every job in the pool.
+        stream: Box<super::Stream>,
     },
 }
 
@@ -1771,7 +1773,7 @@ fn workers() {
                                         barriers = ?segment.stream.barrier_words(), "metal submitted pre-skin trace segment");
                                 }
                             }
-                            let mut owed = owed;
+                            let mut owed = *owed;
                             {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 c.last = c.last.max(serial);

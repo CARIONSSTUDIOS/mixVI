@@ -3535,27 +3535,15 @@ fn is_texture_only(res: This) -> bool {
 
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
-    let mut touched_stack: [This; 16] = [std::ptr::null_mut(); 16];
-    let mut touched_len: usize = 0;
-    let mut touched_heap: Vec<This> = Vec::new();
-    let mut push_touched = |res: This| {
-        if !touched_heap.is_empty() {
-            touched_heap.push(res);
-        } else if touched_len < touched_stack.len() {
-            touched_stack[touched_len] = res;
-            touched_len += 1;
-        } else {
-            touched_heap.reserve(32);
-            touched_heap.extend_from_slice(&touched_stack);
-            touched_heap.push(res);
-        }
-    };
+    // The slots this barrier names, in the order it names them.
+    let mut touched: Vec<This> = Vec::new();
     // Whether what the list names is textures only: such a barrier orders no
     // buffer, so it cannot be the one that made an indirect command's argument
     // buffer visible, and the clamp look-ahead may batch across it
     // (`crate::encode_state::BarrierSides`, macbox-gdk `8dd23d1`).
     let mut sides = crate::encode_state::BarrierSides::new(count, barriers.is_null());
-    let mut global_barrier = count == 0 || barriers.is_null();
+    // What the sides say, so a list of no barriers counts as global here too.
+    let mut global_barrier = sides.is_global();
     let mut need_barrier = global_barrier;
     if count > 0 && !barriers.is_null() {
         const BEGIN_ONLY: u32 = 1;
@@ -3598,7 +3586,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     sides.global();
                     global_barrier = true;
                 } else {
-                    push_touched(b.first);
+                    touched.push(b.first);
                     sides.resource(is_texture_only(b.first));
                 }
                 continue;
@@ -3617,7 +3605,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 global_barrier = true;
                 continue;
             }
-            push_touched(b.first);
+            touched.push(b.first);
             sides.resource(is_texture_only(b.first));
             let before_uav = before & UAV != 0;
             let after_uav = after & UAV != 0;
@@ -3649,11 +3637,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
         return 0;
     }
     let texture_only = sides.texture_only();
-    let touched: &[This] = if !touched_heap.is_empty() {
-        &touched_heap
-    } else {
-        &touched_stack[..touched_len]
-    };
     with_state(this, |r| {
         if global_barrier {
             r.flush_pending_clears();
@@ -3677,7 +3660,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                             crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == th)
                         })
                 });
-            for &res in touched {
+            for &res in &touched {
                 r.flush_clears_for(res);
             }
             if hits_target {

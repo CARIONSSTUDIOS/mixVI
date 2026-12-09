@@ -1506,14 +1506,8 @@ impl MetalHeap {
                 pos = end_pos;
             }
             if !noted.is_empty() {
-                self.note_uses_batch(noted);
+                self.note_uses_batch(&mut noted);
             }
-            SCRATCH.with(|s| {
-                let mut b = s.borrow_mut();
-                b.noted = scratch.noted;
-                b.stripe_live = scratch.stripe_live;
-                b.batch_keys = scratch.batch_keys;
-            });
         }
         drop(drops);
         super::reports::made_once(made.len() as u64, slots_made);
@@ -1637,7 +1631,7 @@ impl MetalHeap {
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn write_inline_made(
         &self,
-        stripe: &mut HashMap<u32, Arc<crate::metal::texture::MetalTexture>>,
+        stripe: &mut SlotTextures,
         index: u32,
         key: u64,
         made: &InlineMade,
@@ -1759,7 +1753,7 @@ impl MetalHeap {
     #[allow(clippy::type_complexity)]
     fn write_view_made(
         &self,
-        stripe: &mut HashMap<u32, Arc<crate::metal::texture::MetalTexture>>,
+        stripe: &mut SlotTextures,
         index: u32,
         key: u64,
         made: &Made,
@@ -2903,7 +2897,6 @@ pub(crate) fn forget_uses(wrap_id: u64) {
                 h.note_kept(slot, keeps.then_some(false));
                 added.push(slot as u32);
             }
-            slot = stripe_end;
         }
         if !added.is_empty() {
             FORGOTTEN.fetch_add(added.len() as u64, Ordering::Relaxed);

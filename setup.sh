@@ -69,8 +69,17 @@ wine_stamp="$WINE_DIR/.mix-patches"
 if [[ -x $WINE_DIR/bin/wine && "$(cat "$wine_stamp" 2> /dev/null)" == "$(tools/macos/build-crossover-wine.sh --stamp)" ]]; then
   say "Wine already built"
 elif [[ -x $WINE_DIR/bin/wine ]]; then
-  say "rebuilding Wine's server, ntdll and HID bus (a few minutes)"
-  DEPS="$ALIAS/target/deps-x86" tools/macos/build-crossover-wine.sh
+  # The server, ntdll and the HID bus are what an incremental install can
+  # replace over D3DMetal's DLLs. A patch that changes anything else, the
+  # Dock's name and icon in winemac today, needs a fresh Wine, and an installed
+  # Wine without it runs the game as it stands, so one line says so instead of
+  # a rebuild that would refuse to start.
+  if tools/macos/build-crossover-wine.sh --incremental; then
+    say "rebuilding Wine's server, ntdll and HID bus (a few minutes)"
+    DEPS="$ALIAS/target/deps-x86" tools/macos/build-crossover-wine.sh
+  else
+    say "Wine already built: the newest patch (the Dock's name and icon) needs a fresh Wine, so remove $WINE_DIR and run ./setup.sh again for it"
+  fi
 else
   say "building CrossOver Wine (about 30 minutes the first time)"
   DEPS="$ALIAS/target/deps-x86" tools/macos/build-crossover-wine.sh

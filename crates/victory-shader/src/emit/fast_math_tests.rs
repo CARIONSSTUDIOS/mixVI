@@ -782,12 +782,15 @@ fn the_test_programs_are_what_their_comments_say() {
 #[test]
 fn a_known_operand_costs_fewer_instructions() {
     let pairs: [(&str, Vec<u32>, &str, Vec<u32>); 10] = [
-        // One operand twice: one flush, no fix-up.
+        // One operand twice: one flush, no fix-up. Both operands are registers:
+        // with a known constant among them `max_min_known`'s zero rule decides
+        // the two-value case with one compare, which makes it cheaper than the
+        // one-value case and is a rule this pair is not about.
         (
             "max of one value twice",
-            MAX_V1_V1_CLAMP.to_vec(),
+            vec![vop2(V_MAX_F32, 0, vg(1), 1)],
             "max of two values",
-            vec![0xD510_8000, 0x101 | 0x102 << 9 | 1 << 14],
+            vec![vop2(V_MAX_F32, 0, vg(1), 2)],
         ),
         // A constant that is no zero: no fix-up. One that beats every
         // denormal: no flush of the other either.

@@ -148,7 +148,8 @@ pub(crate) mod model {
             dest[put..put + 3].copy_from_slice(&g);
             g[0].wrapping_mul(g[1]).wrapping_mul(g[2]).wrapping_mul(64)
         } else {
-            let g = [w(0).min(65_535), w(1).min(1), w(2).min(1)];
+            // Mesh records use only X, including when Y and Z are zero.
+            let g = [w(0).min(65_535), 1, 1];
             dest[put..put + 3].copy_from_slice(&g);
             g[0] * g[1] * g[2] * 128
         }

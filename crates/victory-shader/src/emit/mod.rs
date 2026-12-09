@@ -1073,6 +1073,16 @@ pub struct Options {
     /// tiled cascade-shadow programs); falls back to the other forms when the
     /// pairing refuses the program.
     pub lane_pairs: bool,
+    /// The whole group waits at every barrier this program's split waves
+    /// need, even where the code around one is divergent
+    /// (`lower::barriers::split_wave_barriers_whole`): the barrier that
+    /// cannot go in a block some lanes skip goes at the end of the block
+    /// every thread runs that leads into it, where the default gives the
+    /// program no barrier at all and its group's LDS race stays. Set per
+    /// program by the host (the face, skin and hair programs;
+    /// `VICTORY_FACE_BARRIERS`, after vilocity's and El1xr's
+    /// `VICTORY_GROUP_SYNC_FULL`). The shader cache keys on it.
+    pub face_barriers: bool,
     /// Disable resolving scalar copies, trivial phis and restored SGPR spills
     /// when opening EXEC skips in `emit::walk` / `emit::lockstep` (escape hatch;
     /// off by default so scalar origins are always resolved).
@@ -1884,6 +1894,7 @@ fn emit_form_with(
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
+            face_barriers: options.face_barriers,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

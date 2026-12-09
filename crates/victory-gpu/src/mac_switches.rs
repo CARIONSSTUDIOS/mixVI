@@ -356,6 +356,89 @@ pub(crate) fn lane_pairs_for(container: &[u8]) -> bool {
         && LARP_LANE_PAIRS.contains(&&blake3::hash(container).to_hex()[..16])
 }
 
+/// The programs whose every barrier waits for the whole group, by part of
+/// their entry point's name, as the face, skin and hair programs vilocity
+/// and El1xr list for `VICTORY_GROUP_SYNC_FULL` (from vilocity `cb8bcc58e7`
+/// with `d1e08f5e28` and `0871f6208a`, through El1xr's `sync_full.rs`,
+/// GPL-3.0). Our title's names carry them: `CS_SSS*` (the subsurface
+/// tiles and its resolve), `*Blendshape*` (the blend-shape normals), the
+/// sticky lips, the eye cap, `*Skinning*` (ped and compute skinning),
+/// `*BatchCull*` (meshlet culling) and `CS_HairTile*`.
+const FACE_BARRIERS: [&str; 7] = [
+    "CS_SSS",
+    "Blendshape",
+    "StickyLips",
+    "EyeCap",
+    "Skinning",
+    "BatchCull",
+    "CS_HairTile",
+];
+
+/// Whether the program `container` makes the whole group wait at every
+/// barrier its split waves need
+/// (`victory_shader::emit::Options::face_barriers`): on for the programs
+/// [`FACE_BARRIERS`] names, `VICTORY_FACE_BARRIERS=0` turns it off for the
+/// A/B, and a comma list of name parts in its place names others (to
+/// bisect). Its barriers are group barriers, which the console's lockstep
+/// let it place in code only some lanes run: those go at the end of the
+/// block every thread runs that leads into them instead
+/// (`lower::barriers::split_wave_barriers_whole`).
+#[cfg(any(windows, test))]
+pub(crate) fn face_barriers_for(container: &[u8]) -> bool {
+    face_barriers_in(
+        face_barriers_parts().as_deref(),
+        crate::pass_stats::program_name(container).as_deref(),
+    )
+}
+
+/// Whether the program `name` holds one of `parts` (`None`: no program).
+fn face_barriers_in(parts: Option<&[String]>, name: Option<&str>) -> bool {
+    let (Some(parts), Some(name)) = (parts, name) else {
+        return false;
+    };
+    parts.iter().any(|part| name.contains(part.as_str()))
+}
+
+/// `VICTORY_FACE_BARRIERS`'s name parts: `None` is no program, otherwise the
+/// parts a program's name must hold one of.
+fn face_barriers_parts() -> &'static Option<Vec<String>> {
+    static PARTS: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    PARTS.get_or_init(|| {
+        let value = std::env::var("VICTORY_FACE_BARRIERS").ok();
+        let parts = face_barriers(value.as_deref());
+        match &parts {
+            None => tracing::info!(
+                "VICTORY_FACE_BARRIERS=0: no program makes the whole group wait at its barriers"
+            ),
+            Some(parts) => tracing::info!(
+                parts = ?parts,
+                "VICTORY_FACE_BARRIERS: these programs make the whole group wait at their barriers"
+            ),
+        }
+        parts
+    })
+}
+
+/// [`face_barriers_parts`] from the switch's value: unset, empty, `1` or
+/// `all` is [`FACE_BARRIERS`], `0` or `none` is no program, and a comma list
+/// is those name parts instead.
+fn face_barriers(value: Option<&str>) -> Option<Vec<String>> {
+    let value = value.unwrap_or_default().trim();
+    if value.is_empty() || value == "1" || value.eq_ignore_ascii_case("all") {
+        return Some(FACE_BARRIERS.map(str::to_owned).to_vec());
+    }
+    if value == "0" || value.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let parts: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect();
+    (!parts.is_empty()).then_some(parts)
+}
+
 /// `VICTORY_HALVES_WHOLE_WAVE_LDS`'s rule: `None` is every program (unset,
 /// empty or unreadable: today's behaviour), `Some` the programs listed
 /// (`0`: none).
@@ -2415,5 +2498,63 @@ pub(crate) mod tests {
         assert!(setting(None, true));
         assert!(setting(Some("1"), true));
         assert!(!setting(Some("0"), true));
+    }
+
+    #[test]
+    fn face_barriers_names_the_face_skin_and_hair_programs() {
+        use super::{FACE_BARRIERS, face_barriers};
+        let seven = FACE_BARRIERS.map(str::to_owned);
+        assert_eq!(face_barriers(None).unwrap(), seven);
+        assert_eq!(face_barriers(Some("")).unwrap(), seven);
+        assert_eq!(face_barriers(Some("1")).unwrap(), seven);
+        assert_eq!(face_barriers(Some("all")).unwrap(), seven);
+        assert!(face_barriers(Some("0")).is_none());
+        assert!(face_barriers(Some("none")).is_none());
+        // A list instead of the seven, to bisect.
+        assert_eq!(
+            face_barriers(Some(" CS_SSS , EyeCap ")).unwrap(),
+            ["CS_SSS".to_owned(), "EyeCap".to_owned()]
+        );
+        assert!(face_barriers(Some(" , ")).is_none());
+    }
+
+    #[test]
+    fn face_barriers_selects_our_own_face_skin_and_hair_programs() {
+        use super::{face_barriers, face_barriers_in};
+        let seven = face_barriers(None);
+        let on = seven.as_deref();
+        // The names the seven take, as the title writes them
+        // (`origins/on/list.txt`, `_Wrapped` and the variant hash aside).
+        for yes in [
+            "CS_SSSTileClassification",
+            "CS_SSSResolve",
+            "CS_SSSResolve_MaterialClassification",
+            "CS_ReconstructBlendshapeNormals",
+            "CS_ComputeStickyLips",
+            "CS_ClearEyeCapFlagBuffer",
+            "CS_PedStandardSkinning_3",
+            "CSComputeSkinningPed",
+            "CS_BatchCullPreSkinnedMeshlets_Prev",
+            "CS_HairTileClassify",
+        ] {
+            assert!(face_barriers_in(on, Some(yes)), "{yes}");
+        }
+        // Not faces, skin or hair.
+        for no in [
+            "CS_ShadowRenderTiledCascadesPPPC",
+            "CS_FinalGather_0_1_1_0",
+            "PS_TAA2_SpatialUpscaleWithDithering",
+            "CS_SunTanUpdate",
+            "CS_GenerateHairVB",
+        ] {
+            assert!(!face_barriers_in(on, Some(no)), "{no}");
+        }
+        // Off, and a name no program gives: no program.
+        assert!(!face_barriers_in(None, Some("CS_SSSTileClassification")));
+        assert!(!face_barriers_in(on, None));
+        // One name part instead of the seven.
+        let only = face_barriers(Some("EyeCap"));
+        assert!(face_barriers_in(only.as_deref(), Some("CS_ClearEyeCapFlagBuffer")));
+        assert!(!face_barriers_in(only.as_deref(), Some("CS_SSSTileClassification")));
     }
 }

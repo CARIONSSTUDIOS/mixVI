@@ -744,6 +744,17 @@ fn settings_key(build: &[u8; 32], options: victory_shader::emit::Options) -> [u8
     } else {
         key
     };
+    // And the whole group's wait at a named program's barriers
+    // (`VICTORY_FACE_BARRIERS=1`, on for the face, skin and hair programs);
+    // off, nothing.
+    let key = if options.face_barriers {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"face barriers");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.no_scalar_origins {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -929,6 +940,8 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         pppc_wave64: false,
         // Per program (`host_shader_with`, larp's lane pairs).
         lane_pairs: false,
+        // Per program (`host_shader_with`, `VICTORY_FACE_BARRIERS`).
+        face_barriers: false,
         no_scalar_origins: !crate::mac_switches::scalar_origins(),
         // Per program (`host_shader_with`, `VICTORY_EXPOSURE_REALTIME`).
         frame_seconds_at: None,
@@ -961,6 +974,19 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
 /// there is one, and whether it came from there.
 pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
     host_shader_with(container, runtime_options())
+}
+
+/// Reports each program `VICTORY_FACE_BARRIERS` names once, so a run's log
+/// says which programs took the whole group's wait (and, with the switch set
+/// to `0` for the A/B, says nothing at all).
+fn note_face_barriers(hash: &str) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.iter().any(|seen| seen == hash) {
+        return;
+    }
+    said.push(hash.to_owned());
+    tracing::info!(hash, "shader: the whole group waits at this program's barriers");
 }
 
 fn phone_emissive_probe() -> victory_shader::emit::PhoneEmissiveProbe {
@@ -1025,6 +1051,14 @@ pub(crate) fn host_shader_with(
     // From larp (GIMZZY build): its six tiled cascade-shadow programs as
     // the console runs them, two console lanes to a host thread.
     options.lane_pairs = crate::mac_switches::lane_pairs_for(container);
+    // mac (`VICTORY_FACE_BARRIERS`): the face, skin and hair programs make
+    // the whole group wait at every barrier their split waves need, one that
+    // a block some lanes skip cannot hold going where every thread reaches
+    // it, after vilocity's and El1xr's `VICTORY_GROUP_SYNC_FULL`.
+    options.face_barriers = crate::mac_switches::face_barriers_for(container);
+    if options.face_barriers {
+        note_face_barriers(&blake3::hash(container).to_hex()[..16]);
+    }
     // mac (`VICTORY_HAIR_NO_CULL`): the strand hair's pixel program without
     // the kills its own mask narrowing makes, so a run says whether they are
     // what leaves its visibility buffer almost empty.
@@ -1567,6 +1601,26 @@ mod tests {
         let on = victory_shader::emit::Options { first_lane_exact: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(victory_shader::emit::Options { first_lane_exact: false, ..off }));
+    }
+
+    /// `VICTORY_FACE_BARRIERS` changes the translation of the program it
+    /// names, so the cache keys on it: the program's whole-group form gets an
+    /// entry of its own, and a program it does not name keeps the entry it
+    /// had (its own `Options` say off, so the key is unchanged).
+    #[test]
+    fn the_cache_keys_on_the_whole_groups_barriers() {
+        let off = victory_shader::emit::Options::default();
+        let on = victory_shader::emit::Options { face_barriers: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(victory_shader::emit::Options { face_barriers: false, ..off })
+        );
+        // The same settings key twice is the same entry, and an earlier
+        // translator's form of it is found under the same one.
+        let base = [7u8; 32];
+        assert_eq!(translation_key(&base, on), translation_key(&base, on));
+        assert_ne!(translation_key(&base, on), translation_key(&base, off));
     }
 
     /// `VICTORY_BVH_MISS` changes the translation, so the cache keys on it;

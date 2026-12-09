@@ -80,7 +80,7 @@ pub(crate) use paired::take_waves;
 pub(crate) use paired::note as note_waves;
 #[cfg(test)]
 pub(crate) use paired::note_module;
-use barriers::{in_step, split_wave_barriers, split_wave_barriers_in};
+use barriers::{in_step, split_wave_barriers, split_wave_barriers_in, split_wave_barriers_whole};
 use mesh::prune_signature;
 
 type Why = &'static str;
@@ -866,8 +866,18 @@ impl<'a> Lower<'a> {
             if !synced && x.narrow_waves && one_wave && group > 32 && s.lds_dwords > 0 {
                 // shortcut: a read in divergent code of what divergent code
                 // wrote gets no barrier (none could be placed there); the
-                // program then runs as before.
-                if let Some(b) = split_wave_barriers(p, x.st) {
+                // program then runs as before. The face, skin and hair
+                // programs take the group's wait at the block that leads
+                // into it instead (`Mac::face_barriers`), after vilocity's
+                // and El1xr's `VICTORY_GROUP_SYNC_FULL`: 32-lane waves there
+                // showed faces black but for the eyes and a band across the
+                // hair without it.
+                let at = if x.mac.face_barriers {
+                    split_wave_barriers_whole(p, x.st)
+                } else {
+                    split_wave_barriers(p, x.st)
+                };
+                if let Some(b) = at {
                     split_barriers = b;
                     synced = true;
                 }

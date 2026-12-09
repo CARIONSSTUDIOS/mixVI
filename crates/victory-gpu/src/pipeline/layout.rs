@@ -39,6 +39,17 @@ pub(crate) struct Layout {
 
 /// The layout for `stages` (translated shaders and their visibility). A
 /// compute pipeline has one stage, visible to all.
+///
+/// A stage's static samplers are numbered by the place each holds in that
+/// stage's own list, and two stages keep their own (the register restarts).
+/// That list is the program's own immediate sampler uses, so the identity is
+/// the sampler's description in its program, never the order a run first saw
+/// it in: both hosts build their root signature from it (the D3D12 path's
+/// serialized blob is part of a pipeline's library name, the Metal path's
+/// `static_sampler_table` is cached by the descriptions themselves). A cached
+/// pipeline therefore cannot be handed another program's sampler — the test
+/// `a_samplers_identity_is_its_description_not_the_order_it_was_seen_in`
+/// holds that.
 pub(crate) fn layout(stages: &[(&HostShader, Visibility)], compute: bool, aniso_point_mip_supported: bool) -> Layout {
     let mut params: Vec<Param> = Vec::new();
     let mut samplers = Vec::new();
@@ -176,5 +187,61 @@ mod tests {
         assert_eq!((l.root.samplers[0].filter, l.root.samplers[0].visibility), (0x55, Visibility::Pixel));
         assert_eq!(l.root.samplers[0].sampler.filter, 0x54);
         assert_eq!(l.root.flags, RootLayout::flags_for(false));
+    }
+
+    /// A static sampler's identity is its own description, in the place its
+    /// program's code puts it, not the order the run first saw it in: the
+    /// register is the program's own list's index, and two stages keep their
+    /// own lists (`for_stage`). Both hosts build their root signature from
+    /// this list, so a cached pipeline cannot take another program's sampler
+    /// (`notes/faces.md`, the sampler-order question): a program whose two
+    /// samplers come the other way round gets both registers the other way
+    /// round and a different serialized signature, and the same program
+    /// twice gets the same bytes.
+    #[test]
+    fn a_samplers_identity_is_its_description_not_the_order_it_was_seen_in() {
+        let sampler = |filter: u32, comparison: u32| StaticSampler {
+            filter,
+            address: [3; 3],
+            mip_lod_bias: 0.0,
+            max_anisotropy: 1,
+            comparison,
+            border: 0,
+            min_lod: 0.0,
+            max_lod: 1.0,
+        };
+        let (point, compare) = (sampler(0, 0), sampler(0, 7));
+        let with = |first: StaticSampler, second: StaticSampler| {
+            let mut s = bare();
+            s.static_samplers = vec![first, second];
+            layout(&[(&s, Visibility::Pixel)], false, true).root.for_stage(Visibility::Pixel)
+        };
+        let one = with(point, compare);
+        let other = with(compare, point);
+        assert_eq!(
+            one.samplers.iter().map(|s| (s.register, s.sampler.comparison)).collect::<Vec<_>>(),
+            [(0, 0), (1, 7)],
+            "the register follows the program's own list"
+        );
+        assert_eq!(
+            other.samplers.iter().map(|s| (s.register, s.sampler.comparison)).collect::<Vec<_>>(),
+            [(0, 7), (1, 0)]
+        );
+        assert_ne!(one.serialize(), other.serialize(), "the signature names the description");
+        assert_eq!(with(point, compare).serialize(), one.serialize(), "and never the run");
+        // Each stage's own list, and the register restarts there.
+        let (mut vs, mut ps) = (bare(), bare());
+        vs.static_samplers = vec![point];
+        ps.static_samplers = vec![compare];
+        let l = layout(&[(&vs, Visibility::Vertex), (&ps, Visibility::Pixel)], false, true);
+        assert_eq!(l.root.samplers.len(), 2);
+        let pixel = l.root.for_stage(Visibility::Pixel);
+        assert_eq!(
+            (pixel.samplers.len(), pixel.samplers[0].register, pixel.samplers[0].sampler),
+            (1, 0, compare),
+            "the pixel stage gets its own sampler at register 0, not the vertex stage's"
+        );
+        let vertex = l.root.for_stage(Visibility::Vertex);
+        assert_eq!((vertex.samplers[0].register, vertex.samplers[0].sampler), (0, point));
     }
 }

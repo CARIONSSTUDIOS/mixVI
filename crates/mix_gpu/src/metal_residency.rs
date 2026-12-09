@@ -366,6 +366,113 @@ pub(crate) fn small_mac() -> bool {
     SMALL.get().copied().unwrap_or(false)
 }
 
+/// The frames a cached span buffer or a typed buffer view has to go unused
+/// before the cold reap lets it go where the budget's own idle rule says
+/// nothing: the age macbox-gdk `f40cdf1`'s phase 10 and phase 20 used. A span
+/// is another Metal buffer over pages a wrap already carries, and a typed view
+/// is made again by the next slot that names it, so a minute of frames is a
+/// cache hit given up, not a picture.
+pub(crate) const COLD_IDLE: u64 = 60;
+
+/// [`reap_cold`]'s rule, pure so it has a test: on unless the run says `0`.
+pub(crate) fn cold_reap_of(value: Option<&std::ffi::OsStr>) -> bool {
+    crate::switch::value_is_on_by_default(value)
+}
+
+/// Whether the cold reap runs (`MIX_METAL_REAP_COLD`, on unless the run
+/// sets it to `0`, read once). It is the pass macbox-gdk `f40cdf1` restored:
+/// phase 10 retired the cold span buffers, phase 20 the cold typed buffer
+/// views, and without them the buffer heaps leaked `+720 MB` under memory
+/// pressure. `MIX_METAL_REAP_COLD=0` is the A/B arm: nothing frees a cold
+/// span buffer or a cold typed buffer view until the device is over its
+/// budget, which on a Mac with room to spare is never.
+pub(crate) fn reap_cold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = cold_reap_of(std::env::var_os("MIX_METAL_REAP_COLD").as_deref());
+        if !on {
+            tracing::info!(
+                "MIX_METAL_REAP_COLD=0: a cold span buffer and a cold typed buffer view stay until the device is over its budget"
+            );
+        }
+        on
+    })
+}
+
+/// The age the idle retirement insists on: the budget's own rule
+/// ([`Settings::idle`], [`MIN_AGE`] at the least), and while the cold reap is
+/// on, [`COLD_IDLE`] — a Mac with room to spare has no budget setting at all,
+/// and the cold reap is the only thing that ages a span there.
+pub(crate) fn cold_age(settings: Option<Settings>) -> u64 {
+    let budget_idle = settings.map_or(0, |s| s.idle.max(MIN_AGE));
+    if reap_cold() { budget_idle.max(COLD_IDLE) } else { budget_idle }
+}
+
+/// One cached span, as `super::memory::trim_idle_spans` sees it: what it is,
+/// when it was last reached, and what still names it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpanRow {
+    pub(crate) key: (usize, usize),
+    /// The frame it was last reached in.
+    pub(crate) last: u64,
+    pub(crate) owned: bool,
+    pub(crate) root_only: bool,
+    /// It has a pair of its own in the address tables (`Wrap::id`).
+    pub(crate) in_set: bool,
+    /// Out of the GPU's residency set ([`nonresident_spans`]): a span the
+    /// budget took out, free to go.
+    pub(crate) out_of_set: bool,
+    pub(crate) handle: Handle,
+}
+
+/// The spans of `rows` the idle retirement may take at `frame`, coldest first, each
+/// with whether it is a root view's own pair and whether it is still in the
+/// GPU's residency set: an owned span, idle `idle` frames or more, a handle no
+/// submission in flight names (`pinned`), and one of the kinds
+/// `trim_nonresident`, `trim_roots` and `allow_resident` let go.
+///
+/// Pure, so the rule has tests without a device. That a live descriptor-heap
+/// slot names the span's wrap is the other half of the fence, and it is
+/// checked on each candidate as it goes (`descriptor::metal::wrap_in_use`),
+/// as it has been since the retirement arrived.
+pub(crate) fn retirable_spans(
+    rows: &[SpanRow],
+    frame: u64,
+    idle: u64,
+    pinned: &std::collections::HashSet<Handle>,
+    trim_nonresident: bool,
+    trim_roots: bool,
+    allow_resident: bool,
+) -> Vec<(SpanRow, bool, bool)> {
+    let mut out: Vec<(SpanRow, bool, bool)> = rows
+        .iter()
+        .filter_map(|row| {
+            // A span out of the residency set is free to go; one still in it
+            // is another buffer over pages its own wraps name, so releasing it
+            // takes nothing out of a page table (`MIX_METAL_TRIM_RESIDENT_SPANS`).
+            let root = trim_roots && row.in_set && row.root_only;
+            let resident = !row.out_of_set && allow_resident;
+            (row.owned
+                && (root || (trim_nonresident && (row.out_of_set || resident)))
+                && !pinned.contains(&row.handle)
+                && frame.saturating_sub(row.last) >= idle)
+                .then_some((*row, root, resident))
+        })
+        .collect();
+    out.sort_unstable_by_key(|(row, _, _)| (row.last, row.key));
+    out
+}
+
+/// Whether a typed buffer view may go, its wrap having been idle `idle` frames:
+/// no live descriptor-heap slot names the view (`named`), so the GPU reads no
+/// `resource_id` of it, and it has gone `idle` frames unused, so the next slot
+/// that names its range makes it again.
+///
+/// Pure, so the rule has a test without a device.
+pub(crate) fn cold_typed_view_goes(frame: u64, last: u64, idle: u64, named: bool) -> bool {
+    idle != 0 && !named && frame.saturating_sub(last) >= idle
+}
+
 /// Reads and reports the two switches. Called once the device is up, with
 /// its memory (`physical` bytes, `working_set` bytes of GPU memory).
 pub(crate) fn announce(physical: u64, working_set: u64) {
@@ -866,6 +973,98 @@ mod tests {
         let off = s(0, 0);
         let all = [c(1, 1 << 20, 0), c(2, 1 << 20, 0)];
         assert!(choose(1000, off, 2 << 20, 2, &all).is_empty());
+    }
+
+    /// A span of `at` with the facts `super::memory::trim_idle_spans` reads off
+    /// it: owned, still in the GPU's residency set, one of the title's own
+    /// ranges.
+    fn span(at: usize, last: u64, handle: Handle) -> SpanRow {
+        SpanRow { key: (at, 0x1_0000), last, owned: true, root_only: false, in_set: true, out_of_set: false, handle }
+    }
+
+    /// The retirement reaches a cold span buffer and not one the GPU is not
+    /// done with. Before this, `out_of_set` and `resident` both asked for a
+    /// span with no pair in the address tables, and almost every span has one
+    /// (`pages::add_pair` at the wrap of its range), so the pass retired root
+    /// views and nothing else: the class macbox-gdk `f40cdf1`'s phase 10 kept
+    /// freed was untouched.
+    #[test]
+    fn a_cold_span_is_retired_and_one_a_frame_or_a_pin_names_is_not() {
+        let cold = span(0x1000, 0, 1);
+        let young = span(0x2000, 180, 2);
+        // A submission in flight names this handle (`PIN_STATE`): its addresses
+        // are read by work the GPU has not run yet.
+        let in_flight = span(0x3000, 0, 3);
+        let mut root = span(0x5000, 0, 6);
+        root.root_only = true;
+        // A virtual span over wraps of ours: not the cache's to release.
+        let mut virtual_span = span(0x6000, 0, 7);
+        virtual_span.owned = false;
+        // A span the budget took out of the residency set: free to go.
+        let mut out_of_set = span(0x7000, 0, 8);
+        out_of_set.in_set = false;
+        out_of_set.out_of_set = true;
+        let rows = [cold, young, in_flight, root, virtual_span, out_of_set];
+        let pinned: std::collections::HashSet<Handle> = [3].into_iter().collect();
+        // Every kind of the idle retirement, the nonresident spans and the
+        // resident ones alike.
+        let idle = 60;
+        let go = retirable_spans(&rows, 200, idle, &pinned, true, true, true);
+        assert_eq!(
+            go.iter().map(|(row, root, resident)| (row.key.0, *root, *resident)).collect::<Vec<_>>(),
+            vec![(0x1000, false, true), (0x5000, true, true), (0x7000, false, false)],
+            "the cold span, the cold root span and the one out of the set go; the young one, the one a frame names and the virtual one stay"
+        );
+        // None of the three kinds asked for: nothing retirable at all, however
+        // cold the span is.
+        assert!(retirable_spans(&rows, 200, idle, &pinned, false, false, false).is_empty());
+    }
+
+    /// The threshold is the threshold: a span a frame short of `idle` stays,
+    /// and the ones that go come coldest first, as the sweep's cap takes them.
+    #[test]
+    fn a_span_a_frame_short_of_the_threshold_stays() {
+        let rows = [span(0x1000, 141, 1), span(0x2000, 100, 2), span(0x3000, 0, 3)];
+        let none = std::collections::HashSet::new();
+        assert_eq!(
+            retirable_spans(&rows, 200, 60, &none, true, true, true).iter().map(|(row, ..)| row.key.0).collect::<Vec<_>>(),
+            vec![0x3000, 0x2000],
+            "the two that are 60 frames cold or older, coldest first; the one 59 frames of use stays"
+        );
+    }
+
+    /// `MIX_METAL_REAP_COLD`: on when the run says nothing, off only for
+    /// `0`. A run compares by switching it off, and a run that says nothing
+    /// about it keeps the pass.
+    #[test]
+    fn the_cold_reap_is_on_unless_the_run_sets_it_to_zero() {
+        assert!(cold_reap_of(None), "unset: on");
+        assert!(!cold_reap_of(Some(std::ffi::OsStr::new("0"))), "=0: the A/B arm");
+        for value in ["1", "", "true", "yes"] {
+            assert!(cold_reap_of(Some(std::ffi::OsStr::new(value))), "{value:?}");
+        }
+    }
+
+    /// The age the cold reap insists on never falls back to the budget's own
+    /// zero: a Mac with room to spare has no settings at all, and the cold reap
+    /// is the only thing there that ages a span.
+    #[test]
+    fn the_cold_age_has_a_threshold_even_with_no_budget_settings() {
+        assert_eq!(cold_age(None), COLD_IDLE);
+        assert_eq!(cold_age(Some(s(0, 0))), COLD_IDLE, "the budget's MIN_AGE at the least");
+        assert_eq!(cold_age(Some(s(0, 600))), 600, "a longer idle rule wins");
+    }
+
+    /// macbox-gdk `f40cdf1`'s phase 20: a typed buffer view goes once no live
+    /// descriptor-heap slot names it and it has gone `idle` frames unused; one
+    /// a slot still names stays, because the GPU reads its `resource_id` when
+    /// the slot is bound.
+    #[test]
+    fn a_cold_typed_view_goes_and_one_a_slot_names_or_a_frame_short_stays() {
+        assert!(cold_typed_view_goes(1_000, 900, COLD_IDLE, false), "100 frames unused, unwrapped: gone");
+        assert!(!cold_typed_view_goes(1_000, 900, COLD_IDLE, true), "a live slot names it");
+        assert!(!cold_typed_view_goes(1_000, 941, COLD_IDLE, false), "59 frames unused: still warm");
+        assert!(!cold_typed_view_goes(1_000, 900, 0, false), "no idle rule at all: nothing goes on idleness");
     }
 
     #[test]

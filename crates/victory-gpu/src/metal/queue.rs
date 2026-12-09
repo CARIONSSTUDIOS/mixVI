@@ -572,6 +572,7 @@ fn pump(s: &mut State) {
         // `BUILDING.write()` before sampling `pending_token()`) is guaranteed to
         // capture a token >= this batch's `seq`.
         let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        let _wrap_cache = super::memory::WrapCacheGuard::enter();
         for (segment, need_barrier) in items {
             o.writes.extend_from_slice(&segment.after);
             let has_commands = !segment.stream.is_empty();

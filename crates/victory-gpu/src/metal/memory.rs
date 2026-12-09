@@ -614,10 +614,14 @@ struct CachedWrap {
 struct WrapCache {
     active: u32,
     next: usize,
+    miss_next: usize,
     /// The eviction epoch the entries were made in: a sweep that unnamed a
     /// wrap's pages (`evict_idle`) changes every pair id under them.
     epoch: u64,
-    entries: [CachedWrap; 8],
+    entries: [CachedWrap; 32],
+    /// Negative cache of `(va, max_checked_len)` that missed both `WRAPS` and
+    /// `LAZY_RANGES` while `BUILDING.read()` is held.
+    misses: [(u64, u64); 16],
 }
 
 impl WrapCache {
@@ -625,6 +629,7 @@ impl WrapCache {
         Self {
             active: 0,
             next: 0,
+            miss_next: 0,
             epoch: 0,
             entries: [CachedWrap {
                 start: 0,
@@ -634,7 +639,8 @@ impl WrapCache {
                 handle: 0,
                 id: None,
                 wrap_id: 0,
-            }; 8],
+            }; 32],
+            misses: [(0, 0); 16],
         }
     }
 }
@@ -654,9 +660,11 @@ impl WrapCacheGuard {
             let mut c = c.borrow_mut();
             if c.active == 0 {
                 c.next = 0;
+                c.miss_next = 0;
                 for e in &mut c.entries {
                     e.end = 0;
                 }
+                c.misses = [(0, 0); 16];
             }
             c.active += 1;
         });
@@ -673,6 +681,7 @@ impl Drop for WrapCacheGuard {
                 for e in &mut c.entries {
                     e.end = 0;
                 }
+                c.misses = [(0, 0); 16];
             }
         });
     }
@@ -724,10 +733,15 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
         note_miss();
         return None;
     }
-    if let Some(hit) = WRAP_CACHE.with(|c| {
+    enum CacheLookup {
+        Hit(Place),
+        Miss,
+        Unknown,
+    }
+    match WRAP_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.active == 0 {
-            return None;
+            return CacheLookup::Unknown;
         }
         let epoch = EVICT_EPOCH.load(Ordering::Acquire);
         if c.epoch != epoch {
@@ -737,12 +751,15 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
             for e in &mut c.entries {
                 e.end = 0;
             }
+            c.misses = [(0, 0); 16];
         }
-        let end_need = va.checked_add(len.max(1))?;
+        let Some(end_need) = va.checked_add(len.max(1)) else {
+            return CacheLookup::Unknown;
+        };
         for e in &c.entries {
             if e.end != 0 && va >= e.start && end_need <= e.end {
                 let d = va - e.start;
-                return Some(Place {
+                return CacheLookup::Hit(Place {
                     handle: e.handle,
                     offset: e.base_offset + d,
                     wrap_offset: d,
@@ -753,11 +770,24 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
                 });
             }
         }
-        None
+        for &(mva, mlen) in &c.misses {
+            if mva == va && len <= mlen {
+                return CacheLookup::Miss;
+            }
+        }
+        CacheLookup::Unknown
     }) {
-        collect(hit.handle);
-        super::budget::touch(hit.handle);
-        return Some((hit, true));
+        CacheLookup::Hit(hit) => {
+            collect(hit.handle);
+            super::budget::touch(hit.handle);
+            return Some((hit, true));
+        }
+        CacheLookup::Miss => {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            note_miss();
+            return None;
+        }
+        CacheLookup::Unknown => {}
     }
     let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut place = find(&map, va as usize);
@@ -785,6 +815,14 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
         None => {
             MISSES.fetch_add(1, Ordering::Relaxed);
             note_miss();
+            WRAP_CACHE.with(|c| {
+                let mut c = c.borrow_mut();
+                if c.active > 0 {
+                    let idx = c.miss_next;
+                    c.misses[idx] = (va, len);
+                    c.miss_next = (idx + 1) & 15;
+                }
+            });
             None
         }
         other => other,
@@ -821,7 +859,7 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
                         id: p.id,
                         wrap_id: p.wrap_id,
                     };
-                    c.next = (idx + 1) & 7;
+                    c.next = (idx + 1) & 31;
                     c.epoch = EVICT_EPOCH.load(Ordering::Acquire);
                 }
             });

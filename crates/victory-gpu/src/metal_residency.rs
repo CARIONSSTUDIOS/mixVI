@@ -90,6 +90,9 @@ struct Backing {
 static BACKINGS: Mutex<Option<HashMap<Handle, Backing>>> = Mutex::new(None);
 /// True once an allocation has been taken out: [`touch`] skips the map until.
 static TAKEN: AtomicBool = AtomicBool::new(false);
+/// Incremented whenever [`taken`] moves any allocation out of the set, so
+/// per-thread [`touch`] caches know they must re-check `BACKINGS`.
+static TAKEN_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the managed backings that are in the residency set.
 static RESIDENT_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Allocations taken out and put back so far, and the bytes taken out.
@@ -424,15 +427,48 @@ pub(crate) fn release(handle: Handle) {
 
 /// The GPU work now names memory in the allocation behind `handle`: it is in
 /// use this frame, and goes back into the residency set if it had left it.
+struct TouchCache {
+    frame: u64,
+    epoch: u64,
+    next: usize,
+    handles: [Handle; 32],
+}
+
+impl TouchCache {
+    const fn new() -> Self {
+        Self { frame: u64::MAX, epoch: u64::MAX, next: 0, handles: [0; 32] }
+    }
+}
+
+thread_local! {
+    static TOUCH_CACHE: std::cell::RefCell<TouchCache> = const { std::cell::RefCell::new(TouchCache::new()) };
+}
+
 pub(crate) fn touch(handle: Handle) {
     if !TAKEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let frame = crate::frame::current();
+    let epoch = TAKEN_EPOCH.load(Ordering::Acquire);
+    let hit = TOUCH_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.frame != frame || c.epoch != epoch {
+            c.frame = frame;
+            c.epoch = epoch;
+            c.next = 0;
+            c.handles = [0; 32];
+            return false;
+        }
+        handle != 0 && c.handles.contains(&handle)
+    });
+    if hit {
         return;
     }
     let mut back_in = false;
     {
         let mut map = BACKINGS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(b) = map.as_mut().and_then(|m| m.get_mut(&handle)) else { return };
-        b.last_used = crate::frame::current();
+        b.last_used = frame;
         if !b.resident {
             b.resident = true;
             if !b.texture {
@@ -444,6 +480,16 @@ pub(crate) fn touch(handle: Handle) {
     if back_in {
         restore(handle);
         BACK_IN.fetch_add(1, Ordering::Relaxed);
+    }
+    if handle != 0 {
+        TOUCH_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.frame == frame && c.epoch == epoch {
+                let idx = c.next;
+                c.handles[idx] = handle;
+                c.next = (idx + 1) & 31;
+            }
+        });
     }
 }
 
@@ -506,6 +552,7 @@ pub(crate) fn taken(handles: &[Handle]) -> (u64, u64) {
         }
     }
     if count != 0 {
+        TAKEN_EPOCH.fetch_add(1, Ordering::Release);
         TAKEN.store(true, Ordering::Release);
         OUT.fetch_add(count, Ordering::Relaxed);
         OUT_BYTES.fetch_add(bytes, Ordering::Relaxed);

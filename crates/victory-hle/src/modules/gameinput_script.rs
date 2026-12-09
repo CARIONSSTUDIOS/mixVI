@@ -406,7 +406,7 @@ pub(super) fn parse(text: &str) -> Result<Script, String> {
 }
 
 /// What the pad shows at `at` in the clock's unit.
-fn state(script: &Script, at: f64) -> PadState {
+pub(super) fn state(script: &Script, at: f64) -> PadState {
     let mut pad = PadState::default();
     // Per axis: the start and order of the hold showing, and its value.
     let mut showing = [(f64::NEG_INFINITY, usize::MAX, 0.0f32); AXES];
@@ -444,7 +444,7 @@ fn state(script: &Script, at: f64) -> PadState {
 
 /// The longest step the title's clamped timers take (s): the constant
 /// `VICTORY_TIME_STEP_MAX` points them at, or the title's own 1/15 s.
-fn clamp() -> f64 {
+pub(super) fn clamp() -> f64 {
     victory_loader::time_step::wanted(
         std::env::var(victory_loader::time_step::SWITCH)
             .ok()
@@ -455,20 +455,55 @@ fn clamp() -> f64 {
     })
 }
 
+/// The `clock game` clock: seconds of the title's own timestep, summed over the
+/// frames presented. `gameinput_record.rs` counts the walk it writes in the same
+/// seconds, so a recorded file and the route it is replayed as agree on when
+/// each control moved.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct GameTime {
+    /// The longest step one frame takes.
+    clamp: f64,
+    /// Frames presented when the clock last moved, and the input seconds then.
+    frames: u64,
+    since_frame: f64,
+    /// The steps summed.
+    seconds: f64,
+}
+
+impl GameTime {
+    pub(super) fn of(clamp: f64) -> GameTime {
+        GameTime {
+            clamp,
+            ..GameTime::default()
+        }
+    }
+
+    /// Takes the frames presented since the last ask at `input` seconds after
+    /// the game's input came up, each taking the least of its own real time and
+    /// the clamp, as the title's timers do.
+    pub(super) fn advance(&mut self, input: f64, frames: u64) {
+        if frames > self.frames {
+            let count = (frames - self.frames) as f64;
+            let each = ((input - self.since_frame) / count).min(self.clamp);
+            self.seconds += each * count;
+            (self.frames, self.since_frame) = (frames, input);
+        }
+    }
+
+    /// The clock's reading: game seconds so far.
+    pub(super) fn seconds(&self) -> f64 {
+        self.seconds
+    }
+}
+
 /// A script being played: the clock, and what has been logged.
 #[derive(Debug)]
 pub(super) struct Runner {
     /// The file's name, for the log.
     name: String,
     script: Script,
-    /// The longest step the title takes, in seconds.
-    clamp: f64,
-    /// Frames presented when the game clock last moved, and the input seconds
-    /// then.
-    frames: u64,
-    since_frame: f64,
-    /// The game clock: the title's steps summed.
-    game: f64,
+    /// The game clock, when the timeline is in game seconds.
+    clock: GameTime,
     /// How much of `script.queue` has been logged.
     shown: usize,
     /// The last of the timeline is behind us.
@@ -480,10 +515,7 @@ impl Runner {
         Runner {
             name,
             script,
-            clamp,
-            frames: 0,
-            since_frame: 0.0,
-            game: 0.0,
+            clock: GameTime::of(clamp),
             shown: 0,
             spent: false,
         }
@@ -543,14 +575,7 @@ impl Runner {
     /// and `frames` frames presented, and what to log. Asked twice at the same
     /// moment it answers the same.
     pub(super) fn step(&mut self, input: f64, frames: u64) -> (PadState, Vec<String>) {
-        if frames > self.frames {
-            // Each frame that came takes the least of its own real time and
-            // the clamp, as the title's timers do.
-            let count = (frames - self.frames) as f64;
-            let each = ((input - self.since_frame) / count).min(self.clamp);
-            self.game += each * count;
-            (self.frames, self.since_frame) = (frames, input);
-        }
+        self.clock.advance(input, frames);
         let at = self.at(input, frames);
         let clock = self.script.clock.name();
         let mut lines = Vec::new();
@@ -580,7 +605,7 @@ impl Runner {
     fn at(&self, input: f64, frames: u64) -> f64 {
         match self.script.clock {
             Clock::Input => input,
-            Clock::Game => self.game,
+            Clock::Game => self.clock.seconds(),
             Clock::Frame => frames as f64,
         }
     }
@@ -859,17 +884,17 @@ mod tests {
         // Four frames in the first 0.1 s, each taking its own 25 ms (under the
         // clamp): 0.1 s of game time.
         runner.step(0.1, 4);
-        let stood = runner.game;
+        let stood = runner.clock.seconds();
         assert!((stood - 0.1).abs() < 1e-9, "{stood}");
         let (pad, _) = runner.step(120.0, 4);
         assert_eq!(pad.buttons, 0, "no frame, no game time");
-        assert_eq!(runner.game, stood);
+        assert_eq!(runner.clock.seconds(), stood);
         // The next frame takes the clamp, not the 120 s that passed.
         let (pad, _) = runner.step(120.0, 5);
         assert!(
-            (runner.game - stood - 1.0 / 15.0).abs() < 1e-9,
+            (runner.clock.seconds() - stood - 1.0 / 15.0).abs() < 1e-9,
             "{}",
-            runner.game
+            runner.clock.seconds()
         );
         assert_eq!(pad.buttons, 0, "0.17 game s is short of the press");
     }

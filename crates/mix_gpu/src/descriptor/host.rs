@@ -403,9 +403,20 @@ impl HostHeap {
         // heap, and dynamic ones): shaders read the table as a root view,
         // which has no bounds, at indices clamped below `HEAP_VIEWS`.
         let strides = (!sampler)
-            .then(|| host.upload_buffer(u64::from(count.max(mix_shader::emit::HEAP_VIEWS)) * 4))
-            .flatten()
-            .map(|(buffer, data)| (buffer, data as usize));
+            .then(|| {
+                let bytes = u64::from(count.max(mix_shader::emit::HEAP_VIEWS)) * 4;
+                let (buffer, data) = host.upload_buffer(bytes)?;
+                // No view anywhere: every slot reads the null buffer view
+                // where the table holds 0, as a slot a sync has cleared
+                // reads. A committed upload buffer is not zeroed for us: the
+                // driver may hand back a block another table of ours had
+                // (WARP gave 0xFF, a marks table), and 0xFFFFFFFF stride
+                // would send a shader's computed index past the null view.
+                // SAFETY: our mapped buffer of `bytes` bytes.
+                unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+                Some((buffer, data as usize))
+            })
+            .flatten();
         let marks = (!sampler)
             .then(|| {
                 let bytes = u64::from(count.max(mix_shader::emit::HEAP_VIEWS)) * 8;

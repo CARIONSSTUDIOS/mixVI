@@ -1278,12 +1278,60 @@ final class LauncherModel: ObservableObject {
         guard panel.runModal() == .OK, let zipURL = panel.url else { return }
         status = "Importing save…"
         Task.detached(priority: .userInitiated) {
-            let out = Mac.capture("/usr/bin/unzip", ["-o", zipURL.path, "-d", dest.path])
-            await MainActor.run {
-                if out.contains("inflating:") {
+            let fm = FileManager.default
+            let staging = fm.temporaryDirectory.appendingPathComponent("mixvi-save-import-\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: staging) }
+            do {
+                try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+                proc.arguments = ["-qq", "-o", zipURL.path, "-d", staging.path]
+                let errPipe = Pipe()
+                proc.standardError = errPipe
+                proc.standardOutput = Pipe()
+                try proc.run()
+                proc.waitUntilExit()
+                guard proc.terminationStatus == 0 else {
+                    let msg = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    throw LauncherError(msg.isEmpty ? "unzip exited with status \(proc.terminationStatus)." : msg)
+                }
+                let entries = try fm.contentsOfDirectory(
+                    at: staging, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+                ).filter { $0.lastPathComponent != "__MACOSX" }
+                guard !entries.isEmpty else {
+                    throw LauncherError("Archive contains no save files.")
+                }
+                // Replace each top-level save entry safely: move existing aside first so
+                // a failed copy restores the original save intact.
+                var backups: [(original: URL, backup: URL)] = []
+                do {
+                    for entry in entries {
+                        let target = dest.appendingPathComponent(entry.lastPathComponent)
+                        if fm.fileExists(atPath: target.path) {
+                            let bak = dest.appendingPathComponent(".\(entry.lastPathComponent).mixvi-bak-\(UUID().uuidString)")
+                            try fm.moveItem(at: target, to: bak)
+                            backups.append((target, bak))
+                        }
+                        try fm.copyItem(at: entry, to: target)
+                    }
+                    for pair in backups {
+                        try? fm.removeItem(at: pair.backup)
+                    }
+                } catch {
+                    for pair in backups.reversed() {
+                        try? fm.removeItem(at: pair.original)
+                        try? fm.moveItem(at: pair.backup, to: pair.original)
+                    }
+                    throw error
+                }
+                await MainActor.run {
                     self.status = "Save imported from \(zipURL.lastPathComponent)"
-                } else {
-                    self.error = "Could not import \(zipURL.lastPathComponent)."
+                }
+            } catch {
+                let message = error.localizedDescription
+                await MainActor.run {
+                    self.error = "Could not import \(zipURL.lastPathComponent): \(message)"
                 }
             }
         }

@@ -3882,33 +3882,14 @@ fn hash_whole_untracked(format: u64, len: usize) -> bool {
 }
 
 /// Fault-safe full-buffer hash for small untracked font atlases.
-/// Uses a single `VirtualQuery` (`source_region`) fast path when the entire
-/// committed range is readable in one region, avoiding hundreds of kernel
-/// `ReadProcessMemory` syscalls per frame under Wine/Rosetta.
+/// Always reads through `crate::host::read_into` so concurrent unmaps from
+/// streaming threads can never fault.
 fn full_sum(at: usize, len: usize, sparse: bool) -> u64 {
     if len == 0 {
         return 1;
     }
     let mut sum = 0x9e37_79b9_7f4a_7c15u64;
-    let (region_end, readable) = crate::host::source_region(at);
-    if readable && region_end >= at.saturating_add(len) {
-        let mut offset = 0usize;
-        while offset + 8 <= len {
-            // SAFETY: `[at, at + len)` is within a single readable MEM_COMMIT region.
-            let word = unsafe { ((at + offset) as *const u64).read_unaligned() };
-            sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
-            offset += 8;
-        }
-        if offset < len {
-            let mut tail = [0u8; 8];
-            // SAFETY: remaining bytes are inside the same readable region.
-            unsafe { std::ptr::copy_nonoverlapping((at + offset) as *const u8, tail.as_mut_ptr(), len - offset) };
-            let word = u64::from_le_bytes(tail);
-            sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
-        }
-        return sum | 1;
-    }
-    let mut buf = [0u8; 16384];
+    let mut buf = [0u8; 32768];
     let mut any_read = false;
     let mut offset = 0usize;
     while offset < len {

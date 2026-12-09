@@ -140,11 +140,16 @@ fn pending() -> std::sync::MutexGuard<'static, Vec<(usize, usize, u64)>> {
 
 /// mac: removes `[at, at + len)` from `pending`, splitting any partially
 /// overlapping interval so remaining sub-pages are still decommitted later.
-/// Returns the number of bytes in `[at, at + len)` that were already pending
-/// (still committed).
-fn subtract_pending_from(list: &mut Vec<(usize, usize, u64)>, at: usize, len: usize) -> usize {
+/// Returns `(reused_bytes, removed_intervals)` so the caller can restore the
+/// removed intervals if `VirtualAlloc` subsequently fails.
+fn subtract_pending_from(
+    list: &mut Vec<(usize, usize, u64)>,
+    at: usize,
+    len: usize,
+) -> (usize, Vec<(usize, usize, u64)>) {
     let end = at.saturating_add(len);
     let mut reused = 0usize;
+    let mut removed = Vec::new();
     let mut next = Vec::with_capacity(list.len());
     for &(a, l, token) in list.iter() {
         let a_end = a.saturating_add(l);
@@ -154,7 +159,9 @@ fn subtract_pending_from(list: &mut Vec<(usize, usize, u64)>, at: usize, len: us
         }
         let ov_start = a.max(at);
         let ov_end = a_end.min(end);
-        reused += ov_end - ov_start;
+        let ov_len = ov_end - ov_start;
+        reused += ov_len;
+        removed.push((ov_start, ov_len, token));
         if a < ov_start {
             next.push((a, ov_start - a, token));
         }
@@ -163,7 +170,7 @@ fn subtract_pending_from(list: &mut Vec<(usize, usize, u64)>, at: usize, len: us
         }
     }
     *list = next;
-    reused
+    (reused, removed)
 }
 
 fn sub_committed(bytes: u64) {
@@ -173,7 +180,8 @@ fn sub_committed(bytes: u64) {
 /// mac: gives back to the system the pending pages the GPU is done with.
 /// Keeps `VirtualFree` under the `PENDING` lock so `commit()`'s
 /// `subtract_pending_from()` + `VirtualAlloc` can never race with a decommit
-/// of the same address range.
+/// of the same address range. If `VirtualFree` fails, the entry stays in
+/// `PENDING` so a later sweep can retry and `COMMITTED` stays accurate.
 pub(crate) fn sweep() {
     use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
     let mut p = pending();
@@ -186,8 +194,10 @@ pub(crate) fn sweep() {
         if unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0 {
             add(DECOMMITS, 1);
             sub_committed(len as u64);
+            false
+        } else {
+            true
         }
-        false
     });
 }
 
@@ -589,11 +599,14 @@ impl State {
         let (at, len) = (self.address(page), pages as usize * PAGE);
         // mac: pages still waiting for the GPU before they go back are
         // handed out committed as they are (their old wraps are gone).
-        let reused = subtract_pending_from(&mut pending(), at, len);
+        let (reused, removed) = subtract_pending_from(&mut pending(), at, len);
         // SAFETY: inside the arena's reservation, which is ours.
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
         if done.is_null() {
+            if !removed.is_empty() {
+                pending().extend(removed);
+            }
             tracing::error!(
                 at = format_args!("{at:#x}"),
                 len = format_args!("{len:#x}"),
@@ -1160,16 +1173,19 @@ mod tests {
     #[test]
     fn subtract_pending_splits_partial_overlap_and_counts_reused_bytes() {
         let mut list = vec![(0x10000, 0x30000, 7)];
-        let reused = subtract_pending_from(&mut list, 0x20000, 0x10000);
+        let (reused, removed) = subtract_pending_from(&mut list, 0x20000, 0x10000);
         assert_eq!(reused, 0x10000);
+        assert_eq!(removed, vec![(0x20000, 0x10000, 7)]);
         assert_eq!(list, vec![(0x10000, 0x10000, 7), (0x30000, 0x10000, 7)]);
 
-        let reused_left = subtract_pending_from(&mut list, 0x10000, 0x10000);
+        let (reused_left, removed_left) = subtract_pending_from(&mut list, 0x10000, 0x10000);
         assert_eq!(reused_left, 0x10000);
+        assert_eq!(removed_left, vec![(0x10000, 0x10000, 7)]);
         assert_eq!(list, vec![(0x30000, 0x10000, 7)]);
 
-        let reused_none = subtract_pending_from(&mut list, 0x50000, 0x10000);
+        let (reused_none, removed_none) = subtract_pending_from(&mut list, 0x50000, 0x10000);
         assert_eq!(reused_none, 0);
+        assert!(removed_none.is_empty());
         assert_eq!(list, vec![(0x30000, 0x10000, 7)]);
     }
 }

@@ -213,6 +213,8 @@ struct ContentView: View {
         }
         .buttonStyle(.plain)
         .help(item.title)
+        .accessibilityLabel(item.title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     // MARK: - Page Host

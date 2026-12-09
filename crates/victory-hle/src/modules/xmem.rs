@@ -2073,8 +2073,6 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use windows_sys::Win32::System::Memory::PAGE_READONLY;
-
     use super::*;
 
     /// From Hydra 68ab1499: which console protections say shaders may only

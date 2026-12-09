@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,12 +18,20 @@ env:
 
 jobs:
   check:
-    runs-on: windows-latest
+    # The repository's own Mac, not a GitHub-hosted runner: included
+    # hosted minutes are exhausted, and self-hosted jobs are free.
+    runs-on: [self-hosted, macOS, ARM64, mixvi]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
-      # The version and components pinned in rust-toolchain.toml.
-      - run: rustup toolchain install
+      # The version and components pinned in rust-toolchain.toml. The
+      # runner's rustup is Homebrew's and has no ~/.cargo shims, so put
+      # the pinned toolchain's bin directory on PATH for later steps.
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install
+          toolchain=$(rustup show active-toolchain | awk '{print $1}')
+          echo "$HOME/.rustup/toolchains/$toolchain/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -33,7 +42,6 @@ jobs:
       # shadow/descriptor registries, so run them serially to avoid cross-test
       # races and WARP DXGI_ERROR_DEVICE_REMOVED.
       - name: Tests
-        shell: bash
         run: |
           cargo test --workspace --exclude mix_gpu --locked
           cargo test -p mix_gpu --locked -- --test-threads=1

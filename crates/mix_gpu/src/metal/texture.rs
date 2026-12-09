@@ -3712,8 +3712,23 @@ pub(crate) fn upload_externals(items: &[ExternalUpload<'_>], stream: &mut super:
         }
     };
 
+    // Use a dedicated pool isolated from the global rayon pool so detiling
+    // while `larp_textures::STATE` is held can never deadlock against
+    // `sync_ranges_parallel` workers on the global pool waiting for `STATE`.
+    static EXT_DETILE_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     let outcomes: Vec<bool> = if jobs.len() >= 2 && total_bytes >= 65_536 {
-        jobs.par_iter().map(detile_job).collect()
+        let pool = EXT_DETILE_POOL.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(3)
+                .thread_name(|i| format!("mix detile {i}"))
+                .build()
+                .ok()
+        });
+        if let Some(pool) = pool.as_ref() {
+            pool.install(|| jobs.par_iter().map(detile_job).collect())
+        } else {
+            jobs.iter().map(detile_job).collect()
+        }
     } else {
         jobs.iter().map(detile_job).collect()
     };

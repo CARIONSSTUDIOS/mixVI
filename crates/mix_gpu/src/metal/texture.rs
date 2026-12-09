@@ -3630,10 +3630,115 @@ pub(crate) struct ExternalUpload<'a> {
 /// of small loaded textures asked for tens of GB of staging). Returns the
 /// staging to keep until the GPU has copied from it and, per texture,
 /// whether all its levels went.
+///
+/// Detiling of multi-texture batches runs in parallel via `rayon` into
+/// disjoint pre-allocated slices of the shared `StagingBatch`, cutting
+/// `upload_job_ms` during streaming bursts on Apple Silicon.
 pub(crate) fn upload_externals(items: &[ExternalUpload<'_>], stream: &mut super::Stream) -> (Option<Staging>, Vec<bool>) {
     let mut batch = StagingBatch::default();
-    let done = items.iter().map(|item| upload_one(item, &mut batch, stream)).collect();
-    (batch.finish(), done)
+    if items.len() <= 1 {
+        let done = items.iter().map(|item| upload_one(item, &mut batch, stream)).collect();
+        return (batch.finish(), done);
+    }
+
+    struct ExtSubJob {
+        item_idx: usize,
+        handle: Handle,
+        offset: u64,
+        dst: usize,
+        sub_bytes: usize,
+        mip: u32,
+        lmip: u32,
+        slice: u32,
+        row: u64,
+        image: u64,
+        depth: u32,
+    }
+
+    let mut item_ok = vec![true; items.len()];
+    let mut jobs: Vec<ExtSubJob> = Vec::with_capacity(items.len() * 2);
+    let mut total_bytes: usize = 0;
+
+    for (item_idx, item) in items.iter().enumerate() {
+        let (t, layout) = (item.texture, item.layout);
+        let element = u64::from(layout.desc.element_bytes);
+        'item: for slice in 0..item.slices {
+            for mip in item.levels.0..item.levels.1.min(t.mips) {
+                let lmip = t.first_mip + mip;
+                let Some(info) = layout.mips.get(lmip as usize) else {
+                    item_ok[item_idx] = false;
+                    break 'item;
+                };
+                let row = u64::from(info.width) * element;
+                let image = row * u64::from(info.height);
+                let depth = layout.subresource_depth(lmip);
+                let sub_bytes = (image * u64::from(depth)) as usize;
+                if sub_bytes == 0 {
+                    continue;
+                }
+                let Some((handle, offset, ptr, _saved)) = batch.alloc(sub_bytes) else {
+                    item_ok[item_idx] = false;
+                    break 'item;
+                };
+                total_bytes = total_bytes.saturating_add(sub_bytes);
+                jobs.push(ExtSubJob {
+                    item_idx,
+                    handle,
+                    offset,
+                    dst: ptr as usize,
+                    sub_bytes,
+                    mip,
+                    lmip,
+                    slice,
+                    row,
+                    image,
+                    depth,
+                });
+            }
+        }
+    }
+
+    let detile_job = |job: &ExtSubJob| -> bool {
+        let item = &items[job.item_idx];
+        // SAFETY: each `ExtSubJob` holds a unique, non-overlapping slice
+        // allocated from `StagingBatch` that remains live until `batch.finish()`.
+        let linear = unsafe { std::slice::from_raw_parts_mut(job.dst as *mut u8, job.sub_bytes) };
+        match item.layout.detile(item.tiled, job.lmip, job.slice, linear, job.row as usize, job.image as usize) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::debug!(?e, mip = job.lmip, slice = job.slice, "larp mips: a level not detiled");
+                false
+            }
+        }
+    };
+
+    let outcomes: Vec<bool> = if jobs.len() >= 2 && total_bytes >= 65_536 {
+        jobs.par_iter().map(detile_job).collect()
+    } else {
+        jobs.iter().map(detile_job).collect()
+    };
+
+    let level = |n: u32, k: u32| (n >> k).max(1);
+    for (job, ok) in jobs.iter().zip(outcomes) {
+        if !ok {
+            item_ok[job.item_idx] = false;
+            continue;
+        }
+        let t = items[job.item_idx].texture;
+        stream.upload(
+            job.handle,
+            job.offset,
+            job.row,
+            job.image,
+            t.handle,
+            job.mip,
+            job.slice,
+            [0; 3],
+            [level(t.width, job.mip), level(t.height, job.mip), job.depth],
+        );
+    }
+
+    (batch.finish(), item_ok)
 }
 
 fn upload_one(item: &ExternalUpload<'_>, batch: &mut StagingBatch, stream: &mut super::Stream) -> bool {
@@ -3878,46 +3983,52 @@ fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeS
 /// whole instead of sampling 256 spots. Sampling misses glyphs written between
 /// sample offsets, leaving letters permanently missing (issue #37).
 fn hash_whole_untracked(format: u64, len: usize) -> bool {
-    matches!(format, mtl::A8_UNORM | mtl::R8_UNORM) && len <= (4 << 20)
+    matches!(format, mtl::A8_UNORM | mtl::R8_UNORM) && len <= (2 << 20)
 }
 
 /// Fault-safe full-buffer hash for small untracked font atlases.
-/// Always reads through `crate::host::read_into` so concurrent unmaps from
-/// streaming threads can never fault.
+/// Always reads through `crate::host::read_into` into a reusable 128 KiB
+/// thread-local buffer so concurrent unmaps can never fault while minimizing
+/// kernel read syscalls under Wine/Rosetta.
 fn full_sum(at: usize, len: usize, sparse: bool) -> u64 {
     if len == 0 {
         return 1;
     }
-    let mut sum = 0x9e37_79b9_7f4a_7c15u64;
-    let mut buf = [0u8; 32768];
-    let mut any_read = false;
-    let mut offset = 0usize;
-    while offset < len {
-        let chunk = (len - offset).min(buf.len());
-        let readable = crate::host::read_into((at + offset) as *const u8, &mut buf[..chunk]);
-        if !readable && !sparse {
-            return 1;
-        }
-        any_read |= readable;
-        if readable {
-            let mut i = 0usize;
-            while i + 8 <= chunk {
-                let word = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
-                sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
-                i += 8;
-            }
-            if i < chunk {
-                let mut tail = [0u8; 8];
-                tail[..chunk - i].copy_from_slice(&buf[i..chunk]);
-                let word = u64::from_le_bytes(tail);
-                sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
-            }
-        } else {
-            sum = (sum ^ 0xd1b5_4a32_d192_ed03).wrapping_mul(0x100_0000_01b3).rotate_left(5);
-        }
-        offset += chunk;
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0u8; 131_072]);
     }
-    if any_read { sum | 1 } else { 1 }
+    SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let mut sum = 0x9e37_79b9_7f4a_7c15u64;
+        let mut any_read = false;
+        let mut offset = 0usize;
+        while offset < len {
+            let chunk = (len - offset).min(buf.len());
+            let readable = crate::host::read_into((at + offset) as *const u8, &mut buf[..chunk]);
+            if !readable && !sparse {
+                return 1;
+            }
+            any_read |= readable;
+            if readable {
+                let mut i = 0usize;
+                while i + 8 <= chunk {
+                    let word = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
+                    sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
+                    i += 8;
+                }
+                if i < chunk {
+                    let mut tail = [0u8; 8];
+                    tail[..chunk - i].copy_from_slice(&buf[i..chunk]);
+                    let word = u64::from_le_bytes(tail);
+                    sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
+                }
+            } else {
+                sum = (sum ^ 0xd1b5_4a32_d192_ed03).wrapping_mul(0x100_0000_01b3).rotate_left(5);
+            }
+            offset += chunk;
+        }
+        if any_read { sum | 1 } else { 1 }
+    })
 }
 
 /// Check selected words of title memory without faulting on unmapped pages.
@@ -4457,9 +4568,9 @@ impl MetalTexture {
             let sparse = *SPARSE.get_or_init(|| crate::switch::on("MIX_METAL_SPARSE_TEXTURE_SUM"));
             let track_len = track_end.saturating_sub(track_start);
             let sum = if hash_whole_untracked(self.format, track_len) {
-                // Stagger re-hashing of already-uploaded font atlases across 4 frames
-                // so newly rasterized glyphs appear within ~150 ms with negligible CPU cost.
-                if tried && !mip_needed && (crate::frame::current().wrapping_add(self.memory as u64) & 3) != 0 {
+                // Stagger re-hashing of already-uploaded font atlases across 8 frames
+                // so newly rasterized glyphs appear promptly with minimal syscall overhead.
+                if tried && !mip_needed && (crate::frame::current().wrapping_add(self.memory as u64) & 7) != 0 {
                     return None;
                 }
                 full_sum(track_start, track_len, sparse)

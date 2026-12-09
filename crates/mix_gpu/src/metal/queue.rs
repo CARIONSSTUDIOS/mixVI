@@ -1297,6 +1297,18 @@ fn workers() {
                             collect_uploads(frame, true)
                         };
                         UPLOAD_JOB_NS.fetch_add(job_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        if parallel && !stream.is_empty() && let Some((cb_handle, serial)) = m.begin_submit() {
+                            BUFFERS.fetch_add(1, Ordering::Relaxed);
+                            {
+                                let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+                                c.last = c.last.max(serial);
+                                owe(&mut c.owed, serial, Owed { staging, ..Default::default() });
+                                OWING.notify_one();
+                            }
+                            record_committed_token(seq, serial);
+                            dispatch_encode(EncodeJob::Uploads { cb_handle, serial, stream });
+                            continue;
+                        }
                         let enc_t0 = std::time::Instant::now();
                         let res = if stream.is_empty() {
                             None

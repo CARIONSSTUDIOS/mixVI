@@ -618,6 +618,8 @@ extern "system" fn list_type(this: This) -> u32 {
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
+    #[cfg(not(windows))]
+    let _ = this;
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
         end_hoist(this);
@@ -755,6 +757,8 @@ fn read_only_transition(b: &Barrier) -> bool {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    #[cfg(not(windows))]
+    let _ = (this, count, barriers);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
@@ -2008,12 +2012,17 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    #[cfg(not(windows))]
+    let _ = this;
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    #[cfg(not(windows))]
+    let _ = counter;
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut ran = false;
     #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)

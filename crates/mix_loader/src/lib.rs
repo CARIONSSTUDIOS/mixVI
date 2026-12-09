@@ -21,6 +21,10 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+// Loading a title is Windows-only; the portable preparation half is all a
+// native build uses.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 #[cfg(windows)]
 mod crash;
 pub mod descriptor_sites;

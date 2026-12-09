@@ -20,6 +20,8 @@
 // `stringify!` expansion is at the default macro recursion limit: one more
 // field (`buffer_by_design`) needs more than that on the Windows target.
 #![recursion_limit = "256"]
+// D3D12 is Windows-only; a native build uses the portable helpers and tests.
+#![cfg_attr(not(windows), allow(dead_code))]
 
 // mac: `MIX_AB`, one switch flipped while the game runs; plain std,
 // so its tests run everywhere.

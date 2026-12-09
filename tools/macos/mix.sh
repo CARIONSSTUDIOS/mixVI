@@ -73,7 +73,11 @@ if [ "${MIX_PREWARM:-0}" = 1 ] && [ "${1:-}" = run ] && [ "${MIX_GPU:-}" = metal
         echo "MIX_PREWARM=1 expects run --execute <game executable>" >&2
         exit 2
     }
-    if [ "${MIX_PREWARM_REBUILD:-0}" = 1 ]; then
+    if [ "${MIX_GAME_MODE:-1}" = 1 ] && grep -q '^# SUPPORTS_INLINE_PREWARM$' tools/macos/run-game-mode.sh 2>/dev/null; then
+        export MIXVI_PREWARM_ACTIVE=1
+        export MIXVI_PREWARM_SCRIPT="$ROOT/tools/macos/prewarm-metal.sh"
+        export MIXVI_PREWARM_TITLE="$3"
+    elif [ "${MIX_PREWARM_REBUILD:-0}" = 1 ]; then
         prepared_cache=$(sh tools/macos/prewarm-metal.sh "$WINE" "$exe" "$3")
         case "$prepared_cache" in
             /*) ;;

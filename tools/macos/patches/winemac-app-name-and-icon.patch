@@ -1,0 +1,80 @@
+winemac: set the Dock name and icon from MIX_APP_NAME and MIX_APP_ICON.
+
+Register MIX_APP_NAME with LaunchServices before winemac transforms the
+process to foreground so the Dock tile and application menu show the
+launcher's name instead of "wine", and apply MIX_APP_ICON when set.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Applied by
+tools/macos/build-crossover-wine.sh.
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -23,6 +23,7 @@
+ #import "cocoa_event.h"
+ #import "cocoa_window.h"
+ #import "cocoa_icon_utils.h"
++#include <dlfcn.h>
+ 
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+ 
+@@ -325,6 +326,28 @@
+                 }
+             }
+ 
++            NSString *mixAppName = nil;
++            const char *mixAppNameEnv = getenv("MIX_APP_NAME");
++            if (mixAppNameEnv && mixAppNameEnv[0])
++            {
++                mixAppName = [NSString stringWithUTF8String:mixAppNameEnv];
++                [[NSProcessInfo processInfo] setProcessName:mixAppName];
++                typedef CFTypeRef (*ls_get_asn_fn)(void);
++                typedef OSStatus (*ls_set_info_fn)(int, CFTypeRef, CFStringRef, CFTypeRef, CFDictionaryRef *);
++                ls_get_asn_fn ls_get_asn = (ls_get_asn_fn)dlsym(RTLD_DEFAULT, "_LSGetCurrentApplicationASN");
++                ls_set_info_fn ls_set_info = (ls_set_info_fn)dlsym(RTLD_DEFAULT, "_LSSetApplicationInformationItem");
++                CFStringRef *ls_disp_key = (CFStringRef *)dlsym(RTLD_DEFAULT, "_kLSDisplayNameKey");
++                if (ls_get_asn && ls_set_info && ls_disp_key && *ls_disp_key)
++                {
++                    CFTypeRef asn = ls_get_asn();
++                    if (asn)
++                    {
++                        ls_set_info(-2, asn, *ls_disp_key, (CFStringRef)mixAppName, NULL);
++                        ls_set_info(-2, asn, kCFBundleNameKey, (CFStringRef)mixAppName, NULL);
++                    }
++                }
++            }
++
+             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+ 
+             if (activateIfTransformed)
+@@ -339,8 +362,8 @@
+             mainMenu = [[[NSMenu alloc] init] autorelease];
+ 
+             // Application menu
+-            submenu = [[[NSMenu alloc] initWithTitle:WineLocalizedString(STRING_MENU_WINE)] autorelease];
+-            bundleName = [[NSBundle mainBundle] objectForInfoDictionaryKey:(NSString*)kCFBundleNameKey];
++            submenu = [[[NSMenu alloc] initWithTitle:mixAppName ?: WineLocalizedString(STRING_MENU_WINE)] autorelease];
++            bundleName = mixAppName ?: [[NSBundle mainBundle] objectForInfoDictionaryKey:(NSString*)kCFBundleNameKey];
+ 
+             if ([bundleName length])
+                 title = [NSString stringWithFormat:WineLocalizedString(STRING_MENU_ITEM_HIDE_APPNAME), bundleName];
+@@ -366,7 +389,7 @@
+             item = [submenu addItemWithTitle:title action:@selector(terminate:) keyEquivalent:@"q"];
+             [item setKeyEquivalentModifierMask:NSEventModifierFlagCommand | NSEventModifierFlagOption];
+             item = [[[NSMenuItem alloc] init] autorelease];
+-            [item setTitle:WineLocalizedString(STRING_MENU_WINE)];
++            [item setTitle:mixAppName ?: WineLocalizedString(STRING_MENU_WINE)];
+             [item setSubmenu:submenu];
+             [mainMenu addItem:item];
+ 
+@@ -416,7 +439,11 @@
+             // CrossOver Hack 10912: Mac Edit menu
+             [self changeEditMenuKeyEquivalentsForWindow:[NSApp keyWindow]];
+ 
+-            [NSApp setApplicationIconImage:self.applicationIcon];
++            NSImage *mixIcon = nil;
++            const char *mixIconEnv = getenv("MIX_APP_ICON");
++            if (mixIconEnv && mixIconEnv[0])
++                mixIcon = [[[NSImage alloc] initWithContentsOfFile:[NSString stringWithUTF8String:mixIconEnv]] autorelease];
++            [NSApp setApplicationIconImage:mixIcon ?: self.applicationIcon];
+         }
+     }
+ 

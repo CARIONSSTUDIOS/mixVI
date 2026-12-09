@@ -4350,6 +4350,31 @@ pub(crate) struct Progress {
     pub(crate) bytes: u64,
 }
 
+/// One piece of one texture's change, staged and not yet detiled: the slice of
+/// the drain's [`StagingBatch`] it took, what `Layout::detile` needs to fill it,
+/// the `stream.upload` it asks for, and where the walk stands once it is in.
+struct PieceJob {
+    /// The [`ExternalUpload`] this piece belongs to, in `items`.
+    change: usize,
+    handle: Handle,
+    offset: u64,
+    /// The staged slice itself: `batch` owns it until `finish`.
+    dst: usize,
+    band_bytes: usize,
+    lmip: u32,
+    level: u32,
+    slice: u32,
+    row: u64,
+    image: u64,
+    /// The rows this piece is, when the level is a 2D subresource of one depth
+    /// slice; `None` for a whole level, which `Layout::detile` takes whole.
+    rows: Option<std::ops::Range<u32>>,
+    origin: [u32; 3],
+    size: [u32; 3],
+    /// Where [`upload_one`]'s walk stands after it.
+    end: crate::larp_drain::At,
+}
+
 /// mac: uploads each texture's levels, detiled, through one staging batch (a
 /// batch per texture took a chunk per texture: a burst of thousands of small
 /// loaded textures asked for tens of GB of staging), and no more than `room`
@@ -4359,39 +4384,143 @@ pub(crate) struct Progress {
 /// texture got, and the bytes it detiled --- the texels staged, which is what
 /// this call's time is spent on, for larp's drain line
 /// (`larp_textures::drain`).
+///
+/// Detiling of a drain of more than one piece runs in parallel via `rayon` into
+/// disjoint pre-allocated slices of the shared `StagingBatch`, cutting
+/// `upload_job_ms` during streaming bursts on Apple Silicon. The walk itself
+/// stays sequential, because how far it goes is what the room left and the
+/// staging each piece takes decide, and the room is spent in piece order. So
+/// this is three passes: stage in piece order, detile in parallel, upload in
+/// piece order.
 pub(crate) fn upload_externals(
     items: &[ExternalUpload<'_>],
     stream: &mut super::Stream,
     room: u64,
 ) -> (Option<Staging>, Vec<Progress>, u64) {
     let mut batch = StagingBatch::default();
-    let mut detiled = 0u64;
+    let mut jobs: Vec<PieceJob> = Vec::with_capacity(items.len() * 2);
     let mut left = room;
     // The drain's first change takes its piece whatever the room says: a change
     // always moves, and a burst whose room ran out on the frame before cannot
     // stall.
     let mut first = true;
-    let progress = items
-        .iter()
-        .map(|item| {
-            let p = upload_one(item, &mut batch, stream, left, first);
-            left = left.saturating_sub(p.bytes);
-            first &= p.bytes == 0;
-            detiled += p.bytes;
-            p
-        })
-        .collect();
+    // How far each change's walk got as staged. A piece that does not detile
+    // below pulls its change back to the piece before it, in the pass that
+    // uploads.
+    let mut staged: Vec<Progress> = Vec::with_capacity(items.len());
+    for (change, item) in items.iter().enumerate() {
+        let p = upload_one(item, &mut batch, &mut jobs, change, left, first);
+        left = left.saturating_sub(p.bytes);
+        first &= p.bytes == 0;
+        staged.push(p);
+    }
+
+    let total_bytes: usize = jobs.iter().map(|job| job.band_bytes).sum();
+    let detile = |job: &PieceJob| -> bool {
+        let item = &items[job.change];
+        // SAFETY: `batch.alloc` gave this job a unique, non-overlapping slice of
+        // `band_bytes` that no other job holds and that lives until
+        // `batch.finish()`.
+        let linear = unsafe { std::slice::from_raw_parts_mut(job.dst as *mut u8, job.band_bytes) };
+        let done = match &job.rows {
+            Some(rows) => item.layout.detile_rows_band(
+                item.tiled,
+                job.lmip,
+                job.slice,
+                linear,
+                job.row as usize,
+                rows.clone(),
+            ),
+            None => item.layout.detile(item.tiled, job.lmip, job.slice, linear, job.row as usize, job.image as usize),
+        };
+        match done {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::debug!(?e, mip = job.lmip, slice = job.slice, "larp mips: a level not detiled");
+                false
+            }
+        }
+    };
+
+    // A dedicated pool, isolated from the global one, so that detiling while
+    // `larp_textures::STATE` is held can never deadlock against
+    // `sync_ranges_parallel` workers on the global pool waiting for `STATE`.
+    static EXT_DETILE_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    let outcomes: Vec<bool> = if jobs.len() >= 2 && total_bytes >= 65_536 {
+        let pool = EXT_DETILE_POOL.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(3)
+                .thread_name(|i| format!("mix detile {i}"))
+                .build()
+                .ok()
+        });
+        match pool.as_ref() {
+            Some(pool) => pool.install(|| jobs.par_iter().map(detile).collect()),
+            None => jobs.iter().map(detile).collect(),
+        }
+    } else {
+        jobs.iter().map(detile).collect()
+    };
+
+    // Upload in piece order, one change at a time. A piece that did not detile
+    // ends its change's walk at the piece before it, and the change is installed
+    // with the levels that went.
+    let mut progress: Vec<Progress> = Vec::with_capacity(items.len());
+    let mut detiled = 0u64;
+    let mut next = 0usize;
+    for (change, item) in items.iter().enumerate() {
+        let start = next;
+        while next < jobs.len() && jobs[next].change == change {
+            next += 1;
+        }
+        let mine = &jobs[start..next];
+        let mut p = Progress { at: item.at, complete: true, bytes: 0 };
+        let mut last = None;
+        let mut failed = false;
+        for (job, &done) in mine.iter().zip(&outcomes[start..next]) {
+            if !done {
+                failed = true;
+                break;
+            }
+            stream.upload(
+                job.handle,
+                job.offset,
+                job.row,
+                job.image,
+                item.texture.handle,
+                job.level,
+                job.slice,
+                job.origin,
+                job.size,
+            );
+            p.bytes += job.band_bytes as u64;
+            last = Some(job.end);
+        }
+        if failed {
+            // What it staged before the piece that did not detile is still
+            // uploaded above; the room it took is not handed back, as the walk
+            // had already spent it.
+            p.at = last.unwrap_or(item.at);
+        } else {
+            p.at = staged[change].at;
+            p.complete = staged[change].complete;
+        }
+        detiled += p.bytes;
+        progress.push(p);
+    }
     (batch.finish(), progress, detiled)
 }
 
-/// Uploads the pieces of one texture's levels [`crate::larp_drain::take_pieces`]
-/// lets this drain have, from `item.at` on; how far it got, and the bytes
-/// detiled. A piece is a band of rows of one level of one slice when the level
+/// Stages the pieces of one texture's levels [`crate::larp_drain::take_pieces`]
+/// lets this drain have, from `item.at` on, as [`PieceJob`]s for
+/// [`upload_externals`] to detile and upload; how far it got, and the bytes it
+/// staged. A piece is a band of rows of one level of one slice when the level
 /// is a 2D subresource of one depth slice, and the whole level otherwise.
 fn upload_one(
     item: &ExternalUpload<'_>,
     batch: &mut StagingBatch,
-    stream: &mut super::Stream,
+    jobs: &mut Vec<PieceJob>,
+    change: usize,
     room: u64,
     first: bool,
 ) -> Progress {
@@ -4415,7 +4544,7 @@ fn upload_one(
     let pieces = crate::larp_drain::pieces(levels, item.slices, geometry);
     let taken = crate::larp_drain::take_pieces(&pieces, item.at, room, first);
     let mut at = item.at;
-    let mut detiled = 0u64;
+    let mut staged = 0u64;
     let mut complete = taken.end == pieces.len();
     for piece in &pieces[taken] {
         let lmip = t.first_mip + piece.level;
@@ -4446,29 +4575,35 @@ fn upload_one(
             at = crate::larp_drain::At { slice: piece.slice, level: piece.level, row: piece.rows.end };
             continue;
         }
-        let Some((handle, offset, ptr, saved)) = batch.alloc(band_bytes) else {
+        // The staging is not handed back where this piece's detile fails: that
+        // happens in `upload_externals`' parallel pass, over slices other jobs
+        // hold too, so the room stays spent.
+        let Some((handle, offset, ptr, _saved)) = batch.alloc(band_bytes) else {
             // No staging for this piece: the change ends here, as it always has,
             // and the frames after it show what went.
             complete = true;
             break;
         };
-        // SAFETY: `batch.alloc(band_bytes)` returned a unique slice of at least `band_bytes`.
-        let linear = unsafe { std::slice::from_raw_parts_mut(ptr, band_bytes) };
-        let detiled_ok = match &rows {
-            Some(rows) => layout.detile_rows_band(item.tiled, lmip, piece.slice, linear, row as usize, rows.clone()),
-            None => layout.detile(item.tiled, lmip, piece.slice, linear, row as usize, image as usize),
-        };
-        if let Err(e) = detiled_ok {
-            batch.rewind(saved);
-            tracing::debug!(?e, mip = lmip, slice = piece.slice, "larp mips: a level not detiled");
-            complete = true;
-            break;
-        }
-        detiled += band_bytes as u64;
-        stream.upload(handle, offset, row, image, t.handle, piece.level, piece.slice, origin, size);
+        jobs.push(PieceJob {
+            change,
+            handle,
+            offset,
+            dst: ptr as usize,
+            band_bytes,
+            lmip,
+            level: piece.level,
+            slice: piece.slice,
+            row,
+            image,
+            rows,
+            origin,
+            size,
+            end: crate::larp_drain::At { slice: piece.slice, level: piece.level, row: piece.rows.end },
+        });
+        staged += band_bytes as u64;
         at = crate::larp_drain::At { slice: piece.slice, level: piece.level, row: piece.rows.end };
     }
-    Progress { at, complete, bytes: detiled }
+    Progress { at, complete, bytes: staged }
 }
 
 /// mac: copies, on the GPU, title levels `[from, mips)` of every slice from
@@ -4726,46 +4861,52 @@ fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeS
 /// whole instead of sampling 256 spots. Sampling misses glyphs written between
 /// sample offsets, leaving letters permanently missing (issue #37).
 fn hash_whole_untracked(format: u64, len: usize) -> bool {
-    matches!(format, mtl::A8_UNORM | mtl::R8_UNORM) && len <= (4 << 20)
+    matches!(format, mtl::A8_UNORM | mtl::R8_UNORM) && len <= (2 << 20)
 }
 
 /// Fault-safe full-buffer hash for small untracked font atlases.
-/// Always reads through `crate::host::read_into` so concurrent unmaps from
-/// streaming threads can never fault.
+/// Always reads through `crate::host::read_into` into a reusable 128 KiB
+/// thread-local buffer so concurrent unmaps can never fault while minimizing
+/// kernel read syscalls under Wine/Rosetta.
 fn full_sum(at: usize, len: usize, sparse: bool) -> u64 {
     if len == 0 {
         return 1;
     }
-    let mut sum = 0x9e37_79b9_7f4a_7c15u64;
-    let mut buf = [0u8; 32768];
-    let mut any_read = false;
-    let mut offset = 0usize;
-    while offset < len {
-        let chunk = (len - offset).min(buf.len());
-        let readable = crate::host::read_into((at + offset) as *const u8, &mut buf[..chunk]);
-        if !readable && !sparse {
-            return 1;
-        }
-        any_read |= readable;
-        if readable {
-            let mut i = 0usize;
-            while i + 8 <= chunk {
-                let word = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
-                sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
-                i += 8;
-            }
-            if i < chunk {
-                let mut tail = [0u8; 8];
-                tail[..chunk - i].copy_from_slice(&buf[i..chunk]);
-                let word = u64::from_le_bytes(tail);
-                sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
-            }
-        } else {
-            sum = (sum ^ 0xd1b5_4a32_d192_ed03).wrapping_mul(0x100_0000_01b3).rotate_left(5);
-        }
-        offset += chunk;
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0u8; 131_072]);
     }
-    if any_read { sum | 1 } else { 1 }
+    SCRATCH.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let mut sum = 0x9e37_79b9_7f4a_7c15u64;
+        let mut any_read = false;
+        let mut offset = 0usize;
+        while offset < len {
+            let chunk = (len - offset).min(buf.len());
+            let readable = crate::host::read_into((at + offset) as *const u8, &mut buf[..chunk]);
+            if !readable && !sparse {
+                return 1;
+            }
+            any_read |= readable;
+            if readable {
+                let mut i = 0usize;
+                while i + 8 <= chunk {
+                    let word = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
+                    sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
+                    i += 8;
+                }
+                if i < chunk {
+                    let mut tail = [0u8; 8];
+                    tail[..chunk - i].copy_from_slice(&buf[i..chunk]);
+                    let word = u64::from_le_bytes(tail);
+                    sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
+                }
+            } else {
+                sum = (sum ^ 0xd1b5_4a32_d192_ed03).wrapping_mul(0x100_0000_01b3).rotate_left(5);
+            }
+            offset += chunk;
+        }
+        if any_read { sum | 1 } else { 1 }
+    })
 }
 
 /// Check selected words of title memory without faulting on unmapped pages.
@@ -5427,9 +5568,9 @@ impl MetalTexture {
             let sparse = *SPARSE.get_or_init(|| crate::switch::on("MIX_METAL_SPARSE_TEXTURE_SUM"));
             let track_len = track_end.saturating_sub(track_start);
             let sum = if hash_whole_untracked(self.format, track_len) {
-                // Stagger re-hashing of already-uploaded font atlases across 4 frames
-                // so newly rasterized glyphs appear within ~150 ms with negligible CPU cost.
-                if tried && !mip_needed && (crate::frame::current().wrapping_add(self.memory as u64) & 3) != 0 {
+                // Stagger re-hashing of already-uploaded font atlases across 8 frames
+                // so newly rasterized glyphs appear promptly with minimal syscall overhead.
+                if tried && !mip_needed && (crate::frame::current().wrapping_add(self.memory as u64) & 7) != 0 {
                     return None;
                 }
                 full_sum(track_start, track_len, sparse)

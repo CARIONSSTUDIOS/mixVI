@@ -4,6 +4,7 @@
 // It runs the repository's own scripts and builds nothing itself.
 import AppKit
 import Foundation
+import GameController
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -18,6 +19,7 @@ enum AppPage: String, CaseIterable, Identifiable {
     case home
     case picture
     case performance
+    case controls
     case builds
     case runs
     case caches
@@ -30,6 +32,7 @@ enum AppPage: String, CaseIterable, Identifiable {
         case .home: "Home"
         case .picture: "Picture"
         case .performance: "Performance"
+        case .controls: "Controls"
         case .builds: "Builds"
         case .runs: "Runs"
         case .caches: "Caches"
@@ -42,12 +45,90 @@ enum AppPage: String, CaseIterable, Identifiable {
         case .home: "house.fill"
         case .picture: "display"
         case .performance: "gauge.with.dots.needle.67percent"
+        case .controls: "gamecontroller.fill"
         case .builds: "hammer.fill"
         case .runs: "chart.xyaxis.line"
         case .caches: "internaldrive.fill"
         case .look: "paintpalette.fill"
         }
     }
+}
+
+/// Preferred input profile shown in the Controls page and forwarded via MIX_* switches.
+enum InputProfile: String, CaseIterable, Identifiable {
+    case auto
+    case dualsense
+    case dualshock4
+    case xbox
+    case keyboardMouse
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: "Auto-detect (Recommended)"
+        case .dualsense: "PlayStation DualSense (PS5)"
+        case .dualshock4: "PlayStation DualShock 4 (PS4)"
+        case .xbox: "Xbox One / Series X|S"
+        case .keyboardMouse: "Keyboard & Mouse"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .keyboardMouse: "keyboard.fill"
+        default: "gamecontroller.fill"
+        }
+    }
+
+    var usesGamepad: Bool { self != .keyboardMouse }
+
+    var mappings: [(action: String, control: String)] {
+        switch self {
+        case .dualsense, .dualshock4:
+            let share = self == .dualsense ? "Create" : "Share"
+            return [
+                ("Confirm / Sprint / Handbrake", "✕ (Xbox A)"),
+                ("Back / Cancel / Reload", "○ (Xbox B)"),
+                ("Jump / Climb", "□ (Xbox X)"),
+                ("Enter / Exit Vehicle", "△ (Xbox Y)"),
+                ("Weapon Wheel / Aim", "L1 / L2"),
+                ("Cover / Shoot / Accelerate", "R1 / R2"),
+                ("Pause Map / Camera View", "Options / \(share)"),
+                ("Phone / Radio / Horn", "D-Pad Up / D-Pad Left / L3"),
+            ]
+        case .xbox, .auto:
+            return [
+                ("Confirm / Sprint / Handbrake", "A"),
+                ("Back / Cancel / Reload", "B"),
+                ("Jump / Climb", "X"),
+                ("Enter / Exit Vehicle", "Y"),
+                ("Weapon Wheel / Aim / Brake", "LB / LT"),
+                ("Cover / Shoot / Accelerate", "RB / RT"),
+                ("Pause Map / Camera View", "Menu / View"),
+                ("Phone / Radio / Horn", "D-Pad Up / D-Pad Left / LS"),
+            ]
+        case .keyboardMouse:
+            return [
+                ("Move / Drive", "W A S D"),
+                ("Camera / Aim / Shoot", "Mouse / Right Click / Left Click"),
+                ("Sprint / Jump", "Left Shift / Space"),
+                ("Enter / Exit Vehicle", "F"),
+                ("Weapon Wheel / Reload", "Tab / R"),
+                ("Pause Map / Confirm", "Esc / Enter"),
+                ("Phone", "Up Arrow"),
+                ("Note", "Native macOS gamepad polling is paused while Keyboard & Mouse is selected."),
+            ]
+        }
+    }
+}
+
+/// Snapshot of a connected macOS GameController device.
+struct ConnectedPad: Identifiable {
+    let id: String
+    let name: String
+    let category: String
+    let battery: String?
 }
 
 /// Selectable visual themes for the launcher backdrop.
@@ -598,9 +679,9 @@ enum Graphics {
     static let presets = [
         Preset(id: "Performance", detail: "Series S, 640×360 scene to 1080p",
                console: "series-s", output: "1280x720", scale: 0.5, upscale: "1920x1080"),
-        Preset(id: "M4 15+ FPS (RT)", detail: "Series S + RT, 742×418 scene to 1080p (stable on 16 GB M4)",
-               console: "series-s", output: profileOutput, scale: 0.58, upscale: profileUpscale),
-        Preset(id: "M4 20+ FPS", detail: "Series S, 832×468 scene to 1080p (tuned for 16 GB M4)",
+        Preset(id: "M4 15+ FPS (RT)", detail: "Series S + RT, 922×518 scene to 1080p (verified 16–17 FPS on 16 GB M4)",
+               console: "series-s", output: profileOutput, scale: 0.72, upscale: profileUpscale),
+        Preset(id: "M4 20+ FPS", detail: "Series S, 832×468 scene to 1080p (20+ FPS with RT off)",
                console: "series-s", output: profileOutput, scale: 0.65, upscale: profileUpscale),
         Preset(id: "Measured", detail: "Series S, 1066×600 scene to 1080p (the mixVI profile)",
                console: "series-s", output: profileOutput, scale: profileScale, upscale: profileUpscale),
@@ -705,7 +786,7 @@ private final class PipeStream: @unchecked Sendable {
 
 @MainActor
 final class LauncherModel: ObservableObject {
-    enum Activity: Equatable { case idle, setup, update, playing, rebuild, larp }
+    enum Activity: Equatable { case idle, setup, update, playing, rebuild, larp, prewarm }
 
     @Published var page: AppPage = .home
     @Published var theme: LauncherTheme = Stored.theme() { didSet { save() } }
@@ -723,6 +804,9 @@ final class LauncherModel: ObservableObject {
     @Published var activity = Activity.idle
     @Published var output = ""
     @Published var status = ""
+    @Published var prewarmStage = ""
+    @Published var prewarmDetail = ""
+    @Published var prewarmProgress: Double?
     @Published var lastRun: RunSummary?
     @Published var lastLog: URL?
     /// The choices the last game was started with, for its report.
@@ -744,6 +828,12 @@ final class LauncherModel: ObservableObject {
     @Published var skipBink = Stored.flag("skipBink", false) { didSet { save() } }
     /// Tuned command-buffer batching & 4 ms shader wait budget (opt-in).
     @Published var smoothPacing = Stored.flag("smoothPacing", false) { didSet { save() } }
+    /// Metal 2x optical-flow frame generation on world plane (UI stays crisp; MIX_METAL_FRAMEGEN=1).
+    @Published var frameGen = Stored.flag("frameGen", false) { didSet { save() } }
+    /// Narrow KEEP_STALE to same-memory views to eliminate TAA ghosting trails (MIX_GHOST_FIX=1).
+    @Published var ghostFix = Stored.flag("ghostFix", true) { didSet { save() } }
+    /// Lower CPU/GPU wakeups and P-core boost on battery (MIX_THREAD_QOS=0, fewer sync threads & CBs).
+    @Published var batterySaver = Stored.flag("batterySaver", false) { didSet { save() } }
     /// Zero-cost stall/deadlock detector (logs thread & lock only if frames stop for >2 s).
     @Published var stallDiagnostics = Stored.flag("stallDiagnostics", true) { didSet { save() } }
 
@@ -758,6 +848,21 @@ final class LauncherModel: ObservableObject {
     @Published var larpRain = Stored.flag("larpRain", true) { didSet { save() } }
     @Published var viewedMips = Stored.flag("viewedMips", false) { didSet { save() } }
     @Published var viewedMipFix = Stored.flag("viewedMipFix", true) { didSet { save() } }
+
+    // Controller & input settings (MIX_HOST_PADS, MIX_ONE_PAD, MIX_STICK_DEADZONE, MIX_PAD_RUMBLE).
+    @Published var inputProfile: InputProfile = {
+        let raw = UserDefaults.standard.string(forKey: "inputProfile") ?? ""
+        return InputProfile(rawValue: raw) ?? .auto
+    }() { didSet { save() } }
+    @Published var stickDeadzone: Double = {
+        let v = UserDefaults.standard.double(forKey: "stickDeadzone")
+        return (0.05...0.35).contains(v) ? v : 0.15
+    }() { didSet { save() } }
+    @Published var padRumble = Stored.flag("padRumble", false) { didSet { save() } }
+    @Published var onePad = Stored.flag("onePad", true) { didSet { save() } }
+    @Published var inputRefocus = Stored.flag("inputRefocus", true) { didSet { save() } }
+    @Published var inputLatch = Stored.flag("inputLatch", true) { didSet { save() } }
+    @Published var connectedPads: [ConnectedPad] = []
 
     /// MiB; 0 leaves the launcher's own choice.
     @Published var gpuBudgetMB = Stored.number("gpuBudgetMB", Mac.memoryGB < 20 ? 11100 : 0) { didSet { save() } }
@@ -815,11 +920,34 @@ final class LauncherModel: ObservableObject {
         } else {
             refresh()
             refreshCaches()
+            refreshControllers()
             loadLatestRun()
             sampleMemory()
             sampler = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.sampleMemory() }
             }
+            for name in [NSNotification.Name.GCControllerDidConnect, NSNotification.Name.GCControllerDidDisconnect] {
+                NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor in self?.refreshControllers() }
+                }
+            }
+        }
+    }
+
+    func refreshControllers() {
+        connectedPads = GCController.controllers().enumerated().map { idx, gc in
+            let name = gc.vendorName ?? "Game Controller"
+            let cat = gc.productCategory
+            let battery: String? = gc.battery.map { b in
+                let pct = Int((b.batteryLevel * 100).rounded())
+                switch b.batteryState {
+                case .charging: return "\(pct)% (charging)"
+                case .full: return "100%"
+                case .discharging: return "\(pct)%"
+                default: return nil
+                }
+            } ?? nil
+            return ConnectedPad(id: "\(idx)-\(name)", name: name, category: cat, battery: battery)
         }
     }
 
@@ -932,6 +1060,9 @@ final class LauncherModel: ObservableObject {
         d.set(discordRPC, forKey: "discordRPC")
         d.set(skipBink, forKey: "skipBink")
         d.set(smoothPacing, forKey: "smoothPacing")
+        d.set(frameGen, forKey: "frameGen")
+        d.set(ghostFix, forKey: "ghostFix")
+        d.set(batterySaver, forKey: "batterySaver")
         d.set(stallDiagnostics, forKey: "stallDiagnostics")
         d.set(useSplash, forKey: "useSplash")
         d.set(rayTracing, forKey: "rayTracing")
@@ -942,6 +1073,12 @@ final class LauncherModel: ObservableObject {
         d.set(larpRain, forKey: "larpRain")
         d.set(viewedMips, forKey: "viewedMips")
         d.set(viewedMipFix, forKey: "viewedMipFix")
+        d.set(inputProfile.rawValue, forKey: "inputProfile")
+        d.set(stickDeadzone, forKey: "stickDeadzone")
+        d.set(padRumble, forKey: "padRumble")
+        d.set(onePad, forKey: "onePad")
+        d.set(inputRefocus, forKey: "inputRefocus")
+        d.set(inputLatch, forKey: "inputLatch")
         d.set(gpuBudgetMB, forKey: "gpuBudgetMB")
         d.set(textureCacheMB, forKey: "textureCacheMB")
         d.set(extra, forKey: "extra")
@@ -1146,9 +1283,18 @@ final class LauncherModel: ObservableObject {
         if !discordRPC { env["MIX_DISCORD_RPC"] = "0" }
         if skipBink { env["MIX_SKIP_BINK"] = "1" }
         if smoothPacing {
-            env["MIX_METAL_EARLY_COMMIT_SEGS"] = "12"
-            env["MIX_METAL_EARLY_COMMIT_US"] = "2000"
+            env["MIX_METAL_EARLY_COMMIT_SEGS"] = "16"
+            env["MIX_METAL_EARLY_COMMIT_US"] = "3000"
             env["MIX_GRAPHICS_BUDGET_MS"] = "4"
+        }
+        if frameGen { env["MIX_METAL_FRAMEGEN"] = "1" }
+        env["MIX_GHOST_FIX"] = ghostFix ? "1" : "0"
+        if batterySaver {
+            env["MIX_THREAD_QOS"] = "0"
+            env["MIX_HEAP_SYNC_THREADS"] = "2"
+            env["MIX_METAL_EARLY_COMMIT_SEGS"] = "24"
+            env["MIX_METAL_EARLY_COMMIT_US"] = "5000"
+            env["MIX_METAL_NO_APP_NAP"] = "0"
         }
         if stallDiagnostics { env["MIX_METAL_STALL_DIAGNOSTICS"] = "1" }
         if !rayTracing {
@@ -1170,6 +1316,18 @@ final class LauncherModel: ObservableObject {
             env["MIX_METAL_TEXTURE_VIEWED_MIPS"] = "1"
             if viewedMipFix { env["MIX_METAL_TEXTURE_VIEWED_MIP_FIX"] = "1" }
         }
+
+        // Controller & input switches.
+        if !inputProfile.usesGamepad {
+            env["MIX_HOST_PADS"] = "0"
+        } else {
+            env["MIX_HOST_PADS"] = "1"
+            env["MIX_ONE_PAD"] = onePad ? "1" : "0"
+            env["MIX_PAD_RUMBLE"] = padRumble ? "1" : "0"
+            env["MIX_STICK_DEADZONE"] = String(format: "%.2f", stickDeadzone)
+        }
+        if !inputRefocus { env["MIX_INPUT_REFOCUS"] = "0" }
+        if !inputLatch { env["MIX_INPUT_LATCH"] = "0" }
 
         if gpuBudgetMB > 0 { env["MIX_METAL_WRAP_BUDGET_MB"] = String(gpuBudgetMB) }
         if textureCacheMB > 0 { env["MIX_METAL_TEXTURE_CACHE_MB"] = String(textureCacheMB) }
@@ -1468,15 +1626,84 @@ final class LauncherModel: ObservableObject {
         }
     }
 
+    var isPrewarming: Bool {
+        activity == .prewarm || (activity == .playing && !prewarmStage.isEmpty)
+    }
+
+    func prewarmShaders(rebuild: Bool = false) {
+        guard let gameDir else {
+            error = "Choose the game folder first."
+            return
+        }
+        if Mac.gameRunning { error = "Close mixVI before prewarming shaders."; return }
+        let env: [String: String]
+        do { env = try switches() } catch let e { error = e.localizedDescription; return }
+        var vars = env
+        vars["MIX_PREWARM"] = "1"
+        if rebuild { vars["MIX_PREWARM_REBUILD"] = "1" }
+        vars["MIXVI_GAME_DIR"] = gameDir
+        prewarmStage = rebuild ? "Rebuilding shader & pipeline cache…" : "Preparing Metal shader cache…"
+        prewarmDetail = "Scanning game shaders"
+        prewarmProgress = nil
+        page = .home
+        start(.prewarm, name: "prewarm",
+              command: """
+              pack="$MIXVI_GAME_DIR"
+              for candidate in "$MIXVI_GAME_DIR/shaders" "$MIXVI_GAME_DIR/shader_pack" "$MIXVI_GAME_DIR/game_scarlett_master.exe"; do
+                if [ -e "$candidate" ]; then pack="$candidate"; break; fi
+              done
+              exec tools/macos/play-main-mac.sh --prebuild "$pack"
+              """,
+              env: vars)
+    }
+
+    private func updatePrewarm(from line: String) {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let lower = trimmed.lowercased()
+        if lower.contains("metal prewarm: using the prepared") {
+            prewarmStage = ""
+            prewarmDetail = ""
+            prewarmProgress = nil
+            return
+        }
+        if lower.contains("prewarm") || lower.contains("prebuild") || lower.contains("pipelines") || lower.contains("translating") || lower.contains("shader") {
+            if lower.contains("pipeline") {
+                prewarmStage = "Compiling Metal pipelines…"
+            } else if lower.contains("translat") || lower.contains("shader") {
+                prewarmStage = "Translating shaders for Apple Silicon…"
+            } else if prewarmStage.isEmpty {
+                prewarmStage = "Warming Metal shader cache…"
+            }
+            prewarmDetail = String(trimmed.prefix(120))
+            if let range = trimmed.range(of: #"\b([0-9]{1,5})\s*/\s*([0-9]{1,5})\b"#, options: .regularExpression) {
+                let parts = trimmed[range].split(separator: "/").map { $0.trimmingCharacters(in: .whitespaces) }
+                if parts.count == 2, let a = Double(parts[0]), let b = Double(parts[1]), b > 0, a <= b {
+                    prewarmProgress = a / b
+                    status = String(format: "Prewarming shaders · %.0f%% (%d/%d)", (a / b) * 100, Int(a), Int(b))
+                }
+            }
+        }
+    }
+
     private func append(chunk: String, lines: [String]) {
         if !chunk.isEmpty {
             output += chunk
             if output.count > 60_000 { output = String(output.suffix(40_000)) }
         }
+        if activity == .prewarm {
+            for line in lines { updatePrewarm(from: line) }
+            return
+        }
         guard activity == .playing else { return }
         for line in lines {
             if line.contains("metal frame summary"),
                let fps = RunSummary.field("fps", in: line).flatMap(Double.init) {
+                if !prewarmStage.isEmpty {
+                    prewarmStage = ""
+                    prewarmDetail = ""
+                    prewarmProgress = nil
+                }
                 let mib = RunSummary.field("device_mib", in: line).flatMap(Double.init)
                     ?? RunSummary.field("wrapped_mib", in: line).flatMap(Double.init)
                     ?? 0
@@ -1484,8 +1711,8 @@ final class LauncherModel: ObservableObject {
                 live.append(LivePoint(id: (live.last?.id ?? 0) + 1, fps: fps, gib: mib / 1024, gpuErrors: errors))
                 if live.count > 120 { live.removeFirst(live.count - 120) }
                 status = String(format: "Playing · %.1f fps", fps)
-            } else if line.contains("prewarm") {
-                status = "Preparing shaders…"
+            } else if live.isEmpty {
+                updatePrewarm(from: line)
             }
         }
     }
@@ -1494,6 +1721,9 @@ final class LauncherModel: ObservableObject {
         job = nil
         pipeStream = nil
         activity = .idle
+        prewarmStage = ""
+        prewarmDetail = ""
+        prewarmProgress = nil
         let buildLabel = currentCheckout.map { "\($0.name) · \($0.branch)" } ?? (root?.lastPathComponent ?? "mixVI")
         let settingsText = lastSettings ?? ""
         if kind == .playing {

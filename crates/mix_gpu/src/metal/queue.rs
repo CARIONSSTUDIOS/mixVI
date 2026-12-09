@@ -1907,8 +1907,25 @@ fn workers() {
                         };
                         // What the frame's detile cost this thread: all of it
                         // when it made the copies, the wait for them when the
-                        // detile thread did.
+                        // detile thread did. (`UPLOAD_JOB_NS` is the making
+                        // alone, counted above where the copies are made;
+                        // `MIX_DETILE_EARLY=1`'s wait is not detiling.)
                         DETILE_WAIT_NS.fetch_add(job_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        // The frame's uploads are the first work the queue
+                        // holds, so a parallel encoder may take the commit
+                        // itself, as `SubmitJob::Uploads` does.
+                        if parallel && !stream.is_empty() && let Some((cb_handle, serial)) = m.begin_submit() {
+                            BUFFERS.fetch_add(1, Ordering::Relaxed);
+                            {
+                                let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+                                c.last = c.last.max(serial);
+                                owe(&mut c.owed, serial, Owed { staging, ..Default::default() });
+                                OWING.notify_one();
+                            }
+                            record_committed_token(seq, serial);
+                            dispatch_encode(EncodeJob::Uploads { cb_handle, serial, stream: Box::new(stream) });
+                            continue;
+                        }
                         let enc_t0 = std::time::Instant::now();
                         let _enc = stall_watch::enter(Site::Encode);
                         let res = if stream.is_empty() {

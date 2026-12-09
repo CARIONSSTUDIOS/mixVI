@@ -624,24 +624,25 @@ impl Hub {
             devices: std::array::from_fn(|index| Device::new(index, one_pad)),
             source: Mutex::new(source),
             one_pad,
-            state: Mutex::new(State {
-                slots: Default::default(),
-                seen_input: [false; PADS],
-                callbacks: Vec::new(),
-                pending: Vec::new(),
-                running: Vec::new(),
-                mac: mac::Mac::default(),
-                script: None,
-                record: None,
-                keys: keys::Layout::new(&input()),
-                flip: keys::Flipper::default(),
-                look: {
-                    let input = input();
-                    mouse::Look::new(input.mouse_sensitivity, input.mouse_deadzone)
-                },
-                pointer: mouse::Pointer::default(),
-                swallow: false,
-                active: Active::default(),
+            state: Mutex::new({
+                let input = input();
+                let layout = keys::Layout::new(&input);
+                State {
+                    slots: Default::default(),
+                    seen_input: [false; PADS],
+                    callbacks: Vec::new(),
+                    pending: Vec::new(),
+                    running: Vec::new(),
+                    mac: mac::Mac::default(),
+                    script: None,
+                    record: None,
+                    flip: keys::Flipper::new(&input),
+                    keys: layout,
+                    look: mouse::Look::new(input.mouse_sensitivity, input.mouse_deadzone),
+                    pointer: mouse::Pointer::default(),
+                    swallow: false,
+                    active: Active::default(),
+                }
             }),
             returned: Condvar::new(),
         }));
@@ -854,7 +855,8 @@ impl State {
                 _ => PromptDevice::Keys,
             });
         }
-        // macOS port: `F` on its release, or `` ` `` on its press.
+        // macOS port: the resync key on its press, and `[input] enter_or_leave`
+        // on its release when one is named.
         if self.keys.pc()
             && let Some(layer) = self.flip.step(&held)
         {
@@ -1432,6 +1434,10 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    // macOS port: `MIX_INPUT_SIGNAL_PROBE`, the search for a real vehicle
+    // signal: the levels the title drives the pad with, and the layer, once a
+    // second (gameinput_mac.rs). Nothing changes for the pad itself.
+    mac::probe_rumble(low, high, now());
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The host pads the one pad takes in (asking the host again here would
     // move the pad watchdog's and watch's counts).
@@ -1724,8 +1730,10 @@ mod host {
             };
             let focused = focused();
             // The window in front can change (the first capture can come
-            // before the title's window exists); the pointer stays in it.
-            super::mouse::keep_clipped();
+            // before the title's window exists); the pointer stays in it. A
+            // poll that loses the focus does not clip: the capture is still
+            // set and the window in front is another app's.
+            super::mouse::keep_clipped(focused);
             // The five buttons are polled, not messaged, and filtered like the
             // keys: Wine can leave one down that was let go in another app.
             let mut held: Vec<u8> = if focused {

@@ -35,7 +35,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
@@ -133,6 +133,36 @@ fn bcpack_only() -> bool {
     *ONLY.get_or_init(|| std::env::var("VICTORY_DSTORAGE_STORE_KINDS").is_ok_and(|v| v == "bcpack"))
 }
 
+/// Disables further writes and drops any queued entries under `store.queue`'s
+/// lock so no racing producer can push an entry after the queue is cleared.
+fn stop_writing_with(store: &Store, writing: &AtomicBool) {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    writing.store(false, Release);
+    queue.clear();
+}
+
+/// Marks store startup as failed, disables writes, and drains any entries
+/// queued while `STATE == LOADING` so their decoded buffers are not leaked
+/// for the rest of the process lifetime.
+fn fail_open_with(store: &Store, state: &AtomicU8, writing: &AtomicBool) {
+    state.store(FAILED, Release);
+    stop_writing_with(store, writing);
+}
+
+/// Enqueues `entry` if writing is still enabled under `store.queue`'s lock.
+/// Returns `false` (dropping `entry` immediately) once `stop_writing_with`
+/// has disabled writes.
+fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
+    let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
+    if !writing.load(Acquire) {
+        return false;
+    }
+    queue.push_back(entry);
+    drop(queue);
+    store.wake.notify_one();
+    true
+}
+
 fn open(dir: PathBuf) {
     let cap = std::env::var("VICTORY_DSTORAGE_STORE_GB")
         .ok()
@@ -169,13 +199,18 @@ fn open(dir: PathBuf) {
                     write(store, files);
                 }
                 Err(error) => {
-                    STATE.store(FAILED, Relaxed);
+                    fail_open_with(store, &STATE, &WRITING);
                     tracing::warn!(dir = %dir.display(), %error, "dstorage store: cannot be opened; nothing is stored or served");
                 }
             }
         });
     if started.is_err() {
-        STATE.store(FAILED, Relaxed);
+        if let Some(store) = STORE.get() {
+            fail_open_with(store, &STATE, &WRITING);
+        } else {
+            STATE.store(FAILED, Release);
+            WRITING.store(false, Release);
+        }
     }
 }
 
@@ -394,10 +429,9 @@ fn write(store: &Store, mut files: Files) {
             .and_then(|()| write_all_at(&files.data, bytes, loc.offset + head.len() as u64))
             .and_then(|()| write_all_at(&files.index, &record, files.index_end));
         if let Err(error) = written {
-            WRITING.store(false, Relaxed);
             tracing::warn!(%error, "dstorage store: a write failed; nothing more is stored in this run");
-            store.queue.lock().unwrap_or_else(|e| e.into_inner()).clear();
-            continue;
+            stop_writing_with(store, &WRITING);
+            return;
         }
         files.data_end += loc.record_len();
         files.index_end += INDEX_RECORD as u64;
@@ -632,8 +666,7 @@ impl Wanted<'_> {
             path: self.file.path.clone(),
             bytes,
         };
-        store.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(entry);
-        store.wake.notify_one();
+        let _ = enqueue_entry(store, &WRITING, entry);
     }
 }
 
@@ -804,5 +837,77 @@ mod tests {
         assert_eq!(full_at(20 << 30), 19 << 30);
         drop(files);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_store(name: &str) -> Store {
+        let dir = std::env::temp_dir().join(format!("mixvi-store-{name}-{}", std::process::id()));
+        Store {
+            data: dir.join("data.bin"),
+            cap: 64 << 20,
+            index: RwLock::new(HashMap::new()),
+            queue: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn make_test_entry(path: &str, offset: u64, bytes: Vec<u8>) -> Entry {
+        let mut key = [0u8; KEY];
+        key[..8].copy_from_slice(&offset.to_le_bytes());
+        PENDING.fetch_add(bytes.len() as u64, Relaxed);
+        Entry {
+            key: Key(key),
+            path: path.into(),
+            bytes: Kept(bytes),
+        }
+    }
+
+    #[test]
+    fn failed_open_drains_queued_entries_and_rejects_late_puts() {
+        let store = test_store("failed-open");
+        let state = AtomicU8::new(LOADING);
+        let writing = AtomicBool::new(true);
+
+        for i in 0..3u64 {
+            let entry = make_test_entry("stream.rpf", i * 0x1000, vec![0xAB; 4096]);
+            assert!(enqueue_entry(&store, &writing, entry));
+        }
+        assert_eq!(store.queue.lock().unwrap().len(), 3);
+
+        fail_open_with(&store, &state, &writing);
+        assert_eq!(state.load(Acquire), FAILED);
+        assert!(!writing.load(Acquire));
+        assert!(store.queue.lock().unwrap().is_empty());
+
+        let late = make_test_entry("stream.rpf", 0x9000, vec![0xCD; 8192]);
+        assert!(!enqueue_entry(&store, &writing, late));
+        assert!(store.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn concurrent_enqueue_and_fail_open_never_leaves_orphaned_entries() {
+        let store = test_store("failed-open-race");
+        let state = AtomicU8::new(LOADING);
+        let writing = AtomicBool::new(true);
+
+        std::thread::scope(|s| {
+            for t in 0..4u64 {
+                let store = &store;
+                let writing = &writing;
+                s.spawn(move || {
+                    for i in 0..64u64 {
+                        let entry = make_test_entry("race.rpf", (t << 16) + i, vec![t as u8; 512]);
+                        let _ = enqueue_entry(store, writing, entry);
+                    }
+                });
+            }
+            s.spawn(|| {
+                std::thread::yield_now();
+                fail_open_with(&store, &state, &writing);
+            });
+        });
+
+        assert_eq!(state.load(Acquire), FAILED);
+        assert!(!writing.load(Acquire));
+        assert!(store.queue.lock().unwrap().is_empty());
     }
 }

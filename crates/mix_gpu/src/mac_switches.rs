@@ -1394,6 +1394,28 @@ pub(crate) fn view_inline() -> ViewInline {
     })
 }
 
+/// Whether a placed view's shape leaves out the words of its two descriptions
+/// that the title leaves on its stack (`crate::descriptor::inline::shape_of`;
+/// from WinMac a96774a, on there): `MIX_VIEW_SHAPE_PADDING=1`, off until a
+/// run shows the shapes it saves.
+///
+/// The title fills a resource and a view description field by field on its
+/// stack, so the words between their fields hold whatever was there: nearly
+/// every view of a buffer is a shape of its own, and past a shape table's
+/// worth each such view is a view-table entry, which nothing releases.
+pub(crate) fn view_shape_padding() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MIX_VIEW_SHAPE_PADDING").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "MIX_VIEW_SHAPE_PADDING=1: a placed view's shape leaves out the padding words of its resource and view descriptions"
+            );
+        }
+        on
+    })
+}
+
 #[cfg(test)]
 mod view_inline_tests {
     use super::{ViewInline, view_inline_rule};

@@ -22,7 +22,7 @@
 //! guess; a pass the title runs only once and whose pipeline takes longer
 //! is lost.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -97,6 +97,12 @@ impl Pending {
             used: AtomicBool::new(false),
             place: AtomicUsize::new(usize::MAX),
         }
+    }
+
+    /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
+    /// the shared shader container (never freed).
+    fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
+        self.shaders.iter().map(|s| Arc::as_ptr(s) as usize)
     }
 
     /// Translates its shaders unless it is made already: what a translator
@@ -501,12 +507,97 @@ fn wait_long(p: &Pending) -> bool {
     true
 }
 
+/// How far into the early-start lane [`Queue::pop`] looks for a pipeline whose
+/// new shaders no other worker is compiling: a material's variants run to more
+/// than 64 in the world's load.
+const GRAPHICS_SCAN: usize = 256;
+
+/// One worker pool's pipeline queue: those draws wait for (`lanes[0]`), then
+/// those started early (`lanes[1]`), plus the shaders currently being compiled
+/// for the first time by active workers (from larp `1243a7b`).
+struct Queue {
+    lanes: [VecDeque<Arc<Pending>>; 2],
+    /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the first
+    /// pipeline with one has the host driver compile it.
+    started: BTreeSet<usize>,
+    /// Of those, the ones the first pipeline is still being made with, and by
+    /// which worker: until that worker pops again ([`Queue::done`]).
+    compiling: Vec<(usize, usize)>,
+}
+
+impl Queue {
+    const fn new() -> Self {
+        Queue {
+            lanes: [VecDeque::new(), VecDeque::new()],
+            started: BTreeSet::new(),
+            compiling: Vec::new(),
+        }
+    }
+
+    /// Worker `worker` finished what it popped last.
+    fn done(&mut self, worker: usize) {
+        self.compiling.retain(|&(w, _)| w != worker);
+    }
+
+    fn push(&mut self, p: Arc<Pending>, now: bool) {
+        put(&mut self.lanes[usize::from(!now)], p, now);
+    }
+
+    /// The next unclaimed pipeline for `worker`: draw-requested pipelines go
+    /// first, then early-started ones preferring a pipeline none of whose
+    /// shaders another worker is compiling for the first time.
+    fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.done(worker);
+        let p = std::iter::from_fn(|| self.lanes[0].pop_front())
+            .find(|p| !p.taken.swap(true, Ordering::Relaxed))
+            .or_else(|| self.pop_early())?;
+        for key in p.stage_keys() {
+            if self.started.insert(key) {
+                self.compiling.push((worker, key));
+            }
+        }
+        Some(p)
+    }
+
+    /// The first unclaimed early-started pipeline none of whose shaders another
+    /// worker is compiling for the first time, within [`GRAPHICS_SCAN`] of the
+    /// front; else the front unclaimed one. Only the order changes, never what
+    /// is made.
+    fn pop_early(&mut self) -> Option<Arc<Pending>> {
+        loop {
+            while self.lanes[1].front().is_some_and(|p| p.taken.load(Ordering::Relaxed)) {
+                self.lanes[1].pop_front();
+            }
+            if self.lanes[1].is_empty() {
+                return None;
+            }
+            let compiling = &self.compiling;
+            let at = if compiling.is_empty() {
+                0
+            } else {
+                self.lanes[1]
+                    .iter()
+                    .take(GRAPHICS_SCAN)
+                    .position(|p| {
+                        !p.taken.load(Ordering::Relaxed)
+                            && !p.stage_keys().any(|k| compiling.iter().any(|&(_, c)| c == k))
+                    })
+                    .unwrap_or(0)
+            };
+            let p = self.lanes[1].remove(at)?;
+            if !p.taken.swap(true, Ordering::Relaxed) {
+                return Some(p);
+            }
+        }
+    }
+}
+
 /// Pipelines for the workers: those draws wait for, then those started
 /// early. The second pair is the screen passes' (see [`screen`]).
-type Queues = (Mutex<[VecDeque<Arc<Pending>>; 2]>, Condvar);
+type Queues = (Mutex<Queue>, Condvar);
 static QUEUES: [Queues; 2] = [
-    (Mutex::new([VecDeque::new(), VecDeque::new()]), Condvar::new()),
-    (Mutex::new([VecDeque::new(), VecDeque::new()]), Condvar::new()),
+    (Mutex::new(Queue::new()), Condvar::new()),
+    (Mutex::new(Queue::new()), Condvar::new()),
 ];
 
 /// Hands `p` to the workers (on Metal [`small::limits`]: two thirds of the
@@ -532,12 +623,12 @@ fn queue(p: Arc<Pending>, now: bool) {
         };
         let name = if p.screen { "victory-pipelines-screen" } else { "victory-pipelines" };
         (0..n)
-            .filter(|i| {
+            .filter(|&i| {
                 let spawned = std::thread::Builder::new()
                     .name(format!("{name}-{i}"))
                     .spawn(move || {
                         victory_core::thread_qos::mark(victory_core::thread_qos::Role::Shader);
-                        work(kind)
+                        work(kind, i)
                     });
                 if let Err(e) = &spawned {
                     tracing::warn!(error = %e, "no pipeline worker");
@@ -561,14 +652,14 @@ fn queue(p: Arc<Pending>, now: bool) {
     // translators (`VICTORY_TRANSLATE_WORKERS`).
     super::ahead::offer(&p, now);
     let (lock, work) = &QUEUES[kind];
-    put(&mut lock.lock().unwrap_or_else(|e| e.into_inner())[usize::from(!now)], p, now);
+    lock.lock().unwrap_or_else(|e| e.into_inner()).push(p, now);
     work.notify_one();
 }
 
 /// A worker: makes queued pipelines (the screen passes if `kind` is 1, else
 /// the others), those draws wait for first, and saves the cache when idle
 /// (first uses of pipelines made before).
-fn work(kind: usize) {
+fn work(kind: usize, worker: usize) {
     // Keep non-screen background workers below the title's threads, but leave
     // screen-pass workers (kind == 1) at normal priority on Metal to prevent
     // priority inversion while the render thread waits for a pipeline.
@@ -584,7 +675,7 @@ fn work(kind: usize) {
         let p = {
             let mut queues = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if let Some(p) = queues.iter_mut().find_map(VecDeque::pop_front) {
+                if let Some(p) = queues.pop(worker) {
                     break p;
                 }
                 let (held, waited) = work
@@ -598,9 +689,6 @@ fn work(kind: usize) {
                 }
             }
         };
-        if p.taken.swap(true, Ordering::Relaxed) {
-            continue; // its other queue entry
-        }
         p.make();
         if p.screen {
             screen::made();
@@ -769,5 +857,54 @@ mod tests {
         assert!(matches!(cold.made.get(), Some(None)));
         assert!(matches!(warm.made.get(), Some(None)));
         assert!(shader.translated.get().is_none());
+    }
+
+    #[test]
+    fn early_lane_passes_over_a_shader_another_worker_compiles_first() {
+        let make_shader = |stage: &'static str, name: &str| {
+            Arc::new(Shader {
+                stage,
+                hash: name.to_owned(),
+                #[cfg(windows)]
+                full_hash: [0; 32],
+                #[cfg(windows)]
+                depth_of_field: None,
+                size: 0,
+                container: Mutex::new(Vec::new()),
+                translated: OnceLock::new(),
+                spilled: OnceLock::new(),
+                options: None,
+            })
+        };
+        let [m1, m2, m3, m4] = ["m1", "m2", "m3", "m4"].map(|n| make_shader("mesh", n));
+        let [pa, pb, pc, pd, pe, pf, pg] =
+            ["pa", "pb", "pc", "pd", "pe", "pf", "pg"].map(|n| make_shader("pixel", n));
+        let of = |m: &Arc<Shader>, p: &Arc<Shader>| {
+            Arc::new(Pending::new(vec![m.clone(), p.clone()], None, &[]))
+        };
+        let took = |queue: &mut Queue, worker: usize| {
+            let p = queue.pop(worker).expect("a pipeline queued");
+            p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join("+")
+        };
+
+        let mut queue = Queue::new();
+        for p in [of(&m1, &pa), of(&m1, &pb), of(&m2, &pc), of(&m3, &pd)] {
+            queue.push(p, false);
+        }
+        assert_eq!(took(&mut queue, 0), "m1+pa");
+        // m1 is being compiled by worker 0: m1+pb waits so m1 isn't compiled twice.
+        assert_eq!(took(&mut queue, 1), "m2+pc");
+        // One asked for by a draw goes first all the same.
+        queue.push(of(&m1, &pe), true);
+        assert_eq!(took(&mut queue, 2), "m1+pe");
+        // Worker 0 finished m1+pa: m1 is compiled, m1+pb is next again, in order.
+        assert_eq!(took(&mut queue, 0), "m1+pb");
+        assert_eq!(took(&mut queue, 1), "m3+pd");
+        // With none to pass to, the front one is made anyway.
+        queue.push(of(&m4, &pf), false);
+        queue.push(of(&m4, &pg), false);
+        assert_eq!(took(&mut queue, 0), "m4+pf");
+        assert_eq!(took(&mut queue, 1), "m4+pg");
+        assert!(queue.pop(2).is_none());
     }
 }

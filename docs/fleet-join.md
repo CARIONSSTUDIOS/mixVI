@@ -91,8 +91,7 @@ tools/fleet/fleet.sh work
 ```
 
 `work` claims a task for this Mac's chip, runs it, submits the result, and
-repeats. It picks the most useful task first: fix verifications, then
-coverage gaps for this Mac's macOS version, then routine runs. When there is
+repeats. It picks fix verifications ahead of routine runs. When there is
 nothing to do, it pre-builds the latest code at low priority and checks again
 every 30 minutes. It keeps each lease alive by itself, and resumes a task it
 already holds. If the queue pauses this worker after repeated setup failures,

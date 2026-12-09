@@ -1,14 +1,13 @@
 #!/bin/bash
 # The GitHub Actions side of the Mac test fleet (see docs/fleet.md).
 # Leases tasks and findings through issue comments, checks results, files
-# failure signatures and slowdowns as deduplicated findings, opens automatic
-# test rounds, screens free text in fleet issues and expires stale leases.
+# failure signatures and slowdowns as deduplicated findings, screens free
+# text in fleet issues and expires stale leases.
 # Run by the fleet-* workflows with GH_TOKEN set. Never evaluates comment
 # text: comments are only matched against fixed patterns and the schema.
 #
 # Usage: queue.sh event    (reads GITHUB_EVENT_NAME and GITHUB_EVENT_PATH)
 #        queue.sh expire
-#        queue.sh autotask
 # shellcheck disable=SC2016,SC2001 # literal backticks, jq and GraphQL in single quotes
 set -euo pipefail
 # A step that fails under `set -e` says where, instead of a bare exit 1
@@ -512,93 +511,11 @@ expire_leases() {
             | "\(.number) \(.assignees[0].login // "-") \(if ([.labels[].name] | index($f)) then "finding" else "task" end)"')
 }
 
-# Opens a round of test-matrix tasks for the commit main points to, unless
-# that commit already has tasks or the last round is too recent. Open,
-# unleased tasks for older commits are closed as superseded.
-# Opens a round of test-matrix tasks for the commit main points to, unless
-# that commit already has tasks or the last round is too recent: one task per
-# chip family and replica. Open, unclaimed tasks for older commits are closed
-# as superseded. Then fills coverage gaps.
-auto_round() {
-    local head tasks newest age hours chip n r
-    head=$(api "repos/$REPO/commits/main" --jq .sha)
-    hours=$(conf .auto_round_hours)
-    tasks=$(api --paginate "repos/$REPO/issues?state=all&labels=$(label task)&sort=created&direction=desc&per_page=100" |
-        jq -sc 'add // [] | map(select(.pull_request == null))')
-    if jq -e --arg h "$head" 'any(.[]; (.body // "") | contains("\ncommit: \($h)\n"))' > /dev/null <<< "$tasks"; then
-        echo "main ($head) already has tasks"
-    else
-        newest=$(jq -r 'map(.created_at) | max // empty' <<< "$tasks")
-        age=$((hours * 3600))
-        [ -n "$newest" ] && age=$(($(date -u +%s) - $(date -u -d "$newest" +%s)))
-        if [ "$age" -lt $((hours * 3600)) ]; then
-            echo "last round is less than $hours hours old"
-        else
-            while read -r n; do
-                [ -n "$n" ] || continue
-                reply "$n" "Superseded by a new round for \`${head:0:12}\`."
-                remove_label "$n" "$(label open)"
-                close_issue "$n" not_planned
-            done < <(jq -r --arg o "$(label open)" '.[] | select(.state == "open" and ([.labels[].name] | index($o))
-                and ((.body // "") | contains("\nverifies: ") | not)) | .number' <<< "$tasks")
-            for chip in $(conf '.chips[]'); do
-                for r in $(seq 1 "$(conf .replicas)"); do
-                    [ "$(conf .replicas)" = 1 ] && r=""
-                    new_task "$head" "$chip" "" "$(conf .priorities.round)" "$r" "" > /dev/null
-                done
-            done
-            echo "opened a round for $head"
-            return 0
-        fi
-    fi
-    fill_gaps "$tasks" "$head"
-}
-
-# Once the newest round is gap_delay_hours old, opens one task for each chip
-# family and target macOS version that has no accepted result and no task
-# yet, so that coverage spreads across macOS versions. Only for chips whose
-# round tasks have all been taken.
-fill_gaps() { # TASKS_JSON HEAD
-    local tasks=$1 head=${2:-} commit created have chip m it json
-    commit=$(jq -r 'map(select((.body // "") | contains("\nverifies: ") | not)) | max_by(.created_at) | .body // ""' <<< "$tasks" |
-        sed -nE 's/^commit: *([0-9a-f]{40}) *$/\1/p')
-    [ -n "$commit" ] || return 0
-    # Only for the commit main points to: gaps of an older round would test
-    # code that main has moved past (25 November: twelve gap tasks for a
-    # round 50 merges behind main).
-    [ -z "$head" ] || [ "$commit" = "$head" ] || return 0
-    created=$(jq -r --arg c "$commit" 'map(select((.body // "") | contains("\ncommit: \($c)\n"))) | map(.created_at) | min' <<< "$tasks")
-    [ $(($(date -u +%s) - $(date -u -d "$created" +%s))) -ge $(($(conf .gap_delay_hours) * 3600)) ] || return 0
-    have=""
-    while read -r it; do
-        [ -n "$it" ] || continue
-        json=$(accepted_result "$it") || continue
-        have="$have $(jq -r '"\(.chip | ascii_downcase | capture("(?<f>m[0-9]+)").f)/\(.macos | split(".")[0])"' <<< "$json")"
-    done < <(jq -c --arg c "$commit" --arg d "$(label "done")" '.[] | select(((.body // "") | contains("\ncommit: \($c)\n"))
-        and ([.labels[].name] | index($d)))' <<< "$tasks")
-    for chip in $(conf '.chips[]'); do
-        # A chip whose ordinary round tasks are still open has nobody on it
-        # yet: more specific tasks would only add noise.
-        jq -e --arg c "$commit" --arg h "$chip" 'any(.[]; .state == "open" and ((.body // "") as $b
-            | ($b | contains("\ncommit: \($c)\n")) and ($b | contains("\nchip: \($h)\n"))
-            and ($b | contains("\nmacos: ") | not) and ($b | contains("\nverifies: ") | not)))' \
-            > /dev/null <<< "$tasks" && continue
-        for m in $(conf '.macos_targets[]'); do
-            [[ " $have " == *" $chip/$m "* ]] && continue
-            jq -e --arg c "$commit" --arg h "$chip" --arg m "$m" 'any(.[]; (.body // "") as $b
-                | ($b | contains("\ncommit: \($c)\n")) and ($b | contains("\nchip: \($h)\n")) and ($b | contains("\nmacos: \($m)\n")))' \
-                > /dev/null <<< "$tasks" && continue
-            echo "gap: $chip on macOS $m -> #$(new_task "$commit" "$chip" "$m" "$(conf .priorities.gap)" "" "")"
-        done
-    done
-}
-
 case "${1:-}" in
     event) handle_event ;;
     expire) expire_leases ;;
-    autotask) auto_round ;;
     *)
-        echo "usage: queue.sh event|expire|autotask" >&2
+        echo "usage: queue.sh event|expire" >&2
         exit 2
         ;;
 esac

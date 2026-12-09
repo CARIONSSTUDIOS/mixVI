@@ -55,8 +55,7 @@ server.
 chip label such as `fleet:m3`. A `<!-- fleet-task -->` block in the body pins
 the commit and the chip family.
 
-- **Automatic rounds.** The `fleet-rounds` workflow opens a round, one task per chip family, when main changes, at most once every `auto_round_hours` (24). It also runs daily. Open, unclaimed tasks for older commits are closed as superseded.
-- Maintainers can also open rounds by hand.
+- Maintainers open routine test rounds with `tools/fleet/maintainer.sh tasks`.
 - The queue and the worker ignore any task that wasn't opened by a maintainer listed in `tools/fleet/fleet.json` or by the repository's own workflows.
 
 **Leases.** Workers act through comments. Each command must be the whole
@@ -112,11 +111,10 @@ The queue borrows from Slurm and from volunteer-computing systems such as BOINC.
 
 | Idea | What the fleet does |
 | --- | --- |
-| **Priorities** | Workers take the highest-priority task first, then the oldest. Fix verifications are priority 9, coverage gaps 5 and routine rounds 1. |
+| **Priorities** | Workers take the highest-priority task first, then the oldest. Fix verifications are priority 9 and routine rounds are priority 1. |
 | **Constraints** | A task can require a macOS major version (`macos: 26`). Workers on other versions skip it, and the queue rejects a result from the wrong version. |
-| **Replicas** | Each round has `replicas` (2) independent runs per chip family. Nobody may run the same commit on the same chip twice, so the two runs come from different Macs. |
+| **Replicas** | If several tasks cover the same commit and chip family, each run must come from a different worker. |
 | **Flaky tests** | When two runs of one commit on one chip disagree about a failure signature, its finding is labelled `fleet:flaky`. |
-| **Coverage gaps** | `gap_delay_hours` (6) after a round, the queue opens a task for each chip family and macOS version in `macos_targets` that has no result yet. It only does this for chips whose round tasks have been taken. |
 | **Dependencies** | Closing a finding as completed, usually by merging its fix, opens priority-9 verification tasks at the latest main for the chips that saw it. A clean result posts "Verified" on the finding. If the failure is seen again, the finding reopens as regressed. |
 | **Draining** | A worker whose last three results all failed setup, or whose leases expired three times in a week, can't claim tasks for 24 hours after the latest one. Its own `work` loop also stops after three failures in a row. |
 | **Backfill** | When it's idle, the `work` loop pre-builds the latest main at the lowest CPU priority, so the next task starts warm. |
@@ -165,7 +163,6 @@ tools/fleet/maintainer.sh tasks <sha> m1 m2   # or for chosen chips
 
 - The list of people allowed to open tasks is `maintainers` in `tools/fleet/fleet.json`.
 - `tools/fleet/maintainer.sh report > report.md` writes a Markdown report. It covers coverage per commit, tests that fail only on some chips, the slowest test binaries, slowdowns between commits, a findings summary by topic, and every result. It re-checks each result against the schema first.
-- Run the `fleet-rounds` workflow by hand (*Actions → Fleet rounds → Run workflow*) to open a round now.
 - To screen every issue in the repository, not just fleet issues, set the repository variable `FLEET_MODERATE_ALL` to `true`.
 - Turn on private vulnerability reporting so that rights holders have a private contact route.
 

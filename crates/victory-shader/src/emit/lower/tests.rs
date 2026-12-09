@@ -2,8 +2,8 @@
 //! `lower.rs` stays under the asset policy's file size limit (512 KiB).
 
 use super::{
-    Lowered, Numeric, Parts, barycentric_signature, buffer_format, code_table_start, half_shift,
-    lower, packed_half,
+    Lowered, Mac, Numeric, Parts, barycentric_signature, buffer_format, code_table_start,
+    half_shift, lower, packed_half,
 };
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
@@ -1612,6 +1612,15 @@ fn barriers_at(p: &ir::Program) -> Option<Vec<(usize, usize)>> {
     Some(at)
 }
 
+/// [`super::split_wave_barriers_whole`] of a program: the whole group waits
+/// (`emit::Options::face_barriers`).
+fn whole_barriers_at(p: &ir::Program) -> Option<Vec<(usize, usize)>> {
+    let st = structure::structure(p).unwrap();
+    let mut at: Vec<_> = super::split_wave_barriers_whole(p, &st)?.into_iter().collect();
+    at.sort_unstable();
+    Some(at)
+}
+
 /// Lowers a wave64 compute program of `lanes` threads with 512 bytes of
 /// LDS: the barriers it got for narrow host waves.
 fn split_barriers(words: &[u32], lanes: u32, narrow_waves: bool) -> usize {
@@ -1620,6 +1629,11 @@ fn split_barriers(words: &[u32], lanes: u32, narrow_waves: bool) -> usize {
 
 /// The same program, lowered.
 fn lowered(words: &[u32], lanes: u32, narrow_waves: bool) -> super::Lowered {
+    lowered_with(words, lanes, narrow_waves, Default::default())
+}
+
+/// The same program, lowered with the Mac line's switches `mac`.
+fn lowered_with(words: &[u32], lanes: u32, narrow_waves: bool, mac: Mac) -> super::Lowered {
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let native = NativeProgram {
         stage: HwStage::Cs,
@@ -1653,7 +1667,7 @@ fn lowered(words: &[u32], lanes: u32, narrow_waves: bool) -> super::Lowered {
         bias_as_gradients: false,
         narrow_waves,
         halves_local: Default::default(),
-        mac: Default::default(),
+        mac,
         host_wave32: false,
         view_marks: false,
     })
@@ -1719,6 +1733,49 @@ fn no_barrier_in_divergent_code() {
     w.push(S_ENDPGM);
     assert!(barriers_at(&wave64(&w)).is_none());
     assert_eq!(split_barriers(&w, 64, true), 0);
+}
+
+#[test]
+fn the_whole_group_form_syncs_at_the_enclosing_uniform_block() {
+    // The same program with the whole group's wait (`face_barriers`): the
+    // barrier the branch's code needs cannot go inside it, so it goes at the
+    // end of the entry, the block every thread runs, and the program is
+    // translated with a barrier instead of without one.
+    let mut w = vec![V_LSHLREV_V1_2_V0, SAVE_EXEC, CMPX_V0_EQ_0, skip(4)];
+    w.extend(DS_WRITE_V1_V0);
+    w.extend(DS_READ_V2_V1_4);
+    w.push(RESTORE_EXEC);
+    w.push(S_ENDPGM);
+    let p = wave64(&w);
+    assert_eq!(
+        whole_barriers_at(&p).unwrap(),
+        [(0, p.blocks[0].insts.len())],
+        "the end of the entry, before the branch"
+    );
+    assert_eq!(
+        lowered_with(&w, 64, true, Mac { face_barriers: true, ..Default::default() }).split_barriers,
+        1
+    );
+    assert_eq!(
+        lowered_with(&w, 64, true, Mac::default()).split_barriers,
+        0,
+        "off, the program is translated as before"
+    );
+}
+
+#[test]
+fn the_whole_group_form_still_places_the_barriers_it_can_hold() {
+    // A write every lane makes, read under the branch: the read's barrier
+    // goes at the end of the entry either way, and the form adds nothing.
+    let mut w = vec![V_LSHLREV_V1_2_V0];
+    w.extend(DS_WRITE_V1_V0);
+    w.extend([SAVE_EXEC, CMPX_V0_EQ_0, skip(2)]);
+    w.extend(DS_READ_V2_V1_4);
+    w.push(RESTORE_EXEC);
+    w.push(S_ENDPGM);
+    let p = wave64(&w);
+    assert_eq!(barriers_at(&p).unwrap(), [(0, p.blocks[0].insts.len())]);
+    assert_eq!(whole_barriers_at(&p), barriers_at(&p));
 }
 
 const S_MOV_S20_0: u32 = 0xBE94_0380; // s_mov_b32 s20, 0

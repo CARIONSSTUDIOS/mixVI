@@ -290,6 +290,12 @@ pub(crate) struct Mac {
     /// With [`Mac::host_read_marks`]: those are set in the shader too, from
     /// `VIEW_READS_VERIFY` (`emit::Options::read_marks_verify`).
     pub read_marks_verify: bool,
+    /// A place a barrier cannot go because some lanes skip the block around
+    /// it gets one in the block every thread runs that leads into it
+    /// ([`super::barriers::split_wave_barriers_whole`],
+    /// `emit::Options::face_barriers`), instead of the program getting no
+    /// barrier at all.
+    pub face_barriers: bool,
 }
 
 thread_local! {

@@ -1871,6 +1871,16 @@ impl MetalHeap {
             }
             (made.entry, meta.texture.clone())
         };
+        // The entry kept is the old one: so is its shadow; the reference taken
+        // for the new view goes back (`MIX_METAL_SHADOW_REFS`).
+        let new_shadow = if keeps {
+            if meta.shadow != 0 {
+                shadow_unref(meta.shadow);
+            }
+            None
+        } else {
+            Some(meta.shadow)
+        };
         // Which slots a draw reads a kept picture through, and which of those
         // are another texture's, for the frame line's count by program
         // (`MIX_STANDIN_BY_PROGRAM`).

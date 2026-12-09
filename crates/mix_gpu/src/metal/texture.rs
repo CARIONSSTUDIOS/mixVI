@@ -5366,7 +5366,10 @@ impl MetalTexture {
                 }
                 full_sum(track_start, track_len, sparse)
             } else {
-                sampled_sum(track_start, track_len, sparse)
+                // 256 sparse probes, unless `MIX_METAL_FULL_SUM_MB` says this texture is
+                // small enough to hash whole, so a write that lands between two probes
+                // is not missed and gets uploaded.
+                untracked_sum(track_start, track_len, sparse)
             };
             if tried && !mip_needed && self.sum.load(Ordering::Relaxed) == sum {
                 return None;

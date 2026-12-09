@@ -333,6 +333,8 @@ mod tests {
         assert_eq!(prefer_existing(current.clone(), legacy.clone()), legacy);
         std::fs::create_dir(&current).unwrap();
         assert_eq!(prefer_existing(current.clone(), legacy), current);
+    }
+
     /// No `[input]` at all: the tables the plan accepted.
     #[test]
     fn input_defaults_are_the_pc_layout() {

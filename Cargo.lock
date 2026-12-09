@@ -364,6 +364,11 @@ version = "0.1.0"
 dependencies = [
  "memchr",
  "miniz_oxide",
+ "mix_core",
+ "mix_formats",
+ "mix_loader",
+ "tracing",
+ "windows-sys",
 ]
 
 [[package]]

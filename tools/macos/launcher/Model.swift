@@ -679,8 +679,8 @@ enum Graphics {
     static let presets = [
         Preset(id: "Performance", detail: "Series S, 640×360 scene to 1080p",
                console: "series-s", output: "1280x720", scale: 0.5, upscale: "1920x1080"),
-        Preset(id: "M4 15+ FPS (RT)", detail: "Series S + RT, 832×468 scene to 1080p (verified 17+ FPS on 16 GB M4)",
-               console: "series-s", output: profileOutput, scale: 0.65, upscale: profileUpscale),
+        Preset(id: "M4 15+ FPS (RT)", detail: "Series S + RT, 922×518 scene to 1080p (verified 16–17 FPS on 16 GB M4)",
+               console: "series-s", output: profileOutput, scale: 0.72, upscale: profileUpscale),
         Preset(id: "M4 20+ FPS", detail: "Series S, 832×468 scene to 1080p (20+ FPS with RT off)",
                console: "series-s", output: profileOutput, scale: 0.65, upscale: profileUpscale),
         Preset(id: "Measured", detail: "Series S, 1066×600 scene to 1080p (the mixVI profile)",

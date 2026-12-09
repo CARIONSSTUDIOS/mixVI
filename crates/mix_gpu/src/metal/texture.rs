@@ -3874,6 +3874,71 @@ fn read_span(dst: &mut [u8], start: usize, a: usize, b: usize, unmapped: &BTreeS
     }
 }
 
+/// Whether an untracked texture is a font or UI atlas small enough to hash
+/// whole instead of sampling 256 spots. Sampling misses glyphs written between
+/// sample offsets, leaving letters permanently missing (issue #37).
+fn hash_whole_untracked(format: u64, len: usize) -> bool {
+    matches!(format, mtl::A8_UNORM | mtl::R8_UNORM) && len <= (4 << 20)
+}
+
+/// Fault-safe full-buffer hash for small untracked font atlases.
+/// Uses a single `VirtualQuery` (`source_region`) fast path when the entire
+/// committed range is readable in one region, avoiding hundreds of kernel
+/// `ReadProcessMemory` syscalls per frame under Wine/Rosetta.
+fn full_sum(at: usize, len: usize, sparse: bool) -> u64 {
+    if len == 0 {
+        return 1;
+    }
+    let mut sum = 0x9e37_79b9_7f4a_7c15u64;
+    let (region_end, readable) = crate::host::source_region(at);
+    if readable && region_end >= at.saturating_add(len) {
+        let mut offset = 0usize;
+        while offset + 8 <= len {
+            // SAFETY: `[at, at + len)` is within a single readable MEM_COMMIT region.
+            let word = unsafe { ((at + offset) as *const u64).read_unaligned() };
+            sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
+            offset += 8;
+        }
+        if offset < len {
+            let mut tail = [0u8; 8];
+            // SAFETY: remaining bytes are inside the same readable region.
+            unsafe { std::ptr::copy_nonoverlapping((at + offset) as *const u8, tail.as_mut_ptr(), len - offset) };
+            let word = u64::from_le_bytes(tail);
+            sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
+        }
+        return sum | 1;
+    }
+    let mut buf = [0u8; 16384];
+    let mut any_read = false;
+    let mut offset = 0usize;
+    while offset < len {
+        let chunk = (len - offset).min(buf.len());
+        let readable = crate::host::read_into((at + offset) as *const u8, &mut buf[..chunk]);
+        if !readable && !sparse {
+            return 1;
+        }
+        any_read |= readable;
+        if readable {
+            let mut i = 0usize;
+            while i + 8 <= chunk {
+                let word = u64::from_le_bytes(buf[i..i + 8].try_into().unwrap());
+                sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
+                i += 8;
+            }
+            if i < chunk {
+                let mut tail = [0u8; 8];
+                tail[..chunk - i].copy_from_slice(&buf[i..chunk]);
+                let word = u64::from_le_bytes(tail);
+                sum = (sum ^ word).wrapping_mul(0x100_0000_01b3).rotate_left(5);
+            }
+        } else {
+            sum = (sum ^ 0xd1b5_4a32_d192_ed03).wrapping_mul(0x100_0000_01b3).rotate_left(5);
+        }
+        offset += chunk;
+    }
+    if any_read { sum | 1 } else { 1 }
+}
+
 /// Check selected words of title memory without faulting on unmapped pages.
 /// When polling sparse textures, incorporate holes and keep checking later
 /// addresses. Use 1 if no sampled address was readable.
@@ -4409,7 +4474,17 @@ impl MetalTexture {
         } else {
             static SPARSE: OnceLock<bool> = OnceLock::new();
             let sparse = *SPARSE.get_or_init(|| crate::switch::on("MIX_METAL_SPARSE_TEXTURE_SUM"));
-            let sum = sampled_sum(track_start, track_end.saturating_sub(track_start), sparse);
+            let track_len = track_end.saturating_sub(track_start);
+            let sum = if hash_whole_untracked(self.format, track_len) {
+                // Stagger re-hashing of already-uploaded font atlases across 4 frames
+                // so newly rasterized glyphs appear within ~150 ms with negligible CPU cost.
+                if tried && !mip_needed && (crate::frame::current().wrapping_add(self.memory as u64) & 3) != 0 {
+                    return None;
+                }
+                full_sum(track_start, track_len, sparse)
+            } else {
+                sampled_sum(track_start, track_len, sparse)
+            };
             if tried && !mip_needed && self.sum.load(Ordering::Relaxed) == sum {
                 return None;
             }

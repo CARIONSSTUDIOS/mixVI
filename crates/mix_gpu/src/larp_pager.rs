@@ -138,7 +138,42 @@ fn pending() -> std::sync::MutexGuard<'static, Vec<(usize, usize, u64)>> {
     PENDING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// mac: removes `[at, at + len)` from `pending`, splitting any partially
+/// overlapping interval so remaining sub-pages are still decommitted later.
+/// Returns the number of bytes in `[at, at + len)` that were already pending
+/// (still committed).
+fn subtract_pending_from(list: &mut Vec<(usize, usize, u64)>, at: usize, len: usize) -> usize {
+    let end = at.saturating_add(len);
+    let mut reused = 0usize;
+    let mut next = Vec::with_capacity(list.len());
+    for &(a, l, token) in list.iter() {
+        let a_end = a.saturating_add(l);
+        if a_end <= at || end <= a {
+            next.push((a, l, token));
+            continue;
+        }
+        let ov_start = a.max(at);
+        let ov_end = a_end.min(end);
+        reused += ov_end - ov_start;
+        if a < ov_start {
+            next.push((a, ov_start - a, token));
+        }
+        if ov_end < a_end {
+            next.push((ov_end, a_end - ov_end, token));
+        }
+    }
+    *list = next;
+    reused
+}
+
+fn sub_committed(bytes: u64) {
+    let _ = COMMITTED.fetch_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(bytes)));
+}
+
 /// mac: gives back to the system the pending pages the GPU is done with.
+/// Keeps `VirtualFree` under the `PENDING` lock so `commit()`'s
+/// `subtract_pending_from()` + `VirtualAlloc` can never race with a decommit
+/// of the same address range.
 pub(crate) fn sweep() {
     use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
     let mut p = pending();
@@ -147,8 +182,11 @@ pub(crate) fn sweep() {
             return true;
         }
         // SAFETY: pages of the arena given back and not handed out since
-        // (a hand-out removes its range from the list first).
-        unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) };
+        // (a hand-out removes its range from `PENDING` under this same lock).
+        if unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0 {
+            add(DECOMMITS, 1);
+            sub_committed(len as u64);
+        }
         false
     });
 }
@@ -514,6 +552,7 @@ impl State {
     fn give(&mut self, page: u32, order: usize, committed: u32) {
         if self.written(page, order) {
             self.resting.push((page, order, committed));
+            RESTING_NOW.store(self.resting.len(), Relaxed);
             add(RESTED, 1);
         } else {
             self.decommit(page, committed);
@@ -535,19 +574,22 @@ impl State {
                 self.buddy.give(page, order);
             }
         }
+        RESTING_NOW.store(self.resting.len(), Relaxed);
     }
 
     /// Commits `pages` pages from `page`, which a hand-out takes from the
     /// free ones (none of them committed); false if the host refused.
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    /// Records `(at, len)` in `committed_ranges` so the caller can wrap them
+    /// for Metal AFTER releasing `TITLE.lock` and `STATE` (preventing a
+    /// deadlock if `wrap()` drains overlapping wraps via `wait_for_gpu()`).
+    fn commit(&self, page: u32, pages: u32, committed_ranges: &mut Vec<(usize, usize)>) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
-        
+
         let started = std::time::Instant::now();
         let (at, len) = (self.address(page), pages as usize * PAGE);
         // mac: pages still waiting for the GPU before they go back are
         // handed out committed as they are (their old wraps are gone).
-        pending().retain(|&(a, l, _)| a + l <= at || at + len <= a);
-        sweep();
+        let reused = subtract_pending_from(&mut pending(), at, len);
         // SAFETY: inside the arena's reservation, which is ours.
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
@@ -561,12 +603,8 @@ impl State {
             return false;
         }
         add(COMMITS, 1);
-        COMMITTED.fetch_add(len as u64, Relaxed);
-        // mac: the GPU reads title memory through wraps, which mixVI makes
-        // where memory is committed (xmem's commits say so): streamed
-        // buffers in the arena would be outside any wrap, and their draws
-        // empty, without it.
-        crate::title_memory_committed(at, len);
+        COMMITTED.fetch_add(len.saturating_sub(reused) as u64, Relaxed);
+        committed_ranges.push((at, len));
         true
     }
 
@@ -610,12 +648,12 @@ impl State {
             return;
         }
         add(DECOMMITS, 1);
-        COMMITTED.fetch_sub(len as u64, Relaxed);
+        sub_committed(len as u64);
     }
 
     /// A block that holds `bytes`, handed out as `kind`: it counts `bytes`
     /// (a multiple of 64 KiB).
-    fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
+    fn block(&mut self, bytes: u64, kind: Kind, committed_ranges: &mut Vec<(usize, usize)>) -> Option<usize> {
         let order = order_for(bytes);
         self.settle();
         let Some(page) = self.buddy.take(order) else {
@@ -623,13 +661,14 @@ impl State {
             return None;
         };
         let committed = (round64k(bytes) / PAGE as u64) as u32;
-        if !self.commit(page, committed) {
+        if !self.commit(page, committed, committed_ranges) {
             self.buddy.give(page, order);
             add(REFUSED_ROOM, 1);
             return None;
         }
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
         self.counted += round64k(bytes);
+        COUNTED_NOW.store(self.counted, Relaxed);
         Some(self.address(page))
     }
 
@@ -653,6 +692,7 @@ impl State {
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
         self.counted = self.counted.saturating_sub(round64k(bytes));
+        COUNTED_NOW.store(self.counted, Relaxed);
         // The buffers whose memory lies in it have their pieces released, and the
         // ray-tracing structures named in it end.
         /* mac: not on unified memory */
@@ -683,7 +723,7 @@ impl State {
     /// `n` slots (1 to 16) in a small page of the class, from an existing
     /// page if one has them; a new page adds 64 KiB to the title's count,
     /// unless it stands at the budget.
-    fn slots(&mut self, t: &Locked, n: u32, gpu: bool) -> Option<usize> {
+    fn slots(&mut self, t: &Locked, n: u32, gpu: bool, committed_ranges: &mut Vec<(usize, usize)>) -> Option<usize> {
         if n <= 15 {
             let found = (n as usize..=16)
                 .filter_map(|run| self.runs[usize::from(gpu)][run].first().copied())
@@ -705,13 +745,14 @@ impl State {
             add(REFUSED_ROOM, 1);
             return None;
         };
-        if !self.commit(page, 1) {
+        if !self.commit(page, 1, committed_ranges) {
             self.buddy.give(page, 0);
             add(REFUSED_ROOM, 1);
             return None;
         }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
+        COUNTED_NOW.store(self.counted, Relaxed);
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
         add(SMALL_PAGES, 1);
         Some(self.address(page))
@@ -774,6 +815,7 @@ impl State {
         self.give(page, 0, 1);
         t.set_used(t.used().wrapping_sub(PAGE as u64));
         self.counted = self.counted.saturating_sub(PAGE as u64);
+        COUNTED_NOW.store(self.counted, Relaxed);
         add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
         let _at = self.address(page);
@@ -830,13 +872,14 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         return false;
     };
     let mut done = 0;
+    let mut committed_ranges = Vec::new();
     for i in 0..count {
         let s = size(i);
         let gpu = i >= virtuals;
         let at = if s < BIG {
-            st.slots(&t, slots_for(s), gpu)
+            st.slots(&t, slots_for(s), gpu, &mut committed_ranges)
         } else {
-            st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
+            st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu }, &mut committed_ranges)
         };
         let Some(at) = at else { break };
         // SAFETY: as above.
@@ -874,6 +917,16 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // SAFETY: as above; the title's map takes its first chunk's address as
     // its base (whatever +24 holds when the map is empty).
     unsafe { map.add(8).cast::<u64>().write_unaligned(map.add(24).cast::<u64>().read_unaligned()) };
+    // mac: release STATE and the title's pager lock BEFORE wrapping committed
+    // ranges for Metal or sweeping pending decommits. `title_memory_committed`
+    // may call `wrap()` -> `finish_removed()` -> `wait_for_gpu()`, which would
+    // deadlock against the render thread if `TITLE.lock` were still held.
+    drop(g);
+    drop(t);
+    for (at, len) in committed_ranges {
+        crate::title_memory_committed(at, len);
+    }
+    sweep();
     true
 }
 
@@ -1029,6 +1082,11 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
+/// Lock-free snapshots of `State::counted` and `State::resting.len()` so
+/// [`line`] never acquires `STATE` (preventing a 3-way deadlock with
+/// `larp_textures::drain` and `SyncHeaps` / `unwrap_deferred`).
+static COUNTED_NOW: AtomicU64 = AtomicU64::new(0);
+static RESTING_NOW: AtomicUsize = AtomicUsize::new(0);
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
@@ -1041,7 +1099,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
-    let (counted, resting) = state().as_ref().map_or((0, 0), |s| (s.counted, s.resting.len()));
+    let (counted, resting) = (COUNTED_NOW.load(Relaxed), RESTING_NOW.load(Relaxed));
     let t = title();
     // SAFETY: the title's counters, eight bytes each in its image; read
     // without its lock, for the log.
@@ -1093,4 +1151,25 @@ pub(crate) fn line(frames: f64) {
         mb(0),
         BREACHES.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::subtract_pending_from;
+
+    #[test]
+    fn subtract_pending_splits_partial_overlap_and_counts_reused_bytes() {
+        let mut list = vec![(0x10000, 0x30000, 7)];
+        let reused = subtract_pending_from(&mut list, 0x20000, 0x10000);
+        assert_eq!(reused, 0x10000);
+        assert_eq!(list, vec![(0x10000, 0x10000, 7), (0x30000, 0x10000, 7)]);
+
+        let reused_left = subtract_pending_from(&mut list, 0x10000, 0x10000);
+        assert_eq!(reused_left, 0x10000);
+        assert_eq!(list, vec![(0x30000, 0x10000, 7)]);
+
+        let reused_none = subtract_pending_from(&mut list, 0x50000, 0x10000);
+        assert_eq!(reused_none, 0);
+        assert_eq!(list, vec![(0x30000, 0x10000, 7)]);
+    }
 }

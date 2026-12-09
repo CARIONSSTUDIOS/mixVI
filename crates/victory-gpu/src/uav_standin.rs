@@ -32,12 +32,38 @@
 //! on: it is one atomic add per stand-in UAV a stage names, and a run that
 //! shows `uav_standins=0` everywhere says the door is closed for every
 //! program, not just this one. Plain std, so its rules' tests run everywhere.
+//!
+//! # Which door the count is made of, and why it needed one
+//!
+//! [`loses_writes`] does not ask what *kind* of slot stands in, so the count
+//! is two different things at once. A **texture** unordered view that stands
+//! in binds a 1×1 null texture of the view's type ([`crate::descriptor::metal`]'s
+//! `null_view`), whose `usage` includes shader writes: the dispatch's stores
+//! land in it, which is a real hole. A **buffer** unordered view that stands
+//! in has to have been refused by `typed_view`, which [`refusals`] counts
+//! apart.
+//!
+//! So the counts have to be read together, and run `n18-last`
+//! (`~/MIXVI-runs/n18-last/game.log`) says which of the two it is: its
+//! `uav_view_refusals` is `-` in 57 of 58 windows and `no_memory:1` in the
+//! other, where `uav_standins` runs 27,823 to 97,622 in the same 47 windows.
+//! A typed buffer view was therefore refused about never, and the counted
+//! slots are texture unordered views standing in.
+//!
+//! [`doors`] is what remains to be known: the 1×1 a *named* texture's late
+//! copy leaves behind is a store that lands nowhere and that the next frame
+//! may repair, where a `null` one is a record naming no texture at all —
+//! D3D12 reads zeros through it and drops its stores too, on the console as
+//! here. Both land in `uav_standins`, so the number is not by itself a
+//! measurement of lost lighting; the doors are.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::standin_why::{STUCK_NAMES, StandIn};
 
 /// Programs the line keeps at once, past it a new program is dropped into
 /// `dropped` rather than growing the window's line.
@@ -58,6 +84,26 @@ pub(crate) fn loses_writes(
     kind == victory_shader::native::ResourceType::Uav && stands_in && !buffer_by_design
 }
 
+/// Whether the port's dummy in a slot leaves a store nowhere, so leaving the
+/// dispatch out costs nothing: `address` is the slot's own GPU address
+/// (`MetalHeap::address_at`) and `why` the stand-in reason it recorded.
+///
+/// Only a **buffer** view's stand-in is a dummy with nothing behind it. Its
+/// data is at the title's own address, `gpu`, so a zero there says every
+/// byte-addressed store is lost and a formatted one lands in the 64 KiB
+/// stand-in; the dispatch could have written nothing. A **texture** view's
+/// stand-in is a 1×1 texture of the view's own type, and every texture slot
+/// carries `gpu` 0 whether its picture is there or not — the number says
+/// nothing about where its stores go, and leaving its dispatch out throws
+/// away the rest of that dispatch's work for a store the dummy already lost.
+///
+/// Which of the two a slot is shows in `why`: `texture_entry` is the only
+/// place a reason is recorded, so a slot that recorded none and is not by
+/// design is a typed buffer view `typed_view` refused.
+pub(crate) fn stores_land_nowhere(address: u64, why: Option<StandIn>) -> bool {
+    why.is_none() && address == 0
+}
+
 /// Stand-in UAV slots named since the last window line.
 static COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -66,19 +112,78 @@ static COUNT: AtomicU64 = AtomicU64::new(0);
 /// dispatch has its own program cannot grow the window's line.
 static PROGRAMS: Mutex<(Vec<(u64, u64)>, u64)> = Mutex::new((Vec::new(), 0));
 
+/// The doors the window's counted reads took, in [`STUCK_NAMES`]' order: the
+/// reason the slot recorded, or the last one (`other`) for a slot that
+/// recorded none. This is what says which of them a run can repair — see
+/// [`doors`].
+static DOORS: [AtomicU64; STUCK_NAMES.len()] = [const { AtomicU64::new(0) }; STUCK_NAMES.len()];
+
+/// Which of [`STUCK_NAMES`] a counted read's door is.
+fn door(why: Option<StandIn>) -> usize {
+    why.map_or(STUCK_NAMES.len() - 1, |why| why as usize - 1)
+}
+
 /// One stand-in UAV of the program the title names `program` (`u43`–`u50` and
 /// every other program's, so the count is the whole run's and not this
-/// pass's). Always counted: one atomic add on an event that is rare by
-/// construction.
-pub(crate) fn note(program: &str) {
+/// pass's), with the reason the slot recorded for standing in. Always counted:
+/// one atomic add on an event that is rare by construction.
+pub(crate) fn note(program: &str, why: Option<StandIn>) {
     let Ok(program) = u64::from_str_radix(program, 16) else { return };
     COUNT.fetch_add(1, Ordering::Relaxed);
+    DOORS[door(why)].fetch_add(1, Ordering::Relaxed);
     let mut programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
     let room = programs.0.len() < KEPT;
     match programs.0.iter_mut().find(|(p, _)| *p == program) {
         Some((_, n)) => *n += 1,
         None if room => programs.0.push((program, 1)),
         None => programs.1 += 1,
+    }
+}
+
+/// The doors the window's counted reads took, since the last call: what the
+/// frame line prints as `uav_standins_why=not_cached:396000,null:2`.
+///
+/// It is the half of [`take`] that says whether the count is a hole. A
+/// `null` is a record naming no texture at all, which D3D12 reads as zeros
+/// and drops the stores of too, so it is one where this port loses nothing
+/// the console kept. `not_cached`, `refused`, `target_waiting` and
+/// `target_depth` are slots a make the recording schedules repairs. Only
+/// `make_failed` and `wrap_gone` are stores that land nowhere and that
+/// nothing picks up again.
+pub(crate) fn doors() -> Doors {
+    let mut counts = [0u64; STUCK_NAMES.len()];
+    for (count, slot) in counts.iter_mut().zip(DOORS.iter()) {
+        *count = slot.swap(0, Ordering::Relaxed);
+    }
+    Doors(counts)
+}
+
+/// [`doors`] as the frame line prints it.
+pub(crate) struct Doors([u64; STUCK_NAMES.len()]);
+
+impl std::fmt::Debug for Doors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut named = false;
+        for (&why, n) in STUCK_NAMES.iter().zip(self.0) {
+            if n == 0 {
+                continue;
+            }
+            if named {
+                f.write_str(",")?;
+            }
+            named = true;
+            write!(f, "{why}:{n}")?;
+        }
+        if named { Ok(()) } else { f.write_str("-") }
+    }
+}
+
+impl Doors {
+    /// The reads the doors account for, which is what the count beside them
+    /// says: a read counted in one and not the other makes the line lie.
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> u64 {
+        self.0.iter().sum()
     }
 }
 
@@ -175,11 +280,20 @@ impl std::fmt::Debug for Refusals {
 /// last dispatch that did run left, which is the last good data, where
 /// running would write into a dummy and change nothing at all.
 ///
-/// This is the one case where leaving a dispatch out loses nothing: the slot
-/// has no address either (`MetalHeap::address_at` is 0), so no store through
-/// it — formatted or byte-addressed — could have landed. A slot that is a
-/// dummy *with* its address is left to run and counted: its byte-addressed
-/// stores do land, and dropping them would be a new hole in place of the old.
+/// This is the one case where leaving a dispatch out loses nothing: a
+/// **buffer** view's stand-in that has no address either (its own `gpu`, see
+/// [`stores_land_nowhere`]), so no store through it — formatted or
+/// byte-addressed — could have landed. A buffer slot that is a dummy *with*
+/// its address is left to run and counted: its byte-addressed stores do land,
+/// and dropping them would be a new hole in place of the old.
+///
+/// A **texture** slot is left to run and counted too, whatever its `gpu`
+/// says. Every texture slot carries `gpu` 0 — a made one as much as a dummy —
+/// because a texture is reached through its resource id, not an address, so a
+/// zero there is not evidence that a store lands nowhere. Its dummy is a 1×1
+/// texture of the view's own type, which takes the store and loses it; the
+/// dispatch's other stores, to its real buffers and its real textures, land.
+/// Leaving it out would trade one lost store for the whole pass's work.
 ///
 /// Off by default because leaving a dispatch out is not free for every
 /// program: a pass that clears or seeds a buffer would leave the previous
@@ -228,28 +342,86 @@ mod tests {
         assert!(!loses_writes(ResourceType::Cbv, true, false));
     }
 
+    /// Leaving a dispatch out is only free where the dummy is a buffer view
+    /// with no address behind it. Every texture slot carries `gpu` 0 — the
+    /// makes in `descriptor::metal`'s `texture_entry` all build
+    /// `Entry { gpu: 0, .. }` — so a zero there said nothing, and the switch
+    /// used to leave out every dispatch that named a stand-in *texture*,
+    /// throwing away the rest of that dispatch's work.
+    #[test]
+    fn only_a_buffer_view_with_no_address_leaves_a_store_nowhere() {
+        // A buffer view with its address: byte-addressed stores land.
+        assert!(!stores_land_nowhere(0x7f00_0000, None));
+        // A typed buffer view `typed_view` refused: nothing lands.
+        assert!(stores_land_nowhere(0, None));
+        // A texture slot: `gpu` is 0 with its picture and without it, and its
+        // dummy is a 1x1 texture of the view's own type, not an address.
+        for why in [
+            StandIn::NotCached,
+            StandIn::Refused,
+            StandIn::TargetWaiting,
+            StandIn::TargetDepth,
+            StandIn::MakeFailed,
+            StandIn::MakeNull,
+            StandIn::WrapGone,
+        ] {
+            assert!(!stores_land_nowhere(0, Some(why)), "{why:?} is a texture door");
+        }
+    }
+
     /// The tally is the process's, so everything that touches it is one test:
     /// two would race on the same statics.
     #[test]
     fn the_window_line_counts_the_programs_largest_first() {
         let _ = take();
+        let _ = doors();
         assert_eq!(format!("{:?}", take().1), "-", "a window that named none");
-        note("not a hash");
+        note("not a hash", None);
         assert_eq!(take().0, 0, "a program the title names in no base sixteen");
-        note("00000000000000aa");
-        note("39f0e9aeb156a61c");
-        note("39f0e9aeb156a61c");
+        note("00000000000000aa", None);
+        note("39f0e9aeb156a61c", None);
+        note("39f0e9aeb156a61c", None);
         let (count, line) = take();
         assert_eq!(count, 3);
         assert_eq!(format!("{line:?}"), "39f0e9aeb156a61c:2,00000000000000aa:1");
         assert_eq!(take().0, 0, "taken, so the next window starts empty");
         for i in 0..(KEPT as u64 + 4) {
-            note(&format!("{i:016x}"));
+            note(&format!("{i:016x}"), None);
         }
         let (count, line) = take();
         assert_eq!(count, KEPT as u64 + 4, "every one is counted");
         assert_eq!(line.0.len(), KEPT, "the line keeps {KEPT}");
         assert_eq!(line.1, 4, "and says how many programs it had no room for");
+        let _ = doors();
+
+        // The doors are the same tally's, so they are asserted here too: each
+        // counted read lands under the reason its slot recorded, and a slot
+        // that recorded none lands under the last name (`other`), so the sum of
+        // the doors is always the count.
+        assert_eq!(format!("{:?}", doors()), "-", "a window that counted none");
+        note("39f0e9aeb156a61c", Some(StandIn::NotCached));
+        note("39f0e9aeb156a61c", Some(StandIn::MakeNull));
+        note("39f0e9aeb156a61c", None);
+        assert_eq!(format!("{:?}", doors()), "not_cached:1,null:1,other:1");
+        assert_eq!(doors().total(), 0, "taken");
+        note("39f0e9aeb156a61c", Some(StandIn::MakeFailed));
+        note("39f0e9aeb156a61c", Some(StandIn::WrapGone));
+        assert_eq!(
+            format!("{:?}", doors()),
+            "make_failed:1,wrap_gone:1",
+            "the names `stuck_why` already uses, in its order"
+        );
+        // The two halves of the window's line describe the same reads: a read
+        // the count counts and the doors do not makes the line lie about which
+        // door it took. Both start empty here, so both must end at three.
+        let _ = take();
+        for why in [None, Some(StandIn::NotCached), Some(StandIn::MakeNull)] {
+            note("39f0e9aeb156a61c", why);
+        }
+        let (count, _) = take();
+        assert_eq!(count, 3);
+        assert_eq!(doors().total(), count, "the doors add up to the count");
+        assert_eq!(format!("{:?}", doors()), "-", "taken, so the next window starts empty");
     }
 
     /// The refusal counts are the process's too, so they are one test as well.

@@ -1773,7 +1773,7 @@ impl Recording {
                         twin.stands_in(index),
                         twin.buffer_by_design(index),
                     ) {
-                        crate::uav_standin::note(&named.hash);
+                        crate::uav_standin::note(&named.hash, twin.stand_in_reason(index));
                         self.uav_dummy = Some((index, twin));
                     }
                     // mac: one read of this stage of this draw, for a program
@@ -2031,18 +2031,23 @@ impl Recording {
     /// mac (`VICTORY_UAV_STANDIN_FIX`): whether the dispatch this stage just
     /// recorded must be left out because an unordered slot it names still
     /// holds the port's stand-in after the makes this recording scheduled
-    /// (`crate::uav_standin`). Only where the slot has no address either: then
-    /// no store through it, formatted or byte-addressed, could have landed, so
-    /// leaving the dispatch out loses nothing and whatever reads those buffers
-    /// reads the last dispatch that ran. A stand-in *with* its address still
-    /// runs (its byte-addressed stores do land) and is counted. Says so, a
-    /// bounded number of times a run.
+    /// (`crate::uav_standin`). Only where the slot is a **buffer** view with no
+    /// address either: then no store through it, formatted or byte-addressed,
+    /// could have landed, so leaving the dispatch out loses nothing and
+    /// whatever reads those buffers reads the last dispatch that ran. A buffer
+    /// stand-in *with* its address still runs (its byte-addressed stores do
+    /// land), and so does a **texture** stand-in: every texture slot carries
+    /// `gpu` 0 whether its picture is there or not, so a zero there says
+    /// nothing about where its stores go, and leaving that dispatch out would
+    /// throw away the rest of its work for a store the 1×1 dummy lost already
+    /// (`crate::uav_standin::stores_land_nowhere`). Both are counted. Says so,
+    /// a bounded number of times a run.
     fn writes_into_a_dummy(&mut self, p: &crate::pipeline::metal::MetalPipeline) -> bool {
         let Some((index, twin)) = self.uav_dummy.take() else { return false };
         if !crate::uav_standin::fix()
             || !twin.stands_in(index)
             || twin.buffer_by_design(index)
-            || twin.address_at(index) != 0
+            || !crate::uav_standin::stores_land_nowhere(twin.address_at(index), twin.stand_in_reason(index))
         {
             return false;
         }

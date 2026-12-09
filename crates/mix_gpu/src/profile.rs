@@ -257,12 +257,12 @@ pub(crate) fn place(id: u32) -> usize {
 /// while. Two loads when the sampler is off; no lock, no system call.
 #[inline]
 pub(crate) fn excepted() {
-    use std::sync::atomic::Ordering::Relaxed;
-    if !ON.load(Relaxed) {
-        return;
-    }
     #[cfg(windows)]
     {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !ON.load(Relaxed) {
+            return;
+        }
         // SAFETY: a plain query (it reads the thread's own block).
         let at = place(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
         mark(at, ROUND.load(Relaxed) + 1, QUIET_ROUNDS.load(Relaxed));

@@ -7,13 +7,15 @@ on:
   push:
     branches: [main]
     paths: ["tools/fleet/**", ".github/workflows/fleet-*.yml", "docs/fleet*.md"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Self-hosted: hosted minutes are exhausted (see docs/ci.md).
+    runs-on: [self-hosted, macOS, ARM64, mixvi]
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5

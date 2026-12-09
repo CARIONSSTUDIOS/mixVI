@@ -1,0 +1,37 @@
+# The Windows/WARP job, kept runnable by hand. Hosted Windows minutes are
+# billed and the account's included allowance is exhausted, so this no
+# longer runs on every push; the macOS checks in CI cover pushes and PRs.
+# See docs/ci.md.
+name: CI (Windows)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      # The version and components pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy, diagnostics build
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      # Includes xtask's repository_passes_policy, the asset-policy check.
+      # mix_gpu tests share a single global D3D12 WARP Host device and
+      # shadow/descriptor registries, so run them serially to avoid cross-test
+      # races and WARP DXGI_ERROR_DEVICE_REMOVED.
+      - name: Tests
+        shell: bash
+        run: |
+          cargo test --workspace --exclude mix_gpu --locked
+          cargo test -p mix_gpu --locked -- --test-threads=1

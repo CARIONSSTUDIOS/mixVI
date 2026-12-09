@@ -5,6 +5,7 @@
 
 mod census;
 mod inspect;
+#[cfg(windows)]
 mod larp_mips;
 #[cfg(windows)]
 mod larp_mips_hooks;

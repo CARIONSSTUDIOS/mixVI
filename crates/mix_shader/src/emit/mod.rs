@@ -1948,6 +1948,7 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
@@ -1963,6 +1964,7 @@ mod tests {
         }
     }
     use super::container::SigElement;
+    #[cfg(windows)]
     use super::shader::Shader;
     use super::*;
 
@@ -2850,10 +2852,10 @@ mod tests {
             TRIANGLE | EDGE_FLAGS,
             TRIANGLE | EDGE_FLAGS | CULL,
         ] {
-            let ms = triangle_mesh(prim).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
+            let _ms = triangle_mesh(prim).unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
             #[cfg(windows)]
             if let Some(v) = validator.as_mut() {
-                v.validate(&mut ms.dxil.clone())
+                v.validate(&mut _ms.dxil.clone())
                     .unwrap_or_else(|e| panic!("{prim:#x}: {e}"));
             }
         }
@@ -4407,7 +4409,7 @@ mod tests {
             // (The pixel shader also has inputs without a register.)
             els.iter().filter(|e| e.kind != 3 && e.row.is_some()).map(|e| (e.name.clone(), e.kind, e.row, e.cols)).collect()
         };
-        let (hard_ms, hard_ps) = linked(false);
+        let (hard_ms, _hard_ps) = linked(false);
         let (soft_ms, soft_ps) = linked(true);
         // Levels 7 and 8: the three distances the program writes as the
         // constant 1.0 never clip, and only the first is declared.
@@ -4492,7 +4494,7 @@ mod tests {
                     )
                     .unwrap_or_else(|e| panic!("{label}: draw: {e}"))
                 };
-                let hard = picture(&hard_ms, &hard_ps);
+                let hard = picture(&hard_ms, &_hard_ps);
                 let soft = picture(&soft_ms, &soft_ps);
                 assert_eq!(picture(&trim_ms, &trim_ps), hard, "{label}: one distance declared");
                 let drawn = |t: &[[f32; 4]]| -> Vec<bool> { t.iter().map(|p| *p == [1.0, 0.5, 0.5, 1.0]).collect() };

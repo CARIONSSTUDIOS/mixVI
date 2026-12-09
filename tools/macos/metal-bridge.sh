@@ -24,7 +24,10 @@ so_tmp="$so.tmp.$$"
 dll_tmpdir=$(mktemp -d); dll_tmp="$dll_tmpdir/victory_metal.dll"
 trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 
+build_commit=$(git rev-parse --short HEAD 2>/dev/null || echo "")
+build_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+    -DMIXVI_BUILD_COMMIT="\"$build_commit\"" -DMIXVI_BUILD_BRANCH="\"$build_branch\"" \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/victory_metal.so -o "$so_tmp" \
     -x objective-c - -framework Metal -weak_framework MetalFX -framework QuartzCore -framework AppKit -framework Foundation <<'OBJC'
 // The unix side of VIctory's Metal backend. Wine calls these entries from
@@ -1718,7 +1721,22 @@ static NTSTATUS make_layer(void *p)
                 NSView *view = (__bridge NSView *)metal_view;
                 NSWindow *window = view.window;
                 if (window) {
-                    window.title = @"mixVI";
+                    const char *env_commit = getenv("VICTORY_GIT_COMMIT");
+                    const char *env_branch = getenv("VICTORY_GIT_BRANCH");
+                    const char *commit = (env_commit && env_commit[0]) ? env_commit : MIXVI_BUILD_COMMIT;
+                    const char *branch = (env_branch && env_branch[0]) ? env_branch : MIXVI_BUILD_BRANCH;
+                    const char *env_con = getenv("VICTORY_CONSOLE");
+                    const char *con = "Series S";
+                    if (env_con && strcasecmp(env_con, "series-x") == 0) con = "Series X";
+                    else if (env_con && strcasecmp(env_con, "series-s") == 0) con = "Series S";
+                    else if (env_con && env_con[0]) con = env_con;
+                    if (commit && commit[0] && branch && branch[0]) {
+                        window.title = [NSString stringWithFormat:@"mixVI — %s (%s) · %s", commit, branch, con];
+                    } else if (commit && commit[0]) {
+                        window.title = [NSString stringWithFormat:@"mixVI — %s · %s", commit, con];
+                    } else {
+                        window.title = [NSString stringWithFormat:@"mixVI · %s", con];
+                    }
                     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
                     for (NSString *event in @[NSWindowDidEnterFullScreenNotification, NSWindowDidExitFullScreenNotification]) {
                         [center addObserverForName:event object:window queue:nil usingBlock:^(NSNotification *note) {

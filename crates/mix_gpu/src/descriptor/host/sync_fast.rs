@@ -1452,6 +1452,26 @@ mod tests {
         pub(super) static LAST_PASS: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
     }
 
+    /// Has the quicker heap sync's views part on for as long as it lives,
+    /// whatever the host sets by default: tests of that path must not read
+    /// the default, which is on only under Wine
+    /// (`crate::mac_switches::quick_sync` takes it from `under_wine`), as
+    /// `crate::ab`'s toggle does for a run.
+    struct QuickViews;
+
+    impl QuickViews {
+        fn on() -> Self {
+            crate::ab::force(Some(crate::ab::parse("MIX_QUICK_SYNC=1:10").unwrap()), true);
+            Self
+        }
+    }
+
+    impl Drop for QuickViews {
+        fn drop(&mut self) {
+            crate::ab::force(None, false);
+        }
+    }
+
     pub(super) fn hook(stage: Stage) {
         HOOK.with(|h| {
             if let Some(f) = h.borrow_mut().as_mut() {
@@ -1689,6 +1709,8 @@ mod tests {
         let Some(host_dev) = host() else {
             return;
         };
+        // The quicker sync, on this host's default or not.
+        let _quick = QuickViews::on();
         crate::descriptor::slots::spin_in_tests();
         let pool = Pool::new(4);
         const SLOTS: u32 = 4096;
@@ -1895,6 +1917,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         let Some(host_dev) = host() else {
             return;
         };
+        // The quicker sync, on this host's default or not.
+        let _quick = QuickViews::on();
         crate::descriptor::slots::spin_in_tests();
         let pool = Pool::new(4);
         const SLOTS: u32 = 256;
@@ -2068,6 +2092,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         let Some(host_dev) = host() else {
             return;
         };
+        // The quicker sync, on this host's default or not.
+        let _quick = QuickViews::on();
         crate::descriptor::slots::spin_in_tests();
         let pool = Pool::new(4);
         const SLOTS: u32 = 8192;

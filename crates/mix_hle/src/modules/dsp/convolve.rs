@@ -78,10 +78,14 @@ pub(super) struct Convolver {
     /// The response's windows: `parts` blocks of 1024 bins, split re/im.
     h_re: Vec<f32>,
     h_im: Vec<f32>,
+    /// Whether partition `k` of the impulse response has any non-zero bin.
+    h_active: Vec<bool>,
     parts: usize,
     /// The last `parts` input spectra, a ring; `head` is the newest.
     x_re: Vec<f32>,
     x_im: Vec<f32>,
+    /// Whether ring slot `s` holds a non-silent input spectrum.
+    x_active: Vec<bool>,
     head: usize,
     /// Input blocks in a row that were silent: once the ring holds only
     /// silence, the output is silence without any arithmetic.
@@ -105,21 +109,29 @@ impl Convolver {
         let parts = blocks.max(1);
         let mut h_re = vec![0f32; parts * B];
         let mut h_im = vec![0f32; parts * B];
+        let mut h_active = vec![false; parts];
         for k in 0..blocks {
             let block = &ir[k * N..(k + 1) * N];
+            let mut any = false;
             for bin in 0..B {
                 let (r, i) = (block[2 * bin], block[2 * bin + 1]);
                 // a non-finite value is not response data; leave it out
-                h_re[k * B + bin] = if r.is_finite() { r } else { 0.0 };
-                h_im[k * B + bin] = if i.is_finite() { i } else { 0.0 };
+                let r = if r.is_finite() { r } else { 0.0 };
+                let i = if i.is_finite() { i } else { 0.0 };
+                h_re[k * B + bin] = r;
+                h_im[k * B + bin] = i;
+                any |= r != 0.0 || i != 0.0;
             }
+            h_active[k] = any;
         }
         Some(Self {
             h_re,
             h_im,
+            h_active,
             parts,
             x_re: vec![0f32; parts * B],
             x_im: vec![0f32; parts * B],
+            x_active: vec![false; parts],
             head: 0,
             quiet: usize::MAX,
         })
@@ -132,8 +144,11 @@ impl Convolver {
         self.head = (self.head + 1) % self.parts;
         let slot = self.head * B;
         if silent {
-            self.x_re[slot..slot + B].fill(0.0);
-            self.x_im[slot..slot + B].fill(0.0);
+            if self.x_active[self.head] {
+                self.x_re[slot..slot + B].fill(0.0);
+                self.x_im[slot..slot + B].fill(0.0);
+                self.x_active[self.head] = false;
+            }
             if self.quiet >= self.parts {
                 output.fill(0.0);
                 return;
@@ -147,19 +162,38 @@ impl Convolver {
             fft().run(&mut re, &mut im, false);
             self.x_re[slot..slot + B].copy_from_slice(&re[..B]);
             self.x_im[slot..slot + B].copy_from_slice(&im[..B]);
+            self.x_active[self.head] = true;
         }
-        // sum over k of X[t-k] * H[k]
+        if gain == 0.0 || !gain.is_finite() {
+            output.fill(0.0);
+            return;
+        }
+        // sum over k of X[t-k] * H[k], skipping silent input slots and zero IR partitions
         let mut yr = [0f32; N];
         let mut yi = [0f32; N];
+        let mut any_term = false;
         for k in 0..self.parts {
-            let x = ((self.head + self.parts - k) % self.parts) * B;
+            if !self.h_active[k] {
+                continue;
+            }
+            let x_slot = (self.head + self.parts - k) % self.parts;
+            if !self.x_active[x_slot] {
+                continue;
+            }
+            any_term = true;
+            let x = x_slot * B;
             let h = k * B;
             let (xr, xi) = (&self.x_re[x..x + B], &self.x_im[x..x + B]);
             let (hr, hi) = (&self.h_re[h..h + B], &self.h_im[h..h + B]);
+            let (yr_lo, yi_lo) = (&mut yr[..B], &mut yi[..B]);
             for bin in 0..B {
-                yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
-                yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
+                yr_lo[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
+                yi_lo[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
             }
+        }
+        if !any_term {
+            output.fill(0.0);
+            return;
         }
         // the spectrum of a real signal: the upper half mirrors the lower (Nyquist bin stays 0)
         for bin in 1..B {

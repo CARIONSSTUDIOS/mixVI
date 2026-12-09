@@ -779,6 +779,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("mix XMA decoder".into())
                 .spawn(|| {
+                    mix_core::thread_qos::mark(mix_core::thread_qos::Role::Frame);
                     loop {
                         if xma().pump() {
                             // A 256-byte output block lasts 2.7 ms at 48 kHz

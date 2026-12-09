@@ -376,7 +376,7 @@ pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
     let mut staging = Vec::new();
     let mut retired = Vec::new();
     let mut requeued: Vec<Arc<MetalTexture>> = Vec::new();
-    with(|s| {
+    let report_snap = with(|s| {
         // The last completed change of each handle, in completion order.
         let mut latest: Vec<(u64, u32)> = Vec::new();
         for (handle, first) in std::mem::take(&mut s.ready) {
@@ -535,8 +535,11 @@ pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
             }
         }
         s.ready = rest;
-        report(s);
+        snapshot_report(s)
     });
+    if let Some(snap) = report_snap {
+        emit_report(snap);
+    }
     for t in requeued {
         crate::descriptor::metal::requeue_texture(&t);
     }
@@ -546,40 +549,59 @@ pub(crate) fn drain(stream: &mut super::Stream) -> Vec<Staging> {
     staging
 }
 
-/// A line every 5 s while the port runs.
-fn report(s: &State) {
+struct ReportSnapshot {
+    frames: f64,
+    handles: usize,
+    loaded: usize,
+    waiting: usize,
+    read_buffers: usize,
+    coarse_handles: usize,
+    staging_mib: usize,
+}
+
+/// Takes a snapshot every 5 s while holding `STATE`; [`emit_report`] logs and
+/// runs `larp_pager::line` / `sweep` after `STATE` is released.
+fn snapshot_report(s: &State) -> Option<ReportSnapshot> {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     if last.is_some_and(|t| t.elapsed().as_secs() < 5) {
-        return;
+        return None;
     }
     let frames = last.map_or(150.0, |t| (t.elapsed().as_secs_f64() * 30.0).max(1.0));
     *last = Some(std::time::Instant::now());
-    // The allocator of streamed memory's line beside it (larp's pager):
-    // hand-outs, refusals for the budget or the arena, the title's counter.
-    crate::larp_pager::line(frames);
-    crate::larp_pager::sweep();
     let staging_mib: usize = s.handles.values().filter_map(|h| h.staging.as_ref().map(Vec::len)).sum::<usize>() >> 20;
-    // Handles whose texture holds none of title level 0: the sets a hair card
-    // is drawn from. A coarse ask that lands on one of these stays coarse until
-    // the title asks for a finer set, so this says whether the state is
-    // permanent or a moment (0 when the texture is fine).
     let coarse_handles = s
         .handles
         .values()
         .filter(|h| h.shown.as_ref().is_some_and(|t| t.first_mip() != 0 || t.loaded_from() != 0))
         .count();
+    Some(ReportSnapshot {
+        frames,
+        handles: s.handles.len(),
+        loaded: s.loaded.len(),
+        waiting: s.ready.len(),
+        read_buffers: s.mips.open_buffers(),
+        coarse_handles,
+        staging_mib,
+    })
+}
+
+fn emit_report(snap: ReportSnapshot) {
+    // Runs outside `larp_textures::STATE` so `larp_pager::line` and `sweep`
+    // can never form a lock cycle with `larp_pager::STATE` / `BUILDING`.
+    crate::larp_pager::line(snap.frames);
+    crate::larp_pager::sweep();
     tracing::info!(
-        handles = s.handles.len(),
-        loaded = s.loaded.len(),
-        waiting = s.ready.len(),
-        read_buffers = s.mips.open_buffers(),
+        handles = snap.handles,
+        loaded = snap.loaded,
+        waiting = snap.waiting,
+        read_buffers = snap.read_buffers,
         reads_opened = crate::larp_mips::take_reads_opened(),
         reads_unrouted = UNROUTED.swap(0, Ordering::Relaxed),
         asks_fine = ASKS_FINE.swap(0, Ordering::Relaxed),
         asks_coarse = ASKS_COARSE.swap(0, Ordering::Relaxed),
         asks_none = ASKS_NONE.swap(0, Ordering::Relaxed),
-        coarse_handles,
+        coarse_handles = snap.coarse_handles,
         hair_fix = u8::from(crate::larp_mips::fix()),
         textures_made = MADE.load(Ordering::Relaxed),
         remakes = REMAKES.load(Ordering::Relaxed),
@@ -590,7 +612,7 @@ fn report(s: &State) {
         slots_lingered = LINGERED.swap(0, Ordering::Relaxed),
         texture_mib = super::texture::EXTERNAL_BYTES.load(Ordering::Relaxed) >> 20,
         chain_cap_kib = chain_cap().map_or(-1, |bytes| (bytes >> 10) as i64),
-        staging_mib,
+        staging_mib = snap.staging_mib,
         views_shown = VIEWS_SHOWN.swap(0, Ordering::Relaxed),
         views_coarse = VIEWS_COARSE.swap(0, Ordering::Relaxed),
         views_not_yet = VIEWS_NONE.swap(0, Ordering::Relaxed),

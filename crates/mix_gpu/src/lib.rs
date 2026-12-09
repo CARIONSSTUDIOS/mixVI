@@ -375,10 +375,6 @@ mod stale_packed;
 // line's `uav_standins`); plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod uav_standin;
-// mac: whether a character's strand hair was drawn, and whether the strand
-// buffers it draws from held its data (`MIX_HAIR_PROBE`); plain std, so its
-// tests run everywhere.
-mod hair_probe;
 // mac: the conservative rasterization the title's rasterizer state asks for and
 // Metal has not - the field, the line naming each pipeline that asks, and the
 // switch that draws those triangles as their edges too

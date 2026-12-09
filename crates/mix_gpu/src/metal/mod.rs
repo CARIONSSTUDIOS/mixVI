@@ -1325,13 +1325,6 @@ impl Metal {
                     "metal kept stale by program"
                 );
             }
-            // mac: whether the character's strand hair was drawn this window and
-            // what its strand buffers held (`MIX_HAIR_PROBE`): one run then
-            // says whether buzzed hair is a draw that did not happen, strand
-            // bytes that were not there, or neither.
-            if crate::hair_probe::on() {
-                crate::hair_probe::report(frame);
-            }
             // mac: the lock words of the emulated 64-bit image atomics as the
             // Metal path's own buffer holds them, and the passes `MIX_VISHAIR_FIX`
             // ran in an encoder of their own (`MIX_VISHAIR_PROBE`).

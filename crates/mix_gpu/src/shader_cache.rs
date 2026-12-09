@@ -1059,21 +1059,6 @@ pub(crate) fn host_shader_with(
     if options.face_barriers {
         note_face_barriers(&blake3::hash(container).to_hex()[..16]);
     }
-    // mac (`MIX_HAIR_NO_CULL`): the strand hair's pixel program without
-    // the kills its own mask narrowing makes, so a run says whether they are
-    // what leaves its visibility buffer almost empty.
-    options.strand_no_kill = crate::hair_probe::no_cull_for(
-        &blake3::hash(container).to_hex()[..16],
-        crate::hair_probe::no_cull(),
-    );
-    // mac (`MIX_HAIR_WIDTH_SCALE=<k>`): the strand hair's vertex program
-    // with its ribbon width scaled by `k`, after the program's own clamp, so a
-    // run says whether the width the port feeds the ribbons is what leaves
-    // them sub-pixel.
-    options.strand_width_scale = crate::hair_probe::width_scale_for(
-        &blake3::hash(container).to_hex()[..16],
-        crate::hair_probe::width_scale(),
-    );
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
     // The whole-wave switch's LDS part, if a list leaves this program out.

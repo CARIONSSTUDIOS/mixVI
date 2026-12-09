@@ -828,6 +828,12 @@ final class LauncherModel: ObservableObject {
     @Published var skipBink = Stored.flag("skipBink", false) { didSet { save() } }
     /// Tuned command-buffer batching & 4 ms shader wait budget (opt-in).
     @Published var smoothPacing = Stored.flag("smoothPacing", false) { didSet { save() } }
+    /// Metal 2x optical-flow frame generation on world plane (UI stays crisp; MIX_METAL_FRAMEGEN=1).
+    @Published var frameGen = Stored.flag("frameGen", false) { didSet { save() } }
+    /// Narrow KEEP_STALE to same-memory views to eliminate TAA ghosting trails (MIX_GHOST_FIX=1).
+    @Published var ghostFix = Stored.flag("ghostFix", true) { didSet { save() } }
+    /// Lower CPU/GPU wakeups and P-core boost on battery (MIX_THREAD_QOS=0, fewer sync threads & CBs).
+    @Published var batterySaver = Stored.flag("batterySaver", false) { didSet { save() } }
     /// Zero-cost stall/deadlock detector (logs thread & lock only if frames stop for >2 s).
     @Published var stallDiagnostics = Stored.flag("stallDiagnostics", true) { didSet { save() } }
 
@@ -1054,6 +1060,9 @@ final class LauncherModel: ObservableObject {
         d.set(discordRPC, forKey: "discordRPC")
         d.set(skipBink, forKey: "skipBink")
         d.set(smoothPacing, forKey: "smoothPacing")
+        d.set(frameGen, forKey: "frameGen")
+        d.set(ghostFix, forKey: "ghostFix")
+        d.set(batterySaver, forKey: "batterySaver")
         d.set(stallDiagnostics, forKey: "stallDiagnostics")
         d.set(useSplash, forKey: "useSplash")
         d.set(rayTracing, forKey: "rayTracing")
@@ -1274,9 +1283,18 @@ final class LauncherModel: ObservableObject {
         if !discordRPC { env["MIX_DISCORD_RPC"] = "0" }
         if skipBink { env["MIX_SKIP_BINK"] = "1" }
         if smoothPacing {
-            env["MIX_METAL_EARLY_COMMIT_SEGS"] = "12"
-            env["MIX_METAL_EARLY_COMMIT_US"] = "2000"
+            env["MIX_METAL_EARLY_COMMIT_SEGS"] = "16"
+            env["MIX_METAL_EARLY_COMMIT_US"] = "3000"
             env["MIX_GRAPHICS_BUDGET_MS"] = "4"
+        }
+        if frameGen { env["MIX_METAL_FRAMEGEN"] = "1" }
+        env["MIX_GHOST_FIX"] = ghostFix ? "1" : "0"
+        if batterySaver {
+            env["MIX_THREAD_QOS"] = "0"
+            env["MIX_HEAP_SYNC_THREADS"] = "2"
+            env["MIX_METAL_EARLY_COMMIT_SEGS"] = "24"
+            env["MIX_METAL_EARLY_COMMIT_US"] = "5000"
+            env["MIX_METAL_NO_APP_NAP"] = "0"
         }
         if stallDiagnostics { env["MIX_METAL_STALL_DIAGNOSTICS"] = "1" }
         if !rayTracing {

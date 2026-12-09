@@ -649,6 +649,9 @@ struct ContentView: View {
             Toggle("Discord Rich Presence", isOn: $model.discordRPC)
             Toggle("Skip intro movies (Bink)", isOn: $model.skipBink)
             Toggle("Smooth frame pacing (cuts driving stutter on M4)", isOn: $model.smoothPacing)
+            Toggle("Metal 2x Frame Generation (30+ FPS feel, crisp UI)", isOn: $model.frameGen)
+            Toggle("TAA Ghosting Fix (MIX_GHOST_FIX=1)", isOn: $model.ghostFix)
+            Toggle("Battery Saver / Eco mode (fewer wakeups & P-core boost)", isOn: $model.batterySaver)
             Toggle("Stall / freeze diagnostics (0% overhead)", isOn: $model.stallDiagnostics)
             Toggle("Rebuild the shader cache on this launch (slow)", isOn: $model.rebuildCache)
             DisclosureGroup("Extra switches") {

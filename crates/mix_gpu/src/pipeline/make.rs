@@ -489,8 +489,25 @@ fn wait(p: &Pending, frame: u64) {
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
-    WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let waited = started.elapsed().as_micros() as u64;
+    let frame_total = WAITED_US.fetch_add(waited, Ordering::Relaxed) + waited;
+    WAITED_ALL.fetch_add(waited, Ordering::Relaxed);
+    WAITED_FRAME_MOST.fetch_max(frame_total, Ordering::Relaxed);
 }
+
+/// The wait for pipelines since the last call: microseconds of it over all
+/// frames, and the most one frame of it took (for the frame line).
+pub(crate) fn wait_times() -> (u64, u64) {
+    (
+        WAITED_ALL.swap(0, Ordering::Relaxed),
+        WAITED_FRAME_MOST.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// The wait for pipelines since the last [`wait_times`]: over all frames, and
+/// in the frame that took most of it.
+static WAITED_ALL: AtomicU64 = AtomicU64::new(0);
+static WAITED_FRAME_MOST: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the long budget is spent only on a pipeline a worker is making
 /// (`MIX_PIPELINE_WAIT_TAKEN=1`, off by default: the frame waits as it

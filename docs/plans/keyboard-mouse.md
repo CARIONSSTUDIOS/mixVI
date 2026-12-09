@@ -109,7 +109,7 @@ On foot:
 | Shift | A | sprint |
 | Space | X | jump, climb |
 | R | B | reload, melee |
-| F | Y | enter or leave a vehicle (also flips the layer) |
+| F | Y | enter or leave a vehicle (no longer flips the layer: see Switching) |
 | E | d-pad right | interact (context prompts) |
 | Q | right shoulder | cover |
 | Tab (held) | left shoulder | weapon wheel |
@@ -137,15 +137,19 @@ Driving (only these rows change; the rest stay as on foot):
 
 Switching:
 
-- `F` sends Y and flips the layer when it is released. The research's warning is
-  that this alone drifts out of step (a locked door, being pulled out of a car,
-  a cutscene), so:
 - `` ` `` (the key under Esc) flips the layer without sending anything, to resync.
+- `F` no longer flips (changed 2026-12-09, after the hand test): it sends Y and
+  nothing else. A release flip on `F` drifted out of step exactly as the
+  research warned — `F` at a house door flipped the layer to `Driving`, so `W`
+  became the trigger and walking stopped, and a wrong layer in a car made the
+  left mouse button accelerate. Doors are far more common than cars.
+  `[input] enter_or_leave = 'F'` brings the release flip back.
 - The layer shows in the window title (`On foot` or `Driving`) and in one log
   line per flip, so a wrong layer is visible at once.
 - Later, if one interactive run shows the title sets trigger rumble only in a
   car (`game-controls.md` §3), the layer can follow that signal by itself. Not
-  in this plan.
+  in this plan; `MIX_INPUT_SIGNAL_PROBE=1` logs what the run needs to show
+  it (the title's rumble levels and the movie store's requests).
 
 Why not send both the stick and the trigger on `W`: on foot the right trigger
 fires, so walking forward would shoot; in a car the stick up leans a bike and
@@ -258,7 +262,8 @@ Host tests, `cargo test --workspace` on the Mac, no game and no Wine:
 - the fold: right mouse button reaches the left trigger, left the right trigger,
   Shift reaches A, two keys reach one pad input;
 - the layers: on foot W is stick up and no trigger; driving W is the right
-  trigger and no stick; F flips on release, `` ` `` flips without a pad input,
+  trigger and no stick; `` ` `` flips without a pad input and `F` flips nothing
+  unless `[input] enter_or_leave` names it,
   rows the driving layer does not name fall through to on foot;
 - the dead zone lift: 1 px of motion gives at least 0.15, 0 px gives 0;
 - motion to stick: 30 px in one poll at 1.0 is 0.5; both axes give length 1 after

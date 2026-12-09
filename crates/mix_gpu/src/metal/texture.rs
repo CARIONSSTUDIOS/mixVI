@@ -26,6 +26,7 @@ use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, P
 
 use super::format::{self, mtl};
 use super::{Handle, Object, Stream, TextureArgs, ViewArgs};
+use crate::copy_index::CopyIndex;
 use crate::object::This;
 use crate::resource::ResourceDesc;
 
@@ -144,6 +145,10 @@ pub(crate) struct MetalTexture {
     pub(crate) target: bool,
     /// Set if an aliased resource later uses this texture as a GPU target/UAV.
     gpu_written: AtomicBool,
+    /// The subresources of it the card wrote (`crate::card_mips`), when it
+    /// wrote some and not all: with `MIX_CARD_MIPS_TRACK`, the others are
+    /// uploaded from title memory as any title texture's are.
+    card: Mutex<crate::card_mips::Writes>,
     /// Its `MTLTextureUsage`: render targets and shader writes need theirs.
     pub(crate) usage: u64,
     pub(crate) memory: usize,
@@ -359,8 +364,11 @@ fn tex_key(memory: usize, desc: &ResourceDesc, normalize_target: bool) -> Option
 /// one memory in block formats Metal makes no views between.
 static TEXTURES: RwLock<Option<HashMap<TexKey, Arc<MetalTexture>>>> = RwLock::new(None);
 /// Secondary index from base memory address to `TEXTURES` keys for O(1) eviction
-/// (tracks both sampled copies and GPU targets).
-static BY_MEMORY: Mutex<Option<HashMap<usize, Vec<TexKey>>>> = Mutex::new(None);
+/// (tracks both sampled copies and GPU targets): [`crate::copy_index`], which
+/// also bounds how far back from a range a copy reaching into it can begin, so
+/// [`drop_copies_overlapping`] visits the addresses a barrier can overlap and
+/// not every copy the cache holds.
+static BY_MEMORY: Mutex<Option<CopyIndex<TexKey>>> = Mutex::new(None);
 /// Live GPU target console-memory intervals `(start, end, key)` for O(targets)
 /// placed-resource overlap detection (`makeAliasable`), always updated while
 /// holding `TEXTURES.write()`.
@@ -385,13 +393,16 @@ fn unlink_texture_addresses(removed: &[(usize, TexKey)]) {
     let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     let Some(index) = by.as_mut() else { return };
     for (address, key) in removed {
-        if let Some(entries) = index.get_mut(address) {
-            entries.retain(|entry| entry != key);
-            if entries.is_empty() {
-                index.remove(address);
-            }
-        }
+        index.take_at(*address, |entry| entry == key);
     }
+}
+
+/// Whether [`BY_MEMORY`] files a key where a copy could reach
+/// `start .. start + size` — the question [`drop_copies_overlapping`] asks
+/// before it takes the texture map's write lock.
+fn has_copies_near(start: usize, size: usize) -> bool {
+    let by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    by.as_ref().is_some_and(|index| index.any_near(start, size))
 }
 
 /// Whether overlapping placed render targets alias via `makeAliasable` in
@@ -494,6 +505,20 @@ pub(crate) fn changed_hands(memory: usize, size: usize) {
 /// that named a dropped copy are stripped and it is retired, as [`forget_at`]
 /// leaves them, so no draw reads a resource id on its way out.
 fn drop_copies_overlapping(start: usize, size: usize) {
+    // A frame's aliasing barriers are counted in the thousands, and every copy
+    // the cache holds used to be looked for on each of them, under the write
+    // lock every lookup takes. The copies that can reach this range are the
+    // ones filed between its start minus the widest copy's span and its end, so
+    // nothing filed where one could reach it means nothing to drop: asked with
+    // only `BY_MEMORY` held, since taking it before `TEXTURES` would invert the
+    // order every other update keeps.
+    if !has_copies_near(start, size) {
+        return;
+    }
+    // `MIX_STALE_PACKED`'s narrower claim ([`crate::stale_packed`]), read
+    // once, and how many copies it spared this range.
+    let narrow = crate::stale_packed::on();
+    let mut spared = 0u64;
     let mut evicted = Vec::new();
     {
         let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
@@ -504,31 +529,56 @@ fn drop_copies_overlapping(start: usize, size: usize) {
         let Some(index) = by.as_mut() else {
             return;
         };
-        let mut over: Vec<TexKey> = Vec::new();
-        for keys in index.values() {
-            for &k in keys {
-                let Some(t) = m.get(&k) else { continue };
-                // A copy covers its layout's bytes from `memory`: the range
-                // test needs no walk over its subresources. One whose layout is
-                // unknown is taken to cover nothing here.
+        // The range scan finds the candidates: `CopyIndex`'s window from the
+        // widest copy any address here has covered, and each copy's extent
+        // asked as its whole layout, so nothing that could reach the range is
+        // skipped. A copy covers its layout's bytes from `memory`; one whose
+        // layout is unknown is taken to cover nothing here.
+        let candidates = index.overlapping(start, size, |k| {
+            m.get(k).map(|t| {
                 let end = t
                     .layout
                     .as_ref()
                     .map_or(t.memory, |l| t.memory.saturating_add(l.size as usize));
-                if !t.target && crate::alias_blame::overlaps(start, size, (t.memory, end)) {
-                    over.push(k);
+                (t.memory, end, t.target)
+            })
+        });
+        // `MIX_STALE_PACKED` makes the claim narrower than that extent: a
+        // copy made from a mip tail holds only the levels from the tail down
+        // ([`crate::stale_packed`]), and the title packs the next texture right
+        // behind a tail, so a neighbour there used to drop a copy whose bytes
+        // nobody wrote. Its bytes are inside the wide extent, so the scan above
+        // still sees every copy the narrow claim could reach and the narrowing
+        // is applied to its answer. With the switch off the scan's answer stands
+        // as it was.
+        let over: Vec<TexKey> = if narrow {
+            let mut kept = Vec::with_capacity(candidates.len());
+            for k in candidates {
+                let Some(t) = m.get(&k) else { continue };
+                let claims = |narrow: bool| {
+                    crate::stale_packed::claims(
+                        narrow,
+                        start,
+                        size,
+                        t.memory,
+                        t.layout.as_ref(),
+                        t.first_mip,
+                        t.loaded_from(),
+                    )
+                };
+                if claims(true) {
+                    kept.push(k);
+                } else if claims(false) {
+                    spared += 1;
                 }
             }
-        }
+            kept
+        } else {
+            candidates
+        };
         for k in over {
             let Some(t) = m.remove(&k) else { continue };
-            let address = t.memory;
-            if let Some(keys) = index.get_mut(&address) {
-                keys.retain(|x| *x != k);
-                if keys.is_empty() {
-                    index.remove(&address);
-                }
-            }
+            index.take_at(t.memory, |x| *x == k);
             gputrace::ev(
                 &t,
                 "forgotten",
@@ -544,6 +594,7 @@ fn drop_copies_overlapping(start: usize, size: usize) {
         .unwrap_or_else(|e| e.into_inner())
         .extend(evicted);
     crate::tex_epoch::note_copies_dropped(n);
+    crate::stale_packed::note_kept(spared);
 }
 
 /// Copies whose memory changed hands and whose slots are yet to be stripped.
@@ -585,7 +636,7 @@ pub(crate) fn placed_over_cached(memory: usize, size: usize) {
     }
     let cached = {
         let by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-        by.as_ref().is_some_and(|index| index.get(&memory).is_some_and(|keys| !keys.is_empty()))
+        by.as_ref().is_some_and(|index| index.at(memory).is_some_and(|keys| !keys.is_empty()))
     };
     if cached {
         changed_hands(memory, size);
@@ -619,7 +670,7 @@ pub(crate) fn twins_at(memory: usize) -> (usize, bool) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .and_then(|by| by.get(&memory))
+        .and_then(|by| by.at(memory))
         .map_or(0, |keys| keys.len());
     let span = TARGET_SPANS
         .lock()
@@ -672,7 +723,7 @@ pub(crate) fn target_epoch() -> u64 {
 
 pub(crate) fn has_target_at(memory: usize) -> bool {
     let by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(keys) = by.as_ref().and_then(|m| m.get(&memory)) else {
+    let Some(keys) = by.as_ref().and_then(|m| m.at(memory)) else {
         return false;
     };
     let keys = keys.clone();
@@ -708,7 +759,7 @@ pub(crate) fn forget_at(memory: u64) {
         let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
         let keys = {
             let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-            by.as_mut().and_then(|m| m.remove(&mem))
+            by.as_mut().map(|m| m.take_at(mem, |_| true)).filter(|keys| !keys.is_empty())
         };
         if let (Some(m), Some(keys)) = (map.as_mut(), keys) {
             for k in keys {
@@ -756,21 +807,7 @@ fn retire_stale(
             return (Vec::new(), 0);
         };
         let address = exact_key.address as usize;
-        let Some(keys) = index.get_mut(&address) else {
-            return (Vec::new(), 0);
-        };
-        let mut stale = Vec::new();
-        keys.retain(|k| {
-            let old = crate::tex_epoch::stale(k.epoch, exact_key.epoch);
-            if old {
-                stale.push(*k);
-            }
-            !old
-        });
-        if keys.is_empty() {
-            index.remove(&address);
-        }
-        stale
+        index.take_at(address, |k| crate::tex_epoch::stale(k.epoch, exact_key.epoch))
     };
     if stale.is_empty() {
         return (Vec::new(), 0);
@@ -835,11 +872,8 @@ pub(crate) fn evict_idle_targets(frame: u64) -> u64 {
                 });
                 if ok && let Some(t) = m.remove(&k) {
                     remove_target_span(k);
-                    if let Some(v) = by.as_mut().and_then(|bm| bm.get_mut(&t.memory)) {
-                        v.retain(|x| *x != k);
-                        if v.is_empty() {
-                            by.as_mut().unwrap().remove(&t.memory);
-                        }
+                    if let Some(index) = by.as_mut() {
+                        index.take_at(t.memory, |entry| *entry == k);
                     }
                     evicted.push(t);
                 }
@@ -1258,7 +1292,7 @@ pub(crate) fn evict_linear_wraps(wrap_ids: &[u64]) {
         let by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(bm), Some(tm)) = (by.as_ref(), map.as_ref()) {
             for mem in mems {
-                if let Some(keys) = bm.get(&mem) {
+                if let Some(keys) = bm.at(mem) {
                     for k in keys {
                         if let Some(t) = tm.get(k)
                             && !t.target
@@ -1871,7 +1905,7 @@ pub(crate) fn has_untried() -> bool {
 /// and coarser on `t`. If a previously uploaded texture gains a finer viewed
 /// mip, queues it for immediate upload before the next submission.
 pub(crate) fn note_viewed_mip(t: &Arc<MetalTexture>, level: u32) {
-    if t.target || t.gpu_written.load(Ordering::Relaxed) {
+    if t.target || (t.gpu_written.load(Ordering::Relaxed) && !t.card_partly()) {
         return;
     }
     let lvl = level.min(255) as u8;
@@ -1904,7 +1938,9 @@ pub(crate) fn add_slot(t: &Arc<MetalTexture>) {
         if !t.listed.swap(true, Ordering::Relaxed) {
             VIEWED.write().unwrap_or_else(|e| e.into_inner()).push(t.clone());
         }
-        if !t.tried.load(Ordering::Relaxed) && !t.gpu_written.load(Ordering::Relaxed) {
+        if !t.tried.load(Ordering::Relaxed)
+            && (!t.gpu_written.load(Ordering::Relaxed) || t.card_partly())
+        {
             UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).push(t.clone());
             HAS_UNTRIED.store(true, Ordering::Release);
         }
@@ -2012,7 +2048,7 @@ fn refresh_list(todo: Vec<Arc<MetalTexture>>, frame: u64, stream: &mut Stream) -
     let mut work: Vec<DirtyWork> = Vec::new();
     for t in todo {
         if (!t.tried.load(Ordering::Relaxed) || t.needs_mip_upload.load(Ordering::Acquire))
-            && !t.gpu_written.load(Ordering::Relaxed)
+            && (!t.gpu_written.load(Ordering::Relaxed) || t.card_partly())
             && let Some(dw) = t.take_dirty(frame)
         {
             work.push(dw);
@@ -2083,7 +2119,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         const DETACH_AGE: u64 = 30;
         let mut i = 0usize;
         while i < viewed.len() {
-            let gpu_w = viewed[i].gpu_written.load(Ordering::Relaxed);
+            let gpu_w = viewed[i].gpu_written.load(Ordering::Relaxed) && !viewed[i].card_partly();
             let live = viewed[i].live_slots.load(Ordering::Relaxed);
             let dead = gpu_w
                 || (live == 0 && frame.saturating_sub(viewed[i].last_used.load(Ordering::Relaxed)) >= DETACH_AGE);
@@ -2426,7 +2462,7 @@ pub(crate) fn irradiance_backings(memory: usize, desc: &ResourceDesc) -> Vec<(Ha
     let textures = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
     let by_memory = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     let Some(textures) = textures.as_ref() else { return Vec::new() };
-    let Some(keys) = by_memory.as_ref().and_then(|entries| entries.get(&memory)) else { return Vec::new() };
+    let Some(keys) = by_memory.as_ref().and_then(|entries| entries.at(memory)) else { return Vec::new() };
     keys.iter().filter_map(|key| {
         let normalized = TexKey { mips: shape.mips, swizzle: 0, ..*key };
         if normalized != shape {
@@ -2808,7 +2844,7 @@ fn forget_indexed_copies(batch: &[Arc<MetalTexture>], ptrs: &std::collections::H
     let mut keys = std::collections::HashSet::new();
     let complete = by.as_ref().is_some_and(|index| {
         batch.iter().all(|t| {
-            let Some(known) = index.get(&t.memory) else { return false };
+            let Some(known) = index.at(t.memory) else { return false };
             let mut found = false;
             for key in known {
                 if textures.get(key).is_some_and(|stored| Arc::ptr_eq(stored, t)) {
@@ -2830,13 +2866,8 @@ fn forget_indexed_copies(batch: &[Arc<MetalTexture>], ptrs: &std::collections::H
         if let Some(old) = textures.remove(&key) {
             gputrace::ev(&old, "forgotten", format_args!("taken out of the cache (cull, sweep or upgrade)"));
             unreserve(&old);
-            if let Some(index) = by.as_mut()
-                && let Some(entries) = index.get_mut(&old.memory)
-            {
-                entries.retain(|entry| *entry != key);
-                if entries.is_empty() {
-                    index.remove(&old.memory);
-                }
+            if let Some(index) = by.as_mut() {
+                index.take_at(old.memory, |entry| *entry == key);
             }
         }
     }
@@ -3032,11 +3063,8 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
                 let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
                 for ok in overlap_keys {
                     if let Some(old) = map.remove(&ok) {
-                        if let Some(v) = by.as_mut().and_then(|bm| bm.get_mut(&old.memory)) {
-                            v.retain(|x| *x != ok);
-                            if v.is_empty() {
-                                by.as_mut().unwrap().remove(&old.memory);
-                            }
+                        if let Some(index) = by.as_mut() {
+                            index.take_at(old.memory, |entry| *entry == ok);
                         }
                         aliased_evicted.push(old);
                     }
@@ -3145,16 +3173,9 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         let mut upgraded_keys: Vec<TexKey> = Vec::new();
         if is_target_desc {
             let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(keys) = by.as_mut().and_then(|bm| bm.get_mut(&memory)) {
-                keys.retain(|k| {
-                    let same_shape = k.swizzle != 0
-                        && TexKey { swizzle: 0, ..*k } == target_key;
-                    if same_shape {
-                        upgraded_keys.push(*k);
-                        false
-                    } else {
-                        true
-                    }
+            if let Some(index) = by.as_mut() {
+                upgraded_keys = index.take_at(memory, |k| {
+                    k.swizzle != 0 && TexKey { swizzle: 0, ..*k } == target_key
                 });
             }
         }
@@ -3217,10 +3238,11 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
             replaced.push(old);
         } else {
             let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-            let list = by.get_or_insert_with(HashMap::new).entry(memory).or_default();
-            if !list.contains(&key) {
-                list.push(key);
-            }
+            // The span the index keeps its window by: a copy covers its
+            // layout's bytes from `memory` ([`drop_copies_overlapping`]). A
+            // replacement at a key already filed covers the same ones.
+            let span = t.layout.as_ref().map_or(0, |l| l.size as usize);
+            by.get_or_insert_with(CopyIndex::new).insert(memory, span, key);
         }
         if t.target {
             record_target_span(memory, t.console_size, key);
@@ -3523,6 +3545,7 @@ fn make_with_mip_policy(
                 samples: 1,
                 target: false,
                 gpu_written: AtomicBool::new(true),
+                card: Mutex::new(crate::card_mips::Writes::default()),
                 usage,
                 memory,
                 layout,
@@ -3781,6 +3804,7 @@ fn make_with_mip_policy(
         samples,
         target,
         gpu_written: AtomicBool::new(target),
+        card: Mutex::new(crate::card_mips::Writes::default()),
         usage,
         memory,
         layout,
@@ -4250,6 +4274,7 @@ fn external(name: usize, desc: &ResourceDesc, from: u32, first: u32) -> Option<M
         samples: 1,
         target,
         gpu_written: AtomicBool::new(target),
+        card: Mutex::new(crate::card_mips::Writes::default()),
         usage,
         memory: name,
         layout: None,
@@ -4990,6 +5015,7 @@ impl MetalTexture {
                         samples: 1,
                         target: true,
                         gpu_written: AtomicBool::new(true),
+                        card: Mutex::new(crate::card_mips::Writes::default()),
                         usage: 1 | 2 | 0x10,
                         memory: 0,
                         layout: None,
@@ -5255,6 +5281,45 @@ impl MetalTexture {
         trace_phone_surface(self, "gpu-copy-destination");
     }
 
+    /// The GPU wrote subresource `level` of array slice `slice` of it (a copy
+    /// into it). With `MIX_CARD_MIPS_TRACK` the other subresources are
+    /// still title memory's and are uploaded again when that memory changes
+    /// ([`crate::card_mips`]); without it this is [`gpu_wrote`] for the whole
+    /// texture, as before.
+    ///
+    /// [`gpu_wrote`]: MetalTexture::gpu_wrote
+    pub(crate) fn gpu_wrote_sub(&self, level: u32, slice: u32) {
+        let slices = if self.kind == 7 { 1 } else { self.depth_or_layers.max(1) };
+        let subresources = self.mips.max(1).saturating_mul(slices);
+        let sub = crate::card_mips::subresource(level, slice, self.mips.max(1));
+        let (was, partly) = {
+            let mut writes = self.card.lock().unwrap_or_else(|e| e.into_inner());
+            let was = writes.partly();
+            writes.note(sub, subresources);
+            (was, writes.partly())
+        };
+        if partly && !was {
+            crate::card_mips::became_partly(|| {
+                format!(
+                    "{}x{} mips {} slices {} (obj={:#x}, subresource {sub})",
+                    self.width, self.height, self.mips, slices, self.handle
+                )
+            });
+        }
+        self.gpu_wrote();
+    }
+
+    /// Whether the card wrote some of this copy's subresources and not all
+    /// (`MIX_CARD_MIPS_TRACK`): the rest is still title memory's.
+    fn card_partly(&self) -> bool {
+        crate::card_mips::on()
+            && self
+                .card
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .partly()
+    }
+
     /// Records into `stream` the upload of what the title wrote into the
     /// memory, if it was never uploaded or changed since (looked at once in
     /// frame `frame`); the staging memory to keep until the GPU has run the
@@ -5316,7 +5381,10 @@ impl MetalTexture {
     }
 
     fn take_dirty_inner(&self, frame: u64, force_check: bool) -> Option<DirtyTake> {
-        if self.target || self.gpu_written.load(Ordering::Relaxed) {
+        // The card wrote it: what it holds is the card's. With
+        // `MIX_CARD_MIPS_TRACK` only the subresources it wrote are
+        // (`card_partly`), and the rest is still uploaded from title memory.
+        if self.target || (self.gpu_written.load(Ordering::Relaxed) && !self.card_partly()) {
             return None;
         }
         let prev_frame = self.checked.swap(frame, Ordering::Relaxed);
@@ -5652,6 +5720,36 @@ impl MetalTexture {
             for sub in 0..sub_count {
                 plan.push((sub, None));
             }
+        }
+        // `MIX_CARD_MIPS_TRACK` (`crate::card_mips`): the subresources the
+        // card wrote keep the card's contents, and the ones it did not write are
+        // taken from title memory as any title texture's are, so a streamer
+        // that copies some mips on the card and writes the others into title
+        // memory finds those again instead of the zeros the copy left.
+        let card = self.card.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let card_on = crate::card_mips::on() && card.partly();
+        let mut card_skipped = 0u64;
+        if card_on {
+            let title_sub = |sub: usize| {
+                let (slice, mip) = (sub as u32 / mips, sub as u32 % mips);
+                crate::card_mips::subresource(first + mip, slice, lmips)
+            };
+            plan.retain(|&(sub, _)| {
+                let take = crate::card_mips::from_memory(true, &card, title_sub(sub));
+                card_skipped += u64::from(!take);
+                take
+            });
+            first_upload_subs.retain(|&sub| crate::card_mips::from_memory(true, &card, title_sub(sub)));
+            let mut planned: Vec<usize> = plan.iter().map(|&(sub, _)| sub).collect();
+            planned.sort_unstable();
+            planned.dedup();
+            crate::card_mips::uploaded(planned.len() as u64, card_skipped, || {
+                format!(
+                    "{}x{} mips {} slices {} (obj={:#x}, the card wrote {} subresources)",
+                    self.width, self.height, self.mips, slices, self.handle,
+                    card.named().len()
+                )
+            });
         }
         if plan.is_empty() {
             if is_tracked && tried {

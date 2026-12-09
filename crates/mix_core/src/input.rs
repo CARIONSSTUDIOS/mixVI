@@ -331,6 +331,65 @@ pub fn device() -> Device {
     }
 }
 
+/// `MIX_INPUT_SIGNAL_PROBE=1`: the search for a real vehicle signal, so
+/// one run can say whether the title itself says "in a car" (`notes` on the
+/// layer). Off by default, and a line a second at most from each source, so a
+/// long run stays readable.
+#[derive(Debug, Default)]
+pub struct SignalProbe {
+    /// `None` until the environment was read.
+    on: Option<bool>,
+    /// The last line (µs), by source; `None` until one has gone.
+    last: [Option<u64>; 2],
+}
+
+/// Where a probe line comes from: a line a second each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeSource {
+    /// The levels the title sets on the pad's motors.
+    Rumble = 0,
+    /// A movie the title asks its store for.
+    Request = 1,
+}
+
+impl SignalProbe {
+    /// A probe that has not read the switch yet.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            on: None,
+            last: [None; 2],
+        }
+    }
+
+    /// Whether the switch is on; its first line says what it does.
+    pub fn on(&mut self) -> bool {
+        *self.on.get_or_insert_with(|| {
+            let on = std::env::var("MIX_INPUT_SIGNAL_PROBE")
+                .is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off"));
+            if on {
+                tracing::info!(
+                    "input signal probe: the title's rumble and the movie store's requests, a line a second each (MIX_INPUT_SIGNAL_PROBE)"
+                );
+            }
+            on
+        })
+    }
+
+    /// Whether a line from `source` at `now` (µs) is due: one a second.
+    pub fn due(&mut self, source: ProbeSource, now: u64) -> bool {
+        if !self.on() {
+            return false;
+        }
+        let last = &mut self.last[source as usize];
+        let due = last.is_none_or(|last| now.saturating_sub(last) >= 1_000_000);
+        if due {
+            *last = Some(now);
+        }
+        due
+    }
+}
+
 /// Records the layout in force.
 pub fn set_layout(layout: Layout) {
     LAYOUT.store(u8::from(layout == Layout::Console), Ordering::Relaxed);
@@ -353,8 +412,8 @@ mod tests {
         button, stick, trigger,
     };
     use super::{
-        Device, Layer, PadInput, cap_name, device, label, labels, layer, rows, set_device,
-        set_layer,
+        Device, Layer, PadInput, ProbeSource, SignalProbe, cap_name, device, label, labels, layer,
+        rows, set_device, set_layer,
     };
 
     #[test]
@@ -558,6 +617,27 @@ mod tests {
         assert_eq!(device(), Device::Keys);
         set_layer(Layer::OnFoot);
         assert_eq!(layer(), Layer::OnFoot);
+    }
+
+    /// The probe logs at most one line a second per source, and only when its
+    /// switch is on (`MIX_INPUT_SIGNAL_PROBE`).
+    #[test]
+    fn the_signal_probe_logs_a_line_a_second_per_source() {
+        let mut probe = SignalProbe {
+            on: Some(true),
+            ..SignalProbe::new()
+        };
+        // The first line of each source goes at once, then one a second.
+        assert!(probe.due(ProbeSource::Rumble, 0));
+        assert!(!probe.due(ProbeSource::Rumble, 999_999));
+        assert!(probe.due(ProbeSource::Rumble, 1_000_000));
+        assert!(!probe.due(ProbeSource::Rumble, 1_500_000));
+        // One source does not hold the other back.
+        assert!(probe.due(ProbeSource::Request, 1_500_000));
+        // Off unless the switch is on: the environment here does not set it.
+        let mut off = SignalProbe::new();
+        assert!(!off.on());
+        assert!(!off.due(ProbeSource::Rumble, 10_000_000));
     }
 
     #[test]

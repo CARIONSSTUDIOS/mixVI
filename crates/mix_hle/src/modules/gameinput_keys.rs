@@ -9,8 +9,10 @@
 //! layers are `mix_core`'s (`mix_core::input`), so the key caps the
 //! prompts draw read the same rows this fold sends. A car's throttle and brake are the
 //! triggers on a GTA-style pad, not the left stick, so `W` has to send the
-//! left stick on foot and the right trigger in a car, and `F` flips the layer
-//! on its release. The layer shows in the window title and in one log line.
+//! left stick on foot and the right trigger in a car, so the layer has to be
+//! right. `` ` `` flips it, and `[input] enter_or_leave` adds a key that flips
+//! it on release for anyone who wants one. The layer shows in the window title
+//! and in one log line.
 //!
 //! Pad buttons follow the GTA console layout; keys follow the consensus of six
 //! PC titles in the genre (`~/MIXVI-runs/kbm/layout-research.md`). The title's
@@ -28,8 +30,6 @@ use super::{RIGHT_SHOULDER, RIGHT_STICK, UP, VIEW, X, Y};
 
 /// `` ` ``, the key under Esc: flips the layer and sends nothing.
 pub(super) const RESYNC: u8 = 0xC0;
-/// `F`, which sends Y and flips the layer when it comes up.
-const ENTER_OR_LEAVE: u8 = b'F';
 /// The five mouse buttons' virtual keys: left, right, middle, 4 and 5.
 pub(super) const BUTTONS: [u8; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
 /// The left button: the one a click takes the pointer back with.
@@ -136,13 +136,17 @@ fn rows(table: &[(&str, PadInput)]) -> Vec<Row> {
         .collect()
 }
 
-/// Puts `row` among `rows`: the row of that name is replaced, or it is added.
+/// Puts `row` among `rows`: the row of that name is replaced, else the row
+/// whose keys are the same — `[input.keys]` names a key, and an alias in
+/// `virtual_keys` (`"Escape"` for `"Esc"`) moves that row rather than adding a
+/// second one for the same key — else it is added.
 fn set(rows: &mut Vec<Row>, row: Row) {
-    match rows
-        .iter_mut()
-        .find(|r| r.name.eq_ignore_ascii_case(&row.name))
-    {
-        Some(existing) => *existing = row,
+    let found = rows
+        .iter()
+        .position(|r| r.name.eq_ignore_ascii_case(&row.name))
+        .or_else(|| rows.iter().position(|r| r.keys == row.keys));
+    match found {
+        Some(index) => rows[index] = row,
         None => rows.push(row),
     }
 }
@@ -287,18 +291,54 @@ pub(super) fn console_fold(keys: &[super::KeyState]) -> PadState {
     CONSOLE_LAYOUT.fold(Layer::OnFoot, &held)
 }
 
-/// The two layers and the keys that change them: `F` on its release (it sends
-/// Y too), `` ` `` on its press (it sends nothing at all), to resync when the
-/// title changes vehicle without us (a locked door, a cutscene, being pulled
-/// out of a car).
-#[derive(Debug, Default)]
+/// The two layers and the keys that change them: `[input] resync` on its press
+/// (it sends nothing at all), and, when `[input] enter_or_leave` names one, a
+/// second key on its release. The release flip is off by default: on foot the
+/// key would be `F`, which opens doors and starts interactions far more often
+/// than it enters a car, and a wrong layer on foot turns `W` into a trigger
+/// press.
+#[derive(Debug)]
 pub(super) struct Flipper {
     layer: Layer,
     enter: bool,
     resync: bool,
+    /// `[input] enter_or_leave`, which flips when it comes up; none by default.
+    enter_keys: Vec<u8>,
+    /// `[input] resync`, which is in no table.
+    resync_keys: Vec<u8>,
 }
 
 impl Flipper {
+    pub(super) fn new(input: &Input) -> Flipper {
+        let enter_keys = match input.enter_or_leave.as_deref() {
+            None => Vec::new(),
+            Some(key) => virtual_keys(key).unwrap_or_else(|| {
+                tracing::warn!(
+                    key,
+                    "input.enter_or_leave: no key by that name; no key flips on its release"
+                );
+                Vec::new()
+            }),
+        };
+        let resync_keys = match virtual_keys(&input.resync) {
+            Some(keys) => keys,
+            None => {
+                tracing::warn!(
+                    key = input.resync,
+                    "input.resync: no key by that name; `` ` `` stays the resync key"
+                );
+                vec![RESYNC]
+            }
+        };
+        Flipper {
+            layer: Layer::OnFoot,
+            enter: false,
+            resync: false,
+            enter_keys,
+            resync_keys,
+        }
+    }
+
     /// The layer in force.
     pub(super) fn layer(&self) -> Layer {
         self.layer
@@ -306,8 +346,8 @@ impl Flipper {
 
     /// The keys of one poll: `Some(layer)` when the layer changed.
     pub(super) fn step(&mut self, held: &[u8]) -> Option<Layer> {
-        let enter = held.contains(&ENTER_OR_LEAVE);
-        let resync = held.contains(&RESYNC);
+        let enter = held.iter().any(|key| self.enter_keys.contains(key));
+        let resync = held.iter().any(|key| self.resync_keys.contains(key));
         let changed = (self.enter && !enter) || (resync && !self.resync);
         self.enter = enter;
         self.resync = resync;
@@ -502,9 +542,15 @@ mod tests {
         assert_eq!(fold(&pc, Layer::Driving, &[0x1B]).buttons, MENU);
     }
 
+    /// `[input] enter_or_leave = 'F'`: the release flip the earlier build had,
+    /// beside the resync key's press.
     #[test]
-    fn f_flips_the_layer_on_its_release_and_backquote_flips_at_once() {
-        let mut flip = Flipper::default();
+    fn a_named_enter_or_leave_key_flips_the_layer_on_its_release() {
+        let input = Input {
+            enter_or_leave: Some("F".to_owned()),
+            ..Default::default()
+        };
+        let mut flip = Flipper::new(&input);
         assert_eq!(flip.layer(), Layer::OnFoot);
         // Held: not yet.
         assert_eq!(flip.step(b"F"), None);
@@ -520,6 +566,55 @@ mod tests {
         assert_eq!(flip.step(&[RESYNC]), None);
         assert_eq!(flip.step(&[]), None);
         assert_eq!(flip.step(&[RESYNC]), Some(Layer::OnFoot));
+    }
+
+    /// Out of the box only the resync key flips: `F` opens a door far more
+    /// often than it enters a car, and a flip on foot turns `W` into the right
+    /// trigger. `[input] enter_or_leave` names a release key for anyone who
+    /// wants one, and `[input.keys]` does not move either flip.
+    #[test]
+    fn only_the_resync_key_flips_the_layer_by_default() {
+        let mut flip = Flipper::new(&Input::default());
+        // F sends Y and nothing else: no flip, held or released.
+        assert_eq!(fold(&pc(), Layer::OnFoot, b"F").buttons, Y);
+        assert_eq!(flip.step(b"F"), None);
+        assert_eq!(flip.step(&[]), None);
+        // The backquote flips, on its press.
+        assert_eq!(flip.step(&[RESYNC]), Some(Layer::Driving));
+        // Moving the row that sends Y does not move the flip: no key does
+        // unless `enter_or_leave` names it.
+        let mut keys = BTreeMap::new();
+        keys.insert("R".to_owned(), "Y".to_owned());
+        let input = Input {
+            keys,
+            ..Default::default()
+        };
+        let mut flip = Flipper::new(&input);
+        assert_eq!(fold(&Layout::new(&input), Layer::OnFoot, b"R").buttons, Y);
+        assert_eq!(flip.step(b"R"), None);
+        assert_eq!(flip.step(&[]), None);
+        // And both flips move when `[input]` names other keys.
+        let input = Input {
+            enter_or_leave: Some("R".to_owned()),
+            resync: "Z".to_owned(),
+            ..Default::default()
+        };
+        let mut flip = Flipper::new(&input);
+        assert_eq!(flip.step(b"R"), None);
+        assert_eq!(flip.step(&[]), Some(Layer::Driving));
+        assert_eq!(flip.step(b"F"), None);
+        assert_eq!(flip.step(&[RESYNC]), None);
+        assert_eq!(flip.step(b"Z"), Some(Layer::OnFoot));
+        assert_eq!(flip.step(b"Z"), None);
+        // A name no key has flips nothing, and the resync stays the backquote.
+        let input = Input {
+            enter_or_leave: Some("Nonexistent".to_owned()),
+            ..Default::default()
+        };
+        let mut flip = Flipper::new(&input);
+        assert_eq!(flip.step(b"F"), None);
+        assert_eq!(flip.step(&[]), None);
+        assert_eq!(flip.step(&[RESYNC]), Some(Layer::Driving));
     }
 
     /// The resync key sends nothing at all: it is in no table.
@@ -634,6 +729,28 @@ mod tests {
             axes(fold(&pc, Layer::Driving, b"A")),
             (-1.0, 0.0, 0.0, 0.0)
         );
+    }
+
+    /// An alias of a key's name moves that row: it does not add a second row
+    /// for the same virtual key, which would send both inputs at once.
+    #[test]
+    fn an_alias_of_a_key_moves_that_row() {
+        let mut keys = BTreeMap::new();
+        keys.insert("Escape".to_owned(), "A".to_owned());
+        keys.insert("Back".to_owned(), "B".to_owned());
+        let moved = Layout::new(&Input {
+            keys,
+            ..Default::default()
+        });
+        // Esc is A now, and no longer Menu too.
+        assert_eq!(fold(&moved, Layer::OnFoot, &[0x1B]).buttons, A);
+        assert_eq!(fold(&moved, Layer::Driving, &[0x1B]).buttons, A);
+        // Backspace is B either way; `"Back"` did not add a second row.
+        assert_eq!(fold(&moved, Layer::OnFoot, &[0x08]).buttons, B);
+        // One row per key: neither table grew.
+        let plain = pc();
+        assert_eq!(moved.on_foot.len(), plain.on_foot.len());
+        assert_eq!(moved.driving.len(), plain.driving.len());
     }
 
     #[test]

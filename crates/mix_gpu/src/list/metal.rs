@@ -1670,6 +1670,11 @@ impl Recording {
         let mut dirty_len = 0usize;
         let mut dirty_heap: Vec<(u32, u64)> = Vec::new();
         let dumping = crate::standin_by_program::dumping(&named.hash);
+        // mac (`MIX_HEAP_UNTOLD`): whether a slot whose record this stage's
+        // table takes clears its told mark as it takes it
+        // (`crate::descriptor::reports::untold`), so the sync before the
+        // submission is not made to look at a slot the draw already made.
+        let untold = crate::mac_switches::heap_untold();
         // mac: whether this window counts the slots a program reads a kept
         // picture through (`MIX_STANDIN_BY_PROGRAM`'s kept-stale line).
         let kept_stale_counted = crate::keep_stale::count_on();
@@ -1920,6 +1925,15 @@ impl Recording {
                             let last = (index as u64 + u64::from(reach)).min((end - start) / step) as u32;
                             twin.make_deferred(index + 1, last, start, step);
                         }
+                    }
+                    // mac (`MIX_HEAP_UNTOLD`): this slot's record is read
+                    // here, and the slot is made from it below or found made
+                    // from it already, so the sync before the submission would
+                    // find nothing to make: the slot's told mark goes first,
+                    // that a store of the title's landing after this sets it
+                    // again for the next sync (`reports::untold`).
+                    if untold {
+                        crate::descriptor::reports::untold(at);
                     }
                     if twin.needs_mirror(index, at) {
                         if dirty_twin.is_some_and(|dt| !std::ptr::eq(dt, twin)) {
@@ -4561,7 +4575,9 @@ impl Recording {
                     s.barrier();
                     s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, dst_size);
                     s.barrier();
-                    to.gpu_wrote();
+                    // One subresource: the others are still title memory's
+                    // (`MIX_CARD_MIPS_TRACK`, `crate::card_mips`).
+                    to.gpu_wrote_sub(to_level, to_slice);
                     if fb == 1 && tb == 4 {
                         Self::probe_block_upload(&from, &to, to_level, to_slice, dst_size);
                     }
@@ -4621,7 +4637,7 @@ impl Recording {
                 if bracket {
                     s.barrier();
                 }
-                to.gpu_wrote();
+                to.gpu_wrote_sub(to_level, to_slice);
                 self.current.keep.extend([from, to]);
                 self.note_texback(dst.resource);
                 true
@@ -4672,7 +4688,7 @@ impl Recording {
                         handle: buf.handle,
                     });
                 }
-                to.gpu_wrote();
+                to.gpu_wrote_sub(level, slice);
                 self.current.keep.push(to);
                 true
             }

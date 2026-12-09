@@ -49,6 +49,16 @@ pub struct Input {
     /// Lifts any non-zero mouse deflection past the title's own stick dead
     /// zone (Rockstar titles use about 0.15 to 0.22).
     pub mouse_deadzone: f32,
+    /// The key that flips the layer at once and sends nothing (`` ` ``, under
+    /// Esc, by default), to resync after a cutscene. It is in no table, so it
+    /// is named here.
+    pub resync: String,
+    /// The key that flips the layer when it comes up (`` ` ``'s other half), for
+    /// anyone who wants the layer to follow one key instead of pressing
+    /// `resync` in a car. Off by default: on foot the key is `F`, an
+    /// interaction far more common than a car, and a wrong layer there makes
+    /// `W` fire a weapon instead of walking.
+    pub enter_or_leave: Option<String>,
     /// One line per key: `"W" = "LeftStickUp"`, `"drive.W" = "RightTrigger"`.
     pub keys: BTreeMap<String, String>,
 }
@@ -60,6 +70,8 @@ impl Default for Input {
             mouse: Mouse::Raw,
             mouse_sensitivity: 1.0,
             mouse_deadzone: 0.15,
+            resync: "Backquote".to_owned(),
+            enter_or_leave: None,
             keys: BTreeMap::new(),
         }
     }
@@ -344,6 +356,8 @@ mod tests {
         assert_eq!(cfg.input.mouse, Mouse::Raw);
         assert_eq!(cfg.input.mouse_sensitivity, 1.0);
         assert_eq!(cfg.input.mouse_deadzone, 0.15);
+        assert_eq!(cfg.input.resync, "Backquote");
+        assert_eq!(cfg.input.enter_or_leave, None);
         assert!(cfg.input.keys.is_empty());
     }
 
@@ -355,6 +369,8 @@ mod tests {
             mouse = 'cursor'
             mouse_sensitivity = 2.5
             mouse_deadzone = 0.2
+            resync = 'Z'
+            enter_or_leave = 'F'
 
             [input.keys]
             'W' = 'RightStickUp'
@@ -366,6 +382,8 @@ mod tests {
         assert_eq!(cfg.input.mouse, Mouse::Cursor);
         assert_eq!(cfg.input.mouse_sensitivity, 2.5);
         assert_eq!(cfg.input.mouse_deadzone, 0.2);
+        assert_eq!(cfg.input.resync, "Z");
+        assert_eq!(cfg.input.enter_or_leave.as_deref(), Some("F"));
         assert_eq!(cfg.input.keys["W"], "RightStickUp");
         assert_eq!(cfg.input.keys["drive.W"], "RightTrigger");
     }

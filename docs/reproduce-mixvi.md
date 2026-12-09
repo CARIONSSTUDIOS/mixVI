@@ -147,6 +147,20 @@ export MIX_METAL_PPPC_SCALAR_ORIGINS=0
 
 Use the base profile first. Add the overrides before warming both runs only when comparing against a log that uses them. Some local tests also read an SSD mirror or a range cache built from completed reads of the same title. Record the drive and cache state in your results. See the local range-cache recipe if testing that path.
 
+### A/B: the cold reap of span buffers and typed buffer views
+
+The cold reap is on by default (`MIX_METAL_REAP_COLD`), so a pair run is the same route twice with the pass turned off in one arm only. Everything else stays identical, including `MIX_METAL_TRIM_IDLE_ROOT_SPANS`, which the pass now implies; leave it out of both arms.
+
+```sh
+# arm A, the control: the reaping this port had before, which freed nothing cold
+MIX_METAL_REAP_COLD=0 MIX_METAL_TRACE_PRESENT_MS=155 \
+  tools/macos/bench/run.sh --seconds 540 --shots-at 60,180,360,540 --label reap0 --out runs/reap0 \
+  -- ~/Development/gta6-game/game_scarlett_master.exe --console series-s
+# arm B, the trial: the same line without MIX_METAL_REAP_COLD
+```
+
+Read three things in each arm. `metal retired cold span buffers` (`retired`, `mib`, and `roots` for the root-view share) and `metal retired cold typed views` (`views`) say the pass ran; the control prints neither. The frame line's `own_buffers_mib`, `owned_spans_mib` and `shadows_mib`, and the system's swap, should be flat over 540 s in arm B where arm A climbs. `MIX_METAL_TRACE_REAP_MS=25` names any sweep the pass made slow (`metal slow reaping phase`, phases `idle span retirement` and `cold typed views`), which is the number to watch before recommending it beyond a trial. Compare the shots with `abdiff.py` before drawing a conclusion about the picture: a memory change that passes every test has still drawn wrong pictures in this game.
+
 ### Reproduce the 16 GB memory failure
 
 Start with the restored profile on the same title build, using ordinary prewarm and a warm pipeline archive. Keep the same story state, input settings and graphics settings in both runs. The recorded memory comparison used windowed mode, `MIX_KEYS=menu:Enter:4`, `MIX_METAL_TRACE_PRESENT_MS=155`, and the profile defaults for host controllers. For the trial, add only `MIX_METAL_TRIM_IDLE_ROOT_SPANS=1`. Watch for `metal retired cold span buffers` and the first `kIOGPUCommandBufferCallbackErrorOutOfMemory`. Stop at that first error and record the preceding frame summary. The launcher may still report zero `gpu_errors` in that summary because the Metal error arrives asynchronously.

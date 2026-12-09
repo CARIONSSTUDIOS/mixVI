@@ -10,6 +10,10 @@
 
 /// Pixels of motion that are full stick deflection at sensitivity 1.0.
 pub(super) const FULL: f32 = 60.0;
+/// What `[input]`'s numbers fall back to when the file holds one the maths
+/// cannot use: `mix_core::config::Input::default`'s own.
+const SENSITIVITY: f32 = 1.0;
+const DEADZONE: f32 = 0.15;
 /// In the cursor mode, a pointer closer to the window's centre than this is
 /// too still to be a move.
 const STILL: f32 = 2.0;
@@ -22,6 +26,41 @@ const JUMP: f32 = 300.0;
 pub(super) fn cursor_offset(dx: f32, dy: f32) -> Option<(f32, f32)> {
     let length = dx.hypot(dy);
     (STILL < length && length <= JUMP).then_some((dx, dy))
+}
+
+/// A rectangle in screen pixels: left, top, right, bottom. The host's `RECT`
+/// as plain numbers, so its geometry is testable without Windows.
+pub(super) type Rect = (i32, i32, i32, i32);
+
+/// The middle of `rect`. The window's client area is the rectangle the pointer
+/// is kept in and this is the point it is read from and put back to: one rect
+/// for both, since the window's own rectangle has the title bar in it and a
+/// pointer a title bar off the middle reads as a move on every poll.
+pub(super) fn middle((left, top, right, bottom): Rect) -> (i32, i32) {
+    (left + (right - left) / 2, top + (bottom - top) / 2)
+}
+
+/// What one poll of the cursor mode asks: the move it read, and where to put
+/// the pointer back when there is one.
+pub(super) type CursorRead = (Option<(f32, f32)>, Option<(i32, i32)>);
+
+/// The cursor mode's read of one poll, from the middle of `rect` where the
+/// pointer was put.
+pub(super) fn cursor_at(rect: Rect, pointer: (i32, i32)) -> CursorRead {
+    let centre = middle(rect);
+    let offset = cursor_offset(
+        (pointer.0 - centre.0) as f32,
+        (pointer.1 - centre.1) as f32,
+    );
+    (offset, offset.is_some().then_some(centre))
+}
+
+/// Whether a poll may keep the pointer clipped: the window has to have the
+/// focus, not only the pointer be captured. On the poll that loses the focus
+/// the capture is still set (`let_go` runs later in the same poll) and the
+/// window in front is another app's.
+pub(super) fn may_clip(focused: bool, captured: bool) -> bool {
+    focused && captured
 }
 
 /// The motion the title has not read yet, and the numbers it becomes a stick
@@ -38,7 +77,20 @@ pub(super) struct Look {
 impl Look {
     /// The mouse with `[input]`'s numbers; a dead zone of 1 or more would
     /// turn full deflection into more than full, so it is capped below that.
+    /// TOML can hold `nan` and `inf`, and `clamp` passes a NaN straight
+    /// through, so a number the maths cannot use is dropped here: one NaN
+    /// would make every stick it touches NaN too.
     pub(super) fn new(sensitivity: f32, deadzone: f32) -> Look {
+        let (sensitivity, deadzone) = if sensitivity.is_finite() && deadzone.is_finite() {
+            (sensitivity, deadzone)
+        } else {
+            tracing::warn!(
+                sensitivity,
+                deadzone,
+                "mouse: sensitivity and dead zone must be finite numbers; 1.0 and 0.15 stay"
+            );
+            (SENSITIVITY, DEADZONE)
+        };
         Look {
             x: 0.0,
             y: 0.0,
@@ -143,8 +195,8 @@ pub(super) fn cursor_motion() -> (f32, f32) {
 /// Keeps the pointer in the window in front: the first capture can happen
 /// before the title's window exists, and the window can be made again.
 #[cfg(windows)]
-pub(super) fn keep_clipped() {
-    host::keep_clipped();
+pub(super) fn keep_clipped(focused: bool) {
+    host::keep_clipped(focused);
 }
 
 /// Whether the pointer is captured, which `WM_SETCURSOR` asks on the window's
@@ -361,6 +413,69 @@ mod tests {
         look.add(0.0, -30.0);
         assert_eq!(look.stick(), (0.0, 0.5), "clear leaves nothing behind");
     }
+
+    /// The pointer is clipped only while the window has the focus: on the poll
+    /// that loses it the capture is still set, and the window in front is
+    /// another app's, so clipping then pulls the pointer into its rectangle.
+    #[test]
+    fn a_poll_that_loses_the_focus_does_not_clip_the_pointer() {
+        // Held, with the focus: the window it is captured for.
+        assert!(may_clip(true, true));
+        // The poll that loses the focus: captured still true, focus gone.
+        assert!(!may_clip(false, true));
+        // Free pointer, or no focus either way: nothing to clip.
+        assert!(!may_clip(true, false));
+        assert!(!may_clip(false, false));
+    }
+
+    /// The cursor mode reads from the middle of the client area, the rectangle
+    /// `take` puts the pointer in the middle of. The window's own rectangle has
+    /// the title bar in it, and the old centre used that: the pointer sits half
+    /// a title bar off the middle and reads as a move on every poll.
+    #[test]
+    fn the_cursor_mode_reads_from_the_middle_of_the_client_area() {
+        // A stand-in with a title bar, as the title's own window style gives
+        // it: the client area starts 20 px below the window's top edge.
+        let window = (100, 100, 900, 700);
+        let client = (100, 120, 900, 700);
+        let pointer = middle(client);
+        assert_eq!(pointer, (500, 410));
+        // Read from the client area's middle: no move, nothing to put back.
+        assert_eq!(cursor_at(client, pointer), (None, None));
+        // The window's own middle, which is where the old centre pointed.
+        assert_eq!(middle(window), (500, 400));
+        assert_eq!(
+            cursor_at(window, pointer),
+            (Some((0.0, 10.0)), Some((500, 400)))
+        );
+    }
+
+    /// A number `mix.toml` can hold (`nan`, `inf`) and the maths cannot
+    /// use: it falls back to the defaults instead of reaching the stick, since
+    /// `clamp` passes a NaN through and `lift` then divides by it.
+    #[test]
+    fn a_number_the_mouse_cannot_use_falls_back_to_the_defaults() {
+        let default = mix_core::config::Input::default();
+        assert_eq!(
+            (SENSITIVITY, DEADZONE),
+            (default.mouse_sensitivity, default.mouse_deadzone)
+        );
+        for (sensitivity, deadzone) in [
+            (f32::NAN, 0.15),
+            (1.0, f32::NAN),
+            (f32::INFINITY, 0.15),
+            (1.0, f32::NEG_INFINITY),
+        ] {
+            let mut look = Look::new(sensitivity, deadzone);
+            look.add(30.0, 0.0);
+            let stick = look.stick();
+            assert!(
+                stick.0.is_finite() && stick.1.is_finite(),
+                "{sensitivity} {deadzone}: {stick:?}"
+            );
+            assert_eq!(stick, (0.5, 0.0), "{sensitivity} {deadzone}");
+        }
+    }
 }
 
 /// Raw input, capture and the cursor: the host calls these from the stand-in
@@ -376,9 +491,10 @@ mod host {
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
         RIM_TYPEMOUSE, RegisterRawInputDevices,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        ClipCursor, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowRect, IDC_ARROW,
-        LoadCursorW, SetCursor, SetCursorPos,
+        ClipCursor, GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
+        IDC_ARROW, LoadCursorW, SetCursor, SetCursorPos,
     };
 
     /// The pointer is hidden and clipped, so `WM_SETCURSOR` keeps it that way.
@@ -481,61 +597,73 @@ mod host {
         // SAFETY: a plain call; a null cursor hides the pointer, and nothing
         // counts, so nothing is left unbalanced when it comes back.
         unsafe { SetCursor(std::ptr::null_mut()) };
-        if let Some(rect) = clip() {
-            // SAFETY: a plain call, inside the window's own rectangle.
-            unsafe {
-                SetCursorPos(
-                    rect.left + (rect.right - rect.left) / 2,
-                    rect.top + (rect.bottom - rect.top) / 2,
-                );
-            }
+        // The client area, the rectangle the pointer is kept in, and the middle
+        // of it: the same rect the cursor mode reads its offset from.
+        clip();
+        if let Some((x, y)) = middle() {
+            // SAFETY: a plain call, inside the window's own client area.
+            unsafe { SetCursorPos(x, y) };
         }
     }
 
     /// Keeps the pointer in the window in front, once per window: the first
     /// capture can come before the title's window exists.
-    pub(super) fn keep_clipped() {
-        if CAPTURED.load(Ordering::SeqCst) {
+    pub(super) fn keep_clipped(focused: bool) {
+        if super::may_clip(focused, CAPTURED.load(Ordering::SeqCst)) {
             clip();
         }
     }
 
-    /// Clips the pointer to the window in front, once for each window; the
-    /// rectangle it was clipped to, for the middle of it.
-    fn clip() -> Option<RECT> {
+    /// The client area of the window in front, on the screen: the rectangle the
+    /// pointer is kept in, and the one `middle` reads the middle of.
+    fn client() -> Option<super::Rect> {
         let window = foreground()?;
-        if CLIPPED.swap(window as isize, Ordering::SeqCst) == window as isize {
-            return None;
-        }
-        let mut client = RECT::default();
+        let mut rect = RECT::default();
         // SAFETY: plain calls on a window we are in front of.
         unsafe {
-            if GetClientRect(window, &mut client) == 0 {
+            if GetClientRect(window, &mut rect) == 0 {
                 return None;
             }
             let mut top_left = POINT {
-                x: client.left,
-                y: client.top,
+                x: rect.left,
+                y: rect.top,
             };
             let mut bottom_right = POINT {
-                x: client.right,
-                y: client.bottom,
+                x: rect.right,
+                y: rect.bottom,
             };
             if ClientToScreen(window, &mut top_left) == 0
                 || ClientToScreen(window, &mut bottom_right) == 0
             {
                 return None;
             }
-            let rect = RECT {
-                left: top_left.x,
-                top: top_left.y,
-                right: bottom_right.x,
-                bottom: bottom_right.y,
-            };
-            if ClipCursor(&rect) == 0 {
-                tracing::warn!("mouse: the pointer was not clipped to the window");
-            }
-            Some(rect)
+            Some((
+                top_left.x.min(bottom_right.x),
+                top_left.y.min(bottom_right.y),
+                top_left.x.max(bottom_right.x),
+                top_left.y.max(bottom_right.y),
+            ))
+        }
+    }
+
+    /// Clips the pointer to the client area of the window in front, once for
+    /// each window.
+    fn clip() {
+        let (Some(window), Some((left, top, right, bottom))) = (foreground(), client()) else {
+            return;
+        };
+        if CLIPPED.swap(window as isize, Ordering::SeqCst) == window as isize {
+            return;
+        }
+        let rect = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        // SAFETY: a plain call, inside the window's own client area.
+        if unsafe { ClipCursor(&rect) } == 0 {
+            tracing::warn!("mouse: the pointer was not clipped to the window");
         }
     }
 
@@ -551,18 +679,10 @@ mod host {
         }
     }
 
-    /// The window's rectangle on the screen, for the cursor mode's centre.
-    fn centre() -> Option<(i32, i32)> {
-        let window = foreground()?;
-        let mut rect = RECT::default();
-        // SAFETY: room for the rectangle; a hidden window still has one.
-        if unsafe { GetWindowRect(window, &mut rect) } == 0 {
-            return None;
-        }
-        Some((
-            rect.left + (rect.right - rect.left) / 2,
-            rect.top + (rect.bottom - rect.top) / 2,
-        ))
+    /// The middle of the client area: where `take` puts the pointer and where
+    /// the cursor mode reads its offset from, one rect for both.
+    fn middle() -> Option<(i32, i32)> {
+        Some(super::middle(client()?))
     }
 
     /// The pointer's place on the screen.
@@ -575,26 +695,35 @@ mod host {
         Some((point.x, point.y))
     }
 
-    /// The cursor mode: the pointer's offset from the middle of the window,
-    /// which is put back there whenever the offset is a move, so the two do
-    /// not fight.
+    /// The cursor mode: the pointer's offset from the middle of the client
+    /// area, which is put back there whenever the offset is a move, so the two
+    /// do not fight.
     pub(super) fn cursor_motion() -> (f32, f32) {
-        let (Some((cx, cy)), Some((px, py))) = (centre(), pointer()) else {
+        let (Some(rect), Some(pointer)) = (client(), pointer()) else {
             return (0.0, 0.0);
         };
-        let offset = super::cursor_offset((px - cx) as f32, (py - cy) as f32);
-        if offset.is_some() {
+        let (motion, recentre) = super::cursor_at(rect, pointer);
+        if let Some((x, y)) = recentre {
             // SAFETY: a plain call.
-            unsafe { SetCursorPos(cx, cy) };
+            unsafe { SetCursorPos(x, y) };
         }
-        offset.unwrap_or((0.0, 0.0))
+        motion.unwrap_or((0.0, 0.0))
     }
 
     /// The window in front, if it is one of ours.
     fn foreground() -> Option<windows_sys::Win32::Foundation::HWND> {
-        // SAFETY: a plain query.
-        let window = unsafe { GetForegroundWindow() };
-        (!window.is_null()).then_some(window)
+        // A window that is not ours is not clipped, even on the poll that
+        // loses the focus while the pointer is still captured.
+        let mut process = 0;
+        // SAFETY: plain queries; a null window gives process 0.
+        unsafe {
+            let window = GetForegroundWindow();
+            if window.is_null() {
+                return None;
+            }
+            GetWindowThreadProcessId(window, &mut process);
+            (process == GetCurrentProcessId()).then_some(window)
+        }
     }
 
 }

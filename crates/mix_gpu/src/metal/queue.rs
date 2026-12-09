@@ -338,15 +338,57 @@ fn try_state() -> Option<std::sync::MutexGuard<'static, State>> {
 /// At a present of frame `frame` (called on `mix metal submit` or after
 /// `flush_submits`, so all prior submissions are already committed): reaps
 /// finished deferred frees.
+///
+/// `MIX_RAMLINE_BESIDE=1` hands that to [`present_maintenance`] on
+/// `mix-ramline` (`crate::metal_ramline`), so the present only signals it
+/// and goes on to the swap chain; the present keeps the work only when no
+/// thread could be made for it.
 fn note_present_on_submit(frame: u64) {
+    if ramline_beside()
+        && !matches!(
+            crate::metal_ramline::hand(frame, present_maintenance),
+            crate::metal_ramline::Handed::Ours
+        )
+    {
+        return;
+    }
+    present_maintenance(frame);
+}
+
+/// The maintenance a present owes: the textures remade for this frame, then the
+/// deferred frees, the sweeps and the counters of [`super::memory::reap`].
+///
+/// It runs inside the present by default, and on `mix-ramline` with
+/// `MIX_RAMLINE_BESIDE=1`: the same work in the same order, under the same
+/// locks the render thread and the submit worker take, so the second thread
+/// waits where the present did, not on a lock the present does not hold.
+fn present_maintenance(frame: u64) {
     if super::metal().is_none() {
         return;
     }
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     super::memory::trace_reap(frame, "remade textures", super::texture::drain_remade);
     let last = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).last;
     super::memory::reap(frame, last);
     REAP_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// `MIX_RAMLINE_BESIDE=1` (off by default): the maintenance above runs on
+/// `mix-ramline` instead of inside the present. Off until a run compares
+/// it: our own is 0.1-0.4 ms a frame in the middle of the window and up to
+/// 4-6.8 ms a frame in the heaviest ones, not the 100-315 ms present spikes of
+/// the Windows forks (notes in the branch that added it).
+fn ramline_beside() -> bool {
+    static BESIDE: LazyLock<bool> = LazyLock::new(|| {
+        let on = crate::switch::on("MIX_RAMLINE_BESIDE");
+        if on {
+            tracing::info!(
+                "ram line beside: each present's memory maintenance runs on mix-ramline, not inside the present (MIX_RAMLINE_BESIDE=1)"
+            );
+        }
+        on
+    });
+    *BESIDE
 }
 
 /// Enqueues a present onto the async Metal submit worker so `PresentX` never
@@ -530,37 +572,6 @@ fn trace_stalls() {
             );
         }
     });
-}
-
-/// How long the submit worker waits for the frame's next piece before it
-/// commits the one it holds alone: `MIX_METAL_COALESCE_US`, in
-/// microseconds, `None` (off, the default) unless set.
-///
-/// A piece becomes a command buffer, and a buffer costs its driver-side
-/// create, its signal event, its commit and one encoder open, so a frame of 52
-/// of them pays that 52 times. Two pieces with no `Signal`, `Present`,
-/// `Refresh`, `Uploads` or `Sync` job between them are one order on one queue
-/// and can be one buffer, but only if the worker still holds the first when the
-/// second arrives — and it commits each one as soon as it is given. The window
-/// gives it something to merge: it waits this long for the next piece while the
-/// queue is empty. The GPU order of what it encodes is the same either way;
-/// what moves is when the GPU is handed the first piece, so the window is off
-/// unless a run asks for it (the night A/B).
-fn coalesce_us() -> Option<Duration> {
-    static WINDOW: OnceLock<Option<Duration>> = OnceLock::new();
-    *WINDOW.get_or_init(|| {
-        let us = std::env::var("MIX_METAL_COALESCE_US")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&us| us > 0)?;
-        tracing::info!(
-            us,
-            "MIX_METAL_COALESCE_US: with nothing queued behind a command buffer, the submit worker \
-             waits this many microseconds for the frame's next piece and encodes both into it, until the \
-             first Signal, Present, Refresh, Uploads or Sync job in front of them"
-        );
-        Some(Duration::from_micros(us))
-    })
 }
 
 /// A memory value the title's waits read. Counted (`READS`): it is a kernel
@@ -1064,12 +1075,10 @@ pub(super) enum Cut {
     /// Batches the worker merged into the buffer it was about to commit
     /// (`MIX_METAL_EARLY_COMMIT` and the 56k-word cap aside).
     Merges,
-    /// `MIX_METAL_COALESCE_US`: batches the worker waited for and merged.
-    Coalesced,
 }
 
 /// The most [`Cut`], for the counters below.
-const CUTS: usize = Cut::Coalesced as usize + 1;
+const CUTS: usize = Cut::Merges as usize + 1;
 
 /// [`Cut`] counters since the last frame summary, cleared when read.
 static CUT: [AtomicU64; CUTS] = [const { AtomicU64::new(0) }; CUTS];
@@ -1136,7 +1145,6 @@ pub(super) fn report_cuts(frame: u64, frames: f64) {
         blocked_fence = format_args!("{:.1}", at(Cut::BlockedFence)),
         signals = format_args!("{:.1}", at(Cut::Signals)),
         merges = format_args!("{:.1}", at(Cut::Merges)),
-        coalesced = format_args!("{:.1}", at(Cut::Coalesced)),
         held_poll = format_args!("{held_poll:.1}"),
         // What deciding a held head's waits cost: one search of the writes the
         // GPU has not paid for each wait, and how many writes that search
@@ -1392,6 +1400,41 @@ fn take_detile(frame: u64) -> Option<(super::Stream, Vec<super::texture::Staging
             }
         }
     }
+}
+
+/// mac: a change of larp's streamed handles landed between two refreshes
+/// (`MIX_LARP_STREAM_AHEAD=1`, `larp_textures::stream_ahead`): its drain runs
+/// now, on the thread that landed it, instead of at the frame's next refresh.
+///
+/// This is what `queue::upload_viewed` does for a mid-frame `sync_heaps` upload,
+/// on the same lock and through the same job: the copies it records are
+/// committed in `SUBMIT`'s order like every other buffer, so a batch enqueued
+/// before them cannot run after, and the copies read bytes of ours (the handle's
+/// staging), not title pages. Only the drain runs, not the frame's own refresh:
+/// `refresh_untried` and the frame's textures are not this thread's business.
+///
+/// The budget is the frame's, not this thread's: `larp_textures::hand_over` is
+/// the frame's own `drain`, with the frame's `Slot` and the frame's `Room`, so a
+/// frame detiles no more than it did and the render thread is not asked for
+/// anything new --- it waits for `UPLOAD_LOCK`, as it already does for another
+/// thread's mid-frame upload, and only for what the frame's budget already
+/// allowed.
+pub(super) fn ahead() {
+    if super::metal().is_none() || !super::larp_textures::pending() {
+        return;
+    }
+    let _guard = {
+        let _at = stall_watch::enter(Site::UploadLock);
+        UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    let _at = stall_watch::enter(Site::UploadViewed);
+    let frame = crate::frame::current();
+    let mut uploads = super::Stream::default();
+    let staging = super::larp_textures::hand_over(&mut uploads, frame);
+    if uploads.is_empty() {
+        return;
+    }
+    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: Box::new(uploads), staging });
 }
 
 /// The uploads frame `frame`'s viewed textures need, detiled into a stream of
@@ -1666,20 +1709,6 @@ fn workers() {
                         // A queued `Batch` is merged into this one, up to the
                         // word cap and the early cut, with a barrier word
                         // between the two pieces' segments.
-                        //
-                        // `MIX_METAL_COALESCE_US=<us>`: with nothing queued
-                        // behind this buffer, wait up to that long for the
-                        // frame's next piece instead of committing this one
-                        // alone. Two pieces with no `Signal`, `Present`,
-                        // `Refresh`, `Uploads` or `Sync` between them are one
-                        // order on one queue, so one buffer of them gives the
-                        // same GPU order as two; what changes is when the GPU
-                        // is handed the first of them.
-                        let window = coalesce_us().map(|us| Instant::now() + us);
-                        // Whether the last thing this loop did was wait for the
-                        // next piece: the batch it then merges is the one the
-                        // window bought (`Cut::Coalesced`).
-                        let mut waited = false;
                         loop {
                             if full {
                                 break;
@@ -1705,10 +1734,6 @@ fn workers() {
                                 owed.pins.extend_from(next_owed.pins);
                                 owed.staging.extend(next_owed.staging);
                                 note(Cut::Merges as usize);
-                                if waited {
-                                    note(Cut::Coalesced as usize);
-                                    waited = false;
-                                }
                                 full = early.is_some_and(|early| {
                                     early.full(owed.segments.len(), crate::metal_early::estimate_us(words.len(), 0))
                                 });
@@ -1716,19 +1741,7 @@ fn workers() {
                             }
                             // A `Signal` or any other job in front keeps its
                             // place: this buffer is committed first.
-                            let Some(deadline) = window else { break };
-                            if !q.is_empty() {
-                                break;
-                            }
-                            let now = Instant::now();
-                            if now >= deadline {
-                                break;
-                            }
-                            let (next, _) = SUBMIT_CV
-                                .wait_timeout(q, deadline - now)
-                                .unwrap_or_else(|e| e.into_inner());
-                            q = next;
-                            waited = true;
+                            break;
                         }
                     }
                     // Nothing is queued behind it, so it becomes a command

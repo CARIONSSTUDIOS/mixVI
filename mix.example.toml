@@ -32,6 +32,16 @@ test_titles = []
 # variable for it, so a mistyped one cannot cost the keys.
 layout = 'pc'
 
+# The key that flips the layer at once and sends nothing, to resync after a
+# cutscene: the backquote under Esc.
+resync = '`'
+
+# A second key that flips the layer when it comes up, for anyone who would
+# rather not press the resync key in a car. Off by default: 'F' opens doors and
+# starts interactions far more often than it enters a vehicle, and a wrong layer
+# on foot turns W into the right trigger.
+# enter_or_leave = 'F'
+
 # 'cursor' recentres the pointer instead of reading raw input, for a Wine that
 # delivers no WM_INPUT.
 mouse = 'raw'

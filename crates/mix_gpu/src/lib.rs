@@ -81,6 +81,11 @@ pub mod larp_pager;
 mod capture;
 #[cfg(any(windows, test))]
 mod caption;
+// mac: a texture the card wrote some subresources of keeps those and takes the
+// others from title memory again (`MIX_CARD_MIPS_TRACK`, off by default);
+// plain std, so its rules' tests run everywhere.
+#[cfg(any(windows, test))]
+mod card_mips;
 #[cfg(any(windows, test))]
 mod census_fast;
 #[cfg(any(windows, test))]
@@ -202,6 +207,10 @@ pub(crate) mod metal;
 /// (`crate::metal`'s residency set); plain std, so its rules' tests run
 /// anywhere.
 pub(crate) mod metal_residency;
+/// mac: where a present's memory maintenance runs (`MIX_RAMLINE_BESIDE=1`);
+/// plain std, so its rules' tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod metal_ramline;
 /// mac: `MIX_METAL_SPLIT_LAZY_WRAPS`, the cut a refused lazily wrapped
 /// chunk gets; plain std, so its rules' tests run anywhere.
 #[cfg(any(windows, test))]
@@ -328,6 +337,12 @@ mod waitstats;
 // the first part of a frame while the rest is encoded
 // (`MIX_METAL_EARLY_COMMIT`); plain std, so its tests run everywhere.
 mod metal_early;
+// mac: which console addresses hold a cached copy of a title texture, in
+// address order, so an aliasing barrier finds the copies it must drop by
+// looking at the range rather than at every copy the cache holds; plain std, so
+// its tests run everywhere.
+#[cfg(any(windows, test))]
+mod copy_index;
 // mac: where a frame's dirty textures are detiled -- the submit worker or a
 // thread of its own instead of the render thread (`MIX_METAL_ASYNC_UPLOAD`,
 // `MIX_DETILE_EARLY`); plain std, so its tests run everywhere.
@@ -347,6 +362,12 @@ mod standin_why;
 // mac: which programs' draws named a slot still standing in after the draw's
 // make (`MIX_STANDIN_BY_PROGRAM`); plain std, so its tests run everywhere.
 mod standin_by_program;
+// mac: the bytes of title memory a copy claims when a range changes hands are
+// the ones it holds, not its whole layout, so a packed neighbour does not drop
+// it (`MIX_STALE_PACKED`, off by default); plain std, so its tests run
+// everywhere.
+#[cfg(any(windows, test))]
+mod stale_packed;
 // mac: a dispatch that writes through a slot holding the port's stand-in
 // writes into a dummy nothing reads (`MIX_UAV_STANDIN_FIX`, and the frame
 // line's `uav_standins`); plain std, so its tests run everywhere.

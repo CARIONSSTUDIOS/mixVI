@@ -3854,13 +3854,25 @@ fn stand_in(dxgi: u32) -> Option<u64> {
         .map(|(_, id)| *id)
 }
 
+/// A typed buffer view kept for a wrap: its Metal handle, the resource id a
+/// slot names it by, and the frame it was last handed out on (what
+/// [`evict_cold_typed`] ages it by).
+struct TypedView {
+    view: Handle,
+    id: u64,
+    last: AtomicU64,
+}
+
 /// Sharded by wrap instance id: typed buffer views keyed by `wrap_id` ->
-/// `(buffer handle, offset in it, texels, Metal format) -> (view handle, resource id)`.
+/// `(buffer handle, offset in it, texels, Metal format) -> view`.
 /// Keying by `wrap_id` makes [`wrap_gone`] O(1) instead of scanning the shard.
 const TYPED_SHARDS: usize = 16;
 type TypedKey = (Handle, u64, u64, u64);
-type TypedMap = HashMap<u64, HashMap<TypedKey, (Handle, u64)>>;
+type TypedMap = HashMap<u64, HashMap<TypedKey, TypedView>>;
 static TYPED: [RwLock<Option<TypedMap>>; TYPED_SHARDS] = [const { RwLock::new(None) }; TYPED_SHARDS];
+/// The typed buffer views alive over every shard: below [`TYPED_CAP`] there is
+/// nothing for [`evict_cold_typed`] to look at.
+static TYPED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[inline]
 fn typed_shard(wrap_id: u64) -> &'static RwLock<Option<TypedMap>> {
@@ -4368,22 +4380,25 @@ fn typed_view_inner(
     }
     let key = (place.handle, place.offset, width, format);
     let shard = typed_shard(place.wrap_id);
-    if let Some(&(_, id)) = shard
+    if let Some(tv) = shard
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|m| m.get(&place.wrap_id))
         .and_then(|w| w.get(&key))
     {
-        return Ok(id);
+        tv.last.store(crate::frame::current(), Ordering::Relaxed);
+        return Ok(tv.id);
     }
     let mut typed = shard.write().unwrap_or_else(|e| e.into_inner());
     let by_wrap = typed.get_or_insert_with(HashMap::new).entry(place.wrap_id).or_default();
-    if let Some(&(_, id)) = by_wrap.get(&key) {
-        return Ok(id);
+    if let Some(tv) = by_wrap.get(&key) {
+        tv.last.store(crate::frame::current(), Ordering::Relaxed);
+        return Ok(tv.id);
     }
     let v = crate::metal::metal().and_then(|m| m.buffer_view(place.handle, place.offset, width, format, bytes)).ok_or(4usize)?;
-    by_wrap.insert(key, (v.handle, v.resource_id));
+    by_wrap.insert(key, TypedView { view: v.handle, id: v.resource_id, last: AtomicU64::new(crate::frame::current()) });
+    TYPED_COUNT.fetch_add(1, Ordering::Relaxed);
     Ok(v.resource_id)
 }
 
@@ -4398,7 +4413,8 @@ pub(crate) fn take_wrap_views(wrap_id: u64) -> Vec<Handle> {
         .as_mut()
         .and_then(|m| m.remove(&wrap_id))
     {
-        views.extend(removed.into_values().map(|(view, _)| view));
+        TYPED_COUNT.fetch_sub(removed.len(), Ordering::Relaxed);
+        views.extend(removed.into_values().map(|tv| tv.view));
     }
     if SHADOW_TYPED_COUNT.load(Ordering::Relaxed) != 0
         && let Some(removed) = SHADOW_TYPED
@@ -4424,6 +4440,106 @@ pub(crate) fn take_wrap_views(wrap_id: u64) -> Vec<Handle> {
 pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
     forget_uses(wrap_id);
     take_wrap_views(wrap_id)
+}
+
+/// How many typed buffer views the run keeps before [`evict_cold_typed`] looks
+/// at them: a live descriptor slot's view is the point of the cache, and a few
+/// thousand of them is a working set, not a leak.
+const TYPED_CAP: usize = 2048;
+
+/// Retires the typed buffer views no live descriptor-heap slot has named for
+/// `idle` frames, and returns their handles to bury once the GPU has run what
+/// it was given (`crate::metal::memory::bury_view`).
+///
+/// This is macbox-gdk `f40cdf1`'s phase 20, the pass that kept a long-lived
+/// ring or heap wrap from accumulating hundreds of thousands of leaked
+/// `MTLTexture` buffer views in `Malloc Tiny`. A view goes only when nothing
+/// names its `resource_id`: the slot a shader reads it through holds that id,
+/// and the GPU reads it when the slot is bound, so a view a slot still names
+/// stays ([`crate::metal_residency::cold_typed_view_goes`]). The scan is the
+/// one [`wrap_in_use`] makes — the chunks [`USES`] records for the wrap — and
+/// the caller holds `memory::BUILDING.write()`, so no sync can install a view
+/// between the scan and the removal.
+pub(crate) fn evict_cold_typed(frame: u64, idle: u64) -> Vec<Handle> {
+    if TYPED_COUNT.load(Ordering::Relaxed) <= TYPED_CAP {
+        return Vec::new();
+    }
+    // The wraps that have a view cold enough to go: what the heap scan below
+    // has to look for. Nothing else is looked at.
+    let mut wraps: Vec<u64> = Vec::new();
+    for shard in &TYPED {
+        let guard = shard.read().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.as_ref() else { continue };
+        for (&wrap_id, by_wrap) in map {
+            if by_wrap.values().any(|tv| frame.saturating_sub(tv.last.load(Ordering::Relaxed)) >= idle) {
+                wraps.push(wrap_id);
+            }
+        }
+    }
+    if wraps.is_empty() {
+        return Vec::new();
+    }
+    let named = named_view_ids(&wraps);
+    let mut gone = Vec::new();
+    for shard in &TYPED {
+        let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.as_mut() else { continue };
+        map.retain(|_, by_wrap| {
+            let before = by_wrap.len();
+            by_wrap.retain(|_, tv| {
+                if !crate::metal_residency::cold_typed_view_goes(frame, tv.last.load(Ordering::Relaxed), idle, named.contains(&tv.id)) {
+                    return true;
+                }
+                gone.push(tv.view);
+                false
+            });
+            TYPED_COUNT.fetch_sub(before - by_wrap.len(), Ordering::Relaxed);
+            !by_wrap.is_empty()
+        });
+    }
+    gone
+}
+
+/// The resource ids of the typed buffer views the live descriptor heaps' slots
+/// name from any of `wraps`: every slot of a chunk [`USES`] records for one of
+/// them whose `slot_wraps` word still says it (the chunks [`wrap_in_use`]
+/// scans, collecting the view instead of answering whether there is one).
+fn named_view_ids(wraps: &[u64]) -> FastSet<u64> {
+    let mut chunks: Vec<(usize, u32)> = Vec::new();
+    for &wrap_id in wraps {
+        let uses = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner());
+        let Some(list) = uses.as_ref().and_then(|map| map.get(&wrap_id)) else { continue };
+        chunks.extend(list.iter().copied());
+    }
+    let mut named = FastSet::default();
+    if chunks.is_empty() {
+        return named;
+    }
+    chunks.sort_unstable();
+    chunks.dedup();
+    let wanted: FastSet<u64> = wraps.iter().copied().collect();
+    let heaps: HashMap<usize, Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
+    };
+    for (heap, chunk) in chunks {
+        let Some(h) = heaps.get(&heap) else { continue };
+        let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
+        let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.count as usize);
+        for slot in first..last {
+            if !wanted.contains(&(h.slot_wraps[slot].load(Ordering::Relaxed) & WRAP_MASK)) {
+                continue;
+            }
+            // SAFETY: inside the heap's entries, which `write_entry` stores as
+            // three atomic words, so this reads a whole view id, old or new.
+            let words = unsafe { &*h.entries.add(slot).cast::<[AtomicU64; 3]>() };
+            let view = words[1].load(Ordering::Acquire);
+            if view != 0 {
+                named.insert(view);
+            }
+        }
+    }
+    named
 }
 
 /// The address a slot waits on for a view of `size` bytes at `address` that

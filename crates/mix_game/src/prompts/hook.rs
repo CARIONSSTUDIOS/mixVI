@@ -17,10 +17,12 @@ use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+#[cfg(windows)]
+use std::time::Instant;
 
 use mix_core::input::{Device, Layer};
 #[cfg(windows)]
-use mix_core::input;
+use mix_core::input::{self, ProbeSource, SignalProbe};
 use mix_formats::gfx;
 
 use super::{Glyph, Refusal, key_caps};
@@ -100,6 +102,47 @@ static TITLE: OnceLock<Title> = OnceLock::new();
 /// Whether a movie has been answered with a copy yet, so that the first
 /// answer is logged.
 static SERVED: AtomicBool = AtomicBool::new(false);
+
+/// `MIX_INPUT_SIGNAL_PROBE`'s state: the store asks on the loading thread,
+/// and the probe's first line says what it does (`mix_core::input`).
+#[cfg(windows)]
+static SIGNAL: Mutex<SignalProbe> = Mutex::new(SignalProbe::new());
+
+/// The probe's line for one request: the kind, the movie asked for and the tag
+/// the store answered with, with the layer in force. Whether a car door or the
+/// pause menu makes the title ask again is the question one run has to answer.
+#[must_use]
+#[cfg_attr(
+    not(windows),
+    expect(dead_code, reason = "only the Windows hook reports a request")
+)]
+fn request_line(kind: u32, name: &str, tag: &str, layer: Layer) -> String {
+    format!(
+        "input signal: prompts kind={kind} name=\"{name}\" tag=\"{tag}\" layer=\"{}\"",
+        layer.name()
+    )
+}
+
+/// The microseconds since the probe's clock started, for its once-a-second
+/// rule.
+#[cfg(windows)]
+fn probe_now() -> u64 {
+    static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(Instant::now);
+    START.elapsed().as_micros() as u64
+}
+
+/// Logs one request when the probe is on and a line is due. Never called with
+/// the movie lock held.
+#[cfg(windows)]
+fn probed(kind: u32, name: &str, tag: &str) {
+    let due = SIGNAL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .due(ProbeSource::Request, probe_now());
+    if due {
+        tracing::info!("{}", request_line(kind, name, tag, input::layer()));
+    }
+}
 
 /// Warnings logged once each, however often their cause comes back.
 #[derive(Clone, Copy, Debug)]
@@ -570,6 +613,13 @@ unsafe fn acted(title: &Title, out: *mut UiString, location: *const Location) {
     let Some(memory) = InMemory::parse(answer.as_str()) else {
         return;
     };
+    // macOS port: `MIX_INPUT_SIGNAL_PROBE`, the search for a real vehicle
+    // signal: what the title asks the store for, and when, so one run can say
+    // whether a car door or the pause menu makes it ask again. The name is the
+    // movie asked for; the record's parent path is not read.
+    // SAFETY: the caller's record and answer string, live for this call.
+    let asked = unsafe { UiText::read(name) };
+    probed(kind, asked.as_ref().map(UiText::as_str).unwrap_or_default(), memory.tag);
     match request {
         // SAFETY: the store has just read the movie into the bytes it names.
         Request::HandedOver => unsafe { keep(&memory) },
@@ -590,7 +640,7 @@ mod tests {
     use super::super::fixtures::{icon_movie, known_icons, parts};
     use super::{
         InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES, UiString, UiText,
-        address_text, check, redrawn, serve, served, store, title_for,
+        address_text, check, redrawn, request_line, serve, served, store, title_for,
     };
 
     /// A square half an em wide on the baseline, clockwise with y up.
@@ -716,6 +766,21 @@ mod tests {
         let mut parts = parts(&known_icons());
         parts.shapes.push(marker);
         parts.movie()
+    }
+
+    /// The probe's line: the kind, the movie asked for, the tag the store
+    /// answered with and the layer, which is what a run reads to tell a car
+    /// door from a pause menu.
+    #[test]
+    fn the_signal_probe_names_the_request_and_the_layer() {
+        assert_eq!(
+            request_line(3, "gamepad_icons.gfx", "UI:mem:1", Layer::OnFoot),
+            "input signal: prompts kind=3 name=\"gamepad_icons.gfx\" tag=\"UI:mem:1\" layer=\"On foot\""
+        );
+        assert_eq!(
+            request_line(0, "", "UI:mem:2", Layer::Driving),
+            "input signal: prompts kind=0 name=\"\" tag=\"UI:mem:2\" layer=\"Driving\""
+        );
     }
 
     #[test]

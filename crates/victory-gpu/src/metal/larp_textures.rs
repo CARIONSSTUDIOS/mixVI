@@ -1451,10 +1451,13 @@ mod burst {
         }
         assert!(!pending(), "every change is installed eventually, {HANDLES} handles over {frames:?}");
         assert!(frames.len() > 1, "one frame paid for the whole burst: {frames:?}");
-        // Every frame the backlog was non-empty it got shorter: the budget
-        // spreads the burst, it does not lose a change.
+        // No frame leaves more of the burst behind than it found: the budget
+        // spreads it, it does not lose a change. A frame may hold the count --- it
+        // takes a change out of the ready list a piece at a time (`State::partial`)
+        // and the change stays there until its last piece is in --- so the count is
+        // what must not grow, and the pipeline drains empty at the end above.
         for pair in frames.windows(2) {
-            assert!(pair[1] < pair[0], "a frame made no progress: {frames:?}");
+            assert!(pair[1] <= pair[0], "a frame left more work than it found: {frames:?}");
         }
         for h in &handles {
             let t = texture(*h).unwrap_or_else(|| panic!("{h:#x} shows nothing after the frames paid"));

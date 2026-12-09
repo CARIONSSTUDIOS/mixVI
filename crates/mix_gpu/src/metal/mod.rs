@@ -703,6 +703,11 @@ struct Presenting {
     present_gaps: Vec<Duration>,
     queue_phase_ns: [u64; 6],
     gpu_phase_ns: u64,
+    /// What the last five-second report cost the present, which `report_ms` on
+    /// the frame line prints: the report is the one part of the present path
+    /// that no other field measures, so a run of `MIX_RAMLINE_BESIDE` has
+    /// to know its size before deciding whether the lines move too.
+    last_report_ns: u64,
 }
 
 impl Presenting {
@@ -897,6 +902,7 @@ impl Metal {
         }
         let elapsed = now - since;
         if elapsed >= REPORT {
+            let report_at = Instant::now();
             let frames = p.frames.max(1) as f64;
             let seconds = elapsed.as_secs_f64();
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
@@ -962,6 +968,10 @@ impl Metal {
             // (`slots_stood_in_why`).
             let (slots_kept_stale, slots_stood_in, slots_stood_in_why) =
                 crate::descriptor::metal::stale_stats();
+            // mac: presents whose maintenance went to `mix-ramline`, and
+            // presents that found one still going there and were skipped
+            // (`MIX_RAMLINE_BESIDE=1`).
+            let ramline = crate::metal_ramline::counts();
             // mac: and of those kept, what the window kept them for
             // (`MIX_GHOST_FIX`): `slots_kept_same` is a slot whose picture
             // is the texture its view now names (the case the keep was written
@@ -1105,6 +1115,15 @@ impl Metal {
                 reap_ms = format_args!("{reap_ms:.1}"),
                 complete_ms = format_args!("{complete_ms:.1}"),
                 present_ms = format_args!("{:.2}", p.cpu_ns as f64 / 1e6 / frames),
+                // mac: how many presents `MIX_RAMLINE_BESIDE=1` handed the
+                // maintenance of to `mix-ramline` and how many it skipped,
+                // since the run began: what tells whether the switch is
+                // dropping presents it cannot keep up with.
+                ramline_runs = ramline.0,
+                ramline_skips = ramline.1,
+                // mac: what the whole of this report, all of its lines and the
+                // counters they take, cost the present the last time it ran.
+                report_ms = format_args!("{:.2}", p.last_report_ns as f64 / 1e6),
                 drawable = format_args!("{}x{}", p.size.0, p.size.1),
                 wrapped_mib = bytes >> 20,
                 wraps,
@@ -1314,6 +1333,7 @@ impl Metal {
             // ran in an encoder of their own (`MIX_VISHAIR_PROBE`).
             crate::vishair::report(frame);
             p.report_gaps(frame);
+            p.last_report_ns = report_at.elapsed().as_nanos() as u64;
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
             p.hud_frames = 0;
             p.hud_gpu_ns = 0;

@@ -338,15 +338,57 @@ fn try_state() -> Option<std::sync::MutexGuard<'static, State>> {
 /// At a present of frame `frame` (called on `mix metal submit` or after
 /// `flush_submits`, so all prior submissions are already committed): reaps
 /// finished deferred frees.
+///
+/// `MIX_RAMLINE_BESIDE=1` hands that to [`present_maintenance`] on
+/// `mix-ramline` (`crate::metal_ramline`), so the present only signals it
+/// and goes on to the swap chain; the present keeps the work only when no
+/// thread could be made for it.
 fn note_present_on_submit(frame: u64) {
+    if ramline_beside()
+        && !matches!(
+            crate::metal_ramline::hand(frame, present_maintenance),
+            crate::metal_ramline::Handed::Ours
+        )
+    {
+        return;
+    }
+    present_maintenance(frame);
+}
+
+/// The maintenance a present owes: the textures remade for this frame, then the
+/// deferred frees, the sweeps and the counters of [`super::memory::reap`].
+///
+/// It runs inside the present by default, and on `mix-ramline` with
+/// `MIX_RAMLINE_BESIDE=1`: the same work in the same order, under the same
+/// locks the render thread and the submit worker take, so the second thread
+/// waits where the present did, not on a lock the present does not hold.
+fn present_maintenance(frame: u64) {
     if super::metal().is_none() {
         return;
     }
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     super::memory::trace_reap(frame, "remade textures", super::texture::drain_remade);
     let last = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).last;
     super::memory::reap(frame, last);
     REAP_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// `MIX_RAMLINE_BESIDE=1` (off by default): the maintenance above runs on
+/// `mix-ramline` instead of inside the present. Off until a run compares
+/// it: our own is 0.1-0.4 ms a frame in the middle of the window and up to
+/// 4-6.8 ms a frame in the heaviest ones, not the 100-315 ms present spikes of
+/// the Windows forks (notes in the branch that added it).
+fn ramline_beside() -> bool {
+    static BESIDE: LazyLock<bool> = LazyLock::new(|| {
+        let on = crate::switch::on("MIX_RAMLINE_BESIDE");
+        if on {
+            tracing::info!(
+                "ram line beside: each present's memory maintenance runs on mix-ramline, not inside the present (MIX_RAMLINE_BESIDE=1)"
+            );
+        }
+        on
+    });
+    *BESIDE
 }
 
 /// Enqueues a present onto the async Metal submit worker so `PresentX` never

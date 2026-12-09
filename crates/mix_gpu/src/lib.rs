@@ -207,6 +207,10 @@ pub(crate) mod metal;
 /// (`crate::metal`'s residency set); plain std, so its rules' tests run
 /// anywhere.
 pub(crate) mod metal_residency;
+/// mac: where a present's memory maintenance runs (`MIX_RAMLINE_BESIDE=1`);
+/// plain std, so its rules' tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod metal_ramline;
 /// mac: `MIX_METAL_SPLIT_LAZY_WRAPS`, the cut a refused lazily wrapped
 /// chunk gets; plain std, so its rules' tests run anywhere.
 #[cfg(any(windows, test))]

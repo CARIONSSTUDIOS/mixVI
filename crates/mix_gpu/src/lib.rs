@@ -359,12 +359,6 @@ mod standin_why;
 // mac: which programs' draws named a slot still standing in after the draw's
 // make (`MIX_STANDIN_BY_PROGRAM`); plain std, so its tests run everywhere.
 mod standin_by_program;
-// mac: the bytes of title memory a copy claims when a range changes hands are
-// the ones it holds, not its whole layout, so a packed neighbour does not drop
-// it (`MIX_STALE_PACKED`, off by default); plain std, so its tests run
-// everywhere.
-#[cfg(any(windows, test))]
-mod stale_packed;
 // mac: a dispatch that writes through a slot holding the port's stand-in
 // writes into a dummy nothing reads (`MIX_UAV_STANDIN_FIX`, and the frame
 // line's `uav_standins`); plain std, so its tests run everywhere.

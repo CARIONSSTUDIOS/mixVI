@@ -515,10 +515,6 @@ fn drop_copies_overlapping(start: usize, size: usize) {
     if !has_copies_near(start, size) {
         return;
     }
-    // `MIX_STALE_PACKED`'s narrower claim ([`crate::stale_packed`]), read
-    // once, and how many copies it spared this range.
-    let narrow = crate::stale_packed::on();
-    let mut spared = 0u64;
     let mut evicted = Vec::new();
     {
         let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
@@ -543,40 +539,7 @@ fn drop_copies_overlapping(start: usize, size: usize) {
                 (t.memory, end, t.target)
             })
         });
-        // `MIX_STALE_PACKED` makes the claim narrower than that extent: a
-        // copy made from a mip tail holds only the levels from the tail down
-        // ([`crate::stale_packed`]), and the title packs the next texture right
-        // behind a tail, so a neighbour there used to drop a copy whose bytes
-        // nobody wrote. Its bytes are inside the wide extent, so the scan above
-        // still sees every copy the narrow claim could reach and the narrowing
-        // is applied to its answer. With the switch off the scan's answer stands
-        // as it was.
-        let over: Vec<TexKey> = if narrow {
-            let mut kept = Vec::with_capacity(candidates.len());
-            for k in candidates {
-                let Some(t) = m.get(&k) else { continue };
-                let claims = |narrow: bool| {
-                    crate::stale_packed::claims(
-                        narrow,
-                        start,
-                        size,
-                        t.memory,
-                        t.layout.as_ref(),
-                        t.first_mip,
-                        t.loaded_from(),
-                    )
-                };
-                if claims(true) {
-                    kept.push(k);
-                } else if claims(false) {
-                    spared += 1;
-                }
-            }
-            kept
-        } else {
-            candidates
-        };
-        for k in over {
+        for k in candidates {
             let Some(t) = m.remove(&k) else { continue };
             index.take_at(t.memory, |x| *x == k);
             gputrace::ev(
@@ -594,7 +557,6 @@ fn drop_copies_overlapping(start: usize, size: usize) {
         .unwrap_or_else(|e| e.into_inner())
         .extend(evicted);
     crate::tex_epoch::note_copies_dropped(n);
-    crate::stale_packed::note_kept(spared);
 }
 
 /// Copies whose memory changed hands and whose slots are yet to be stripped.

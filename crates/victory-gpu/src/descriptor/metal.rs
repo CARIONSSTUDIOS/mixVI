@@ -675,6 +675,8 @@ impl MetalHeap {
         }
         // SAFETY: inside our entries.
         unsafe { self.entries.add(index as usize).read() }.gpu
+    }
+
     /// Marks the texture at slot `index` as sampled this frame without cloning its `Arc`.
     #[inline]
     pub(crate) fn note_sampled_at(&self, index: u32) {

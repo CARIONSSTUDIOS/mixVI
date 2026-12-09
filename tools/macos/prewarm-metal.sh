@@ -127,7 +127,9 @@ if [ -s "$receipt" ]; then
     if [ "$valid_build" = 1 ] && has_shader_entries "$shader_dir" && [ -n "$(sed -n "${archives_line}p" "$receipt")" ] &&
         tail -n "+$archives_line" "$receipt" | while IFS= read -r archive; do [ -s "$archive" ] || exit 1; done; then
         printf 'Metal prewarm: using the prepared shader and pipeline caches\n' >&2
-        if [ "${MIX_PREWARM_WINDOW:-1}" != 0 ]; then
+        if [ -n "${MIX_PREWARM_LOG_FILE:-}" ]; then
+            printf 'mixVI prewarm reused\n' >"$MIX_PREWARM_LOG_FILE"
+        elif [ "${MIX_PREWARM_WINDOW:-1}" != 0 ]; then
             log=$(mktemp "$receipts/prewarm.XXXXXXXX")
             printf 'mixVI prewarm reused\n' >"$log"
             start_loading
@@ -148,7 +150,11 @@ if [ "$rebuild" = 1 ]; then
     cache_dir="$build_dir"
 fi
 
-log=$(mktemp "$receipts/prewarm.XXXXXXXX")
+if [ -n "${MIX_PREWARM_LOG_FILE:-}" ]; then
+    log=$MIX_PREWARM_LOG_FILE
+else
+    log=$(mktemp "$receipts/prewarm.XXXXXXXX")
+fi
 if [ "$rebuild" = 1 ]; then
     printf 'Metal prewarm: rebuilding all shaders and pipelines for this build and profile\n' >&2
 else

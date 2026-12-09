@@ -42,6 +42,10 @@ mod menu;
 // (benchmark routes).
 #[path = "gameinput_script.rs"]
 mod gameinput_script;
+// macOS port: `VICTORY_INPUT_RECORD=<file>`, the pad the title receives written
+// as a timeline `VICTORY_INPUT_SCRIPT` replays (a person's walk, once).
+#[path = "gameinput_record.rs"]
+mod gameinput_record;
 
 /// A `VICTORY_KEYS` key: one of the layout's key names (`gameinput_keys.rs`),
 /// so a script can press what the layout can send: a letter, a digit,
@@ -567,6 +571,8 @@ struct State {
     mac: mac::Mac,
     /// macOS port: `VICTORY_INPUT_SCRIPT`'s timeline (`gameinput_script.rs`).
     script: Option<gameinput_script::Runner>,
+    /// macOS port: `VICTORY_INPUT_RECORD`'s file (`gameinput_record.rs`).
+    record: Option<gameinput_record::Recorder>,
     /// macOS port: the `[input]` layout the keys fold through.
     keys: keys::Layout,
     /// macOS port: the layer, and the keys that change it.
@@ -625,6 +631,7 @@ impl Hub {
                 running: Vec::new(),
                 mac: mac::Mac::default(),
                 script: None,
+                record: None,
                 keys: keys::Layout::new(&input()),
                 flip: keys::Flipper::default(),
                 look: {
@@ -670,6 +677,8 @@ impl Hub {
         hub.state().mac = mac::Mac::from_env();
         // macOS port: the benchmark route, if this run was given one.
         hub.state().script = gameinput_script::Runner::from_env();
+        // macOS port: the walk this run records, if it was asked to.
+        hub.state().record = gameinput_record::Recorder::from_env();
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -866,12 +875,17 @@ impl State {
         #[cfg(not(any(test, feature = "diagnostics")))]
         let _ = (&mut pads, scripted);
         let any_pad = pads.iter().any(Option::is_some);
+        let mut host: Option<PadState> = None;
         for (slot, pad) in pads.into_iter().enumerate() {
             let pad = self.mac.latch(slot, pad, now);
+            host = host.or(pad);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then_some(keyboard);
         let fallback = self.mac.latch(FALLBACK, fallback, now);
+        // macOS port: the pad the title reads here is a host pad's, or the
+        // keyboard's stand-in while none is connected (`VICTORY_INPUT_RECORD`).
+        self.record(host.or(fallback), now);
         self.update(
             devices,
             FALLBACK,
@@ -902,9 +916,23 @@ impl State {
         let pad = self
             .mac
             .latch(FALLBACK, Some(mac::one_pad(keyboard, &pads)), now);
+        // macOS port: the one pad the title reads is what a recording keeps
+        // (`VICTORY_INPUT_RECORD`).
+        self.record(pad, now);
         self.update(devices, FALLBACK, pad.map(Value::Pad), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
+    }
+
+    /// macOS port: hands the pad the title receives to the recorder
+    /// (`VICTORY_INPUT_RECORD`), in the game seconds the scripts count in.
+    fn record(&mut self, pad: Option<PadState>, now: u64) {
+        let Some(pad) = pad else { return };
+        let Some(record) = self.record.as_mut() else {
+            return;
+        };
+        let (frames, _) = victory_gpu::queue::last_presented();
+        record.step(pad, now as f64 / 1_000_000.0, frames);
     }
 
     /// macOS port: the title took a reading of device `index`. The mouse's
@@ -2171,6 +2199,39 @@ mod tests {
     }
 
     /// `VICTORY_INPUT_SCRIPT`: while a route runs, its pad is the only pad.
+    /// `VICTORY_INPUT_RECORD` keeps the pad the title reads: the one pad of the
+    /// `pc` layout, with the host pad merged into the keyboard's stand-in, and
+    /// the keyboard's own keys, in the seconds the scripts count in.
+    #[test]
+    fn the_recorder_keeps_the_pad_the_title_reads() {
+        let (hub, host) = fake_with(true);
+        let path = std::env::temp_dir().join(format!(
+            "mixvi-record-{}-{:?}.txt",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let file = path.to_str().expect("a UTF-8 temp path").to_owned();
+        hub.state().record = Some(gameinput_record::Recorder::of(&file).expect("a recorder"));
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: B,
+            left_y: 1.0,
+            ..Default::default()
+        });
+        hub.poll();
+        // The keyboard presses into the same pad, as `VICTORY_KEYS` does.
+        host.lock().unwrap().keys = vec![key(0x0D)];
+        hub.poll();
+        // Close the file before reading it.
+        let _ = hub.state().record.take();
+        let text = std::fs::read_to_string(&path).expect("the recording");
+        let _ = std::fs::remove_file(&path);
+        assert!(text.starts_with("# Recorded by VICTORY_INPUT_RECORD"), "{text}");
+        assert!(text.contains("clock game"), "{text}");
+        assert!(text.contains(" B down"), "{text}");
+        assert!(text.contains(" LY 1.00"), "{text}");
+        assert!(text.contains(" A down"), "{text}");
+    }
+
     #[test]
     fn the_input_script_takes_the_host_pads_place() {
         let (hub, host) = fake_with(true);

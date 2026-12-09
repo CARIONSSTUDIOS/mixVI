@@ -174,8 +174,8 @@ impl Tables {
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
     /// words, then 255 dictionary entries per format in format order: BC1
     /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (u8 mode,
-    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
-    /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
+    /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 16 + 16 i16).
+    /// Little-endian, no padding. Every model must tile 65536.
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
@@ -280,10 +280,10 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
+                // All 32 index slots follow the widths directly: pixel 0 is
+                // the first word (which repeats the widths in all entries but
+                // the first), as `BCPackDecompress` decodes it.
+                for v in ix.ix.as_flattened_mut() {
                     *v = r.u16() as i16;
                 }
                 (ep, ix)
@@ -2432,15 +2432,257 @@ mod tests {
         assert!(n > 0);
     }
 
-    /// A dictionary entry stands in for a block the decoder made: a set with
-    /// 0 index bits holds no indices, and pixel 0 is the anchor (top bit clear).
+    /// A dictionary entry stands in for a block the decoder made: the 32 index
+    /// words follow the widths directly, pixel 0 first (which repeats the
+    /// widths in every entry but the first), and a set with 0 index bits holds
+    /// no indices.
     #[test]
     fn bc7_dictionary_indices_line_up() {
         let t = Tables::builtin().unwrap();
         for (k, (_, ix)) in t.bc7.iter().enumerate() {
-            let anchor = 0..1 << (ix.bits[0] - 1);
-            let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
-            assert!(ok, "entry {k}: {:?}", ix.ix);
+            assert!(
+                ix.bits[1] != 0 || ix.ix[1][1..] == [0; 15],
+                "entry {k}: {:?}",
+                ix.ix
+            );
+            if k > 0 {
+                let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
+                assert_eq!(ix.ix[0][0], widths, "entry {k}");
+            }
         }
+    }
+
+    /// What `BCPackDecompress` makes of blocks that reference dictionary
+    /// entries 0, 1, 3, 10 and 254, as hex, read off the reference decoder
+    /// (`the_reference_decoder_reads_the_bc7_dictionary_as_we_do`). Each is the
+    /// entry's endpoints and its 32 index words as a BC7 block.
+    const DICTIONARY_BLOCKS: [(usize, &str); 5] = [
+        (0, "40000000000000001400000000000000"),
+        (1, "40000000000000002c0000e00e0e000e"),
+        (3, "400000000000000028ce3eceeec1edcf"),
+        (10, "40e0eff7eb640080491cefdbecdcedcc"),
+        (254, "c0dfeff75b7dfeff490a4f110bbddc4b"),
+    ];
+
+    /// A block that references a dictionary entry with no residual decodes to
+    /// that entry, as the reference decoder has it. Shifting the index words by
+    /// one makes every one of these wrong.
+    #[test]
+    fn a_dictionary_entry_decodes_where_the_reference_says() {
+        let t = Tables::builtin().unwrap();
+        let (widths, per) = super::layout(7);
+        let shapes = [3u8; 16];
+        for (k, want) in DICTIONARY_BLOCKS {
+            let records = [bc7_dictionary_record(1 + k)];
+            let src = stream_with(&t, widths, &shapes, per, &records, 4096);
+            let mut got = [0u8; 16];
+            decode(7, &src, &mut got, &t).unwrap();
+            let want = hex(want);
+            assert!(got == want, "entry {k}: {got:02x?} is not {want:02x?}");
+        }
+    }
+
+    /// The 16 bytes a 32-character hex string names.
+    fn hex(s: &str) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap();
+        }
+        out
+    }
+
+    /// `interleave`'s inverse.
+    fn spread_back(v: u8) -> (u8, u8) {
+        let bits = |shift: u32| (0..4).fold(0u8, |acc, k| acc | (v >> (2 * k + shift) & 1) << k);
+        (bits(0), bits(1))
+    }
+
+    /// A BC7 record that references `r` for both endpoints and indices with no
+    /// residual, in mode 6 (one subset, 4-bit indices): so the block it stands
+    /// for is exactly the referenced dictionary entry.
+    fn bc7_dictionary_record(r: usize) -> Vec<u8> {
+        let mut s = vec![0u8; 32];
+        let (low, high) = spread_back(r as u8);
+        s[2] = low;
+        s[3] = high;
+        s[30] = 20; // control code 20 is mode 6
+        s
+    }
+
+    /// Our decode of blocks that reference the BC7 dictionary against
+    /// `BCPackDecompress`, the format's reference decoder, and what that same
+    /// packer's streams say about how often the dictionary is used at all.
+    /// Ignored: it needs the SDK's `BCPack.dll` (`VICTORY_GDK_BIN`).
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs BCPack.dll from your own Microsoft GDK (VICTORY_GDK_BIN)"]
+    fn the_reference_decoder_reads_the_bc7_dictionary_as_we_do() {
+        use std::ffi::{CStr, c_void};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryW(name: *const u16) -> *mut c_void;
+            fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+        }
+        type Decompress = unsafe extern "C" fn(usize, *mut u8, usize, *const u8, usize) -> i32;
+        type Compress =
+            unsafe extern "C" fn(usize, *mut usize, *mut u8, usize, *const u8, usize) -> i32;
+        let folder = std::env::var_os("VICTORY_GDK_BIN").expect("VICTORY_GDK_BIN");
+        let path = std::path::Path::new(&folder).join("BCPack.dll");
+        let name: Vec<u16> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+        let export = |symbol: &CStr| {
+            // SAFETY: plain Win32 calls with NUL-terminated names.
+            unsafe {
+                let module = LoadLibraryW(name.as_ptr());
+                assert!(!module.is_null(), "cannot load {}", path.display());
+                let f = GetProcAddress(module, symbol.as_ptr().cast());
+                assert!(
+                    !f.is_null(),
+                    "BCPack.dll lacks {}",
+                    symbol.to_string_lossy()
+                );
+                f
+            }
+        };
+        // SAFETY: both exports have the signatures above (the SDK's
+        // BCPack.h), and the module stays loaded until the process ends.
+        let (unpack, pack) = unsafe {
+            (
+                std::mem::transmute::<*mut c_void, Decompress>(export(c"BCPackDecompress")),
+                std::mem::transmute::<*mut c_void, Compress>(export(c"BCPackCompress")),
+            )
+        };
+        let reference = |packed: &[u8], len: usize| {
+            let mut out = vec![0u8; len];
+            // SAFETY: both buffers are as long as the sizes passed.
+            let hr = unsafe { unpack(7, out.as_mut_ptr(), len, packed.as_ptr(), packed.len()) };
+            assert!(hr >= 0, "the reference decoder failed ({hr:#x})");
+            out
+        };
+
+        let bytes = include_bytes!("bcpack-tables.bin");
+        let t = Tables::parse(bytes).unwrap();
+        let (widths, per) = super::layout(7);
+        let shapes = [3u8; 16];
+        let stream = |records: &[Vec<u8>]| stream_with(&t, widths, &shapes, per, records, 4096);
+
+        // A reference to an earlier block first: the streams are built right,
+        // so the dictionary is the only thing that can make a block differ.
+        let control = stream(&[bc7_dictionary_record(0), bc7_dictionary_record(1)]);
+        let want = reference(&control, 32);
+        let mut got = [0u8; 32];
+        decode(7, &control, &mut got, &t).unwrap();
+        assert!(got == want[..], "a back reference differs");
+
+        let mut differing = Vec::new();
+        for k in 0..DICTIONARY {
+            let src = stream(&[bc7_dictionary_record(1 + k)]);
+            let want = reference(&src, 16);
+            let mut got = [0u8; 16];
+            decode(7, &src, &mut got, &t).unwrap();
+            if got != want[..] {
+                differing.push(k);
+            }
+        }
+        assert!(
+            differing.is_empty(),
+            "{} of {DICTIONARY} entries decode differently: {:?}",
+            differing.len(),
+            &differing[..differing.len().min(16)]
+        );
+
+        // The round trip beside this one (`tests/gdk_bcpack.rs`) packs random
+        // blocks and compares them to our decode of the packer's stream. The
+        // packer only refers to the dictionary for a block that equals one of
+        // its entries, so count the streams that use it at all: those are the
+        // only ones a wrong dictionary can fail.
+        // The BC7 dictionary is the last 255 entries of the table file, 50
+        // bytes of control word and endpoints plus 66 of widths and indices
+        // each: with all of them zeroed, only a stream that refers to one of
+        // them decodes to anything else.
+        let head = MODELS * BUCKETS * 2 + 256 + 64 + 256 + 64 + 64 + 512 * 2;
+        let plain = 6 + 16 + 8 + 32 + 2 + 16 + 4 + 32;
+        let (at, entry) = (head + DICTIONARY * (plain + 25 + 33), 50 + 66);
+        let mut zero = bytes.to_vec();
+        zero[at..at + DICTIONARY * entry].fill(0);
+        let without = Tables::parse(&zero).unwrap();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            seed.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        let (mut streams, mut using, mut packed) = (0, 0, 0);
+        for count in [64usize, 257, 1000, 4096] {
+            for round in 0..3 {
+                let mut input = vec![0u8; count * 16];
+                for i in 0..count {
+                    let at = i * 16;
+                    let back = if i > 0 {
+                        Some(1 + (next() as usize % i.min(300)))
+                    } else {
+                        None
+                    };
+                    match (next() % 5, back) {
+                        (0, _) | (_, None) => {
+                            for b in &mut input[at..at + 16] {
+                                *b = next() as u8;
+                            }
+                        }
+                        (1 | 2, Some(back)) => {
+                            input.copy_within((i - back) * 16..(i - back) * 16 + 16, at);
+                            if round % 2 == 1 {
+                                for b in &mut input[at + 8..at + 16] {
+                                    *b = next() as u8;
+                                }
+                            }
+                        }
+                        (4, Some(_)) => {
+                            for b in &mut input[at + 8..at + 16] {
+                                *b = next() as u8;
+                            }
+                        }
+                        _ => {}
+                    }
+                    // A valid mode: the packer reads past its buffers on
+                    // reserved ones.
+                    if input[at] == 0 {
+                        input[at] = 1 << (next() % 8);
+                    }
+                }
+                let mut out = vec![0u8; input.len() * 2 + 4096];
+                let mut size = 0usize;
+                // SAFETY: both buffers are as long as the sizes passed.
+                let hr = unsafe {
+                    pack(
+                        7,
+                        &mut size,
+                        out.as_mut_ptr(),
+                        out.len(),
+                        input.as_ptr(),
+                        input.len(),
+                    )
+                };
+                // E_FAIL: the packer would not make the blocks smaller.
+                if hr < 0 || size > out.len() {
+                    continue;
+                }
+                out.truncate(size);
+                let mut ours = vec![0u8; input.len()];
+                let mut bare = vec![0u8; input.len()];
+                decode(7, &out, &mut ours, &t).unwrap();
+                decode(7, &out, &mut bare, &without).unwrap();
+                streams += 1;
+                packed += out.len();
+                if ours != bare {
+                    using += 1;
+                }
+            }
+        }
+        assert!(streams > 0, "the SDK packer packed nothing");
+        println!(
+            "{streams} SDK streams ({packed} bytes) decoded: {using} of them refer to the BC7 \
+             dictionary"
+        );
     }
 }

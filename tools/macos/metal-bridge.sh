@@ -92,7 +92,7 @@ static int ir_trial_on(const char *name)
 // encoder waits for this fence when it starts and updates it when it ends,
 // which keeps all work on the queue in order (to be relaxed later).
 static id<MTLFence> fence;
-#define RES_SHARDS 64
+#define RES_SHARDS 32
 static id<MTLResidencySet> res_shards[RES_SHARDS];
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 // Sharded residency sets: shard 0 holds pooled MTLHeaps (rarely modified after

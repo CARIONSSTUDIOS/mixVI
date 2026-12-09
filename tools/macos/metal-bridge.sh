@@ -2821,23 +2821,9 @@ static void *discord_rpc_loop(void *arg)
             }
         }
         if (fd >= 0) {
-            os_unfair_lock_lock(&hud_lock);
-            double dfps = hud_live_disp_fps;
-            double rfps = hud_live_real_fps;
-            int fg = hud_live_fg;
-            os_unfair_lock_unlock(&hud_lock);
-
-            char state[128];
-            if (dfps > 0.5 && fg && rfps > 0.5) {
-                snprintf(state, sizeof(state), "%s · %.0f fps (%.0f nat)", console_name, dfps, rfps);
-            } else if (dfps > 0.5) {
-                snprintf(state, sizeof(state), "%s · %.0f fps", console_name, dfps);
-            } else {
-                snprintf(state, sizeof(state), "%s", console_name);
-            }
             char det_esc[128], st_esc[256], payload[768], resp[1024];
-            discord_escape_json("mixVI (Apple Silicon)", det_esc, sizeof(det_esc));
-            discord_escape_json(state, st_esc, sizeof(st_esc));
+            discord_escape_json("mixVI", det_esc, sizeof(det_esc));
+            discord_escape_json(console_name, st_esc, sizeof(st_esc));
             int plen = snprintf(payload, sizeof(payload),
                 "{\"cmd\":\"SET_ACTIVITY\",\"args\":{\"pid\":%u,\"activity\":{\"details\":\"%s\",\"state\":\"%s\",\"timestamps\":{\"start\":%lld}}},\"nonce\":\"%llu\"}",
                 pid, det_esc, st_esc, start_epoch, (unsigned long long)nonce++);

@@ -86,7 +86,7 @@ SWIFT
 if [ "$(cat "$stamp" 2>/dev/null || true)" != "$fingerprint" ] || [ ! -x "$host" ] || ! codesign --verify "$app" 2>/dev/null; then
     mkdir -p "$contents/MacOS" "$contents/Resources"
     build_bin=$(mktemp "${app}.bin.XXXXXX")
-    /usr/bin/swiftc -swift-version 5 "$app_src" -o "$build_bin"
+    /usr/bin/swiftc -swift-version 5 -target "$(uname -m)-apple-macos14.0" "$app_src" -o "$build_bin"
     mv -f "$build_bin" "$host"
     chmod 755 "$host"
     rm -f "$contents/MacOS/wine"

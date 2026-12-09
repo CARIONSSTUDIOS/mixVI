@@ -241,7 +241,6 @@ pub(crate) fn resolve_root_view(va: u64) -> (super::Handle, u64, u64, u64, Optio
 /// aligned window, stopping at any unmapped gap) and ensures the span has a
 /// heap pair slot (`Place::id`).
 pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
-    crate::wrap_miss::looked_up();
     const CHUNK: u64 = 16 << 20;
     const MAX_BUF: u64 = 32 << 20;
     let buf = crate::shadow::buffer_holding(va, 1);
@@ -271,14 +270,12 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                     _ => {
                         MISSES.fetch_add(1, Ordering::Relaxed);
                         note_miss();
-                        crate::wrap_miss::found_nothing_at(va, crate::wrap_miss::Site::RootView);
                         return None;
                     }
                 }
             } else {
                 MISSES.fetch_add(1, Ordering::Relaxed);
                 note_miss();
-                crate::wrap_miss::found_nothing_at(va, crate::wrap_miss::Site::RootView);
                 return None;
             }
         }
@@ -767,22 +764,16 @@ pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
 /// open to it, exactly as a lazily wrapped chunk's has been since lazy commits
 /// shipped: same window, same exposure, and closing both is one change.
 pub(crate) fn translate_slot(va: u64, len: u64) -> Option<Place> {
-    // `MIX_METAL_WRAP_MISS_LOG=1` counts this path's misses apart from the
-    // rest (`crate::wrap_miss`): a draw's own buffer slot is the one whose miss
-    // draws a mesh at the origin, and the frame line's total cannot say whether
-    // any of its misses were that.
-    crate::wrap_miss::for_a_slot(|| {
-        if let Some(p) = translate(va, len) {
-            return Some(p);
-        }
-        let retry = crate::slot_miss::retry_on();
-        if crate::slot_miss::unheld(false, retry, || committed_page(va)) == crate::slot_miss::Unheld::WrapPage
-            && wrap_page_holding(va)
-        {
-            return translate(va, len);
-        }
-        None
-    })
+    if let Some(p) = translate(va, len) {
+        return Some(p);
+    }
+    let retry = crate::slot_miss::retry_on();
+    if crate::slot_miss::unheld(false, retry, || committed_page(va)) == crate::slot_miss::Unheld::WrapPage
+        && wrap_page_holding(va)
+    {
+        return translate(va, len);
+    }
+    None
 }
 
 /// Whether the title has memory committed under `va`, within the 64 KiB page
@@ -912,14 +903,12 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
 
 #[track_caller]
 fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(Place, bool)> {
-    crate::wrap_miss::looked_up();
     if va == 0 {
         // An unset slot: the title named no address at all, so no wrap could
         // hold it and none is missing (`wrap_page_holding` has no page at 0
         // either). Counted apart, so the frame line's misses stay the
         // addresses the title named and the port could not place.
         MISS_AT_ZERO.fetch_add(1, Ordering::Relaxed);
-        crate::wrap_miss::found_nothing(va);
         if !fine_on() {
             note_miss();
         }
@@ -1014,7 +1003,6 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
         },
         None => {
             MISSES.fetch_add(1, Ordering::Relaxed);
-            crate::wrap_miss::found_nothing(va);
             note_miss();
             WRAP_CACHE.with(|c| {
                 let mut c = c.borrow_mut();

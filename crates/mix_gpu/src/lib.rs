@@ -16,6 +16,9 @@
 //! libraries recording into title lists. Planned:
 //! `present` (swap chain).
 
+// D3D12 is Windows-only; a native build uses the portable helpers and tests.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 // mac: `MIX_AB`, one switch flipped while the game runs; plain std,
 // so its tests run everywhere.
 mod ab;

@@ -370,16 +370,20 @@ impl Watch {
 /// reads 255 and a button 1 in each report, so a pad held still can keep one
 /// packet for seconds (4 s with the trigger held, 27 November 16:58:23). The
 /// re-arm keeps the reading, so this only sets how soon a still pad is tried.
+#[cfg(any(windows, test))]
 const REARM_STILL: u64 = 3_000_000;
 /// After a re-arm, this long (µs) without a new packet before the second
 /// module decides.
+#[cfg(any(windows, test))]
 const REARM_WAIT: u64 = 2_000_000;
 /// The second module's packet moved this long ago (µs) and ours has not
 /// since: our read is behind. Both modules get each report within
 /// milliseconds of each other.
+#[cfg(any(windows, test))]
 const REARM_BEHIND: u64 = 500_000;
 /// A re-arm still running after this long (µs) never returns. It cancels and
 /// reissues up to four reads, a few milliseconds.
+#[cfg(any(windows, test))]
 const REARM_HUNG: u64 = 2_000_000;
 
 /// What the second XInput module says about a slot.
@@ -497,6 +501,7 @@ impl Rearm {
     }
 
     /// The title set slot `slot`'s rumble (for the log lines).
+    #[cfg(windows)]
     pub(super) fn rumble(&mut self, slot: usize, low: u16, high: u16, now: u64) {
         if let Some(s) = self.slots.get_mut(slot) {
             s.rumble = Some((now, low, high));

@@ -6,6 +6,10 @@
 //! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
+// The emitter uses Windows host shader tooling; a native build uses the
+// portable translation paths.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 pub mod code_patches;
 pub mod dxbc;
 pub mod dxil;

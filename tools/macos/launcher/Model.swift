@@ -4,6 +4,7 @@
 // It runs the repository's own scripts and builds nothing itself.
 import AppKit
 import Foundation
+import GameController
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -18,6 +19,7 @@ enum AppPage: String, CaseIterable, Identifiable {
     case home
     case picture
     case performance
+    case controls
     case builds
     case runs
     case caches
@@ -30,6 +32,7 @@ enum AppPage: String, CaseIterable, Identifiable {
         case .home: "Home"
         case .picture: "Picture"
         case .performance: "Performance"
+        case .controls: "Controls"
         case .builds: "Builds"
         case .runs: "Runs"
         case .caches: "Caches"
@@ -42,12 +45,90 @@ enum AppPage: String, CaseIterable, Identifiable {
         case .home: "house.fill"
         case .picture: "display"
         case .performance: "gauge.with.dots.needle.67percent"
+        case .controls: "gamecontroller.fill"
         case .builds: "hammer.fill"
         case .runs: "chart.xyaxis.line"
         case .caches: "internaldrive.fill"
         case .look: "paintpalette.fill"
         }
     }
+}
+
+/// Preferred input profile shown in the Controls page and forwarded via MIX_* switches.
+enum InputProfile: String, CaseIterable, Identifiable {
+    case auto
+    case dualsense
+    case dualshock4
+    case xbox
+    case keyboardMouse
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: "Auto-detect (Recommended)"
+        case .dualsense: "PlayStation DualSense (PS5)"
+        case .dualshock4: "PlayStation DualShock 4 (PS4)"
+        case .xbox: "Xbox One / Series X|S"
+        case .keyboardMouse: "Keyboard & Mouse"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .keyboardMouse: "keyboard.fill"
+        default: "gamecontroller.fill"
+        }
+    }
+
+    var usesGamepad: Bool { self != .keyboardMouse }
+
+    var mappings: [(action: String, control: String)] {
+        switch self {
+        case .dualsense, .dualshock4:
+            let share = self == .dualsense ? "Create" : "Share"
+            return [
+                ("Confirm / Sprint / Handbrake", "✕ (Xbox A)"),
+                ("Back / Cancel / Reload", "○ (Xbox B)"),
+                ("Jump / Climb", "□ (Xbox X)"),
+                ("Enter / Exit Vehicle", "△ (Xbox Y)"),
+                ("Weapon Wheel / Aim", "L1 / L2"),
+                ("Cover / Shoot / Accelerate", "R1 / R2"),
+                ("Pause Map / Camera View", "Options / \(share)"),
+                ("Phone / Radio / Horn", "D-Pad Up / D-Pad Left / L3"),
+            ]
+        case .xbox, .auto:
+            return [
+                ("Confirm / Sprint / Handbrake", "A"),
+                ("Back / Cancel / Reload", "B"),
+                ("Jump / Climb", "X"),
+                ("Enter / Exit Vehicle", "Y"),
+                ("Weapon Wheel / Aim / Brake", "LB / LT"),
+                ("Cover / Shoot / Accelerate", "RB / RT"),
+                ("Pause Map / Camera View", "Menu / View"),
+                ("Phone / Radio / Horn", "D-Pad Up / D-Pad Left / LS"),
+            ]
+        case .keyboardMouse:
+            return [
+                ("Move / Drive", "W A S D"),
+                ("Camera / Aim / Shoot", "Mouse / Right Click / Left Click"),
+                ("Sprint / Jump", "Left Shift / Space"),
+                ("Enter / Exit Vehicle", "F"),
+                ("Weapon Wheel / Reload", "Tab / R"),
+                ("Pause Map / Confirm", "Esc / Enter"),
+                ("Phone", "Up Arrow"),
+                ("Note", "Native macOS gamepad polling is paused while Keyboard & Mouse is selected."),
+            ]
+        }
+    }
+}
+
+/// Snapshot of a connected macOS GameController device.
+struct ConnectedPad: Identifiable {
+    let id: String
+    let name: String
+    let category: String
+    let battery: String?
 }
 
 /// Selectable visual themes for the launcher backdrop.
@@ -598,9 +679,9 @@ enum Graphics {
     static let presets = [
         Preset(id: "Performance", detail: "Series S, 640×360 scene to 1080p",
                console: "series-s", output: "1280x720", scale: 0.5, upscale: "1920x1080"),
-        Preset(id: "M4 15+ FPS (RT)", detail: "Series S + RT, 742×418 scene to 1080p (stable on 16 GB M4)",
-               console: "series-s", output: profileOutput, scale: 0.58, upscale: profileUpscale),
-        Preset(id: "M4 20+ FPS", detail: "Series S, 832×468 scene to 1080p (tuned for 16 GB M4)",
+        Preset(id: "M4 15+ FPS (RT)", detail: "Series S + RT, 832×468 scene to 1080p (verified 17+ FPS on 16 GB M4)",
+               console: "series-s", output: profileOutput, scale: 0.65, upscale: profileUpscale),
+        Preset(id: "M4 20+ FPS", detail: "Series S, 832×468 scene to 1080p (20+ FPS with RT off)",
                console: "series-s", output: profileOutput, scale: 0.65, upscale: profileUpscale),
         Preset(id: "Measured", detail: "Series S, 1066×600 scene to 1080p (the mixVI profile)",
                console: "series-s", output: profileOutput, scale: profileScale, upscale: profileUpscale),
@@ -759,6 +840,21 @@ final class LauncherModel: ObservableObject {
     @Published var viewedMips = Stored.flag("viewedMips", false) { didSet { save() } }
     @Published var viewedMipFix = Stored.flag("viewedMipFix", true) { didSet { save() } }
 
+    // Controller & input settings (MIX_HOST_PADS, MIX_ONE_PAD, MIX_STICK_DEADZONE, MIX_PAD_RUMBLE).
+    @Published var inputProfile: InputProfile = {
+        let raw = UserDefaults.standard.string(forKey: "inputProfile") ?? ""
+        return InputProfile(rawValue: raw) ?? .auto
+    }() { didSet { save() } }
+    @Published var stickDeadzone: Double = {
+        let v = UserDefaults.standard.double(forKey: "stickDeadzone")
+        return (0.05...0.35).contains(v) ? v : 0.15
+    }() { didSet { save() } }
+    @Published var padRumble = Stored.flag("padRumble", false) { didSet { save() } }
+    @Published var onePad = Stored.flag("onePad", true) { didSet { save() } }
+    @Published var inputRefocus = Stored.flag("inputRefocus", true) { didSet { save() } }
+    @Published var inputLatch = Stored.flag("inputLatch", true) { didSet { save() } }
+    @Published var connectedPads: [ConnectedPad] = []
+
     /// MiB; 0 leaves the launcher's own choice.
     @Published var gpuBudgetMB = Stored.number("gpuBudgetMB", Mac.memoryGB < 20 ? 11100 : 0) { didSet { save() } }
     @Published var textureCacheMB = UserDefaults.standard.integer(forKey: "textureCacheMB") { didSet { save() } }
@@ -815,11 +911,34 @@ final class LauncherModel: ObservableObject {
         } else {
             refresh()
             refreshCaches()
+            refreshControllers()
             loadLatestRun()
             sampleMemory()
             sampler = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.sampleMemory() }
             }
+            for name in [NSNotification.Name.GCControllerDidConnect, NSNotification.Name.GCControllerDidDisconnect] {
+                NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    Task { @MainActor in self?.refreshControllers() }
+                }
+            }
+        }
+    }
+
+    func refreshControllers() {
+        connectedPads = GCController.controllers().enumerated().map { idx, gc in
+            let name = gc.vendorName ?? "Game Controller"
+            let cat = gc.productCategory
+            let battery: String? = gc.battery.map { b in
+                let pct = Int((b.batteryLevel * 100).rounded())
+                switch b.batteryState {
+                case .charging: return "\(pct)% (charging)"
+                case .full: return "100%"
+                case .discharging: return "\(pct)%"
+                default: return nil
+                }
+            } ?? nil
+            return ConnectedPad(id: "\(idx)-\(name)", name: name, category: cat, battery: battery)
         }
     }
 
@@ -942,6 +1061,12 @@ final class LauncherModel: ObservableObject {
         d.set(larpRain, forKey: "larpRain")
         d.set(viewedMips, forKey: "viewedMips")
         d.set(viewedMipFix, forKey: "viewedMipFix")
+        d.set(inputProfile.rawValue, forKey: "inputProfile")
+        d.set(stickDeadzone, forKey: "stickDeadzone")
+        d.set(padRumble, forKey: "padRumble")
+        d.set(onePad, forKey: "onePad")
+        d.set(inputRefocus, forKey: "inputRefocus")
+        d.set(inputLatch, forKey: "inputLatch")
         d.set(gpuBudgetMB, forKey: "gpuBudgetMB")
         d.set(textureCacheMB, forKey: "textureCacheMB")
         d.set(extra, forKey: "extra")
@@ -1170,6 +1295,18 @@ final class LauncherModel: ObservableObject {
             env["MIX_METAL_TEXTURE_VIEWED_MIPS"] = "1"
             if viewedMipFix { env["MIX_METAL_TEXTURE_VIEWED_MIP_FIX"] = "1" }
         }
+
+        // Controller & input switches.
+        if !inputProfile.usesGamepad {
+            env["MIX_HOST_PADS"] = "0"
+        } else {
+            env["MIX_HOST_PADS"] = "1"
+            env["MIX_ONE_PAD"] = onePad ? "1" : "0"
+            env["MIX_PAD_RUMBLE"] = padRumble ? "1" : "0"
+            env["MIX_STICK_DEADZONE"] = String(format: "%.2f", stickDeadzone)
+        }
+        if !inputRefocus { env["MIX_INPUT_REFOCUS"] = "0" }
+        if !inputLatch { env["MIX_INPUT_LATCH"] = "0" }
 
         if gpuBudgetMB > 0 { env["MIX_METAL_WRAP_BUDGET_MB"] = String(gpuBudgetMB) }
         if textureCacheMB > 0 { env["MIX_METAL_TEXTURE_CACHE_MB"] = String(textureCacheMB) }

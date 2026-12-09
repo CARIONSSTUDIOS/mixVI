@@ -104,6 +104,8 @@ if [ "${MIX_GPU:-}" = metal ]; then
   d MIX_METAL_WORLD_MATERIAL_SOURCES 1
   d MIX_METAL_DECAL_DEFERRED_SOURCES 1
   d MIX_METAL_SHADOW_PACK 1
+  d MIX_METAL_SHADOW_REFS 1
+  d MIX_METAL_NO_APP_NAP 1
   d MIX_METAL_HISTOGRAM_SYNC 1
   script_dir="$(cd "$(dirname "$0")" && pwd)"
   repo_root="$(cd "$script_dir/../.." && pwd)"

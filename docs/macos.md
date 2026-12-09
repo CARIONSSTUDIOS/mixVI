@@ -366,10 +366,10 @@ Such a buffer is one host buffer of the region's length, which can exceed 512 Mi
 
 ## App Nap
 
-When macOS puts the game in App Nap, the frame rate can drop while its window is hidden or covered. Look for `Set AppNap state` with `cpu:Y` in the `runningboardd` log. With the native Metal backend, set `MIX_METAL_NO_APP_NAP=1` to keep the process out of App Nap. The switch is off by default. The activity lasts until the process exits and allows idle system sleep.
+When macOS puts the game in App Nap, the frame rate can drop while its window is hidden or covered. Look for `Set AppNap state` with `cpu:Y` in the `runningboardd` log. With the native Metal backend, `MIX_METAL_NO_APP_NAP=1` keeps the process out of App Nap. The mixVI profile sets it; it is off elsewhere. The activity lasts until the process exits and allows idle system sleep.
 
 ```sh
-MIX_MIXVI_PROFILE=1 MIX_METAL_NO_APP_NAP=1 \
+MIX_MIXVI_PROFILE=1 \
   tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console series-s
 ```
 
@@ -416,6 +416,7 @@ None of these changes the default. Each is read from the environment when the ga
 | `MIX_OUTPUT=<W>x<H>` | Sets the title's output size, one of its own modes: 1280x720, 1664x936, 1920x1080, 2560x1440 or 3840x2160. It patches the title's code at load, only where the bytes match build 1.0.2.1, and logs `resolution: ... Done` for each site. On a 16 GB M4 (Series X), 1280x720 brought the GPU time of a world frame from about 8.4 s to 0.86 s. Ported from avatarmanz/VIctory-7900XTX. |
 | `MIX_UI_SIZE=<W>x<H>` | One of the title's modes, written into the largest entry of its display mode list (3840x2160), which the interface is sized from. With `MIX_OUTPUT=1920x1080` alone the button prompts and subtitles are laid out for 3840x2160 and drawn twice too large; `MIX_UI_SIZE=1920x1080` with it is meant to lay them out for the output. Off by default; not yet confirmed in a game run. |
 | `MIX_METAL_SHADOW_PACK=1` | Shadow typed views (copies of title memory for typed views Metal cannot read in place: `RGB32` widened to `RGBA32`, and offsets not a multiple of 16) share 4 MiB blocks, each its size rounded to 256 bytes, instead of a buffer each rounded to 64 KiB. Contents and lifetimes stay as before (copied once when made, released with their wrap; a block goes once nothing in it lives, and no space is handed out twice). The frame line's `shadows`, `shadows_mib` and `shadow_blocks_mib` show the count and memory either way. Off by default; not yet measured in a game run. |
+| `MIX_METAL_SHADOW_REFS=1` | Releases a shadow typed view once no descriptor heap slot holds it, instead of keeping it until its wrap goes. A long-lived buffer the title views at ever new offsets otherwise gains a shadow per offset: standing still for 25 minutes, shadows grew from 3,514 to 20,342 (+56 MiB/min) and Metal device memory by about 63 MiB/min; with the switch, 21 shadows (1 MiB) were alive after 15 minutes. Released views and buffers go through `memory::bury`, so in-flight GPU work keeps them. The `metal shadows made` line counts shadows by path and `released`. The mixVI profile sets it. [PR #117](https://github.com/XIIYAZ/MIXVI/pull/117) |
 | `MIX_RENDER_SCALE=<s>` | 0.5 to 2.0: the title's own upscaler's render scale (2/3 by default, Series X), its render targets' largest size made the same. Above 1.0 the title's own clamp to 1.0 is lifted too, so the render size can be larger than the output; the render size may be at most 3840x2160. Logs one `resolution: render scale ...` line. Tested at 0.5 (4K output) and 1.0; above 1.0 not yet in a game run. |
 | `MIX_RENDER_SIZE=<W>x<H>` | The same as a scale, given as the render size for `MIX_OUTPUT` (needed): the output's shape, 0.5 to 2.0 of it, at most 3840x2160. `MIX_OUTPUT=1920x1080 MIX_RENDER_SIZE=2560x1440` renders the 3D scene at 2560x1440 and outputs 1920x1080. Wins over `MIX_RENDER_SCALE`. Not yet in a game run. |
 | `MIX_UPSCALER=<6\|7>` | Makes the title pick its own upscaler (6) or FidelityFX (7). Not yet tested on a Mac. |

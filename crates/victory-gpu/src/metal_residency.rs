@@ -146,10 +146,11 @@ const TAKES_PER_SWEEP: usize = 256;
 const HARD_AGE: u64 = 2;
 const HARD_TAKES: usize = 1024;
 
-/// Allocations the residency set may hold on a small Mac: the wraps and
-/// pieces of a few GiB, not the tens of thousands a per-texture allocation
-/// reached before the copies went back into pooled heaps.
-const MAX_ALLOCS: u64 = 4096;
+/// Allocations the residency set may hold on a small Mac: enough headroom for
+/// larp's per-chunk stream pager (4,300–6,300 live buffers in Jason's House)
+/// while staying safely below the bridge's 8,192 hard cap and far below the
+/// 12,146-allocation kernel accounting bug.
+const MAX_ALLOCS: u64 = 7168;
 
 /// The Mac's memory below which the switches default on: a smaller Mac's
 /// working set is smaller than the title's commits.

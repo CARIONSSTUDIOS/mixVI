@@ -92,7 +92,7 @@ static int ir_trial_on(const char *name)
 // encoder waits for this fence when it starts and updates it when it ends,
 // which keeps all work on the queue in order (to be relaxed later).
 static id<MTLFence> fence;
-#define RES_SHARDS 32
+#define RES_SHARDS 64
 static id<MTLResidencySet> res_shards[RES_SHARDS];
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 // Sharded residency sets: shard 0 holds pooled MTLHeaps (rarely modified after
@@ -1020,7 +1020,11 @@ static void residency_evicted_mark_locked(id<MTLAllocation> allocation)
 }
 
 /// Puts `allocation` in a shard unless it is already resident.
-static void residency_add_locked(id<MTLAllocation> allocation)
+/// When `commit_now` is non-zero, commits that shard immediately (used by
+/// `make_resident` so `gpuAddress` is live before `pages.rs` publishes it);
+/// callers that loop over a batch pass `0` and call `residency_commit_locked`
+/// once at the end.
+static void residency_add_locked(id<MTLAllocation> allocation, int commit_now)
 {
     if (!residency_members) {
         residency_members = [NSMutableDictionary new];
@@ -1057,10 +1061,12 @@ static void residency_add_locked(id<MTLAllocation> allocation)
     residency_added = 1;
     shard_ops[s]++;
     residency_ops++;
-    // Commit every new allocation's shard immediately so its gpuAddress /
-    // gpuResourceID is guaranteed GPU-resident before pages.rs or descriptor
-    // sync writes it into the live GPU tables while earlier CBs are in flight.
-    residency_commit_shard_locked(s);
+    if (commit_now) {
+        // Commit every new allocation's shard immediately so its gpuAddress /
+        // gpuResourceID is guaranteed GPU-resident before pages.rs or descriptor
+        // sync writes it into the live GPU tables while earlier CBs are in flight.
+        residency_commit_shard_locked(s);
+    }
 }
 
 /// Takes `allocation` out of its owning shard if it is resident.
@@ -1095,7 +1101,7 @@ static u64 residency_count(void)
 static void make_resident(id<MTLAllocation> allocation)
 {
     os_unfair_lock_lock(&residency_lock);
-    residency_add_locked(allocation);
+    residency_add_locked(allocation, 1);
     os_unfair_lock_unlock(&residency_lock);
 }
 
@@ -6874,7 +6880,7 @@ static NTSTATUS resident_call(void *p)
                     full++;
                     continue;
                 }
-                residency_add_locked(owner);
+                residency_add_locked(owner, 0);
             } else {
                 residency_remove_locked(owner);
                 residency_evicted_mark_locked(owner);

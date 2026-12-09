@@ -31,9 +31,17 @@ impl Lower<'_> {
     /// puts every lane on (the host passes none: a dispatch of groups).
     pub(super) fn launched(&mut self) {
         let p = self.x.p;
+        let threads = if self.paired {
+            match self.x.native.io {
+                StageIo::Cs(cs) => Some(cs.threads),
+                _ => self.s.threads,
+            }
+        } else {
+            self.s.threads
+        };
         let (Some(&(_, exec)), Some(threads)) = (
             p.inputs.iter().find(|i| i.0 == Reg::S(EXEC)),
-            self.s.threads,
+            threads,
         ) else {
             return;
         };
@@ -47,6 +55,23 @@ impl Lower<'_> {
         let free = ends.chain([user]).max().unwrap_or(0);
         let e = self.s.entry;
         let mut on = self.s.m.bool(true);
+        // Paired wave64 with a non-multiple-of-64 thread group pads host
+        // threads up to whole 64-lane waves: lanes past `group` start with
+        // EXEC off.
+        if self.paired {
+            let group: u32 = threads.iter().product();
+            if !group.is_multiple_of(64) {
+                let flat = self.paired_console_flat();
+                let limit = self.s.m.i32(group);
+                on = self.s.m.cmp(e, pred::IULT, flat, limit);
+            }
+            // If `p.thread_counts` was only enabled for paired padding (not a
+            // thread-counted dispatch), skip reading `USER_DISPATCH_THREADS`.
+            if self.lockstep.is_some_and(|l| l.padded_only) {
+                self.lane_bits.insert(exec, on);
+                return;
+            }
+        }
         // A dimension of one thread a group has no partial group.
         for (word, d) in (0..3u8).filter(|&d| threads[usize::from(d)] > 1).enumerate() {
             let (Val::I32(t), Val::I32(g)) = (self.thread_id(d), self.compute_id("groupId.i32", 94, d)) else {

@@ -62,9 +62,18 @@ Set `MIX_METAL_UPGRADE_UNSEEN=1` to let low-detail texture copies be made whole 
 
 ## The 29 fps defaults
 
-`tools/macos/play-main-mac.sh` starts the build that measured **29.4-29.9 fps median, 24 low
-(5th percentile)** on the opening route (diner, cell, dorm, corridors, office, store; 600 s), on an
-M5 Pro with 24 GB, on 2026-12-07. The title caps itself at 30 fps. Build the thread QoS library once
+`tools/macos/play-main-mac.sh` starts the profile below, but **it is no longer the build that
+measured 29.4-29.9 fps**. That figure (**29.4-29.9 fps median, 24 low, 5th percentile**, opening
+route: diner, cell, dorm, corridors, office, store; 600 s, M5 Pro with 24 GB, 2026-12-07, with
+`MIX_MIXVI_PROFILE=1` as in "Run the standard profile", ray tracing fully on) belongs to the profile
+as it stood before #119. #119 added six values to the same script, measured by its contributor on a
+10-core M4 with 16 GB and not re-measured here: `MIX_METAL_EARLY_COMMIT_SEGS=8` (code default 4),
+`MIX_METAL_EARLY_COMMIT_US=1200` (code default 800), and `MIX_METAL_EMISSIVE_LAYER_SOURCES=1`,
+`MIX_METAL_WORLD_MATERIAL_SOURCES=1`, `MIX_METAL_DECAL_DEFERRED_SOURCES=1` and
+`MIX_METAL_SHADOW_PACK=1` (all off in the code when unset). So a run of this script is not a
+like-for-like rerun of the 29 fps profile: compare the two arms before quoting either number.
+
+The title caps itself at 30 fps. Build the thread QoS library once
 (`sh tools/macos/thread-qos.sh target/metal tools/macos/gnullvm-cc.sh`) or `MIX_THREAD_QOS` does
 nothing. The 6 GB texture cache is only the default on Macs with 20 GB or more. Measure with
 `python3 tools/macos/bench/logparse.py <game.log> --window 60:560 --json`.
@@ -116,6 +125,8 @@ python3 tools/macos/bench/abdiff.py runs/ab-a/shots runs/ab-b/shots --out runs/a
 ```
 
 `abdiff.py` pairs the shots by game second when both folders have them, and otherwise by the nearest frame number, which is what today's `shot-` folders allow. Per pair it writes `<pair>-side.png` (A left, B right) and `<pair>-diff.png` (the difference, multiplied by `--gain`, 4 by default), and `report.md` lists every pair largest change first with the mean absolute difference of the luma, PSNR and SSIM, so the biggest changes are read first. `--pair wall` pairs equal wall seconds instead, which shows what the clock costs: the same two runs at the same wall second were 214 frames apart by 500 s. Check the tool with `tools/macos/bench/tests/test-abdiff.sh`, which makes known colours and asserts the scores; it needs `ffmpeg` and `ffprobe`.
+
+A route is written by playing it: `MIX_INPUT_RECORD=<file>` records the pad the title receives, after the keyboard and mouse mapping and with every host pad merged in, as a timeline in game seconds that `MIX_INPUT_SCRIPT` reads back. One line per change (`12.40 A down`, `14.05 LY 1.00`); sticks and triggers in steps of 0.05 of their travel, with anything within one step of the centre at rest, so a mouse at rest writes nothing; each batch flushed as it is written. Record with the `pc` layout, and give each arm its own copy of the data folder the walk started from, so both arms load the same saved game.
 
 ## Repeat a bounded opening test
 

@@ -113,6 +113,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 // (`crate::ray_skip`; nothing while it is off).
                 #[cfg(windows)]
                 crate::ray_skip::note_program(stage, &full.to_hex()[..16], bytes);
+                // mac: the programs `MIX_KEEP_STALE_STRICT` reads a slot's
+                // stand-in for, rather than another texture's picture
+                // (`crate::keep_stale`; nothing while it is unset).
+                #[cfg(windows)]
+                crate::keep_stale::note_program(stage, &full.to_hex()[..16], bytes);
                 // mac: the program `MIX_ALPHA_LIGHT` works after
                 // (`crate::alpha_light`; nothing while it is off).
                 #[cfg(windows)]
@@ -126,6 +131,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 // while `MIX_GPU_PASS_STATS` is off).
                 #[cfg(windows)]
                 crate::pass_stats::note_container(&full.to_hex()[..16], bytes);
+                // mac: the same name, for `MIX_ALIAS_BLAME`'s notes, so
+                // one says which draw rather than which hash (`crate::alias_blame`;
+                // nothing while it is off).
+                #[cfg(windows)]
+                crate::alias_blame::note_container(&full.to_hex()[..16], bytes);
                 Arc::new(Shader::with_hash(stage, bytes, full))
             })
             .clone()
@@ -257,16 +267,22 @@ impl Shader {
                         *container = crate::read_file(&spill_path(dir, full)).unwrap_or_default();
                     }
                     let _ = mix_shader::emit::code_table_loads();
+                    let _ = mix_shader::emit::first_lane_left();
                     let _ = mix_shader::emit::halves_order_sites();
+                    // A translation from the cache would otherwise leave the
+                    // last one's report standing for this program.
+                    let _ = mix_shader::emit::take_paired_waves();
                     let _ = mix_shader::code_patches::take_applied();
                     let done = translate(&container, self.options);
                     note_code_table_loads(&self.hash, &done);
+                    note_first_lane_left(&self.hash, &done);
                     let applied: std::collections::BTreeSet<String> =
                         mix_shader::code_patches::take_applied().into_iter().collect();
                     for name in applied {
                         tracing::info!(hash = %self.hash, patch = %name, "code patch applied");
                     }
                     note_halves_order(&self.hash, &done);
+                    note_paired_waves(&self.hash, &done);
                     // After the translation, not before: if it panics, the
                     // bytes are still there for the next try.
                     let keep = metal::retain_shadow_container(&self.hash)
@@ -370,6 +386,29 @@ fn note_code_table_loads(
     }
 }
 
+/// Mac (`MIX_FIRST_LANE_EXACT=0`): the first-lane reads whose site
+/// narrows `EXEC` but whose `EXEC` has no mask are named once, when the
+/// program is translated (not when its translation comes from the cache).
+/// Such a read is left answering the host wave's first live lane rather than
+/// refused (`mix_shader::emit::first_lane_left`), so a program with one
+/// still translates; this is what the setting leaves behind.
+#[cfg(windows)]
+fn note_first_lane_left(
+    hash: &impl std::fmt::Display,
+    done: &(Result<Translated, String>, bool),
+) {
+    let left = mix_shader::emit::first_lane_left();
+    if left > 0 {
+        tracing::info!(
+            hash = %hash,
+            left,
+            read = crate::mac_switches::first_lane_exact(),
+            translated = done.0.is_ok(),
+            "a first-lane read under a narrowed EXEC with no mask stays the host wave's first live lane (MIX_FIRST_LANE_EXACT)"
+        );
+    }
+}
+
 /// Mac (trustno1 #2421, `mix_shader::emit::halves_order_sites`): a
 /// wave64 compute program of more than 32 threads that loads a UAV after a
 /// UAV store with no group barrier between is named once, when it is
@@ -388,6 +427,36 @@ fn note_halves_order(hash: &impl std::fmt::Display, done: &(Result<Translated, S
             translated = done.0.is_ok(),
             "UAV order across 32-lane halves: a load after another lane's store with no barrier between"
         );
+    }
+}
+
+/// Mac (`MIX_PAIRED_WAVES`, `mix_shader::emit::take_paired_waves`):
+/// what paired wave64 lowering did with each console wave64 compute program
+/// of more than one console wave, named once per compile (not when the
+/// translation comes from the cache), so a run counts its coverage: paired,
+/// with the group's host threads, or refused, with the reason. Without the
+/// switch the note is empty and nothing is printed.
+#[cfg(windows)]
+fn note_paired_waves(hash: &impl std::fmt::Display, done: &(Result<Translated, String>, bool)) {
+    use mix_shader::emit::PairedWavesOutcome;
+    let Some(paired) = mix_shader::emit::take_paired_waves() else {
+        return;
+    };
+    match paired.waves {
+        PairedWavesOutcome::Paired(host_threads) => tracing::info!(
+            hash = %hash,
+            host_threads,
+            translated = done.0.is_ok(),
+            barriers = paired.barriers,
+            shared = paired.shared,
+            "paired wave64: each 32-thread host SIMD group runs one 64-lane console wave"
+        ),
+        PairedWavesOutcome::Refused(why) => tracing::info!(
+            hash = %hash,
+            why,
+            translated = done.0.is_ok(),
+            "paired wave64 refused (MIX_PAIRED_WAVES=1)"
+        ),
     }
 }
 
@@ -877,7 +946,7 @@ pub(crate) fn ray_pass_left_out(this: This, b: bool) -> bool {
         return false;
     }
     let kind = kind & crate::ray_skip::parts_at(b);
-    if kind == 0 || builder::runs() {
+    if kind == 0 || (builder::runs() && !skip_always()) {
         return false;
     }
     crate::ray_skip::left_out(kind);
@@ -891,7 +960,15 @@ pub(crate) fn ray_pass_is_left_out(this: This, b: bool) -> bool {
     !this.is_null() && {
         let kind = pipeline(this).ray_pass;
         kind != 0 && (kind & crate::ray_skip::parts_at(b)) != 0
-    } && !builder::runs()
+    } && (!builder::runs() || skip_always())
+}
+
+/// mac: `MIX_RAY_SKIP_ALWAYS=1` leaves `MIX_RAY_SKIP`'s parts out in
+/// every frame, the builder running or not, so one part of the ray tracing
+/// can be turned off alone while the others run (a diagnostic; off by default).
+fn skip_always() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MIX_RAY_SKIP_ALWAYS"))
 }
 
 /// What the title pipeline's programs are to the ambient stand-in

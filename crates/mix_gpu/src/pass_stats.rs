@@ -17,6 +17,16 @@
 //! frame ([`top`]), and the line printed every 5 s ([`report`]) beside the
 //! frame summary.
 //!
+//! One program runs through many pipeline handles: a window of the 29 fps
+//! build holds ~1,850 of them and the top 15 by handle were a fifth of its
+//! GPU time, so a report ranked by handle could not say where the other
+//! four fifths went. [`top`] folds the handles of one program together and
+//! says how many it folded, and [`report`] states what its top 15 covers
+//! (`top_ms` of `gpu_ms`).
+//!
+//! `MIX_PERF_STATS=1` turns the same report on, so the one switch a
+//! timing run sets carries the per-program GPU time too.
+//!
 //! Plain std, so its tests run everywhere; the library's side is
 //! `tools/macos/metal-bridge.sh`'s `pass_stats`.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -25,6 +35,9 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 const NAME: &str = "MIX_GPU_PASS_STATS";
+
+/// The switch one timing run sets: it turns the per-program GPU time on too.
+const PERF: &str = "MIX_PERF_STATS";
 
 /// Triples one pull carries: a pipeline handle with its ticks and
 /// invocations (`PT_TABLE` in tools/macos/metal-bridge.sh).
@@ -37,11 +50,11 @@ const TOP: usize = 15;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = crate::switch::on(NAME);
+        let on = crate::switch::on(NAME) || crate::switch::on(PERF);
         if on {
             tracing::info!(
-                "{NAME}=1: the library timestamps every stream encoder of the frame's command buffers \
-                 and this names the programs their GPU time goes to, once every 5 s"
+                "{NAME}=1 or {PERF}=1: the library timestamps every stream encoder of the frame's \
+                 command buffers and this names the programs their GPU time goes to, once every 5 s"
             );
         }
         on
@@ -141,59 +154,79 @@ fn name(handle: u64) -> String {
     named.unwrap_or_else(|| format!("handle {handle}"))
 }
 
-/// One program's share of a window: the ticks its encoders' GPU time came to
-/// and how many draws and dispatches it ran.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One program's share of a window: the ticks its encoders' GPU time came to,
+/// how many draws and dispatches it ran, and how many pipeline handles of it
+/// the window ran.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Rank {
-    pub(crate) handle: u64,
+    /// The program (its stages, joined), as [`name`] reads it.
+    pub(crate) program: String,
+    /// The pipeline handles folded into this row: a program's variants each
+    /// have their own, and ranking by handle split one program into many
+    /// rows that were each too small to reach the top.
+    pub(crate) pipelines: usize,
     pub(crate) ticks: u64,
     pub(crate) calls: u64,
 }
 
 /// The `limit` programs that took the most of these `(handle, ticks, calls)`
-/// triples: most ticks first, the one run more often first among equals, then
-/// by handle so a report reads the same twice. A program with no ticks is
-/// dropped.
-pub(crate) fn top(samples: &[[u64; 3]], limit: usize) -> Vec<Rank> {
-    let mut ranks: Vec<Rank> = samples
-        .iter()
-        .filter(|sample| sample[1] != 0)
-        .map(|sample| Rank { handle: sample[0], ticks: sample[1], calls: sample[2] })
-        .collect();
+/// triples, the handles of one program folded together by `name`: most ticks
+/// first, the one run more often first among equals, then by name so a report
+/// reads the same twice. A program with no ticks is dropped.
+pub(crate) fn top(samples: &[[u64; 3]], limit: usize, name: impl Fn(u64) -> String) -> Vec<Rank> {
+    let mut folded: HashMap<String, Rank> = HashMap::new();
+    for sample in samples.iter().filter(|sample| sample[1] != 0) {
+        let program = name(sample[0]);
+        let row = folded.entry(program.clone()).or_insert_with(|| Rank {
+            program,
+            pipelines: 0,
+            ticks: 0,
+            calls: 0,
+        });
+        row.pipelines += 1;
+        row.ticks += sample[1];
+        row.calls += sample[2];
+    }
+    let mut ranks: Vec<Rank> = folded.into_values().collect();
     ranks.sort_by(|a, b| {
-        b.ticks.cmp(&a.ticks).then(b.calls.cmp(&a.calls)).then(a.handle.cmp(&b.handle))
+        b.ticks.cmp(&a.ticks).then(b.calls.cmp(&a.calls)).then_with(|| a.program.cmp(&b.program))
     });
     ranks.truncate(limit);
     ranks
 }
 
-/// Writes the window's breakdown: the programs' GPU time a frame, and what
-/// share of the window's GPU time each took. `unattributed` is the ticks of
-/// the encoders that ran no draw or dispatch of a known pipeline (blits, a
-/// pass's own clear); `lost` counts the encoders whose samples the counter
-/// buffer did not have.
+/// Writes the window's breakdown: the programs' GPU time a frame, what share
+/// of the window's GPU time each took, and what the listed ones leave out.
+/// `unattributed` is the ticks of the encoders that ran no draw or dispatch of
+/// a known pipeline (blits, a pass's own clear); `lost` counts the encoders
+/// whose samples the counter buffer did not have.
 pub(crate) fn report(samples: &[[u64; 3]], frames: f64, ns_per_tick: f64, lost: u64, unattributed: u64) {
     if !on() {
         return;
     }
     let frames = frames.max(1.0);
-    let ranks = top(samples, TOP);
+    // Every program the window ran, folded; the top `TOP` are the ones listed.
+    let ranks = top(samples, usize::MAX, name);
     let attributed: u64 = samples.iter().map(|sample| sample[1]).sum();
     let total = attributed + unattributed;
+    let listed: u64 = ranks.iter().take(TOP).map(|rank| rank.ticks).sum();
     let ms = |ticks: u64| ticks as f64 * ns_per_tick / 1e6 / frames;
     tracing::info!(
-        programs = samples.len(),
+        programs = ranks.len(),
+        pipelines = samples.len(),
         gpu_ms = format_args!("{:.2}", ms(total)),
+        top_ms = format_args!("{:.2}", ms(listed)),
+        top_share = format_args!("{:.0}", 100.0 * listed as f64 / total.max(1) as f64),
         unattributed_ms = format_args!("{:.2}", ms(unattributed)),
         lost_samples = lost,
         ns_per_tick = format_args!("{ns_per_tick:.3}"),
         "{NAME}: GPU time per program, per frame, top {TOP}"
     );
-    for (place, rank) in ranks.iter().enumerate() {
+    for (place, rank) in ranks.iter().take(TOP).enumerate() {
         tracing::info!(
             rank = place + 1,
-            handle = rank.handle,
-            program = %name(rank.handle),
+            program = %rank.program,
+            pipelines = rank.pipelines,
             gpu_ms = format_args!("{:.2}", ms(rank.ticks)),
             calls = format_args!("{:.1}", rank.calls as f64 / frames),
             share = format_args!("{:.1}", 100.0 * rank.ticks as f64 / total.max(1) as f64),
@@ -211,27 +244,46 @@ mod tests {
         list.iter().map(|&(handle, ticks, calls)| [handle, ticks, calls]).collect()
     }
 
+    /// One program per handle, so a test reads the order in the names.
+    fn by_handle(handle: u64) -> String {
+        format!("P{handle}")
+    }
+
     #[test]
-    fn the_top_is_by_ticks_then_calls_then_handle() {
+    fn the_top_is_by_ticks_then_calls_then_name() {
         let window = samples(&[(7, 30, 2), (3, 90, 1), (5, 30, 4), (9, 30, 4), (1, 0, 10)]);
-        let top3 = top(&window, 3);
-        // 90 first; the three with 30 by calls, then by handle; the one with
-        // no ticks is not a program that cost anything.
-        assert_eq!(
-            top3,
-            vec![
-                Rank { handle: 3, ticks: 90, calls: 1 },
-                Rank { handle: 5, ticks: 30, calls: 4 },
-                Rank { handle: 9, ticks: 30, calls: 4 },
-            ]
-        );
-        assert_eq!(top(&window, 15).len(), 4);
+        let top3 = top(&window, 3, by_handle);
+        // 90 first; the three with 30 by calls, then by name; the one with no
+        // ticks is not a program that cost anything.
+        let rows: Vec<(&str, u64, u64)> =
+            top3.iter().map(|rank| (rank.program.as_str(), rank.ticks, rank.calls)).collect();
+        assert_eq!(rows, vec![("P3", 90, 1), ("P5", 30, 4), ("P9", 30, 4)]);
+        assert_eq!(top(&window, 15, by_handle).len(), 4);
+    }
+
+    #[test]
+    fn the_handles_of_one_program_are_one_row() {
+        // Four handles of one program, each too small to reach a top list on
+        // its own; together they are the largest row of the window.
+        let window = samples(&[(10, 100, 1), (11, 100, 1), (12, 100, 1), (13, 100, 1), (20, 300, 2)]);
+        let named = |handle: u64| match handle {
+            10..=13 => "CS_One".to_owned(),
+            _ => "CS_Two".to_owned(),
+        };
+        let folded = top(&window, 15, named);
+        assert_eq!(folded.len(), 2);
+        assert_eq!(folded[0].program, "CS_One");
+        assert_eq!((folded[0].ticks, folded[0].calls, folded[0].pipelines), (400, 4, 4));
+        // By handle CS_Two's 300 would have led; folded it is second.
+        assert_eq!((folded[1].program.as_str(), folded[1].ticks, folded[1].pipelines), ("CS_Two", 300, 1));
+        // And a list shorter than the programs keeps the largest of them.
+        assert_eq!(top(&window, 1, named)[0].program, "CS_One");
     }
 
     #[test]
     fn a_window_with_nothing_is_no_programs() {
-        assert!(top(&[], 15).is_empty());
-        assert!(top(&samples(&[(7, 0, 3)]), 15).is_empty());
+        assert!(top(&[], 15, by_handle).is_empty());
+        assert!(top(&samples(&[(7, 0, 3)]), 15, by_handle).is_empty());
     }
 
     #[test]

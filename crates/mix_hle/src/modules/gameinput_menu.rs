@@ -275,7 +275,7 @@ mod tests {
         for bad in [
             "20:Enter",
             "menu:",
-            "menu:Space",
+            "menu:Hyper",
             "menu:Enter:0.3",
             "menu:Enter:x",
             "menu:Enter:3:0",

@@ -114,6 +114,20 @@ pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
 /// Whether a texture's memory field names the handle (diagnostics in larp).
 pub fn field_names(_handle: u64, _names: bool) {}
 
+/// The texture the title placed at a loaded handle's memory was released
+/// (`tex_release` of the texture `init_loaded` placed): the handle it named
+/// goes, and its Metal texture and staging with it. `memory` is the field the
+/// title's texture kept and `address` its resource object's (`texture_address`);
+/// either may name the handle. Returns the handle named, None where the texture
+/// named no loaded handle.
+///
+/// A streamed handle's release is the title's own mip drop path
+/// ([`release`]), never this: a texture's release names the handle it was
+/// placed at, not one of its streamed ranges.
+pub fn loaded_texture_released(memory: u64, address: u64) -> Option<u64> {
+    port::loaded_texture_released(memory, address)
+}
+
 /// The view of a handle in `slot`: the device's placed view with the handle
 /// where the address is, which the Metal side resolves to its texture.
 ///

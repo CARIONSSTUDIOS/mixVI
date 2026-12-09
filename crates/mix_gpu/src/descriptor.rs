@@ -28,6 +28,9 @@ pub(crate) mod reports;
 pub(crate) mod slots;
 // mac: views named whole in their records (`MIX_VIEW_INLINE`).
 mod inline;
+// mac: a heap sync's makes, one a record (`MIX_HEAP_MAKES_ONCE`).
+#[cfg(any(windows, test))]
+pub(crate) mod makes;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -409,46 +412,24 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                 };
                 let told = reports::told(start, heap.desc.count);
                 if told == reports::Told::Use {
-                    let reported = reports::take(start);
-                    if !reported.is_empty() {
-                        let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(reported.len());
-                        let mut reg_end = 0u64;
-                        let mut reg_ok = false;
-                        let mut slots_n = 0u64;
-                        for (first, n) in reported {
-                            let end = (first + n).min(heap.desc.count);
-                            let mut cur = first;
-                            while cur < end {
-                                let at = start + u64::from(cur) * step;
-                                if at >= reg_end {
-                                    let (rend, ok) = region_at(at as usize);
-                                    reg_end = rend as u64;
-                                    reg_ok = ok;
-                                }
-                                let seg_end =
-                                    ((reg_end.saturating_sub(start)) / step).min(u64::from(end)) as u32;
-                                let next = seg_end.max(cur + 1).min(end);
-                                if reg_ok && seg_end > cur {
-                                    ranges.push((cur, seg_end));
-                                    slots_n += u64::from(seg_end - cur);
-                                }
-                                cur = next;
-                            }
-                        }
-                        if sync_fast {
-                            if !ranges.is_empty() {
-                                twin.sync_ranges_parallel(&ranges, slots_n, start, step);
-                            }
-                        } else if slots_n >= 4096 && ranges.len() >= 4 {
-                            use rayon::prelude::*;
-                            let workers = rayon::current_num_threads().clamp(1, 6);
-                            let chunk = ranges.len().div_ceil(workers);
-                            ranges.par_chunks(chunk).for_each(|slice| {
-                                twin.sync_ranges(slice, start, step);
-                            });
-                        } else if !ranges.is_empty() {
-                            twin.sync_ranges(&ranges, start, step);
-                        }
+                    // mac: the told slots that changed, their record read and
+                    // compared in the one pass that takes the marks
+                    // (`reports::take_changed`), then made by the twin. What
+                    // `take` and a walk of every told record over ranges built
+                    // per run were.
+                    let mut changed: Vec<(u32, u64)> = Vec::new();
+                    reports::take_changed(
+                        start,
+                        step,
+                        |index| twin.made(index),
+                        |handle| {
+                            let (end, ok) = region_at(handle as usize);
+                            (end as u64, ok)
+                        },
+                        &mut changed,
+                    );
+                    if !changed.is_empty() {
+                        twin.sync_slots(&changed);
                     }
                 }
                 let need_written = told != reports::Told::Use;
@@ -1395,16 +1376,6 @@ impl std::ops::Deref for ViewPin {
 impl std::fmt::Debug for ViewPin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.view.fmt(f)
-    }
-}
-
-#[cfg(any(windows, test))]
-impl ViewPin {
-    /// Whether dropping this pin releases any underlying COM resource reference.
-    #[cfg(windows)]
-    #[inline]
-    pub(crate) fn has_held(&self) -> bool {
-        self.held[0] != 0 || self.held[1] != 0
     }
 }
 

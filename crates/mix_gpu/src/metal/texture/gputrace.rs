@@ -77,11 +77,13 @@ fn from_frame() -> u64 {
     })
 }
 
+/// What is said for one traced address: lines, view lines, and the state its
+/// copy was in at its last state line.
+type Said = (u32, u32, u64);
+
 /// Lines and view lines said for each traced address, and the state its
 /// copy was in at its last `material` line.
-type TraceKeyMap = HashMap<usize, (u32, u32, u64)>;
-
-static KEYS: Mutex<Option<TraceKeyMap>> = Mutex::new(None);
+static KEYS: Mutex<Option<HashMap<usize, Said>>> = Mutex::new(None);
 /// Whether any address is traced: what an untraced event asks first.
 static ANY: AtomicBool = AtomicBool::new(false);
 

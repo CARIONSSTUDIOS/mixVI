@@ -45,4 +45,23 @@ export MIX_HLE_PROBE
 # (a launcher default since 28 Nov) and MIX_POINTER_PAGES change what the
 # memory tests expect, and memory::tests fail under them.
 unset MIX_NULL_PAGE MIX_POINTER_PAGES
+# With the bridge on the paths the tests can convert DXIL to Metal IR, which is
+# what the shader tests need: give them the converter the game's launcher gives
+# itself (play-main-mac.sh). Without it every one of those tests fails in
+# `compute_pipeline` instead of running. It is only looked for when the bridge
+# is there: with no bridge the tests still print SKIPPED and pass.
+have_bridge=0
+if [ -n "${MIX_METAL_DLL:-}" ]; then
+    [ -f "$MIX_METAL_DLL" ] && have_bridge=1
+    [ -f "$(printf '%s' "$MIX_METAL_DLL" | sed 's/^[A-Za-z]:[\\/]//; s,\\,/,g')" ] && have_bridge=1
+fi
+if [ "$have_bridge" = 1 ] && [ -z "${MIX_MSC_LIB:-}" ]; then
+    for wine_root in "$ROOT/target/wine-cx" "$HOME/Library/Caches/mix-macos/target/wine-cx"; do
+        converter="$wine_root/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+        if [ -f "$converter" ]; then
+            export MIX_MSC_LIB="$converter"
+            break
+        fi
+    done
+fi
 cargo test --target "$TARGET" "$@"

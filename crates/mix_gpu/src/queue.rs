@@ -180,8 +180,21 @@ fn held() -> std::sync::MutexGuard<'static, Holding> {
 
 /// Runs held work that may run now (`why` for the frame line).
 pub(crate) fn pump_held(why: Why) {
+    // From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola
+    // Shuliak): on Metal the held work is `metal::queue`'s, so a CPU Signal or
+    // a fence read has to pump that, or a held segment waits for the
+    // completion thread's poll (50 ms).
+    //
+    // The backend is asked about as well as the switch: a process can have the
+    // bridge loaded without `MIX_GPU=metal` (the test harness loads it to
+    // test it), and then the work a CPU Signal is asked to run is the Metal
+    // queue's, not the D3D12 list's.
     #[cfg(windows)]
-    pump(&mut held(), why);
+    if crate::metal::on() || crate::metal::queue::any_held() {
+        crate::metal::queue::run_ready();
+    } else {
+        pump(&mut held(), why);
+    }
     #[cfg(not(windows))]
     let _ = why;
 }
@@ -189,8 +202,12 @@ pub(crate) fn pump_held(why: Why) {
 /// The same unless another thread is at it (calls that poll: a fence's
 /// value, our timer).
 pub(crate) fn pump_held_if_free(why: Why) {
+    // From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola
+    // Shuliak): as above, for the calls that must not wait for the queue.
     #[cfg(windows)]
-    if let Ok(mut held) = HELD.try_lock() {
+    if crate::metal::on() || crate::metal::queue::any_held() {
+        crate::metal::queue::run_ready_if_free();
+    } else if let Ok(mut held) = HELD.try_lock() {
         pump(&mut held, why);
     }
     #[cfg(not(windows))]
@@ -876,6 +893,16 @@ extern "system" fn present(
             dispatched,
             "frame presented (since the last line: draws and dispatches, and those run on the host)"
         );
+        // mac (`MIX_TINY_DISPATCH_OPT`): what the tiny idioms' rules left
+        // out since the last line, on this line's cadence — printed under
+        // `MIX_PERF_STATS` too, so an A/B reads both sides the same way.
+        crate::tiny_dispatch::report(frame);
+        // mac (`MIX_METAL_MERGE_CLEARS`): what the clear merge left out
+        // since the last line, on the same cadence.
+        crate::clear_merge::report(frame);
+        // mac (`MIX_METAL_DEAD_STORES`): what the attachment-liveness rule
+        // left out since the last line, on the same cadence.
+        crate::dead_store::report(frame);
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
@@ -894,6 +921,9 @@ extern "system" fn present(
             // mac (`MIX_LANDER=2`): the targets as the flights left them.
             crate::host::present_ahead::settle_late(crate::host::present_ahead::S_CAPTURE);
             crate::capture::dump_targets(frame);
+            // mac (`MIX_PEEK`): the bytes a listed frame asks for, read at
+            // its present - the submission-path peek never runs under Metal.
+            crate::capture::peek_at_present();
         }
     }
     #[cfg(windows)]
@@ -904,7 +934,8 @@ extern "system" fn present(
     log_planes(frame, planes, &found, shown);
     #[cfg(windows)]
     if crate::metal::on() {
-        crate::metal::queue::run_ready();
+        // `pump_held(Why::Present)` above already ran what may run
+        // (`metal::queue::run_ready`, from macbox-gdk 73e1d67).
         let plane = |i: usize| found.get(i).and_then(|p| p.first()).copied();
         let size = plane(shown)
             .and_then(crate::resource::texture_kind)

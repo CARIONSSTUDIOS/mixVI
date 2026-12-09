@@ -9,6 +9,8 @@
 //! addresses are written into the commands when the stream is sealed, so
 //! the area may grow while recording.
 
+use std::sync::OnceLock;
+
 /// A resolved root's handle, its address, offset and size, and its byte.
 type Resolved = (Handle, u64, u64, u64, Option<u32>);
 
@@ -168,6 +170,23 @@ pub(crate) struct Fixup {
     pub(crate) fix: Fix,
 }
 
+/// Whether an unchanged viewport, scissor or vertex buffer is left out
+/// (`MIX_METAL_STATE_DEDUP=0` re-sends it, as before).
+fn state_dedup() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on_unless_off("MIX_METAL_STATE_DEDUP"))
+}
+
+/// Whether a single-record, uncounted indirect compute dispatch goes straight
+/// from the title's buffer instead of through the clamp batch
+/// (`MIX_METAL_DIRECT_INDIRECT_COMPUTE=0` clamps it, as before). The
+/// bridge reads the same switch to make the dispatch; here it decides the
+/// barrier, so the two must agree.
+fn direct_indirect() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on_unless_off("MIX_METAL_DIRECT_INDIRECT_COMPUTE"))
+}
+
 /// A recorded stream.
 #[derive(Default)]
 pub(crate) struct Stream {
@@ -191,14 +210,39 @@ pub(crate) struct Stream {
     last_kept: usize,
     /// Whether the most recently pushed command was a barrier (deduplicates consecutive barriers).
     last_barrier: bool,
+    /// Whether that barrier was a texture-only one, whose header word a full
+    /// barrier right after it takes over (`Stream::barrier`).
+    last_barrier_no_indirect: bool,
+    /// Whether a command that can write memory was recorded since the last
+    /// barrier (`crate::tiny_dispatch::state_only`). State commands write
+    /// nothing, so a barrier recorded after only those orders nothing and is
+    /// left out under `MIX_TINY_DISPATCH_OPT=1`.
+    writes_since: bool,
+    /// Render state already in the open pass's encoder (empty between passes).
+    pass_state: crate::encode_state::PassState,
 }
 
 impl Stream {
     /// Encoded header word of a standalone `Kind::Barrier` command.
     pub(crate) const BARRIER_WORD: u64 = Kind::Barrier as u64 | (1u64 << 16);
+    /// Header flag on `Kind::Barrier`: a texture-only barrier, which cannot
+    /// make an indirect command's argument buffer visible, so the clamp
+    /// look-ahead may batch across it (`tools/macos/metal-bridge.sh`,
+    /// `K_BARRIER_NO_IND`).
+    pub(crate) const BARRIER_NO_INDIRECT_BIT: u64 = 1u64 << 32;
 
     fn push(&mut self, kind: Kind, operands: &[u64]) {
         self.last_barrier = matches!(kind, Kind::Barrier);
+        self.last_barrier_no_indirect = false;
+        // A barrier orders what came before it: nothing has written since it.
+        // Any other command that writes memory leaves a later barrier
+        // something to order, and stays true through the state commands that
+        // follow it.
+        if self.last_barrier {
+            self.writes_since = false;
+        } else if !crate::tiny_dispatch::state_only(kind as u16) {
+            self.writes_since = true;
+        }
         if self.words.is_empty() {
             self.words.reserve(512);
         }
@@ -257,26 +301,47 @@ impl Stream {
     }
 
     pub(crate) fn barrier(&mut self) {
-        self.barrier_scoped(3);
+        if self.last_barrier {
+            // A full barrier immediately after a texture-only one takes its
+            // place: the bit has to go, or the clamp look-ahead would cross a
+            // barrier the port did not say was about textures.
+            if self.last_barrier_no_indirect {
+                if let Some(word) = self.words.last_mut() {
+                    *word &= !Self::BARRIER_NO_INDIRECT_BIT;
+                }
+                self.last_barrier_no_indirect = false;
+            }
+            return;
+        }
+        // mac (`MIX_TINY_DISPATCH_OPT`): a barrier with only state
+        // commands since the one before it orders nothing — the pipeline,
+        // root arguments and viewports it follows write no memory — so it is
+        // not encoded. The bridge already skips such a barrier when the
+        // compute encoder has run nothing since the last one; this keeps the
+        // word, its operand and the walk over it out of the stream too.
+        // `MIX_BARRIER_NO_DIRTY_SKIP` keeps the word regardless: the test
+        // above is a claim about which commands write, and a wrong one loses
+        // the guest's barrier silently.
+        if !self.writes_since && crate::tiny_dispatch::on() && !crate::barrier_all::no_dirty_skip() {
+            crate::tiny_dispatch::note_barrier_skipped();
+            return;
+        }
+        self.push(Kind::Barrier, &[]);
     }
 
-    pub(crate) fn barrier_scoped(&mut self, scope: u8) {
-        let sc = u64::from(scope & 3);
-        let sc = if sc == 0 { 3 } else { sc };
+    /// A texture-only memory barrier: it is encoded, in its own position,
+    /// exactly as [`Stream::barrier`] is, and only says that the clamp
+    /// look-ahead may cross it.
+    pub(crate) fn barrier_no_indirect(&mut self) {
         if self.last_barrier {
-            // Merge scope into the immediately preceding scoped barrier if present.
-            if self.words.len() == self.last_op + 2 {
-                let prev = self.words[self.last_op + 1];
-                if (prev & 0x10) != 0 {
-                    self.words[self.last_op + 1] = prev | sc;
-                    return;
-                }
-            }
-            if self.words.len() == self.last_op + 1 {
-                return;
-            }
+            return;
         }
-        self.push(Kind::Barrier, &[0x10 | sc]);
+        self.push(Kind::Barrier, &[]);
+        // The barrier carries no operands, so its header is the last word.
+        if let Some(word) = self.words.last_mut() {
+            *word |= Self::BARRIER_NO_INDIRECT_BIT;
+        }
+        self.last_barrier_no_indirect = true;
     }
 
     pub(crate) fn compute_boundary(&mut self) {
@@ -304,6 +369,19 @@ impl Stream {
             Indirect::Draw { primitive } => (0, [primitive, 0, 0, 0, 0, 0, 0, 0]),
             Indirect::Indexed { primitive, wide, index } => (1, [primitive, u64::from(wide), index.0, index.1, 0, 0, 0, 0]),
             Indirect::Dispatch { pipeline, threads, heaps, arguments } => {
+                // The clamped path emitted a barrier before it read the title's
+                // arguments whenever a command that can write had run since the
+                // last one; reading them where they lie owes the same barrier,
+                // or an earlier dispatch in this encoder that wrote them would
+                // race this read.
+                if direct_indirect()
+                    && matches!(
+                        crate::encode_state::indirect_path(2, u64::from(records), count.is_some(), at.0, self.writes_since),
+                        crate::encode_state::IndirectPath::Direct { barrier: true }
+                    )
+                {
+                    self.barrier();
+                }
                 let keep = self.keep(arguments);
                 // The arguments' address: operand 11, after the header.
                 self.patches.push((self.words.len() + 12, keep));
@@ -342,19 +420,29 @@ impl Stream {
     }
 
     /// Binds vertex buffers for a pipeline with an input layout: per title
-    /// slot, the buffer, offset and stride.
+    /// slot, the buffer, offset and stride. A slot already bound in the open
+    /// pass to the same three is not bound again.
     pub(crate) fn vertex_buffers(&mut self, buffers: &[(u32, Handle, u64, u32)]) {
+        let dedup = state_dedup();
         let mut words = [0u64; 1 + 4 * 16];
         let n = buffers.len().min(16);
-        words[0] = n as u64;
-        for (i, &(slot, handle, offset, stride)) in buffers[..n].iter().enumerate() {
-            let base = 1 + 4 * i;
+        let mut kept = 0;
+        for &(slot, handle, offset, stride) in &buffers[..n] {
+            if dedup && !self.pass_state.bind(slot, handle, offset, stride) {
+                continue;
+            }
+            let base = 1 + 4 * kept;
             words[base] = u64::from(slot);
             words[base + 1] = handle;
             words[base + 2] = offset;
             words[base + 3] = u64::from(stride);
+            kept += 1;
         }
-        self.push(Kind::VertexBuffers, &words[..1 + 4 * n]);
+        if kept == 0 {
+            return;
+        }
+        words[0] = kept as u64;
+        self.push(Kind::VertexBuffers, &words[..1 + 4 * kept]);
     }
 
     /// Copy between equal formats, or only the float depth plane for a mixed depth pair.
@@ -388,7 +476,9 @@ impl Stream {
 
     /// Begins a render pass on up to 8 colour targets (their clear colours
     /// beside them), a depth and a stencil target; `size` and `samples` (and
-    /// `layers`) matter when it has no target.
+    /// `layers`) matter when it has no target. Returns the word the command
+    /// starts at, which is what [`Stream::patch_word`] names an attachment's
+    /// actions by (`crate::dead_store`).
     pub(crate) fn pass(
         &mut self,
         colors: &[(Attachment, [f32; 4])],
@@ -397,7 +487,7 @@ impl Stream {
         size: (u32, u32),
         samples: u32,
         layers: u32,
-    ) {
+    ) -> usize {
         let mut o = [0u64; 52];
         for (i, (a, c)) in colors.iter().take(8).enumerate() {
             o[5 * i..5 * i + 5].copy_from_slice(&[a.texture, a.place(), a.actions(), pair(c[0], c[1]), pair(c[2], c[3])]);
@@ -409,10 +499,23 @@ impl Stream {
             o[44..48].copy_from_slice(&[a.texture, a.place(), a.actions(), u64::from(clear)]);
         }
         o[48..52].copy_from_slice(&[u64::from(size.0), u64::from(size.1), u64::from(samples), u64::from(layers)]);
+        self.pass_state.clear();
+        let at = self.words.len();
         self.push(Kind::Pass, &o);
+        at
+    }
+
+    /// Rewrites word `at` of the stream, which must still be unsealed: an
+    /// attachment's actions, when `crate::dead_store` proves its store or its
+    /// load is dead.
+    pub(crate) fn patch_word(&mut self, at: usize, value: u64) {
+        if let Some(word) = self.words.get_mut(at) {
+            *word = value;
+        }
     }
 
     pub(crate) fn end_pass(&mut self) {
+        self.pass_state.clear();
         self.push(Kind::EndPass, &[]);
     }
 
@@ -434,6 +537,9 @@ impl Stream {
         for v in viewports {
             o.extend([pair(v[0], v[1]), pair(v[2], v[3]), pair(v[4], v[5])]);
         }
+        if state_dedup() && !self.pass_state.viewports(&o) {
+            return;
+        }
         self.push(Kind::Viewports, &o);
     }
 
@@ -442,6 +548,9 @@ impl Stream {
         let mut o = vec![rects.len() as u64];
         for r in rects {
             o.extend([u64::from(r[0]) | u64::from(r[1]) << 32, u64::from(r[2]) | u64::from(r[3]) << 32]);
+        }
+        if state_dedup() && !self.pass_state.scissors(&o) {
+            return;
         }
         self.push(Kind::Scissors, &o);
     }
@@ -614,6 +723,9 @@ impl Stream {
         words[6] = idx_buf;
         words[7] = idx_off;
         words[8..8 + n].copy_from_slice(&elems[..n]);
+        // The bridge binds `rect_scratch` at this slot, so what the slot held
+        // is not what it holds: a later bind of it is always encoded.
+        self.pass_state.moved(slot);
         self.push(Kind::ExpandRectsIndirect, &words[..8 + n]);
     }
 
@@ -826,6 +938,185 @@ impl Stream {
 mod tests {
     use super::*;
 
+    /// The commands recorded, as (kind, operands).
+    fn frames(s: &Stream) -> Vec<(u64, Vec<u64>)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < s.words().len() {
+            let header = s.words()[i];
+            let n = ((header >> 16) & 0xffff) as usize;
+            assert!(n > 0 && i + n <= s.words().len(), "framed at {i}");
+            out.push((header & 0xffff, s.words()[i + 1..i + n].to_vec()));
+            i += n;
+        }
+        out
+    }
+
+    fn open_pass(s: &mut Stream) {
+        let color = Attachment { texture: 5, ..Default::default() };
+        s.pass(&[(color, [0.0; 4])], None, None, (1280, 720), 1, 1);
+    }
+
+    const VP: [[f32; 6]; 1] = [[0.0, 0.0, 1280.0, 720.0, 0.0, 1.0]];
+    const SC: [[u32; 4]; 1] = [[0, 0, 1280, 720]];
+
+    #[test]
+    fn an_unchanged_viewport_is_not_encoded_twice_in_a_pass() {
+        let mut s = Stream::default();
+        open_pass(&mut s);
+        s.viewports(&VP);
+        s.viewports(&VP);
+        s.viewports(&VP);
+        assert_eq!(s.commands(), 2, "one pass, one viewport set");
+        // A changed value is a different set.
+        s.viewports(&[[0.0, 0.0, 1279.0, 720.0, 0.0, 1.0]]);
+        assert_eq!(s.commands(), 3);
+    }
+
+    #[test]
+    fn an_unchanged_scissor_is_not_encoded_twice_in_a_pass() {
+        let mut s = Stream::default();
+        open_pass(&mut s);
+        s.scissors(&SC);
+        s.scissors(&SC);
+        assert_eq!(s.commands(), 2, "one pass, one scissor set");
+        s.scissors(&[[0, 0, 640, 720]]);
+        assert_eq!(s.commands(), 3);
+    }
+
+    #[test]
+    fn an_unchanged_vertex_buffer_is_not_bound_twice_in_a_pass() {
+        let mut s = Stream::default();
+        open_pass(&mut s);
+        s.vertex_buffers(&[(0, 11, 64, 32), (1, 12, 0, 16)]);
+        s.vertex_buffers(&[(0, 11, 64, 32), (1, 12, 0, 16)]);
+        assert_eq!(s.commands(), 2, "one pass, one bind");
+        // Slot 0 moved: it is bound, and slot 1 is not, so the command holds
+        // the one that changed.
+        s.vertex_buffers(&[(0, 11, 128, 32), (1, 12, 0, 16)]);
+        assert_eq!(s.commands(), 3);
+        let last = frames(&s).pop().expect("a command");
+        assert_eq!(last.0, Kind::VertexBuffers as u64);
+        assert_eq!(last.1, vec![1, 0, 11, 128, 32], "slot 0 alone");
+        // A different stride is a different binding, as is a different buffer.
+        s.vertex_buffers(&[(0, 11, 128, 64)]);
+        s.vertex_buffers(&[(0, 13, 128, 64)]);
+        assert_eq!(s.commands(), 5);
+    }
+
+    #[test]
+    fn a_new_pass_holds_no_state_so_the_same_set_is_encoded_again() {
+        let mut s = Stream::default();
+        open_pass(&mut s);
+        s.viewports(&VP);
+        s.scissors(&SC);
+        s.vertex_buffers(&[(0, 11, 64, 32)]);
+        s.end_pass();
+        assert_eq!(s.commands(), 5);
+        // A second pass opens a new encoder: it holds none of that, so the
+        // same values are encoded again. Dropping them here would leave the
+        // pass with no viewport at all.
+        open_pass(&mut s);
+        s.viewports(&VP);
+        s.scissors(&SC);
+        s.vertex_buffers(&[(0, 11, 64, 32)]);
+        assert_eq!(s.commands(), 9);
+    }
+
+    #[test]
+    fn the_rectangle_expansion_moves_a_slot_so_the_slot_is_bound_again() {
+        let mut s = Stream::default();
+        open_pass(&mut s);
+        s.vertex_buffers(&[(3, 11, 0, 32)]);
+        // The bridge binds its own scratch at slot 3 for the expanded rects.
+        s.expand_rects_indirect(3, 11, 0, 32, 16, 4, None, &[0]);
+        s.vertex_buffers(&[(3, 11, 0, 32)]);
+        assert_eq!(s.commands(), 4, "bind, expand, bind again");
+    }
+
+    const DISPATCH_ARGS: [u8; 16] = [0x11; 16];
+
+    /// The kinds recorded, in order.
+    fn kinds(s: &Stream) -> Vec<u64> {
+        frames(s).iter().map(|(kind, _)| *kind).collect()
+    }
+
+    fn indirect_dispatch(s: &mut Stream, records: u32, count: Option<(Handle, u64)>) {
+        let what = Indirect::Dispatch { pipeline: 9, threads: [64, 1, 1], heaps: (3, 4), arguments: &DISPATCH_ARGS };
+        s.indirect(what, (8, 16), 12, records, count, 0);
+    }
+
+    #[test]
+    fn a_direct_dispatch_keeps_the_barrier_its_arguments_need() {
+        // A copy earlier in the frame wrote the arguments: the barrier the
+        // clamped path emitted before reading them is recorded.
+        let mut s = Stream::default();
+        s.copy((7, 0), (8, 16), 32);
+        indirect_dispatch(&mut s, 1, None);
+        assert_eq!(
+            kinds(&s),
+            vec![Kind::Copy as u64, Kind::Barrier as u64, Kind::Indirect as u64],
+            "the copy's write is ordered against the read"
+        );
+        // A dispatch in the same encoder wrote them: the same barrier.
+        let mut s = Stream::default();
+        s.dispatch(9, [64, 1, 1], (3, 4), &DISPATCH_ARGS, [1, 1, 1]);
+        indirect_dispatch(&mut s, 1, None);
+        assert_eq!(
+            kinds(&s),
+            vec![Kind::Dispatch as u64, Kind::Barrier as u64, Kind::Indirect as u64],
+            "the dispatch's write is ordered against the read"
+        );
+        // Only state since the last barrier: no barrier, as the clamped path
+        // had none to emit either.
+        let mut s = Stream::default();
+        s.raster(0, 0, 0, [0.0; 3], 0);
+        s.viewports(&VP);
+        indirect_dispatch(&mut s, 1, None);
+        assert_eq!(
+            kinds(&s),
+            vec![Kind::Raster as u64, Kind::Viewports as u64, Kind::Indirect as u64]
+        );
+    }
+
+    #[test]
+    fn a_counted_or_multi_record_indirect_keeps_the_clamp_and_its_own_barrier() {
+        // The clamp batch is what bounds these, so the stream leaves the
+        // barrier to it: the words are exactly as before.
+        for (records, count) in [(1, Some((5, 0))), (4, None)] {
+            let mut s = Stream::default();
+            s.dispatch(9, [64, 1, 1], (3, 4), &DISPATCH_ARGS, [1, 1, 1]);
+            indirect_dispatch(&mut s, records, count);
+            assert_eq!(
+                kinds(&s),
+                vec![Kind::Dispatch as u64, Kind::Indirect as u64],
+                "{records} records, counted: {count:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_texture_only_barrier_carries_the_flag_a_full_one_takes_back() {
+        let mut s = Stream::default();
+        s.barrier_no_indirect();
+        s.barrier_no_indirect();
+        assert_eq!(s.words().to_vec(), vec![Stream::BARRIER_WORD | Stream::BARRIER_NO_INDIRECT_BIT], "one word, flagged");
+        // A full barrier right after it takes the word over, in place: the
+        // clamp look-ahead must stop at it.
+        s.barrier();
+        assert_eq!(s.words().to_vec(), vec![Stream::BARRIER_WORD]);
+        // A texture-only barrier after a full one does not overwrite it.
+        s.barrier_no_indirect();
+        assert_eq!(s.words().to_vec(), vec![Stream::BARRIER_WORD]);
+        // After another command it is a new word, flagged.
+        s.fill(7, 0, 16, 0);
+        s.barrier_no_indirect();
+        assert_eq!(s.words().last().copied(), Some(Stream::BARRIER_WORD | Stream::BARRIER_NO_INDIRECT_BIT));
+        // The flag is in the header, so the kind and length are unchanged.
+        assert_eq!((Stream::BARRIER_WORD | Stream::BARRIER_NO_INDIRECT_BIT) & 0xffff, Kind::Barrier as u64);
+        assert_eq!(((Stream::BARRIER_WORD | Stream::BARRIER_NO_INDIRECT_BIT) >> 16) & 0xffff, 1);
+    }
+
     #[test]
     fn title_addresses_resolve_again_at_submission() {
         let mut s = Stream::default();
@@ -897,9 +1188,10 @@ mod tests {
         assert_eq!(w[9], base);
         assert_eq!(w[10], 20);
         assert_eq!(&w[11..17], &[2, 1, 1, 64, 1, 1]);
-        assert_eq!(w[17], 2 | 2 << 16);
-        assert_eq!(w[18], 0x10 | 3);
-        assert_eq!(w[19], 3 | 6 << 16);
+        // A barrier is one word: c10 records no scope operand (the bridge
+        // flushes both sides), so nothing can narrow a barrier's scope.
+        assert_eq!(w[17], Stream::BARRIER_WORD);
+        assert_eq!(w[18], 3 | 6 << 16);
         // SAFETY: the sealed address points at the stream's own bytes.
         let copied = unsafe { std::slice::from_raw_parts(w[9] as *const u8, 20) };
         assert_eq!(copied, &[1u8; 20]);

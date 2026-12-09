@@ -906,9 +906,23 @@ impl Metal {
             let span = crate::gpu_span::drain();
             let [upload_ns, complete_ns, sync_ns, pump_ns, encode_ns, reap_ns] = queue::phase_ns(true);
             let upload_ms = upload_ns as f64 / 1e6 / frames;
-            // The detile `MIX_METAL_ASYNC_UPLOAD=1` moved off the render
-            // thread: `upload_ms` above plus this is what it used to be.
+            // The detile `MIX_METAL_ASYNC_UPLOAD=1` and
+            // `MIX_DETILE_EARLY=1` moved off the render thread:
+            // `upload_ms` above plus this is what it used to be.
             let upload_job_ms = queue::upload_job_ns(true) as f64 / 1e6 / frames;
+            // What is left of that detile on the submit worker's own path: the
+            // wait for the detile thread under `MIX_DETILE_EARLY=1`, the
+            // whole detile when the worker makes it itself. It is 0 without
+            // either switch, because then the detile never reaches the worker
+            // (it is the render thread's, `upload_ms` above).
+            let detile_wait_ms = queue::detile_wait_ns(true) as f64 / 1e6 / frames;
+            // What that job spent its time on, by part: the walk over the viewed
+            // textures, taking their dirty pages, detiling them, and larp's fill
+            // (`crate::upload_parts`). `upload_job_ms` less their sum is the
+            // rest of it -- the detiling of bytes is the third of the four and
+            // is 0.12 ms a frame, so the first two and the fourth are what a
+            // change to the job's cost has to be measured against.
+            let upload_parts = crate::upload_parts::line(frames);
             p.queue_phase_ns = [0; 6];
             p.gpu_phase_ns = 0;
             let complete_ms = complete_ns as f64 / 1e6 / frames;
@@ -924,7 +938,10 @@ impl Metal {
             // mac: what the wrap table refused and what it could not find,
             // not only what it holds: the list drops a draw whose vertex or
             // index buffer no wrap covers, and this is what it saw.
-            let (bytes, wraps, wraps_refused, past_wrap, no_wrap) = memory::counts();
+            // mac: and the pages it wrapped on demand for a draw's buffer slot,
+            // where no wrap held the address and the title had the memory
+            // there (`crate::slot_miss`).
+            let (bytes, wraps, wraps_refused, past_wrap, no_wrap, no_wrap_at_zero, on_demand) = memory::counts();
             let (managed, taken, taken_mib, back_in) = budget::counts();
             let (textures_live, textures_unused, textures_out) = texture::cache_bytes();
             let textures_all = textures_live + textures_unused + textures_out;
@@ -945,24 +962,92 @@ impl Metal {
             // (`slots_stood_in_why`).
             let (slots_kept_stale, slots_stood_in, slots_stood_in_why) =
                 crate::descriptor::metal::stale_stats();
+            // mac: and of those kept, what the window kept them for
+            // (`MIX_GHOST_FIX`): `slots_kept_same` is a slot whose picture
+            // is the texture its view now names (the case the keep was written
+            // for), `slots_refused_other` a slot rebound to another texture
+            // whose picture is therefore not kept — the slots this rule
+            // changes.
+            let (slots_kept_same, slots_refused_other) = crate::descriptor::metal::kept_stats();
             // mac: of those, the stand-ins a draw actually named, and the ones
             // its make did not repair - what is on screen, where
             // `slots_stood_in` is mostly heap entries no draw reads.
             let (slots_stood_in_sampled, slots_stood_in_sampled_stuck) =
                 crate::descriptor::metal::sampled_stand_in_stats();
+            // mac: and of those stuck, which reason left the slot on its
+            // stand-in (`stuck_why`): a null record (`null`, which D3D12 reads
+            // as zeros too) apart from a named texture whose memory was not
+            // there (`make_failed`), so what is left is the content the frame
+            // is missing.
+            let stuck_why = crate::standin_why::stuck_stats();
+            // mac: and of the slots those draws named, the ones whose stand-in
+            // is by design (a raw or structured buffer view's, whose data the
+            // shader reads by address), which are counted here rather than as
+            // content missing: `slots_stood_in_sampled + buffer_by_design` is
+            // what `slots_stood_in_sampled` counted before this rule.
+            let buffer_by_design = crate::descriptor::metal::buffer_by_design_stats();
             // mac: and which programs named those stuck stand-ins, so a run
             // says what the frame is missing and not only how much
-            // (`MIX_STANDIN_BY_PROGRAM`).
-            let stand_in_stuck_by_program = crate::standin_by_program::by_program_line(4);
+            // (`MIX_STANDIN_BY_PROGRAM`): every program the tally keeps,
+            // since the ones past the top four are most of the count.
+            let stand_in_stuck_by_program =
+                crate::standin_by_program::by_program_line(crate::standin_by_program::KEPT);
             // mac: and how many draws each program ran this window, so a run
             // says whether a program draws at all (`MIX_DRAWS_BY_PROGRAM`).
             let draws_by_program = crate::standin_by_program::draws_line(6);
+            // mac: and how many dispatches each compute program ran, the passes
+            // the draws line cannot name (`MIX_DISPATCHES_BY_PROGRAM`), and
+            // the ones the switch named by hash, `0` for one that did not run.
+            let dispatches_by_program = crate::standin_by_program::dispatches_line(6);
+            let dispatches_named = crate::standin_by_program::dispatches_named_line();
+            // mac: and the reads that named a slot holding a picture its bind
+            // kept (`MIX_METAL_KEEP_STALE`), by program: `same` when that
+            // picture is of the memory the slot's record names, `other` when
+            // it is another texture's — what D3D12's null view would have read
+            // as zeros. One run then says whether a program reads another
+            // texture's picture (`crate::keep_stale`).
+            let kept_stale_by_program = crate::keep_stale::by_program_line(crate::keep_stale::KEPT);
             // mac: of the makes that brought nothing, the ones whose record
             // names a title texture at all (the only ones a retry can repair,
             // `MIX_METAL_STANDIN_FIX`), and that retry's ask/landed/dropped
             // counts.
             let make_failed_why = crate::descriptor::metal::make_failed_stats();
             let standin_retries = crate::descriptor::metal::standin_retry_stats();
+            // mac: and what the `resolve` site's misses did — the ones a kept
+            // answer took (`resolve_neg=<answered>/<asked>`, misses answered
+            // without the write lock and the make, of the misses that made
+            // nothing), how many answers are held, and the records answered
+            // without a key at all (`resolve_null`, whose descriptor names no
+            // texture).
+            let (neg_answered, neg_asked, neg_held, resolve_miss) = texture::neg_counts();
+            let resolve_null = texture::take_null_fast();
+            // mac: and what a stage stored through a slot holding the port's
+            // stand-in, by program (`crate::uav_standin`): a formatted store
+            // through such a slot goes into the dummy, and whatever reads the
+            // buffer reads the title's own — a silence, where a sampled
+            // stand-in is at least a visible one. Always counted, so a run says
+            // whether any program does it, not only the one asked about
+            // (`MIX_UAV_STANDIN_FIX` is the fix).
+            let (uav_standins, uav_standins_by_program) = crate::uav_standin::take();
+            // mac: and which door each one took (`uav_standins_why`), which is
+            // what says whether the count is a hole: a slot whose record names
+            // no texture (`null`) is one D3D12 drops the stores of too, where a
+            // named one whose make brought nothing (`make_failed`) is not.
+            let uav_standins_why = crate::uav_standin::doors();
+            // mac: and why a writable view could not be made, which says
+            // whether a later frame can repair it (`no_memory`) or nothing can
+            // without a different rule (`unaligned`, `format`, `block`,
+            // `refused`).
+            let uav_view_refusals = crate::uav_standin::refusals();
+            // mac: and the slots a heap woke because the memory their view
+            // needed has arrived (`MIX_METAL_STANDIN_FIX`), which is the
+            // wake that replaces a retry that asked nothing.
+            let standin_woken = crate::descriptor::metal::standin_woken_stats();
+            // mac: and the slots the same fix is waiting for, and the frames it
+            // could not ask for them (a refusal or no room in the cache), so a
+            // window that woke nothing says which of the three it was: nothing
+            // queued, nothing wakeable, or nothing asked.
+            let (standin_queued, standin_refused_room) = crate::descriptor::metal::standin_queue_stats();
             let set = self.residency();
             let (shadows, shadows_bytes, shadow_blocks_bytes) = crate::descriptor::metal::shadow_stats();
             let device_budget = budget::settings().map_or(0, |s| s.budget);
@@ -984,6 +1069,18 @@ impl Metal {
             let mips = texture::mipswap::census();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
+            // mac: which way one surface comes to show another resource's
+            // picture (`MIX_ALIAS_BLAME`).
+            crate::alias_blame::log(frames);
+            // mac: the owner of a range of title memory, and the textures made
+            // for the one before it (`MIX_TEX_EPOCH`).
+            crate::tex_epoch::log(frames);
+            // mac: what the screen probes' ray activation reads, and what the
+            // port bound for it, once a window (`MIX_RAY_PROBE`).
+            crate::ray_probe::report(frames);
+            // mac: and what the stencil plane of a depth-stencil slot it reads
+            // holds, once a window (`MIX_STENCIL_PROBE`).
+            crate::stencil_probe::report(frames);
             // mac: the indirect light stand-in's passes, when they run here
             // (`MIX_AMBIENT=estimate`, or a plain on value under metal).
             crate::ambient_estimate::log(frames);
@@ -998,6 +1095,8 @@ impl Metal {
                 gpu_intervals_lost = span.lost,
                 upload_ms = format_args!("{upload_ms:.1}"),
                 upload_job_ms = format_args!("{upload_job_ms:.1}"),
+                detile_wait_ms = format_args!("{detile_wait_ms:.2}"),
+                upload_parts_ms = format_args!("[{upload_parts}]"),
                 sync_ms = format_args!("{sync_ms:.1}"),
                 pump_ms = format_args!("{pump_ms:.1}"),
                 encode_ms = format_args!("{encode_ms:.1}"),
@@ -1035,6 +1134,11 @@ impl Metal {
                 textures_low_mib = texture::low_detail().1 >> 20,
                 textures_low_made = texture::low_copies_made().0,
                 textures_upgraded = texture::low_copies_made().1,
+                // mac: what the copy cache did in this window, and `None`
+                // unless `MIX_TEXCACHE_STATS=1`: `[lookups, misses,
+                // copies made, made MiB, copies freed, detiled MiB, detiling
+                // ms]`. A lookup that found its copy is `lookups - misses`.
+                copy_stats = ?crate::texcache_stats::take(),
                 zc_linear = texture::zero_copy_linear_count(),
                 up_cnt = ?texture::take_upload_counts(),
                 tex_verify = ?texture::verify::counts(),
@@ -1070,12 +1174,27 @@ impl Metal {
                 targets_deferred,
                 targets_deferred_slots,
                 slots_kept_stale,
+                slots_kept_same,
+                slots_refused_other,
                 slots_stood_in,
                 slots_stood_in_why = ?slots_stood_in_why,
                 slots_stood_in_sampled,
                 slots_stood_in_sampled_stuck,
+                stuck_why = ?stuck_why,
+                buffer_by_design,
+                uav_standins,
+                uav_standins_by_program = ?uav_standins_by_program,
+                uav_standins_why = ?uav_standins_why,
+                uav_view_refusals = ?uav_view_refusals,
                 make_failed_why = ?make_failed_why,
                 standin_retries = ?standin_retries,
+                standin_woken,
+                standin_queued,
+                standin_refused_room,
+                resolve_neg = format_args!("{neg_answered}/{neg_asked}"),
+                resolve_neg_held = neg_held,
+                resolve_miss,
+                resolve_null,
                 targets_forgotten,
                 device_mib = set.allocated >> 20,
                 device_budget_mib = device_budget >> 20,
@@ -1121,15 +1240,33 @@ impl Metal {
             }
             // mac: the draws and dispatches the list dropped and why, and the
             // title memory the GPU could not be given (`crate::dropstat`).
-            match crate::dropstat::report(frames, (wraps_refused, past_wrap, no_wrap)).as_str() {
+            match crate::dropstat::report(frames, (wraps_refused, past_wrap, no_wrap, no_wrap_at_zero, on_demand)).as_str() {
                 "" => {}
                 drops => tracing::info!("metal frame summary{drops}"),
+            }
+            // mac: which of the window's wrap lookups found nothing, by the
+            // path that asked and by the title page they hit
+            // (`MIX_METAL_WRAP_MISS_LOG=1`): the line above's misses are
+            // since the run began and cannot say whether a draw's own buffer
+            // was among them (`crate::wrap_miss`).
+            match crate::wrap_miss::report(frames).as_str() {
+                "" => {}
+                misses => tracing::info!("metal frame summary{misses}"),
             }
             // mac: which shader programs the window's GPU time went to
             // (`MIX_GPU_PASS_STATS`); one pull of the library's samples.
             if crate::pass_stats::on() {
                 self.report_pass_stats(frames);
             }
+            // mac: where the window's CPU time went, by the sites each thread
+            // is marked in (`MIX_PERF_STATS`): what `stall_watch` totals as
+            // the marks drop, per site and per kind of thread.
+            crate::stall_watch::report(frames);
+            // mac: what the window's command buffers were cut by — which pump
+            // gave each piece and what it left held (`queue::Cut`), the census
+            // the line above's `buffers=` and the bridge's `cbs=` are read
+            // against.
+            queue::report_cuts(frame, frames);
             // mac: the programs the window's `slots_stood_in_sampled_stuck`
             // is made of (`MIX_STANDIN_BY_PROGRAM`): a draw named a slot
             // holding a stand-in and its own make did not repair it, so this
@@ -1145,6 +1282,41 @@ impl Metal {
             if crate::standin_by_program::draws_on() {
                 tracing::info!(frame, programs = ?draws_by_program, "metal draws by program");
             }
+            // mac: what the window dispatched, by program
+            // (`MIX_DISPATCHES_BY_PROGRAM`), and the programs the switch
+            // named whatever their count.
+            if crate::standin_by_program::dispatches_on() {
+                if crate::standin_by_program::watched().is_empty() {
+                    tracing::info!(frame, programs = ?dispatches_by_program, "metal dispatches by program");
+                } else {
+                    tracing::info!(
+                        frame,
+                        programs = ?dispatches_named,
+                        "metal dispatches of the programs named"
+                    );
+                }
+            }
+            // mac: what the window's reads named a kept picture through, by
+            // program (`MIX_STANDIN_BY_PROGRAM`): `<program>:<same>/<other>`
+            // from the most reads.
+            if crate::keep_stale::count_on() {
+                tracing::info!(
+                    frame,
+                    programs = ?kept_stale_by_program,
+                    "metal kept stale by program"
+                );
+            }
+            // mac: whether the character's strand hair was drawn this window and
+            // what its strand buffers held (`MIX_HAIR_PROBE`): one run then
+            // says whether buzzed hair is a draw that did not happen, strand
+            // bytes that were not there, or neither.
+            if crate::hair_probe::on() {
+                crate::hair_probe::report(frame);
+            }
+            // mac: the lock words of the emulated 64-bit image atomics as the
+            // Metal path's own buffer holds them, and the passes `MIX_VISHAIR_FIX`
+            // ran in an encoder of their own (`MIX_VISHAIR_PROBE`).
+            crate::vishair::report(frame);
             p.report_gaps(frame);
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
             p.hud_frames = 0;

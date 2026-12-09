@@ -148,6 +148,12 @@ pub(crate) struct Mac {
     /// barriers where every thread that has not ended meets
     /// ([`super::lds_rounds`], `emit::Options::lds_rounds`).
     pub lds_rounds: bool,
+    /// A first-lane read whose site narrows EXEC answers the first set bit
+    /// of that EXEC, not the first lane the host's wave has live
+    /// ([`super::first_lane`], `emit::Options::first_lane_exact`). The
+    /// console's EXEC there is the site's guard; a read without one keeps
+    /// the single `waveReadLaneFirst`, which is already exact.
+    pub first_lane_exact: bool,
     /// With [`Mac::walk`]: a first-lane read under a narrowed EXEC is handed
     /// over across the halves (the console's EXEC as a ballot, then its
     /// first lane's value), also in a block the group runs together
@@ -252,12 +258,6 @@ pub(crate) struct Mac {
     /// every lane of the group runs together ([`super::uav_order`],
     /// `emit::Options::halves_order`; from trustno1 #2421).
     pub halves_order: bool,
-    /// Exact shortcuts in the float lowering where an operand is known: a
-    /// minimum or maximum without the signed-zero fix-up (and the flush)
-    /// that cannot change it, a legacy multiply without the zero tests
-    /// ([`super::fast_math`], `emit::Options::fast_math`; after
-    /// notmytempo's `FAST_MATH`).
-    pub fast_math: bool,
     /// With [`Mac::whole_wave`]: a first-lane read under a narrowed EXEC
     /// is handed over at one barrier, each half's ballot and its own first
     /// lane's value together, instead of the ballot and then the lane
@@ -269,6 +269,12 @@ pub(crate) struct Mac {
     /// value clamped, a converted integer, a constant ([`super::fast_math`],
     /// "Values known flushed"; `emit::Options::fast_flush`).
     pub fast_flush: bool,
+    /// Exact shortcuts in the float lowering where an operand is known: a
+    /// minimum or maximum without the signed-zero fix-up (and the flush)
+    /// that cannot change it, a legacy multiply without the zero tests
+    /// ([`super::fast_math`], `emit::Options::fast_math`; after
+    /// notmytempo's `FAST_MATH`).
+    pub fast_math: bool,
     /// With [`Parts::view_marks`](super::Parts): image reads of texture
     /// views taken from the heap set no read marks
     /// (`emit::Options::no_read_marks`; the module notes, "Read marks").
@@ -284,6 +290,12 @@ pub(crate) struct Mac {
     /// With [`Mac::host_read_marks`]: those are set in the shader too, from
     /// `VIEW_READS_VERIFY` (`emit::Options::read_marks_verify`).
     pub read_marks_verify: bool,
+    /// A place a barrier cannot go because some lanes skip the block around
+    /// it gets one in the block every thread runs that leads into it
+    /// ([`super::barriers::split_wave_barriers_whole`],
+    /// `emit::Options::face_barriers`), instead of the program getting no
+    /// barrier at all.
+    pub face_barriers: bool,
 }
 
 thread_local! {

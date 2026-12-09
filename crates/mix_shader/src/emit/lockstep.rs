@@ -109,6 +109,14 @@ pub(crate) struct Plan {
     /// Whether `barriers` already order all intra-wave LDS accesses of a
     /// one-wave group (so `Lower::new` marks LDS as synced).
     pub syncs_lds: bool,
+    /// Whether each 32-thread host SIMD group executes one full 64-lane
+    /// console wave (each host thread running console lanes `n` and `n + 32`,
+    /// `lower::paired`).
+    pub paired: bool,
+    /// In `paired` mode: `p.thread_counts` was enabled solely to mask padded
+    /// lanes (`flat >= threads`) for a non-multiple-of-64 thread group, not
+    /// for a thread-counted dispatch (`USER_DISPATCH_THREADS`).
+    pub padded_only: bool,
 }
 
 /// `input`'s program translated with single-console-wave regions lowered in
@@ -126,12 +134,18 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         // Keep the entire host wave present for those lane reads.
         return one_wave_exact(input, options, cs, 32);
     }
+    // Paired wave64 (`Options::paired_waves`) stands in for the halves'
+    // settings: each 32-lane host wave holds a whole 64-lane console wave on
+    // its own, so nothing crosses between host waves (`lower::paired`).
+    let paired_possible =
+        options.paired_waves && options.host_wave32 && native.wave64 && native.stage == HwStage::Cs;
     if !(options.halves_whole_wave
         && options.halves_walk
         && options.halves_exchange
         && options.host_wave32
         && native.wave64
         && native.stage == HwStage::Cs)
+        && !paired_possible
     {
         return None;
     }
@@ -158,7 +172,24 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
     }
 
     if threads <= 64 {
-        return one_wave_exact(input, options, cs, threads);
+        if let Some(shader) = one_wave_exact(input, options, cs, threads) {
+            return Some(shader);
+        }
+        if paired_possible {
+            return paired_exact(input, options, threads);
+        }
+        return None;
+    }
+
+    if paired_possible {
+        if let Some(shader) = paired_exact(input, options, threads) {
+            return Some(shader);
+        }
+        // Nothing below pairs: without the halves' own settings the group
+        // lockstep lowering is not for this program.
+        if !(options.halves_whole_wave && options.halves_walk && options.halves_exchange) {
+            return None;
+        }
     }
 
     // Find which blocks still need cross-half hand-overs.
@@ -209,6 +240,8 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         branches: Map::default(),
         barriers: Set::default(),
         syncs_lds: false,
+        paired: false,
+        padded_only: false,
     };
     let mut branch_specs: Vec<(usize, usize, usize)> = Vec::new();
     let mut lockstep_branch_flags = vec![false; n];
@@ -358,7 +391,7 @@ fn one_wave_exact(
     }
 
     let st = structure::structure_lockstep(p, &lockstep_branch_flags).ok()?;
-    let res = resource::track(p, &input.native.layout, input.native.stage, Some(&st)).ok()?;
+    let res = input.res;
 
     // Map SSA values to their defining instruction (for branch classification
     // and uniform-scalar verification).
@@ -492,6 +525,8 @@ fn one_wave_exact(
         branches: Map::default(),
         barriers: Set::default(),
         syncs_lds: input.native.wave64 && cs.lds_bytes() > 0,
+        paired: false,
+        padded_only: false,
     };
 
     // Classify every reachable branch block.
@@ -572,7 +607,7 @@ fn one_wave_exact(
                     let def_name = p.blocks[db].insts[di].name();
                     // Ops that can set bits in non-dispatched lanes (`threads..64`)
                     // only match the console when all 64 lanes are dispatched.
-                    if threads < 64
+                    if !threads.is_multiple_of(64)
                         && matches!(
                             def_name,
                             "s_cmp_eq_u64"
@@ -647,9 +682,323 @@ fn one_wave_exact(
         p,
         st: &st,
         io: input.io,
-        res: &res,
+        res,
     };
     emit_form_with(&form, strict, None, Some(&plan)).ok()
+}
+
+/// Whole-program paired wave64 lowering for a multi-wave64 compute shader
+/// (`threads > 64`, `threads % 64 == 0`).
+///
+/// Each 64-lane console wave runs in one 32-thread host SIMD group, with each
+/// host thread executing console lanes `n` and `n + 32`. Every lane-dependent
+/// branch reduces across the wave's 64 lanes using pure 32-lane host ballots
+/// (zero threadgroup barriers, zero shared memory), so waves in the group can
+/// diverge freely while keeping cross-half ballots, lane reads, reductions and
+/// intra-wave LDS 100% exact.
+fn paired_exact(
+    input: &EmitInput<'_>,
+    options: Options,
+    threads: u32,
+) -> Option<HostShader> {
+    let mut padded;
+    let p = if !threads.is_multiple_of(64) && !input.p.thread_counts {
+        padded = input.p.clone();
+        padded.thread_counts = true;
+        &padded
+    } else {
+        input.p
+    };
+    let n = p.blocks.len();
+    if n == 0 {
+        return lower::paired_refused("no blocks");
+    }
+
+    let mut reachable = vec![false; n];
+    let mut stack = vec![0usize];
+    while let Some(b) = stack.pop() {
+        if std::mem::replace(&mut reachable[b], true) {
+            continue;
+        }
+        if matches!(p.blocks[b].exit, Exit::Indirect) {
+            return lower::paired_refused("indirect branch");
+        }
+        stack.extend(p.blocks[b].exit.successors());
+    }
+
+    let mut lockstep_branch_flags = vec![false; n];
+    for b in 0..n {
+        if reachable[b] && matches!(p.blocks[b].exit, Exit::Branch { .. }) {
+            lockstep_branch_flags[b] = true;
+        }
+    }
+
+    let st = structure::structure_lockstep(p, &lockstep_branch_flags)
+        .ok()
+        .or_else(|| lower::paired_refused("no lane structure"))?;
+    let res = input.res;
+
+    let mut defs: Map<Value, (usize, usize)> = Map::default();
+    for (b, block) in p.blocks.iter().enumerate() {
+        if !reachable[b] {
+            continue;
+        }
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, v) in &inst.writes {
+                defs.insert(v, (b, i));
+            }
+        }
+    }
+
+    let mut per_lane_scalar: Set<Value> = res.waterfall.reads.iter().copied().collect();
+    let mut mem_scalar: Set<Value> = Set::default();
+    for (b, block) in p.blocks.iter().enumerate() {
+        if !reachable[b] {
+            continue;
+        }
+        for inst in &block.insts {
+            if matches!(
+                inst.fields,
+                Fields::Smem { .. }
+                    | Fields::Buffer { .. }
+                    | Fields::Flat { .. }
+                    | Fields::Image { .. }
+                    | Fields::Ds { .. }
+            ) {
+                for &(_, w) in &inst.writes {
+                    mem_scalar.insert(w);
+                }
+            }
+        }
+    }
+    // In paired mode, mask-op SCCs are exact and wave-uniform across all 64 lanes,
+    // so only per-lane (waterfall) scalars are unsafe for scalar SCC branches.
+    // Never propagate taint through lane masks (`EXEC`, `VCC`, `st.masks`/`st.highs`)
+    // or VGPRs — otherwise a waterfall loop's `v_cmp` + `s_and_saveexec` taints
+    // `EXEC` and falsely rejects every subsequent uniform `s_cbranch_scc0/1`.
+    let is_scalar_data = |r: Reg, v: Value| {
+        matches!(r, Reg::Scc)
+            || matches!(r, Reg::S(c) if c != crate::ir::EXEC && c != crate::ir::EXEC + 1)
+                && !st.masks.contains_key(&v)
+                && !st.highs.contains_key(&v)
+    };
+    let mut phi_unsafe: Set<Value> = per_lane_scalar.clone();
+    loop {
+        let mut changed = false;
+        for (b, block) in p.blocks.iter().enumerate() {
+            if !reachable[b] {
+                continue;
+            }
+            for phi in &block.phis {
+                if is_scalar_data(phi.reg, phi.value) {
+                    if phi.args.iter().any(|a| per_lane_scalar.contains(a))
+                        && per_lane_scalar.insert(phi.value)
+                    {
+                        changed = true;
+                    }
+                    if phi.args.iter().any(|a| phi_unsafe.contains(a))
+                        && phi_unsafe.insert(phi.value)
+                    {
+                        changed = true;
+                    }
+                }
+                if phi.args.iter().any(|a| mem_scalar.contains(a))
+                    && mem_scalar.insert(phi.value)
+                {
+                    changed = true;
+                }
+            }
+            for inst in &block.insts {
+                if matches!(inst.fields, Fields::Sop { .. } | Fields::Smem { .. }) {
+                    if inst
+                        .reads
+                        .iter()
+                        .any(|&(r, v)| is_scalar_data(r, v) && per_lane_scalar.contains(&v))
+                    {
+                        for &(wr, w) in &inst.writes {
+                            if is_scalar_data(wr, w) && per_lane_scalar.insert(w) {
+                                changed = true;
+                            }
+                        }
+                    }
+                    if inst
+                        .reads
+                        .iter()
+                        .any(|&(r, v)| is_scalar_data(r, v) && phi_unsafe.contains(&v))
+                    {
+                        for &(wr, w) in &inst.writes {
+                            if is_scalar_data(wr, w) && phi_unsafe.insert(w) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if inst.reads.iter().any(|&(_, v)| mem_scalar.contains(&v)) {
+                    for &(_, w) in &inst.writes {
+                        if mem_scalar.insert(w) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut plan = Plan {
+        blocks: reachable.clone(),
+        looped: vec![false; n],
+        branches: Map::default(),
+        barriers: Set::default(),
+        syncs_lds: true,
+        paired: true,
+        padded_only: !threads.is_multiple_of(64) && !input.p.thread_counts,
+    };
+
+    for (b, &reaches) in reachable.iter().enumerate() {
+        if !reaches {
+            continue;
+        }
+        let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
+            continue;
+        };
+        let last = p
+            .blocks[b]
+            .insts
+            .last()
+            .or_else(|| lower::paired_refused("empty branch block"))?;
+        let LaneExit::Branch { when, .. } = st.exits[b] else {
+            return lower::paired_refused("branch without a lane exit");
+        };
+        let cond = match last.name() {
+            "s_cbranch_execz" => {
+                let exec = last
+                    .read(Reg::S(crate::ir::EXEC))
+                    .and_then(|v| st.masks.get(&v).copied())
+                    .or_else(|| lower::paired_refused("no EXEC mask for a branch"))?;
+                if exec == Bool::FALSE {
+                    GroupCond::Const(true)
+                } else if exec == Bool::TRUE {
+                    GroupCond::Const(false)
+                } else {
+                    GroupCond::NoneTrue(exec)
+                }
+            }
+            "s_cbranch_execnz" => {
+                let exec = last
+                    .read(Reg::S(crate::ir::EXEC))
+                    .and_then(|v| st.masks.get(&v).copied())
+                    .or_else(|| lower::paired_refused("no EXEC mask for a branch"))?;
+                if exec == Bool::TRUE {
+                    GroupCond::Const(true)
+                } else if exec == Bool::FALSE {
+                    GroupCond::Const(false)
+                } else {
+                    GroupCond::AnyTrueUnmasked(exec)
+                }
+            }
+            name @ ("s_cbranch_vccz" | "s_cbranch_vccnz") => {
+                let vcc = last
+                    .read(Reg::S(VCC))
+                    .and_then(|v| st.masks.get(&v).or_else(|| st.other.get(&v)))
+                    .copied()
+                    .or_else(|| lower::paired_refused("no VCC mask for a branch"))?;
+                let nz = name == "s_cbranch_vccnz";
+                if vcc == Bool::FALSE {
+                    GroupCond::Const(!nz)
+                } else if vcc == Bool::TRUE {
+                    GroupCond::Const(nz)
+                } else if nz {
+                    GroupCond::AnyTrueUnmasked(vcc)
+                } else {
+                    GroupCond::NoneTrue(vcc)
+                }
+            }
+            name @ ("s_cbranch_scc0" | "s_cbranch_scc1") => {
+                if when == Bool::TRUE || when == Bool::FALSE {
+                    continue;
+                }
+                let scc = last
+                    .read(Reg::Scc)
+                    .or_else(|| lower::paired_refused("no SCC for a scalar branch"))?;
+                let support = st.bools.support(when);
+                if support.as_slice() == [Atom::Uniform(scc)] {
+                    let unsafe_scc = if defs.contains_key(&scc) {
+                        per_lane_scalar.contains(&scc)
+                    } else {
+                        phi_unsafe.contains(&scc)
+                    };
+                    if unsafe_scc {
+                        return lower::paired_refused("a scalar branch on a per-lane value");
+                    }
+                    if mem_scalar.contains(&scc) {
+                        GroupCond::LaneZero(when)
+                    } else {
+                        continue;
+                    }
+                } else {
+                    let (db, di) = defs
+                        .get(&scc)
+                        .copied()
+                        .or_else(|| lower::paired_refused("a scalar branch on a value no block writes"))?;
+                    let def_name = p.blocks[db].insts[di].name();
+                    if !threads.is_multiple_of(64)
+                        && matches!(
+                            def_name,
+                            "s_cmp_eq_u64"
+                                | "s_not_b64"
+                                | "s_nor_b64"
+                                | "s_nand_b64"
+                                | "s_xnor_b64"
+                                | "s_orn2_b64"
+                        )
+                    {
+                        return lower::paired_refused("a 64-bit mask compare in a padded group");
+                    }
+                    let is_eq64 = def_name == "s_cmp_eq_u64";
+                    let is_scc1 = name == "s_cbranch_scc1";
+                    if is_eq64 == is_scc1 {
+                        GroupCond::AllTrue(when)
+                    } else {
+                        GroupCond::AnyTrueUnmasked(when)
+                    }
+                }
+            }
+            _ => return lower::paired_refused("a branch kind paired lowering does not take"),
+        };
+        plan.branches.insert(
+            b,
+            GroupBranch {
+                exec: Bool::TRUE,
+                cond,
+                stay: taken,
+                exit: not_taken,
+            },
+        );
+    }
+
+    let strict = Options {
+        halves_local: false,
+        halves_shared_lds: false,
+        ..options
+    };
+    let form = EmitInput {
+        c: input.c,
+        native: input.native,
+        p,
+        st: &st,
+        io: input.io,
+        res,
+    };
+    let shader = emit_form_with(&form, strict, None, Some(&plan))
+        .ok()
+        .or_else(|| lower::paired_refused("the lowering would not take it"));
+    if shader.is_some() {
+        lower::note_waves(Some(lower::Waves::Paired(threads.div_ceil(64) * 32)));
+    }
+    shader
 }
 
 /// Reverse-postorder index per block (`usize::MAX` if unreachable).

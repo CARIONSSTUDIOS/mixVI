@@ -460,10 +460,16 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     let started = Instant::now();
+    let taken_only = wait_taken();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
+        let rest = screen::hold_for(
+            left.saturating_sub(started.elapsed()),
+            p.taken.load(Ordering::Relaxed),
+            taken_only,
+            graphics_budget(),
+        );
         if rest.is_zero() {
             break;
         }
@@ -473,6 +479,22 @@ fn wait(p: &Pending, frame: u64) {
             .0;
     }
     WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// Whether the long budget is spent only on a pipeline a worker is making
+/// (`MIX_PIPELINE_WAIT_TAKEN=1`, off by default: the frame waits as it
+/// did).
+fn wait_taken() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MIX_PIPELINE_WAIT_TAKEN");
+        if on {
+            tracing::info!(
+                "MIX_PIPELINE_WAIT_TAKEN: a draw or dispatch waits the long budget only for a pipeline a worker is making"
+            );
+        }
+        on
+    })
 }
 
 /// A screen pass's own wait (see [`screen`]): for `p`, to the end of the

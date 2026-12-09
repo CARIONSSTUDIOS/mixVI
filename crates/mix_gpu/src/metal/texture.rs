@@ -157,6 +157,9 @@ pub(crate) struct MetalTexture {
     /// uploaded (0: not yet).
     checked: AtomicU64,
     sum: AtomicU64,
+    /// Times the checksum of memory no write watch covers changed after the
+    /// first upload (`MIX_METAL_UNTRACKED_TRACE=1` reports it per texture).
+    poll_changes: AtomicU32,
     uploading: AtomicBool,
     /// In [`VIEWED`], and how many live descriptor-heap slots currently name it.
     listed: AtomicBool,
@@ -171,7 +174,7 @@ pub(crate) struct MetalTexture {
     /// chain; a low-detail copy, made where a whole one would be refused at
     /// the cache's cap, keeps only the smaller mips and its views name them
     /// (`MIX_METAL_TEXTURE_LOW_KB`).
-    first_mip: u32,
+    pub(crate) first_mip: u32,
     /// The finest title mip level a handle's texture holds
     /// ([`external_texture_chain`]): its levels come and go in place, so it
     /// holds every level from here down while nothing finer has been uploaded
@@ -298,6 +301,13 @@ impl Drop for MetalTexture {
 /// `swizzle` to `0` because Metal never detiles them from console memory, so
 /// multiple title resources for the same target memory (e.g. RT vs UAV vs SRV
 /// with different automatic console swizzles) share a single Metal texture.
+///
+/// `epoch` is the owner of that memory ([`crate::tex_epoch`],
+/// `MIX_TEX_EPOCH`): the key answers only in the epoch it was made in, so a
+/// texture made for the resource the console had there before an aliasing
+/// barrier or a placement is not served to the one after. A render target read
+/// through a shader-resource view is in the target's own epoch and keeps its
+/// texture, which is the case the target-key fallback exists for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct TexKey {
     address: u64,
@@ -311,6 +321,7 @@ struct TexKey {
     element: (u64, u64),
     depth: bool,
     class: u64,
+    epoch: u64,
 }
 
 fn desc_swizzle(desc: &ResourceDesc) -> u32 {
@@ -338,6 +349,9 @@ fn tex_key(memory: usize, desc: &ResourceDesc, normalize_target: bool) -> Option
         element,
         depth,
         class,
+        // `MIX_TEX_EPOCH`: the owner this memory has now. Off, one read of
+        // the switch and a zero, so every key is the one it was before.
+        epoch: crate::tex_epoch::epoch_at(memory),
     })
 }
 
@@ -417,6 +431,167 @@ fn target_console_size(desc: &ResourceDesc) -> usize {
     crate::resource::texture_layout(desc).map_or(0, |t| t.size as usize)
 }
 
+/// `MIX_ALIAS_BLAME`: a copy being made in console memory a live render
+/// target's range covers, counted (`crate::alias_blame`). Off, one read of the
+/// switch and nothing else.
+fn note_copy_over_target(memory: usize, desc: &ResourceDesc) {
+    if !crate::alias_blame::on() {
+        return;
+    }
+    let size = target_console_size(desc);
+    if size == 0 {
+        return;
+    }
+    let spans = TARGET_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(start, end, _)) = spans
+        .iter()
+        .find(|&&(s, e, _)| crate::alias_blame::overlaps(memory, size, (s, e)))
+    {
+        crate::alias_blame::note_copy(memory, size, (start, end));
+    }
+}
+
+/// `MIX_ALIAS_BLAME`: a sampled view that resolved to a render target's own
+/// texture at its address (`crate::alias_blame`).
+fn note_view_shows_target(desc: &ResourceDesc, t: &MetalTexture) {
+    let is_target_desc = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0;
+    crate::alias_blame::note_view(
+        crate::alias_blame::shows_a_target(is_target_desc, t.target),
+        t.memory,
+        desc.format,
+        t.format,
+        t.console_format,
+    );
+}
+
+/// mac (`MIX_TEX_CACHE_ALIAS`, and `MIX_TEX_EPOCH`): the memory at
+/// `memory`, `size` bytes of it, is not the owner's this texture was made for
+/// any more — an aliasing barrier named it, or a placed resource was made over
+/// it. The copies cached over it are the previous owner's picture and are
+/// dropped, which is the cache's correctness and is on unless
+/// `MIX_TEX_CACHE_ALIAS=0`. Every page of the range then moves to the next
+/// epoch (`MIX_TEX_EPOCH`), so a lookup there makes a texture of its own and
+/// the ones the previous owner's were are retired on its first miss.
+pub(crate) fn changed_hands(memory: usize, size: usize) {
+    if memory == 0 || size == 0 {
+        return;
+    }
+    let (drop_copies, bump_epochs) =
+        crate::tex_epoch::changed_hands_plan(crate::tex_epoch::on(), crate::tex_epoch::cache_alias());
+    if drop_copies {
+        drop_copies_overlapping(memory, size);
+    }
+    if bump_epochs {
+        crate::tex_epoch::bump(memory, size);
+    }
+}
+
+/// Drops the **copies** whose console spans overlap `start .. start + size`:
+/// what they hold is the previous owner's picture, and a copy a render target's
+/// description has viewed is `gpu_written`, so it never reads title memory again
+/// ([`MetalTexture::take_dirty_inner`]) — the next sample must detile a new one.
+/// Render targets are left alone: theirs is the picture being changed. The slots
+/// that named a dropped copy are stripped and it is retired, as [`forget_at`]
+/// leaves them, so no draw reads a resource id on its way out.
+fn drop_copies_overlapping(start: usize, size: usize) {
+    let mut evicted = Vec::new();
+    {
+        let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        let Some(m) = map.as_mut() else {
+            return;
+        };
+        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(index) = by.as_mut() else {
+            return;
+        };
+        let mut over: Vec<TexKey> = Vec::new();
+        for keys in index.values() {
+            for &k in keys {
+                let Some(t) = m.get(&k) else { continue };
+                // A copy covers its layout's bytes from `memory`: the range
+                // test needs no walk over its subresources. One whose layout is
+                // unknown is taken to cover nothing here.
+                let end = t
+                    .layout
+                    .as_ref()
+                    .map_or(t.memory, |l| t.memory.saturating_add(l.size as usize));
+                if !t.target && crate::alias_blame::overlaps(start, size, (t.memory, end)) {
+                    over.push(k);
+                }
+            }
+        }
+        for k in over {
+            let Some(t) = m.remove(&k) else { continue };
+            let address = t.memory;
+            if let Some(keys) = index.get_mut(&address) {
+                keys.retain(|x| *x != k);
+                if keys.is_empty() {
+                    index.remove(&address);
+                }
+            }
+            gputrace::ev(
+                &t,
+                "forgotten",
+                format_args!("its memory changed hands (MIX_TEX_CACHE_ALIAS)"),
+            );
+            unreserve(&t);
+            evicted.push(t);
+        }
+    }
+    let n = evicted.len() as u64;
+    PENDING_COPY_STRIPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(evicted);
+    crate::tex_epoch::note_copies_dropped(n);
+}
+
+/// Copies whose memory changed hands and whose slots are yet to be stripped.
+/// A strip visits every stripe, and a placement is made while the title's
+/// placed-view path holds `PLACED_TEXTURES`, so a thread holding a stripe must
+/// not take them here: [`drain_copy_strips`] runs in [`cull`], once a frame,
+/// where no title lock is held.
+static PENDING_COPY_STRIPS: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
+
+/// Strips the slots of the copies [`drop_copies_overlapping`] dropped, so they
+/// ask for a texture of the new owner on their next bind, and retires them.
+pub(crate) fn drain_copy_strips() {
+    let pending = std::mem::take(&mut *PENDING_COPY_STRIPS.lock().unwrap_or_else(|e| e.into_inner()));
+    for t in pending {
+        crate::descriptor::metal::strip_texture_requeue(&t, true);
+        retire_remade(t);
+    }
+}
+
+/// [`changed_hands`] for the console memory behind `resource`: an aliasing
+/// barrier names the resource before and the resource after, and neither need
+/// have a texture yet.
+pub(crate) fn changed_hands_of(resource: This) {
+    if resource.is_null() || !crate::resource::is_resource(resource) {
+        return;
+    }
+    if let Some((memory, size)) = crate::resource::console_range(resource) {
+        changed_hands(memory, size);
+    }
+}
+
+/// [`changed_hands`] for a placed resource made at `memory`: only where a
+/// texture is cached already, a placement over untouched memory being no change
+/// of hands (and a bump for every placed resource the title makes would churn
+/// the epochs of memory nothing shares).
+pub(crate) fn placed_over_cached(memory: usize, size: usize) {
+    if memory == 0 || size == 0 {
+        return;
+    }
+    let cached = {
+        let by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        by.as_ref().is_some_and(|index| index.get(&memory).is_some_and(|keys| !keys.is_empty()))
+    };
+    if cached {
+        changed_hands(memory, size);
+    }
+}
+
 fn record_target_span(start: usize, size: usize, key: TexKey) {
     if start == 0 || size == 0 {
         return;
@@ -428,6 +603,47 @@ fn record_target_span(start: usize, size: usize, key: TexKey) {
     }
 }
 
+/// The bytes of title memory `t` covers: `0` for a texture that is not a
+/// target (its console size is only known for those).
+pub(crate) fn console_bytes(t: &MetalTexture) -> usize {
+    t.console_size
+}
+
+/// How many live Metal textures name the title memory at `memory`, and whether
+/// a live GPU target's console span covers it (`MIX_RAY_PROBE`): the two
+/// ways a sampled view of one address can be of a resource other than the one
+/// its record names, since [`tex_key`] holds an address and a shape and no
+/// owner.
+pub(crate) fn twins_at(memory: usize) -> (usize, bool) {
+    let twins = BY_MEMORY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|by| by.get(&memory))
+        .map_or(0, |keys| keys.len());
+    let span = TARGET_SPANS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(start, end, _)| crate::alias_blame::overlaps(memory, 1, (start, end)));
+    (twins, span)
+}
+
+/// mac (`MIX_VISHAIR_PROBE`): the first live render target's span that
+/// `[memory, memory + len)` overlaps, if one does. A render target is a private
+/// texture here, so a write into title memory a target's span covers is a write
+/// the target's texture never sees ([`crate::vishair::note_write`]).
+pub(crate) fn target_span_overlapping(memory: usize, len: usize) -> Option<(usize, usize)> {
+    if memory == 0 || len == 0 {
+        return None;
+    }
+    let spans = TARGET_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    spans
+        .iter()
+        .find(|&&(s, e, _)| crate::alias_blame::overlaps(memory, len, (s, e)))
+        .map(|&(s, e, _)| (s, e))
+}
+
 fn remove_target_span(key: TexKey) {
     let mut spans = TARGET_SPANS.lock().unwrap_or_else(|e| e.into_inner());
     spans.retain(|&(_, _, k)| k != key);
@@ -437,11 +653,10 @@ fn take_overlapping_target_keys(start: usize, size: usize, exclude: TexKey) -> V
     if start == 0 || size == 0 {
         return Vec::new();
     }
-    let end = start.saturating_add(size);
     let mut spans = TARGET_SPANS.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = Vec::new();
     spans.retain(|&(s, e, k)| {
-        if k != exclude && s < end && start < e {
+        if k != exclude && crate::alias_blame::overlaps(start, size, (s, e)) {
             out.push(k);
             false
         } else {
@@ -510,6 +725,7 @@ pub(crate) fn forget_at(memory: u64) {
     }
     crate::descriptor::metal::forget_deferred_target_memory(mem);
     mipswap::forget_address(mem);
+    crate::texcache_stats::evicted(evicted.len() as u64);
     for t in evicted {
         let was_target = t.target;
         crate::descriptor::metal::strip_texture_requeue(&t, false);
@@ -520,6 +736,67 @@ pub(crate) fn forget_at(memory: u64) {
             retire_remade(t);
         }
     }
+}
+
+/// mac (`MIX_TEX_EPOCH`): the textures made at `exact_key`'s address for
+/// the owner the memory had before it changed hands. A lookup there missed
+/// (its own epoch's key is not in the cache, the old epoch's is): the caller
+/// holds `TEXTURES.write()`, so the older entries go now, and are returned for
+/// stripping and retiring once it is released, as `forget_at`'s are. A retired
+/// key with the shape asked for was the texture this lookup would have been
+/// answered by before the epoch, and is counted as refused.
+fn retire_stale(
+    map: &mut HashMap<TexKey, Arc<MetalTexture>>,
+    exact_key: TexKey,
+    target_key: TexKey,
+) -> (Vec<Arc<MetalTexture>>, u64) {
+    let stale: Vec<TexKey> = {
+        let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(index) = by.as_mut() else {
+            return (Vec::new(), 0);
+        };
+        let address = exact_key.address as usize;
+        let Some(keys) = index.get_mut(&address) else {
+            return (Vec::new(), 0);
+        };
+        let mut stale = Vec::new();
+        keys.retain(|k| {
+            let old = crate::tex_epoch::stale(k.epoch, exact_key.epoch);
+            if old {
+                stale.push(*k);
+            }
+            !old
+        });
+        if keys.is_empty() {
+            index.remove(&address);
+        }
+        stale
+    };
+    if stale.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let mut evicted = Vec::new();
+    let mut refused = 0u64;
+    for k in stale {
+        let Some(t) = map.remove(&k) else { continue };
+        // The shape, minus the epoch, of a texture the lookup would have been
+        // served: its own key's, or a render target's own for a sampled view
+        // (`texture_of`'s target-key fallback).
+        let answered = TexKey { epoch: 0, ..k } == TexKey { epoch: 0, ..exact_key }
+            || (t.target && TexKey { epoch: 0, swizzle: 0, ..k } == TexKey { epoch: 0, ..target_key });
+        gputrace::ev(
+            &t,
+            "forgotten",
+            format_args!("the memory changed hands (MIX_TEX_EPOCH)"),
+        );
+        if t.target {
+            remove_target_span(k);
+        }
+        unreserve(&t);
+        evicted.push(t);
+        refused += u64::from(answered);
+    }
+    (evicted, refused)
 }
 
 /// Evicts unreferenced GPU targets (`live_slots == 0`) that have gone unused
@@ -647,6 +924,7 @@ pub(crate) fn add_grave_bytes(bytes: u64) {
 
 pub(crate) fn sub_grave_bytes(bytes: u64) {
     let _ = GRAVE_COPY_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| Some(c.saturating_sub(bytes)));
+    room_opened();
 }
 
 pub(crate) fn grave_copy_bytes() -> u64 {
@@ -692,6 +970,144 @@ const REFUSED_FRAMES: u64 = 2;
 /// heap scan moves on to the rest of the heap instead of stalling on one slot.
 const REFUSED_COOLOFF: u64 = 30;
 static REFUSED_KEYS: Mutex<Option<HashMap<TexKey, u64>>> = Mutex::new(None);
+/// Copies given back to the copy budget since the run started: the one thing a
+/// miss that made nothing rested on that can lift its refusal, and the token
+/// [`crate::tex_neg`] answers by (`resolve_neg`).
+static ROOM: AtomicU64 = AtomicU64::new(0);
+/// Answers kept for misses that made nothing, and the asks that used them
+/// (`crate::tex_neg`, `resolve_neg` on the frame line).
+static NEG: Mutex<Option<crate::tex_neg::Neg<(TexKey, u64, u64)>>> = Mutex::new(None);
+/// Whether [`NEG`] has nothing in it: a miss pays one load, not a lock, until
+/// the first make brings nothing.
+static NEG_EMPTY: AtomicBool = AtomicBool::new(true);
+/// Misses that asked the kept answers, the ones it answered, and the lookups
+/// that went on to make at all (`resolve_miss`, the count the site's ms are
+/// read against).
+static NEG_ASKED: AtomicU64 = AtomicU64::new(0);
+static NEG_ANSWERED: AtomicU64 = AtomicU64::new(0);
+static MISSES: AtomicU64 = AtomicU64::new(0);
+/// Records answered without a key, a lock or a make because their descriptor
+/// names no texture at all (`resolve_null`).
+static NULL_FAST: AtomicU64 = AtomicU64::new(0);
+/// Keys the kept answers are held for, past which the lapsed ones go.
+const NEG_CAP: usize = 4096;
+/// Frames one is kept for when nothing it rested on moves: what no token of
+/// ours names (a device allocation that failed under pressure) is asked again
+/// after this, and one second at 30 fps is the `REFUSED_COOLOFF` beside it.
+const NEG_FRAMES: u64 = 30;
+
+/// [`ROOM`], moved: bytes a copy's departure gives back to the budget, which
+/// is what can lift a refusal.
+fn room_opened() {
+    ROOM.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A cheap fingerprint of a key: the bucket its kept answer sits in
+/// ([`crate::tex_neg`] compares the key itself, so two keys in one bucket cost
+/// a slot, not an answer). Cheap on purpose — the copy cache hashes the same
+/// key with the map's own hasher, and a second one of those would cost more
+/// than the lock and the make the answer saves.
+fn tex_fingerprint(key: &TexKey) -> u64 {
+    const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h = key.address;
+    for word in [
+        u64::from(key.dimension),
+        key.width,
+        u64::from(key.height),
+        u64::from(key.depth_or_array),
+        u64::from(key.mips),
+        u64::from(key.samples),
+        u64::from(key.swizzle),
+        key.element.0,
+        key.element.1,
+        u64::from(key.depth),
+        key.class,
+        key.epoch,
+    ] {
+        h = (h.rotate_left(5) ^ word).wrapping_mul(MIX);
+    }
+    h
+}
+
+/// Whether a miss that brought nothing keeps its answer (`MIX_METAL_TEX_NEG`,
+/// on unless it reads `0`). Off is the path before it — every ask takes the
+/// write lock and makes again — which is what a run compares against.
+fn tex_neg_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on_unless_off("MIX_METAL_TEX_NEG");
+        if !on {
+            tracing::info!("MIX_METAL_TEX_NEG=0: a miss that brought nothing is not remembered");
+        }
+        on
+    })
+}
+
+/// What the miss for `key` answered last time, if nothing it rested on has
+/// moved: `Some(refused)` is "answer it the same way, without the lock or the
+/// make".
+fn neg_answered(key: (TexKey, u64, u64)) -> Option<bool> {
+    if NEG_EMPTY.load(Ordering::Relaxed) || !tex_neg_on() {
+        return None;
+    }
+    let token = crate::tex_neg::Token { room: ROOM.load(Ordering::Relaxed) };
+    let now = crate::frame::current();
+    let answers = NEG.lock().unwrap_or_else(|e| e.into_inner());
+    let answered = answers
+        .as_ref()
+        .and_then(|answers| answers.answered(key, tex_fingerprint(&key.0), token, now));
+    if answered.is_some() {
+        NEG_ANSWERED.fetch_add(1, Ordering::Relaxed);
+    }
+    answered
+}
+
+/// The make for `key` brought nothing, `refused` if it was the copy budget that
+/// stopped it: keep that answer for as long as it holds.
+fn neg_brought_nothing(key: (TexKey, u64, u64), refused: bool) {
+    if !tex_neg_on() {
+        return;
+    }
+    let token = crate::tex_neg::Token { room: ROOM.load(Ordering::Relaxed) };
+    let now = crate::frame::current();
+    NEG_ASKED.fetch_add(1, Ordering::Relaxed);
+    let mut answers = NEG.lock().unwrap_or_else(|e| e.into_inner());
+    answers
+        .get_or_insert_with(|| crate::tex_neg::Neg::new(NEG_CAP))
+        .brought_nothing(key, tex_fingerprint(&key.0), token, refused, now, NEG_FRAMES);
+    NEG_EMPTY.store(false, Ordering::Relaxed);
+}
+
+/// A make for `key` worked: the answer kept for it is not one any more.
+fn neg_answer_stood(key: (TexKey, u64, u64)) {
+    if NEG_EMPTY.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut answers = NEG.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(answers) = answers.as_mut() {
+        answers.answer_stood(key, tex_fingerprint(&key.0));
+    }
+}
+
+/// What the kept answers did since the last call: `answered/asked` (a miss
+/// answered without the write lock and the make, of the misses that made
+/// nothing) and how many keys they hold, for the frame line's `resolve_neg`,
+/// and the lookups that went on to make at all (`resolve_miss`).
+pub(crate) fn neg_counts() -> (u64, u64, usize, u64) {
+    let held = NEG.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |a| a.len());
+    (
+        NEG_ANSWERED.swap(0, Ordering::Relaxed),
+        NEG_ASKED.swap(0, Ordering::Relaxed),
+        held,
+        MISSES.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// Records answered without a key, a lock or a make since the last call
+/// (`resolve_null`): their descriptor names no texture at all.
+pub(crate) fn take_null_fast() -> u64 {
+    NULL_FAST.swap(0, Ordering::Relaxed)
+}
 /// Low-detail copies made, and low-detail copies upgraded to the whole chain.
 static LOW_MADE: AtomicU64 = AtomicU64::new(0);
 static LOW_UPGRADED: AtomicU64 = AtomicU64::new(0);
@@ -741,6 +1157,68 @@ pub(crate) fn take_upload_counts() -> [u64; 3] {
         UP_DIRTY.swap(0, Ordering::Relaxed),
         UP_POLL.swap(0, Ordering::Relaxed),
     ]
+}
+
+/// Textures that fell back to sampled checksums (no write watch on their
+/// memory), counted for the doubling report of [`note_untracked`].
+static SAMPLED_PATH: AtomicU64 = AtomicU64::new(0);
+
+/// Whether every texture that falls back to sampled checksums is named in the
+/// log with what it holds (`MIX_METAL_UNTRACKED_TRACE=1`).
+fn untracked_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MIX_METAL_UNTRACKED_TRACE");
+        if on {
+            tracing::info!(
+                "MIX_METAL_UNTRACKED_TRACE=1: name every texture the write watch does not \
+                 cover, and every time its sampled checksum changes"
+            );
+        }
+        on
+    })
+}
+
+fn note_untracked(t: &MetalTexture, start: usize, end: usize) {
+    if !untracked_trace() {
+        return;
+    }
+    let count = SAMPLED_PATH.fetch_add(1, Ordering::Relaxed) + 1;
+    tracing::info!(
+        count,
+        memory = start,
+        bytes = end.saturating_sub(start),
+        mib = end.saturating_sub(start) >> 20,
+        format = t.format,
+        console_format = t.console_format,
+        width = t.width,
+        height = t.height,
+        layers = t.depth_or_layers,
+        mips = t.mips,
+        target = t.target,
+        "metal: texture falls back to sampled checksums"
+    );
+}
+
+fn note_poll_change(t: &MetalTexture, len: usize) {
+    if !untracked_trace() {
+        return;
+    }
+    let changes = t.poll_changes.fetch_add(1, Ordering::Relaxed) + 1;
+    if changes.is_power_of_two() {
+        tracing::info!(
+            changes,
+            memory = t.memory,
+            bytes = len,
+            format = t.format,
+            console_format = t.console_format,
+            width = t.width,
+            height = t.height,
+            layers = t.depth_or_layers,
+            mips = t.mips,
+            "metal: sampled texture checksum changed"
+        );
+    }
 }
 
 #[inline]
@@ -1169,10 +1647,26 @@ fn note_refused(mips: u32, desc: &ResourceDesc, full_bytes: u64, hold: bool) {
     }
 }
 
+/// A refusal answered from the kept answer (`crate::tex_neg`): no make ran, so
+/// nothing has noted the room it needed. Counted as the refusal it is, and the
+/// sweep that frees room is asked for — a key answered "no" without ever asking
+/// for room would never be made (`cull` reads these flags).
+fn note_refused_again(spec: bool) {
+    REFUSED.fetch_add(1, Ordering::Relaxed);
+    if spec {
+        REFUSED_SPARE.fetch_add(1, Ordering::Relaxed);
+        PRESSURE_SPARE.store(true, Ordering::Release);
+    } else {
+        REFUSED_NEEDED.fetch_add(1, Ordering::Relaxed);
+        PRESSURE_NEEDED.store(true, Ordering::Release);
+    }
+}
+
 /// Gives back the bytes of a sampled copy leaving [`TEXTURES`].
 fn unreserve(t: &MetalTexture) {
     if !t.target {
         let _ = COPY_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| Some(c.saturating_sub(t.est_bytes)));
+        room_opened();
     }
 }
 
@@ -1571,6 +2065,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     if HAS_UNTRIED.swap(false, Ordering::AcqRel) {
         UNTRIED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
+    let planning = std::time::Instant::now();
     let (todo, to_detach): (Vec<Arc<MetalTexture>>, Vec<Arc<MetalTexture>>) = {
         let mut viewed = VIEWED.write().unwrap_or_else(|e| e.into_inner());
         if viewed.is_empty() {
@@ -1665,11 +2160,13 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         crate::metal_upload::note(held, bytes);
         (out, detach)
     };
+    crate::upload_parts::add(crate::upload_parts::Part::Plan, planning.elapsed());
     // Drop write-watch trackers for textures no longer viewed or now GPU-written
     // outside all descriptor/VIEWED locks so dead textures leave `GUARDS`.
     for t in to_detach {
         t.detach_tracked();
     }
+    let taking = std::time::Instant::now();
     // Phase 1 (single-threaded): attach trackers and take dirty pages without
     // spawning a multi-thread convoy on `watch::PROTECT_SYSCALL`.
     let mut work: Vec<DirtyWork> = Vec::with_capacity(todo.len());
@@ -1688,6 +2185,8 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             work.push(dw);
         }
     }
+    crate::upload_parts::add(crate::upload_parts::Part::Take, taking.elapsed());
+    let detiling = std::time::Instant::now();
     // Phase 2 (parallel): read memory, hash/detile dirty subresources/rows with
     // zero `watch` locks held.
     let stagings: Vec<Staging> = if work.is_empty() {
@@ -1750,6 +2249,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         }
         batch.finish().into_iter().collect()
     };
+    crate::upload_parts::add(crate::upload_parts::Part::Detile, detiling.elapsed());
     stagings
 }
 
@@ -1799,7 +2299,7 @@ fn pixel(desc: &ResourceDesc) -> u64 {
 fn storage_pixel(desc: &ResourceDesc) -> u64 {
     let raw = pixel(desc);
     if desc.flags & (RENDER_TARGET | UNORDERED) != 0 {
-        format::writable_color(raw)
+        format::writable_color(desc.format, raw)
     } else {
         raw
     }
@@ -1809,6 +2309,25 @@ fn storage_pixel(desc: &ResourceDesc) -> u64 {
 pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     texture_of(memory as usize, &desc)
+}
+
+/// The texture already made for title texture `resource`, `None` when none
+/// is: a dump holding an `Arc` from an earlier frame asks whether it is still
+/// the resource's own, and a make here would allocate on the thread that asks.
+/// A texture the title remade has left this map (`retire_aliasable`), so an
+/// `Arc` that is no longer its entry has had its space handed back.
+/// Only `crate::capture` asks, and only under the diagnostics feature: without
+/// it there is no caller and the workspace clippy counts the function dead.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn texture_if_made(resource: This) -> Option<Arc<MetalTexture>> {
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    if crate::larp_mips::is_handle(memory as u64) {
+        return super::larp_textures::texture(memory as u64);
+    }
+    let is_target = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0;
+    let key = tex_key(memory as usize, &desc, is_target)?;
+    let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()?.get(&key).cloned()
 }
 
 /// The Metal texture of title texture `resource` read in DXGI format
@@ -1863,6 +2382,15 @@ pub(crate) fn cull_frames() -> u64 {
 /// without the usage this resource needs does not answer, as in
 /// [`texture_of`].
 pub(crate) fn cached(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
+    crate::texcache_stats::lookup();
+    let found = cached_lookup(memory, desc);
+    if found.is_none() {
+        crate::texcache_stats::miss();
+    }
+    found
+}
+
+fn cached_lookup(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     let exact_key = tex_key(memory, desc, false)?;
     let target_key = tex_key(memory, desc, true)?;
     let needed = usage_for(desc);
@@ -1872,6 +2400,7 @@ pub(crate) fn cached(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalText
         .get(&exact_key)
         .or_else(|| (exact_key != target_key).then(|| m.get(&target_key).filter(|t| t.target)).flatten())?;
     (needed & !t.usage == 0).then(|| {
+        note_view_shows_target(desc, t);
         note_used(t);
         t.clone()
     })
@@ -1921,6 +2450,7 @@ pub(crate) fn irradiance_backings(memory: usize, desc: &ResourceDesc) -> Vec<(Ha
 pub(crate) fn cull(frame: u64) {
     use super::memory::trace_reap;
 
+    drain_copy_strips();
     trace_reap(frame, "remade textures", drain_remade);
     trace_reap(frame, "idle targets", || evict_idle_targets(frame));
     trace_reap(frame, "staging textures", trim_staging_pool);
@@ -2081,6 +2611,7 @@ fn cull_copies(frame: u64) {
         trace_reap(frame, "demoted texture copies", || forget_copies_batch(&demoted, true));
     }
     if freed != 0 {
+        crate::texcache_stats::evicted(freed);
         trace_reap(frame, "texture cull refusal reset", clear_refused_keys);
         RETRY_AT.store(0, Ordering::Release);
         tracing::debug!(
@@ -2372,12 +2903,43 @@ pub(crate) fn promote_bake_copy(
     Some(new)
 }
 
+/// mac (`MIX_SAMPLED_OFF`): whether a sampled view of this texture is not
+/// served it, so that the slot binds its 1x1 stand-in instead. `alias` and
+/// `epoch`'s reports leave three ways a sampled view gets pixels — a copy of
+/// title memory, a render target's own texture, a streamed handle's — that no
+/// counter separates for one surface (defect 16: a wall clock showing the
+/// outdoor sky). Unset, this is one `OnceLock` read and a `false`.
+fn refused_sampled(is_target_desc: bool, kind: crate::sampled_off::Kind, t: &MetalTexture) -> bool {
+    if is_target_desc {
+        return false;
+    }
+    let texels = crate::sampled_off::texels(t.width, t.height, t.depth_or_layers, t.mips);
+    if !crate::sampled_off::refuses(kind, texels) {
+        return false;
+    }
+    crate::sampled_off::note(t.memory, t.width, t.height, t.mips, kind);
+    WAS_REFUSED.with(|c| c.set(true));
+    true
+}
+
 fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
+    // A recording thread's whole wait on the frame path is here: the texture
+    // map, larp's handle state and the slot it rebuilds (stall_watch).
+    let _at = crate::stall_watch::enter(crate::stall_watch::Site::Resolve);
+    let is_target_desc = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0;
     // mac: a handle of larp's streamed-texture port stands where the title's
     // memory was: its texture, or none until its first change is complete.
     if crate::larp_mips::is_handle(memory as u64) {
         let shown = super::larp_textures::texture(memory as u64);
         super::larp_textures::note_view(memory as u64, desc, shown.as_deref());
+        // mac (`MIX_SAMPLED_OFF`): a sampled view of a streamed handle's
+        // texture is not served it, so a run says whether a surface's picture
+        // comes from a handle (`crate::sampled_off`).
+        if let Some(t) = shown.as_deref()
+            && refused_sampled(is_target_desc, crate::sampled_off::Kind::Streamed, t)
+        {
+            return None;
+        }
         if shown.is_none() {
             // Not made yet (its reads are landing): the slot keeps its
             // stand-in and a later draw asks again, as for a copy refused at
@@ -2387,65 +2949,83 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         }
         return shown;
     }
-    let is_target_desc = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0;
-    let exact_key = tex_key(memory, desc, false)?;
+    crate::texcache_stats::lookup();
+    // mac: a record whose descriptor names no texture key at all (a buffer's
+    // dimension, an element size Metal does not know) is answered here, before
+    // any lock and without a make (`resolve_null`). A null *descriptor* never
+    // reaches this function: `texture()` returns at `resource::texture_memory`
+    // for it, and the slot records `StandIn::MakeNull` without a lookup.
+    let Some(exact_key) = tex_key(memory, desc, false) else {
+        NULL_FAST.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
     let target_key = tex_key(memory, desc, true)?;
     let raw_swizzle = desc_swizzle(desc);
     let needed = usage_for(desc);
+    let key = if is_target_desc { target_key } else { exact_key };
     // Read-only fast path: parallel heap-sync threads avoid serializing on TEXTURES.
+    // mac: the usage a copy under this key already has, which a make widens to
+    // (`more`), is read here as well, so the miss path needs no lock of its own
+    // to learn it. It is the copy just read when this key is the exact one,
+    // which it is for both kinds of descriptor (a target's two keys are one).
+    let mut more = 0u64;
     {
         let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(m) = map.as_ref()
-            && let Some(t) = m
-                .get(&exact_key)
+        if let Some(m) = map.as_ref() {
+            let direct = m.get(&exact_key);
+            if let Some(t) = direct
                 .or_else(|| (exact_key != target_key).then(|| m.get(&target_key).filter(|t| t.target)).flatten())
-            && needed & !t.usage == 0
-        {
-            if is_target_desc {
-                t.gpu_written.store(true, Ordering::Relaxed);
+                && needed & !t.usage == 0
+            {
+                if is_target_desc {
+                    t.gpu_written.store(true, Ordering::Relaxed);
+                }
+                if refused_sampled(
+                    is_target_desc,
+                    crate::sampled_off::Kind::of_target(t.target),
+                    t,
+                ) {
+                    return None;
+                }
+                note_view_shows_target(desc, t);
+                note_target_deduped(t, raw_swizzle);
+                note_used(t);
+                return Some(t.clone());
             }
-            note_target_deduped(t, raw_swizzle);
-            note_used(t);
-            return Some(t.clone());
+            more = direct.map_or(0, |t| t.usage);
         }
     }
-    let key = if is_target_desc { target_key } else { exact_key };
     let spec = SPECULATIVE.with(|c| c.get());
     if spec && is_speculative_cooled(&key) {
         WAS_REFUSED.with(|c| c.set(true));
         return None;
     }
     let console_size = if is_target_desc { target_console_size(desc) } else { 0 };
-    // Phase 1: check map, upgrade matching non-target copy, and evict any
-    // overlapping placed targets BEFORE allocating so their heap pages can be
-    // marked aliasable (`makeAliasable`) and immediately reused by the new target.
+    // Phase 1: evict any overlapping placed targets BEFORE allocating so their
+    // heap pages can be marked aliasable (`makeAliasable`) and immediately
+    // reused by the new target, and retire the copies of an owner this memory
+    // has left (`MIX_TEX_EPOCH`).
+    //
+    // mac: nothing else here changes the map, so a miss with neither of those
+    // to do takes no write lock of its own any more — the lock a miss takes is
+    // the insert's, in phase 2, which re-checks for a copy another thread made
+    // meanwhile.
     let mut alias_pool = false;
     let mut aliased_evicted: Vec<Arc<MetalTexture>> = Vec::new();
-    let mut more = 0u64;
-    {
+    let mut stale_evicted: Vec<Arc<MetalTexture>> = Vec::new();
+    let alias_evicts = is_target_desc && !is_speculative() && rt_alias_on() && console_size > 0;
+    if crate::tex_epoch::on() || alias_evicts {
         let mut map = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        if !is_target_desc
-            && exact_key != target_key
-            && let Some(t) = map.get(&target_key).filter(|t| t.target)
-            && needed & !t.usage == 0
-        {
-            note_target_deduped(t, raw_swizzle);
-            note_used(t);
-            return Some(t.clone());
+        // mac (`MIX_TEX_EPOCH`): the textures made for the owner this
+        // memory had before it changed hands are not this lookup's, and this
+        // miss is where they retire.
+        if crate::tex_epoch::on() {
+            let (evicted, refused) = retire_stale(map, exact_key, target_key);
+            stale_evicted = evicted;
+            crate::tex_epoch::note_refused(refused);
         }
-        if let Some(t) = map.get(&key) {
-            if needed & !t.usage == 0 {
-                if is_target_desc {
-                    t.gpu_written.store(true, Ordering::Relaxed);
-                }
-                note_target_deduped(t, raw_swizzle);
-                note_used(t);
-                return Some(t.clone());
-            }
-            more = t.usage;
-        }
-        if is_target_desc && !is_speculative() && rt_alias_on() && console_size > 0 {
+        if alias_evicts {
             let overlap_keys = take_overlapping_target_keys(memory, console_size, key);
             if !overlap_keys.is_empty() {
                 alias_pool = true;
@@ -2472,6 +3052,42 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         }
         ALIAS_EVICTS.fetch_add(n, Ordering::Relaxed);
     }
+    for old in stale_evicted {
+        let was_target = old.target;
+        // The picture the older owner left is replaced by one made for the new
+        // one: the slots that showed it ask again.
+        crate::descriptor::metal::strip_texture_requeue(&old, true);
+        if was_target {
+            retire_aliasable(old);
+        } else {
+            retire_remade(old);
+        }
+    }
+
+    // mac: a miss that brought nothing the same way last time — a format Metal
+    // cannot make, a copy refused at the budget — costs a hit instead of a
+    // make (`crate::tex_neg`). It is asked here, after phase 1, so the copies
+    // of an owner this memory has left (`MIX_TEX_EPOCH`) and a placed
+    // target's space still go the frame they would have. The key carries the
+    // address, the shape, the class and the owner of the memory, and the usage
+    // the make was asked for; the token carries what the make asked that no key
+    // holds.
+    if let Some(refused) = neg_answered((key, needed, more)) {
+        // The slot the caller keeps is the one the last make left it: a
+        // refusal is `StandIn::Refused` (deferred, and asked again), anything
+        // else `MakeFailed`, and `WAS_REFUSED` is how the caller tells them
+        // apart.
+        if refused {
+            WAS_REFUSED.with(|c| c.set(true));
+            // The make that would have noted it did not run, and the sweep
+            // that frees the room a refusal waits for is asked for here.
+            note_refused_again(spec);
+            if spec && !waiting_after_refusal() {
+                cool_speculative(key);
+            }
+        }
+        return None;
+    }
 
     // Phase 2: allocate and insert (re-checking under write lock in case a
     // concurrent thread created the same key while we stripped aliased targets).
@@ -2479,11 +3095,44 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     let t = {
         let mut guard = TEXTURES.write().unwrap_or_else(|e| e.into_inner());
         let map = guard.get_or_insert_with(HashMap::new);
+        // mac: a copy another thread made while this miss was being decided —
+        // or, for a sampled view, the texture of the target it is a view of —
+        // answers the miss here, with the same checks and notes phase 1 made
+        // while it held a lock of its own.
+        if !is_target_desc
+            && exact_key != target_key
+            && let Some(t) = map.get(&target_key).filter(|t| t.target)
+            && needed & !t.usage == 0
+        {
+            if refused_sampled(
+                is_target_desc,
+                crate::sampled_off::Kind::of_target(t.target),
+                t,
+            ) {
+                return None;
+            }
+            note_view_shows_target(desc, t);
+            note_target_deduped(t, raw_swizzle);
+            note_used(t);
+            return Some(t.clone());
+        }
         if let Some(t) = map.get(&key) {
             if needed & !t.usage == 0 {
                 if is_target_desc {
                     t.gpu_written.store(true, Ordering::Relaxed);
                 }
+                // mac: a sampled view of a texture `MIX_SAMPLED_OFF` does
+                // not serve is refused here as it is in the read-only fast
+                // path: this is the answer a copy another thread made gives
+                // this thread too, so it takes the same checks.
+                if refused_sampled(
+                    is_target_desc,
+                    crate::sampled_off::Kind::of_target(t.target),
+                    t,
+                ) {
+                    return None;
+                }
+                note_view_shows_target(desc, t);
                 note_target_deduped(t, raw_swizzle);
                 note_used(t);
                 return Some(t.clone());
@@ -2517,16 +3166,34 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
                 TARGETS_DEDUPED.fetch_add(1, Ordering::Relaxed);
             }
         }
+        crate::texcache_stats::miss();
+        MISSES.fetch_add(1, Ordering::Relaxed);
         let Some(made) = make(memory, desc, more, alias_pool) else {
             drop(guard);
-            if spec && !waiting_after_refusal() && WAS_REFUSED.with(|c| c.get()) {
+            // mac: `WAS_REFUSED` is the thread's and is sticky, so the answer
+            // kept below is what this call leaves the caller reading: the
+            // slot it keeps is `StandIn::Refused` for a `true` here and
+            // `MakeFailed` for a `false`, and replaying it has to leave the
+            // same one.
+            let refused = WAS_REFUSED.with(|c| c.get());
+            if spec && !waiting_after_refusal() && refused {
                 cool_speculative(key);
             }
+            // mac: the answer, with what it rested on, is kept so the same
+            // miss next frame costs a hit (`crate::tex_neg`).
+            neg_brought_nothing((key, needed, more), refused);
             return None;
         };
+        crate::texcache_stats::made(made.est_bytes);
+        if !is_target_desc {
+            note_copy_over_target(memory, desc);
+        }
         let t = Arc::new(made);
         gputrace::ev(&t, "created", format_args!("by a lookup, view_mip={:?} speculative={spec}", viewedmips::first_for_make().1));
         let inserted_old = map.insert(key, t.clone());
+        // mac: a make that worked takes the old no away — the copy can leave
+        // the cache again later, and a miss then is a miss.
+        neg_answer_stood((key, needed, more));
         if let Some(old) = inserted_old {
             gputrace::ev(&old, "replaced", format_args!("by a lookup that needs more usage, new obj={:#x}", t.handle));
             unreserve(&old);
@@ -2870,6 +3537,7 @@ fn make_with_mip_policy(
                 needs_mip_upload: AtomicBool::new(false),
                 checked: AtomicU64::new(u64::MAX),
                 sum: AtomicU64::new(0),
+                poll_changes: AtomicU32::new(0),
                 uploading: AtomicBool::new(false),
                 listed: AtomicBool::new(false),
                 live_slots: AtomicUsize::new(0),
@@ -3070,6 +3738,7 @@ fn make_with_mip_policy(
     let Some((made, bytes)) = made else {
         if !target {
             let _ = COPY_BYTES.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| Some(c.saturating_sub(est_bytes)));
+            room_opened();
         }
         return None;
     };
@@ -3126,6 +3795,7 @@ fn make_with_mip_policy(
         needs_mip_upload: AtomicBool::new(false),
         checked: AtomicU64::new(u64::MAX),
         sum: AtomicU64::new(0),
+        poll_changes: AtomicU32::new(0),
         uploading: AtomicBool::new(false),
         listed: AtomicBool::new(false),
         live_slots: AtomicUsize::new(0),
@@ -3358,6 +4028,20 @@ pub(crate) fn trim_staging_pool() {
     }
 }
 
+/// The staging pool as the stall diagnostic reads it: how many chunks are
+/// free, what they hold, and how many the pool keeps, or `None` while a detile
+/// holds it (the diagnostic must not wait for a lock to report a stall).
+pub(crate) fn staging_pool() -> Option<(usize, usize, usize)> {
+    let pool = FREE_CHUNKS.try_lock().ok()?;
+    Some((pool.len(), pool.iter().map(|raw| raw.len).sum(), max_pooled_chunks()))
+}
+
+/// How many textures wait for a refresh (`VIEWED`), for the stall diagnostic,
+/// or `None` while a detile holds the map.
+pub(crate) fn viewed_count() -> Option<usize> {
+    VIEWED.try_read().ok().map(|viewed| viewed.len())
+}
+
 struct StagingChunk {
     raw: Option<RawChunk>,
 }
@@ -3581,6 +4265,7 @@ fn external(name: usize, desc: &ResourceDesc, from: u32, first: u32) -> Option<M
         needs_mip_upload: AtomicBool::new(false),
         checked: AtomicU64::new(u64::MAX),
         sum: AtomicU64::new(0),
+        poll_changes: AtomicU32::new(0),
         uploading: AtomicBool::new(false),
         listed: AtomicBool::new(false),
         live_slots: AtomicUsize::new(0),
@@ -3623,56 +4308,142 @@ pub(crate) struct ExternalUpload<'a> {
     pub(crate) slices: u32,
     /// The texture's own levels to upload, `[from, to)` (0 is its first).
     pub(crate) levels: (u32, u32),
+    /// Where the upload got to: the piece the frames before this one left, and
+    /// [`crate::larp_drain::At::default`] for a change not begun.
+    pub(crate) at: crate::larp_drain::At,
 }
 
-/// mac: uploads every level of each texture, detiled, through one staging
-/// batch (a batch per texture took a chunk per texture: a burst of thousands
-/// of small loaded textures asked for tens of GB of staging). Returns the
-/// staging to keep until the GPU has copied from it and, per texture,
-/// whether all its levels went.
-pub(crate) fn upload_externals(items: &[ExternalUpload<'_>], stream: &mut super::Stream) -> (Option<Staging>, Vec<bool>) {
+/// mac: how far one texture's upload got: where the frame after this one starts
+/// ([`crate::larp_drain::At`]), whether every one of its pieces went, and the
+/// bytes detiled.
+pub(crate) struct Progress {
+    pub(crate) at: crate::larp_drain::At,
+    /// Every piece of the change is in: it is whole, and the handle may show it.
+    /// A piece whose detile failed also ends the walk, as it always has: the
+    /// change is installed with the levels that went.
+    pub(crate) complete: bool,
+    pub(crate) bytes: u64,
+}
+
+/// mac: uploads each texture's levels, detiled, through one staging batch (a
+/// batch per texture took a chunk per texture: a burst of thousands of small
+/// loaded textures asked for tens of GB of staging), and no more than `room`
+/// bytes of them (0 is none left): the frame after uploads the rest of the
+/// change it stopped in, from the [`crate::larp_drain::At`] this returns.
+/// Returns the staging to keep until the GPU has copied from it, how far each
+/// texture got, and the bytes it detiled --- the texels staged, which is what
+/// this call's time is spent on, for larp's drain line
+/// (`larp_textures::drain`).
+pub(crate) fn upload_externals(
+    items: &[ExternalUpload<'_>],
+    stream: &mut super::Stream,
+    room: u64,
+) -> (Option<Staging>, Vec<Progress>, u64) {
     let mut batch = StagingBatch::default();
-    let done = items.iter().map(|item| upload_one(item, &mut batch, stream)).collect();
-    (batch.finish(), done)
+    let mut detiled = 0u64;
+    let mut left = room;
+    // The drain's first change takes its piece whatever the room says: a change
+    // always moves, and a burst whose room ran out on the frame before cannot
+    // stall.
+    let mut first = true;
+    let progress = items
+        .iter()
+        .map(|item| {
+            let p = upload_one(item, &mut batch, stream, left, first);
+            left = left.saturating_sub(p.bytes);
+            first &= p.bytes == 0;
+            detiled += p.bytes;
+            p
+        })
+        .collect();
+    (batch.finish(), progress, detiled)
 }
 
-fn upload_one(item: &ExternalUpload<'_>, batch: &mut StagingBatch, stream: &mut super::Stream) -> bool {
+/// Uploads the pieces of one texture's levels [`crate::larp_drain::take_pieces`]
+/// lets this drain have, from `item.at` on; how far it got, and the bytes
+/// detiled. A piece is a band of rows of one level of one slice when the level
+/// is a 2D subresource of one depth slice, and the whole level otherwise.
+fn upload_one(
+    item: &ExternalUpload<'_>,
+    batch: &mut StagingBatch,
+    stream: &mut super::Stream,
+    room: u64,
+    first: bool,
+) -> Progress {
     let (t, layout) = (item.texture, item.layout);
     let element = u64::from(layout.desc.element_bytes);
     let level = |n: u32, k: u32| (n >> k).max(1);
-    for slice in 0..item.slices {
-        for mip in item.levels.0..item.levels.1.min(t.mips) {
-            let lmip = t.first_mip + mip;
-            let Some(info) = layout.mips.get(lmip as usize) else { return false };
-            let row = u64::from(info.width) * element;
+    let block_h = if format::compressed(t.format) { 4u32 } else { 1u32 };
+    let levels = (item.levels.0, item.levels.1.min(t.mips));
+    // What the cut needs of one of the texture's own levels.
+    let geometry = |own: u32| {
+        let lmip = t.first_mip + own;
+        match layout.mips.get(lmip as usize) {
+            Some(info) => crate::larp_drain::Level {
+                rows: info.height,
+                row_bytes: u64::from(info.width) * element,
+                one_slice: layout.subresource_depth(lmip) == 1,
+            },
+            None => crate::larp_drain::Level { rows: 0, row_bytes: 0, one_slice: true },
+        }
+    };
+    let pieces = crate::larp_drain::pieces(levels, item.slices, geometry);
+    let taken = crate::larp_drain::take_pieces(&pieces, item.at, room, first);
+    let mut at = item.at;
+    let mut detiled = 0u64;
+    let mut complete = taken.end == pieces.len();
+    for piece in &pieces[taken] {
+        let lmip = t.first_mip + piece.level;
+        let Some(info) = layout.mips.get(lmip as usize) else { break };
+        let row = u64::from(info.width) * element;
+        let depth = layout.subresource_depth(lmip);
+        let mip_w = level(t.width, piece.level);
+        let mip_h = level(t.height, piece.level);
+        // A whole level: a volume's, whose row range `detile_rows_band` does not
+        // make, or one whose rows are a piece of their own.
+        let whole = piece.rows.start == 0 && piece.rows.end == info.height;
+        let (image, size, origin, rows, band_bytes) = if whole {
             let image = row * u64::from(info.height);
-            let depth = layout.subresource_depth(lmip);
-            let sub_bytes = (image * u64::from(depth)) as usize;
-            if sub_bytes == 0 {
+            (image, [mip_w, mip_h, depth], [0; 3], None, (image * u64::from(depth)) as usize)
+        } else {
+            let bytes = piece.rows.len() * row as usize;
+            let y_px = piece.rows.start.saturating_mul(block_h);
+            let h_px = piece.rows.end.saturating_mul(block_h).min(mip_h).saturating_sub(y_px);
+            if h_px == 0 || bytes == 0 {
+                // Nothing of this band: the walk goes on from it, so it cannot be
+                // the piece a frame stops at for ever.
+                at = crate::larp_drain::At { slice: piece.slice, level: piece.level, row: piece.rows.end };
                 continue;
             }
-            let Some((handle, offset, ptr, saved)) = batch.alloc(sub_bytes) else { return false };
-            // SAFETY: `batch.alloc(sub_bytes)` returned a unique slice of at least `sub_bytes`.
-            let linear = unsafe { std::slice::from_raw_parts_mut(ptr, sub_bytes) };
-            if let Err(e) = layout.detile(item.tiled, lmip, slice, linear, row as usize, image as usize) {
-                batch.rewind(saved);
-                tracing::debug!(?e, mip = lmip, slice, "larp mips: a level not detiled");
-                return false;
-            }
-            stream.upload(
-                handle,
-                offset,
-                row,
-                image,
-                t.handle,
-                mip,
-                slice,
-                [0; 3],
-                [level(t.width, mip), level(t.height, mip), depth],
-            );
+            (bytes as u64, [mip_w, h_px, 1], [0, y_px, 0], Some(piece.rows.clone()), bytes)
+        };
+        if band_bytes == 0 {
+            at = crate::larp_drain::At { slice: piece.slice, level: piece.level, row: piece.rows.end };
+            continue;
         }
+        let Some((handle, offset, ptr, saved)) = batch.alloc(band_bytes) else {
+            // No staging for this piece: the change ends here, as it always has,
+            // and the frames after it show what went.
+            complete = true;
+            break;
+        };
+        // SAFETY: `batch.alloc(band_bytes)` returned a unique slice of at least `band_bytes`.
+        let linear = unsafe { std::slice::from_raw_parts_mut(ptr, band_bytes) };
+        let detiled_ok = match &rows {
+            Some(rows) => layout.detile_rows_band(item.tiled, lmip, piece.slice, linear, row as usize, rows.clone()),
+            None => layout.detile(item.tiled, lmip, piece.slice, linear, row as usize, image as usize),
+        };
+        if let Err(e) = detiled_ok {
+            batch.rewind(saved);
+            tracing::debug!(?e, mip = lmip, slice = piece.slice, "larp mips: a level not detiled");
+            complete = true;
+            break;
+        }
+        detiled += band_bytes as u64;
+        stream.upload(handle, offset, row, image, t.handle, piece.level, piece.slice, origin, size);
+        at = crate::larp_drain::At { slice: piece.slice, level: piece.level, row: piece.rows.end };
     }
-    true
+    Progress { at, complete, bytes: detiled }
 }
 
 /// mac: copies, on the GPU, title levels `[from, mips)` of every slice from
@@ -3768,39 +4539,91 @@ fn copy_bytes_from(layout: &mix_formats::texture::Layout, first: u32, layers: u3
     total.saturating_mul(slices).max(4096)
 }
 
+const HASH_PRIME: u64 = 0x0100_0000_01b3;
+
+/// The four-lane mixer behind [`hash_bytes`], fed in pieces so a whole
+/// texture is hashed without copying it into one buffer: a word's lane
+/// follows its byte offset, so any split into pieces of a multiple of 32
+/// bytes hashes as the single call would.
+struct ByteHash {
+    lanes: [u64; 4],
+    nz: u64,
+    /// Bytes of the last piece that did not fill a 32-byte block.
+    tail: [u8; 32],
+    filled: usize,
+}
+
+impl ByteHash {
+    fn new() -> Self {
+        Self {
+            lanes: [0xcbf2_9ce4_8422_2325, 0xaf63_dc4c_8601_ec8c, 0x9e37_79b9_7f4a_7c15, 0x517c_c1b7_2722_0a95],
+            nz: 0,
+            tail: [0; 32],
+            filled: 0,
+        }
+    }
+
+    fn block(&mut self, b: &[u8]) {
+        let w = [
+            u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            u64::from_le_bytes(b[8..16].try_into().unwrap()),
+            u64::from_le_bytes(b[16..24].try_into().unwrap()),
+            u64::from_le_bytes(b[24..32].try_into().unwrap()),
+        ];
+        self.nz |= w[0] | w[1] | w[2] | w[3];
+        for (lane, word) in self.lanes.iter_mut().zip(w) {
+            *lane = (*lane ^ word).wrapping_mul(HASH_PRIME);
+        }
+    }
+
+    fn update(&mut self, mut bytes: &[u8]) {
+        if self.filled != 0 {
+            let take = (32 - self.filled).min(bytes.len());
+            self.tail[self.filled..self.filled + take].copy_from_slice(&bytes[..take]);
+            self.filled += take;
+            bytes = &bytes[take..];
+            if self.filled < 32 {
+                return;
+            }
+            let block = self.tail;
+            self.block(&block);
+            self.filled = 0;
+        }
+        let (blocks, rest) = bytes.as_chunks::<32>();
+        for b in blocks {
+            self.block(b);
+        }
+        self.tail[..rest.len()].copy_from_slice(rest);
+        self.filled = rest.len();
+    }
+
+    /// `1` if every byte fed was 0, else `(hash | 4)`.
+    fn finish(self) -> u64 {
+        let Self { lanes: [h0, h1, h2, h3], nz, tail, filled } = self;
+        let mut h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(HASH_PRIME) ^ h2.rotate_left(31))
+            .wrapping_mul(HASH_PRIME)
+            ^ h3.rotate_left(47);
+        let mut nz = nz;
+        let (words, rest) = tail[..filled].as_chunks::<8>();
+        for c in words {
+            let w = u64::from_le_bytes(*c);
+            nz |= w;
+            h = (h ^ w).wrapping_mul(HASH_PRIME);
+        }
+        for &b in rest {
+            nz |= u64::from(b);
+            h = (h ^ u64::from(b)).wrapping_mul(HASH_PRIME);
+        }
+        if nz == 0 { 1 } else { h | 4 }
+    }
+}
+
 /// Fast content hash of a subresource's tiled bytes: `1` if every byte is 0,
-/// else `(hash | 2)` (never 0 or 1).
+/// else `(hash | 4)` (never 0 or 1).
 fn hash_bytes(bytes: &[u8]) -> u64 {
-    const PRIME: u64 = 0x0100_0000_01b3;
-    let mut h0 = 0xcbf2_9ce4_8422_2325u64;
-    let mut h1 = 0xaf63_dc4c_8601_ec8cu64;
-    let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
-    let mut h3 = 0x517c_c1b7_2722_0a95u64;
-    let mut nz = 0u64;
-    let (blocks, rest) = bytes.as_chunks::<32>();
-    for b in blocks {
-        let w0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
-        let w1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
-        let w2 = u64::from_le_bytes(b[16..24].try_into().unwrap());
-        let w3 = u64::from_le_bytes(b[24..32].try_into().unwrap());
-        nz |= w0 | w1 | w2 | w3;
-        h0 = (h0 ^ w0).wrapping_mul(PRIME);
-        h1 = (h1 ^ w1).wrapping_mul(PRIME);
-        h2 = (h2 ^ w2).wrapping_mul(PRIME);
-        h3 = (h3 ^ w3).wrapping_mul(PRIME);
-    }
-    let mut h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME) ^ h2.rotate_left(31)).wrapping_mul(PRIME) ^ h3.rotate_left(47);
-    let (tail, left) = rest.as_chunks::<8>();
-    for c in tail {
-        let w = u64::from_le_bytes(*c);
-        nz |= w;
-        h = (h ^ w).wrapping_mul(PRIME);
-    }
-    for &b in left {
-        nz |= u64::from(b);
-        h = (h ^ u64::from(b)).wrapping_mul(PRIME);
-    }
-    if nz == 0 { 1 } else { h | 4 }
+    let mut hash = ByteHash::new();
+    hash.update(bytes);
+    hash.finish()
 }
 
 /// Opt-in (`MIX_METAL_CLEAN_VERIFY=1`, off by default): fast-path
@@ -3950,6 +4773,83 @@ fn sampled_sum(at: usize, len: usize, sparse: bool) -> u64 {
         offset += step;
     }
     if any_read { sum | 1 } else { 1 }
+}
+
+/// The most one texture on the sampled checksum path may hold for the whole
+/// content to be hashed instead of 256 probes (`MIX_METAL_FULL_SUM_MB`,
+/// MiB; 0: probes only, a write between two of them is never uploaded).
+fn full_sum_bytes() -> usize {
+    static BYTES: OnceLock<usize> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let mib = std::env::var("MIX_METAL_FULL_SUM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        tracing::info!(
+            mib,
+            "metal textures: untracked textures up to this size are checksummed whole \
+             (MIX_METAL_FULL_SUM_MB)"
+        );
+        mib << 20
+    })
+}
+
+/// Bytes read and hashed at a time by [`full_content_sum`].
+const FULL_SUM_STEP: usize = 64 << 10;
+
+/// Hash of every byte of `[at, at + len)` instead of 256 probes: what a glyph
+/// written into a region no probe lands in needs ([`full_sum_bytes`]).
+///
+/// Pages that cannot be read count as zeros, as they do for an upload, and a
+/// range nothing of which can be read is `1` like an all-zero one: a texture
+/// whose pages arrive later then changes its sum when they do.
+fn full_content_sum(at: usize, len: usize, sparse: bool) -> u64 {
+    thread_local! {
+        static PIECE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    let mut piece = PIECE.with(|b| b.take());
+    if piece.len() < FULL_SUM_STEP.min(len.max(1)) {
+        piece.resize(FULL_SUM_STEP.min(len.max(1)), 0);
+    }
+    let mut hash = ByteHash::new();
+    let mut any_read = false;
+    let mut off = 0usize;
+    while off < len {
+        let n = (len - off).min(piece.len());
+        let readable = crate::host::read_into((at + off) as *const u8, &mut piece[..n]);
+        any_read |= readable;
+        if !readable {
+            if !sparse {
+                PIECE.with(|b| *b.borrow_mut() = piece);
+                return 1;
+            }
+            // The kernel stops at the first page it cannot read, so read the
+            // piece page by page and zero the holes it could not fill.
+            const PAGE: usize = 4096;
+            for (i, part) in piece[..n].chunks_mut(PAGE).enumerate() {
+                let start = at + off + i * PAGE;
+                if !crate::host::read_into(start as *const u8, part) {
+                    part.fill(0);
+                }
+            }
+        }
+        hash.update(&piece[..n]);
+        off += n;
+    }
+    PIECE.with(|b| *b.borrow_mut() = piece);
+    let sum = hash.finish();
+    if any_read { sum } else { 1 }
+}
+
+/// The checksum of memory no write watch covers: 256 probes ([`sampled_sum`]),
+/// or the whole content when it fits [`full_sum_bytes`] and it is set.
+fn untracked_sum(at: usize, len: usize, sparse: bool) -> u64 {
+    let limit = full_sum_bytes();
+    if limit != 0 && len <= limit {
+        full_content_sum(at, len, sparse)
+    } else {
+        sampled_sum(at, len, sparse)
+    }
 }
 
 impl MetalTexture {
@@ -4104,6 +5004,7 @@ impl MetalTexture {
                         needs_mip_upload: AtomicBool::new(false),
                         checked: AtomicU64::new(u64::MAX),
                         sum: AtomicU64::new(0),
+                        poll_changes: AtomicU32::new(0),
                         uploading: AtomicBool::new(false),
                         listed: AtomicBool::new(false),
                         live_slots: AtomicUsize::new(0),
@@ -4324,6 +5225,7 @@ impl MetalTexture {
             None => {
                 self.tracked_bit.store(u32::MAX, Ordering::Relaxed);
                 self.tracked_state.store(2, Ordering::Release);
+                note_untracked(self, start, end);
                 false
             }
         }
@@ -4469,6 +5371,9 @@ impl MetalTexture {
             if tried && !mip_needed && self.sum.load(Ordering::Relaxed) == sum {
                 return None;
             }
+            if tried {
+                note_poll_change(self, track_end.saturating_sub(track_start));
+            }
             (Vec::new(), Vec::new(), sum)
         };
         if self.uploading.swap(true, Ordering::Acquire) {
@@ -4488,7 +5393,11 @@ impl MetalTexture {
     }
 
     fn detile_dirty(&self, dw: &DirtyWork, cmds: &mut Vec<UploadCmd>, batch: &mut StagingBatch) {
+        let started = crate::texcache_stats::detile_start();
         self.detile_dirty_inner(Some(&dw.tex), dw.tracked, dw.tried, &dw.copy, &dw.zero, dw.sum, cmds, batch);
+        // The title bytes this detile read: its copy spans, which is what the
+        // CPU turned from tiled memory into a texture's rows.
+        crate::texcache_stats::detiled(started, dw.copy.iter().map(|&(a, b)| (b - a) as u64).sum());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5387,6 +6296,119 @@ mod tests {
         assert_ne!(b, 0);
     }
 
+    /// The sums `sum` and `checked` already hold came from the four-lane mixer
+    /// `ByteHash` replaced, so these fixed inputs keep their values: a
+    /// different one would differ from every stored sum and re-upload every
+    /// texture on its first poll. `1` stays the all-zero marker.
+    #[test]
+    fn hash_bytes_keeps_the_values_the_replaced_mixer_returned() {
+        let ramp: Vec<u8> = (0..77u8).map(|i| i.wrapping_mul(37) ^ 0x5a).collect();
+        let last_byte_set = {
+            let mut bytes = vec![0u8; 40];
+            bytes[39] = 7;
+            bytes
+        };
+        let ramp32: Vec<u8> = (0..32u8).collect();
+        let cases: [(&[u8], u64); 6] = [
+            (&[], 1),
+            (&[0u8; 64], 1),
+            (&ramp32, 0x1c22_206d_a818_912e),
+            (&ramp, 0x7810_a017_3619_472d),
+            (&last_byte_set, 0x0c98_df95_b5bb_fe6c),
+            (&[0xffu8; 64], 0x6941_d9da_9706_ecae),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(hash_bytes(bytes), expected, "{} bytes", bytes.len());
+        }
+    }
+
+    /// [`ByteHash`] fed in pieces hashes what one [`hash_bytes`] call does,
+    /// whatever the pieces are: `full_content_sum` feeds 64 KiB of a texture
+    /// at a time and the last one is almost never a multiple of 32 bytes.
+    #[test]
+    fn byte_hash_fed_in_pieces_hashes_as_one_call() {
+        let bytes: Vec<u8> = (0..4096u32).map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes()[1]).collect();
+        let whole = hash_bytes(&bytes);
+        for piece in [1usize, 7, 31, 32, 33, 64, 1000, 4095, 4096] {
+            let mut hash = ByteHash::new();
+            for part in bytes.chunks(piece) {
+                hash.update(part);
+            }
+            assert_eq!(hash.finish(), whole, "pieces of {piece} bytes");
+        }
+        // Every two-piece split of a short input, uneven ones included.
+        for cut in 0..=bytes.len().min(70) {
+            let mut hash = ByteHash::new();
+            hash.update(&bytes[..cut]);
+            hash.update(&bytes[cut..]);
+            assert_eq!(hash.finish(), whole, "split at {cut}");
+        }
+    }
+
+    /// All zeros is the marker an upload compares against to mean "nothing
+    /// was written here", fed whole or in pieces.
+    #[test]
+    fn byte_hash_of_all_zeros_is_the_all_zero_marker() {
+        let zeros = vec![0u8; 1000];
+        assert_eq!(hash_bytes(&zeros), 1, "one call");
+        let mut hash = ByteHash::new();
+        for part in zeros.chunks(7) {
+            hash.update(part);
+        }
+        assert_eq!(hash.finish(), 1, "in 7-byte pieces");
+        assert_ne!(hash_bytes(&[1u8]), 1);
+    }
+
+    /// The defect a missing letter comes from: a glyph written between two
+    /// probes leaves the sampled checksum alone, so the write is never
+    /// uploaded, while the whole-content hash (`MIX_METAL_FULL_SUM_MB`)
+    /// sees it.
+    #[test]
+    fn a_write_between_two_probes_is_missed_by_the_sampled_sum_and_seen_by_the_whole_one() {
+        let mut bytes = vec![0u8; 1 << 20];
+        let at = bytes.as_ptr() as usize;
+        let len = bytes.len();
+        // Probes at 0, 4096, 8192, ... (`step = (len / 256).clamp(256, 65536)`).
+        let before_sampled = sampled_sum(at, len, false);
+        let before_whole = full_content_sum(at, len, false);
+        bytes[256] = 0xff;
+        assert_eq!(sampled_sum(at, len, false), before_sampled, "a write between two probes is unseen");
+        assert_ne!(full_content_sum(at, len, false), before_whole, "the whole content hash sees it");
+    }
+
+    /// What a whole-content checksum of a font-atlas-sized texture costs
+    /// against the 256 probes it replaces. Prints its numbers: run it with
+    /// `-- --nocapture`.
+    #[test]
+    fn the_whole_content_checksum_costs_what_reading_every_byte_costs() {
+        for mib in [4usize, 16] {
+            let mut bytes = vec![0xa5u8; mib << 20];
+            let at = bytes.as_ptr() as usize;
+            let len = bytes.len();
+            let rounds = if mib > 4 { 8 } else { 32 };
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(sampled_sum(at, len, false));
+            }
+            let probes = start.elapsed() / rounds;
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                std::hint::black_box(full_content_sum(at, len, false));
+            }
+            let whole = start.elapsed() / rounds;
+            println!(
+                "{mib} MiB: sampled_sum {:.1} us, full_content_sum {:.1} us ({:.2} GiB/s)",
+                probes.as_secs_f64() * 1e6,
+                whole.as_secs_f64() * 1e6,
+                len as f64 / whole.as_secs_f64() / (1u64 << 30) as f64,
+            );
+            // The pieces are fed in order, so the last byte still lands in the sum.
+            let before = full_content_sum(at, len, false);
+            bytes[len - 1] ^= 1;
+            assert_ne!(full_content_sum(at, len, false), before, "{mib} MiB: the last byte is in the sum");
+        }
+    }
+
     #[test]
     fn sparse_texture_poll_sees_changes_after_an_unmapped_page() {
         const PAGE: usize = 1 << 16;
@@ -5964,7 +6986,16 @@ mod tests {
 
         // The refused texture would exceed the three-quarter speculative limit
         // while existing copies are still below the pressure sweep's limit.
-        let cap = (copy_bytes() + 4096) * 4 / 3;
+        // The sweep weighs the copies' estimated bytes (`cache_bytes`), not the
+        // reservation counter `copy_bytes` keeps, and the two differ: a copy is
+        // reserved for the chain it asks for and then holds the mips it got. A
+        // cap built from the counter lands above what the sweep compares and
+        // frees nothing.
+        let held = || {
+            let (live, unused, out) = cache_bytes();
+            live + unused + out
+        };
+        let cap = (held() + 4096) * 4 / 3;
         TEST_CAP.store(cap, Ordering::Release);
         assert!(speculative(|| texture_of(oversized_mem as usize, &oversized_desc)).is_none(), "oversized 1-mip refused past 3/4 cap");
         // Advance sweep frame by 2 so `dead` (live_slots == 0) is eligible.
@@ -5976,7 +7007,7 @@ mod tests {
 
         // Simulate filling the 7/8 speculative limit after the live copy has
         // gone unused long enough to be eligible for demotion.
-        let tight_cap = copy_bytes() * 8 / 7 + 4096;
+        let tight_cap = held() * 8 / 7 + 4096;
         TEST_CAP.store(tight_cap, Ordering::Release);
         PRESSURE_SPARE_FULL.store(true, Ordering::Release);
         cull(crate::frame::current().saturating_add(30));
@@ -6472,7 +7503,13 @@ mod tests {
                     *b = ((i.wrapping_mul(17) ^ (i >> 3)) | 1) as u8;
                 }
             }
-            let cap_low = copy_bytes() + (64 << 10);
+            // Room for a low-detail copy and no more: the whole chain (1 MiB
+            // at 512²) is refused, and the copy is made of the smaller mips it
+            // may hold (`low_detail_bytes`, 256 KiB on a Mac under 32 GiB of
+            // memory, 512 KiB above it). What `try_reserve` counts against the
+            // cap is `copy_bytes` plus the copies retired and not yet released
+            // (`grave_copy_bytes`), so the room is measured over both.
+            let cap_low = copy_bytes() + grave_copy_bytes() + super::low_detail_bytes();
             TEST_CAP.store(cap_low, Ordering::Release);
             let low = texture_of(mem_hi as usize, &desc_hi).expect("low-detail copy");
             assert!(low.detail().0 > 0, "made as low-detail copy");

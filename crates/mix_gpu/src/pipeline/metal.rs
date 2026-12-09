@@ -15,8 +15,13 @@
 //!
 //! Input layouts are Metal's vertex fetch (`metal-bridge.sh`): each element
 //! by its semantic, the title's slot at buffer 6 + slot, strides with each
-//! draw's buffers. Not yet: input layouts in rectangle lists; such
-//! pipelines are refused and counted ([`refused`]).
+//! draw's buffers. A rectangle list is drawn as a triangle list either way:
+//! with an input layout, its rectangles are expanded from the vertices the
+//! draw names (`crate::primitive::expand_rects`), whatever topology the title
+//! made the pipeline with; without one, the pipeline gets the geometry shader
+//! for the fourth corner, made when the pipeline is made or, for a `TRIANGLE`
+//! pipeline the title draws as a rectangle list, the first time it is drawn
+//! (`MIX_RECT_LIST_FIX`, on unless `0`).
 
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,6 +48,12 @@ pub(crate) struct Raster {
     pub(crate) fill: u64,
     pub(crate) bias: [f32; 3],
     pub(crate) clip: u64,
+    /// Whether the title's rasterizer state asks for conservative
+    /// rasterization (`D3D12_RASTERIZER_DESC::ConservativeRaster`,
+    /// `crate::conservative`). Metal has no state for it, so this is a fact
+    /// about the draw and not something a pipeline is made with: the switch
+    /// that acts on it is the second pass.
+    pub(crate) conservative: bool,
 }
 
 /// A title pipeline on Metal.
@@ -56,6 +67,20 @@ pub(crate) struct MetalPipeline {
     /// The depth-stencil state (0: none, for compute).
     pub(crate) depth: Handle,
     pub(crate) raster: Raster,
+    /// The targets and depth state the pipeline was made with (mac:
+    /// `MIX_VISHAIR_PROBE` reads them for the strand hair's draws, whose
+    /// pixel program writes a visibility buffer a later pass classifies).
+    pub(crate) targets: RenderTargets,
+    pub(crate) depth_args: DepthArgs,
+    /// The program that writes this pipeline's colour and depth (its pixel
+    /// stage, else its only stage) as the number its hash names, parsed once:
+    /// the probe's `last=` for a depth texture names it per draw
+    /// (`crate::vishair::note_depth_writer`). 0 when the title names none.
+    pub(crate) pixel_program: u64,
+    /// Whether that program's depth compare was made Always by
+    /// `MIX_HAIR_DEPTH_ALWAYS` (`crate::hair_probe`), so a window counts
+    /// the draws the switch ran.
+    pub(crate) depth_always: bool,
     /// Where each stage's bindings are (the stages in `stages`' order).
     pub(crate) layout: Layout,
     pub(crate) stages: Vec<(Arc<Shader>, Visibility)>,
@@ -72,6 +97,26 @@ pub(crate) struct MetalPipeline {
     /// matching `layout.root.for_stage(v).samplers`), which the converter reads
     /// after that stage's root arguments (0: none).
     pub(crate) static_samplers: Vec<u64>,
+    /// Whether `rect_inputs` was kept for a pipeline the title made with a
+    /// topology other than `RECTANGLES`: the draws a `RECTANGLE_LIST` now
+    /// expands and the port used to drop (`MIX_RECT_LIST_FIX`).
+    rect_inputs_by_fix: bool,
+    /// What the lazy `rectangle_gs` variant is made from, for a
+    /// no-input-layout `TRIANGLE` pipeline the title draws with
+    /// `IASetPrimitiveTopology(RECTANGLE_LIST)` (D3D12.X), and the variant
+    /// once it is made (none if it could not be).
+    rect_gs_src: Option<Box<RectGsSource>>,
+    rect_gs: OnceLock<Option<(Handle, GeometrySizes)>>,
+}
+
+/// A `rectangle_gs` variant to make when the title draws a no-input-layout
+/// `TRIANGLE` pipeline as a rectangle list: the stages it is made with, as
+/// the pipeline was.
+struct RectGsSource {
+    vs_dxil: Vec<u8>,
+    vs_container: Vec<u8>,
+    ps_container: Option<Vec<u8>>,
+    targets: RenderTargets,
 }
 
 const CHECKERBOARD_SHADOW: &str = "5cf00dc39042edaf";
@@ -321,7 +366,8 @@ impl Drop for MetalPipeline {
     // Lists recorded or running may still use it (command buffers keep no
     // references): released frames on (`metal::memory::bury`).
     fn drop(&mut self) {
-        for h in [self.handle, self.depth] {
+        let lazy = self.rect_gs.get().and_then(|gs| gs.map(|(handle, _)| handle)).unwrap_or(0);
+        for h in [self.handle, self.depth, lazy] {
             if h != 0 {
                 crate::metal::memory::bury(h);
             }
@@ -340,6 +386,40 @@ impl MetalPipeline {
                 m.release(handle);
             }
         }
+    }
+
+    /// The Metal handle and draw sizes a `RECTANGLE_LIST` draw of this
+    /// pipeline runs with: its own geometry program, or the `rectangle_gs`
+    /// variant made for it here the first time it is drawn as one (a
+    /// no-input-layout `TRIANGLE` pipeline, `crate::rect_list::fix`). `None`
+    /// for a pipeline that has neither: the draw drops, counted.
+    pub(crate) fn rect_geometry(&self) -> Option<(Handle, GeometrySizes)> {
+        if let Some(s) = self.geometry {
+            return Some((self.handle, s));
+        }
+        let src = self.rect_gs_src.as_deref()?;
+        *self.rect_gs.get_or_init(|| {
+            let m = crate::metal::metal()?;
+            let gs = mix_shader::emit::rectangle_gs(&src.vs_dxil).ok()?;
+            let p = m
+                .render_pipeline(
+                    Program::Geometry { vertex: &src.vs_container, geometry: &gs },
+                    src.ps_container.as_deref(),
+                    &src.targets,
+                    &[],
+                )
+                .ok()?;
+            MADE[3].fetch_add(1, Ordering::Relaxed);
+            Some((p.handle, p.threads))
+        })
+    }
+
+    /// Whether a `RECTANGLE_LIST` draw of this pipeline is one
+    /// `crate::rect_list::fix` draws where the port used to drop it: a pipeline with
+    /// an input layout the title made with another topology, or one
+    /// [`Self::rect_geometry`] makes a `rectangle_gs` variant for.
+    pub(crate) fn rect_list_fixed(&self) -> bool {
+        self.rect_inputs_by_fix || self.rect_gs_src.is_some()
     }
 }
 
@@ -416,7 +496,8 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
     let blend = host_blend(&g.blend, &g.targets);
     let independent = blend.IndependentBlendEnable.as_bool();
     for i in 0..(g.targets.NumRenderTargets as usize).min(8) {
-        let format = format::writable_color(format::pixel(g.targets.RTFormats[i].0 as u32));
+        let console = g.targets.RTFormats[i].0 as u32;
+        let format = format::writable_color(console, format::pixel(console));
         if format == mtl::INVALID && g.targets.RTFormats[i].0 != 0 {
             return Err("a target format Metal has not");
         }
@@ -470,6 +551,9 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
         fill: u64::from(r.FillMode == D3D12_FILL_MODE_WIREFRAME),
         bias: [r.DepthBias as f32, r.SlopeScaledDepthBias, r.DepthBiasClamp],
         clip: u64::from(!r.DepthClipEnable.as_bool()),
+        // mac: the console's own request, read where the port reads the rest of
+        // the rasterizer state and, until now, dropped (`crate::conservative`).
+        conservative: crate::conservative::requested(r.ConservativeRaster.0),
     };
     Ok((t, depth, depth_on || stencil_on, raster))
 }
@@ -673,12 +757,19 @@ impl MetalPipeline {
                     threads: p.threads,
                     depth: 0,
                     raster: Raster::default(),
+                    targets: RenderTargets::default(),
+                    depth_args: DepthArgs::default(),
+                    pixel_program: 0,
+                    depth_always: false,
                     layout,
                     stages,
                     geometry: None,
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
+                    rect_inputs_by_fix: false,
+                    rect_gs_src: None,
+                    rect_gs: OnceLock::new(),
                 })),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
@@ -692,7 +783,16 @@ impl MetalPipeline {
         let Some((inputs, vertex_slots, rect_elems)) = vertex_inputs(&g.inputs) else {
             return refuse(0, "an input layout Metal's vertex fetch cannot read", shaders);
         };
-        let rect_inputs = if !inputs.is_empty() && g.topology.0 == RECTANGLES { rect_elems } else { Vec::new() };
+        let rect_fix = crate::rect_list::fix();
+        let rect_inputs = if crate::rect_list::inputs_kept(!inputs.is_empty(), g.topology.0 == RECTANGLES, rect_fix) {
+            rect_elems
+        } else {
+            Vec::new()
+        };
+        // mac (`MIX_RECT_LIST_FIX`): the title draws `TRIANGLE` pipelines
+        // with `IASetPrimitiveTopology(RECTANGLE_LIST)`, so those draws are
+        // counted as the ones the port used to drop (`crate::dropstat`).
+        let rect_inputs_by_fix = !rect_inputs.is_empty() && g.topology.0 != RECTANGLES;
         // Rectangle lists without input layouts: the geometry shader that adds
         // each rectangle's fourth corner, as on the D3D12 path (which refuses
         // those whose pixel shader reads non-provoking vertex values too).
@@ -715,14 +815,52 @@ impl MetalPipeline {
         } else {
             None
         };
-        let (targets, depth_args, depth_used, raster) = match graphics(g) {
+        let (targets, mut depth_args, depth_used, raster) = match graphics(g) {
             Ok(t) => t,
             Err(why) => return refuse(2, why, shaders),
         };
+        // mac: the program that writes this pipeline's colour and depth, parsed
+        // once, so a draw can name it without parsing its hash again.
+        let pixel = stages
+            .iter()
+            .find(|(_, v)| *v == Visibility::Pixel)
+            .map(|(s, _)| s.hash.as_str());
+        let pixel_program = pixel.and_then(crate::hair_probe::program).unwrap_or(0);
+        // mac (`MIX_HAIR_DEPTH_ALWAYS`, off by default): the strand hair's
+        // pixel program tests depth Always in place of the title's compare, so
+        // a depth reject shows up as hair that comes back. The write stays as
+        // the title set it, and no other pipeline's compare is touched.
+        let depth_always = crate::hair_probe::depth_always_compare(
+            pixel,
+            depth_args.compare,
+            crate::hair_probe::depth_always(),
+        );
+        if let Some(compare) = depth_always {
+            depth_args.compare = compare;
+        }
         let containers: Option<Vec<Vec<u8>>> = host.iter().map(|&(s, v)| container(s, v).ok()).collect();
         let Some(containers) = containers else {
             return refuse(2, "container", shaders);
         };
+        // mac (`MIX_RECT_LIST_FIX`): a `TRIANGLE` pipeline with no input
+        // layout that the title draws as a rectangle list is given the
+        // geometry shader that adds each rectangle's fourth corner when it is
+        // first drawn as one ([`Self::rect_geometry`]).
+        let rect_gs_src = crate::rect_list::gs_possible(
+            rect_fix,
+            stages[0].1 == Visibility::Vertex,
+            !inputs.is_empty(),
+            geometry.is_some(),
+            host.get(1).is_some_and(|(ps, _)| mix_shader::emit::needs_vertex_deltas(&ps.dxil)),
+        )
+        .then(|| {
+            Box::new(RectGsSource {
+                vs_dxil: host[0].0.dxil.clone(),
+                vs_container: containers[0].clone(),
+                ps_container: containers.get(1).cloned(),
+                targets,
+            })
+        });
         let is_mesh = stages[0].1 == Visibility::Mesh;
         let fragment = (containers.len() > 1).then(|| containers[1].as_slice());
         let first = match &geometry {
@@ -739,6 +877,17 @@ impl MetalPipeline {
         };
         let depth = if depth_used { m.depth_state(depth_args).unwrap_or(0) } else { 0 };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
+        // mac: a pipeline the title made with conservative rasterization, which
+        // Metal has not: named once with the programs it runs, so a run says
+        // which passes asked - the strand hair is not the only pass that can
+        // (`crate::conservative`; at most 64 lines, plus one that stops them).
+        if raster.conservative {
+            let vertex = stages
+                .iter()
+                .find(|(_, v)| *v != Visibility::Pixel)
+                .map(|(s, _)| s.hash.as_str());
+            crate::conservative::note_pipeline(vertex, pixel);
+        }
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
             mesh: is_mesh,
@@ -746,12 +895,19 @@ impl MetalPipeline {
             threads: pipeline.threads,
             depth,
             raster,
+            targets,
+            depth_args,
+            pixel_program,
+            depth_always: depth_always.is_some(),
             layout,
             stages,
             geometry: geometry.map(|_| pipeline.threads),
             vertex_slots,
             rect_inputs,
             static_samplers,
+            rect_inputs_by_fix,
+            rect_gs_src,
+            rect_gs: OnceLock::new(),
         }))
     }
 }

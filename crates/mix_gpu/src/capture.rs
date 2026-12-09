@@ -21,11 +21,32 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
 /// lists frames counted from the first one that ran 500 draws (the world's
 /// first, whose number depends on how fast the title loaded).
 pub(crate) fn listed(n: u64) -> bool {
+    let listed = in_list(n);
+    // How far that counter gets, once every five hundred: a frame list the run
+    // never reaches dumps nothing and used to say nothing either (run
+    // `n12b-dump` asked for frame 7200, wrote no file, and left no clue).
+    if n.is_multiple_of(500) {
+        tracing::info!(frame = n, "capture: the present counter reached this frame");
+    }
+    listed
+}
+
+/// [`listed`] without the counter's line, for a caller asking again about a
+/// frame the present already asked about.
+fn in_list(n: u64) -> bool {
     static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
-    LIST.get_or_init(|| numbers("MIX_CAPTURE_FRAMES")).contains(&n)
-        || WORLD
-            .get()
-            .is_some_and(|&w| world_offsets().iter().any(|&k| w + k == n))
+    let list = LIST.get_or_init(|| {
+        let list = numbers("MIX_CAPTURE_FRAMES");
+        if !list.is_empty() {
+            tracing::info!(
+                frames = ?list,
+                world = WORLD.get().copied(),
+                "capture: the frames listed, as the counter `host` asks about counts them"
+            );
+        }
+        list
+    });
+    list.contains(&n) || WORLD.get().is_some_and(|&w| world_offsets().iter().any(|&k| w + k == n))
 }
 
 fn numbers(var: &str) -> Vec<u64> {
@@ -399,6 +420,39 @@ pub(crate) fn note_target(list: &crate::host::HostList, resource: crate::object:
     }
 }
 
+/// mac (`MIX_DUMP_TARGETS`): the textures noted as rendered to on
+/// Metal, the resource that named each, and the present counter it was noted
+/// at. A list is recorded ahead of the frame that submits it, so a note is
+/// not the frame's own: the present decides which notes to read, and says
+/// which presents they were noted at.
+#[allow(clippy::type_complexity)]
+static METAL_TARGETS: std::sync::Mutex<
+    Vec<(usize, std::sync::Arc<crate::metal::texture::MetalTexture>, u64)>,
+> = std::sync::Mutex::new(Vec::new());
+
+/// mac (`MIX_DUMP_TARGETS`): notes title resource `resource`, whose
+/// Metal texture `t` the frame being built renders to. [`note_target`] never
+/// sees it: the host texture it holds is never made under Metal.
+///
+/// Noted whatever frame is being recorded, as the D3D12 note is: whether a
+/// present is listed is only known at that present (`MIX_CAPTURE_WORLD`
+/// is set there), and a list recorded earlier and re-executed is not noted
+/// again. The newest texture of a resource replaces the one noted before it.
+pub(crate) fn note_metal_target(
+    resource: crate::object::This,
+    t: &std::sync::Arc<crate::metal::texture::MetalTexture>,
+) {
+    if resource.is_null() || !dump_on() {
+        return;
+    }
+    let noted = crate::queue::presented();
+    let mut targets = METAL_TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    match targets.iter_mut().find(|(r, ..)| *r == resource as usize) {
+        Some(entry) => *entry = (resource as usize, t.clone(), noted),
+        None => targets.push((resource as usize, t.clone(), noted)),
+    }
+}
+
 /// Whether textures wait to be dumped at this present.
 pub(crate) fn has_targets() -> bool {
     !TARGETS.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
@@ -438,6 +492,12 @@ pub(crate) fn dump_targets(frame: u64) {
             "a buffer the named pipeline writes, at the present"
         );
     }
+    // mac (`MIX_DUMP_TARGETS`): the Metal targets noted so far, read with
+    // a blit of our own: the host copies below never exist there, and a listed
+    // present is decided here, where `MIX_CAPTURE_WORLD` is known.
+    if dump_on() && crate::metal::on() {
+        dump_metal_targets(frame);
+    }
     let Some(host) = crate::host::host() else { return };
     for (i, (resource, copy, by)) in targets.iter().enumerate() {
         let texture = &copy.texture;
@@ -451,6 +511,271 @@ pub(crate) fn dump_targets(frame: u64) {
         let target = (i, *resource as crate::object::This, by.as_str());
         dump_one(host, texture, state, &format!("frame-{frame}"), target, &d);
     }
+}
+
+/// mac: how long the dump waits for the GPU, for the frame's own work and then
+/// for each copy.
+const METAL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// mac (`MIX_DUMP_TARGETS`): at the present of a listed `frame`, saves
+/// what the targets noted so far hold. Colour targets only: depth, and the
+/// textures a shader writes through an unordered-access view, are not noted
+/// on Metal at all.
+fn dump_metal_targets(frame: u64) {
+    if !in_list(frame) {
+        return;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            "MIX_DUMP_TARGETS: on Metal, colour targets are dumped; depth and the textures a \
+             shader writes through an unordered-access view are not noted at all"
+        );
+    });
+    let targets = std::mem::take(&mut *METAL_TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
+    if targets.is_empty() {
+        tracing::info!(
+            frame,
+            "no Metal target was noted: a list recorded while the dump was off, or re-executed \
+             since it was recorded, is not noted again"
+        );
+        return;
+    }
+    let Some(metal) = crate::metal::metal() else {
+        tracing::info!(frame, noted = targets.len(), "no Metal bridge: targets not read");
+        return;
+    };
+    // A list is recorded ahead of the frame that submits it, so these are not
+    // this frame's by construction: the presents they were noted at say which
+    // frames recorded them.
+    tracing::info!(
+        frame,
+        noted = targets.len(),
+        first = targets.iter().map(|t| t.2).min().unwrap_or(frame),
+        last = targets.iter().map(|t| t.2).max().unwrap_or(frame),
+        "the Metal targets noted so far: a list is recorded ahead of the frame that submits it, so \
+         one of these may be a neighbouring frame's, and a list re-executed since it was recorded \
+         is not noted again"
+    );
+    // The frame's own work may still sit in the submit FIFO: `settle_late` and
+    // `settle_for_present` return at once under Metal (no host), and
+    // `queue::present` runs after this dump, so a copy committed here would
+    // reach the GPU before the passes that fill what it copies.
+    if !wait_enqueued(metal, frame) {
+        return;
+    }
+    // What to copy and where: one buffer holds every target's rows, so the
+    // frame's targets take one submit and one wait between them.
+    let mut copies: Vec<MetalCopy> = Vec::with_capacity(targets.len());
+    let mut total = 0;
+    for (i, (resource, t, _)) in targets.iter().enumerate() {
+        let Some(copy) = metal_copy(frame, i, *resource as crate::object::This, t, total) else {
+            continue;
+        };
+        total = copy.offset + copy.bytes;
+        copies.push(copy);
+    }
+    if copies.is_empty() {
+        return;
+    }
+    let Some(buffer) = metal.new_buffer(total.next_multiple_of(65536)) else {
+        tracing::info!(frame, bytes = total, "targets not read: no buffer of that size");
+        return;
+    };
+    let mut stream = crate::metal::Stream::default();
+    for copy in &copies {
+        stream.download(
+            copy.texture.handle,
+            0,
+            0,
+            [0, 0, 0],
+            [copy.texture.width, copy.texture.height, 1],
+            buffer.handle,
+            copy.offset as u64,
+            copy.pitch as u64,
+            copy.bytes as u64,
+        );
+    }
+    // Blocking: the present waits for the dump, as the D3D12 one does, and the
+    // copies were committed after the frame's own work had run
+    // (`wait_enqueued`).
+    let read = metal
+        .submit(&mut stream)
+        .is_ok_and(|serial| metal.wait(serial, METAL_WAIT) >= serial);
+    if read {
+        // SAFETY: the copies have run; `cpu` maps the buffer, `total` long.
+        let rows = unsafe { std::slice::from_raw_parts(buffer.cpu as *const u8, total) };
+        for copy in &copies {
+            save_metal_copy(frame, copy, &rows[copy.offset..][..copy.bytes]);
+        }
+    } else {
+        tracing::info!(frame, copies = copies.len(), "targets not read: the copy did not finish");
+    }
+    crate::metal::memory::bury(buffer.handle);
+}
+
+/// mac: whether the GPU has run everything the submit queue held here.
+/// `pending_token` counts every commit of the process, `serial_for_token`
+/// flushes the queue and names the serial that outlives them all, so a copy
+/// committed after this one returns reads what the frame left behind.
+fn wait_enqueued(metal: &crate::metal::Metal, frame: u64) -> bool {
+    // Work still held has not been enqueued at all (`pump_held` runs only what
+    // may run), so the token below would name an older frame and the dump would
+    // read texels this frame has not written yet.
+    if crate::metal::queue::any_held() {
+        tracing::info!(
+            frame,
+            "targets not read: the frame's work is still held, so what the targets hold is a \
+             frame behind"
+        );
+        return false;
+    }
+    let token = crate::metal::queue::pending_token();
+    let Some(serial) = crate::metal::queue::serial_for_token(token) else {
+        return true;
+    };
+    if metal.wait(serial, METAL_WAIT) >= serial {
+        return true;
+    }
+    tracing::warn!(frame, "targets not read: the frame's enqueued work did not finish");
+    false
+}
+
+/// mac: the DXGI format a Metal target's rows are in, and its texel's bytes:
+/// the one the title named, where the texture holds that format's texels as
+/// they are ([`crate::metal::format::pixel`]). `None` where Metal holds
+/// another layout - a packed 16-bit target is RGBA8 there, a 24-bit depth
+/// 32-bit float with stencil - whose bytes this decode would misread.
+fn metal_format(t: &crate::metal::texture::MetalTexture) -> Option<(u32, usize)> {
+    let (format, held) = (crate::resource::pc_format(t.console_format), t.format);
+    let (depth, stencil) =
+        (crate::metal::format::has_depth(held), crate::metal::format::has_stencil(held));
+    if depth || stencil || crate::metal::format::pixel(format) != held {
+        return None;
+    }
+    let (bytes, blocks) = crate::resource::element(format)?;
+    (blocks == 1).then_some((format, bytes as usize))
+}
+
+/// mac (`MIX_DUMP_TARGETS`): one target of a dump and where its rows land
+/// in the read-back buffer.
+struct MetalCopy {
+    /// Its place in the order the targets were noted, which names the PNG.
+    i: usize,
+    resource: crate::object::This,
+    texture: std::sync::Arc<crate::metal::texture::MetalTexture>,
+    /// The DXGI format its rows hold, and its texel's bytes.
+    format: u32,
+    width: usize,
+    height: usize,
+    /// Bytes a row, and the bytes of the whole copy.
+    pitch: usize,
+    bytes: usize,
+    /// Where its rows start in the buffer.
+    offset: usize,
+}
+
+/// mac: the copy of one noted target, at the next 256-byte boundary after
+/// `after`, or the line saying why it is not copied.
+fn metal_copy(
+    frame: u64,
+    i: usize,
+    resource: crate::object::This,
+    t: &std::sync::Arc<crate::metal::texture::MetalTexture>,
+    after: usize,
+) -> Option<MetalCopy> {
+    // The `Arc` pins the texture, not its texels: a target the title remade has
+    // had its space handed back to the alias pool (`retire_aliasable`), and a
+    // copy read now would show whatever took it under this resource's name. A
+    // texture the title did not remake is still the one the resource names.
+    match crate::metal::texture::texture_if_made(resource) {
+        Some(live) if live.handle == t.handle => {}
+        Some(_) => {
+            tracing::info!(
+                frame,
+                ?resource,
+                "target not dumped: Metal remade its texture since it was noted"
+            );
+            return None;
+        }
+        None => {
+            tracing::info!(
+                frame,
+                ?resource,
+                "target not dumped: it is no longer the resource's texture"
+            );
+            return None;
+        }
+    }
+    let Some((format, texel)) = metal_format(t) else {
+        tracing::info!(
+            frame,
+            ?resource,
+            metal_format = t.format,
+            console_format = t.console_format,
+            "target not dumped: Metal holds it in another format"
+        );
+        return None;
+    };
+    if t.width == 0 || t.height == 0 {
+        tracing::info!(
+            frame,
+            ?resource,
+            width = t.width,
+            height = t.height,
+            "target not dumped: no texels"
+        );
+        return None;
+    }
+    if t.samples > 1 {
+        tracing::info!(frame, ?resource, samples = t.samples, "target not dumped: multi-sampled");
+        return None;
+    }
+    let (width, height) = (t.width as usize, t.height as usize);
+    // Rows a multiple of 256 bytes, as every copy here rounds them (`texback`),
+    // and every copy starts on one.
+    let pitch = (width * texel).next_multiple_of(256);
+    let bytes = pitch * height;
+    Some(MetalCopy {
+        i,
+        resource,
+        texture: t.clone(),
+        format,
+        width,
+        height,
+        pitch,
+        bytes,
+        offset: after.next_multiple_of(256),
+    })
+}
+
+/// mac: one copy's rows decoded and saved as the D3D12 dump saves a target
+/// (`frame-<n>-<i>-<resource>-<w>x<h>-f<format>`, `-black` when its colour is
+/// all zeros).
+fn save_metal_copy(frame: u64, copy: &MetalCopy, rows: &[u8]) {
+    let Some(rgba) = to_rgba(copy.format, copy.width, copy.height, copy.pitch, rows) else {
+        tracing::info!(frame, ?copy.resource, format = copy.format, "target not dumped: format");
+        return;
+    };
+    let black = rgba.chunks(4).all(|p| p[..3] == [0, 0, 0]);
+    let mut name = format!(
+        "frame-{frame}-{:02}-{:?}-{}x{}-f{}",
+        copy.i, copy.resource, copy.texture.width, copy.texture.height, copy.format
+    );
+    if black {
+        name.push_str("-black");
+    }
+    tracing::info!(
+        frame,
+        resource = ?copy.resource,
+        width = copy.texture.width,
+        height = copy.texture.height,
+        format = copy.format,
+        black,
+        name = name.as_str(),
+        "a target noted before this present, read back at a listed frame"
+    );
+    save_as(&name, copy.texture.width, copy.texture.height, copy.width * 4, false, &rgba);
 }
 
 /// After submission `sub` of a listed frame has run: the textures its lists
@@ -489,6 +814,13 @@ pub(crate) fn dump_submission(sub: u64, targets: &[(usize, String)]) {
 /// `MIX_PEEK=<address>[:<bytes>],...` (hex addresses, 16 bytes by
 /// default): those bytes of title memory, as dwords and floats, after each
 /// submission of a listed frame.
+/// mac (`MIX_PEEK`): the same bytes, at the present of a listed frame.
+/// `peek` was written for the D3D12 submission path, which never runs when
+/// Metal is on, so a listed frame would never print them here otherwise.
+pub(crate) fn peek_at_present() {
+    peek("at the present");
+}
+
 fn peek(when: &str) {
     static LIST: std::sync::OnceLock<Vec<(u64, usize)>> = std::sync::OnceLock::new();
     let list = LIST.get_or_init(|| {
@@ -505,6 +837,7 @@ fn peek(when: &str) {
     for &(at, len) in list {
         let mut bytes = vec![0u8; len.min(256)];
         if !crate::host::read_into(at as *const u8, &mut bytes) {
+            tracing::info!("peek {when} {at:#x}: not readable here");
             continue;
         }
         let words: Vec<String> = bytes

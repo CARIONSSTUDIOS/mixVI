@@ -13,13 +13,14 @@
 //! serial submitted.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::hold::{Held, Item, World};
 use crate::list::metal::Segment;
 use crate::object::This;
+use crate::pending_writes;
 use crate::queue::Written;
 use crate::stall_watch::{self, Site};
 
@@ -50,12 +51,23 @@ struct PendingEntry {
     signals: Vec<(usize, u64)>,
 }
 
+/// What the queue has handed the GPU and not paid yet: the entries in their
+/// order, and the same writes by page ([`pending_writes`]), which is what a
+/// wait is answered from.
+#[derive(Default)]
+struct Pending {
+    entries: VecDeque<PendingEntry>,
+    index: pending_writes::Index,
+}
+
 static NEXT_PENDING_ID: AtomicU64 = AtomicU64::new(1);
-static PENDING: Mutex<VecDeque<PendingEntry>> = Mutex::new(VecDeque::new());
+static PENDING: LazyLock<Mutex<Pending>> = LazyLock::new(|| Mutex::new(Pending::default()));
 
 fn record_pending(writes: Vec<(u64, Written, usize)>, signals: Vec<(usize, u64)>) -> u64 {
     let id = NEXT_PENDING_ID.fetch_add(1, Ordering::Relaxed);
-    PENDING.lock().unwrap_or_else(|e| e.into_inner()).push_back(PendingEntry { id, writes, signals });
+    let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    p.index.push(id, &writes);
+    p.entries.push_back(PendingEntry { id, writes, signals });
     id
 }
 
@@ -64,26 +76,32 @@ fn finish_pending(ids: &[u64]) {
         return;
     }
     let mut p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    p.retain(|e| !ids.contains(&e.id));
+    let Pending { entries, index } = &mut *p;
+    entries.retain_mut(|e| {
+        if ids.contains(&e.id) {
+            index.forget(e.id, &e.writes);
+            false
+        } else {
+            true
+        }
+    });
 }
 
 fn pending_leaves_check(wait: &crate::hold::ValueWait) -> Option<Option<bool>> {
     let p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    for e in p.iter().rev() {
-        if let Some(&(at, what, bytes)) = e.writes.iter().rev().find(|&&(at, _, n)| wait.reads(at, n as u64)) {
-            return Some(match what {
-                Written::Value(v) if at == wait.address && bytes >= usize::from(wait.bytes) => wait.holds_for(v),
-                _ => None,
-            });
+    let slot = p.index.reaching(wait.address, wait.bytes)?;
+    Some(match slot.what {
+        Written::Value(v) if slot.at == wait.address && slot.bytes >= u64::from(wait.bytes) => {
+            wait.holds_for(v)
         }
-    }
-    None
+        _ => None,
+    })
 }
 
 fn pending_fence_value(f: usize) -> u64 {
     let mut v = crate::fence::value(f as This);
     let p = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    for e in p.iter() {
+    for e in p.entries.iter() {
         for &(pf, pv) in &e.signals {
             if pf == f && pv > v {
                 v = pv;
@@ -106,19 +124,26 @@ enum SubmitJob {
         seq: u64,
         words: Vec<u64>,
         keep_bytes: Vec<Vec<u128>>,
-        owed: Owed,
+        /// Boxed: an `Owed` is 280 bytes, and the queue holds one enum per
+        /// pending job.
+        owed: Box<Owed>,
     },
     Uploads {
         seq: u64,
-        stream: super::Stream,
+        /// Boxed: a `Stream` is 688 bytes, which would otherwise be the size
+        /// of every queued job.
+        stream: Box<super::Stream>,
         staging: Vec<super::texture::Staging>,
     },
     /// `MIX_METAL_ASYNC_UPLOAD=1`: the frame's detile, in the place the
     /// [`Self::Uploads`] job used to take (see [`upload_viewed`]). The worker
-    /// runs it and commits what it made before it pops anything else.
+    /// runs it and commits what it made before it pops anything else. Under
+    /// `MIX_DETILE_EARLY=1` (`early`) a thread of its own has made the
+    /// copies already, and the worker only commits them.
     Refresh {
         seq: u64,
         frame: u64,
+        early: bool,
     },
     Signal {
         fence: usize,
@@ -135,6 +160,12 @@ enum SubmitJob {
     Sync(Arc<(Mutex<bool>, Condvar)>),
 }
 
+/// The queue holds one `SubmitJob` per pending command buffer, most of them
+/// `Batch`es: the two boxes keep that slot at a `Batch`'s size rather than the
+/// 720 bytes an `Uploads` job's own `Stream` made it. Checked where the module
+/// is built (`metal` is `#[cfg(windows)]`), by the Windows clippy gate.
+const _: () = assert!(std::mem::size_of::<SubmitJob>() <= 336);
+
 impl SubmitJob {
     fn phase(&self) -> u8 {
         match self {
@@ -149,6 +180,9 @@ impl SubmitJob {
 
 const SUBMIT_PHASES: [&str; 7] = ["dequeue", "waiting", "batch", "uploads", "signal", "present", "flush"];
 static SUBMIT_PHASE: AtomicU8 = AtomicU8::new(0);
+/// The submit worker's thread id as the stall log numbers threads, so the
+/// sites `stall_watch` names can be read against the phase reported here.
+static SUBMIT_THREAD: AtomicU32 = AtomicU32::new(0);
 
 /// Lock-free submission token tracking so deferred unmaps (`memory::unwrap_deferred`)
 /// capture an exact FIFO ordering token without stalling on `flush_submits()`.
@@ -255,12 +289,50 @@ static COMPLETION: Mutex<CompletionState> = Mutex::new(CompletionState {
     last: 0,
     paying: false,
 });
-/// Wakes the completion thread when something is owed.
+/// Wakes the completion thread when something is owed, or work stays held.
 static OWING: Condvar = Condvar::new();
 static STREAM_ERRORS: AtomicU64 = AtomicU64::new(0);
 
+// From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola Shuliak):
+// while work stays held, the completion thread tests it this often: a title's
+// CPU store may let it go with no call of ours (titles wait for the GPU by
+// reading a fence's memory), as the D3D12 path's 2 ms timer does.
+// `MIX_METAL_HELD_POLL_US=50000` restores the cadence before this, for an
+// A/B of the frame gaps it leaves.
+static HELD_POLL: LazyLock<Duration> = LazyLock::new(|| {
+    let us = match std::env::var("MIX_METAL_HELD_POLL_US") {
+        Ok(v) => match v.parse::<u64>() {
+            Ok(us) => {
+                tracing::info!(us, "MIX_METAL_HELD_POLL_US: how often the completion thread tests held work");
+                us.max(50)
+            }
+            Err(_) => {
+                tracing::warn!(value = %v, "MIX_METAL_HELD_POLL_US: not a count of microseconds, using 1000");
+                1_000
+            }
+        },
+        Err(_) => 1_000,
+    };
+    Duration::from_micros(us)
+});
+/// Nothing held: the long wait, as before.
+const IDLE_POLL: Duration = Duration::from_millis(50);
+/// Whether any queue holds work, for the completion thread's poll cadence.
+static HOLDING: AtomicBool = AtomicBool::new(false);
+/// Pieces the completion thread's held-work poll gave, for the frame line.
+static POLL_RUNS: AtomicU64 = AtomicU64::new(0);
+
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola Shuliak).
+fn try_state() -> Option<std::sync::MutexGuard<'static, State>> {
+    match STATE.try_lock() {
+        Ok(s) => Some(s),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// At a present of frame `frame` (called on `mix metal submit` or after
@@ -363,6 +435,8 @@ fn trace_stalls() {
         // thread that stays stuck does not fill the log.
         let mut named: Vec<(u32, &'static str)> = Vec::new();
         let mut said_nothing_of_ours = false;
+        // Whether each lock of ours has had its holder named this stall.
+        let mut said_held = [false; crate::stall_watch::Lock::COUNT];
         loop {
             std::thread::sleep(Duration::from_secs(1));
             let frame = crate::frame::current();
@@ -372,6 +446,7 @@ fn trace_stalls() {
                 reported = false;
                 named.clear();
                 said_nothing_of_ours = false;
+                said_held = [false; crate::stall_watch::Lock::COUNT];
             }
             if frame == 0 || last_progress.elapsed() < crate::stall_watch::LIMIT {
                 continue;
@@ -388,6 +463,25 @@ fn trace_stalls() {
                     frame, thread, site, held_ms = held.as_millis() as u64,
                     "a thread has been in this site since before the frame counter stopped"
                 );
+            }
+            // Who holds a lock of ours, said once each: a thread waiting for
+            // one of them waits inside the holder's site, so the lines above
+            // cannot name it. The site on the line is the one the holder was in
+            // when it took the lock, which is where it still is.
+            for lock in crate::stall_watch::Lock::ALL {
+                let row = lock as usize;
+                if std::mem::replace(&mut said_held[row], true)
+                    && let Some((thread, site, held)) = crate::stall_watch::holder(lock)
+                {
+                    tracing::warn!(
+                        frame,
+                        thread,
+                        site,
+                        lock = lock.name(),
+                        held_ms = held.as_millis() as u64,
+                        "a lock of ours has been held since before the frame counter stopped"
+                    );
+                }
             }
             // Said only once a phase has had long enough to be over the limit
             // and still be running, so that it cannot contradict a site named
@@ -410,7 +504,7 @@ fn trace_stalls() {
             let completion_last_owed_paying = COMPLETION.try_lock().ok().map(|state| {
                 (state.last, state.owed.front().map(|(serial, _)| *serial), state.owed.len(), state.paying)
             });
-            let pending_writes_and_signals = PENDING.try_lock().ok().map(|pending| pending.len());
+            let pending_writes_and_signals = PENDING.try_lock().ok().map(|pending| pending.entries.len());
             let blocked_queues = STATE.try_lock().ok().map(|state| {
                 let waits = state.held.blocked(&read);
                 let fences: Vec<_> = state.held.fence_waits().collect();
@@ -418,21 +512,76 @@ fn trace_stalls() {
             });
             tracing::warn!(
                 frame, submit_phase = SUBMIT_PHASES[usize::from(SUBMIT_PHASE.load(Ordering::Relaxed))],
+                submit_thread = SUBMIT_THREAD.load(Ordering::Relaxed),
                 ?submit_jobs, ?presents, ?completion_last_owed_paying, ?pending_writes_and_signals,
                 ?blocked_queues, enqueued = ENQUEUED_SEQ.load(Ordering::Acquire),
                 committed = COMMITTED_SEQ.load(Ordering::Acquire), finished = FINISHED_SEQ.load(Ordering::Acquire),
                 completed_serial = super::metal().map(|metal| metal.completed()),
+                // What the detile would be waiting for, when the phase above
+                // says it is in one: the staging chunks it allocates from
+                // ((`free`, bytes, the most the pool keeps), `None` once a
+                // detile holds the pool) and the larp changes it uploads
+                // ((changes complete, handles kept), `None` once it holds
+                // those).
+                staging = ?super::texture::staging_pool(),
+                viewed_textures = ?super::texture::viewed_count(),
+                larp_backlog = ?super::larp_textures::backlog(),
                 "native Metal queue state after eight seconds without a frame"
             );
         }
     });
 }
 
-/// A memory value the title's waits read.
+/// How long the submit worker waits for the frame's next piece before it
+/// commits the one it holds alone: `MIX_METAL_COALESCE_US`, in
+/// microseconds, `None` (off, the default) unless set.
+///
+/// A piece becomes a command buffer, and a buffer costs its driver-side
+/// create, its signal event, its commit and one encoder open, so a frame of 52
+/// of them pays that 52 times. Two pieces with no `Signal`, `Present`,
+/// `Refresh`, `Uploads` or `Sync` job between them are one order on one queue
+/// and can be one buffer, but only if the worker still holds the first when the
+/// second arrives — and it commits each one as soon as it is given. The window
+/// gives it something to merge: it waits this long for the next piece while the
+/// queue is empty. The GPU order of what it encodes is the same either way;
+/// what moves is when the GPU is handed the first piece, so the window is off
+/// unless a run asks for it (the night A/B).
+fn coalesce_us() -> Option<Duration> {
+    static WINDOW: OnceLock<Option<Duration>> = OnceLock::new();
+    *WINDOW.get_or_init(|| {
+        let us = std::env::var("MIX_METAL_COALESCE_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&us| us > 0)?;
+        tracing::info!(
+            us,
+            "MIX_METAL_COALESCE_US: with nothing queued behind a command buffer, the submit worker \
+             waits this many microseconds for the frame's next piece and encodes both into it, until the \
+             first Signal, Present, Refresh, Uploads or Sync job in front of them"
+        );
+        Some(Duration::from_micros(us))
+    })
+}
+
+/// A memory value the title's waits read. Counted (`READS`): it is a kernel
+/// read of the title's memory, paid once per wait per pump, and the pump's
+/// time after the pending search is what one of these costs.
 fn read(address: u64, bytes: u8) -> Option<u64> {
+    READS.fetch_add(1, Ordering::Relaxed);
     let mut b = [0u8; 8];
     crate::host::read_into(address as *const u8, &mut b[..usize::from(bytes)]).then(|| u64::from_le_bytes(b))
 }
+
+/// Memory reads by held work's waits since the last frame summary.
+static READS: AtomicU64 = AtomicU64::new(0);
+
+/// Segments the pump resolved afresh, and segments it submitted with the
+/// addresses they recorded, since the last frame summary: the frame's cuts
+/// line reads them as `resolved=` and `kept=`. Before the per-wrap epochs
+/// (`MIX_METAL_FINE_EPOCHS`), any wrap change anywhere resolved every
+/// segment recorded before it.
+static RESOLVED_SEGS: AtomicU64 = AtomicU64::new(0);
+static KEPT_SEGS: AtomicU64 = AtomicU64::new(0);
 
 fn enqueue_submit(mut job: SubmitJob) {
     workers();
@@ -499,12 +648,32 @@ fn finish_payment(ordered: bool) {
 
 fn pay(owed: Owed) {
     let mut texbacks = Vec::new();
+    let mut snapshots = Vec::new();
     for seg in &owed.segments {
         seg.finish_downloads();
         texbacks.extend_from_slice(&seg.texbacks);
+        snapshots.extend(seg.snapshots.iter().cloned());
     }
     if !texbacks.is_empty() {
         crate::texback::land_all_metal(&texbacks);
+    }
+    // mac (`MIX_VISHAIR_PROBE`): the hair's visibility output as the GPU
+    // left it, counted here and nowhere else - the one measurement that says
+    // whether a pass wrote what its reader should see.
+    for snapshot in &snapshots {
+        let (nonzero, texels, mean) = snapshot.count();
+        if snapshot.strand {
+            // The raster path's own target, the buffer its reader classifies.
+            crate::vishair::note_strand_snapshot(nonzero, texels, mean);
+            // mac (`MIX_VISHAIR_PROBE`): and where its texels are, which a
+            // whole-frame total cannot say - a head's crown is a few blocks of
+            // this picture and a ponytail behind it is another few.
+            if crate::vishair::on() {
+                crate::vishair::note_strand_blocks(snapshot.blocks(), snapshot.width(), snapshot.height());
+            }
+        } else {
+            crate::vishair::note_snapshot(nonzero, texels, mean);
+        }
     }
     for (address, what, bytes) in owed.writes {
         what.write(address as *mut u8, bytes);
@@ -554,11 +723,20 @@ impl Segment {
     }
 }
 
-/// Runs what may run, queueing ready batches to the async Metal submit worker.
-fn pump(s: &mut State) {
+/// Runs what may run, queueing ready batches to the async Metal submit worker:
+/// the pieces it ran.
+/// `at` is the caller, counted: which of the frame's pieces an `execute`, a
+/// `Signal`, a fence `Wait`, a ready run or a paid completion gave is the
+/// question a frame's command-buffer count is answered by ([`Cuts`]).
+fn pump(s: &mut State, at: Cut) -> u32 {
     if super::metal().is_none() {
-        return;
+        return 0;
     }
+    note(at as usize);
+    // Every caller is marked, not only `execute()`: a `Signal`, a fence `Wait`
+    // and the submit worker's own pump take the queue's state too, and a stall
+    // in one of those has to name where it waits (stall_watch).
+    let _at = stall_watch::enter(Site::Pump);
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
     let submit_chunk = |items: Vec<(Arc<Segment>, bool)>| {
@@ -567,7 +745,7 @@ fn pump(s: &mut State) {
         let mut o = Owed::default();
         let mut any_commands = false;
         let mut pending_barrier = false;
-        // Hold `BUILDING.read()` across `move_epoch` / address resolution AND
+        // Hold `BUILDING.read()` across the epoch check / address resolution AND
         // `enqueue_submit` so any concurrent `unwrap_deferred` (which takes
         // `BUILDING.write()` before sampling `pending_token()`) is guaranteed to
         // capture a token >= this batch's `seq`.
@@ -594,14 +772,19 @@ fn pump(s: &mut State) {
                     batch_words.extend_from_slice(prelude.sealed());
                 }
                 // The title addresses it names, where they are mapped now;
-                // skip re-resolution when no active mapping changed since recording
-                // (segment.pins already holds every wrap resolved at recording time).
-                let resolved = if segment.move_epoch != 0
-                    && !segment.pins.had_miss
-                    && segment.move_epoch == super::memory::move_epoch()
-                {
+                // skip re-resolution when none of this segment's pinned wraps
+                // was unmapped since recording (and no clipped root view saw an
+                // adjacent wrap arrive): `segment.pins` already holds every wrap
+                // resolved at recording time.
+                let resolved = if super::memory::segment_valid(
+                    &segment.pins,
+                    segment.unmap_epoch,
+                    segment.grow_epoch,
+                ) {
+                    KEPT_SEGS.fetch_add(1, Ordering::Relaxed);
                     None
                 } else {
+                    RESOLVED_SEGS.fetch_add(1, Ordering::Relaxed);
                     let (res, resolved_pins) = super::memory::collecting(|| {
                         segment.stream.resolved(|va, len, root_view| {
                             if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) }
@@ -625,7 +808,7 @@ fn pump(s: &mut State) {
             let pid = record_pending(o.writes.clone(), Vec::new());
             o.pending_ids.push(pid);
         }
-        enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: o });
+        enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: Box::new(o) });
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
     // smaller so the GPU wakes up in < 0.7 ms while `mix metal submit`
@@ -696,7 +879,10 @@ fn pump(s: &mut State) {
     // Bottom-of-pipe writes come only from finished serials: test again
     // after paying them.
     let mut finished = |_: &[crate::hold::ValueWait], _: &[&Arc<Segment>]| false;
-    held.pump(&mut World {
+    // What the pump did, for the frame's command-buffer census (`Cut`): the
+    // pieces it gave and what it left held, which is what a frame's `cbs` is
+    // made of.
+    let done = held.pump(&mut World {
         read: &read,
         fence: &fence,
         run: &mut run,
@@ -711,6 +897,28 @@ fn pump(s: &mut State) {
             run: &mut run_joined,
         }),
     });
+    for (cut, count) in [
+        (Cut::Pieces, done.pieces),
+        (Cut::Segments, done.segments),
+        (Cut::Splits, done.splits),
+        (Cut::Crossed, done.crossed),
+        (Cut::Met, done.met_by_piece),
+        (Cut::Unknown, done.unknown),
+        (Cut::BlockedMemory, done.blocked_memory),
+        (Cut::BlockedFence, done.blocked_fence),
+    ] {
+        if count > 0 {
+            CUT[cut as usize].fetch_add(u64::from(count), Ordering::Relaxed);
+        }
+    }
+    // From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola Shuliak):
+    // work that stays held makes the completion thread test it often; what it
+    // gave is `report_cuts`' `held_poll`.
+    let holding = !held.is_empty();
+    if holding != HOLDING.swap(holding, Ordering::Relaxed) && holding {
+        OWING.notify_one();
+    }
+    done.pieces
 }
 
 /// Adds `o` to what `serial` owes (after what it owes already).
@@ -768,7 +976,7 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     }
     {
         let _at = stall_watch::enter(Site::Pump);
-        pump(&mut s);
+        pump(&mut s, Cut::Execute);
     }
     let t4 = std::time::Instant::now();
     COMPLETE_NS.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
@@ -783,9 +991,13 @@ static SYNC_HEAPS_NS: AtomicU64 = AtomicU64::new(0);
 static PUMP_NS: AtomicU64 = AtomicU64::new(0);
 static ENCODE_NS: AtomicU64 = AtomicU64::new(0);
 static REAP_NS: AtomicU64 = AtomicU64::new(0);
-/// CPU time in the submit worker's [`SubmitJob::Refresh`] detile
-/// (`MIX_METAL_ASYNC_UPLOAD=1`).
+/// CPU time in the frame's detile
+/// (`MIX_METAL_ASYNC_UPLOAD=1`, `MIX_DETILE_EARLY=1`), wherever it ran.
 static UPLOAD_JOB_NS: AtomicU64 = AtomicU64::new(0);
+/// CPU time the submit worker's [`SubmitJob::Refresh`] job spent on the frame's
+/// detile: all of it when it makes the copies itself, the wait for the detile
+/// thread when that thread made them. The frame line's `detile_wait_ms`.
+static DETILE_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Command buffers committed to Metal's one queue, and the segments they
 /// encoded, since the last frame summary: the frame line's buffers a frame and
@@ -805,11 +1017,155 @@ pub(super) fn buffer_counts(clear: bool) -> (u64, u64) {
     (count(&BUFFERS), count(&BUFFER_SEGMENTS))
 }
 
+/// What cut a frame's work into pieces, and so into command buffers: the pump
+/// that gave them, why it left a head behind, and what the submit worker did
+/// with what was queued behind them.
+///
+/// A piece becomes one `SubmitJob::Batch` and one command buffer (the worker's
+/// merge aside), so these are the reasons a frame has `cbs` buffers, counted
+/// rather than inferred from the second-order counts the bridge already keeps
+/// (`segs_per_buffer` says a buffer holds 4 segments; not why).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Cut {
+    /// `execute()` gave a piece: an `ExecuteCommandLists` ended with work it
+    /// could run.
+    Execute,
+    /// A title `Signal` pumped: work held behind it became runnable, or the
+    /// signal itself was the only thing to do.
+    Signal,
+    /// A queue fence `Wait` pumped.
+    Wait,
+    /// `run_ready()` pumped (a present, a fence read).
+    Ready,
+    /// A paid completion pumped: a serial the GPU finished let held work run.
+    Pay,
+    /// The completion thread's idle re-check: a title store may have met a
+    /// held head's wait.
+    Store,
+    /// Pieces given to the worker, and the segments in them.
+    Pieces,
+    Segments,
+    /// Pieces the pump gave early because the next head could not join them.
+    Splits,
+    /// Segments that joined a piece of another queue's.
+    Crossed,
+    /// Waits a piece's own bottom-of-pipe writes met (so the head joined it
+    /// behind a barrier instead of waiting for the GPU).
+    Met,
+    /// Waits whose comparison is not known, taken as holding.
+    Unknown,
+    /// Heads left for a later pump because a wait they read does not hold in
+    /// memory yet (the GPU writes it): a CPU round trip through the GPU.
+    BlockedMemory,
+    /// Heads left because a fence `Wait` is not there yet.
+    BlockedFence,
+    /// Fence `Signal`s queued to the worker.
+    Signals,
+    /// Batches the worker merged into the buffer it was about to commit
+    /// (`MIX_METAL_EARLY_COMMIT` and the 56k-word cap aside).
+    Merges,
+    /// `MIX_METAL_COALESCE_US`: batches the worker waited for and merged.
+    Coalesced,
+}
+
+/// The most [`Cut`], for the counters below.
+const CUTS: usize = Cut::Coalesced as usize + 1;
+
+/// [`Cut`] counters since the last frame summary, cleared when read.
+static CUT: [AtomicU64; CUTS] = [const { AtomicU64::new(0) }; CUTS];
+
+/// Counts one [`Cut`].
+fn note(cut: usize) {
+    CUT[cut].fetch_add(1, Ordering::Relaxed);
+}
+
+/// [`Cut`] counts since the last call, cleared when `clear`.
+fn cut_counts(clear: bool) -> [u64; CUTS] {
+    std::array::from_fn(|i| {
+        if clear {
+            CUT[i].swap(0, Ordering::Relaxed)
+        } else {
+            CUT[i].load(Ordering::Relaxed)
+        }
+    })
+}
+
+/// Prints the window's [`Cut`] counts per frame, `frames` of them: what a
+/// frame's command buffers are made of. Nothing unless a piece was given.
+pub(super) fn report_cuts(frame: u64, frames: f64) {
+    let c = cut_counts(true);
+    // Drained whatever else is printed, so a window with no pieces does not
+    // carry its counts into the next one.
+    let (searches, examined) = pending_writes::take_counted();
+    let reads = READS.swap(0, Ordering::Relaxed);
+    // Wrap changes and what they forced: a segment re-resolves its title
+    // addresses only when one of its own wraps went (or a wrap arrived where a
+    // root view of it stopped), so `kept` against `segs` is the share the
+    // per-wrap epochs spare, and `moves` is how often the old whole-epoch
+    // compare would have re-resolved every one of them.
+    let (unmaps, grows) = super::memory::take_epoch_notes();
+    let resolved_segs = RESOLVED_SEGS.swap(0, Ordering::Relaxed);
+    let kept_segs = KEPT_SEGS.swap(0, Ordering::Relaxed);
+    // From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola
+    // Shuliak): pieces the completion thread's held-work poll gave. It ran
+    // every 50 ms before this, so a held head waited a tick; now 1 ms while
+    // work is held, and what that gave is here (`store=` is how often it ran).
+    let held_poll = POLL_RUNS.swap(0, Ordering::Relaxed) as f64 / frames;
+    let at = |cut: Cut| c[cut as usize] as f64 / frames;
+    if c[Cut::Pieces as usize] == 0 {
+        return;
+    }
+    tracing::info!(
+        frame,
+        give = format_args!(
+            "exec={:.1} sig={:.1} wait={:.1} ready={:.1} pay={:.1} store={:.1}",
+            at(Cut::Execute),
+            at(Cut::Signal),
+            at(Cut::Wait),
+            at(Cut::Ready),
+            at(Cut::Pay),
+            at(Cut::Store)
+        ),
+        pieces = format_args!("{:.1}", at(Cut::Pieces)),
+        segs = format_args!("{:.1}", at(Cut::Segments)),
+        splits = format_args!("{:.1}", at(Cut::Splits)),
+        crossed = format_args!("{:.1}", at(Cut::Crossed)),
+        met = format_args!("{:.1}", at(Cut::Met)),
+        unknown = format_args!("{:.1}", at(Cut::Unknown)),
+        blocked_memory = format_args!("{:.1}", at(Cut::BlockedMemory)),
+        blocked_fence = format_args!("{:.1}", at(Cut::BlockedFence)),
+        signals = format_args!("{:.1}", at(Cut::Signals)),
+        merges = format_args!("{:.1}", at(Cut::Merges)),
+        coalesced = format_args!("{:.1}", at(Cut::Coalesced)),
+        held_poll = format_args!("{held_poll:.1}"),
+        // What deciding a held head's waits cost: one search of the writes the
+        // GPU has not paid for each wait, and how many writes that search
+        // looked at (before the page index, every pending write, every time).
+        wait_search = format_args!(
+            "{:.1} looks/{:.1} writes looked at",
+            searches as f64 / frames,
+            examined as f64 / frames
+        ),
+        wait_reads = format_args!("{:.1}", reads as f64 / frames),
+        // Wrap removals and adjacent wraps a frame, and the segments they made
+        // the pump resolve again: `resolved` + `kept` is the frame's `segs`.
+        moves = format_args!(
+            "unmap={:.1} grow={:.1} ({})",
+            unmaps as f64 / frames,
+            grows as f64 / frames,
+            super::memory::epochs_mode()
+        ),
+        resolved = format_args!("{:.1}", resolved_segs as f64 / frames),
+        kept = format_args!("{:.1}", kept_segs as f64 / frames),
+        "metal cb cuts a frame: what gave each piece, and what it left held"
+    );
+}
+
 /// Upload, completion, heap sync, queue pump, encode and reap CPU time
 /// accumulated since the last summary. `UPLOAD_NS` is the render thread's
-/// `upload_viewed()`; under `MIX_METAL_ASYNC_UPLOAD=1` the detile's time
-/// is [`UPLOAD_JOB_NS`] on the submit worker instead, so the two add up to
-/// what `upload_ms` used to be.
+/// `upload_viewed()`; under `MIX_METAL_ASYNC_UPLOAD=1` and
+/// `MIX_DETILE_EARLY=1` the detile's time is [`UPLOAD_JOB_NS`] off that
+/// thread instead, so the two add up to what `upload_ms` used to be.
 pub(super) fn phase_ns(clear: bool) -> [u64; 6] {
     [&UPLOAD_NS, &COMPLETE_NS, &SYNC_HEAPS_NS, &PUMP_NS, &ENCODE_NS, &REAP_NS].map(|counter| {
         if clear {
@@ -821,12 +1177,23 @@ pub(super) fn phase_ns(clear: bool) -> [u64; 6] {
 }
 
 /// CPU time the submit worker spent detiling a frame's viewed textures
-/// (`MIX_METAL_ASYNC_UPLOAD=1`), cleared when `clear`.
+/// (`MIX_METAL_ASYNC_UPLOAD=1`, `MIX_DETILE_EARLY=1`), cleared when
+/// `clear`.
 pub(super) fn upload_job_ns(clear: bool) -> u64 {
     if clear {
         UPLOAD_JOB_NS.swap(0, Ordering::Relaxed)
     } else {
         UPLOAD_JOB_NS.load(Ordering::Relaxed)
+    }
+}
+
+/// CPU time the submit worker spent on a frame's detile: making it, or waiting
+/// for the detile thread that made it, cleared when `clear`.
+pub(super) fn detile_wait_ns(clear: bool) -> u64 {
+    if clear {
+        DETILE_WAIT_NS.swap(0, Ordering::Relaxed)
+    } else {
+        DETILE_WAIT_NS.load(Ordering::Relaxed)
     }
 }
 
@@ -839,7 +1206,8 @@ pub(super) fn upload_job_ns(clear: bool) -> u64 {
 /// the frame's uploads are on the submit queue before submitting its batch.
 /// `MIX_METAL_ASYNC_UPLOAD=1` takes it on the submit worker instead, for
 /// the frame's full refresh ([`crate::metal_async_upload`]): a job here, the
-/// detile and its commit there.
+/// detile and its commit there. `MIX_DETILE_EARLY=1` takes it on the
+/// detile thread: the job here, the detile there, its commit on the worker.
 static UPLOAD_LOCK: Mutex<()> = Mutex::new(());
 
 fn upload_viewed() {
@@ -868,26 +1236,37 @@ fn upload_viewed() {
         || super::texture::viewedmips::has_work()
         || super::larp_textures::pending();
     use crate::metal_async_upload::{self, Route};
-    let full_on_worker = match metal_async_upload::route(full, pending, metal_async_upload::on()) {
-        Route::Nothing => return,
-        Route::Worker => true,
-        Route::Inline => false,
-    };
+    let route = metal_async_upload::route(full, pending, metal_async_upload::mode());
+    if route == Route::Nothing {
+        return;
+    }
     if super::metal().is_none() {
         return;
     }
-    if full_on_worker {
-        // Detiled and committed on the submit worker, in the queue's own
-        // order: nothing enqueued after this job can reach the GPU first
+    if let Route::Worker | Route::Early = route {
+        // Detiled and committed in the queue's own order: the copies are
+        // committed by the submit worker before the frame's batches, so
+        // nothing enqueued after this job can reach the GPU first
         // (`crate::metal_async_upload`).
         //
         // `BUILDING.read()` across the enqueue, as `pump` holds it across its
         // own (`submit_chunk`): a deferred unmap takes `BUILDING.write()`
         // before it samples `pending_token()`, so it captures a token at or
         // after this job's, and cannot free the title's pages while the
-        // worker's copy is still to read them.
+        // detile's copy is still to read them. The detile below therefore
+        // starts only after that token exists.
         let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
-        enqueue_submit(SubmitJob::Refresh { seq: 0, frame });
+        // A frame the detile thread could not be handed stays the worker's, so
+        // that the job ahead of the frame's batches is run, not waited on.
+        let early = route == Route::Early && detile_thread();
+        enqueue_submit(SubmitJob::Refresh { seq: 0, frame, early });
+        if early {
+            // `MIX_DETILE_EARLY=1`: the detile starts here, on a thread of
+            // its own, so it runs while the worker is still committing what it
+            // has and the worker's `Refresh` job only commits copies that are
+            // already made.
+            post_detile(frame);
+        }
         return;
     }
     let started = std::time::Instant::now();
@@ -896,7 +1275,123 @@ fn upload_viewed() {
     if uploads.is_empty() {
         return;
     }
-    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: uploads, staging });
+    enqueue_submit(SubmitJob::Uploads { seq: 0, stream: Box::new(uploads), staging });
+}
+
+/// A frame's detile made on a thread of its own (`MIX_DETILE_EARLY=1`):
+/// the frames whose detile is to be made, in the order their `Refresh` jobs
+/// were enqueued, and the copies each made, in the same order.
+struct Detiles {
+    wanted: VecDeque<u64>,
+    made: VecDeque<(u64, super::Stream, Vec<super::texture::Staging>)>,
+}
+static DETILES: Mutex<Detiles> = Mutex::new(Detiles { wanted: VecDeque::new(), made: VecDeque::new() });
+/// Wakes the detile thread when a frame is wanted and the submit worker when
+/// one is made. One condition variable for both, notified with `notify_all`
+/// so that neither can be the one whose wake-up is lost.
+static DETILES_CV: Condvar = Condvar::new();
+/// Detiles the detile thread panicked out of, so the panic is said once and
+/// counted rather than logged on every frame.
+static DETILE_PANICS: AtomicU64 = AtomicU64::new(0);
+
+/// Starts the detile thread, once, and says whether it runs. A thread that
+/// could not be started is not an error to hide: every frame it was handed
+/// would be a frame the submit worker waited for for ever, so the caller keeps
+/// the copies on the worker instead ([`Mode::Worker`]'s path).
+///
+/// [`Mode::Worker`]: crate::metal_async_upload::Mode::Worker
+fn detile_thread() -> bool {
+    static RUNNING: OnceLock<bool> = OnceLock::new();
+    *RUNNING.get_or_init(|| {
+        let spawned = std::thread::Builder::new().name("mix metal detile".into()).spawn(|| {
+            mix_core::thread_qos::mark(mix_core::thread_qos::Role::Frame);
+            loop {
+                let frame = {
+                    let mut d = DETILES.lock().unwrap_or_else(|e| e.into_inner());
+                    while d.wanted.is_empty() {
+                        d = DETILES_CV.wait(d).unwrap_or_else(|e| e.into_inner());
+                    }
+                    d.wanted.pop_front().unwrap()
+                };
+                let started = std::time::Instant::now();
+                let guard = {
+                    let _lock = stall_watch::enter(Site::UploadLock);
+                    UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+                };
+                let made = {
+                    let _detile = stall_watch::enter(Site::Detile);
+                    // A detile that panics must not take the frame's copies with
+                    // it: the submit worker is waiting on this queue and would
+                    // wait for ever. It gets an empty result, so the frame keeps
+                    // the pictures it had, once, with the panic said out loud.
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        collect_uploads(frame, true)
+                    }))
+                    .unwrap_or_else(|_| {
+                        if DETILE_PANICS.fetch_add(1, Ordering::Relaxed) == 0 {
+                            tracing::error!(
+                                frame,
+                                "metal detile: the detile thread panicked; the frame's copies are skipped"
+                            );
+                        }
+                        (super::Stream::default(), Vec::new())
+                    })
+                };
+                drop(guard);
+                // The detile's own CPU time, wherever it ran: this plus the
+                // render thread's `UPLOAD_NS` is what `upload_ms` used to be.
+                UPLOAD_JOB_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                let mut d = DETILES.lock().unwrap_or_else(|e| e.into_inner());
+                let (stream, staging) = made;
+                d.made.push_back((frame, stream, staging));
+                DETILES_CV.notify_all();
+            }
+        });
+        match spawned {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::error!(
+                    ?e,
+                    "metal detile: the detile thread did not start; the frame's copies stay on the submit worker"
+                );
+                false
+            }
+        }
+    })
+}
+
+/// Hands frame `frame`'s detile to the detile thread. Called with the
+/// `Refresh` job already enqueued and only when [`detile_thread`] says it runs:
+/// the job's token is what keeps the title's pages until the copy has run, so
+/// the read must not start before it exists.
+fn post_detile(frame: u64) {
+    DETILES.lock().unwrap_or_else(|e| e.into_inner()).wanted.push_back(frame);
+    DETILES_CV.notify_all();
+}
+
+/// The copies the detile thread made for `frame`, waiting for them while it is
+/// still on them. `None` when it holds nothing for this frame, so that the
+/// caller makes them itself: the queue's order is what makes the copies safe,
+/// and it must not depend on the thread having taken the job.
+fn take_detile(frame: u64) -> Option<(super::Stream, Vec<super::texture::Staging>)> {
+    use crate::metal_async_upload::Front;
+    let _wait = stall_watch::enter(Site::DetileWait);
+    let mut d = DETILES.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        match crate::metal_async_upload::front(d.made.front().map(|&(f, _, _)| f), frame) {
+            Front::Nothing => d = DETILES_CV.wait(d).unwrap_or_else(|e| e.into_inner()),
+            Front::Its => {
+                let (_, stream, staging) = d.made.pop_front().unwrap();
+                return Some((stream, staging));
+            }
+            Front::Later => return None,
+            // Its job will never come back for it, so its copies would never be
+            // committed: they go with the stream.
+            Front::Older => {
+                d.made.pop_front();
+            }
+        }
+    }
 }
 
 /// The uploads frame `frame`'s viewed textures need, detiled into a stream of
@@ -914,8 +1409,12 @@ fn collect_uploads(frame: u64, full: bool) -> (super::Stream, Vec<super::texture
     };
     staging.extend(super::texture::viewedmips::uploads(frame, &mut uploads));
     staging.extend(super::texture::refresh_materials(&mut uploads));
-    // mac: textures of larp's handles whose change completed (MIX_LARP_MIPS).
-    staging.extend(super::larp_textures::drain(&mut uploads));
+    // mac: textures of larp's handles whose change completed (MIX_LARP_MIPS),
+    // timed apart on the frame line's `upload_parts_ms` because its fill is not
+    // a detile of the frame's textures and does not scale with them.
+    let larp = std::time::Instant::now();
+    staging.extend(super::larp_textures::drain(&mut uploads, frame));
+    crate::upload_parts::add(crate::upload_parts::Part::Larp, larp.elapsed());
     if full {
         // `MIX_METAL_TEXTURE_VERIFY=<n>` (nothing without it): after the
         // frame's own check, so that what it finds differing is what that
@@ -932,10 +1431,11 @@ pub(crate) fn signal(queue: This, fence: This, value: u64) {
     complete();
     crate::fence::note_submitted(fence, value);
     let mut s = state();
+    note(Cut::Signals as usize);
     if s.held.holds_work(queue as usize) {
         crate::fence::keep(fence);
         s.held.push(queue as usize, Item::Signal(fence as usize, value));
-        pump(&mut s);
+        pump(&mut s, Cut::Signal);
     } else {
         let pending_id = record_pending(Vec::new(), vec![(fence as usize, value)]);
         enqueue_submit(SubmitJob::Signal { fence: fence as usize, value, pending_id });
@@ -950,14 +1450,47 @@ pub(crate) fn wait(queue: This, fence: This, value: u64) {
     complete();
     let mut s = state();
     s.held.push(queue as usize, Item::FenceWait(fence as usize, value));
-    pump(&mut s);
+    pump(&mut s, Cut::Wait);
 }
 
-/// Runs what may run now (PresentX, a fence read).
+/// Runs what may run now (PresentX, a fence's CPU Signal).
 pub(crate) fn run_ready() {
     complete();
     let mut s = state();
-    pump(&mut s);
+    pump(&mut s, Cut::Ready);
+}
+
+// From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola Shuliak):
+// [`run_ready`]'s pump unless another thread is at it (a title polling a
+// fence's value).
+pub(crate) fn run_ready_if_free() {
+    if let Some(mut s) = try_state() {
+        pump(&mut s, Cut::Ready);
+    }
+}
+
+// From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola Shuliak).
+/// Tests: `segment` held on `queue` behind its waits, then a pump.
+#[cfg(test)]
+pub(crate) fn hold(queue: This, segment: Arc<Segment>) {
+    workers();
+    let mut s = state();
+    let waits = segment.waits.clone();
+    s.held.push(queue as usize, Item::Segment(segment, waits));
+    pump(&mut s, Cut::Execute);
+}
+
+/// Tests: whether `queue` holds work.
+#[cfg(test)]
+pub(crate) fn holds(queue: This) -> bool {
+    state().held.holds_work(queue as usize)
+}
+
+/// Whether any queue holds work, which is what `crate::queue::pump_held` asks
+/// before it pumps this queue instead of the D3D12 list (`MIX_GPU` names a
+/// backend; a process can have this one's bridge loaded without the switch).
+pub(crate) fn any_held() -> bool {
+    !state().held.is_empty()
 }
 
 /// Parallel command-buffer encode worker count (`MIX_METAL_ENCODE_WORKERS`,
@@ -988,7 +1521,9 @@ enum EncodeJob {
     Uploads {
         cb_handle: u64,
         serial: u64,
-        stream: super::Stream,
+        /// Boxed, as [`SubmitJob::Uploads`] has it: a `Stream` is 688 bytes,
+        /// which would otherwise be the size of every job in the pool.
+        stream: Box<super::Stream>,
     },
 }
 
@@ -1068,6 +1603,10 @@ fn workers() {
         }
         let _ = std::thread::Builder::new().name("mix metal submit".into()).spawn(move || {
             mix_core::thread_qos::mark(mix_core::thread_qos::Role::Frame);
+            SUBMIT_THREAD.store(stall_watch::thread(), Ordering::Relaxed);
+            // The one thread that is not the title's: its sites are the
+            // encode, the commit and the detile (`stall_watch::report`).
+            stall_watch::note_worker();
             let Some(m) = super::metal() else { return };
             let parallel = n_enc > 1;
             let max_merged_words: usize = if parallel { 6_000 } else { 56_000 };
@@ -1124,30 +1663,72 @@ fn workers() {
                         let mut full = early.is_some_and(|early| {
                             early.full(owed.segments.len(), crate::metal_early::estimate_us(words.len(), 0))
                         });
-                        while !full
-                            && matches!(
-                            q.front(),
-                            Some(SubmitJob::Batch { words: next, .. })
-                                if !next.is_empty() && words.len() + next.len() <= max_merged_words
-                        ) {
-                            let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
-                                q.pop_front()
-                            else {
-                                unreachable!()
-                            };
-                            *seq = (*seq).max(next_seq);
-                            words.push(super::Stream::BARRIER_WORD);
-                            words.extend_from_slice(&next_words);
-                            keep_bytes.extend(next_keep);
-                            owed.writes.extend(next_owed.writes);
-                            owed.signals.extend(next_owed.signals);
-                            owed.pending_ids.extend(next_owed.pending_ids);
-                            owed.segments.extend(next_owed.segments);
-                            owed.pins.extend_from(next_owed.pins);
-                            owed.staging.extend(next_owed.staging);
-                            full = early.is_some_and(|early| {
-                                early.full(owed.segments.len(), crate::metal_early::estimate_us(words.len(), 0))
-                            });
+                        // A queued `Batch` is merged into this one, up to the
+                        // word cap and the early cut, with a barrier word
+                        // between the two pieces' segments.
+                        //
+                        // `MIX_METAL_COALESCE_US=<us>`: with nothing queued
+                        // behind this buffer, wait up to that long for the
+                        // frame's next piece instead of committing this one
+                        // alone. Two pieces with no `Signal`, `Present`,
+                        // `Refresh`, `Uploads` or `Sync` between them are one
+                        // order on one queue, so one buffer of them gives the
+                        // same GPU order as two; what changes is when the GPU
+                        // is handed the first of them.
+                        let window = coalesce_us().map(|us| Instant::now() + us);
+                        // Whether the last thing this loop did was wait for the
+                        // next piece: the batch it then merges is the one the
+                        // window bought (`Cut::Coalesced`).
+                        let mut waited = false;
+                        loop {
+                            if full {
+                                break;
+                            }
+                            if matches!(
+                                q.front(),
+                                Some(SubmitJob::Batch { words: next, .. })
+                                    if !next.is_empty() && words.len() + next.len() <= max_merged_words
+                            ) {
+                                let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
+                                    q.pop_front()
+                                else {
+                                    unreachable!()
+                                };
+                                *seq = (*seq).max(next_seq);
+                                words.push(super::Stream::BARRIER_WORD);
+                                words.extend_from_slice(&next_words);
+                                keep_bytes.extend(next_keep);
+                                owed.writes.extend(next_owed.writes);
+                                owed.signals.extend(next_owed.signals);
+                                owed.pending_ids.extend(next_owed.pending_ids);
+                                owed.segments.extend(next_owed.segments);
+                                owed.pins.extend_from(next_owed.pins);
+                                owed.staging.extend(next_owed.staging);
+                                note(Cut::Merges as usize);
+                                if waited {
+                                    note(Cut::Coalesced as usize);
+                                    waited = false;
+                                }
+                                full = early.is_some_and(|early| {
+                                    early.full(owed.segments.len(), crate::metal_early::estimate_us(words.len(), 0))
+                                });
+                                continue;
+                            }
+                            // A `Signal` or any other job in front keeps its
+                            // place: this buffer is committed first.
+                            let Some(deadline) = window else { break };
+                            if !q.is_empty() {
+                                break;
+                            }
+                            let now = Instant::now();
+                            if now >= deadline {
+                                break;
+                            }
+                            let (next, _) = SUBMIT_CV
+                                .wait_timeout(q, deadline - now)
+                                .unwrap_or_else(|e| e.into_inner());
+                            q = next;
+                            waited = true;
                         }
                     }
                     // Nothing is queued behind it, so it becomes a command
@@ -1168,9 +1749,9 @@ fn workers() {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 let last = c.last;
                                 let p = if c.take_immediate(m.completed(), ordered) {
-                                    Some(owed)
+                                    Some(*owed)
                                 } else {
-                                    owe(&mut c.owed, last, owed);
+                                    owe(&mut c.owed, last, *owed);
                                     OWING.notify_one();
                                     None
                                 };
@@ -1181,7 +1762,7 @@ fn workers() {
                                 pay(owed);
                                 finish_payment(ordered);
                                 let mut s = state();
-                                pump(&mut s);
+                                pump(&mut s, Cut::Pay);
                             }
                             continue;
                         }
@@ -1192,7 +1773,7 @@ fn workers() {
                                         barriers = ?segment.stream.barrier_words(), "metal submitted pre-skin trace segment");
                                 }
                             }
-                            let mut owed = owed;
+                            let mut owed = *owed;
                             {
                                 let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                                 c.last = c.last.max(serial);
@@ -1205,7 +1786,9 @@ fn workers() {
                             continue;
                         }
                         let enc_t0 = std::time::Instant::now();
+                        let _enc = stall_watch::enter(Site::Encode);
                         let res = m.submit_words(&words);
+                        drop(_enc);
                         let encoded_ns = enc_t0.elapsed().as_nanos() as u64;
                         ENCODE_NS.fetch_add(encoded_ns, Ordering::Relaxed);
                         // The rate `MIX_METAL_EARLY_COMMIT` estimates the
@@ -1237,6 +1820,7 @@ fn workers() {
                             BUFFER_SEGMENTS.fetch_add(owed.segments.len() as u64, Ordering::Relaxed);
                         }
                         let mut owed = owed;
+                        let _commit = stall_watch::enter(Site::Commit);
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             let s = match serial {
@@ -1247,11 +1831,12 @@ fn workers() {
                                 None => c.last,
                             };
                             owed.serial = s;
-                            owe(&mut c.owed, s, owed);
+                            owe(&mut c.owed, s, *owed);
                             OWING.notify_one();
                             s
                         };
                         record_committed_token(seq, s);
+                        drop(_commit);
                     }
                     SubmitJob::Uploads { seq, mut stream, staging } => {
                         if parallel && let Some((cb_handle, serial)) = m.begin_submit() {
@@ -1266,7 +1851,9 @@ fn workers() {
                             continue;
                         }
                         let enc_t0 = std::time::Instant::now();
+                        let _enc = stall_watch::enter(Site::Encode);
                         let res = m.submit(&mut stream);
+                        drop(_enc);
                         ENCODE_NS.fetch_add(enc_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         if res.is_ok() {
                             BUFFERS.fetch_add(1, Ordering::Relaxed);
@@ -1285,25 +1872,40 @@ fn workers() {
                         };
                         record_committed_token(seq, s);
                     }
-                    SubmitJob::Refresh { seq, frame } => {
+                    SubmitJob::Refresh { seq, frame, early } => {
                         // `MIX_METAL_ASYNC_UPLOAD=1`: the frame's detile,
                         // run and committed here so that nothing enqueued
                         // behind this job -- the frame's batches above all --
                         // can reach the GPU before the copies its draws read
-                        // (`crate::metal_async_upload`).
+                        // (`crate::metal_async_upload`). Under
+                        // `MIX_DETILE_EARLY=1` the detile thread made them
+                        // already, and what is left here is committing them.
                         let job_t0 = std::time::Instant::now();
-                        let (mut stream, staging) = {
-                            let _guard = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                            collect_uploads(frame, true)
+                        let made = if early { take_detile(frame) } else { None };
+                        let (mut stream, staging) = match made {
+                            Some(made) => made,
+                            None => {
+                                let _guard = UPLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                                let _detile = stall_watch::enter(Site::Detile);
+                                let made = collect_uploads(frame, true);
+                                UPLOAD_JOB_NS.fetch_add(job_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                made
+                            }
                         };
-                        UPLOAD_JOB_NS.fetch_add(job_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        // What the frame's detile cost this thread: all of it
+                        // when it made the copies, the wait for them when the
+                        // detile thread did.
+                        DETILE_WAIT_NS.fetch_add(job_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                         let enc_t0 = std::time::Instant::now();
+                        let _enc = stall_watch::enter(Site::Encode);
                         let res = if stream.is_empty() {
                             None
                         } else {
                             Some(m.submit(&mut stream))
                         };
+                        drop(_enc);
                         ENCODE_NS.fetch_add(enc_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        let _commit = stall_watch::enter(Site::Commit);
                         let s = {
                             let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                             match res {
@@ -1321,6 +1923,7 @@ fn workers() {
                             }
                         };
                         record_committed_token(seq, s);
+                        drop(_commit);
                     }
                     SubmitJob::Signal { fence, value, pending_id } => {
                         let ordered = order_completion();
@@ -1385,13 +1988,18 @@ fn workers() {
                 let next = {
                     let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                     while c.owed.is_empty() || c.paying {
-                        c = OWING.wait_timeout(c, Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+                        // From macbox-gdk 73e1d67 (GPL-3.0-or-later;
+                        // (c) 0xjohnny, Mykola Shuliak): held work is tested
+                        // every `HELD_POLL` (1 ms), not on the 50 ms idle
+                        // tick, so a wait a title store or a CPU Signal meets
+                        // does not leave the GPU idle until that tick.
+                        let poll = if HOLDING.load(Ordering::Relaxed) { *HELD_POLL } else { IDLE_POLL };
+                        c = OWING.wait_timeout(c, poll).unwrap_or_else(|e| e.into_inner()).0;
                         if c.owed.is_empty() && !c.paying {
                             drop(c);
-                            let mut s = state();
-                            if !s.held.is_empty() {
-                                // Held work whose waits a title store may meet.
-                                pump(&mut s);
+                            // Held work whose waits a title store may meet.
+                            if let Some(mut s) = try_state().filter(|s| !s.held.is_empty()) {
+                                POLL_RUNS.fetch_add(u64::from(pump(&mut s, Cut::Store)), Ordering::Relaxed);
                             }
                             c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                         }
@@ -1401,7 +2009,7 @@ fn workers() {
                 m.wait(next, Duration::from_millis(100));
                 if complete() {
                     let mut s = state();
-                    pump(&mut s);
+                    pump(&mut s, Cut::Pay);
                 }
             }
         });

@@ -16,6 +16,11 @@
 //! libraries recording into title lists. Planned:
 //! `present` (swap chain).
 
+// The frame summary is one `tracing::info!` with a field per count, and its
+// `stringify!` expansion is at the default macro recursion limit: one more
+// field (`buffer_by_design`) needs more than that on the Windows target.
+#![recursion_limit = "256"]
+
 // mac: `MIX_AB`, one switch flipped while the game runs; plain std,
 // so its tests run everywhere.
 mod ab;
@@ -31,6 +36,15 @@ mod ambient_estimate_set;
 mod ambient_set;
 #[cfg(windows)]
 mod alias;
+// mac: `MIX_ALIAS_BLAME`, which way one surface comes to show another
+// resource's picture; plain std, so its rules' tests run everywhere.
+#[cfg(any(windows, test))]
+mod alias_blame;
+// mac: D3D12's rule for reading another resource's texels, which is how
+// `alias_blame` tells a view's own storage from another resource's; plain std, so
+// its rule's tests run everywhere.
+#[cfg(any(windows, test))]
+mod alias_format;
 // mac: `MIX_ALPHA_LIGHT=0|<scale>`, off by default.
 #[cfg(windows)]
 mod alpha_light;
@@ -48,6 +62,14 @@ mod alias_plan;
 mod batch;
 #[cfg(windows)]
 mod bindless;
+// mac: the order larp's streamed-texture fill takes its locks in
+// (`larp_textures::drain`); plain std, so its rule's test runs anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod larp_fill;
+// mac: how much of a frame the drain may spend, and where its time went;
+// plain std, so its tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod larp_drain;
 // mac: larp's streamed-texture handles (`MIX_LARP_MIPS`).
 pub mod larp_mips;
 #[cfg(windows)]
@@ -88,6 +110,10 @@ mod draw;
 // everywhere.
 #[cfg(any(windows, test))]
 mod dropstat;
+// mac: `MIX_RECT_LIST_FIX`, the rectangle lists the title draws through a
+// `TRIANGLE` pipeline; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod rect_list;
 pub mod dxgi;
 // mac: `MIX_MASK_COUNT=1`, log only.
 mod mask_count;
@@ -96,6 +122,14 @@ mod mask_count;
 mod render_size;
 // mac: `MIX_EXPOSURE_REALTIME`; plain std, so its tests run everywhere.
 mod exposure_rate;
+// mac: `MIX_METAL_HISTOGRAM_SYNC`'s chain of exposure producers; plain
+// std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod exposure_chain;
+// mac: `MIX_METAL_WRITABLE_SUN_MASK`, the storage a packed colour target
+// needs for a shader write; plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod packed_color;
 // from Hydra 68ab1499: `MIX_GPU_RO_SKIP`; plain std, so its tests run
 // everywhere.
 mod gpu_ro;
@@ -107,6 +141,10 @@ pub mod fence;
 mod heap_worker;
 #[cfg(any(windows, test))]
 mod flights;
+// mac: `MIX_BARRIER_*`, the hazard localizer's switches; plain std, so its
+// tests run everywhere.
+#[cfg(any(windows, test))]
+mod barrier_all;
 // mac: `MIX_FLICKER_WATCH`; plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod flicker;
@@ -122,6 +160,18 @@ mod gpu_span;
 // (`MIX_GPU_PASS_STATS`); plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod pass_stats;
+// mac: `MIX_TINY_DISPATCH_OPT=1`, the frame's tiny compute idioms
+// recorded as fewer commands and barriers; plain std, so its tests run
+// everywhere.
+mod tiny_dispatch;
+// mac: `MIX_METAL_MERGE_CLEARS=1`, a segment's deferred render-target
+// clears going into one render pass instead of one each; plain std, so its
+// tests run everywhere.
+mod clear_merge;
+// mac: `MIX_METAL_DEAD_STORES=1`, the attachment stores nothing reads and
+// the loads of a plane a pass never writes left out; plain std, so its tests
+// run everywhere.
+mod dead_store;
 mod hold;
 #[cfg(windows)]
 mod host;
@@ -138,6 +188,12 @@ mod keep_stale;
 pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;
+/// mac: what the open render pass's encoder already holds, which barrier the
+/// indirect clamp's look-ahead may cross, and whether an indirect dispatch
+/// can read the title's own arguments (macbox-gdk `8dd23d1`); plain std, so
+/// its rules' tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod encode_state;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
@@ -146,10 +202,34 @@ pub(crate) mod metal;
 /// (`crate::metal`'s residency set); plain std, so its rules' tests run
 /// anywhere.
 pub(crate) mod metal_residency;
+/// mac: `MIX_METAL_SPLIT_LAZY_WRAPS`, the cut a refused lazily wrapped
+/// chunk gets; plain std, so its rules' tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod wrap_split;
+/// mac: how one heap sync's changed slots are cut for a parallel sync; plain
+/// std, so its rules' tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod descriptor_split;
 /// mac: how much dirty texture-upload work a frame takes
 /// (`MIX_METAL_UPLOAD_MB`); plain std, so its rules' tests run anywhere.
 #[cfg(any(windows, test))]
 pub(crate) mod metal_upload;
+/// mac: what the texture copy cache did in a window
+/// (`MIX_TEXCACHE_STATS`, off by default); plain std, so its tests run
+/// anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod texcache_stats;
+/// mac: which write the GPU has been handed and not paid already reaches the
+/// memory a held list's wait reads, by page (`crate::metal::queue`'s pump);
+/// plain std, so its rule's tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod pending_writes;
+/// mac: which wrap changed under a recorded command segment, so a segment
+/// re-resolves only the memory one of its own wraps moved
+/// (`crate::metal::memory`'s `UNMAP_EPOCH` and `GROW_EPOCH`); plain std, so its
+/// rules' tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod epoch_rings;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
@@ -166,6 +246,10 @@ mod physical_runs;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ranges;
+// mac: `MIX_RAY_PROBE=1`, the screen probes' ray activation's inputs and
+// what the port bound for them; plain std, so its rules' tests run everywhere.
+#[cfg(any(windows, test))]
+mod ray_probe;
 // Plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod ray_skip;
@@ -195,6 +279,16 @@ mod serial_clocks;
 // mac: the lists' slot steps, counted, and `MIX_SLOT_STEPS` (`notes/slot-steps.md`).
 #[cfg(any(windows, test))]
 mod slot_steps;
+// mac: a draw's buffer slot whose title address no wrap holds: bind the wrap,
+// wrap the page the title has memory under, or read nothing; plain std, so its
+// tests run everywhere.
+#[cfg(any(windows, test))]
+mod slot_miss;
+// mac: which wrap lookups found nothing, by the path that asked and by the
+// title page they hit (`MIX_METAL_WRAP_MISS_LOG=1`, show-ow2's 940,093);
+// plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod wrap_miss;
 // from notmytempo: the copies into host copies, counted, and
 // `MIX_NMT_COPIES` (`notes/prep-nmt-copies.md`); plain std, so its tests
 // run everywhere.
@@ -234,17 +328,50 @@ mod waitstats;
 // the first part of a frame while the rest is encoded
 // (`MIX_METAL_EARLY_COMMIT`); plain std, so its tests run everywhere.
 mod metal_early;
-// mac: detile a frame's dirty textures on the submit worker instead of on the
-// render thread (`MIX_METAL_ASYNC_UPLOAD`); plain std, so its tests run
-// everywhere.
+// mac: where a frame's dirty textures are detiled -- the submit worker or a
+// thread of its own instead of the render thread (`MIX_METAL_ASYNC_UPLOAD`,
+// `MIX_DETILE_EARLY`); plain std, so its tests run everywhere.
 mod metal_async_upload;
-// mac: ask again, at a bounded rate, for the slots whose copy brought nothing
-// for want of the title texture's memory (`MIX_METAL_STANDIN_FIX`); plain
-// std, so its tests run everywhere.
+// mac: what a frame's upload job (`w:detile`) spent its time on, by part:
+// the walk, taking the dirty pages, detiling them, larp's fill; plain std, so
+// its tests run everywhere.
+mod upload_parts;
+// mac: wait, per slot, for the title texture's memory a failed copy wanted, and
+// wake the slot the frame it arrives (`MIX_METAL_STANDIN_FIX`); plain std,
+// so its tests run everywhere.
 mod standin_retry;
+// mac: why a slot was left on a 1x1 stand-in, per slot and counted
+// (`slots_stood_in_why`, `stuck_why`); plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod standin_why;
 // mac: which programs' draws named a slot still standing in after the draw's
 // make (`MIX_STANDIN_BY_PROGRAM`); plain std, so its tests run everywhere.
 mod standin_by_program;
+// mac: a dispatch that writes through a slot holding the port's stand-in
+// writes into a dummy nothing reads (`MIX_UAV_STANDIN_FIX`, and the frame
+// line's `uav_standins`); plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod uav_standin;
+// mac: whether a character's strand hair was drawn, and whether the strand
+// buffers it draws from held its data (`MIX_HAIR_PROBE`); plain std, so its
+// tests run everywhere.
+mod hair_probe;
+// mac: the conservative rasterization the title's rasterizer state asks for and
+// Metal has not - the field, the line naming each pipeline that asks, and the
+// switch that draws those triangles as their edges too
+// (`MIX_CONSERVATIVE_EMULATE`); plain std, so its tests run everywhere.
+mod conservative;
+// mac: the lock words of the emulated 64-bit image atomics read back on the
+// Metal path, and the hair's visibility pass run in an encoder of its own
+// (`MIX_VISHAIR_PROBE`, `MIX_VISHAIR_FIX`); plain std, so its tests run
+// everywhere.
+mod vishair;
+// mac: what the stencil plane of a depth-stencil texture the screen probes' ray
+// activation reads holds, and the switch that binds that plane to a format-19
+// view (`MIX_STENCIL_PROBE`, `MIX_STENCIL_VIEW`); plain std, so its
+// rules' tests run everywhere.
+#[cfg(any(windows, test))]
+mod stencil_probe;
 // mac: the site each thread is in, so a stall names the phase or the lock it
 // happened in (`MIX_METAL_STALL_DIAGNOSTICS`); plain std, so its tests run
 // everywhere.
@@ -254,6 +381,20 @@ mod hot_pages;
 // Its rules are plain std, so their tests run everywhere.
 #[cfg(any(windows, test))]
 mod texback;
+// mac: the owner of a range of title memory, so a texture made for the owner
+// before it is not served to the one after (`MIX_TEX_EPOCH`); plain std, so
+// its rules' tests run everywhere.
+#[cfg(any(windows, test))]
+mod tex_epoch;
+// mac: a texture miss that brought nothing the same way last time, answered
+// without the write lock and without a second make (`resolve_neg`); plain std,
+// so its rules' tests run everywhere.
+#[cfg(any(windows, test))]
+mod tex_neg;
+// mac: which kinds of texture a sampled view is not served, so one run says
+// where a surface's pixels come from (`MIX_SAMPLED_OFF`); plain std, so its
+// rules' tests run everywhere.
+mod sampled_off;
 #[cfg(windows)]
 mod texture;
 // mac: stage 2's tile plan (`MIX_ALIAS_PHYSICAL`); plain std, so its

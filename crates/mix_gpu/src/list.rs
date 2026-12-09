@@ -1654,6 +1654,11 @@ extern "system" fn ignored_state(_: This) {}
 /// (`crate::depth_touch`); never more.
 #[inline(never)]
 extern "system" fn discard_resource(this: This, resource: This, region: *const u32) {
+    // mac (`MIX_VISHAIR_PROBE`): a discard is a write this port does not
+    // make - the texture keeps its bytes - so it is one of the vis-hair probe's
+    // doors into memory a live render target covers.
+    #[cfg(windows)]
+    crate::vishair::note_discard(resource);
     if crate::depth_touch::on() {
         crate::depth_touch::discard(this, resource, region);
     }

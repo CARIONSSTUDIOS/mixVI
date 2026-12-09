@@ -1,5 +1,5 @@
 #!/bin/bash
-# Profiles one or more windows of one MIXVI run: GPU time per pass and per
+# Profiles one or more windows of one mixVI run: GPU time per pass and per
 # shader from Instruments, and a CPU sample of the same seconds, in a report.
 #
 #   tools/macos/profile/profile.sh <window-start-s> <seconds> [options]
@@ -27,14 +27,14 @@
 # selected by file offset (taken when the window opens and closes), not by
 # timestamps, so nothing sits in the game's output path.
 #
-# Everything lands in ~/MIXVI-reports/profile-<id>/ with each window's report beside
-# it at ~/MIXVI-reports/profile-<id>-<window>.md. Traces are tens of MB and the log
+# Everything lands in ~/mixVI-reports/profile-<id>/ with each window's report beside
+# it at ~/mixVI-reports/profile-<id>-<window>.md. Traces are tens of MB and the log
 # holds game output: both stay outside the repository.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
-out_root="${MIXVI_REPORTS:-$HOME/MIXVI-reports}"
+out_root="${MIXVI_REPORTS:-$HOME/mixVI-reports}"
 lock="$HOME/Library/Caches/victory-macos/game.lock"
 sample_seconds=20
 exe="${VICTORY_GAME_EXE:-}"

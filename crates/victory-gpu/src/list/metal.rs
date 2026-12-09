@@ -435,6 +435,9 @@ pub(crate) struct Recording {
     pass_sref_dirty: bool,
     /// Bitmask of vertex buffer slots already emitted in the open render pass.
     pass_vb_valid: u32,
+    /// True when a barrier that breaks `K_PASS` indirect-clamp lookahead
+    /// (any non-texture-only barrier) was emitted inside the open render pass.
+    pass_saw_ind_barrier: bool,
     /// Epoch-validated per-segment wrap & root-view translation caches (cleared
     /// on segment close or `unmap_epoch` change so every hit is already pinned
     /// in `self.current.pins`; a `grow_epoch` change clears only the root-view
@@ -631,6 +634,16 @@ impl Recording {
         self.pass_blend_dirty = true;
         self.pass_sref_dirty = true;
         self.pass_vb_valid = 0;
+        self.pass_saw_ind_barrier = false;
+    }
+
+    /// Closes an open render pass before an indirect draw if a barrier that
+    /// blocks `K_PASS` indirect-clamp hoisting ran inside the pass, so the
+    /// reopened pass clamps the indirect arguments after the barrier.
+    fn prepare_render_indirect(&mut self) {
+        if self.pass_saw_ind_barrier {
+            self.end_pass();
+        }
     }
 
     #[track_caller]
@@ -1894,10 +1907,8 @@ impl Recording {
                     // (`VICTORY_METAL_TEXTURE_CACHE_MB`).
                     // So too where copies are culled: a copy no draw notes
                     // goes once over the cache's cap (`VICTORY_METAL_TEXTURE_CULL`).
-                    if (crate::metal_residency::texture_evict() || crate::metal::texture::cull_on())
-                        && let Some(t) = twin.tex_at(index)
-                    {
-                        crate::metal::texture::note_sampled(&t);
+                    if crate::metal_residency::texture_evict() || crate::metal::texture::cull_on() {
+                        twin.note_sampled_at(index);
                     }
                     // The shader may index past this slot at offsets it
                     // computes (a texture array, `tex[i]`): make the deferred
@@ -3524,13 +3535,28 @@ fn is_texture_only(res: This) -> bool {
 
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
-    let mut touched: Vec<This> = Vec::new();
+    let mut touched_stack: [This; 16] = [std::ptr::null_mut(); 16];
+    let mut touched_len: usize = 0;
+    let mut touched_heap: Vec<This> = Vec::new();
+    let mut push_touched = |res: This| {
+        if !touched_heap.is_empty() {
+            touched_heap.push(res);
+        } else if touched_len < touched_stack.len() {
+            touched_stack[touched_len] = res;
+            touched_len += 1;
+        } else {
+            touched_heap.reserve(32);
+            touched_heap.extend_from_slice(&touched_stack);
+            touched_heap.push(res);
+        }
+    };
     // Whether what the list names is textures only: such a barrier orders no
     // buffer, so it cannot be the one that made an indirect command's argument
     // buffer visible, and the clamp look-ahead may batch across it
     // (`crate::encode_state::BarrierSides`, macbox-gdk `8dd23d1`).
     let mut sides = crate::encode_state::BarrierSides::new(count, barriers.is_null());
-    let mut need_barrier = sides.is_global();
+    let mut global_barrier = count == 0 || barriers.is_null();
+    let mut need_barrier = global_barrier;
     if count > 0 && !barriers.is_null() {
         const BEGIN_ONLY: u32 = 1;
         const UAV: u32 = 0x8;
@@ -3570,8 +3596,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 }
                 if b.kind == 1 || b.first.is_null() {
                     sides.global();
+                    global_barrier = true;
                 } else {
-                    touched.push(b.first);
+                    push_touched(b.first);
                     sides.resource(is_texture_only(b.first));
                 }
                 continue;
@@ -3587,9 +3614,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             need_barrier = true;
             if b.first.is_null() {
                 sides.global();
+                global_barrier = true;
                 continue;
             }
-            touched.push(b.first);
+            push_touched(b.first);
             sides.resource(is_texture_only(b.first));
             let before_uav = before & UAV != 0;
             let after_uav = after & UAV != 0;
@@ -3620,8 +3648,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
     if !need_barrier && syncs.is_empty() {
         return 0;
     }
-    let global_barrier = sides.is_global();
     let texture_only = sides.texture_only();
+    let touched: &[This] = if !touched_heap.is_empty() {
+        &touched_heap
+    } else {
+        &touched_stack[..touched_len]
+    };
     with_state(this, |r| {
         if global_barrier {
             r.flush_pending_clears();
@@ -3645,7 +3677,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                             crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == th)
                         })
                 });
-            for &res in &touched {
+            for &res in touched {
                 r.flush_clears_for(res);
             }
             if hits_target {
@@ -3657,6 +3689,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 r.current.stream.barrier_no_indirect();
             } else {
                 r.current.stream.barrier();
+            }
+            // A barrier that names no buffer blocks the clamp hoist: the pass is
+            // closed before the next indirect draw (`prepare_render_indirect`).
+            if r.pass.is_some() && !texture_only {
+                r.pass_saw_ind_barrier = true;
             }
             if std::mem::take(&mut r.current.preskin_batch) {
                 // Keep the guest barrier, including render ordering, and end the
@@ -3724,7 +3761,25 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                     && rects[0].right >= size.0 as i32
                     && rects[0].bottom >= size.1 as i32);
             let first = a.slice;
-            if !full_clear && format::shader_writable(view_format) && t.usage & 2 != 0 {
+            let type_off = match view_format {
+                format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
+                | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
+                | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => 1,
+                format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
+                | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
+                | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
+                _ => 0,
+            };
+            // An integer clear a load action's colour cannot carry exactly
+            // (R32_UINT cleared to +inf, which D3D saturates to all
+            // ones) is written as integers instead.
+            let inexact = type_off != 0 && colour.iter().any(|c| c.is_nan() || c.abs() >= 16_777_216.0);
+            if (!full_clear || inexact) && format::shader_writable(view_format) && t.usage & 2 != 0 {
+                let rects: &[super::Rect] = if full_clear {
+                    &[super::Rect { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 }]
+                } else {
+                    rects
+                };
                 r.end_pass();
                 r.flush_clears_for_handle(t.handle);
                 let kind = if slice_count > 1 && t.kind != crate::metal::texture::kind::THREE {
@@ -3740,15 +3795,6 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                         crate::metal::texture::kind::TWO_ARRAY => 4,
                         crate::metal::texture::kind::THREE => 7,
                         _ => 1,
-                    };
-                    let type_off = match view_format {
-                        format::mtl::R8_UINT | format::mtl::R16_UINT | format::mtl::R32_UINT | format::mtl::RG8_UINT
-                        | format::mtl::RG16_UINT | format::mtl::RG32_UINT | format::mtl::RGBA8_UINT
-                        | format::mtl::RGBA16_UINT | format::mtl::RGBA32_UINT | format::mtl::RGB10A2_UINT => 1,
-                        format::mtl::R8_SINT | format::mtl::R16_SINT | format::mtl::R32_SINT | format::mtl::RG8_SINT
-                        | format::mtl::RG16_SINT | format::mtl::RG32_SINT | format::mtl::RGBA8_SINT
-                        | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
-                        _ => 0,
                     };
                     let vals = clear_words(view_format, type_off, colour);
                     let z_param = if kind == crate::metal::texture::kind::THREE {
@@ -4070,6 +4116,7 @@ impl Recording {
             self.alpha_light(p);
             return true;
         }
+        self.prepare_render_indirect();
         // Indirect RECTANGLE_LIST draws (indexed or non-indexed) with a vertex input layout:
         // expand 3-corner rects into 6-vertex triangles on the GPU before the pass.
         if (kind == 0 || kind == 1)

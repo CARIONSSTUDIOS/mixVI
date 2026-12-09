@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Writes one run's row into the results table, outside the repository.
 
-    python3 tools/macos/bench/report.py --log RUN/game.log --results ~/MIXVI-reports/results.tsv \\
+    python3 tools/macos/bench/report.py --log RUN/game.log --results ~/mixVI-reports/results.tsv \\
         --run-id ID --commit HASH --dirty 0 --switches HASH --arm control --batch B \\
         --seconds 600 --window 60:590 --exit 0 --samples RUN/samples.tsv --scene -
 

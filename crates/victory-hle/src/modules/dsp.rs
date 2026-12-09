@@ -19,7 +19,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use super::xasync::{E_INVALIDARG, E_OUTOFMEMORY, E_POINTER};
 use super::xgameruntime::{HRESULT, S_OK};
@@ -29,8 +29,41 @@ mod convolve;
 
 /// Whether mono convolutions are computed (`VICTORY_DSP_CONVOLVE=0`: not).
 fn convolve_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_CONVOLVE").is_none_or(|v| v != "0"))
+}
+
+/// Whether the CPU convolution reverb is enabled (`VICTORY_DSP_REVERB=0`:
+/// pass dry input through with the command's gain ramp instead of convolving).
+fn reverb_enabled_value(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn reverb_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = reverb_enabled_value(std::env::var("VICTORY_DSP_REVERB").ok().as_deref());
+        if !enabled {
+            tracing::info!("audio DSP: CPU convolution reverb disabled; passing dry input through");
+        }
+        enabled
+    })
+}
+
+/// Dry bypass for a convolution stream, preserving the DSP command's gain ramp.
+fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+    if input.is_empty() {
+        return;
+    }
+    let gain_step = (gains[1] - gains[0]) / (input.len() as f32);
+    for (i, (&in_s, out_s)) in input.iter().zip(output.iter_mut()).enumerate() {
+        *out_s = in_s * (gains[0] + gain_step * i as f32);
+    }
 }
 
 /// What the computed convolutions are scaled by: `VICTORY_DSP_GAIN`, else 2.
@@ -244,7 +277,11 @@ pub extern "system" fn XDspSubmitCommand(
         let (input, output) = unsafe {
             (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
         };
-        convolver.process(input, output, command.gains[0] * gain());
+        if reverb_enabled() {
+            convolver.process(input, output, command.gains[0] * gain());
+        } else {
+            dry_passthrough(input, output, command.gains);
+        }
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
@@ -281,6 +318,25 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverb_switch_defaults_on_and_accepts_off_values() {
+        assert!(reverb_enabled_value(None));
+        assert!(reverb_enabled_value(Some("1")));
+        assert!(reverb_enabled_value(Some("true")));
+        assert!(!reverb_enabled_value(Some("0")));
+        assert!(!reverb_enabled_value(Some("off")));
+        assert!(!reverb_enabled_value(Some(" false ")));
+    }
+
+    #[test]
+    fn dry_bypass_preserves_input_and_gain_ramp() {
+        let input = vec![1.0f32; 1024];
+        let mut output = vec![0.0f32; 1024];
+        dry_passthrough(&input, &mut output, [0.25, 0.75]);
+        assert!((output[0] - 0.25).abs() < 1e-6);
+        assert!((output[1023] - (0.25 + 0.5 * 1023.0 / 1024.0)).abs() < 1e-6);
+    }
 
     #[test]
     fn convolution_stream_as_the_title_drives_it() {

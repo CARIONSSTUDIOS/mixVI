@@ -150,7 +150,7 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
         // plain layout: swizzle mode (byte 8) 0 and flags byte 0xC without
         // 0x10, which would force a tiled mode (`tex_desc_to_d3d_desc`).
         let resource = texture.add(0x20).cast::<usize>().read_unaligned();
-        // mac: MIXVI copies GPU-written textures back into title memory
+        // mac: mixVI copies GPU-written textures back into title memory
         // (`VICTORY_TEXTURE_BACK`), so the CPU reads the title's memory as on
         // the console: no block of ours.
         if false {

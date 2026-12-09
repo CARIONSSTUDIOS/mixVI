@@ -284,7 +284,7 @@ fn retire(old: Arc<MetalTexture>, slots: Slots) {
         Slots::Keep => {
             crate::descriptor::metal::requeue_texture(&old);
         }
-        // Empty them, as MIXVI does for a texture it replaces, and make them
+        // Empty them, as mixVI does for a texture it replaces, and make them
         // again with the new one. Emptying them leaves a 1x1 stand-in over
         // zeros until the next `sync_forgotten`, and the frame recorded between
         // the two samples it: a changed character's face, hair or clothes drawn

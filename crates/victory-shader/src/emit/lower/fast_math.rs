@@ -197,6 +197,14 @@ impl Lower<'_> {
         // The operands keep their order (a NaN's payload is the host's choice).
         for constant_second in [true, false] {
             let (constant, other) = if constant_second { (b, a) } else { (a, b) };
+            // A maximum with +0 (minimum with -0): the other where it is a
+            // number past the zero's denormals, else the zero.
+            if self.known_bits(constant) == Some(if max { 0 } else { 0x8000_0000 }) {
+                let c = self.cur;
+                let edge = self.s.m.f32(if max { 0x0080_0000 } else { 0x8080_0000 });
+                let past = self.s.m.cmp(c, if max { pred::OGE } else { pred::OLE }, other, edge);
+                return Some(self.s.m.select(c, past, other, constant));
+            }
             let Some(k) = self.known_bits(constant).filter(|k| k & EXP != 0) else {
                 continue;
             };
@@ -231,4 +239,12 @@ impl Lower<'_> {
         }
         None
     }
+
+    /// Whether the host compares and adds `operands` with denormals read as
+    /// zeros where it may (Apple GPUs, [`super::Mac::fast_flush`]): none is a
+    /// constant, which its compiler would fold as IEEE numbers.
+    pub(super) fn daz(&self, operands: &[V]) -> bool {
+        self.x.mac.fast_flush && !operands.iter().any(|&v| self.s.m.maybe_constant(v))
+    }
+
 }

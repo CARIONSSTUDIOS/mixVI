@@ -55,6 +55,7 @@ pub(crate) enum Call {
     FlushArchives = 20,
     /// The window's GPU time per pipeline handle (`VICTORY_GPU_PASS_STATS`).
     PassStats = 21,
+    BeginSubmit = 22,
 }
 
 /// The allocations behind `count` handles (a slice in this process's memory)
@@ -253,8 +254,10 @@ pub(crate) struct PresentArgs {
     pub(crate) hud_enc_us: u64,
     pub(crate) hud_sync_us: u64,
     pub(crate) hud_up_us: u64,
+    pub(crate) hud_pump_us: u64,
     pub(crate) hud_reap_us: u64,
     pub(crate) hud_pres_us: u64,
+    pub(crate) hud_budget_mb: u64,
 }
 
 #[repr(C)]
@@ -375,6 +378,15 @@ pub(crate) struct SubmitArgs {
     pub(crate) ok: u64,
     pub(crate) serial: u64,
     pub(crate) bad: u64,
+    pub(crate) cb_handle: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct BeginSubmitArgs {
+    pub(crate) ok: u64,
+    pub(crate) handle: u64,
+    pub(crate) serial: u64,
 }
 
 #[repr(C)]

@@ -2334,7 +2334,11 @@ void main(uint3 id : SV_DispatchThreadID) {
             });
             assert_eq!(several.census(), one.census(), "passes {passes}");
         }
-        assert!(one.census().unordered.is_some_and(|u| !u.is_empty()), "unordered ranges are tested");
+        if crate::under_wine() {
+            assert!(one.census().unordered.is_some_and(|u| !u.is_empty()), "unordered ranges are tested");
+        } else {
+            assert!(one.census().ranges.iter().any(|((.., uav), _)| *uav), "unordered ranges are tested");
+        }
         drop(one);
         release();
     }

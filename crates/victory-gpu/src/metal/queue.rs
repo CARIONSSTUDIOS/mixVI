@@ -750,6 +750,7 @@ fn pump(s: &mut State, at: Cut) -> u32 {
         // `BUILDING.write()` before sampling `pending_token()`) is guaranteed to
         // capture a token >= this batch's `seq`.
         let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        let _wrap_cache = super::memory::WrapCacheGuard::enter();
         for (segment, need_barrier) in items {
             o.writes.extend_from_slice(&segment.after);
             let has_commands = !segment.stream.is_empty();
@@ -1492,18 +1493,121 @@ pub(crate) fn any_held() -> bool {
     !state().held.is_empty()
 }
 
-/// Starts, once, the dedicated Metal submit worker and completion worker.
+/// Parallel command-buffer encode worker count (`VICTORY_METAL_ENCODE_WORKERS`,
+/// default 1: inline on the submit thread with 56k-word batching; set 2..6 to
+/// opt into parallel encoding).
+fn encode_workers() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_METAL_ENCODE_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .min(6);
+        if n > 1 {
+            tracing::info!(workers = n, "metal: parallel command-buffer encode workers (VICTORY_METAL_ENCODE_WORKERS)");
+        }
+        n
+    })
+}
+
+enum EncodeJob {
+    Batch {
+        cb_handle: u64,
+        serial: u64,
+        words: Vec<u64>,
+        keep_bytes: Vec<Vec<u128>>,
+    },
+    Uploads {
+        cb_handle: u64,
+        serial: u64,
+        stream: super::Stream,
+    },
+}
+
+struct EncodePoolState {
+    queue: VecDeque<EncodeJob>,
+    in_flight: usize,
+}
+
+static ENCODE_POOL: Mutex<EncodePoolState> = Mutex::new(EncodePoolState { queue: VecDeque::new(), in_flight: 0 });
+static ENCODE_WORK_CV: Condvar = Condvar::new();
+static ENCODE_DONE_CV: Condvar = Condvar::new();
+const MAX_IN_FLIGHT_ENCODES: usize = 8;
+
+fn dispatch_encode(job: EncodeJob) {
+    let mut st = ENCODE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    while st.in_flight >= MAX_IN_FLIGHT_ENCODES {
+        st = ENCODE_DONE_CV.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
+    st.in_flight += 1;
+    st.queue.push_back(job);
+    ENCODE_WORK_CV.notify_one();
+}
+
+fn drain_encodes() {
+    let mut st = ENCODE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    while st.in_flight > 0 {
+        st = ENCODE_DONE_CV.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Starts, once, the dedicated Metal submit coordinator, parallel encode workers,
+/// and completion worker.
 fn workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         trace_stalls();
-        let _ = std::thread::Builder::new().name("victory metal submit".into()).spawn(|| {
+        let n_enc = if sync() { 1 } else { encode_workers() };
+        if n_enc > 1 {
+            for wid in 0..n_enc {
+                let _ = std::thread::Builder::new().name(format!("victory metal enc {wid}")).spawn(|| {
+                    victory_core::thread_qos::mark(victory_core::thread_qos::Role::Frame);
+                    let Some(m) = super::metal() else { return };
+                    loop {
+                        let job = {
+                            let mut st = ENCODE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                            while st.queue.is_empty() {
+                                st = ENCODE_WORK_CV.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                            st.queue.pop_front().unwrap()
+                        };
+                        let enc_t0 = std::time::Instant::now();
+                        match job {
+                            EncodeJob::Batch { cb_handle, serial, words, keep_bytes } => {
+                                if let Err(bad) = m.submit_words_enqueued(&words, cb_handle, serial)
+                                    && STREAM_ERRORS.fetch_add(1, Ordering::Relaxed) == 0
+                                {
+                                    tracing::error!(word = bad, "metal: a recorded stream did not decode");
+                                }
+                                drop(keep_bytes);
+                            }
+                            EncodeJob::Uploads { cb_handle, serial, mut stream } => {
+                                let words = stream.sealed();
+                                if let Err(bad) = m.submit_words_enqueued(words, cb_handle, serial)
+                                    && STREAM_ERRORS.fetch_add(1, Ordering::Relaxed) == 0
+                                {
+                                    tracing::error!(word = bad, "metal: an upload stream did not decode");
+                                }
+                            }
+                        }
+                        ENCODE_NS.fetch_add(enc_t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        let mut st = ENCODE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                        st.in_flight = st.in_flight.saturating_sub(1);
+                        ENCODE_DONE_CV.notify_all();
+                    }
+                });
+            }
+        }
+        let _ = std::thread::Builder::new().name("victory metal submit".into()).spawn(move || {
             victory_core::thread_qos::mark(victory_core::thread_qos::Role::Frame);
             SUBMIT_THREAD.store(stall_watch::thread(), Ordering::Relaxed);
             // The one thread that is not the title's: its sites are the
             // encode, the commit and the detile (`stall_watch::report`).
             stall_watch::note_worker();
             let Some(m) = super::metal() else { return };
+            let parallel = n_enc > 1;
+            let max_merged_words: usize = if parallel { 6_000 } else { 56_000 };
             let recheck = crate::switch::on("VICTORY_METAL_SUBMIT_RECHECK");
             let mut recovered = 0u32;
             loop {
@@ -1549,7 +1653,6 @@ fn workers() {
                     if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed } = job
                         && !words.is_empty()
                     {
-                        const MAX_MERGED_WORDS: usize = 56_000;
                         // `VICTORY_METAL_EARLY_COMMIT=1`: stop merging into a
                         // buffer that already holds its encoded segments or its
                         // encode time, or the small chunks `submit_batch` cut
@@ -1582,7 +1685,7 @@ fn workers() {
                             if matches!(
                                 q.front(),
                                 Some(SubmitJob::Batch { words: next, .. })
-                                    if !next.is_empty() && words.len() + next.len() <= MAX_MERGED_WORDS
+                                    if !next.is_empty() && words.len() + next.len() <= max_merged_words
                             ) {
                                 let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
                                     q.pop_front()
@@ -1661,6 +1764,25 @@ fn workers() {
                             }
                             continue;
                         }
+                        if parallel && let Some((cb_handle, serial)) = m.begin_submit() {
+                            for (index, segment) in owed.segments.iter().enumerate() {
+                                if segment.preskin_trace_id != 0 {
+                                    tracing::info!(seq, serial, index, segment = segment.preskin_trace_id,
+                                        barriers = ?segment.stream.barrier_words(), "metal submitted pre-skin trace segment");
+                                }
+                            }
+                            let mut owed = owed;
+                            {
+                                let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+                                c.last = c.last.max(serial);
+                                owed.serial = serial;
+                                owe(&mut c.owed, serial, owed);
+                                OWING.notify_one();
+                            }
+                            record_committed_token(seq, serial);
+                            dispatch_encode(EncodeJob::Batch { cb_handle, serial, words, keep_bytes });
+                            continue;
+                        }
                         let enc_t0 = std::time::Instant::now();
                         let _enc = stall_watch::enter(Site::Encode);
                         let res = m.submit_words(&words);
@@ -1715,6 +1837,17 @@ fn workers() {
                         drop(_commit);
                     }
                     SubmitJob::Uploads { seq, mut stream, staging } => {
+                        if parallel && let Some((cb_handle, serial)) = m.begin_submit() {
+                            {
+                                let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
+                                c.last = c.last.max(serial);
+                                owe(&mut c.owed, serial, Owed { staging, ..Default::default() });
+                                OWING.notify_one();
+                            }
+                            record_committed_token(seq, serial);
+                            dispatch_encode(EncodeJob::Uploads { cb_handle, serial, stream });
+                            continue;
+                        }
                         let enc_t0 = std::time::Instant::now();
                         let _enc = stall_watch::enter(Site::Encode);
                         let res = m.submit(&mut stream);
@@ -1818,6 +1951,9 @@ fn workers() {
                         }
                     }
                     SubmitJob::Present { frame, size, texture, overlay, mut timing } => {
+                        if parallel {
+                            drain_encodes();
+                        }
                         if let Some(timing) = &mut timing {
                             timing.start();
                         }
@@ -1832,6 +1968,9 @@ fn workers() {
                         PRESENT_CV.notify_all();
                     }
                     SubmitJob::Sync(pair) => {
+                        if parallel {
+                            drain_encodes();
+                        }
                         let (lock, cv) = &*pair;
                         let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
                         *done = true;

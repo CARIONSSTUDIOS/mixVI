@@ -1,8 +1,8 @@
-# MIXVI
+# mixVI
 
-MIXVI runs the Xbox Series build of Grand Theft Auto VI on Apple Silicon Macs. It is built on the [VIctory](https://github.com/Marvisak/VIctory) console runtime. The game's x86-64 executable runs under CrossOver Wine and Rosetta 2, and its graphics go straight to Metal through MIXVI's bridge, with MetalFX upscaling.
+mixVI runs the Xbox Series build of Grand Theft Auto VI on Apple Silicon Macs. It is built on the [VIctory](https://github.com/Marvisak/VIctory) console runtime. The game's x86-64 executable runs under CrossOver Wine and Rosetta 2, and its graphics go straight to Metal through mixVI's bridge, with MetalFX upscaling.
 
-This build replaces large parts of MIXVI's own streaming, memory and shader code with code ported from **larp**, a Windows fork of VIctory, in the GIMZZY build of 5 December 2026. larp fixes texture streaming, lighting and shadows on PC. MIXVI brings those fixes to the Mac's unified memory.
+This build replaces large parts of mixVI's own streaming, memory and shader code with code ported from **larp**, a Windows fork of VIctory, in the GIMZZY build of 5 December 2026. larp fixes texture streaming, lighting and shadows on PC. mixVI brings those fixes to the Mac's unified memory.
 
 **This repository contains no game files, code or assets.** Bring your own copy of the game.
 
@@ -25,7 +25,7 @@ Open problems:
 - **The game can hang with larp's stream pager.** One bank-route run stopped making progress at about +175 s, and the game's own watchdog ended it.
 - **The phone screen is not confirmed yet.** Neither test route reached the phone scene with this build.
 - **Frame rate is GPU-bound** at about 11 to 15 FPS on an M4.
-- **larp's hardware ray tracing is not ported.** MIXVI keeps its own BVH path.
+- **larp's hardware ray tracing is not ported.** mixVI keeps its own BVH path.
 - **larp's 13 lighting programs are off by default.** An earlier build with them lit dark rooms but lost hair and the phone screen. See [the notes](docs/reproduce-mixvi.md#larps-lights-and-shadows).
 
 ## What larp brings
@@ -41,7 +41,7 @@ Each piece below is on by default. The ones whose tables hold the game's code ar
 | Rain height range | The rain height map reads the height range its depth was drawn with, so the ground fog no longer jumps for a frame. |
 | DirectStorage store | Finished reads are kept on the internal SSD and served from there the next time. |
 
-MIXVI's own fixes to the texture system keep a handle's texture in place until a newer one replaces it, which is what brought hair back. They also let the game render into handle textures such as the phone's screen. [docs/reproduce-mixvi.md](docs/reproduce-mixvi.md) has every piece with its measurements.
+mixVI's own fixes to the texture system keep a handle's texture in place until a newer one replaces it, which is what brought hair back. They also let the game render into handle textures such as the phone's screen. [docs/reproduce-mixvi.md](docs/reproduce-mixvi.md) has every piece with its measurements.
 
 ## Requirements
 
@@ -61,11 +61,11 @@ MIXVI's own fixes to the texture system keep a handle's texture in place until a
    sh tools/macos/metal-bridge.sh target/metal tools/macos/gnullvm-cc.sh
    ```
 
-2. Write larp's tables. They hold the game's own code, so they are kept outside the repository, in `~/Library/Caches/MIXVI/larp/`:
+2. Write larp's tables. They hold the game's own code, so they are kept outside the repository, in `~/Library/Caches/mixVI/larp/`:
 
    ```sh
    larp_src="/path/to/gimzzy-larp-src"
-   tables="$HOME/Library/Caches/MIXVI/larp"
+   tables="$HOME/Library/Caches/mixVI/larp"
    mkdir -p "$tables"
    python3 -I tools/macos/larp-code-patches.py "$larp_src" "$tables/code-patches.txt"
    python3 -I tools/macos/larp-mips-table.py "$larp_src" "$tables/mips-table.rs"
@@ -101,7 +101,7 @@ To rebuild every shader and pipeline from scratch, set `VICTORY_PREWARM_REBUILD=
 
 - [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors, the base of everything here.
 - larp, a fork of VIctory, in the GIMZZY build of 5 December 2026, licensed GPL-3.0-or-later. Its streamed textures, stream pager, code patches, lane pairs, rain fix and DirectStorage store are ported here.
-- [Halfwave](https://github.com/halfwave50/VIctory-macOS-halfwave50), [0xjohnnydev's fork](https://github.com/0xjohnnydev/VIctory-macOS-halfwave50) and ViMac, whose macOS work and native Metal backend MIXVI starts from.
+- [Halfwave](https://github.com/halfwave50/VIctory-macOS-halfwave50), [0xjohnnydev's fork](https://github.com/0xjohnnydev/VIctory-macOS-halfwave50) and ViMac, whose macOS work and native Metal backend mixVI starts from.
 - [VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS) by pragyaangaur, and the forks by hyphennn, Belobug, DexNom, myokex, avatarmanz, 64bitMango, darkworldhm, trustno1-coder and paveledits (ScarlettMac).
 
 The licence is GPL-3.0 ([LICENSE](LICENSE)).

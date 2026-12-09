@@ -5,16 +5,19 @@
 # Set VICTORY_PREWARM=1 to require a prepared native Metal cache before play.
 # Any switch you set yourself before running this wins over the defaults below.
 prebuild=0
-if [ "${1:-}" = --prebuild ]; then
-  prebuild=1
-  shift
-fi
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --prebuild) prebuild=1; shift ;;
+    --log-window) export VICTORY_LOG_WINDOW=1; shift ;;
+    *) break ;;
+  esac
+done
 [ -n "${1:-}" ] || { echo "usage: $0 <game executable> [run options] or $0 --prebuild <shader pack> [translate options]" >&2; exit 2; }
 input="$1"; shift
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 
 # Reproduce the native Series S rendering and residency settings used in the
-# bounded MIXVI replays. Prebuild and play take the same defaults here.
+# bounded mixVI replays. Prebuild and play take the same defaults here.
 if [ "${VICTORY_MIXVI_PROFILE:-0}" = 1 ]; then
   d VICTORY_GPU metal
   d VICTORY_DIAGNOSTICS 1
@@ -65,7 +68,7 @@ if [ -n "${VICTORY_HEADLESS:-}" ] && [ "${VICTORY_HEADLESS}" != 0 ]; then
 fi
 
 # Native Metal is an explicit backend choice. Load this checkout's Wine stub
-# and x86_64 unix library, Apple's converter, and the external MIXVI cache;
+# and x86_64 unix library, Apple's converter, and the external mixVI cache;
 # otherwise the game falls back to a missing bridge and misses the prebuilt
 # MTLBinaryArchive even though the files are present.
 if [ "${VICTORY_GPU:-}" = metal ]; then
@@ -131,13 +134,13 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
     echo "play-main-mac.sh: native Metal needs Apple's libmetalirconverter.dylib; set VICTORY_MSC_LIB to its path" >&2
     exit 1
   fi
-  d VICTORY_METAL_CACHE "$HOME/Library/Caches/MIXVI/Radicle"
+  d VICTORY_METAL_CACHE "$HOME/Library/Caches/mixVI/Radicle"
   # Finished DirectStorage reads kept on the internal SSD and served from
   # there the next time (from larp; docs/reproduce-mixvi.md): 96% of a
   # replayed route's requests, the read stage 8.47 -> 0.25 busy-s per s
   # (16 GB M4, 6 December). Only with room for it: 24 GB free, or a store
   # already made. VICTORY_DSTORAGE_STORE= turns it off.
-  dstorage_store="$HOME/Library/Caches/MIXVI/dstorage-store"
+  dstorage_store="$HOME/Library/Caches/mixVI/dstorage-store"
   free_kb="$(df -k "$HOME" 2>/dev/null | awk 'NR == 2 { print $4 }')"
   if [ -d "$dstorage_store" ] || [ "${free_kb:-0}" -ge 25165824 ]; then
     d VICTORY_DSTORAGE_STORE "Z:$(printf '%s' "$dstorage_store" | sed 's,/,\\,g')"
@@ -148,7 +151,7 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
   # larp's code patches, when a table was written from a larp source with
   # tools/macos/larp-code-patches.py (it holds the title's code, so it stays
   # outside the repository).
-  code_patches="$HOME/Library/Caches/MIXVI/larp/code-patches.txt"
+  code_patches="$HOME/Library/Caches/mixVI/larp/code-patches.txt"
   if [ -f "$code_patches" ]; then
     d VICTORY_CODE_PATCHES "Z:$(printf '%s' "$code_patches" | sed 's,/,\\,g')"
   fi
@@ -162,21 +165,21 @@ if [ "${VICTORY_GPU:-}" = metal ]; then
   # table of the title's mip functions was written from a larp source with
   # tools/macos/larp-mips-table.py (it holds the title's code, so it stays
   # outside the repository). The build reads it (crates/victory-game/build.rs).
-  mips_table="$HOME/Library/Caches/MIXVI/larp/mips-table.rs"
+  mips_table="$HOME/Library/Caches/mixVI/larp/mips-table.rs"
   if [ -f "$mips_table" ]; then
     export VICTORY_LARP_MIPS_TABLE="${VICTORY_LARP_MIPS_TABLE-$mips_table}"
     d VICTORY_LARP_MIPS 1
     # And larp's allocator in place of the title's stream pager, with its
     # table (tools/macos/larp-pager-table.py): the title's stream pool is no
     # longer mapped whole (docs/reproduce-mixvi.md).
-    pager_table="$HOME/Library/Caches/MIXVI/larp/pager-table.rs"
+    pager_table="$HOME/Library/Caches/mixVI/larp/pager-table.rs"
     [ ! -f "$pager_table" ] || export VICTORY_LARP_PAGER_TABLE="${VICTORY_LARP_PAGER_TABLE-$pager_table}"
   fi
   # larp's rain height-range fix, with its table
   # (tools/macos/larp-rain-table.py): the rain height map reads the range
   # its depth was drawn with, so the ground fog no longer jumps for a frame
   # (docs/reproduce-mixvi.md).
-  rain_table="$HOME/Library/Caches/MIXVI/larp/rain-table.rs"
+  rain_table="$HOME/Library/Caches/mixVI/larp/rain-table.rs"
   [ ! -f "$rain_table" ] || export VICTORY_LARP_RAIN_TABLE="${VICTORY_LARP_RAIN_TABLE-$rain_table}"
   # Preserve full resolution for textures the frame actually samples; limit
   # speculative copies to make room for sampled textures and smaller mips.
@@ -250,7 +253,10 @@ d VICTORY_VIEW_INLINE all
 # Presses Enter on the first screens (20, 30 and 40 s in). Set VICTORY_KEYS= to turn it off.
 d VICTORY_KEYS 20:Enter,30:Enter,40:Enter
 # Series S profile (--console series-s): show the world's plane, with the subtitles drawn over it.
-case " $* " in *series-s*) d VICTORY_PRESENT_PLANE 0; d VICTORY_PRESENT_COMPOSITE 1;; esac
+case " $* " in
+  *" series-s "*) d VICTORY_PRESENT_PLANE 0; d VICTORY_PRESENT_COMPOSITE 1; d VICTORY_CONSOLE series-s ;;
+  *" series-x "*) d VICTORY_CONSOLE series-x ;;
+esac
 # Faster, lower resolution: VICTORY_OUTPUT=1920x1080
 # Slow state (README "Optional: the wire limit"): raising the limit needs root, so only a hint,
 # and only on Macs with 48 GB or more (the only size measured).

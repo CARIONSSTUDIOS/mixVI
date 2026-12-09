@@ -123,6 +123,8 @@ fn lowered_with(
 }
 
 const EARLY: Mac = Mac {
+    fast_flush: false,
+    fast_math: false,
     shadow_sample_trace: false,
     pppc_trace: super::PppcTrace::Off,
     gather_store_trace: None,
@@ -304,6 +306,8 @@ fn the_early_depth_option_reaches_the_translation() {
 // ---- Lock writers (`Mac::lock_helpers`, `Mac::lock_keys`) ----
 
 const WRITERS: Mac = Mac {
+    fast_flush: false,
+    fast_math: false,
     shadow_sample_trace: false,
     pppc_trace: super::PppcTrace::Off,
     gather_store_trace: None,

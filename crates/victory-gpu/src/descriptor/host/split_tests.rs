@@ -255,6 +255,7 @@ fn a_pass_made_on_several_threads_shows_what_the_pass_alone_makes() {
 /// sync's slots side by side (`VICTORY_HEAP_SYNC_THREADS`) can gain on
 /// this host, and what copying would cost.
 #[test]
+#[ignore = "measurement: stresses WARP descriptor heap concurrently; run with --ignored --nocapture"]
 fn how_long_the_host_takes_to_make_and_to_copy_views() {
     let Some(host) = host() else {
         return; // no host GPU here

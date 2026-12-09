@@ -5761,24 +5761,32 @@ fn move_mapped(dst: *mut u8, src: *const u8, len: usize) {
     }
 }
 
-/// The end and readability of the region containing `at`.
-pub(crate) fn source_region(at: usize) -> (usize, bool) {
+/// The base, end, and readability of the region containing `at`.
+pub(crate) fn source_region_bounds(at: usize) -> (usize, usize, bool) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
+    let page_base = at & !0xfff;
     let page_end = (at | 0xfff).saturating_add(1);
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.
     if unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0 {
-        return (page_end, false);
+        return (page_base, page_end, false);
     }
     let readable = info.State == MEM_COMMIT
         && info.Protect != 0
         && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0;
+    let base = (info.BaseAddress as usize).min(page_base);
     let end = (info.BaseAddress as usize)
         .saturating_add(info.RegionSize)
         .max(page_end);
+    (base, end, readable)
+}
+
+/// The end and readability of the region containing `at`.
+pub(crate) fn source_region(at: usize) -> (usize, bool) {
+    let (_, end, readable) = source_region_bounds(at);
     (end, readable)
 }
 

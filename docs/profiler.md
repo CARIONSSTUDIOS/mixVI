@@ -60,4 +60,4 @@ slower than the same run without it.
 
 The sampler cannot say which cores the threads ran on: the report has no affinity or QoS column, and
 Wine's `set_thread_affinity` does nothing on macOS. What is known of placement on Apple silicon is in
-the notes under `~/MIXVI-runs/thread-qos/`.
+the notes under `~/mixVI-runs/thread-qos/`.

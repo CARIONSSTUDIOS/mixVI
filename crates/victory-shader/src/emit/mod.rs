@@ -1876,6 +1876,10 @@ fn emit_form_with(
             uniform_strict: options.halves_uniform_strict,
             halves_order: options.halves_order,
             fast_first: options.halves_fast_first,
+            // c9 removed the `Options` fields these two read; main's shader
+            // shortcuts that use them stay off, as on c9.
+            fast_flush: false,
+            fast_math: false,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,

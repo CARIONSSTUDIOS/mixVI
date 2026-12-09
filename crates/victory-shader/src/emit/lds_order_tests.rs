@@ -18,6 +18,8 @@ const S_ENDPGM: u32 = 0xBF81_0000;
 const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F;
 const EXEC: u8 = 126;
 const ORDER: Mac = Mac {
+    fast_flush: false,
+    fast_math: false,
     shadow_sample_trace: false,
     pppc_trace: super::PppcTrace::Off,
     gather_store_trace: None,

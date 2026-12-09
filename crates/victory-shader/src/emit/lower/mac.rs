@@ -264,6 +264,17 @@ pub(crate) struct Mac {
     /// ([`Lower::exchanged_first`], `emit::Options::halves_fast_first`;
     /// after notmytempo's `FAST_EXCHANGE`).
     pub fast_first: bool,
+    /// The flush of a value that is no denormal is left out: a minimum,
+    /// maximum or median, a value after the output modifier, a flushed
+    /// value clamped, a converted integer, a constant ([`super::fast_math`],
+    /// "Values known flushed"; `emit::Options::fast_flush`).
+    pub fast_flush: bool,
+    /// Exact shortcuts in the float lowering where an operand is known: a
+    /// minimum or maximum without the signed-zero fix-up (and the flush)
+    /// that cannot change it, a legacy multiply without the zero tests
+    /// ([`super::fast_math`], `emit::Options::fast_math`; after
+    /// notmytempo's `FAST_MATH`).
+    pub fast_math: bool,
     /// With [`Parts::view_marks`](super::Parts): image reads of texture
     /// views taken from the heap set no read marks
     /// (`emit::Options::no_read_marks`; the module notes, "Read marks").

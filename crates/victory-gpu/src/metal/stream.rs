@@ -243,6 +243,9 @@ impl Stream {
         } else if !crate::tiny_dispatch::state_only(kind as u16) {
             self.writes_since = true;
         }
+        if self.words.is_empty() {
+            self.words.reserve(512);
+        }
         self.last_op = self.words.len() + 1;
         let len = operands.len() as u64 + 1;
         self.words.push(kind as u64 | len << 16);
@@ -252,6 +255,9 @@ impl Stream {
 
     /// Copies `arguments` into the stream's bytes; their place, for a patch.
     fn keep(&mut self, arguments: &[u8]) -> usize {
+        if self.bytes.is_empty() {
+            self.bytes.reserve(128);
+        }
         let at = self.bytes.len();
         self.last_kept = at;
         let units = arguments.len().div_ceil(16);
@@ -814,6 +820,14 @@ impl Stream {
 
     /// The last command's argument bytes hold these title-address fixups.
     pub(crate) fn fix_bytes(&mut self, fixes: &[ArgFix]) {
+        if fixes.is_empty() {
+            return;
+        }
+        if self.fixups.is_empty() {
+            self.fixups.reserve(fixes.len().max(128));
+        } else {
+            self.fixups.reserve(fixes.len());
+        }
         let unit = self.last_kept;
         for &f in fixes {
             let (va, len, fix) = match f {
@@ -1174,8 +1188,9 @@ mod tests {
         assert_eq!(w[9], base);
         assert_eq!(w[10], 20);
         assert_eq!(&w[11..17], &[2, 1, 1, 64, 1, 1]);
-        assert_eq!(w[17], 2 | 1 << 16);
-        assert_eq!(w[18], 3 | 6 << 16);
+        assert_eq!(w[17], 2 | 2 << 16);
+        assert_eq!(w[18], 0x10 | 3);
+        assert_eq!(w[19], 3 | 6 << 16);
         // SAFETY: the sealed address points at the stream's own bytes.
         let copied = unsafe { std::slice::from_raw_parts(w[9] as *const u8, 20) };
         assert_eq!(copied, &[1u8; 20]);

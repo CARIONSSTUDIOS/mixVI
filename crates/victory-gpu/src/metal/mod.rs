@@ -516,6 +516,32 @@ impl Metal {
         if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
     }
 
+    /// Reserves a command buffer slot on the Metal queue in strict FIFO order
+    /// (`[cb enqueue]` + `++last_serial`) for parallel lock-free encoding via
+    /// [`Metal::submit_words_enqueued`].
+    pub(crate) fn begin_submit(&self) -> Option<(u64, u64)> {
+        let mut a = bridge::BeginSubmitArgs::default();
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::BeginSubmit, &mut a) };
+        (a.ok != 0 && a.handle != 0).then_some((a.handle, a.serial))
+    }
+
+    /// Encodes `words` into a pre-enqueued command buffer from
+    /// [`Metal::begin_submit`] without holding `submit_lock`, and commits it.
+    pub(crate) fn submit_words_enqueued(&self, words: &[u64], cb_handle: u64, serial: u64) -> Result<u64, u64> {
+        let mut a = SubmitArgs {
+            stream: words.as_ptr() as u64,
+            words: words.len() as u64,
+            serial,
+            cb_handle,
+            ..Default::default()
+        };
+        // SAFETY: the words and the argument bytes they point at outlive the call;
+        // `cb_handle` is consumed by `submit`.
+        unsafe { self.bridge.call(Call::Submit, &mut a) };
+        if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
+    }
+
     /// The last serial the GPU finished (one atomic load).
     pub(crate) fn completed(&self) -> u64 {
         COMPLETED.load(Ordering::Acquire)
@@ -672,7 +698,7 @@ struct Presenting {
     hud_gpu_ns: u64,
     hud_phase_ns: [u64; 6],
     hud_cpu_ns: u64,
-    hud_us: [u64; 6],
+    hud_us: [u64; 7],
     last_request: Option<Instant>,
     present_gaps: Vec<Duration>,
     queue_phase_ns: [u64; 6],
@@ -807,6 +833,7 @@ impl Metal {
             let d_gpu = cur_gpu.saturating_sub(p.hud_gpu_ns) / df / 1000;
             let d_up = cur_phase[0].saturating_sub(p.hud_phase_ns[0]) / df / 1000;
             let d_sync = cur_phase[2].saturating_sub(p.hud_phase_ns[2]) / df / 1000;
+            let d_pump = cur_phase[3].saturating_sub(p.hud_phase_ns[3]) / df / 1000;
             let d_enc = cur_phase[4].saturating_sub(p.hud_phase_ns[4]) / df / 1000;
             let d_reap = cur_phase[5].saturating_sub(p.hud_phase_ns[5]) / df / 1000;
             let d_pres = p.cpu_ns.saturating_sub(p.hud_cpu_ns) / df / 1000;
@@ -817,8 +844,9 @@ impl Metal {
                 ema(p.hud_us[1], d_enc),
                 ema(p.hud_us[2], d_sync),
                 ema(p.hud_us[3], d_up),
-                ema(p.hud_us[4], d_reap),
-                ema(p.hud_us[5], d_pres),
+                ema(p.hud_us[4], d_pump),
+                ema(p.hud_us[5], d_reap),
+                ema(p.hud_us[6], d_pres),
             ];
             p.hud_frames = p.frames;
             p.hud_gpu_ns = cur_gpu;
@@ -834,8 +862,10 @@ impl Metal {
             hud_enc_us: p.hud_us[1],
             hud_sync_us: p.hud_us[2],
             hud_up_us: p.hud_us[3],
-            hud_reap_us: p.hud_us[4],
-            hud_pres_us: p.hud_us[5],
+            hud_pump_us: p.hud_us[4],
+            hud_reap_us: p.hud_us[5],
+            hud_pres_us: p.hud_us[6],
+            hud_budget_mb: budget::settings().map_or(0, |s| s.budget >> 20),
             ..Default::default()
         };
         // SAFETY: the entry's struct.

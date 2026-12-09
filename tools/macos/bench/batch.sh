@@ -73,7 +73,7 @@ single() {
     "$here/run.sh" --seconds "$seconds" --window "$window" --label "$name" --arm "$arm" \
         --batch "$label" ${supplied[@]+"${supplied[@]}"} ${switch_args[@]+"${switch_args[@]}"} \
         -- "$exe" ${extra[@]+"${extra[@]}"}
-    if [ ! -s "${MIXVI_RUNS:-$HOME/MIXVI-runs}/$name/header.txt" ]; then
+    if [ ! -s "${MIXVI_RUNS:-$HOME/mixVI-runs}/$name/header.txt" ]; then
         echo "batch.sh: $name wrote no header; stopping so the batch stays comparable" >&2
         exit 1
     fi
@@ -88,4 +88,4 @@ done
 echo
 python3 "$here/summary.py" --batch "$label" --metric "$metric"
 echo
-echo "rows: ${MIXVI_REPORTS:-$HOME/MIXVI-reports}/results.tsv, runs: ${MIXVI_RUNS:-$HOME/MIXVI-runs}/$label-*"
+echo "rows: ${MIXVI_REPORTS:-$HOME/mixVI-reports}/results.tsv, runs: ${MIXVI_RUNS:-$HOME/mixVI-runs}/$label-*"

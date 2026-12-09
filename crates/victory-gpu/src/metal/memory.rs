@@ -649,10 +649,14 @@ struct CachedWrap {
 struct WrapCache {
     active: u32,
     next: usize,
+    miss_next: usize,
     /// The eviction epoch the entries were made in: a sweep that unnamed a
     /// wrap's pages (`evict_idle`) changes every pair id under them.
     epoch: u64,
-    entries: [CachedWrap; 8],
+    entries: [CachedWrap; 32],
+    /// Negative cache of `(va, max_checked_len)` that missed both `WRAPS` and
+    /// `LAZY_RANGES` while `BUILDING.read()` is held.
+    misses: [(u64, u64); 16],
 }
 
 impl WrapCache {
@@ -660,6 +664,7 @@ impl WrapCache {
         Self {
             active: 0,
             next: 0,
+            miss_next: 0,
             epoch: 0,
             entries: [CachedWrap {
                 start: 0,
@@ -669,7 +674,8 @@ impl WrapCache {
                 handle: 0,
                 id: None,
                 wrap_id: 0,
-            }; 8],
+            }; 32],
+            misses: [(0, 0); 16],
         }
     }
 }
@@ -689,9 +695,11 @@ impl WrapCacheGuard {
             let mut c = c.borrow_mut();
             if c.active == 0 {
                 c.next = 0;
+                c.miss_next = 0;
                 for e in &mut c.entries {
                     e.end = 0;
                 }
+                c.misses = [(0, 0); 16];
             }
             c.active += 1;
         });
@@ -708,6 +716,7 @@ impl Drop for WrapCacheGuard {
                 for e in &mut c.entries {
                     e.end = 0;
                 }
+                c.misses = [(0, 0); 16];
             }
         });
     }
@@ -901,10 +910,15 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
         }
         return None;
     }
-    if let Some(hit) = WRAP_CACHE.with(|c| {
+    enum CacheLookup {
+        Hit(Place),
+        Miss,
+        Unknown,
+    }
+    match WRAP_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.active == 0 {
-            return None;
+            return CacheLookup::Unknown;
         }
         let epoch = EVICT_EPOCH.load(Ordering::Acquire);
         if c.epoch != epoch {
@@ -914,12 +928,15 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
             for e in &mut c.entries {
                 e.end = 0;
             }
+            c.misses = [(0, 0); 16];
         }
-        let end_need = va.checked_add(len.max(1))?;
+        let Some(end_need) = va.checked_add(len.max(1)) else {
+            return CacheLookup::Unknown;
+        };
         for e in &c.entries {
             if e.end != 0 && va >= e.start && end_need <= e.end {
                 let d = va - e.start;
-                return Some(Place {
+                return CacheLookup::Hit(Place {
                     handle: e.handle,
                     offset: e.base_offset + d,
                     wrap_offset: d,
@@ -930,11 +947,24 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
                 });
             }
         }
-        None
+        for &(mva, mlen) in &c.misses {
+            if mva == va && len <= mlen {
+                return CacheLookup::Miss;
+            }
+        }
+        CacheLookup::Unknown
     }) {
-        collect(hit.handle, hit.wrap_id);
-        super::budget::touch(hit.handle);
-        return Some((hit, true));
+        CacheLookup::Hit(hit) => {
+            collect(hit.handle, hit.wrap_id);
+            super::budget::touch(hit.handle);
+            return Some((hit, true));
+        }
+        CacheLookup::Miss => {
+            MISSES.fetch_add(1, Ordering::Relaxed);
+            note_miss();
+            return None;
+        }
+        CacheLookup::Unknown => {}
     }
     let mut map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut place = find(&map, va as usize);
@@ -963,6 +993,14 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
             MISSES.fetch_add(1, Ordering::Relaxed);
             crate::wrap_miss::found_nothing(va);
             note_miss();
+            WRAP_CACHE.with(|c| {
+                let mut c = c.borrow_mut();
+                if c.active > 0 {
+                    let idx = c.miss_next;
+                    c.misses[idx] = (va, len);
+                    c.miss_next = (idx + 1) & 15;
+                }
+            });
             None
         }
         other => other,
@@ -999,7 +1037,7 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
                         id: p.id,
                         wrap_id: p.wrap_id,
                     };
-                    c.next = (idx + 1) & 7;
+                    c.next = (idx + 1) & 31;
                     c.epoch = EVICT_EPOCH.load(Ordering::Acquire);
                 }
             });
@@ -2030,21 +2068,28 @@ static PRESENTS: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
 /// Page-table ids removed from unmapped wraps whose GPU work has not yet
 /// completed: freed once their submission token has finished on the GPU so no
 /// in-flight shader can read a reused pair slot.
-static DEFERRED_IDS: Mutex<VecDeque<(u64, Vec<u32>)>> = Mutex::new(VecDeque::new());
+type DeferredIdBatch = (u64, Vec<u32>, Vec<u64>);
+
+static DEFERRED_IDS: Mutex<VecDeque<DeferredIdBatch>> = Mutex::new(VecDeque::new());
 
 fn drain_deferred_ids() {
     super::queue::advance_finished_tokens();
-    let mut ready = Vec::new();
+    let mut ready_ids = Vec::new();
+    let mut ready_wraps = Vec::new();
     {
         let mut q = DEFERRED_IDS.lock().unwrap_or_else(|e| e.into_inner());
-        while q.front().is_some_and(|(token, _)| super::queue::token_finished(*token)) {
-            if let Some((_, ids)) = q.pop_front() {
-                ready.extend(ids);
+        while q.front().is_some_and(|(token, _, _)| super::queue::token_finished(*token)) {
+            if let Some((_, ids, wrap_ids)) = q.pop_front() {
+                ready_ids.extend(ids);
+                ready_wraps.extend(wrap_ids);
             }
         }
     }
-    if !ready.is_empty() {
-        super::pages::free_ids(&ready);
+    if !ready_ids.is_empty() {
+        super::pages::free_ids(&ready_ids);
+    }
+    for wrap_id in ready_wraps {
+        crate::descriptor::metal::forget_uses(wrap_id);
     }
 }
 
@@ -2422,7 +2467,7 @@ fn evict_idle_with_pool_guard(
     if super::queue::token_finished(token) {
         super::pages::free_ids(&ids);
     } else if !ids.is_empty() {
-        DEFERRED_IDS.lock().unwrap_or_else(|e| e.into_inner()).push_back((token, ids));
+        DEFERRED_IDS.lock().unwrap_or_else(|e| e.into_inner()).push_back((token, ids, Vec::new()));
     }
     if protected != 0 {
         tracing::debug!(
@@ -3144,6 +3189,7 @@ struct Removed {
     ids: Vec<u32>,
     views: Vec<Handle>,
     linear_wrap_ids: Vec<u64>,
+    wrap_ids: Vec<u64>,
 }
 
 impl Removed {
@@ -3177,6 +3223,9 @@ fn finish_removed(removed: Removed) {
         wait_for_gpu();
     }
     super::pages::free_ids(&removed.ids);
+    for wrap_id in removed.wrap_ids {
+        crate::descriptor::metal::forget_uses(wrap_id);
+    }
     for v in removed.views {
         bury_view(v);
     }
@@ -3272,15 +3321,24 @@ pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
         let token = super::queue::pending_token();
         if super::queue::token_finished(token) {
             super::pages::free_ids(&removed.ids);
+            for wrap_id in removed.wrap_ids {
+                crate::descriptor::metal::forget_uses(wrap_id);
+            }
             None
         } else {
-            if !removed.ids.is_empty() {
-                DEFERRED_IDS.lock().unwrap_or_else(|e| e.into_inner()).push_back((token, removed.ids));
+            if !removed.ids.is_empty() || !removed.wrap_ids.is_empty() {
+                DEFERRED_IDS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push_back((token, removed.ids, removed.wrap_ids));
             }
             Some(token)
         }
     } else {
         super::pages::free_ids(&removed.ids);
+        for wrap_id in removed.wrap_ids {
+            crate::descriptor::metal::forget_uses(wrap_id);
+        }
         None
     };
     for v in removed.views {
@@ -3312,7 +3370,8 @@ fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed 
                 {
                     removed.ids.push(id);
                 }
-                removed.views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
+                removed.views.extend(crate::descriptor::metal::take_wrap_views(w.wrap_id));
+                removed.wrap_ids.push(w.wrap_id);
                 if super::texture::has_linear_zero_copy() {
                     removed.linear_wrap_ids.push(w.wrap_id);
                 }
@@ -3340,7 +3399,8 @@ fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed 
                 }
                 exposed = was_exposed;
             }
-            let views = crate::descriptor::metal::wrap_gone(w.wrap_id);
+            let views = crate::descriptor::metal::take_wrap_views(w.wrap_id);
+            removed.wrap_ids.push(w.wrap_id);
             if super::texture::has_linear_zero_copy() {
                 removed.linear_wrap_ids.push(w.wrap_id);
             }

@@ -11,7 +11,7 @@ final class PrewarmWindow: NSObject {
     private var pending = Data()
     private var stoppedAt: Date?
 
-    private let title = NSTextField(labelWithString: "Preparing MIXVI")
+    private let title = NSTextField(labelWithString: "Preparing mixVI")
     private let cache = NSTextField(labelWithString: "Checking the cache for this build")
     private let shaders = NSTextField(labelWithString: "Waiting to scan the shader pack")
     private let library = NSTextField(labelWithString: "Waiting for the shader scan")
@@ -23,7 +23,7 @@ final class PrewarmWindow: NSObject {
         self.launcher = launcher
         super.init()
 
-        window.title = "MIXVI"
+        window.title = "mixVI"
         window.isReleasedWhenClosed = false
         let content = window.contentView!
         let stack = NSStackView()
@@ -78,7 +78,7 @@ final class PrewarmWindow: NSObject {
     }
 
     private func consume(_ line: String) {
-        if line == "MIXVI prewarm reused" {
+        if line == "mixVI prewarm reused" {
             cache.stringValue = "Matching shader cache found"
             shaders.stringValue = "Prepared shaders reused"
             library.stringValue = "Prepared archives available"
@@ -108,14 +108,14 @@ final class PrewarmWindow: NSObject {
             }
             pipelines.stringValue = "\(count) pipelines checked (\(Int(percent))%)"
             progress.doubleValue = percent
-        } else if line == "MIXVI prewarm ready" {
+        } else if line == "mixVI prewarm ready" {
             title.stringValue = "Ready to launch"
             pipelines.stringValue = "Pipeline cache ready"
             progress.doubleValue = 100
             stoppedAt = Date()
-        } else if line.hasPrefix("MIXVI prewarm failed: ") {
+        } else if line.hasPrefix("mixVI prewarm failed: ") {
             title.stringValue = "Prewarm interrupted"
-            pipelines.stringValue = String(line.dropFirst("MIXVI prewarm failed: ".count))
+            pipelines.stringValue = String(line.dropFirst("mixVI prewarm failed: ".count))
             stoppedAt = Date()
         }
     }

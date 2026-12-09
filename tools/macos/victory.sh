@@ -51,6 +51,20 @@ target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directo
 export WINEPREFIX="${WINEPREFIX:-$ROOT/target/wineprefix-play}"
 export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEDLLOVERRIDES="mscoree,mshtml=;winedbg.exe=d;d3d12,d3d12core,dxgi=b${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+if [ -z "${VICTORY_GIT_COMMIT:-}" ]; then
+    VICTORY_GIT_COMMIT=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || true)
+    export VICTORY_GIT_COMMIT
+fi
+if [ -z "${VICTORY_GIT_BRANCH:-}" ]; then
+    VICTORY_GIT_BRANCH=$(git -C "$ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+    export VICTORY_GIT_BRANCH
+fi
+if [ -z "${VICTORY_CONSOLE:-}" ]; then
+    case " $* " in
+        *" series-x "*|*" --console=series-x "*) export VICTORY_CONSOLE=series-x ;;
+        *" series-s "*|*" --console=series-s "*) export VICTORY_CONSOLE=series-s ;;
+    esac
+fi
 # Rosetta tells the game about AVX and AVX2, which it may check for.
 export ROSETTA_ADVERTISE_AVX=1
 exe="$target_dir/$TARGET/release/victory.exe"
@@ -77,6 +91,6 @@ if [ "${1:-}" = run ] && [ "${VICTORY_METAL_HUD:-0}" = 1 ]; then
     export VICTORY_METAL_FPS_OVERLAY=0
 fi
 if [ "${1:-}" = run ] && [ "${VICTORY_GPU:-}" = metal ] && [ "${VICTORY_GAME_MODE:-1}" = 1 ]; then
-    exec /bin/bash tools/macos/run-game-mode.sh "$WINE" "$target_dir/MIXVI.app" "$exe" "$@"
+    exec /bin/bash tools/macos/run-game-mode.sh "$WINE" "$target_dir/mixVI.app" "$exe" "$@"
 fi
 exec "$WINE" "$exe" "$@"

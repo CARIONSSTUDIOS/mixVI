@@ -29,5 +29,11 @@ jobs:
       - name: Clippy, diagnostics build
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # Includes xtask's repository_passes_policy, the asset-policy check.
+      # victory-gpu tests share a single global D3D12 WARP Host device and
+      # shadow/descriptor registries, so run them serially to avoid cross-test
+      # races and WARP DXGI_ERROR_DEVICE_REMOVED.
       - name: Tests
-        run: cargo test --workspace --locked
+        shell: bash
+        run: |
+          cargo test --workspace --exclude victory-gpu --locked
+          cargo test -p victory-gpu --locked -- --test-threads=1

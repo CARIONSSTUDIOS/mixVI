@@ -55,7 +55,7 @@ def fmt(value):
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--batch", required=True)
-    parser.add_argument("--results", default=os.path.expanduser("~/MIXVI-reports/results.tsv"))
+    parser.add_argument("--results", default=os.path.expanduser("~/mixVI-reports/results.tsv"))
     parser.add_argument("--metric", default="median_fps")
     parser.add_argument("--slow", default="", help="comma-separated run ids to count apart")
     args = parser.parse_args(argv)

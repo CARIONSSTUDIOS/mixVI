@@ -1,6 +1,6 @@
-# What's new in MIXVI
+# What's new in mixVI
 
-MIXVI starts fresh with this build: the larp port made from scratch and measured on a 16 GB M4. Earlier notes are in the repository's history.
+mixVI starts fresh with this build: the larp port made from scratch and measured on a 16 GB M4. Earlier notes are in the repository's history.
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
@@ -10,9 +10,9 @@ A profile counted 14.0 M exceptions in 20 threads over 220 s, about 64,000 a sec
 
 What was left of them was two more instructions Rosetta does not have. SSE4a's `insertq`, which the title runs at 19 sites in its worker threads, is translated to SSE2 at load and is now on by default (`VICTORY_NATIVE_SSE4A=0`): the same 300 s run goes from 2,615 exceptions a second to 596, from 0.64 M to 0.14 M, and `insertq` takes none. Those last 596 are `monitorx`/`mwaitx`, the arm and the wait of the two loops that wait on a shared word: their three bytes become a no-op and a `pause` in place, each in the same three bytes, and the last exception the title takes goes with them (`VICTORY_NATIVE_WAITS=0` leaves them to the handler). [Every Mac problem and fix](docs/macos.md#switches-and-what-they-do)
 
-## MIXVI on M4 (6 December 2026)
+## mixVI on M4 (6 December 2026)
 
-MIXVI now runs on larp's code for texture streaming and streamed memory, with larp's shader fixes. These pieces are on by default: the streamed-texture system, the stream pager, the per-program code patches, lane pairs for the six tiled cascade-shadow programs, the rain height-range fix and the DirectStorage store. The whole build, its shaders and its Metal pipelines were made again from scratch. [Reproduction and measurements](docs/reproduce-mixvi.md#larps-lane-pairs-for-tiled-shadows)
+mixVI now runs on larp's code for texture streaming and streamed memory, with larp's shader fixes. These pieces are on by default: the streamed-texture system, the stream pager, the per-program code patches, lane pairs for the six tiled cascade-shadow programs, the rain height-range fix and the DirectStorage store. The whole build, its shaders and its Metal pipelines were made again from scratch. [Reproduction and measurements](docs/reproduce-mixvi.md#larps-lane-pairs-for-tiled-shadows)
 
 On the opening route, peak Metal allocation fell from 12,002 to 6,595 MiB and swap stayed flat at 544 MiB. The app used 10.1 to 11.3 GB where it had used 14.3 GB, and the longest frame gap fell from 900 to 548 ms. Characters' hair showed in every capture, including the car-stealing scene where it used to vanish. Two fixes to the ported texture system brought it back: a handle's texture stays in place until a newer one replaces it, and a slot whose texture is not there yet is made again when it arrives.
 
@@ -22,4 +22,4 @@ Still open: the phone scene was not on either test route, so the phone screen is
 
 ## Thread quality of service, off by default
 
-MIXVI now sets no thread placement, priority or class at all; on Apple silicon there is no hard affinity to set one with, and the title's console masks change nothing. `VICTORY_THREAD_QOS=1` asks macOS for a class instead: the title's threads and the threads that make a frame `USER_INTERACTIVE`, so they stay on the performance cores, and shader and pipeline compiling and the background writers `UTILITY`, so they give those cores back while they work. Measured under contention on an M5 Pro, `UTILITY` threads ran 2.5 to 4.7 times slower than `USER_INTERACTIVE` ones: the class does move a thread to the efficiency cores. What it does for a frame is not yet measured in a game run. [Thread quality of service](docs/macos.md#thread-quality-of-service-victory_thread_qos-off)
+mixVI now sets no thread placement, priority or class at all; on Apple silicon there is no hard affinity to set one with, and the title's console masks change nothing. `VICTORY_THREAD_QOS=1` asks macOS for a class instead: the title's threads and the threads that make a frame `USER_INTERACTIVE`, so they stay on the performance cores, and shader and pipeline compiling and the background writers `UTILITY`, so they give those cores back while they work. Measured under contention on an M5 Pro, `UTILITY` threads ran 2.5 to 4.7 times slower than `USER_INTERACTIVE` ones: the class does move a thread to the efficiency cores. What it does for a frame is not yet measured in a game run. [Thread quality of service](docs/macos.md#thread-quality-of-service-victory_thread_qos-off)

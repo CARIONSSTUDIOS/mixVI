@@ -1785,14 +1785,6 @@ fn still_committed(at: usize, allocation: usize) -> bool {
     info.State == MEM_COMMIT && info.Protect != PAGE_NOACCESS && info.AllocationBase as usize == allocation
 }
 
-/// Releases every wrap that overlaps `[at, at + len)` (`len` 0: the wrap
-/// starting at `at`). Before the memory is released or unmapped.
-///
-/// The GPU runs behind the title: work submitted before the title unmaps
-/// memory may not have run yet, and it reaches the memory's physical pages
-/// through the wrap, which the title may map elsewhere next for its own
-/// data. So everything submitted runs first. On the D3D12 path such writes
-/// land in copies of title memory instead.
 /// Whether a refused wrap is reported (`VICTORY_METAL_TRACE_REFUSED_WRAP=1`):
 /// the range's Windows subregions, the live wraps over it and the call site.
 fn trace_refused_wrap() -> bool {
@@ -3359,6 +3351,14 @@ fn unmap_title_memory_spanning(at: usize, len: usize, spanning: bool) {
     unwrap(at, if len == 0 && spanning { reservation_len(at) } else { len });
 }
 
+/// Releases every wrap that overlaps `[at, at + len)` (`len` 0: the wrap
+/// starting at `at`). Before the memory is released or unmapped.
+///
+/// The GPU runs behind the title: work submitted before the title unmaps
+/// memory may not have run yet, and it reaches the memory's physical pages
+/// through the wrap, which the title may map elsewhere next for its own
+/// data. So everything submitted runs first. On the D3D12 path such writes
+/// land in copies of title memory instead.
 pub(crate) fn unwrap(at: usize, len: usize) {
     if super::metal().is_none() {
         return;

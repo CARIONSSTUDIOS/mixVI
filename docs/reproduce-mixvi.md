@@ -70,8 +70,15 @@ as it stood before #119. #119 added six values to the same script, measured by i
 10-core M4 with 16 GB and not re-measured here: `MIX_METAL_EARLY_COMMIT_SEGS=8` (code default 4),
 `MIX_METAL_EARLY_COMMIT_US=1200` (code default 800), and `MIX_METAL_EMISSIVE_LAYER_SOURCES=1`,
 `MIX_METAL_WORLD_MATERIAL_SOURCES=1`, `MIX_METAL_DECAL_DEFERRED_SOURCES=1` and
-`MIX_METAL_SHADOW_PACK=1` (all off in the code when unset). So a run of this script is not a
-like-for-like rerun of the 29 fps profile: compare the two arms before quoting either number.
+`MIX_METAL_SHADOW_PACK=1` (all off in the code when unset). #122 added `MIX_METAL_SHADOW_REFS=1` and
+`MIX_METAL_NO_APP_NAP=1`; #124 then moved three of the six and added four more on the same
+contributor's hardware, none of them re-measured here: `MIX_METAL_EARLY_COMMIT_SEGS=16` and
+`MIX_METAL_EARLY_COMMIT_US=3000`, `MIX_METAL_WORLD_MATERIAL_SOURCES` gone in favour of
+`MIX_METAL_WORLD_DEFERRED_SOURCES=1`, a `MIX_METAL_DECAL_DEFERRED_SOURCES=1` that now takes effect,
+and `MIX_GHOST_FIX`, on by default since #124, plus `MIX_AMBIENT_FLOOR=0.28` and
+`MIX_AMBIENT_REFLECT_FLOOR=0.25` outside the Metal branch, for every backend. So a run of this
+script is not a like-for-like rerun of the 29 fps profile: compare the two arms before quoting
+either number.
 
 The title caps itself at 30 fps. Build the thread QoS library once
 (`sh tools/macos/thread-qos.sh target/metal tools/macos/gnullvm-cc.sh`) or `MIX_THREAD_QOS` does

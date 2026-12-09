@@ -1,4 +1,4 @@
-//! From VIctory-Hydra (GPL-3.0-or-later) `mix_game/src/prompts/font.rs`;
+//! From VIctory-Hydra (GPL-3.0-or-later) `victory-game/src/prompts/font.rs`;
 //! mac: one face, and labels in words rather than signs, so the fork's second
 //! face (Segoe UI Symbol) is not needed and no glyph Wine may lack is asked
 //! for (`docs/plans/key-prompts.md`, "How we draw a key picture").

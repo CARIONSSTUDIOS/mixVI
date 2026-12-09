@@ -1,4 +1,4 @@
-//! From VIctory-Hydra (GPL-3.0-or-later) `mix_game/src/prompts/hook.rs`;
+//! From VIctory-Hydra (GPL-3.0-or-later) `victory-game/src/prompts/hook.rs`;
 //! mac: the front half is the prompts probe's reader (`prompts_probe.rs`, same
 //! offsets), the redraw is ours per layer, and a refusal hands the title its
 //! own bytes (`docs/plans/key-prompts.md`, "How it is swapped").

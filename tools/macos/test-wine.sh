@@ -15,8 +15,15 @@ export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 # folder (a checkout of its own that ran setup, such as a worktree's main
 # checkout), else a wine on PATH. The link names whichever checkout ran
 # setup last, a fleet task's too, so this checkout's own comes first.
+#
+# The cache folder is `mix-macos` since the rename. A Mac set up before it
+# still has `victory-macos` and no `mix-macos`, so that is looked in second;
+# one `ln -s mix-macos victory-macos` (or moving the folder) makes every
+# script here find it and this fallback unnecessary.
 if [ -z "${WINE:-}" ]; then
-    for wine in "$ROOT/target/wine-cx/bin/wine" "$HOME/Library/Caches/mix-macos/target/wine-cx/bin/wine"; do
+    for wine in "$ROOT/target/wine-cx/bin/wine" \
+                "$HOME/Library/Caches/mix-macos/target/wine-cx/bin/wine" \
+                "$HOME/Library/Caches/victory-macos/target/wine-cx/bin/wine"; do
         [ -x "$wine" ] && { WINE="$wine"; break; }
     done
 fi
@@ -56,7 +63,9 @@ if [ -n "${MIX_METAL_DLL:-}" ]; then
     [ -f "$(printf '%s' "$MIX_METAL_DLL" | sed 's/^[A-Za-z]:[\\/]//; s,\\,/,g')" ] && have_bridge=1
 fi
 if [ "$have_bridge" = 1 ] && [ -z "${MIX_MSC_LIB:-}" ]; then
-    for wine_root in "$ROOT/target/wine-cx" "$HOME/Library/Caches/mix-macos/target/wine-cx"; do
+    for wine_root in "$ROOT/target/wine-cx" \
+                     "$HOME/Library/Caches/mix-macos/target/wine-cx" \
+                     "$HOME/Library/Caches/victory-macos/target/wine-cx"; do
         converter="$wine_root/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
         if [ -f "$converter" ]; then
             export MIX_MSC_LIB="$converter"

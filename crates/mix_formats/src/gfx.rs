@@ -1,4 +1,4 @@
-//! From VIctory-Hydra (GPL-3.0-or-later) `mix_formats/src/gfx.rs`; mac:
+//! From VIctory-Hydra (GPL-3.0-or-later) `victory-formats/src/gfx.rs`; mac:
 //! what the button prompts need to be redrawn as keyboard key caps, so that
 //! `mix_game` can replace the icon shapes of one movie the title loads
 //! (`docs/plans/key-prompts.md`).

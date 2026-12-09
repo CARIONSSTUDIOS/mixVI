@@ -1,4 +1,4 @@
-//! From VIctory-Hydra (GPL-3.0-or-later) `mix_game/src/prompts.rs`; mac:
+//! From VIctory-Hydra (GPL-3.0-or-later) `victory-game/src/prompts.rs`; mac:
 //! the same redraw, labelled from our own `[input]` layout and per layer
 //! instead of the fork's fallback table (`docs/plans/key-prompts.md`).
 //!

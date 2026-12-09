@@ -26,13 +26,18 @@ impl Lower<'_> {
         }
         let c = self.cur;
         let x = self.as_int(f);
-        let (exp, sign, zero) = (
-            self.s.m.i32(0x7F80_0000),
-            self.s.m.i32(0x8000_0000),
-            self.s.m.i32(0),
-        );
-        let e = self.s.m.bin(c, Bin::And, x, exp);
-        let den = self.s.m.cmp(c, pred::EQ, e, zero);
+        // A host that reads denormals as zeros answers with one compare
+        // ([`Self::daz`], Apple GPUs): the exponent test is for the hosts that
+        // do not.
+        let den = if self.daz(&[f]) {
+            let zero = self.s.m.f32(0);
+            self.s.m.cmp(c, pred::OEQ, f, zero)
+        } else {
+            let (exp, zero) = (self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
+            let e = self.s.m.bin(c, Bin::And, x, exp);
+            self.s.m.cmp(c, pred::EQ, e, zero)
+        };
+        let sign = self.s.m.i32(0x8000_0000);
         let s = self.s.m.bin(c, Bin::And, x, sign);
         let r = self.s.m.select(c, den, s, x);
         let r = self.as_float(r);
@@ -48,6 +53,12 @@ impl Lower<'_> {
     pub(super) fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let r = match self.max_min_known(max, a, b) {
             Some(r) => r,
+            // Equal operands are the host's equal ones, denormals among them
+            // ([`Self::daz`]).
+            None if self.daz(&[a, b]) => {
+                let r = self.max_min_flushed(max, a, b);
+                self.ftz(r)
+            }
             None => {
                 let (a, b) = (self.ftz(a), self.ftz(b));
                 self.max_min_flushed(max, a, b)

@@ -1,16 +1,16 @@
 #!/bin/sh
-# Builds the bridge to Metal for VICTORY_GPU=metal (crates/victory-gpu/src/metal):
+# Builds the bridge to Metal for MIX_GPU=metal (crates/mix_gpu/src/metal):
 #   tools/macos/metal-bridge.sh OUTPUT_DIR WINDOWS_CC
-# It writes OUTPUT_DIR/x86_64-unix/victory_metal.so, an x86_64 macOS library
-# that calls Metal, and OUTPUT_DIR/x86_64-windows/victory_metal.dll, a PE stub
+# It writes OUTPUT_DIR/x86_64-unix/mix_metal.so, an x86_64 macOS library
+# that calls Metal, and OUTPUT_DIR/x86_64-windows/mix_metal.dll, a PE stub
 # marked as a Wine builtin DLL. Wine loads the stub with the library as its
-# unix side when OUTPUT_DIR is on WINEDLLPATH. VIctory loads the stub by its
-# full path (VICTORY_METAL_DLL) or from beside victory.exe; Wine then loads
+# unix side when OUTPUT_DIR is on WINEDLLPATH. Mix loads the stub by its
+# full path (MIX_METAL_DLL) or from beside mix.exe; Wine then loads
 # the WINEDLLPATH copy and binds the library to it.
 #
 # WINDOWS_CC is the llvm-mingw clang for x86_64-w64-mingw32. The sources are
 # kept here because the repository's asset policy allows shell scripts but
-# not C or Objective-C files. The library is x86_64 because victory.exe runs
+# not C or Objective-C files. The library is x86_64 because mix.exe runs
 # under Rosetta: one process, one architecture. macOS 15 is the floor: the
 # backend keeps all its memory resident through one MTLResidencySet.
 set -e
@@ -18,23 +18,23 @@ out="$1"
 cc="$2"
 [ -n "$out" ] && [ -n "$cc" ] || { echo "usage: $0 OUTPUT_DIR WINDOWS_CC" >&2; exit 2; }
 mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
-so="$out/x86_64-unix/victory_metal.so"
-dll="$out/x86_64-windows/victory_metal.dll"
+so="$out/x86_64-unix/mix_metal.so"
+dll="$out/x86_64-windows/mix_metal.dll"
 so_tmp="$so.tmp.$$"
-dll_tmpdir=$(mktemp -d); dll_tmp="$dll_tmpdir/victory_metal.dll"
+dll_tmpdir=$(mktemp -d); dll_tmp="$dll_tmpdir/mix_metal.dll"
 trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 
 build_commit=$(git rev-parse --short HEAD 2>/dev/null || echo "")
 build_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
     -DMIXVI_BUILD_COMMIT="\"$build_commit\"" -DMIXVI_BUILD_BRANCH="\"$build_branch\"" \
-    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/victory_metal.so -o "$so_tmp" \
+    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/mix_metal.so -o "$so_tmp" \
     -x objective-c - -framework Metal -weak_framework MetalFX -framework QuartzCore -framework AppKit -framework Foundation <<'OBJC'
-// The unix side of VIctory's Metal backend. Wine calls these entries from
-// victory.exe through ntdll's __wine_unix_call with one argument pointer, on
+// The unix side of Mix's Metal backend. Wine calls these entries from
+// mix.exe through ntdll's __wine_unix_call with one argument pointer, on
 // the calling thread's unix stack (1 MiB). Every argument struct holds only
 // 64-bit words and byte arrays, so Win64 and SysV lay it out alike; the Rust
-// side (crates/victory-gpu/src/metal/bridge.rs) declares the same structs.
+// side (crates/mix_gpu/src/metal/bridge.rs) declares the same structs.
 //
 // Objects are handed to the PE side as handles: a retained pointer as a
 // 64-bit word, released by the release entry. Both halves share one address
@@ -80,9 +80,9 @@ static id<MTLCommandQueue> queue;
 static id<MTLSharedEvent> event;
 static id<MTLEvent> chain_event;
 // Opt-in shader converter trials for GPU cost (off by default): leave out
-// bounds checks (`VICTORY_METAL_IR_NO_BOUNDS=1`), globally coherent views
-// (`VICTORY_METAL_IR_NOT_COHERENT=1`) or loop yields
-// (`VICTORY_METAL_IR_NO_YIELD=1`). Each gets its own converted-shader cache.
+// bounds checks (`MIX_METAL_IR_NO_BOUNDS=1`), globally coherent views
+// (`MIX_METAL_IR_NOT_COHERENT=1`) or loop yields
+// (`MIX_METAL_IR_NO_YIELD=1`). Each gets its own converted-shader cache.
 static int ir_trial_on(const char *name)
 {
     const char *v = getenv(name);
@@ -138,8 +138,8 @@ static const u64 RESIDENCY_MAX_ALLOCATIONS = 8192;
 // queue (never blocking lookups or stalling on huge saves).
 //
 // A small Mac opens one shard at init and the others as its compiles miss
-// (`VICTORY_METAL_ARCHIVE_SHARDS`), and keeps fewer converted programs in memory
-// (`VICTORY_METAL_IR_CACHE_ENTRIES`): the converted libraries and their
+// (`MIX_METAL_ARCHIVE_SHARDS`), and keeps fewer converted programs in memory
+// (`MIX_METAL_IR_CACHE_ENTRIES`): the converted libraries and their
 // reflection are the pipeline state that stays in RAM with the title's shaders.
 static NSString *ir_cache_dir;
 static NSString *archive_root;
@@ -226,7 +226,7 @@ static int load_archive_shard(int idx)
     NSError *err = nil;
     id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:bd error:&err];
     if (!a) {
-        fprintf(stderr, "victory_metal: binary archive %s reload failed (%s), skipping\n",
+        fprintf(stderr, "mix_metal: binary archive %s reload failed (%s), skipping\n",
                 p.lastPathComponent.UTF8String ?: "?", err.localizedDescription.UTF8String ?: "?");
         return 0;
     }
@@ -273,18 +273,18 @@ static void init_cache(void)
     for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
     ir_cache = [NSMutableDictionary new];
     ir_order = [NSMutableArray new];
-    // Converted programs kept in memory (`VICTORY_METAL_IR_CACHE_ENTRIES`): each
+    // Converted programs kept in memory (`MIX_METAL_IR_CACHE_ENTRIES`): each
     // holds its MTLLibrary and the converter's reflection, about 0.2 MiB by the
     // 81 shaders of the first run on this Mac. The cache was emptied wholesale at
     // 512 entries; now the oldest half goes instead, and a small Mac keeps 96.
     // 0: no cap.
-    ir_cache_max = env_u64("VICTORY_METAL_IR_CACHE_ENTRIES", small_mac() ? 96 : 512);
-    // Archive shards opened at init (`VICTORY_METAL_ARCHIVE_SHARDS`): the rest are
+    ir_cache_max = env_u64("MIX_METAL_IR_CACHE_ENTRIES", small_mac() ? 96 : 512);
+    // Archive shards opened at init (`MIX_METAL_ARCHIVE_SHARDS`): the rest are
     // opened on demand, one at a time, as compiles miss. 0: every shard, as before.
-    archive_eager = (int)env_u64("VICTORY_METAL_ARCHIVE_SHARDS", small_mac() ? 1 : 0);
-    if (getenv("VICTORY_METAL_NO_CACHE")) return;
-    const char *raw = getenv("VICTORY_METAL_CACHE");
-    if (!raw || !raw[0]) raw = getenv("VICTORY_CACHE_DIR");
+    archive_eager = (int)env_u64("MIX_METAL_ARCHIVE_SHARDS", small_mac() ? 1 : 0);
+    if (getenv("MIX_METAL_NO_CACHE")) return;
+    const char *raw = getenv("MIX_METAL_CACHE");
+    if (!raw || !raw[0]) raw = getenv("MIX_CACHE_DIR");
     if (!raw || !raw[0]) return;
     // Convert Wine Z:\... paths to POSIX /...
     char buf[1024];
@@ -297,10 +297,10 @@ static void init_cache(void)
     // Converter trials (`ir_trial_*`) convert into a cache of their own so
     // shaders converted with the standard settings are never reused for them.
     NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d%s%s%s%s", gpu_family,
-                     ir_trial_on("VICTORY_METAL_IR_NO_BOUNDS") ? "-nobounds" : "",
-                     ir_trial_on("VICTORY_METAL_IR_NOT_COHERENT") ? "-notcoherent" : "",
-                     ir_trial_on("VICTORY_METAL_IR_NO_YIELD") ? "-noyield" : "",
-                     ir_trial_on("VICTORY_METAL_IR_NO_INVARIANCE") ? "-noinv" : ""];
+                     ir_trial_on("MIX_METAL_IR_NO_BOUNDS") ? "-nobounds" : "",
+                     ir_trial_on("MIX_METAL_IR_NOT_COHERENT") ? "-notcoherent" : "",
+                     ir_trial_on("MIX_METAL_IR_NO_YIELD") ? "-noyield" : "",
+                     ir_trial_on("MIX_METAL_IR_NO_INVARIANCE") ? "-noinv" : ""];
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_root = root;
@@ -311,9 +311,9 @@ static void init_cache(void)
         return;
     }
     dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
-    archive_save_queue = dispatch_queue_create("victory.metal.archive_save", qa);
+    archive_save_queue = dispatch_queue_create("mix.metal.archive_save", qa);
     read_archives = @[];
-    const char *extend = getenv("VICTORY_METAL_EXTEND_ARCHIVE");
+    const char *extend = getenv("MIX_METAL_EXTEND_ARCHIVE");
     if (extend && strcmp(extend, "1") == 0) archive_last_shard = EXTENDED_LAST_SHARD;
     int last_existing = -1;
     u64 last_size = 0;
@@ -330,8 +330,8 @@ static void init_cache(void)
         if (load_archive_shard(idx)) opened++;
     }
     if (archive_limited) {
-        fprintf(stderr, "victory_metal: %d of %d binary archive shards opened at init, the rest on demand "
-                        "(VICTORY_METAL_ARCHIVE_SHARDS)\n", archive_eager, archive_shards);
+        fprintf(stderr, "mix_metal: %d of %d binary archive shards opened at init, the rest on demand "
+                        "(MIX_METAL_ARCHIVE_SHARDS)\n", archive_eager, archive_shards);
     }
     // The optional writer owns only shards 32..99. Existing launchers can
     // keep using the first 32, even while another process records additions.
@@ -456,7 +456,7 @@ static int archive_rescue_on_queue(NSString *tmp)
     write_archive = rebuilt;
     [archive_unsaved removeAllObjects];
     atomic_fetch_add(&archive_dropped, dropped.count);
-    fprintf(stderr, "victory_metal: binary archive %s: kept %lu of %lu new pipelines, dropped %lu it cannot serialize\n",
+    fprintf(stderr, "mix_metal: binary archive %s: kept %lu of %lu new pipelines, dropped %lu it cannot serialize\n",
             write_archive_path.lastPathComponent.UTF8String ?: "?", (unsigned long)good.count,
             (unsigned long)adds.count, (unsigned long)dropped.count);
     return 1;
@@ -582,7 +582,7 @@ static _Atomic u64 *error_word;
 static _Atomic u64 *gpu_word;
 // Nanoseconds the GPU sat idle between one command buffer's end and the next
 // one's start, summed, and how many gaps that is: counted only when the
-// caller hands the words (`VICTORY_METAL_WAIT_STATS`).
+// caller hands the words (`MIX_METAL_WAIT_STATS`).
 static _Atomic u64 *gap_word;
 static _Atomic u64 *gap_count_word;
 // That gap split at the commit: how late a command buffer was committed past
@@ -626,7 +626,7 @@ static u64 now_ns(void)
     return mach_absolute_time() * base.numer / base.denom;
 }
 
-// Opt-in GPU stream profiler (`VICTORY_METAL_STATS=1`): summarizes per-frame
+// Opt-in GPU stream profiler (`MIX_METAL_STATS=1`): summarizes per-frame
 // Metal encoder/draw/dispatch/barrier/residency counts every ~5 s on stderr.
 static int metal_stats = -1;
 struct stream_stats {
@@ -643,13 +643,13 @@ static struct stream_stats gstats;
 static int stats_enabled(void)
 {
     if (metal_stats < 0) {
-        const char *v = getenv("VICTORY_METAL_STATS");
+        const char *v = getenv("MIX_METAL_STATS");
         metal_stats = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
     }
     return metal_stats;
 }
 
-// Opt-in Instruments labels (`VICTORY_METAL_PROFILE_LABELS=1`): names every
+// Opt-in Instruments labels (`MIX_METAL_PROFILE_LABELS=1`): names every
 // command buffer and encoder after the pipeline it runs, so a trace's GPU
 // intervals attribute time per shader (`tools/macos/profile/`). The Rust side
 // prints each pipeline's handle and shader hash under the same switch. Labels
@@ -658,21 +658,21 @@ static int profile_labels = -1;
 static int labels_enabled(void)
 {
     if (profile_labels < 0) {
-        const char *v = getenv("VICTORY_METAL_PROFILE_LABELS");
+        const char *v = getenv("MIX_METAL_PROFILE_LABELS");
         profile_labels = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
     }
     return profile_labels;
 }
 
-// Opt-in GPU time per pipeline (`VICTORY_METAL_PASS_TIMING=1`, or
-// `VICTORY_GPU_PASS_STATS=1` through `init_args::pass_stats`): Instruments
+// Opt-in GPU time per pipeline (`MIX_METAL_PASS_TIMING=1`, or
+// `MIX_GPU_PASS_STATS=1` through `init_args::pass_stats`): Instruments
 // cannot attach its Metal layer to this x86_64 Wine process, so the bridge
 // samples stage-boundary timestamps at the start and end of every stream
 // encoder. Each encoder's ticks are split between the programs it ran by
 // their draws and dispatches, so the window's GPU time lands on pipeline
 // handles instead of on whichever program happened to start the encoder. The
 // top pipelines print beside `stats/frame` as `pass time` (the ids
-// `VICTORY_METAL_PROFILE_LABELS=1` maps to shader hashes), or, when the
+// `MIX_METAL_PROFILE_LABELS=1` maps to shader hashes), or, when the
 // caller pulls them (`pass_stats`), as named programs by the Rust side. Off
 // by default.
 #define PT_ENCODERS 512
@@ -682,7 +682,7 @@ static int labels_enabled(void)
 #define PT_POOL 64
 #define PT_TABLE 8192
 static int pass_timing = -1;
-// The caller pulls the samples itself (`VICTORY_GPU_PASS_STATS`).
+// The caller pulls the samples itself (`MIX_GPU_PASS_STATS`).
 static int ps_wanted = 0;
 static id<MTLCounterSet> pt_set = nil;
 static id<MTLCounterSampleBuffer> pt_pool[PT_POOL];
@@ -697,7 +697,7 @@ static MTLTimestamp pt_cal_cpu = 0, pt_cal_gpu = 0;
 static int pass_timing_enabled(void)
 {
     if (pass_timing < 0) {
-        const char *v = getenv("VICTORY_METAL_PASS_TIMING");
+        const char *v = getenv("MIX_METAL_PASS_TIMING");
         int asked = ps_wanted || (v && v[0] && strcmp(v, "0") != 0);
         pass_timing = 0;
         if (asked && device
@@ -708,7 +708,7 @@ static int pass_timing_enabled(void)
             if (pass_timing) [device sampleTimestamps:&pt_cal_cpu gpuTimestamp:&pt_cal_gpu];
         }
         if (asked)
-            fprintf(stderr, "victory_metal: pass timing %s\n",
+            fprintf(stderr, "mix_metal: pass timing %s\n",
                     pass_timing ? "on (stage-boundary timestamps per stream encoder)" : "unavailable on this device");
     }
     return pass_timing;
@@ -812,11 +812,11 @@ static void pt_report(double frames)
         top[at] = i;
         while (at > 0 && pt_ticks[top[at - 1]] < pt_ticks[top[at]]) { u64 x = top[at]; top[at] = top[at - 1]; top[at - 1] = x; at--; }
     }
-    fprintf(stderr, "victory_metal: pass time/frame total=%.2fms lost=%llu ns_per_tick=%.3f\n",
+    fprintf(stderr, "mix_metal: pass time/frame total=%.2fms lost=%llu ns_per_tick=%.3f\n",
             total * ns_per_tick / 1e6 / frames, pt_lost, ns_per_tick);
     for (int i = 0; i < topn; i++) {
         u64 k = pt_keys[top[i]];
-        fprintf(stderr, "victory_metal: pass time %c%llu ms=%.2f calls=%.1f\n",
+        fprintf(stderr, "mix_metal: pass time %c%llu ms=%.2f calls=%.1f\n",
                 k == 1 ? 'b' : (k >> 63) ? 'r' : 'c', k & ~(1ull << 63),
                 pt_ticks[top[i]] * ns_per_tick / 1e6 / frames, pt_calls[top[i]] / frames);
     }
@@ -852,7 +852,7 @@ static void stats_maybe_report_locked(void)
     }
     os_unfair_lock_unlock(&residency_lock);
     fprintf(stderr,
-            "victory_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
+            "mix_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
             "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f r=%.1f/%.1f) "
             "bar(c=%.1f r=%.1f) amb=%.1f sdepth=%.1f clruav=%.1f res_commit=%.2f "
             "t_ms(lock=%.1f scr=%.1f enc=%.1f res=%.1f com=%.1f) "
@@ -894,7 +894,7 @@ static void say_memory(const char *when)
         }
     }
     os_unfair_lock_unlock(&residency_lock);
-    fprintf(stderr, "victory_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",
+    fprintf(stderr, "mix_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
             resident / 1073741824.0, count);
 }
@@ -1125,12 +1125,12 @@ static void mfx_init(void)
 {
     if ([MTLFXSpatialScalerDescriptor class])
         mfx_spatial_ok = [MTLFXSpatialScalerDescriptor supportsDevice:device] ? 1 : 0;
-    const char *mode = getenv("VICTORY_METALFX");
+    const char *mode = getenv("MIX_METALFX");
     mfx_spatial_enabled = mfx_spatial_ok && mode &&
         (strcasecmp(mode, "spatial") == 0 || strcmp(mode, "1") == 0);
-    const char *trace = getenv("VICTORY_METALFX_TRACE");
+    const char *trace = getenv("MIX_METALFX_TRACE");
     mfx_trace = trace && strcmp(trace, "1") == 0;
-    const char *output = getenv("VICTORY_METALFX_OUTPUT");
+    const char *output = getenv("MIX_METALFX_OUTPUT");
     if (mfx_spatial_enabled && output && output[0]) {
         unsigned w, h;
         char trailing;
@@ -1138,11 +1138,11 @@ static void mfx_init(void)
             w > 0 && h > 0 && w <= 4096 && h <= 4096) {
             mfx_drawable_size = CGSizeMake(w, h);
         } else {
-            fprintf(stderr, "victory_metal: VICTORY_METALFX_OUTPUT expects WxH (max 4096)\n");
+            fprintf(stderr, "mix_metal: MIX_METALFX_OUTPUT expects WxH (max 4096)\n");
         }
     }
     if (mode && mode[0]) {
-        fprintf(stderr, "victory_metal: MetalFX spatial %s (supported=%d, output=%lux%lu)\n",
+        fprintf(stderr, "mix_metal: MetalFX spatial %s (supported=%d, output=%lux%lu)\n",
                 mfx_spatial_enabled ? "enabled" : "unavailable or disabled",
                 mfx_spatial_ok, (unsigned long)mfx_drawable_size.width,
                 (unsigned long)mfx_drawable_size.height);
@@ -1189,7 +1189,7 @@ static id<MTLFXSpatialScaler> mfx_get_spatial_scaler(MTLPixelFormat in_fmt,
     desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
     id<MTLFXSpatialScaler> scaler = [desc newSpatialScalerWithDevice:device];
     if (!scaler) {
-        fprintf(stderr, "victory_metal: MTLFXSpatialScaler creation failed (%lux%lu -> %lux%lu)\n",
+        fprintf(stderr, "mix_metal: MTLFXSpatialScaler creation failed (%lux%lu -> %lux%lu)\n",
                 (unsigned long)in_w, (unsigned long)in_h,
                 (unsigned long)out_w, (unsigned long)out_h);
         return nil;
@@ -1227,7 +1227,7 @@ static NTSTATUS init(void *p)
             fence = [device newFence];
             for (int s = 0; s < RES_SHARDS; s++) {
                 MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
-                rd.label = [NSString stringWithFormat:@"victory-%d", s];
+                rd.label = [NSString stringWithFormat:@"mix-%d", s];
                 rd.initialCapacity = (s == 0) ? 512 : 128;
                 NSError *e = nil;
                 res_shards[s] = [device newResidencySetWithDescriptor:rd error:&e];
@@ -1260,7 +1260,7 @@ static NTSTATUS init(void *p)
         interval_ring = (u64 *)(uintptr_t)(a->interval_count);
         interval_slots = a->interval_slots;
         // Nonzero: the caller pulls the GPU time per program itself
-        // (`VICTORY_GPU_PASS_STATS`), so the encoders are sampled and the
+        // (`MIX_GPU_PASS_STATS`), so the encoders are sampled and the
         // window is handed over by `pass_stats`.
         ps_wanted = a->pass_stats != 0;
         a->max_buffer = device.maxBufferLength;
@@ -1277,7 +1277,7 @@ static NTSTATUS init(void *p)
     return 0;
 }
 
-// `VICTORY_GPU_PASS_STATS=1` (the caller's `init_args::pass_stats`): the
+// `MIX_GPU_PASS_STATS=1` (the caller's `init_args::pass_stats`): the
 // window's GPU time per pipeline handle, which the caller turns into program
 // names (`crate::pass_stats`). Packs `(handle, ticks, calls)` triples into the
 // caller's words, clears what it packed (a triple that did not fit waits for
@@ -1350,7 +1350,7 @@ static CAMetalLayer *layer;
 static void *metal_view;
 static _Atomic float fullscreen_aspect;
 
-// Headless (`VICTORY_HEADLESS=1`): present into a texture of our own instead
+// Headless (`MIX_HEADLESS=1`): present into a texture of our own instead
 // of the layer's drawable, so a run renders with no window on the screen,
 // never enters fullscreen and never waits on a display. The window's own
 // backpressure (a layer keeps three drawables in flight) is kept with three
@@ -1364,7 +1364,7 @@ static int headless(void)
 {
     int state = atomic_load(&headless_state);
     if (state < 0) {
-        const char *v = getenv("VICTORY_HEADLESS");
+        const char *v = getenv("MIX_HEADLESS");
         state = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
         atomic_store(&headless_state, state);
     }
@@ -1403,19 +1403,19 @@ static id<MTLTexture> offscreen(CGSize size)
     return offscreen_target[slot];
 }
 
-// Screenshots (`VICTORY_SHOTS=<folder>`, with `VICTORY_SHOT_TIMES=60,120`
-// and/or `VICTORY_SHOT_GAME=300,600`): the final presented image (after
+// Screenshots (`MIX_SHOTS=<folder>`, with `MIX_SHOT_TIMES=60,120`
+// and/or `MIX_SHOT_GAME=300,600`): the final presented image (after
 // MetalFX, with the UI plane) written as a PNG, each time taken once, on the
 // first present at or after it. Off unless a folder and a list are set.
 //
-// - `VICTORY_SHOT_TIMES` counts seconds after the first presented frame. The
+// - `MIX_SHOT_TIMES` counts seconds after the first presented frame. The
 //   clock is the first present, not the launch, so a run that loads for a
 //   minute has its 60 s shot at the same point of the story whatever the
 //   loading was. Two runs at different frame rates still drift apart with it,
 //   since the route waits out a load while wall time does not.
-// - `VICTORY_SHOT_GAME` counts *game* seconds: the title's own timestep,
+// - `MIX_SHOT_GAME` counts *game* seconds: the title's own timestep,
 //   `min(real frame time, clamp)` summed over the presents, the clamp being
-//   `VICTORY_TIME_STEP_MAX`'s (1/15 s without it) as `victory-loader`'s
+//   `MIX_TIME_STEP_MAX`'s (1/15 s without it) as `mix_loader`'s
 //   `time_step` snaps it. That is the clock an input script's `clock game`
 //   counts in, so the same reading is the same point of the route whatever the
 //   frame rate and whatever the loading took: the two runs of an A/B test reach
@@ -1449,14 +1449,14 @@ static void make_folders(const char *path)
 }
 
 /// The longest step the title's clamped timers take in a frame, in seconds:
-/// `VICTORY_TIME_STEP_MAX` if it asks for one, else the title's own 1/15 s.
-/// The constants are the ones `victory-loader`'s `time_step` can point the
+/// `MIX_TIME_STEP_MAX` if it asks for one, else the title's own 1/15 s.
+/// The constants are the ones `mix_loader`'s `time_step` can point the
 /// title's two loads at, and its value is taken to the nearest of them.
 static double game_clamp(void)
 {
     static const double stock = 1.0 / 15.0;
     static const double longer[9] = {0.1, 0.125, 0.2, 0.25, 1.0 / 3.0, 0.5, 0.75, 1.0, 2.0};
-    const char *v = getenv("VICTORY_TIME_STEP_MAX");
+    const char *v = getenv("MIX_TIME_STEP_MAX");
     if (!v) return stock;
     char *end = NULL;
     double asked = strtod(v, &end);
@@ -1496,15 +1496,15 @@ static int shots_parse(const char *list, double *out)
 
 static void shots_init(void)
 {
-    const char *dir = getenv("VICTORY_SHOTS");
+    const char *dir = getenv("MIX_SHOTS");
     if (!dir || !dir[0]) return;
     snprintf(shots_dir, sizeof(shots_dir), "%s", dir);
-    shot_count = shots_parse(getenv("VICTORY_SHOT_TIMES"), shots_at);
-    game_count = shots_parse(getenv("VICTORY_SHOT_GAME"), games_at);
+    shot_count = shots_parse(getenv("MIX_SHOT_TIMES"), shots_at);
+    game_count = shots_parse(getenv("MIX_SHOT_GAME"), games_at);
     if (!shot_count && !game_count) return;
     make_folders(shots_dir);
     if (shot_count) {
-        fprintf(stderr, "victory_metal: shots to %s: %d times from %.0f s since the first presented frame\n",
+        fprintf(stderr, "mix_metal: shots to %s: %d times from %.0f s since the first presented frame\n",
                 shots_dir, shot_count, shots_at[0]);
     }
 }
@@ -1528,7 +1528,7 @@ static void game_advance(u64 now)
     static double clamp = -1.0;
     if (clamp < 0.0) {
         clamp = game_clamp();
-        fprintf(stderr, "victory_metal: %d shots on the game clock, whose step is capped at %.3f s\n",
+        fprintf(stderr, "mix_metal: %d shots on the game clock, whose step is capped at %.3f s\n",
                 game_count, clamp);
     }
     if (game_last_ns) {
@@ -1582,7 +1582,7 @@ static void save_shot(const char *kind, double at, u64 frame, NSUInteger width, 
         snprintf(path, sizeof(path), "%s/%s-%04d-frame-%06llu.png",
                  shots_dir, kind, (int)at, (unsigned long long)frame);
         if (!rep) {
-            fprintf(stderr, "victory_metal: shot not saved: no bitmap for %s\n", path);
+            fprintf(stderr, "mix_metal: shot not saved: no bitmap for %s\n", path);
             return;
         }
         unsigned char *to = rep.bitmapData;
@@ -1598,11 +1598,11 @@ static void save_shot(const char *kind, double at, u64 frame, NSUInteger width, 
         }
         NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
         if (!png || ![png writeToFile:[NSString stringWithUTF8String:path] atomically:YES]) {
-            fprintf(stderr, "victory_metal: shot not saved: %s\n", path);
+            fprintf(stderr, "mix_metal: shot not saved: %s\n", path);
             return;
         }
         int on_game = strcmp(kind, "game") == 0;
-        fprintf(stderr, "victory_metal: shot saved %s (%lux%lu, %lu bytes) at frame %llu, %.1f s after the first presented frame%s%0.1f%s\n",
+        fprintf(stderr, "mix_metal: shot saved %s (%lux%lu, %lu bytes) at frame %llu, %.1f s after the first presented frame%s%0.1f%s\n",
                 path, (unsigned long)width, (unsigned long)height, (unsigned long)png.length,
                 (unsigned long long)frame, (double)(now_ns() - first_present_ns) / 1e9,
                 on_game ? ", " : "", at, on_game ? " game s" : "");
@@ -1620,7 +1620,7 @@ static void update_fullscreen_aspect(void)
         aspect = (float)(bounds.width / bounds.height);
     }
     if (aspect != atomic_exchange(&fullscreen_aspect, aspect) && aspect > 0 && mfx_trace) {
-        fprintf(stderr, "victory_metal: fullscreen aspect-fill on %.0fx%.0f view\n", bounds.width, bounds.height);
+        fprintf(stderr, "mix_metal: fullscreen aspect-fill on %.0fx%.0f view\n", bounds.width, bounds.height);
     }
 }
 
@@ -1727,11 +1727,11 @@ static NTSTATUS make_layer(void *p)
                 NSView *view = (__bridge NSView *)metal_view;
                 NSWindow *window = view.window;
                 if (window) {
-                    const char *env_commit = getenv("VICTORY_GIT_COMMIT");
-                    const char *env_branch = getenv("VICTORY_GIT_BRANCH");
+                    const char *env_commit = getenv("MIX_GIT_COMMIT");
+                    const char *env_branch = getenv("MIX_GIT_BRANCH");
                     const char *commit = (env_commit && env_commit[0]) ? env_commit : MIXVI_BUILD_COMMIT;
                     const char *branch = (env_branch && env_branch[0]) ? env_branch : MIXVI_BUILD_BRANCH;
-                    const char *env_con = getenv("VICTORY_CONSOLE");
+                    const char *env_con = getenv("MIX_CONSOLE");
                     const char *con = "Series S";
                     if (env_con && strcasecmp(env_con, "series-x") == 0) con = "Series X";
                     else if (env_con && strcasecmp(env_con, "series-s") == 0) con = "Series S";
@@ -1762,7 +1762,7 @@ static NTSTATUS make_layer(void *p)
                     }
                 }
             });
-            const char *game_mode = getenv("VICTORY_GAME_MODE");
+            const char *game_mode = getenv("MIX_GAME_MODE");
             if (headless()) {
                 // Shown, composited, never on a display, never clicked, never
                 // activated: the present goes into a texture of its own (see
@@ -1786,7 +1786,7 @@ static NTSTATUS make_layer(void *p)
                     [window setFrameOrigin:frame.origin];
                 });
             } else if (game_mode && strcmp(game_mode, "1") == 0) {
-                const char *fs = getenv("VICTORY_FULLSCREEN");
+                const char *fs = getenv("MIX_FULLSCREEN");
                 if (fs && strcmp(fs, "1") == 0) {
                     // AppKit enters a native fullscreen Space after Wine finishes
                     // attaching the view. macOS manages Game Mode for this Space.
@@ -1810,10 +1810,10 @@ static NTSTATUS make_layer(void *p)
 
 // The present pass: a full-screen triangle that samples the plane at the
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
-// an optional live FPS HUD pill (disable with VICTORY_METAL_FPS_OVERLAY=0).
+// an optional live FPS HUD pill (disable with MIX_METAL_FPS_OVERLAY=0).
 static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline;
 
-// Opt-in 2x optical-flow frame generation + adaptive 30 FPS pacing (`VICTORY_METAL_FRAMEGEN=1`).
+// Opt-in 2x optical-flow frame generation + adaptive 30 FPS pacing (`MIX_METAL_FRAMEGEN=1`).
 // Interpolates only the world plane between consecutive completed frames, composites the
 // UI/subtitles overlay and FPS HUD crisply on top of both frames, and paces the 2nd frame
 // halfway between GPU completions on a dedicated `fg_present_queue` to avoid stalling
@@ -1822,7 +1822,7 @@ static int framegen_enabled(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("VICTORY_METAL_FRAMEGEN");
+        const char *e = getenv("MIX_METAL_FRAMEGEN");
         on = (e && strcmp(e, "1") == 0) ? 1 : 0;
     }
     return on;
@@ -1959,7 +1959,7 @@ static int fg_init_pipelines(void)
     NSError *e = nil;
     id<MTLLibrary> lib = [device newLibraryWithSource:FRAMEGEN_SOURCE options:nil error:&e];
     if (!lib) {
-        fprintf(stderr, "victory_metal: framegen shader failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+        fprintf(stderr, "mix_metal: framegen shader failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         return 0;
     }
     id<MTLFunction> f_luma = [lib newFunctionWithName:@"fg_luma_down"];
@@ -1978,13 +1978,13 @@ static int fg_init_pipelines(void)
         fg_interp_pipe = [device newRenderPipelineStateWithDescriptor:d error:&e];
     }
     if (!fg_luma_pipe || !fg_flow_pipe || !fg_smooth_pipe || !fg_interp_pipe) {
-        fprintf(stderr, "victory_metal: framegen pipeline build failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+        fprintf(stderr, "mix_metal: framegen pipeline build failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         fg_interp_pipe = nil;
         return 0;
     }
-    fprintf(stderr, "victory_metal: VICTORY_METAL_FRAMEGEN=1 enabled (2x optical-flow interpolation + adaptive 30 FPS pacing)\n");
+    fprintf(stderr, "mix_metal: MIX_METAL_FRAMEGEN=1 enabled (2x optical-flow interpolation + adaptive 30 FPS pacing)\n");
     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-    fg_pace_queue = dispatch_queue_create("victory.metal.framegen.pace", attr);
+    fg_pace_queue = dispatch_queue_create("mix.metal.framegen.pace", attr);
     fg_present_queue = [device newCommandQueue];
     return 1;
 }
@@ -2223,7 +2223,7 @@ static int fps_overlay_enabled(void)
 {
     static int on = -1;
     if (on < 0) {
-        const char *e = getenv("VICTORY_METAL_FPS_OVERLAY");
+        const char *e = getenv("MIX_METAL_FPS_OVERLAY");
         on = (!e || strcmp(e, "0") != 0) ? 1 : 0;
     }
     return on;
@@ -2491,8 +2491,8 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
 }
 
 // Discord Rich Presence over Discord's local IPC Unix socket (ported from BareMetalVI).
-// Enabled by default; set VICTORY_DISCORD_RPC=0 to disable.
-// Override application ID with VICTORY_DISCORD_CLIENT_ID if desired.
+// Enabled by default; set MIX_DISCORD_RPC=0 to disable.
+// Override application ID with MIX_DISCORD_CLIENT_ID if desired.
 static const char *DISCORD_DEFAULT_CLIENT_ID = "1445160676522856458";
 static _Atomic int discord_rpc_running = 0;
 static _Atomic int discord_rpc_stop_flag = 0;
@@ -2644,9 +2644,9 @@ static int discord_connect_and_handshake(const char *client_id)
 static void *discord_rpc_loop(void *arg)
 {
     (void)arg;
-    const char *env_cid = getenv("VICTORY_DISCORD_CLIENT_ID");
+    const char *env_cid = getenv("MIX_DISCORD_CLIENT_ID");
     const char *client_id = (env_cid && env_cid[0]) ? env_cid : DISCORD_DEFAULT_CLIENT_ID;
-    const char *env_con = getenv("VICTORY_CONSOLE");
+    const char *env_con = getenv("MIX_CONSOLE");
     const char *console_name = "Xbox Series S";
     if (env_con && strcasecmp(env_con, "series-x") == 0) console_name = "Xbox Series X";
     else if (env_con && strcasecmp(env_con, "series-s") == 0) console_name = "Xbox Series S";
@@ -2661,7 +2661,7 @@ static void *discord_rpc_loop(void *arg)
         if (fd < 0) {
             fd = discord_connect_and_handshake(client_id);
             if (fd >= 0) {
-                fprintf(stderr, "victory_metal: Discord RPC connected (client_id=%s)\n", client_id);
+                fprintf(stderr, "mix_metal: Discord RPC connected (client_id=%s)\n", client_id);
             }
         }
         if (fd >= 0) {
@@ -2725,7 +2725,7 @@ static void discord_rpc_stop(void)
 
 static void discord_rpc_start(void)
 {
-    const char *v = getenv("VICTORY_DISCORD_RPC");
+    const char *v = getenv("MIX_DISCORD_RPC");
     if (v && strcmp(v, "0") == 0) return;
     if (atomic_exchange(&discord_rpc_running, 1)) return;
     atomic_store(&discord_rpc_stop_flag, 0);
@@ -2742,7 +2742,7 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     NSError *e = nil;
     id<MTLLibrary> library = [device newLibraryWithSource:PRESENT_SOURCE options:nil error:&e];
     if (!library) {
-        fprintf(stderr, "victory_metal: present shader failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+        fprintf(stderr, "mix_metal: present shader failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         return nil;
     }
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
@@ -2770,7 +2770,7 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 // present is committed behind everything submitted before it. `cpu_ns` is
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
-// Headless (`VICTORY_HEADLESS=1`) draws into a texture of the layer's size
+// Headless (`MIX_HEADLESS=1`) draws into a texture of the layer's size
 // instead of a drawable: nothing on the screen, and no display to wait for.
 struct present_args {
     u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns;
@@ -2899,14 +2899,14 @@ static NTSTATUS present(void *p)
                     [mfx_commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
                         if (done.status == MTLCommandBufferStatusCompleted && mfx_trace &&
                             !atomic_exchange(&mfx_traced_success, 1)) {
-                            fprintf(stderr, "victory_metal: MetalFX spatial completed frame %llu (%lux%lu -> %lux%lu)\n",
+                            fprintf(stderr, "mix_metal: MetalFX spatial completed frame %llu (%lux%lu -> %lux%lu)\n",
                                     (unsigned long long)mfx_frame, (unsigned long)iw,
                                     (unsigned long)ih, (unsigned long)mfx_out_w,
                                     (unsigned long)mfx_out_h);
                         } else if (done.status == MTLCommandBufferStatusError) {
                             static _Atomic u64 mfx_errors_said;
                             if (atomic_fetch_add(&mfx_errors_said, 1) < 4)
-                                fprintf(stderr, "victory_metal: MetalFX spatial command buffer failed: code %ld, %s\n",
+                                fprintf(stderr, "mix_metal: MetalFX spatial command buffer failed: code %ld, %s\n",
                                         (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
                         }
                     }];
@@ -3030,7 +3030,7 @@ static NTSTATUS present(void *p)
                     static int logged_ovl = 0;
                     if (!logged_ovl) {
                         id<MTLTexture> ov = OBJ(a->overlay);
-                        fprintf(stderr, "victory_metal: overlay active (%lux%lu fmt=%lu)\n",
+                        fprintf(stderr, "mix_metal: overlay active (%lux%lu fmt=%lu)\n",
                                 (unsigned long)ov.width, (unsigned long)ov.height, (unsigned long)ov.pixelFormat);
                         logged_ovl = 1;
                     }
@@ -3072,7 +3072,7 @@ static NTSTATUS present(void *p)
             shot_buffer = [device newBufferWithLength:shot_pitch * target.height
                                               options:MTLResourceStorageModeShared];
             if (!shot_buffer) {
-                fprintf(stderr, "victory_metal: shot not saved: no %lu MiB buffer for the %lux%lu frame\n",
+                fprintf(stderr, "mix_metal: shot not saved: no %lu MiB buffer for the %lux%lu frame\n",
                         (unsigned long)(shot_pitch * target.height / (1024 * 1024)),
                         (unsigned long)target.width, (unsigned long)target.height);
             } else {
@@ -3100,7 +3100,7 @@ static NTSTATUS present(void *p)
             if (done.status == MTLCommandBufferStatusError) {
                 static _Atomic u64 psaid;
                 if (atomic_fetch_add(&psaid, 1) < 4)
-                    fprintf(stderr, "victory_metal: present command buffer failed: code %ld, %s\n",
+                    fprintf(stderr, "mix_metal: present command buffer failed: code %ld, %s\n",
                             (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
             } else if (shot_buffer && done.status == MTLCommandBufferStatusCompleted) {
                 save_shot(shot_kind, shot_at, shot_frame, target.width, target.height,
@@ -3263,7 +3263,7 @@ static NTSTATUS release_handle(void *p)
 }
 
 // The converter's C API (Apple's Metal shader converter), loaded at run time
-// from VICTORY_MSC_LIB. The shader's DXIL container carries its root
+// from MIX_MSC_LIB. The shader's DXIL container carries its root
 // signature, which the converter honours.
 typedef struct IRCompiler IRCompiler;
 typedef struct IRObject IRObject;
@@ -3313,10 +3313,10 @@ static int load_converter(char *err, size_t errlen)
     pthread_mutex_lock(&converter_lock);
     int ok = ir.CompilerCreate != NULL;
     if (!ok) {
-        const char *path = getenv("VICTORY_MSC_LIB");
+        const char *path = getenv("MIX_MSC_LIB");
         void *h = path ? dlopen(path, RTLD_NOW | RTLD_LOCAL) : NULL;
         ok = h != NULL;
-        if (!h) snprintf(err, errlen, "dlopen %s: %s", path ? path : "(VICTORY_MSC_LIB unset)", dlerror());
+        if (!h) snprintf(err, errlen, "dlopen %s: %s", path ? path : "(MIX_MSC_LIB unset)", dlerror());
 #define SYM(field, name) if (ok && !(*(void **)&ir.field = dlsym(h, name))) { snprintf(err, errlen, "missing %s", name); ok = 0; }
         SYM(CompilerDestroy, "IRCompilerDestroy")
         SYM(ObjectCreateFromDXIL, "IRObjectCreateFromDXIL") SYM(CompileAndLink, "IRCompilerAllocCompileAndLink")
@@ -3362,13 +3362,13 @@ static void configure(IRCompiler *compiler)
     // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
     // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 10), and 0x600.
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
-    if (ir_trial_on("VICTORY_METAL_IR_NO_BOUNDS")) flags &= ~1ull;
-    if (ir_trial_on("VICTORY_METAL_IR_NO_INVARIANCE")) flags &= ~16ull;
-    if (ir_trial_on("VICTORY_METAL_IR_NO_YIELD")) yield = 0;
+    if (ir_trial_on("MIX_METAL_IR_NO_BOUNDS")) flags &= ~1ull;
+    if (ir_trial_on("MIX_METAL_IR_NO_INVARIANCE")) flags &= ~16ull;
+    if (ir_trial_on("MIX_METAL_IR_NO_YIELD")) yield = 0;
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
-    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, !ir_trial_on("VICTORY_METAL_IR_NOT_COHERENT"));
+    if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, !ir_trial_on("MIX_METAL_IR_NOT_COHERENT"));
     if (ir.FP64Emulation) ir.FP64Emulation(compiler, 1);
     if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, 1);
     if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, 1);
@@ -3431,7 +3431,7 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
 static void on_big_stack(void (^body)(void));
 
 /// Keeps a converted program (its library, entry and reflection) in memory, and
-/// keeps at most `ir_cache_max` of them (`VICTORY_METAL_IR_CACHE_ENTRIES`; 0: no
+/// keeps at most `ir_cache_max` of them (`MIX_METAL_IR_CACHE_ENTRIES`; 0: no
 /// cap): the oldest half goes when the cache is full, so a small Mac's pipeline
 /// state stays bounded instead of the 512 entries it was emptied at wholesale.
 static void ir_cache_put(NSString *key, NSArray *value)
@@ -3662,7 +3662,7 @@ static int use_binary_archive(void)
 }
 
 /// Makes a pipeline by looking in the binary archives, and, where the shards not
-/// opened yet may hold it (`VICTORY_METAL_ARCHIVE_SHARDS`), opens one more shard
+/// opened yet may hold it (`MIX_METAL_ARCHIVE_SHARDS`), opens one more shard
 /// and looks again. `nil` when no archive holds it: the caller compiles and
 /// records it.
 static id with_archive(id (^make)(NSArray<id<MTLBinaryArchive>> *archives))
@@ -4011,7 +4011,7 @@ static NTSTATUS make_depth(void *p)
 
 // The command stream: 64-bit words, each command a header word (kind in
 // bits 0-15, its length in words, header included, in bits 16-31) and its
-// operands. Kinds (crates/victory-gpu/src/metal/stream.rs keeps the same):
+// operands. Kinds (crates/mix_gpu/src/metal/stream.rs keeps the same):
 enum {
     K_DISPATCH = 1,  // pipeline, resource heap, sampler heap, tlab address, tlab bytes, groups x y z, threads x y z
     K_BARRIER = 2,   // earlier writes are visible; optional 1 ends the compute encoder
@@ -4162,7 +4162,7 @@ static const char *CLAMP_SOURCE =
     "}\n";
 
 // Compute kernels that sync a depth/stencil texture with its compute-writable twin
-// (matching crates/victory-gpu/src/twin.rs, including the 16-bit 0x37800080 scale).
+// (matching crates/mix_gpu/src/twin.rs, including the 16-bit 0x37800080 scale).
 // Apple Silicon forbids compute `access::write` on depth/stencil pixel formats, so
 // twin -> depth/stencil copies go through a scratch buffer + MTLBlitCommandEncoder
 // (with `u16_to_f32_buf` converting R16_UINT -> float32 for upgraded D16 -> Depth32Float).
@@ -4193,7 +4193,7 @@ static id<MTLComputePipelineState> sync_depth_pipeline(u64 mode)
         for (int i = 0; i < 4; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-            if (!made[i]) fprintf(stderr, "victory_metal: sync_depth[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+            if (!made[i]) fprintf(stderr, "mix_metal: sync_depth[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
     });
     return mode < 4 ? made[mode] : nil;
@@ -4207,11 +4207,11 @@ static id<MTLComputePipelineState> sync_depth_pipeline(u64 mode)
 // which is why run jd-17 held 3,061 MiB outside the set: every one of the 96
 // slots could grow to the largest submission ever seen and stay there.
 //
-// They are bounded now (`VICTORY_METAL_SCRATCH_MB`, 512 MiB together): a slot
+// They are bounded now (`MIX_METAL_SCRATCH_MB`, 512 MiB together): a slot
 // takes the size of the submission that needed it (rounded up to 64 KiB), the
 // smallest idle slot that fits is reused, the largest idle slot is replaced
 // rather than a ring of the largest size ever seen kept, and a slot no
-// submission has used for `VICTORY_METAL_SCRATCH_IDLE` submissions (600) is
+// submission has used for `MIX_METAL_SCRATCH_IDLE` submissions (600) is
 // let go. The frame line reports what they hold (`scratch_mib`).
 #define SCRATCH_SLOTS 32   /* indirect-command scratch, TLAB arguments */
 #define RECT_SLOTS 16      /* expanded rectangle lists */
@@ -4228,23 +4228,23 @@ static u64 scratch_env(const char *name, u64 fallback)
     return v ? strtoull(v, NULL, 10) : fallback;
 }
 
-/// The bytes the scratch rings may hold together (`VICTORY_METAL_SCRATCH_MB`,
+/// The bytes the scratch rings may hold together (`MIX_METAL_SCRATCH_MB`,
 /// 64 MiB on <32 GB Macs else 512 MiB; `0` no budget).
 static u64 scratch_budget_bytes(void)
 {
     static u64 v;
     static int done;
-    if (!done) { done = 1; v = scratch_env("VICTORY_METAL_SCRATCH_MB", small_mac() ? 128 : 512) << 20; }
+    if (!done) { done = 1; v = scratch_env("MIX_METAL_SCRATCH_MB", small_mac() ? 128 : 512) << 20; }
     return v;
 }
 
 /// The submissions a scratch slot may go unused before it is let go
-/// (`VICTORY_METAL_SCRATCH_IDLE`, 180 on <32 GB Macs else 600; `0` never).
+/// (`MIX_METAL_SCRATCH_IDLE`, 180 on <32 GB Macs else 600; `0` never).
 static u64 scratch_idle_submissions(void)
 {
     static u64 v;
     static int done;
-    if (!done) { done = 1; v = scratch_env("VICTORY_METAL_SCRATCH_IDLE", small_mac() ? 180 : 600); }
+    if (!done) { done = 1; v = scratch_env("MIX_METAL_SCRATCH_IDLE", small_mac() ? 180 : 600); }
     return v;
 }
 
@@ -4449,7 +4449,7 @@ static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
         for (int i = 0; i < 11; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-            if (!made[i]) fprintf(stderr, "victory_metal: clear_uav[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+            if (!made[i]) fprintf(stderr, "mix_metal: clear_uav[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
     });
     return mode < 11 ? made[mode] : nil;
@@ -4576,13 +4576,13 @@ static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
         for (int i = 0; i < 2; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-            if (!made[i]) fprintf(stderr, "victory_metal: expand_rects[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+            if (!made[i]) fprintf(stderr, "mix_metal: expand_rects[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
     });
     return made[rewrite ? 1 : 0];
 }
 
-// Compute kernels for VICTORY_AMBIENT=estimate (exact MSL mirror of ambient_estimate_set.rs::SOURCE).
+// Compute kernels for MIX_AMBIENT=estimate (exact MSL mirror of ambient_estimate_set.rs::SOURCE).
 static const char *AMBIENT_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -4872,12 +4872,12 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         MTLCompileOptions *ao = [MTLCompileOptions new];
         ao.fastMathEnabled = NO;
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:ao error:&e];
-        if (!l) fprintf(stderr, "victory_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
+        if (!l) fprintf(stderr, "mix_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         static NSString *names[7] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold"};
         for (int i = 0; i < 7; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-            if (!made[i]) fprintf(stderr, "victory_metal: ambient[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+            if (!made[i]) fprintf(stderr, "mix_metal: ambient[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
     });
     return pass < 7 ? made[pass] : nil;
@@ -4892,7 +4892,7 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:nil error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"clamp_batch"];
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
-        if (!made) fprintf(stderr, "victory_metal: indirect clamp did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
+        if (!made) fprintf(stderr, "mix_metal: indirect clamp did not build: %s\n", e.localizedDescription.UTF8String ?: "?");
     });
     return made;
 }
@@ -4990,7 +4990,7 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
         return;
     }
     say_memory("a GPU error");
-    fprintf(stderr, "victory_metal: command buffer %llu failed: code %ld, %s\n", serial, (long)e.code,
+    fprintf(stderr, "mix_metal: command buffer %llu failed: code %ld, %s\n", serial, (long)e.code,
             e.localizedDescription.UTF8String ?: "?");
 }
 
@@ -5173,19 +5173,19 @@ static NTSTATUS submit(void *p)
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         // Concurrent compute encoders allow independent dispatches between
         // explicit K_BARRIERs to overlap across Apple Silicon GPU cores
-        // (`VICTORY_METAL_SERIAL_COMPUTE=1` opts back into serial dispatch).
+        // (`MIX_METAL_SERIAL_COMPUTE=1` opts back into serial dispatch).
         static int serial_compute = -1;
         if (serial_compute < 0) {
-            const char *v = getenv("VICTORY_METAL_SERIAL_COMPUTE");
+            const char *v = getenv("MIX_METAL_SERIAL_COMPUTE");
             serial_compute = (v && strcmp(v, "1") == 0);
         }
         // Keep the compute encoder open across a clamp batch instead of ending and
-        // restarting it (`VICTORY_METAL_CLAMP_NO_RESTART=1`), which removes ~103 of
+        // restarting it (`MIX_METAL_CLAMP_NO_RESTART=1`), which removes ~103 of
         // a frame's ~200 compute encoders: one buffer barrier orders the indirect
         // command processor's fetch of the clamped args (see the clamp batch below).
         static int clamp_no_restart = -1;
         if (clamp_no_restart < 0) {
-            const char *v = getenv("VICTORY_METAL_CLAMP_NO_RESTART");
+            const char *v = getenv("MIX_METAL_CLAMP_NO_RESTART");
             clamp_no_restart = (v && strcmp(v, "1") == 0);
         }
         static id<MTLDepthStencilState> default_depth = nil;
@@ -5919,7 +5919,7 @@ static NTSTATUS submit(void *p)
                     // A failed optional copy must not cancel other work in this submission.
                     static _Atomic u64 skipped;
                     u64 n = atomic_fetch_add(&skipped, 1) + 1;
-                    if ((n & (n - 1)) == 0) fprintf(stderr, "victory_metal: depth-plane scratch unavailable (%llu)\n", n);
+                    if ((n & (n - 1)) == 0) fprintf(stderr, "mix_metal: depth-plane scratch unavailable (%llu)\n", n);
                     break;
                 }
                 id<MTLTexture> src = OBJ(o[0]), dst = OBJ(o[9]);
@@ -6341,7 +6341,7 @@ static NTSTATUS submit(void *p)
         // When this command buffer is handed to the GPU, in the same clock
         // `GPUStartTime`/`GPUEndTime` read (both are `mach_absolute_time`
         // based), written as the commit returns: what the completion handler
-        // below compares a gap against (`VICTORY_METAL_WAIT_STATS`).
+        // below compares a gap against (`MIX_METAL_WAIT_STATS`).
         __block u64 commit_ns = 0;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             // Keep pooled scratch, TLAB, rect-expand, depth-sync buffers, and local_fence alive until the GPU finishes.
@@ -6360,7 +6360,7 @@ static NTSTATUS submit(void *p)
                 record_interval(done.GPUStartTime, done.GPUEndTime);
             }
             // The GPU sat idle from the end of the last command buffer this GPU
-            // finished to the start of this one (`VICTORY_METAL_WAIT_STATS`).
+            // finished to the start of this one (`MIX_METAL_WAIT_STATS`).
             if ((gap_word || late_word) && done.status == MTLCommandBufferStatusCompleted
                 && done.GPUEndTime > done.GPUStartTime) {
                 u64 start = (u64)(done.GPUStartTime * 1e9), end = (u64)(done.GPUEndTime * 1e9);
@@ -6746,7 +6746,7 @@ static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
 // makes it a buffer of its own rather than a suballocation of a pooled heap:
 // the GPU's residency set holds a heap as one allocation, so only a buffer of
 // its own can leave the set without the others in its heap
-// (`VICTORY_METAL_WRAP_BUDGET_MB`, the pieces of a physical section).
+// (`MIX_METAL_WRAP_BUDGET_MB`, the pieces of a physical section).
 struct new_buffer_args { u64 len, exclusive, ok, handle, gpu, cpu; };
 static NTSTATUS make_buffer(void *p)
 {
@@ -7018,7 +7018,7 @@ codesign -s - -f "$so_tmp" 2>/dev/null
 
 "$cc" -O2 -shared -o "$dll_tmp" -x c - <<'C'
 /* The PE side of the Metal bridge: nothing but a module for Wine to bind
-   victory_metal.so to. VIctory finds the library's calls through ntdll. */
+   mix_metal.so to. Mix finds the library's calls through ntdll. */
 #include <windows.h>
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {

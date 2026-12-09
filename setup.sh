@@ -1,11 +1,11 @@
 #!/bin/zsh
-# One-step setup of VIctory for macOS on an Apple Silicon Mac.
+# One-step setup of Mix for macOS on an Apple Silicon Mac.
 #
 #   ./setup.sh
 #
 # It installs the tools it needs with Homebrew, builds an x86_64 Wine from
 # CodeWeavers' CrossOver source, adds Apple's D3DMetal from the Game Porting
-# Toolkit in your Downloads folder, and builds VIctory. Run it again at any
+# Toolkit in your Downloads folder, and builds Mix. Run it again at any
 # time: finished steps are skipped. The first run takes about an hour.
 set -eu
 ROOT="${0:A:h}"
@@ -43,7 +43,7 @@ if (( ${#missing} )); then
 fi
 export PATH="$BREW/opt/rustup/bin:$PATH"
 
-# 3. Rust with the Windows target VIctory is built for on a Mac.
+# 3. Rust with the Windows target Mix is built for on a Mac.
 say "setting up Rust"
 rustup show active-toolchain > /dev/null 2>&1 || rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal
 rustup target add x86_64-pc-windows-gnullvm > /dev/null
@@ -51,9 +51,9 @@ rustup target add x86_64-pc-windows-gnullvm > /dev/null
 # Wine's build breaks on paths with spaces, so the large build folders live
 # under a space-free link in the cache folder. There is one link for every
 # checkout, so it names whichever checkout ran setup last (a fleet task's
-# too): the build goes through it, and tools/macos/victory.sh and
+# too): the build goes through it, and tools/macos/mix.sh and
 # test-wine.sh take this checkout's own target/wine-cx first.
-ALIAS="$HOME/Library/Caches/victory-macos"
+ALIAS="$HOME/Library/Caches/mix-macos"
 mkdir -p "$ALIAS" "$ROOT/target"
 ln -sfn "$ROOT/target" "$ALIAS/target"
 WINE_DIR="$ALIAS/target/wine-cx"
@@ -64,7 +64,9 @@ tools/macos/build-deps.sh "$ALIAS/target/deps-x86"
 
 # 5. CrossOver Wine with the patches in tools/macos/patches and SDL2 for
 # controllers. Older installs get their server, ntdll and HID bus rebuilt.
-if [[ -x $WINE_DIR/bin/wine && "$(cat "$WINE_DIR/.victory-patches" 2> /dev/null)" == "$(tools/macos/build-crossover-wine.sh --stamp)" ]]; then
+wine_stamp="$WINE_DIR/.mix-patches"
+[[ -f $wine_stamp ]] || wine_stamp="$WINE_DIR/.victory-patches"
+if [[ -x $WINE_DIR/bin/wine && "$(cat "$wine_stamp" 2> /dev/null)" == "$(tools/macos/build-crossover-wine.sh --stamp)" ]]; then
   say "Wine already built"
 elif [[ -x $WINE_DIR/bin/wine ]]; then
   say "rebuilding Wine's server, ntdll and HID bus (a few minutes)"
@@ -117,17 +119,17 @@ else
   trap - EXIT
 fi
 
-# 7. VIctory itself.
-say "building VIctory"
-cargo build --quiet --release -p victory --target x86_64-pc-windows-gnullvm
-[[ -f victory.toml ]] || cp victory.example.toml victory.toml
-# --version starts VIctory under Wine without reading victory.toml, whose
+# 7. Mix itself.
+say "building Mix"
+cargo build --quiet --release -p mix --target x86_64-pc-windows-gnullvm
+[[ -f mix.toml || -f victory.toml ]] || cp mix.example.toml mix.toml
+# --version starts Mix under Wine without reading mix.toml, whose
 # example game_dir does not exist yet, so a fresh setup does not fail here.
-tools/macos/victory.sh --version > /dev/null 2>&1 || die "VIctory did not start under Wine. Run tools/macos/victory.sh --version to see why"
+tools/macos/mix.sh --version > /dev/null 2>&1 || die "Mix did not start under Wine. Run tools/macos/mix.sh --version to see why"
 
 print
 print -P "%F{green}Setup finished.%f"
-print "Put your own copy of the game in a folder, set game_dir in victory.toml, check it with"
-print "  tools/macos/victory.sh config"
+print "Put your own copy of the game in a folder, set game_dir in mix.toml, check it with"
+print "  tools/macos/mix.sh config"
 print "and start it with:"
-print "  tools/macos/victory.sh run --execute <the game's executable>"
+print "  tools/macos/mix.sh run --execute <the game's executable>"

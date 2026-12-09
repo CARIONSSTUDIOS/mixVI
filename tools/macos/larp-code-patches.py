@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes the table VICTORY_CODE_PATCHES reads from a larp source tree.
+"""Writes the table MIX_CODE_PATCHES reads from a larp source tree.
 
     python3 -I tools/macos/larp-code-patches.py <larp source folder> <output file>
 
@@ -7,8 +7,8 @@ larp keeps its per-program code fixes in crates/larp-shader/src/emit/by_hash/cod
 (with the shared word lists of by_hash.rs and by_hash/defrag_scan.rs). Those words
 are the title's own code with a few instructions changed, so the table is never part
 of this repository: write it outside the checkout (for example under
-~/Library/Caches/mixVI) and point VICTORY_CODE_PATCHES at it. The format is in
-crates/victory-shader/src/code_patches.rs.
+~/Library/Caches/mixVI) and point MIX_CODE_PATCHES at it. The format is in
+crates/mix_shader/src/code_patches.rs.
 """
 import re
 import sys

@@ -141,7 +141,7 @@ def whole_log(path):
 def symbolize(rows, exe, repo, count=40):
     """Names the module-relative addresses of `rows` in place.
 
-    `exe` is `victory.exe` of the build that ran, not the title: the samples this
+    `exe` is `mix.exe` of the build that ran, not the title: the samples this
     names are the runtime's own code.
     """
     wanted = [row for row in rows if row["marker"] and row["rva"]][:count]
@@ -158,7 +158,7 @@ def symbolize(rows, exe, repo, count=40):
     # `symbolize-profile.sh` appends its answer as "[0x<rva> = name (file:line)]".
     named = {}
     for line in done.stdout.splitlines():
-        found = re.search(r"victory\.exe\+0x([0-9a-fA-F]+)\s+\[0x[0-9a-fA-F]+ = (.*)\]", line)
+        found = re.search(r"(?:mix|victory)\.exe\+0x([0-9a-fA-F]+)\s+\[0x[0-9a-fA-F]+ = (.*)\]", line)
         if found:
             named[int(found.group(1), 16)] = found.group(2)
     for row in wanted:
@@ -259,9 +259,9 @@ def cpu_section(args):
         return "No `sample` output for this window.\n"
     report = cpu_report.parse(open(args.sample, errors="replace").read())
     modules = [image["image"].lstrip("+") for image in report["images"]]
-    module = "victory.exe" if "victory.exe" in modules else (modules[0] if modules else "victory.exe")
+    module = "mix.exe" if "mix.exe" in modules else (modules[0] if modules else "mix.exe")
     top = cpu_report.top(report, module, 20)
-    symbolize(top["rows"], args.victory_exe, args.repo)
+    symbolize(top["rows"], args.mix_exe, args.repo)
     parts = [f"`sample` covered {top['total_samples']} samples across {len(report['threads'])} threads; "
              f"module `{module}`"
              + (" (named through `tools/macos/symbolize-profile.sh`)" if top["base"] is not None
@@ -416,13 +416,13 @@ def main():
     parser.add_argument("--commit", default="unknown")
     parser.add_argument("--anchor", default="launch")
     parser.add_argument("--exe", default="")
-    parser.add_argument("--victory-exe", default="")
+    parser.add_argument("--mix-exe", default="")
     parser.add_argument("--pid", default="")
     parser.add_argument("--repo", default=".")
     args = parser.parse_args()
-    if not args.victory_exe:
-        args.victory_exe = os.path.join(
-            args.repo, "target", "x86_64-pc-windows-gnullvm", "release", "victory.exe"
+    if not args.mix_exe:
+        args.mix_exe = os.path.join(
+            args.repo, "target", "x86_64-pc-windows-gnullvm", "release", "mix.exe"
         )
     print(build(args))
 

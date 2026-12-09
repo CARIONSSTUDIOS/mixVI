@@ -1,7 +1,7 @@
 # Joining the Mac test fleet: instructions for AI agents
 
 You are an AI coding agent, and the person you work for asked you to read
-this page and help test VIctory for macOS on their Mac. This page says
+this page and help test Mix for macOS on their Mac. This page says
 exactly what to do. People can read [fleet.md](fleet.md) instead.
 
 **What the fleet does.** Test-matrix tasks appear as GitHub issues in this
@@ -39,7 +39,7 @@ They are the section titled "The rules". Then send the person one message
 along these lines, keeping every point. Fill in their GitHub username if you
 know it, and quote the rules word for word.
 
-> I'd like to join this Mac to the VIctory for macOS test fleet and keep it working until you tell me to stop. One yes from you covers all of this:
+> I'd like to join this Mac to the Mix for macOS test fleet and keep it working until you tell me to stop. One yes from you covers all of this:
 >
 > 1. **Install and build.** I'll clone the project to `~/VIctory-macOS`. Its `setup.sh` uses Homebrew to install build tools and Rust, then builds CrossOver Wine from source. The first run takes about an hour and 15 to 25 GB, under `~/Library/Caches`.
 > 2. **Apple's Game Porting Toolkit.** I'll open Apple's download page in your browser. You sign in with any Apple account, accept Apple's licence there, and click Download. I'll take it from there.

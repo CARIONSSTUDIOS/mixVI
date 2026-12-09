@@ -52,10 +52,10 @@ fi
 # Wine resolves its support files from its original installation.
 export WINEDLLPATH="${WINEDLLPATH:+$WINEDLLPATH:}$wine_root/lib/wine"
 export WINESERVER="${WINESERVER:-$wine_root/bin/wineserver}"
-export VICTORY_GAME_MODE=1
-config="${VICTORY_CONFIG:-victory.toml}"
+export MIX_GAME_MODE=1
+config="${MIX_CONFIG:-mix.toml}"
 if [ -f "$config" ]; then
-    export VICTORY_CONFIG="Z:$(cd "$(dirname "$config")" && pwd -P)/$(basename "$config")"
+    export MIX_CONFIG="Z:$(cd "$(dirname "$config")" && pwd -P)/$(basename "$config")"
 fi
 
 # A direct exec leaves Wine anonymous in RunningBoard, even in fullscreen.
@@ -66,12 +66,12 @@ touch "$log_dir/stdout.log" "$log_dir/game.log"
 env_args=()
 while IFS= read -r key; do
     case "$key" in
-        VICTORY_*|WINE*|ROSETTA_*|MTL_*|SDL_*|RUST_LOG|DXC_LIB|TMPDIR)
+        MIX_*|WINE*|ROSETTA_*|MTL_*|SDL_*|RUST_LOG|DXC_LIB|TMPDIR)
             env_args+=(--env "$key=${!key}") ;;
     esac
 done < <(compgen -e)
 
-if [ "${VICTORY_LOG_WINDOW:-0}" = 1 ]; then
+if [ "${MIX_LOG_WINDOW:-0}" = 1 ]; then
     /usr/bin/osascript \
         -e 'on run argv' \
         -e 'set logDir to item 1 of argv' \

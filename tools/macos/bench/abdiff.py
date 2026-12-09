@@ -5,7 +5,7 @@ Usage: abdiff.py <A_DIR> <B_DIR> [--out DIR] [--pair auto|game|wall|frame]
                  [--top N] [--scale W] [--gain G] [--max-frame-gap N]
 
 The shots of `tools/macos/bench/run.sh --shots-at` are named
-`game-<game s>-frame-<n>.png` and those of `--shots` / `VICTORY_SHOT_TIMES`
+`game-<game s>-frame-<n>.png` and those of `--shots` / `MIX_SHOT_TIMES`
 `shot-<wall s>-frame-<n>.png`; both carry the title's frame number.
 
 Pairing, the thing this exists for: shots of two runs are only comparable at the

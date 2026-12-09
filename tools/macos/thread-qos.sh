@@ -1,37 +1,37 @@
 #!/bin/sh
-# Builds the thread quality-of-service library for VICTORY_THREAD_QOS:
+# Builds the thread quality-of-service library for MIX_THREAD_QOS:
 #   tools/macos/thread-qos.sh OUTPUT_DIR WINDOWS_CC
-# It writes OUTPUT_DIR/x86_64-unix/victory_thread.so, an x86_64 macOS library
+# It writes OUTPUT_DIR/x86_64-unix/mix_thread.so, an x86_64 macOS library
 # whose one call asks the calling thread for a QoS class, and
-# OUTPUT_DIR/x86_64-windows/victory_thread.dll, a PE stub marked as a Wine
+# OUTPUT_DIR/x86_64-windows/mix_thread.dll, a PE stub marked as a Wine
 # builtin DLL. Wine loads the stub with the library as its unix side when
-# OUTPUT_DIR is on WINEDLLPATH. victory.exe finds the stub through
-# VICTORY_THREAD_QOS_DLL or by name beside itself.
+# OUTPUT_DIR is on WINEDLLPATH. mix.exe finds the stub through
+# MIX_THREAD_QOS_DLL or by name beside itself.
 #
-# It is a library of its own rather than an entry in victory_metal.so so that
+# It is a library of its own rather than an entry in mix_metal.so so that
 # the switch works with any backend and so that a Metal bridge built earlier
 # keeps working: nothing here changes that bridge's ABI.
 #
 # WINDOWS_CC is the llvm-mingw clang for x86_64-w64-mingw32. The sources are
 # kept here because the repository's asset policy allows shell scripts but not
-# C files. The library is x86_64 because victory.exe runs under Rosetta: one
+# C files. The library is x86_64 because mix.exe runs under Rosetta: one
 # process, one architecture.
 set -e
 out="$1"
 cc="$2"
 [ -n "$out" ] && [ -n "$cc" ] || { echo "usage: $0 OUTPUT_DIR WINDOWS_CC" >&2; exit 2; }
 mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
-so="$out/x86_64-unix/victory_thread.so"
-dll="$out/x86_64-windows/victory_thread.dll"
+so="$out/x86_64-unix/mix_thread.so"
+dll="$out/x86_64-windows/mix_thread.dll"
 so_tmp="$so.tmp.$$"
-dll_tmpdir=$(mktemp -d); dll_tmp="$dll_tmpdir/victory_thread.dll"
+dll_tmpdir=$(mktemp -d); dll_tmp="$dll_tmpdir/mix_thread.dll"
 trap 'rm -f "$so_tmp"; rm -rf "$dll_tmpdir"' EXIT
 
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fvisibility=hidden \
-    -Wall -Wextra -dynamiclib -install_name @rpath/victory_thread.so -o "$so_tmp" \
+    -Wall -Wextra -dynamiclib -install_name @rpath/mix_thread.so -o "$so_tmp" \
     -x c - <<'C'
-// The unix side of VICTORY_THREAD_QOS. Wine calls these entries from
-// victory.exe through ntdll's __wine_unix_call with one argument pointer, on
+// The unix side of MIX_THREAD_QOS. Wine calls these entries from
+// mix.exe through ntdll's __wine_unix_call with one argument pointer, on
 // the calling thread's unix stack. Each entry runs on the calling thread, so
 // the QoS class it asks for is that thread's.
 //
@@ -46,7 +46,7 @@ trap 'rm -f "$so_tmp"; rm -rf "$dll_tmpdir"' EXIT
 typedef int32_t NTSTATUS;
 #endif
 
-// Raised with any change; crates/victory-core/src/thread_qos.rs has the same.
+// Raised with any change; crates/mix_core/src/thread_qos.rs has the same.
 #define ABI 1
 
 struct abi_args { uint64_t abi; };
@@ -76,7 +76,7 @@ codesign -s - -f "$so_tmp" 2>/dev/null || true
 
 "$cc" -O2 -shared -o "$dll_tmp" -x c - <<'C'
 /* The PE side of the thread QoS library: nothing but a module for Wine to
-   bind victory_thread.so to. VIctory finds the library's calls through
+   bind mix_thread.so to. Mix finds the library's calls through
    ntdll. */
 #include <windows.h>
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)

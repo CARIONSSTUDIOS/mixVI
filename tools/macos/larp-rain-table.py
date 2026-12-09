@@ -9,7 +9,7 @@ where the phase holds its height range in crates/larp-game/src/hooks.rs
 (`rain_height_range`). The instructions are the title's own bytes, so the
 table is never part of this repository: write it outside the checkout (for
 example ~/Library/Caches/mixVI/larp/rain-table.rs) and build with
-VICTORY_LARP_RAIN_TABLE naming it (crates/victory-game/build.rs).
+MIX_LARP_RAIN_TABLE naming it (crates/mix_game/build.rs).
 """
 import sys
 from pathlib import Path

@@ -99,8 +99,8 @@ final class PrewarmWindow: NSObject {
             }
             progress.doubleValue = 0
         } else if let end = line.range(of: " binary archive shards opened"),
-                  line.hasPrefix("victory_metal: ") {
-            let count = line.dropFirst("victory_metal: ".count).prefix(upTo: end.lowerBound)
+                  line.hasPrefix("mix_metal: ") {
+            let count = line.dropFirst("mix_metal: ".count).prefix(upTo: end.lowerBound)
             library.stringValue = "\(count) archive shards open. Others load on demand."
         } else if let (count, percent) = phaseProgress(line, kind: "pipelines to make") {
             if library.stringValue.hasPrefix("Loading") {

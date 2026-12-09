@@ -1,7 +1,7 @@
 #!/bin/sh
 # Prints a DXIL container as text with the libdxcompiler.dylib that D3DMetal
 # ships, for reading what the recompiler emitted for a costly or wrongly
-# rendered shader (`VICTORY_SHADER_EXTRACT`, docs/reproduce-mixvi.md):
+# rendered shader (`MIX_SHADER_EXTRACT`, docs/reproduce-mixvi.md):
 #   tools/macos/dxil-disasm.sh INPUT.dxil > OUTPUT.ll
 # The tool is built once into target/dxil-disasm. The library is x86_64 only,
 # so the tool builds for x86_64 and runs under Rosetta. Keep the shaders and

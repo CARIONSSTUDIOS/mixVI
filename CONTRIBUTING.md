@@ -1,4 +1,4 @@
-# Contributing to VIctory for macOS
+# Contributing to Mix for macOS
 
 Thank you for wanting to help. The goal is simple to state: GTA VI on an Apple Silicon Mac, from a copy that the player owns. There is work here for people who know Rust, graphics, Wine, macOS or none of these yet.
 
@@ -20,13 +20,13 @@ cargo test --workspace
 WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" tools/macos/test-wine.sh --workspace --no-fail-fast
 ```
 
-Read [docs/macos.md](docs/macos.md) for how the port works and what was already found, and [docs/architecture.md](docs/architecture.md) for VIctory itself.
+Read [docs/macos.md](docs/macos.md) for how the port works and what was already found, and [docs/architecture.md](docs/architecture.md) for Mix itself.
 
 ## Where help is needed
 
 These are the open areas, roughly from most to least useful.
 
-- **World rendering.** The game reaches its world but draws little of it, on Windows too. Shader translation gaps and missing GPU features are listed in VIctory's own status table. Work on the shared crates helps every platform.
+- **World rendering.** The game reaches its world but draws little of it, on Windows too. Shader translation gaps and missing GPU features are listed in Mix's own status table. Work on the shared crates helps every platform.
 - **D3DMetal differences.** Metal and the console GPU disagree in small ways, as `sin(NaN)` showed. A test that passes on Windows and fails under D3DMetal usually points at one of these. Find it, fix it in the translator or the GPU layer, and add a test.
 - **Speed.** Rosetta, Wine and D3DMetal each cost time. Profiling the frame loop on a Mac and finding where it goes is very valuable.
 - **A native Mac host.** The long-term route replaces Wine with a native macOS host and a Metal backend. It is described at the end of `docs/macos.md`, and design discussion in an issue is welcome before any code.

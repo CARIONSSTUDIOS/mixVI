@@ -3,7 +3,7 @@
 
     python3 tools/macos/bench/logparse.py <log> [--window A:B] [--json]
 
-The numbers come from the log lines mixVI already prints (`VICTORY_METAL_STATS=1`
+The numbers come from the log lines mixVI already prints (`MIX_METAL_STATS=1`
 gives both), and the times are counted from the log's `gameinput: GameInputCreate`
 line, which `docs/reproduce-mixvi.md` uses as the run's anchor:
 

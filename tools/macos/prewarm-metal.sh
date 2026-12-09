@@ -16,7 +16,7 @@ fail() {
 }
 
 start_loading() {
-    [ "${VICTORY_PREWARM_WINDOW:-1}" != 0 ] || return 0
+    [ "${MIX_PREWARM_WINDOW:-1}" != 0 ] || return 0
     source_dir=$(cd "$(dirname "$0")" && pwd)
     window="$source_dir/../../target/mixvi-prewarm-window"
     if [ ! -x "$window" ] || [ "$source_dir/prewarm-window.swift" -nt "$window" ]; then
@@ -65,12 +65,12 @@ has_shader_entries() {
     return 1
 }
 
-[ -z "${VICTORY_METAL_NO_CACHE+x}" ] && [ "${VICTORY_METAL_NO_ARCHIVE:-0}" != 1 ] ||
+[ -z "${MIX_METAL_NO_CACHE+x}" ] && [ "${MIX_METAL_NO_ARCHIVE:-0}" != 1 ] ||
     fail 'shader warming requires Metal caching and binary archives'
 
-cache_dir=$(posix_path "${VICTORY_METAL_CACHE:-${VICTORY_CACHE_DIR:-}}")
-case "$cache_dir" in /*) ;; *) fail 'set VICTORY_METAL_CACHE to an absolute cache path' ;; esac
-rebuild=${VICTORY_PREWARM_REBUILD:-0}
+cache_dir=$(posix_path "${MIX_METAL_CACHE:-${MIX_CACHE_DIR:-}}")
+case "$cache_dir" in /*) ;; *) fail 'set MIX_METAL_CACHE to an absolute cache path' ;; esac
+rebuild=${MIX_PREWARM_REBUILD:-0}
 receipts="$cache_dir/prewarm"
 mkdir -p "$receipts"
 if [ "${4:-}" != locked ]; then
@@ -78,25 +78,25 @@ if [ "${4:-}" != locked ]; then
 fi
 title_path=$(posix_path "$title")
 [ -f "$title_path" ] || fail "game executable missing at $title_path"
-pack_path=$(posix_path "${VICTORY_PREWARM_PACK:-$(dirname "$title_path")/shaders.rpf}")
+pack_path=$(posix_path "${MIX_PREWARM_PACK:-$(dirname "$title_path")/shaders.rpf}")
 [ -f "$pack_path" ] || fail "shader pack missing at $pack_path"
 pack_dir=$(cd "$(dirname "$pack_path")" && pwd -P)
 pack_path="$pack_dir/$(basename "$pack_path")"
 
 pack_version=$(stat -f '%d:%i:%z:%m:%c' "$pack_path")
 binary_id=$(shasum -a 256 "$exe")
-converter_id=$(stat -f '%d:%i:%z:%m:%c' "${VICTORY_MSC_LIB:?set VICTORY_MSC_LIB}")
-bridge=$(posix_path "${VICTORY_METAL_DLL:?set VICTORY_METAL_DLL}")
+converter_id=$(stat -f '%d:%i:%z:%m:%c' "${MIX_MSC_LIB:?set MIX_MSC_LIB}")
+bridge=$(posix_path "${MIX_METAL_DLL:?set MIX_METAL_DLL}")
 bridge_id=$(stat -f '%d:%i:%z:%m:%c' "$bridge")
-unix_bridge="$(dirname "$(dirname "$bridge")")/x86_64-unix/victory_metal.so"
+unix_bridge="$(dirname "$(dirname "$bridge")")/x86_64-unix/mix_metal.so"
 unix_bridge_id=$(stat -f '%d:%i:%z:%m:%c' "$unix_bridge")
 host_build=$(sw_vers -buildVersion)
 wine_id=$(stat -f '%d:%i:%z:%m:%c' "$wine")
-config_path=$(posix_path "${VICTORY_CONFIG:-victory.toml}")
+config_path=$(posix_path "${MIX_CONFIG:-mix.toml}")
 config_id=
 [ ! -f "$config_path" ] || config_id=$(shasum -a 256 "$config_path")
 profile=$(
-    env | LC_ALL=C sort | sed -n '/^VICTORY_PREWARM_WINDOW=/d; /^VICTORY_PREWARM_BUILD_ROOT=/d; /^VICTORY_METAL_HUD=/d; /^VICTORY_GAME_MODE=/d; /^VICTORY_/p'
+    env | LC_ALL=C sort | sed -n '/^MIX_PREWARM_WINDOW=/d; /^MIX_PREWARM_BUILD_ROOT=/d; /^MIX_METAL_HUD=/d; /^MIX_GAME_MODE=/d; /^MIX_/p'
 )
 fingerprint=$(
     printf '%s\n' "$WINEPREFIX" "$wine_id" "$binary_id" "$config_id" "$pack_path" "$pack_version" \
@@ -105,7 +105,7 @@ fingerprint=$(
         # Launcher-only changes can affect what gets prepared even when the
         # Rust executable and bridge are byte-for-byte the same.
         source_dir=$(cd "$(dirname "$0")" && pwd)
-        shasum -a 256 "$0" "$source_dir/play-main-mac.sh" "$source_dir/victory.sh"
+        shasum -a 256 "$0" "$source_dir/play-main-mac.sh" "$source_dir/mix.sh"
     fi
 )
 fingerprint=$(printf '%s\n' "$fingerprint" | shasum -a 256 | cut -d ' ' -f 1)
@@ -127,7 +127,7 @@ if [ -s "$receipt" ]; then
     if [ "$valid_build" = 1 ] && has_shader_entries "$shader_dir" && [ -n "$(sed -n "${archives_line}p" "$receipt")" ] &&
         tail -n "+$archives_line" "$receipt" | while IFS= read -r archive; do [ -s "$archive" ] || exit 1; done; then
         printf 'Metal prewarm: using the prepared shader and pipeline caches\n' >&2
-        if [ "${VICTORY_PREWARM_WINDOW:-1}" != 0 ]; then
+        if [ "${MIX_PREWARM_WINDOW:-1}" != 0 ]; then
             log=$(mktemp "$receipts/prewarm.XXXXXXXX")
             printf 'mixVI prewarm reused\n' >"$log"
             start_loading
@@ -139,12 +139,12 @@ if [ -s "$receipt" ]; then
 fi
 
 if [ "$rebuild" = 1 ]; then
-    build_root=$(posix_path "${VICTORY_PREWARM_BUILD_ROOT:-$receipts/builds}")
-    case "$build_root" in /*) ;; *) fail 'set VICTORY_PREWARM_BUILD_ROOT to an absolute path' ;; esac
+    build_root=$(posix_path "${MIX_PREWARM_BUILD_ROOT:-$receipts/builds}")
+    case "$build_root" in /*) ;; *) fail 'set MIX_PREWARM_BUILD_ROOT to an absolute path' ;; esac
     mkdir -p "$build_root"
     build_dir=$(mktemp -d "$build_root/build.XXXXXXXX")
-    export VICTORY_SHADER_CACHE_DIR="Z:$build_dir/shaders"
-    export VICTORY_METAL_CACHE="$build_dir"
+    export MIX_SHADER_CACHE_DIR="Z:$build_dir/shaders"
+    export MIX_METAL_CACHE="$build_dir"
     cache_dir="$build_dir"
 fi
 

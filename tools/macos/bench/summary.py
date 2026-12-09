@@ -81,7 +81,7 @@ def main(argv):
             arms.setdefault(row["arm"], []).append((row["run_id"], value))
 
     if not arms:
-        print("no arm has a number for the metric: were the runs analysed with VICTORY_METAL_STATS=1?")
+        print("no arm has a number for the metric: were the runs analysed with MIX_METAL_STATS=1?")
         return 1
 
     control = arms.get("control", [])

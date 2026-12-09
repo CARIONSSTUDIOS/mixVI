@@ -304,14 +304,14 @@ failure_topic() { # BINARY::TEST NORMALISED_TEXT
         *nan* | *"not finite"*) echo numerics ;;
         *d3dmetal* | *metal*) echo d3dmetal ;;
         *wine*) echo wine ;;
-        victory_shader* | *shader*) echo shader ;;
-        victory_gpu* | *d3d12*) echo gpu ;;
-        victory_hle*) echo hle ;;
-        victory_loader* | victory_pe* | load_probe*) echo loader ;;
-        victory_formats*) echo formats ;;
-        victory_pipeline*) echo pipeline ;;
-        victory_game*) echo game-support ;;
-        victory_core*) echo core ;;
+        mix_shader* | *shader*) echo shader ;;
+        mix_gpu* | *d3d12*) echo gpu ;;
+        mix_hle*) echo hle ;;
+        mix_loader* | mix_pe* | load_probe*) echo loader ;;
+        mix_formats*) echo formats ;;
+        mix_pipeline*) echo pipeline ;;
+        mix_game*) echo game-support ;;
+        mix_core*) echo core ;;
         xtask*) echo build ;;
         *) echo other ;;
     esac

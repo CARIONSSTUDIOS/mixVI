@@ -1,33 +1,33 @@
 # Recording a frame and running it again
 
-VIctory can write down one frame of the D3D12 work its host layer sends
+Mix can write down one frame of the D3D12 work its host layer sends
 (with the memory that work reads) in a run of a title, and run that frame
 again without the title, in seconds, as often as asked: to see what the
 frame costs the GPU, and to try changes on it (a shader left out, shaders
 translated again, the submissions sent another way). Code:
-`crates/victory-gpu/src/replay`, after the Windows fork's tool of the same
+`crates/mix_gpu/src/replay`, after the Windows fork's tool of the same
 name (avatarmanz/VIctory-7900XTX).
 
 ## Recording
 
-Off unless `VICTORY_RECORD` is set: then nothing is hooked, nothing is
+Off unless `MIX_RECORD` is set: then nothing is hooked, nothing is
 read but that variable, once, when the host device is made.
 
 | variable | meaning |
 |---|---|
-| `VICTORY_RECORD=<folder>` | on; the capture goes to `<folder>\capture-<n>` (outside any source tree: a capture holds the title's data). The title's shader containers go to `<folder>\containers`, for `--retranslate` |
-| `VICTORY_RECORD_AT=w<n>` | the frame `n` presents after the world's first frame (the first that ran 500 draws on the host), as `VICTORY_CAPTURE_WORLD` counts them |
-| `VICTORY_RECORD_AT=f<n>` or `<seconds>` | the frame of present `n`, or the first one that many seconds after the host device was made |
+| `MIX_RECORD=<folder>` | on; the capture goes to `<folder>\capture-<n>` (outside any source tree: a capture holds the title's data). The title's shader containers go to `<folder>\containers`, for `--retranslate` |
+| `MIX_RECORD_AT=w<n>` | the frame `n` presents after the world's first frame (the first that ran 500 draws on the host), as `MIX_CAPTURE_WORLD` counts them |
+| `MIX_RECORD_AT=f<n>` or `<seconds>` | the frame of present `n`, or the first one that many seconds after the host device was made |
 | file `<folder>\go` | when it appears, the next frame but three is captured (looked for every 16 presents, whatever else is set) |
-| `VICTORY_RECORD_FRAMES=<n>` | frames to capture (1) |
-| `VICTORY_RECORD_ALWAYS=0` | record lists only from eight frames before the frame asked for, not from the start of the run: for a long session with the recorder waiting for its file, where the work of writing every call down all the time is not wanted. Then a list the title recorded before that and submits in the captured frame is missing (the notes say so) |
+| `MIX_RECORD_FRAMES=<n>` | frames to capture (1) |
+| `MIX_RECORD_ALWAYS=0` | record lists only from eight frames before the frame asked for, not from the start of the run: for a long session with the recorder waiting for its file, where the work of writing every call down all the time is not wanted. Then a list the title recorded before that and submits in the captured frame is missing (the notes say so) |
 
 With a launcher that takes `VAR=value` arguments, on a Mac (the paths as
 the title's process sees them):
 
-    'VICTORY_RECORD=Z:\Users\me\captures\cell' VICTORY_RECORD_AT=w70
+    'MIX_RECORD=Z:\Users\me\captures\cell' MIX_RECORD_AT=w70
 
-Pick a frame that is not one of `VICTORY_CAPTURE_WORLD`'s, nor one of the
+Pick a frame that is not one of `MIX_CAPTURE_WORLD`'s, nor one of the
 two before such a frame: those frames run diagnostics of their own, which
 a capture of them would hold.
 
@@ -92,17 +92,17 @@ submissions it still made, which replays (without the picture to compare
 with); one that is ended from outside during the first submission leaves
 none.
 
-Where the build has `VICTORY_NO_HANG_WATCHDOG=1` (docs/macos.md), set it for
+Where the build has `MIX_NO_HANG_WATCHDOG=1` (docs/macos.md), set it for
 a recording run: the title's own watchdog ends it after 30 checks a second
 apart without a finished frame, and a capture of some 15 GB written to an
 external drive can take that long.
 
 ## Running it
 
-    victory replay <folder> [--loops 5] [--timing detailed] [experiments]
+    mix replay <folder> [--loops 5] [--timing detailed] [experiments]
 
 On a Mac: `tools/macos/replay.sh <folder> ...`, which runs it under Wine in
-a prefix of its own. `<folder>` is the one given as `VICTORY_RECORD` (its
+a prefix of its own. `<folder>` is the one given as `MIX_RECORD` (its
 last capture) or a capture. Do not run it while a title runs: they share the
 GPU, and the numbers are of both. (In a checkout with `../shared/wine-cx`
 and `../shared/run-game.sh` beside it, the script uses that Wine, keeps its
@@ -146,7 +146,7 @@ times are the wall clock's:
 
 Pipelines are named as the runtime logs them (`[mesh 0123456789abcdef,
 pixel ...]`: the stages and the first 8 bytes of the BLAKE3 of the title's
-containers; our own passes `victory: <name>`), with the first 8 bytes of
+containers; our own passes `mix: <name>`), with the first 8 bytes of
 the BLAKE3 of their DXIL.
 
 ### Experiments
@@ -159,9 +159,9 @@ the BLAKE3 of their DXIL.
 | `--no-waits` | all submissions sent at once, one wait at the end; copies on the GPU stand for what the CPU wrote between them |
 | `--one-submit` | one `ExecuteCommandLists` for the whole frame |
 | `--shaders <folder>` | takes shaders from the folder where it has them: `<hash>.dxil` by the hash the runtime names the title's shader by, or `<hash>@<the pipeline's other hashes>.dxil` for a translation made for one pipeline alone; with `--compare --shaders-b <folder>` a second set, turn by turn with the first |
-| `--retranslate <folder>` | only writes that folder: the capture's shaders translated again by this build with the `VICTORY_*` switches of this run, as the runtime would give them to each pipeline |
+| `--retranslate <folder>` | only writes that folder: the capture's shaders translated again by this build with the `MIX_*` switches of this run, as the runtime would give them to each pipeline |
 | `--timing detailed` | times commands (above); `--top <n>` pipelines and pieces are listed |
-| `--wait-lists` | each list sent alone and waited for (as `VICTORY_GPU_TIMING` does in a run): the heaviest lists, with what they do |
+| `--wait-lists` | each list sent alone and waited for (as `MIX_GPU_TIMING` does in a run): the heaviest lists, with what they do |
 | `--leave-out <n>` | after the detailed report, for its `n` costliest pipelines: the frame with and without what runs each, turn by turn. What leaving one out saves is what it costs in the frame. (A pass that makes arguments for later calls cannot be left out this way: the calls then read stale ones.) |
 | `--skip-clamps` | leaves out the host layer's argument clamps (the passes, what binds them, their barriers); the calls they serve read arguments kept from a first run with them |
 | `--no-buffer-barriers`, `--no-barriers` | leaves out the barriers of buffers, or all (no valid D3D12; D3DMetal runs it) |
@@ -170,7 +170,7 @@ the BLAKE3 of their DXIL.
 | `--one-group` | every dispatch is of one thread group: what dispatches cost whatever they compute |
 | `--also "<switches>"` | after this run, another of the same capture, loaded once, with these switches (repeatable): `--also "--pace 5" --also "--compare --skip-clamps"` |
 | `--names <file>` | names for the title's shaders in the reports: lines `<hash> <name>` |
-| `--summary` | only a summary of the capture, read without a GPU, on any host (`cargo run -p victory -- replay <folder> --summary`): resources, what each submission does, which pipelines run how often and into what, the host layer's own passes |
+| `--summary` | only a summary of the capture, read without a GPU, on any host (`cargo run -p mix -- replay <folder> --summary`): resources, what each submission does, which pipelines run how often and into what, the host layer's own passes |
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from |
 | `--listing 3..7` | only writes the frame's resources and those lists' commands (no GPU needed, any host) |
 | `--image <file>` | where the picture goes |
@@ -235,7 +235,7 @@ title or a large build on a 48 GB machine.
   runs (it is kept by the name of the executable): pipelines the title
   compiled load at once, and a replay's new ones are added to it.
 
-Tests: `tools/macos/test-wine.sh -p victory-gpu --test replay` (a made-up
+Tests: `tools/macos/test-wine.sh -p mix_gpu --test replay` (a made-up
 frame through the host layer, recorded and replayed in every way: the same
 picture, buffers and textures of every format), `--test replay_big --
 --ignored --nocapture` (what a frame of a title's size costs), and the

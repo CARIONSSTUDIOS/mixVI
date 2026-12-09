@@ -28,10 +28,10 @@ enum Cmd {
     },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
-    /// List the title's 256-bit stores for `VICTORY_PATCH_WIDE` (macOS):
+    /// List the title's 256-bit stores for `MIX_PATCH_WIDE` (macOS):
     /// `cargo xtask wide-stores <cached title image> > wide-sites.txt`.
     WideStores {
-        /// The mapped title image in VIctory's cache (`images/victory-image-<hash>.dll`).
+        /// The mapped title image in Mix's cache (`images/mix-image-<hash>.dll`).
         image: PathBuf,
     },
     /// Our D3D12.X method tables beside the console SDK's (local only):

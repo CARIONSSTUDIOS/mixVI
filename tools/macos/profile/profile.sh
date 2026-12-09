@@ -8,7 +8,7 @@
 #     --window <start>:<seconds>[:<name>]
 #                       profile another window of the same run (repeatable); a
 #                       bare <window-start-s> <seconds> is the same as one of these
-#     --exe <path>      the game's executable (default $VICTORY_GAME_EXE)
+#     --exe <path>      the game's executable (default $MIX_GAME_EXE)
 #     --attach <pid>    profile a game that is already running
 #     --from launch|frame
 #                       what a window's start counts from: the moment the game
@@ -35,9 +35,9 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
 out_root="${MIXVI_REPORTS:-$HOME/mixVI-reports}"
-lock="$HOME/Library/Caches/victory-macos/game.lock"
+lock="$HOME/Library/Caches/mix-macos/game.lock"
 sample_seconds=20
-exe="${VICTORY_GAME_EXE:-}"
+exe="${MIX_GAME_EXE:-}"
 attach=""
 anchor="launch"
 name=""
@@ -108,19 +108,19 @@ stop_game() {
 }
 trap stop_game EXIT
 trap 'exit 130' INT TERM HUP
-before=$(/usr/bin/pgrep -f -- "victory.exe" 2>/dev/null | tr '\n' ' ')
+before=$(/usr/bin/pgrep -f -- "mix.exe" 2>/dev/null | tr '\n' ' ')
 if [ -z "$attach" ]; then
     say "starting the game"
     : > "$log"
     (
         cd "$repo"
         exec /usr/bin/lockf -k "$lock" /usr/bin/env \
-            VICTORY_GAME_MODE=0 \
-            VICTORY_MIXVI_PROFILE=1 \
-            VICTORY_GPU=metal \
-            VICTORY_PREWARM=0 \
-            VICTORY_METAL_STATS=1 \
-            VICTORY_METAL_PROFILE_LABELS=1 \
+            MIX_GAME_MODE=0 \
+            MIX_MIXVI_PROFILE=1 \
+            MIX_GPU=metal \
+            MIX_PREWARM=0 \
+            MIX_METAL_STATS=1 \
+            MIX_METAL_PROFILE_LABELS=1 \
             ${extra_env[@]+"${extra_env[@]}"} \
             tools/macos/play-main-mac.sh "$exe" --console series-s
     ) >> "$log" 2>&1 &
@@ -133,7 +133,7 @@ else
 fi
 
 find_game() {
-    # The Wine process that runs the title: `victory.exe run --execute <image>`.
+    # The Wine process that runs the title: `mix.exe run --execute <image>`.
     # Matching the loader's own name keeps shells and other runs' launchers out
     # (`pgrep` sees any command line holding the image's path). Only processes
     # that were not running before this launch count: another worker's game is
@@ -141,13 +141,13 @@ find_game() {
     # and wrong.
     local base first pid
     base=$(basename "${exe:-}")
-    for pid in $(/usr/bin/pgrep -f -- "victory.exe" 2>/dev/null); do
+    for pid in $(/usr/bin/pgrep -f -- "mix.exe" 2>/dev/null); do
         case "$pid" in
             "$$"|"$launcher") continue ;;
         esac
         case " $before " in *" $pid "*) continue ;; esac
         first=$(ps -p "$pid" -o command= 2>/dev/null | awk '{print $1}')
-        case "$first" in *victory.exe) ;; *) continue ;; esac
+        case "$first" in *mix.exe) ;; *) continue ;; esac
         ps -p "$pid" -o command= 2>/dev/null | grep -q -- "$base" || continue
         printf '%s\n' "$pid"
         return 0

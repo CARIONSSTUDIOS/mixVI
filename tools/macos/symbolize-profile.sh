@@ -1,20 +1,20 @@
 #!/bin/zsh
-# Names the victory.exe addresses in a VICTORY_PROFILE report (crates/victory-gpu/src/profile.rs).
+# Names the mix.exe addresses in a MIX_PROFILE report (crates/mix_gpu/src/profile.rs).
 #
-#   tools/macos/symbolize-profile.sh <report> [<victory.exe>] > <report>.named.txt
+#   tools/macos/symbolize-profile.sh <report> [<mix.exe>] > <report>.named.txt
 #
 # The release build keeps line tables (Cargo.toml: debug = "line-tables-only"), so LLVM's
-# symbolizer gives each victory.exe+0x... its function, the function it is inlined into and the
+# symbolizer gives each mix.exe+0x... its function, the function it is inlined into and the
 # source line; the script appends them to every line that holds such an address. Give it the
-# victory.exe of the same build as the run (the run log's commit line names it); the default is
+# mix.exe of the same build as the run (the run log's commit line names it); the default is
 # this checkout's release build. Title and system addresses are left as they are: the title's
 # stay RVAs. LLVM_BIN names LLVM's tools (Homebrew's llvm by default); PROFILE_MODULE another
 # image of ours by its name in the report (a test executable, say).
 set -eu
-(( $# >= 1 )) || { print -u2 "usage: tools/macos/symbolize-profile.sh <report> [<victory.exe>]"; exit 2; }
+(( $# >= 1 )) || { print -u2 "usage: tools/macos/symbolize-profile.sh <report> [<mix.exe>]"; exit 2; }
 report=$1
-exe=${2:-${0:A:h:h:h}/target/x86_64-pc-windows-gnullvm/release/victory.exe}
-module=${PROFILE_MODULE:-victory.exe}
+exe=${2:-${0:A:h:h:h}/target/x86_64-pc-windows-gnullvm/release/mix.exe}
+module=${PROFILE_MODULE:-mix.exe}
 llvm=${LLVM_BIN:-/opt/homebrew/opt/llvm/bin}
 [[ -x $llvm/llvm-symbolizer && -x $llvm/llvm-readobj ]] || { print -u2 "symbolize-profile.sh: no llvm-symbolizer in $llvm (brew install llvm, or set LLVM_BIN)"; exit 2; }
 [[ -f $exe ]] || { print -u2 "symbolize-profile.sh: no $exe"; exit 2; }

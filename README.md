@@ -1,6 +1,6 @@
 # mixVI
 
-mixVI runs the Xbox Series build of Grand Theft Auto VI on Apple Silicon Macs. It is built on the [VIctory](https://github.com/Marvisak/VIctory) console runtime. The game's x86-64 executable runs under CrossOver Wine and Rosetta 2, and its graphics go straight to Metal through mixVI's bridge, with MetalFX upscaling.
+mixVI runs the Xbox Series build of Grand Theft Auto VI on Apple Silicon Macs. Its Mix runtime is based on [VIctory](https://github.com/Marvisak/VIctory). The game's x86-64 executable runs under CrossOver Wine and Rosetta 2, and its graphics go straight to Metal through mixVI's bridge, with MetalFX upscaling.
 
 This build replaces large parts of mixVI's own streaming, memory and shader code with code ported from **larp**, a Windows fork of VIctory, in the GIMZZY build of 5 December 2026. larp fixes texture streaming, lighting and shadows on PC. mixVI brings those fixes to the Mac's unified memory.
 
@@ -77,23 +77,25 @@ mixVI's own fixes to the texture system keep a handle's texture in place until a
 
 ## Play
 
+Use `MIX_*` for runtime switches, `tools/macos/mix.sh` for the command-line launcher, and `mix.toml` for local configuration. An existing `victory.toml` is read when `mix.toml` is absent. Rebuild the Metal bridge after upgrading from a build that used the old executable and bridge names.
+
 ```sh
 game_dir="/Volumes/YourDrive/YourGameFolder"
-export VICTORY_GAME_DIR="Z:$game_dir"
-export VICTORY_MIXVI_PROFILE=1
+export MIX_GAME_DIR="Z:$game_dir"
+export MIX_MIXVI_PROFILE=1
 tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console series-s
 ```
 
 The first launch translates every shader and builds every Metal pipeline. That takes about 11 minutes on an M4, and later launches reuse the result. At the start the game log prints `larp mips on`, `larp rain on` and the code patches applied.
 
-To rebuild every shader and pipeline from scratch, set `VICTORY_PREWARM_REBUILD=1`. Each larp piece can be turned off for a comparison: `VICTORY_LARP_MIPS=0`, `VICTORY_LARP_LANE_PAIRS=0`, `VICTORY_LARP_RAIN=0`. [docs/macos.md](docs/macos.md) lists every switch.
+To rebuild every shader and pipeline from scratch, set `MIX_PREWARM_REBUILD=1`. Each larp piece can be turned off for a comparison: `MIX_LARP_MIPS=0`, `MIX_LARP_LANE_PAIRS=0`, `MIX_LARP_RAIN=0`. [docs/macos.md](docs/macos.md) lists every switch.
 
 ## Documentation
 
 - [docs/reproduce-mixvi.md](docs/reproduce-mixvi.md): set-up, test routes, and every change with its measurements.
 - [WHATS-NEW.md](WHATS-NEW.md): the latest changes.
 - [docs/macos.md](docs/macos.md): every Mac problem and fix, and every switch.
-- [docs/architecture.md](docs/architecture.md): how VIctory works.
+- [docs/architecture.md](docs/architecture.md): how Mix works.
 - [DEVELOPING.md](DEVELOPING.md): how changes are made and measured. AI coding tools start from [AGENTS.md](AGENTS.md).
 - [docs/asset-policy.md](docs/asset-policy.md): nothing from the game may be committed.
 

@@ -1029,6 +1029,11 @@ impl Metal {
             // whether any program does it, not only the one asked about
             // (`VICTORY_UAV_STANDIN_FIX` is the fix).
             let (uav_standins, uav_standins_by_program) = crate::uav_standin::take();
+            // mac: and which door each one took (`uav_standins_why`), which is
+            // what says whether the count is a hole: a slot whose record names
+            // no texture (`null`) is one D3D12 drops the stores of too, where a
+            // named one whose make brought nothing (`make_failed`) is not.
+            let uav_standins_why = crate::uav_standin::doors();
             // mac: and why a writable view could not be made, which says
             // whether a later frame can repair it (`no_memory`) or nothing can
             // without a different rule (`unaligned`, `format`, `block`,
@@ -1174,6 +1179,7 @@ impl Metal {
                 buffer_by_design,
                 uav_standins,
                 uav_standins_by_program = ?uav_standins_by_program,
+                uav_standins_why = ?uav_standins_why,
                 uav_view_refusals = ?uav_view_refusals,
                 make_failed_why = ?make_failed_why,
                 standin_retries = ?standin_retries,

@@ -32,12 +32,38 @@
 //! on: it is one atomic add per stand-in UAV a stage names, and a run that
 //! shows `uav_standins=0` everywhere says the door is closed for every
 //! program, not just this one. Plain std, so its rules' tests run everywhere.
+//!
+//! # Which door the count is made of, and why it needed one
+//!
+//! [`loses_writes`] does not ask what *kind* of slot stands in, so the count
+//! is two different things at once. A **texture** unordered view that stands
+//! in binds a 1×1 null texture of the view's type ([`crate::descriptor::metal`]'s
+//! `null_view`), whose `usage` includes shader writes: the dispatch's stores
+//! land in it, which is a real hole. A **buffer** unordered view that stands
+//! in has to have been refused by `typed_view`, which [`refusals`] counts
+//! apart.
+//!
+//! So the counts have to be read together, and run `n18-last`
+//! (`~/MIXVI-runs/n18-last/game.log`) says which of the two it is: its
+//! `uav_view_refusals` is `-` in 57 of 58 windows and `no_memory:1` in the
+//! other, where `uav_standins` runs 27,823 to 97,622 in the same 47 windows.
+//! A typed buffer view was therefore refused about never, and the counted
+//! slots are texture unordered views standing in.
+//!
+//! [`doors`] is what remains to be known: the 1×1 a *named* texture's late
+//! copy leaves behind is a store that lands nowhere and that the next frame
+//! may repair, where a `null` one is a record naming no texture at all —
+//! D3D12 reads zeros through it and drops its stores too, on the console as
+//! here. Both land in `uav_standins`, so the number is not by itself a
+//! measurement of lost lighting; the doors are.
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::standin_why::{STUCK_NAMES, StandIn};
 
 /// Programs the line keeps at once, past it a new program is dropped into
 /// `dropped` rather than growing the window's line.
@@ -66,19 +92,78 @@ static COUNT: AtomicU64 = AtomicU64::new(0);
 /// dispatch has its own program cannot grow the window's line.
 static PROGRAMS: Mutex<(Vec<(u64, u64)>, u64)> = Mutex::new((Vec::new(), 0));
 
+/// The doors the window's counted reads took, in [`STUCK_NAMES`]' order: the
+/// reason the slot recorded, or the last one (`other`) for a slot that
+/// recorded none. This is what says which of them a run can repair — see
+/// [`doors`].
+static DOORS: [AtomicU64; STUCK_NAMES.len()] = [const { AtomicU64::new(0) }; STUCK_NAMES.len()];
+
+/// Which of [`STUCK_NAMES`] a counted read's door is.
+fn door(why: Option<StandIn>) -> usize {
+    why.map_or(STUCK_NAMES.len() - 1, |why| why as usize - 1)
+}
+
 /// One stand-in UAV of the program the title names `program` (`u43`–`u50` and
 /// every other program's, so the count is the whole run's and not this
-/// pass's). Always counted: one atomic add on an event that is rare by
-/// construction.
-pub(crate) fn note(program: &str) {
+/// pass's), with the reason the slot recorded for standing in. Always counted:
+/// one atomic add on an event that is rare by construction.
+pub(crate) fn note(program: &str, why: Option<StandIn>) {
     let Ok(program) = u64::from_str_radix(program, 16) else { return };
     COUNT.fetch_add(1, Ordering::Relaxed);
+    DOORS[door(why)].fetch_add(1, Ordering::Relaxed);
     let mut programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
     let room = programs.0.len() < KEPT;
     match programs.0.iter_mut().find(|(p, _)| *p == program) {
         Some((_, n)) => *n += 1,
         None if room => programs.0.push((program, 1)),
         None => programs.1 += 1,
+    }
+}
+
+/// The doors the window's counted reads took, since the last call: what the
+/// frame line prints as `uav_standins_why=not_cached:396000,null:2`.
+///
+/// It is the half of [`take`] that says whether the count is a hole. A
+/// `null` is a record naming no texture at all, which D3D12 reads as zeros
+/// and drops the stores of too, so it is one where this port loses nothing
+/// the console kept. `not_cached`, `refused`, `target_waiting` and
+/// `target_depth` are slots a make the recording schedules repairs. Only
+/// `make_failed` and `wrap_gone` are stores that land nowhere and that
+/// nothing picks up again.
+pub(crate) fn doors() -> Doors {
+    let mut counts = [0u64; STUCK_NAMES.len()];
+    for (count, slot) in counts.iter_mut().zip(DOORS.iter()) {
+        *count = slot.swap(0, Ordering::Relaxed);
+    }
+    Doors(counts)
+}
+
+/// [`doors`] as the frame line prints it.
+pub(crate) struct Doors([u64; STUCK_NAMES.len()]);
+
+impl std::fmt::Debug for Doors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut named = false;
+        for (&why, n) in STUCK_NAMES.iter().zip(self.0) {
+            if n == 0 {
+                continue;
+            }
+            if named {
+                f.write_str(",")?;
+            }
+            named = true;
+            write!(f, "{why}:{n}")?;
+        }
+        if named { Ok(()) } else { f.write_str("-") }
+    }
+}
+
+impl Doors {
+    /// The reads the doors account for, which is what the count beside them
+    /// says: a read counted in one and not the other makes the line lie.
+    #[cfg(test)]
+    pub(crate) fn total(&self) -> u64 {
+        self.0.iter().sum()
     }
 }
 
@@ -233,23 +318,54 @@ mod tests {
     #[test]
     fn the_window_line_counts_the_programs_largest_first() {
         let _ = take();
+        let _ = doors();
         assert_eq!(format!("{:?}", take().1), "-", "a window that named none");
-        note("not a hash");
+        note("not a hash", None);
         assert_eq!(take().0, 0, "a program the title names in no base sixteen");
-        note("00000000000000aa");
-        note("39f0e9aeb156a61c");
-        note("39f0e9aeb156a61c");
+        note("00000000000000aa", None);
+        note("39f0e9aeb156a61c", None);
+        note("39f0e9aeb156a61c", None);
         let (count, line) = take();
         assert_eq!(count, 3);
         assert_eq!(format!("{line:?}"), "39f0e9aeb156a61c:2,00000000000000aa:1");
         assert_eq!(take().0, 0, "taken, so the next window starts empty");
         for i in 0..(KEPT as u64 + 4) {
-            note(&format!("{i:016x}"));
+            note(&format!("{i:016x}"), None);
         }
         let (count, line) = take();
         assert_eq!(count, KEPT as u64 + 4, "every one is counted");
         assert_eq!(line.0.len(), KEPT, "the line keeps {KEPT}");
         assert_eq!(line.1, 4, "and says how many programs it had no room for");
+        let _ = doors();
+
+        // The doors are the same tally's, so they are asserted here too: each
+        // counted read lands under the reason its slot recorded, and a slot
+        // that recorded none lands under the last name (`other`), so the sum of
+        // the doors is always the count.
+        assert_eq!(format!("{:?}", doors()), "-", "a window that counted none");
+        note("39f0e9aeb156a61c", Some(StandIn::NotCached));
+        note("39f0e9aeb156a61c", Some(StandIn::MakeNull));
+        note("39f0e9aeb156a61c", None);
+        assert_eq!(format!("{:?}", doors()), "not_cached:1,null:1,other:1");
+        assert_eq!(doors().total(), 0, "taken");
+        note("39f0e9aeb156a61c", Some(StandIn::MakeFailed));
+        note("39f0e9aeb156a61c", Some(StandIn::WrapGone));
+        assert_eq!(
+            format!("{:?}", doors()),
+            "make_failed:1,wrap_gone:1",
+            "the names `stuck_why` already uses, in its order"
+        );
+        // The two halves of the window's line describe the same reads: a read
+        // the count counts and the doors do not makes the line lie about which
+        // door it took. Both start empty here, so both must end at three.
+        let _ = take();
+        for why in [None, Some(StandIn::NotCached), Some(StandIn::MakeNull)] {
+            note("39f0e9aeb156a61c", why);
+        }
+        let (count, _) = take();
+        assert_eq!(count, 3);
+        assert_eq!(doors().total(), count, "the doors add up to the count");
+        assert_eq!(format!("{:?}", doors()), "-", "taken, so the next window starts empty");
     }
 
     /// The refusal counts are the process's too, so they are one test as well.

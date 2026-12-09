@@ -1773,7 +1773,7 @@ impl Recording {
                         twin.stands_in(index),
                         twin.buffer_by_design(index),
                     ) {
-                        crate::uav_standin::note(&named.hash);
+                        crate::uav_standin::note(&named.hash, twin.stand_in_reason(index));
                         self.uav_dummy = Some((index, twin));
                     }
                     // mac: one read of this stage of this draw, for a program

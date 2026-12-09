@@ -1710,6 +1710,155 @@ static CGSize fit_layer(void)
     return size;
 }
 
+static atomic_int fps_overlay_state = -1;
+static atomic_int framegen_state = -1;
+
+static int fps_overlay_enabled(void)
+{
+    int cur = atomic_load(&fps_overlay_state);
+    if (cur < 0) {
+        const char *e = getenv("MIX_METAL_FPS_OVERLAY");
+        cur = (!e || strcmp(e, "0") != 0) ? 1 : 0;
+        atomic_store(&fps_overlay_state, cur);
+    }
+    return cur;
+}
+
+static int framegen_enabled(void)
+{
+    int cur = atomic_load(&framegen_state);
+    if (cur < 0) {
+        const char *e = getenv("MIX_METAL_FRAMEGEN");
+        cur = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        atomic_store(&framegen_state, cur);
+    }
+    return cur;
+}
+
+@interface MixVIMenuTarget : NSObject
+@property (nonatomic, weak) NSWindow *gameWindow;
+@end
+
+@implementation MixVIMenuTarget
+- (void)toggleFullscreen:(id)sender {
+    if (self.gameWindow) {
+        [self.gameWindow toggleFullScreen:nil];
+    }
+}
+- (void)toggleFpsOverlay:(NSMenuItem *)sender {
+    int next = fps_overlay_enabled() ? 0 : 1;
+    atomic_store(&fps_overlay_state, next);
+    sender.state = next ? NSControlStateValueOn : NSControlStateValueOff;
+}
+- (void)toggleFrameGen:(NSMenuItem *)sender {
+    int next = framegen_enabled() ? 0 : 1;
+    atomic_store(&framegen_state, next);
+    sender.state = next ? NSControlStateValueOn : NSControlStateValueOff;
+}
+- (void)openLogs:(id)sender {
+    const char *dir = getenv("MIXVI_LOG_DIR");
+    if (dir && dir[0]) {
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:[NSString stringWithUTF8String:dir]]];
+    }
+}
+- (void)quitGame:(id)sender {
+    [NSApp terminate:nil];
+}
+@end
+
+static MixVIMenuTarget *menu_target = nil;
+
+static void configure_macos_app(NSWindow *window)
+{
+    [[NSProcessInfo processInfo] setProcessName:@"mixVI"];
+    typedef CFTypeRef (*ls_get_asn_fn)(void);
+    typedef OSStatus (*ls_set_info_fn)(int, CFTypeRef, CFStringRef, CFTypeRef, CFDictionaryRef *);
+    ls_get_asn_fn ls_get_asn = (ls_get_asn_fn)dlsym(RTLD_DEFAULT, "_LSGetCurrentApplicationASN");
+    ls_set_info_fn ls_set_info = (ls_set_info_fn)dlsym(RTLD_DEFAULT, "_LSSetApplicationInformationItem");
+    CFStringRef *ls_disp_key = (CFStringRef *)dlsym(RTLD_DEFAULT, "_kLSDisplayNameKey");
+    if (ls_get_asn && ls_set_info && ls_disp_key && *ls_disp_key) {
+        CFTypeRef asn = ls_get_asn();
+        if (asn) {
+            ls_set_info(-2, asn, *ls_disp_key, CFSTR("mixVI"), NULL);
+            ls_set_info(-2, asn, kCFBundleNameKey, CFSTR("mixVI"), NULL);
+        }
+    }
+
+    const char *icon_path = getenv("MIX_APP_ICON");
+    if (icon_path && icon_path[0]) {
+        NSImage *app_icon = [[NSImage alloc] initWithContentsOfFile:[NSString stringWithUTF8String:icon_path]];
+        if (app_icon) {
+            [NSApp setApplicationIconImage:app_icon];
+            [NSApp.dockTile display];
+        }
+    }
+
+    if (window) {
+        NSString *titleStr = window.title.length > 0 ? window.title : @"mixVI";
+        window.titleVisibility = NSWindowTitleHidden;
+        NSTitlebarAccessoryViewController *acc = [[NSTitlebarAccessoryViewController alloc] init];
+        acc.layoutAttribute = NSLayoutAttributeLeading;
+        NSTextField *titleField = [NSTextField labelWithString:titleStr];
+        titleField.font = [NSFont titleBarFontOfSize:0];
+        titleField.textColor = [NSColor labelColor];
+        titleField.lineBreakMode = NSLineBreakByTruncatingTail;
+        titleField.translatesAutoresizingMaskIntoConstraints = NO;
+        NSView *container = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 22)];
+        [container addSubview:titleField];
+        [NSLayoutConstraint activateConstraints:@[
+            [titleField.leadingAnchor constraintEqualToAnchor:container.leadingAnchor constant:6],
+            [titleField.trailingAnchor constraintLessThanOrEqualToAnchor:container.trailingAnchor constant:-8],
+            [titleField.centerYAnchor constraintEqualToAnchor:container.centerYAnchor],
+        ]];
+        acc.view = container;
+        [window addTitlebarAccessoryViewController:acc];
+    }
+    menu_target = [[MixVIMenuTarget alloc] init];
+    menu_target.gameWindow = window;
+
+    NSMenu *mainMenu = [[NSMenu alloc] init];
+
+    NSMenuItem *appItem = [[NSMenuItem alloc] init];
+    appItem.title = @"mixVI";
+    [mainMenu addItem:appItem];
+    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"mixVI"];
+    [appMenu addItemWithTitle:@"About mixVI" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    if (getenv("MIXVI_LOG_DIR")) {
+        NSMenuItem *logsItem = [appMenu addItemWithTitle:@"Open Logs Folder" action:@selector(openLogs:) keyEquivalent:@"l"];
+        logsItem.target = menu_target;
+        [appMenu addItem:[NSMenuItem separatorItem]];
+    }
+    NSMenuItem *quitItem = [appMenu addItemWithTitle:@"Quit mixVI" action:@selector(quitGame:) keyEquivalent:@"q"];
+    quitItem.target = menu_target;
+    appItem.submenu = appMenu;
+
+    NSMenuItem *controlsItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:controlsItem];
+    NSMenu *controlsMenu = [[NSMenu alloc] initWithTitle:@"Controls"];
+    NSMenuItem *fpsItem = [controlsMenu addItemWithTitle:@"FPS Overlay" action:@selector(toggleFpsOverlay:) keyEquivalent:@""];
+    fpsItem.target = menu_target;
+    fpsItem.state = fps_overlay_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
+    NSMenuItem *fgItem = [controlsMenu addItemWithTitle:@"Frame Generation (2x)" action:@selector(toggleFrameGen:) keyEquivalent:@""];
+    fgItem.target = menu_target;
+    fgItem.state = framegen_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
+    [controlsMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *fsItem = [controlsMenu addItemWithTitle:@"Toggle Fullscreen" action:@selector(toggleFullscreen:) keyEquivalent:@"f"];
+    fsItem.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+    fsItem.target = menu_target;
+    controlsItem.submenu = controlsMenu;
+
+    NSMenuItem *windowItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:windowItem];
+    NSMenu *windowMenu = [[NSMenu alloc] initWithTitle:@"Window"];
+    [windowMenu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+    [windowMenu addItemWithTitle:@"Bring All to Front" action:@selector(arrangeInFront:) keyEquivalent:@""];
+    windowItem.submenu = windowMenu;
+    [NSApp setWindowsMenu:windowMenu];
+
+    [NSApp setMainMenu:mainMenu];
+}
+
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
 struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
 static NTSTATUS make_layer(void *p)
@@ -1767,7 +1916,13 @@ static NTSTATUS make_layer(void *p)
                         }];
                     }
                     if (!headless()) {
+                        configure_macos_app(window);
                         restore_window_frame(window);
+                        [[NSDistributedNotificationCenter defaultCenter]
+                            postNotificationName:@"org.mixvi.game.windowReady"
+                                          object:nil
+                                        userInfo:nil
+                              deliverImmediately:YES];
                         for (NSString *event in @[NSWindowDidMoveNotification, NSWindowDidResizeNotification, NSWindowWillCloseNotification]) {
                             [center addObserverForName:event object:window queue:nil usingBlock:^(NSNotification *note) {
                                 save_window_frame(window);
@@ -1835,15 +1990,7 @@ static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pi
 // UI/subtitles overlay and FPS HUD crisply on top of both frames, and paces the 2nd frame
 // halfway between GPU completions on a dedicated `fg_present_queue` to avoid stalling
 // `nextDrawable` or queuing behind the next frame's render work. Auto-bypasses when native FPS >= 26.
-static int framegen_enabled(void)
-{
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("MIX_METAL_FRAMEGEN");
-        on = (e && strcmp(e, "1") == 0) ? 1 : 0;
-    }
-    return on;
-}
+// 2x optical-flow frame generation + adaptive 30 FPS pacing (framegen_enabled() defined above).
 
 static NSString *const FRAMEGEN_SOURCE =
     @"#include <metal_stdlib>\n"
@@ -2236,15 +2383,7 @@ static NSString *const PRESENT_SOURCE = @
     "    return bg;\n"
     "}\n";
 
-static int fps_overlay_enabled(void)
-{
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("MIX_METAL_FPS_OVERLAY");
-        on = (!e || strcmp(e, "0") != 0) ? 1 : 0;
-    }
-    return on;
-}
+// fps_overlay_enabled() defined above.
 
 static uint8_t hud_char_code(char ch)
 {

@@ -8,10 +8,10 @@ import SwiftUI
 extension View {
     @ViewBuilder func card(_ radius: CGFloat = 22) -> some View {
         if #available(macOS 26, *) {
-            padding(16).glassEffect(.regular.tint(.black.opacity(0.24)), in: .rect(cornerRadius: radius))
+            padding(16).glassEffect(.regular.tint(.black.opacity(0.38)), in: .rect(cornerRadius: radius))
         } else {
             padding(16)
-                .background(.black.opacity(0.24), in: RoundedRectangle(cornerRadius: radius))
+                .background(.black.opacity(0.38), in: RoundedRectangle(cornerRadius: radius))
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: radius))
         }
     }
@@ -66,12 +66,13 @@ struct Backdrop: View {
                 ],
                 colors: theme.colors)
         }
+        .overlay(.black.opacity(0.28))
         .ignoresSafeArea()
     }
 }
 
-/// The title's own splash from the game folder, darkened at the edges so the
-/// cards and the title stay readable.
+/// The title's own splash from the game folder, darkened so Liquid Glass cards
+/// and white typography stay crisp and legible everywhere.
 struct SplashBackdrop: View {
     let image: NSImage
 
@@ -81,9 +82,10 @@ struct SplashBackdrop: View {
                 .resizable()
                 .scaledToFill()
                 .frame(width: geo.size.width, height: geo.size.height)
+                .blur(radius: 2)
                 .clipped()
                 .overlay(
-                    LinearGradient(colors: [.black.opacity(0.58), .black.opacity(0.16), .black.opacity(0.55)],
+                    LinearGradient(colors: [.black.opacity(0.74), .black.opacity(0.52), .black.opacity(0.76)],
                                    startPoint: .top, endPoint: .bottom))
         }
         .ignoresSafeArea()
@@ -187,6 +189,7 @@ struct ContentView: View {
         return Button {
             model.page = item
             if item == .caches { model.refreshCaches() }
+            if item == .controls { model.refreshControllers() }
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: item.symbol)
@@ -225,6 +228,7 @@ struct ContentView: View {
         case .home: homePage(wide: wide)
         case .picture: picturePage
         case .performance: performancePage
+        case .controls: controlsPage
         case .builds: buildsPage
         case .runs: runsPage
         case .caches: cachesPage
@@ -237,6 +241,9 @@ struct ContentView: View {
     private func homePage(wide: Bool) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             bannerCard
+            if model.isPrewarming {
+                prewarmCard
+            }
             if wide {
                 HStack(alignment: .top, spacing: 16) {
                     VStack(spacing: 16) {
@@ -256,6 +263,40 @@ struct ContentView: View {
                 if let run = model.lastRun { lastRun(run) }
             }
         }
+    }
+
+    private var prewarmCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(model.prewarmStage.isEmpty ? "Warming Metal shader cache…" : model.prewarmStage,
+                      systemImage: "flame.fill")
+                    .font(.headline)
+                    .foregroundStyle(model.theme.accent)
+                Spacer()
+                if let p = model.prewarmProgress {
+                    Text(String(format: "%.0f%%", p * 100))
+                        .font(.callout.monospacedDigit().weight(.semibold))
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            if let p = model.prewarmProgress {
+                ProgressView(value: p)
+                    .tint(model.theme.accent)
+            } else {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .tint(model.theme.accent)
+            }
+            if !model.prewarmDetail.isEmpty {
+                Text(model.prewarmDetail)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.white.opacity(0.72))
+                    .lineLimit(2)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card()
     }
 
     private var bannerCard: some View {
@@ -608,6 +649,9 @@ struct ContentView: View {
             Toggle("Discord Rich Presence", isOn: $model.discordRPC)
             Toggle("Skip intro movies (Bink)", isOn: $model.skipBink)
             Toggle("Smooth frame pacing (cuts driving stutter on M4)", isOn: $model.smoothPacing)
+            Toggle("Metal 2x Frame Generation (30+ FPS feel, crisp UI)", isOn: $model.frameGen)
+            Toggle("TAA Ghosting Fix (MIX_GHOST_FIX=1)", isOn: $model.ghostFix)
+            Toggle("Battery Saver / Eco mode (fewer wakeups & P-core boost)", isOn: $model.batterySaver)
             Toggle("Stall / freeze diagnostics (0% overhead)", isOn: $model.stallDiagnostics)
             Toggle("Rebuild the shader cache on this launch (slow)", isOn: $model.rebuildCache)
             DisclosureGroup("Extra switches") {
@@ -631,6 +675,116 @@ struct ContentView: View {
         .disabled(model.busy)
         .frame(maxWidth: .infinity, alignment: .leading)
         .card()
+    }
+
+    // MARK: - Controls Page
+
+    private var controlsPage: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            pageHeader("Controls", subtitle: "DualSense (PS5), DualShock 4 (PS4), Xbox One / Series X|S, and Keyboard & Mouse")
+
+            // Connected controllers (live via GameController framework)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Label("Connected controllers", systemImage: "gamecontroller.fill").font(.headline)
+                    Spacer()
+                    Button("Refresh") { model.refreshControllers() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+                if model.connectedPads.isEmpty {
+                    HStack(spacing: 10) {
+                        Image(systemName: "keyboard")
+                            .foregroundStyle(.white.opacity(0.65))
+                        Text("No controller detected right now. Pair a DualSense, DualShock 4 or Xbox pad over Bluetooth/USB, or play with Keyboard & Mouse.")
+                            .font(.caption)
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                } else {
+                    ForEach(model.connectedPads) { pad in
+                        HStack(spacing: 10) {
+                            Circle().fill(.green).frame(width: 8, height: 8)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(pad.name).font(.callout.weight(.medium))
+                                Text(pad.category).font(.caption2).foregroundStyle(.white.opacity(0.65))
+                            }
+                            Spacer()
+                            if let battery = pad.battery {
+                                Text(battery)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.white.opacity(0.75))
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .card()
+
+            // Input profile & MIX_* controller switches
+            VStack(alignment: .leading, spacing: 14) {
+                Label("Input device & tuning", systemImage: "slider.horizontal.3").font(.headline)
+
+                HStack {
+                    Text("Input profile").font(.callout)
+                    Spacer()
+                    Picker("", selection: $model.inputProfile) {
+                        ForEach(InputProfile.allCases) { p in
+                            Text(p.title).tag(p)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 240)
+                }
+
+                if model.inputProfile.usesGamepad {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("Stick deadzone (MIX_STICK_DEADZONE)").font(.callout)
+                            Spacer()
+                            Text(String(format: "%.0f%%", model.stickDeadzone * 100))
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.white.opacity(0.8))
+                        }
+                        Slider(value: $model.stickDeadzone, in: 0.05...0.35, step: 0.01)
+                            .tint(model.theme.accent)
+                    }
+
+                    Toggle("Controller vibration / rumble (MIX_PAD_RUMBLE)", isOn: $model.padRumble)
+                        .toggleStyle(.switch).controlSize(.small)
+                    Toggle("Single controller mode (MIX_ONE_PAD)", isOn: $model.onePad)
+                        .toggleStyle(.switch).controlSize(.small)
+                }
+
+                Toggle("Re-focus input when returning to game window (MIX_INPUT_REFOCUS)", isOn: $model.inputRefocus)
+                    .toggleStyle(.switch).controlSize(.small)
+                Toggle("Latch held inputs across slow frames (MIX_INPUT_LATCH)", isOn: $model.inputLatch)
+                    .toggleStyle(.switch).controlSize(.small)
+            }
+            .disabled(model.busy)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .card()
+
+            // Dynamic button reference table for the chosen controller / KBM
+            VStack(alignment: .leading, spacing: 10) {
+                Label("Button layout — \(model.inputProfile.title)", systemImage: model.inputProfile.symbol).font(.headline)
+                ForEach(Array(model.inputProfile.mappings.enumerated()), id: \.offset) { _, row in
+                    HStack {
+                        Text(row.action)
+                            .font(.callout)
+                            .foregroundStyle(.white.opacity(0.85))
+                        Spacer()
+                        Text(row.control)
+                            .font(.callout.monospaced())
+                            .foregroundStyle(.white)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .card()
+        }
     }
 
     // MARK: - Builds Page

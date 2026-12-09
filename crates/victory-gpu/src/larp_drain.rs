@@ -17,12 +17,21 @@
 //! * [`Slot`] is one frame's allowance: opened on the first drain of a frame,
 //!   spent when its deadline passes. A drain that finds it spent leaves the
 //!   rest of its changes in the ready list, so they are the next frame's work.
-//!   Nothing of a change is ever half: a change is made and installed whole,
-//!   or it waits as it came, and `texture` only ever shows an installed one.
+//!   Nothing of a change is ever shown half: a change whose levels do not fit
+//!   the frame's bytes ([`room`]) is uploaded a piece at a time ([`pieces`],
+//!   [`take_pieces`]), and the handle shows its texture only when the last
+//!   piece is in.
 //! * [`Worst`] is the window's longest drain and its split ([`Parts`]), which
 //!   is what the 5 s line prints beside `drain_max_ms`: `make` is Metal
 //!   textures allocated, `upload` the detile of the bytes, `take` the handle
 //!   state, `copy` the GPU copies a remake's kept levels go through.
+//!
+//! The time allowance bounds how many changes a drain starts; the byte room
+//! bounds what it detiles. The time alone did not bound a drain: it is tested
+//! between changes, and one drain made its 243 changes in 2.46 ms and then
+//! uploaded every one of their levels in one batch of 58.21 ms (`n18-last`,
+//! `drain_max_ms` 65.27 against a 4 ms budget). That batch is what the room
+//! bounds.
 
 use std::time::{Duration, Instant};
 
@@ -149,6 +158,111 @@ pub fn stops(bytes: u64, limit: u64, allowance: Option<Slot>, now: Instant) -> b
     bytes >= limit || allowance.is_some_and(|a| a.spent(now))
 }
 
+/// The bytes one drain of `per_frame` may detile and upload: 2 KiB a
+/// microsecond, which is 7.8 MiB at the 4 ms the night's runs are read against.
+///
+/// The drain's cost is per byte --- the detile of a change's levels into
+/// staging --- and that is the whole of its long tail: `n18-last`'s longest
+/// drain detiled 128.36 MiB in 58.21 ms (`drain_parts_ms`), 0.45 ms a MiB, of a
+/// 65.27 ms drain whose making was 2.46 ms. So many megabytes are what a frame
+/// must not ask for, and the budget in bytes is what bounds them; the time
+/// allowance ([`stops`]) still stops a machine slower than this rate.
+/// `per_frame` 0 is no bound at all: the unbounded drain the switch turns back
+/// on (`VICTORY_LARP_DRAIN_MS=0`).
+pub fn room(per_frame: Duration) -> u64 {
+    if per_frame.is_zero() {
+        return u64::MAX;
+    }
+    (per_frame.as_micros() as u64).saturating_mul(2048)
+}
+
+/// The most bytes one piece of a change's upload is: a band of rows of one level
+/// of one slice. A change bigger than a frame's [`room`] is uploaded a piece a
+/// frame over the frames after it, and a piece is small enough that the frame it
+/// lands in is not the one the drain is long.
+pub const BAND_BYTES: u64 = 1 << 20;
+
+/// Where one change's upload got to: the slice, the texture's own level and the
+/// first row of it still to upload. [`At::default`] is nothing uploaded yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct At {
+    pub slice: u32,
+    pub level: u32,
+    pub row: u32,
+}
+
+/// One piece of a change's upload: rows `rows` of the texture's own level
+/// `level` of `slice`, and the bytes it detiles and uploads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub slice: u32,
+    pub level: u32,
+    pub rows: std::ops::Range<u32>,
+    pub bytes: u64,
+}
+
+/// What the cut needs of one level of a change's texture: its rows (blocks of a
+/// compressed format) and the bytes of one row, and whether its rows may be cut
+/// at all. A 2D subresource of one depth slice can
+/// ([`victory_formats::texture::Layout::detile_rows_band`]); a volume's cannot,
+/// so it is one piece.
+#[derive(Clone, Copy, Debug)]
+pub struct Level {
+    pub rows: u32,
+    pub row_bytes: u64,
+    pub one_slice: bool,
+}
+
+/// A change's upload as pieces, in order and without a gap: every row of every
+/// level of every slice once, [`BAND_BYTES`] a piece where the level's rows may
+/// be cut and the whole level where they may not. The cut is the same on every
+/// frame, so an upload stopped at a row ([`At`]) resumes there.
+pub fn pieces(levels: (u32, u32), slices: u32, level_of: impl Fn(u32) -> Level) -> Vec<Piece> {
+    let mut out = Vec::new();
+    for slice in 0..slices {
+        for level in levels.0..levels.1 {
+            let l = level_of(level);
+            if l.rows == 0 || l.row_bytes == 0 {
+                continue;
+            }
+            // Rows a piece holds: a band's worth where the level may be cut,
+            // never none (a row bigger than a band is a piece of its own).
+            let step = if l.one_slice { (BAND_BYTES / l.row_bytes).max(1) as u32 } else { l.rows };
+            let mut row = 0;
+            while row < l.rows {
+                let end = row.saturating_add(step).min(l.rows);
+                out.push(Piece { slice, level, rows: row..end, bytes: u64::from(end - row) * l.row_bytes });
+                row = end;
+            }
+        }
+    }
+    out
+}
+
+/// The pieces one drain of `room` bytes takes of a change: those from `at` on
+/// while the room lasts. `first` says the change is the drain's first: it takes
+/// its piece whatever the room left, so a change always moves and a burst cannot
+/// stall. A change that is not the drain's first takes none where a piece does
+/// not fit, and waits whole for the frame after.
+pub fn take_pieces(pieces: &[Piece], at: At, room: u64, first: bool) -> std::ops::Range<usize> {
+    let start = pieces
+        .iter()
+        .position(|p| (p.slice, p.level, p.rows.start) >= (at.slice, at.level, at.row))
+        .unwrap_or(pieces.len());
+    let mut bytes = 0u64;
+    let mut end = start;
+    while end < pieces.len() {
+        let after = bytes.saturating_add(pieces[end].bytes);
+        let forced = end == start && first;
+        if !forced && after > room {
+            break;
+        }
+        bytes = after;
+        end += 1;
+    }
+    start..end
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +342,224 @@ mod tests {
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+
+    /// A change of a 4096 x 4096 BC7 texture as the drain uploads it: level 0 is
+    /// 1,024 block rows of 16 KiB (16 MiB), and every level after it a quarter
+    /// of the one before, as a texture's levels are.
+    fn a_4k_change() -> (Vec<Piece>, u64) {
+        let blocks = |level: u32| (1024u32 >> level).max(1);
+        let at = move |level: u32| Level { rows: blocks(level), row_bytes: u64::from(blocks(level)) * 16, one_slice: true };
+        let pieces = pieces((0, 7), 1, at);
+        let bytes = pieces.iter().map(|p| p.bytes).sum();
+        (pieces, bytes)
+    }
+
+    #[test]
+    fn a_changes_upload_is_cut_into_bands_that_cover_every_row_once() {
+        let (pieces, bytes) = a_4k_change();
+        // Level 0's 16 MiB in 1 MiB bands, then level 1's 4 MiB and the rest of
+        // the chain, every byte of it once.
+        assert_eq!(bytes, (16 << 20) + (4 << 20) + (1 << 20) + (256 << 10) + (64 << 10) + (16 << 10) + (4 << 10));
+        assert!(pieces.iter().all(|p| p.bytes <= BAND_BYTES), "a piece is a band");
+        for level in 0..7u32 {
+            let rows: u32 = pieces.iter().filter(|p| p.level == level).map(|p| p.rows.len() as u32).sum();
+            assert_eq!(rows, (1024u32 >> level).max(1), "level {level} is covered once, with no gap");
+            // In order, and each band starts where the one before it ended.
+            let mut at = 0;
+            for p in pieces.iter().filter(|p| p.level == level) {
+                assert_eq!(p.rows.start, at, "level {level} has no gap in it");
+                at = p.rows.end;
+            }
+        }
+    }
+
+    /// The budget's own test, on the bytes the drain detiles: a change bigger
+    /// than a frame's room is uploaded a piece at a time, and no drain takes more
+    /// than its room. This is the rule `n18-last` broke: one drain detiled 128.36
+    /// MiB (`drain_max_mib`) in 65.27 ms against a 4 ms budget, because the whole
+    /// batch was uploaded at once and nothing asked it to stop.
+    #[test]
+    fn one_drain_takes_no_more_than_its_room_and_a_huge_change_takes_several() {
+        let (pieces, total) = a_4k_change();
+        let room = room(ms(4));
+        assert_eq!(room, 4_000 * 2_048, "2 KiB a microsecond, so 7.8 MiB at 4 ms");
+        assert!(room >= 7 << 20, "about 4 ms at the measured 0.45 ms a MiB");
+        // The drains a change of this size takes: each takes its room's worth.
+        let mut at = At::default();
+        let mut frames = Vec::new();
+        while !pieces.is_empty() {
+            let taken = take_pieces(&pieces, at, room, true);
+            if taken.is_empty() {
+                break;
+            }
+            let bytes: u64 = pieces[taken.clone()].iter().map(|p| p.bytes).sum();
+            let last = &pieces[taken.end - 1];
+            at = At { slice: last.slice, level: last.level, row: last.rows.end };
+            frames.push(bytes);
+        }
+        assert_eq!(frames.iter().sum::<u64>(), total, "every byte of the change went, once");
+        assert_eq!(frames.len(), total.div_ceil(room) as usize, "the change takes its room's worth of frames");
+        assert!(frames.len() > 1, "one drain uploaded the whole change: {frames:?}");
+        for bytes in &frames {
+            assert!(*bytes <= room, "a drain detiled {bytes} bytes of a {room} byte room");
+        }
+        // What the drain did before this rule: every piece of the change in one
+        // drain, however big it is (`VICTORY_LARP_DRAIN_MS=0` still does, as the
+        // A/B). That is the 128.36 MiB `n18-last` detiled in 58.21 ms against a
+        // 4 ms budget, and it is what the assertions above are about.
+        let unbounded: u64 = pieces.iter().map(|p| p.bytes).sum();
+        assert!(unbounded > room, "the unbounded drain is over the room: {unbounded} bytes");
+    }
+
+    /// What the cut needs of one of a texture's own levels, as the upload reads
+    /// it off a console layout (`metal::texture::upload_one`'s closure).
+    fn of_layout(layout: &victory_formats::texture::Layout, first_mip: u32) -> impl Fn(u32) -> Level + '_ {
+        move |own: u32| {
+            let lmip = first_mip + own;
+            match layout.mips.get(lmip as usize) {
+                Some(info) => Level {
+                    rows: info.height,
+                    row_bytes: u64::from(info.width) * u64::from(layout.desc.element_bytes),
+                    one_slice: layout.subresource_depth(lmip) == 1,
+                },
+                None => Level { rows: 0, row_bytes: 0, one_slice: true },
+            }
+        }
+    }
+
+    /// The cut against a real console layout and a real detile: a change of a
+    /// 1024 x 1024 BC7 texture, uploaded a piece a frame, assembles to exactly
+    /// the bytes the whole level detiles to --- row for row, on every level.
+    /// Each piece writes its rows of the same linear image the upload writes
+    /// into the texture (`Layout::detile_rows_band` at `rows.start * row`, the
+    /// origin `metal::texture::upload_one` gives `stream.upload`), so a band
+    /// that started at the wrong row, covered one twice or skipped one cannot
+    /// pass, and neither can a drain that stopped before a piece.
+    #[test]
+    fn the_pieces_of_a_change_a_frame_at_a_time_detile_to_the_bytes_its_whole_level_detiles_to() {
+        use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+        let layout = Texture::new(&TextureDesc {
+            dimension: Dimension::Tex2d,
+            width: 2048,
+            height: 2048,
+            depth_or_array: 1,
+            mips: 4,
+            // BC7: 16 bytes a 4 x 4 block, so a level's rows are blocks and the
+            // cut is in blocks, as the compressed formats the title streams are.
+            format: 77,
+            samples: 1,
+            swizzle: Swizzle::SW_4KB_S,
+        })
+        .expect("a console layout")
+        .planes[0]
+            .layout
+            .clone();
+        assert_eq!((layout.desc.element_bytes, layout.desc.block), (16, 4), "BC7, cut in blocks of 4 rows");
+        let element = layout.desc.element_bytes as usize;
+        // Tiled bytes of its own pattern, the whole texture.
+        let tiled: Vec<u8> = (0..layout.size as usize).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let levels = (0, 4);
+        let pieces = pieces(levels, 1, of_layout(&layout, 0));
+        // What each level detiles to, the whole level at once: what a drain that
+        // uploaded it in one batch would have staged.
+        let whole: Vec<(std::ops::Range<u32>, Vec<u8>)> = (levels.0..levels.1)
+            .map(|level| {
+                let info = &layout.mips[level as usize];
+                let row = info.width as usize * element;
+                let image = row * info.height as usize;
+                let mut bytes = vec![0u8; image];
+                layout.detile(&tiled, level, 0, &mut bytes, row, image).expect("detiled");
+                (0..info.height, bytes)
+            })
+            .collect();
+        // A frame's room of 1.5 MiB: the 4 MiB level 0 takes four bands of 128
+        // block rows, a band to a frame, and the levels under it go a frame with
+        // the last of them.
+        let room_bytes = 1_572_864u64;
+        assert!(whole[0].1.len() as u64 > room_bytes * 2, "the change is a few frames' rooms");
+        // The drains, a piece at a time, into the linear image each level's rows
+        // go to --- the image the upload copies from, row by row.
+        let mut got: Vec<Vec<u8>> = whole.iter().map(|(_, bytes)| vec![0u8; bytes.len()]).collect();
+        let mut at = At::default();
+        let mut drains = 0;
+        let mut detiled = 0u64;
+        let mut went = 0usize;
+        loop {
+            let taken = take_pieces(&pieces, at, room_bytes, true);
+            if taken.is_empty() {
+                break;
+            }
+            drains += 1;
+            assert!(drains < 100, "the cut does not reach the end of the change");
+            went = taken.end;
+            let mut bytes = 0u64;
+            for piece in &pieces[taken.clone()] {
+                let info = &layout.mips[piece.level as usize];
+                let row = info.width as usize * element;
+                let mut band = vec![0u8; piece.bytes as usize];
+                layout
+                    .detile_rows_band(&tiled, piece.level, 0, &mut band, row, piece.rows.clone())
+                    .expect("detiled");
+                let to = &mut got[piece.level as usize];
+                let (from, upto) = (piece.rows.start as usize * row, piece.rows.end as usize * row);
+                assert_eq!(upto - from, band.len(), "a band is whole rows");
+                to[from..upto].copy_from_slice(&band);
+                bytes += piece.bytes;
+                at = At { slice: piece.slice, level: piece.level, row: piece.rows.end };
+            }
+            assert!(bytes <= room_bytes || taken.len() == 1, "drain {drains} detiled {bytes} bytes of a {room_bytes} byte room");
+            detiled += bytes;
+        }
+        assert_eq!(went, pieces.len(), "the frames reached the end of the change");
+        assert!(drains > 1, "one drain uploaded the whole change: {drains}");
+        assert_eq!(detiled, pieces.iter().map(|p| p.bytes).sum::<u64>(), "every byte of the change went, once");
+        for (level, ((_, expected), got)) in whole.iter().zip(&got).enumerate() {
+            assert_eq!(
+                got.len(),
+                expected.len(),
+                "level {level} is {} bytes one way and {} the other",
+                expected.len(),
+                got.len()
+            );
+            // Not the size: the bytes. A band out of place, twice, or missing
+            // shows here.
+            assert_eq!(got, expected, "level {level} of the change a piece a frame is not the level whole");
+        }
+    }
+
+    #[test]
+    fn a_drains_first_change_moves_even_where_the_room_is_gone() {
+        let (pieces, _) = a_4k_change();
+        // A change that is not the drain's first waits whole for the frame
+        // after, but the drain's own first always makes its piece: a burst
+        // cannot stall.
+        assert!(take_pieces(&pieces, At::default(), 0, false).is_empty(), "a change that does not fit waits");
+        let first = take_pieces(&pieces, At::default(), 0, true);
+        assert_eq!(first.len(), 1, "the drain's first change takes one piece whatever the room");
+        // A room of three bands takes three, and the rest waits.
+        let three = take_pieces(&pieces, At::default(), 3 * BAND_BYTES, true);
+        assert_eq!(three.len(), 3);
+        assert_eq!(pieces[three.clone()].iter().map(|p| p.bytes).sum::<u64>(), 3 * BAND_BYTES);
+        // The pieces after them are the next frame's, from where this one stopped.
+        let last = &pieces[three.end - 1];
+        let next = take_pieces(&pieces, At { slice: last.slice, level: last.level, row: last.rows.end }, BAND_BYTES, true);
+        assert_eq!(next.start, three.end, "the frame after starts where this one stopped");
+        assert_eq!(next.len(), 1);
+    }
+
+    #[test]
+    fn a_volume_is_one_piece_and_no_budget_is_every_piece() {
+        // A volume's row range is not one `detile_rows_band` makes, so its levels
+        // go whole; and no budget at all is every piece, the old drain.
+        let levels = |level: u32| Level { rows: 64, row_bytes: 1 << 20, one_slice: level == 0 };
+        let all = pieces((0, 2), 1, levels);
+        // Level 0's 64 MiB in 1 MiB bands, and the volume's level of the same
+        // size as one piece.
+        assert_eq!(all.len(), 64 + 1, "the banded level is 64 bands, the volume's level one piece");
+        assert_eq!(all[64].bytes, 64 << 20, "the volume's level goes whole");
+        assert_eq!(room(Duration::ZERO), u64::MAX, "no budget, no byte bound");
+        assert_eq!(take_pieces(&all, At::default(), u64::MAX, true), 0..all.len());
     }
 
     #[test]

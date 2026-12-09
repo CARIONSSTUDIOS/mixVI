@@ -14,15 +14,23 @@
 //! title's views of the handle show it ([`texture`]); the texture shown
 //! before is retired once the GPU work queued before it has finished.
 //!
-//! A drain makes what one frame may pay for (`VICTORY_LARP_DRAIN_MS`, 4 ms a
-//! frame, [`drain_ms`]): the changes it does not reach stay complete in the
-//! ready list, in their order, and are the next frames' work
-//! ([`crate::larp_drain::Slot`], [`crate::larp_drain::stops`]). A burst of
-//! completed changes is what a scene's stream-in is, and one drain of it took
-//! 76.97 ms on the frame's own path in `c8-a` (`drain_max_ms`) against a
-//! 1.5 ms median drain; what it stops at is a change, made and installed
-//! whole, so a handle shows the picture before its change or the one the whole
-//! change brings.
+//! A drain makes what one frame may pay for: `VICTORY_LARP_DRAIN_MS` (4 ms a
+//! frame, [`drain_ms`]) of its time and that budget in bytes
+//! ([`crate::larp_drain::room`], 7.8 MiB). The changes it does not reach stay
+//! complete in the ready list, in their order, and are the next frames' work
+//! ([`crate::larp_drain::Slot`], [`crate::larp_drain::stops`]); a change whose
+//! levels do not fit the frame's bytes is uploaded a piece a frame
+//! ([`crate::larp_drain::pieces`]). A burst of completed changes is what a
+//! scene's stream-in is: one drain of it took 76.97 ms on the frame's own path
+//! in `c8-a` (`drain_max_ms`) and 65.27 ms in `n18-last`, of which the making
+//! was 2.46 ms and the detile of 128.36 MiB was 58.21 (`drain_parts_ms`) ---
+//! the byte bound is what those drains were missing.
+//!
+//! A handle never shows part of a change: a texture is put in a handle's place
+//! (`h.shown`) only when its last piece is in, so a view sees the picture before
+//! the change or the whole of the one it brings. A change stopped at a piece
+//! waits in [`State::partial`] with its bytes, and the frames after go on from
+//! the row it stopped at.
 //!
 //! `VICTORY_LARP_MIPS_IN_PLACE` makes that texture the handle's one for the
 //! levels it brings and the headroom a cap allows
@@ -90,6 +98,15 @@ struct State {
     loaded: std::collections::HashSet<u64>,
     /// Changes complete and not yet uploaded: (handle, first level).
     ready: Vec<(u64, u32)>,
+    /// Changes whose texture is made and only part of its levels uploaded: the
+    /// drain stopped at a [`crate::larp_drain::Piece`]. Their bytes are in the
+    /// `Change` itself, so nothing of them is lost while they wait, and the
+    /// handle shows the texture only when the last piece is in.
+    partial: Vec<Change>,
+    /// Textures this drain stopped using, retired outside the handle state:
+    /// `retire` empties or requeues the slots that show one, and a slot sync
+    /// resolves through this same state.
+    retired: Vec<Arc<MetalTexture>>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -233,14 +250,35 @@ pub(crate) fn loaded_release() -> bool {
 
 /// The handle goes; its texture is retired after the GPU work before it.
 pub(crate) fn release(handle: u64) {
-    let old = with(|s| {
+    let (shown, partial) = with(|s| {
         let _ = s.mips.release(handle);
         s.ready.retain(|(h, _)| *h != handle);
         s.loaded.remove(&handle);
-        s.handles.remove(&handle).and_then(|h| h.shown)
+        // A change the drain stopped at a piece of goes with the handle: its
+        // texture was never shown, so nothing is left to show it, and the bytes
+        // it was made from have no one to go to. Its texture goes back with the
+        // handle's (`retire`, outside the state: it resolves the slots that show
+        // one).
+        let mut keep = Vec::with_capacity(s.partial.len());
+        let mut stopped = Vec::new();
+        for c in std::mem::take(&mut s.partial) {
+            if c.handle == handle {
+                if let Some(Fit::Made(t)) = c.into {
+                    stopped.push(Arc::new(*t));
+                }
+            } else {
+                keep.push(c);
+            }
+        }
+        s.partial = keep;
+        let shown = s.handles.remove(&handle).and_then(|h| h.shown);
+        (shown, stopped)
     });
-    if let Some(old) = old {
-        retire(old, Slots::Leave);
+    if let Some(shown) = shown {
+        retire(shown, Slots::Leave);
+    }
+    for t in partial {
+        retire(t, Slots::Leave);
     }
 }
 
@@ -308,9 +346,10 @@ fn retire(old: Arc<MetalTexture>, slots: Slots) {
     retire_remade(old);
 }
 
-/// Whether completed changes wait for [`drain`].
+/// Whether completed changes, or the rest of a change a drain stopped at a piece
+/// of, wait for [`drain`].
 pub(crate) fn pending() -> bool {
-    on() && with(|s| !s.ready.is_empty())
+    on() && with(|s| !s.ready.is_empty() || !s.partial.is_empty())
 }
 
 /// What waits for [`drain`], for the stall diagnostic: the changes complete and
@@ -319,12 +358,14 @@ pub(crate) fn pending() -> bool {
 pub(crate) fn backlog() -> Option<(usize, usize)> {
     let state = STATE.try_lock().ok()?;
     let state = state.as_ref()?;
-    Some((state.ready.len(), state.handles.len()))
+    Some((state.ready.len() + state.partial.len(), state.handles.len()))
 }
 
-/// The most bytes of textures one [`drain`] makes and uploads: the rest wait
-/// for the next refresh, so a burst of completed changes (the title streams
-/// many textures at a scene's start) cannot ask for its whole size at once.
+/// The most texels one [`drain`] detiles, whatever its room: the rest wait for
+/// the next refresh, so a burst of completed changes (the title streams many
+/// textures at a scene's start) cannot ask for its whole size at once. It is the
+/// bound of record when there is no room at all (`VICTORY_LARP_DRAIN_MS=0`); the
+/// room ([`crate::larp_drain::room`]) is what a bounded drain stops at.
 const DRAIN_BYTES: u64 = 256 << 20;
 
 /// Whether one [`drain`] stops at [`crate::larp_mips::BURST_CHANGES`]
@@ -524,6 +565,10 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
     // The most changes this drain takes: all of them unless the burst fix is on.
     let most = if burst_fix() { crate::larp_mips::BURST_CHANGES } else { usize::MAX };
     let started = std::time::Instant::now();
+    // The bytes this frame may detile and upload: the same budget in bytes
+    // ([`crate::larp_drain::room`]). A change bigger than this is uploaded over
+    // the frames after it, a piece a frame, and is shown only when whole.
+    let room = crate::larp_drain::room(per_frame);
     // The take's own time, read by the fill's last step: it runs inside
     // `larp_fill::fill`, under the handle state, so the closure keeps it.
     let take_us = std::cell::Cell::new(0u64);
@@ -549,7 +594,7 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
         // frame whose budget the take ate would make no texture at all and the
         // backlog would never move. Opened here it is the making's own time, and
         // a frame that has a backlog always makes its first change.
-        |taken| fill(taken, in_place, cap, stream, frame_allowance(frame, per_frame)),
+        |taken| fill(taken, in_place, cap, stream, frame_allowance(frame, per_frame), room),
         |s, taken, made| install(s.get_or_insert_with(State::default), taken, made, started, take_us.get()),
         |made| {
             count(made);
@@ -589,6 +634,12 @@ struct Change {
     /// The levels of it to upload, and whether they grow the texture the
     /// slots already show.
     levels: (u32, u32),
+    /// Where this change's upload got to ([`crate::larp_drain::At`]): the frames
+    /// after a drain that stopped at a piece go on from it.
+    at: crate::larp_drain::At,
+    /// A piece of it is still to upload: its texture is made and not shown, and
+    /// the drain after this one goes on from `at`.
+    incomplete: bool,
     grow: bool,
     /// The texture a made one copies its kept levels from.
     from: Option<Arc<MetalTexture>>,
@@ -627,7 +678,23 @@ fn take(s: &mut State, most: usize) -> Vec<Change> {
     SUPERSEDED.fetch_add(superseded, Ordering::Relaxed);
     let (taken, rest) = crate::larp_mips::take_changes(latest, most);
     s.ready = rest;
-    let mut changes = Vec::with_capacity(taken.len());
+    // The changes a drain before this one stopped at a piece are older than any
+    // that completed since: they are taken again, first, from the piece they
+    // stopped at, with the bytes they came with (in the `Change`, not in the
+    // handle). A handle whose newer change is here now drops its partial one:
+    // the newer change's bytes are the handle's, and the partial texture was
+    // never shown.
+    let mut partial = std::mem::take(&mut s.partial);
+    let mut changes = Vec::with_capacity(partial.len() + taken.len());
+    for c in partial.drain(..) {
+        if taken.iter().any(|(handle, _)| *handle == c.handle) {
+            if let Some(Fit::Made(t)) = c.into {
+                s.retired.push(Arc::new(*t));
+            }
+            continue;
+        }
+        changes.push(c);
+    }
     for (handle, first) in taken {
         let Some(h) = s.handles.get_mut(&handle) else { continue };
         // A handle's bytes go once they are uploaded, unless the title reads
@@ -645,6 +712,8 @@ fn take(s: &mut State, most: usize) -> Vec<Change> {
             kept: h.shown.clone(),
             into: None,
             levels: (0, 0),
+            at: crate::larp_drain::At::default(),
+            incomplete: false,
             grow: false,
             from: None,
         });
@@ -655,27 +724,46 @@ fn take(s: &mut State, most: usize) -> Vec<Change> {
 /// Makes and uploads the textures the taken changes need, with the handle
 /// state released ([`crate::larp_fill::fill`]'s middle step): this is the work
 /// that takes a staging chunk, and with it the memory table's build lock.
-/// `allowance` is this frame's ([`frame_allowance`]): the changes it does not
-/// reach go back to `made.left` and are the next frame's, and one it is partway
-/// through is finished, so no change is ever half made.
+/// `allowance` is this frame's ([`frame_allowance`]) and `room` its bytes
+/// ([`crate::larp_drain::room`]): the changes it does not reach go back to
+/// `made.left` and are the next frame's, and one it is partway through is
+/// uploaded a piece at a time --- its texture is made, but the handle shows it
+/// only when the last piece is in, so no picture is ever part of a change.
 fn fill(
     taken: &mut [Change],
     in_place: bool,
     cap: u64,
     stream: &mut super::Stream,
     allowance: Option<crate::larp_drain::Slot>,
+    room: u64,
 ) -> Made {
     let mut made = Made::default();
     let mut bytes = 0u64;
     let making = std::time::Instant::now();
     for c in taken.iter_mut() {
+        if c.into.is_some() {
+            // A change the drain before this one stopped at a piece of: its
+            // texture is made, and what is left of its levels is the upload
+            // lane's. It is never put back with the changes that wait --- its
+            // texture and the piece it got to are with it --- and its bytes are
+            // charged, so the frames it takes do not also make new textures
+            // behind it.
+            made.handled += 1;
+            if let Some(layout) = c.layout.clone() {
+                let (from, to) = c.levels;
+                bytes += levels_bytes(&layout, c.first + from, c.first + to, c.slices);
+            }
+            continue;
+        }
         // A frame with a backlog always makes its first change, whatever the
         // budget says: the frame's allowance is opened before the take and may
         // be gone by now, and a drain that stopped before its first change would
         // leave the backlog where it is for the frame after, and the one after
-        // that.
+        // that. The bytes are the frame's room ([`crate::larp_drain::room`]) as
+        // well as the burst's ([`DRAIN_BYTES`]): a change's cost is its levels
+        // detiled, and the room is what a frame may pay of it.
         if made.handled > 0
-            && crate::larp_drain::stops(bytes, DRAIN_BYTES, allowance, std::time::Instant::now())
+            && (bytes >= room || crate::larp_drain::stops(bytes, DRAIN_BYTES, allowance, std::time::Instant::now()))
         {
             made.left.push((c.handle, c.first));
             continue;
@@ -693,7 +781,7 @@ fn fill(
             let Some((from, to)) = crate::larp_mips::levels_to_upload(c.first, t.loaded_from()) else {
                 continue;
             };
-            bytes += 2 * levels_bytes(&layout, from, to, slices);
+            bytes += levels_bytes(&layout, from, to, slices);
             c.levels = crate::larp_mips::own_levels(from, to, t.first_mip());
             c.into = Some(Fit::Kept(t));
             continue;
@@ -742,7 +830,10 @@ fn fill(
                 (t, (0, new_to), grow)
             }
         };
-        bytes += 2 * t.footprint_bytes();
+        // What this change detiles: the levels it brings, which is what the
+        // frame's room ([`crate::larp_drain::room`]) is spent on and what
+        // `drain_max_mib` prints.
+        bytes += levels_bytes(&layout, c.first, c.first + levels.1, slices);
         c.levels = levels;
         c.grow = grow;
         c.from = kept;
@@ -751,30 +842,40 @@ fn fill(
     // One staging batch for every texture of this drain.
     made.parts.make = making.elapsed().as_micros() as u64;
     let uploading = std::time::Instant::now();
-    let items: Vec<ExternalUpload<'_>> = taken
-        .iter()
-        .filter(|c| c.levels.1 > c.levels.0)
-        .filter_map(|c| {
-            let texture = match c.into.as_ref()? {
-                Fit::Kept(t) => t.as_ref(),
-                Fit::Made(t) => t.as_ref(),
-            };
-            Some(ExternalUpload {
-                texture,
-                layout: c.layout.as_deref()?,
-                tiled: c.tiled.as_deref()?,
-                slices: c.slices,
-                levels: c.levels,
-            })
-        })
-        .collect();
-    let (st, _done, detiled) = upload_externals(&items, stream);
+    let mut items: Vec<ExternalUpload<'_>> = Vec::new();
+    let mut item_of: Vec<usize> = Vec::new();
+    for (index, c) in taken.iter().enumerate() {
+        if c.levels.1 <= c.levels.0 {
+            continue;
+        }
+        let texture = match c.into.as_ref() {
+            Some(Fit::Kept(t)) => t.as_ref(),
+            Some(Fit::Made(t)) => t.as_ref(),
+            None => continue,
+        };
+        let (Some(layout), Some(tiled)) = (c.layout.as_deref(), c.tiled.as_deref()) else { continue };
+        items.push(ExternalUpload { texture, layout, tiled, slices: c.slices, levels: c.levels, at: c.at });
+        item_of.push(index);
+    }
+    let (st, progress, detiled) = upload_externals(&items, stream, room);
     drop(items);
+    // What went, and where each change stopped: one whose pieces are not all in
+    // is not installed, and is the frames after's work.
+    for (k, ran) in progress.into_iter().enumerate() {
+        let c = &mut taken[item_of[k]];
+        c.at = ran.at;
+        c.incomplete = !ran.complete;
+    }
     made.staging.extend(st);
     made.detiled = detiled;
     made.parts.upload = uploading.elapsed().as_micros() as u64;
     let copying = std::time::Instant::now();
     for c in taken.iter_mut() {
+        // A change whose levels are not all in is not shown yet: the kept levels
+        // of a remade texture are copied on the frame that completes it.
+        if c.incomplete {
+            continue;
+        }
         match c.into.as_mut() {
             Some(Fit::Kept(t)) => {
                 t.note_loaded_from(c.first);
@@ -811,6 +912,15 @@ fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std
             }
             continue;
         };
+        if c.incomplete {
+            // The drain stopped at a piece of this change: its texture is made
+            // and not shown, its bytes are still the change's, and the drain
+            // after this one goes on from `c.at`. The handle goes on showing the
+            // texture it showed before --- which is why a texture is never
+            // half: only a whole one is ever put in a handle's place.
+            s.partial.push(c);
+            continue;
+        }
         // The title reads this handle's bytes on the CPU, or holds them whole in
         // title memory: they are copied, not moved, and stay where the fill found
         // them.
@@ -845,6 +955,10 @@ fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std
     let mut ready = std::mem::take(&mut made.left);
     ready.append(&mut s.ready);
     s.ready = ready;
+    // The textures the take and this install stopped using: retired by the drain
+    // with no lock of ours held (`retire` resolves the slots that show one, and
+    // that takes this state).
+    made.retired.extend(s.retired.drain(..).map(|t| (t, Slots::Leave)));
     // The drain's own time, and the line's numbers when it is due: taken here,
     // under the state, and counted and printed after it is released (`count`,
     // `report`).
@@ -870,6 +984,9 @@ struct Numbers {
     loaded: usize,
     waiting: usize,
     staging_mib: usize,
+    /// Changes a drain stopped at a piece of: their texture is made and the
+    /// frames after upload the rest of their levels.
+    partial: usize,
     /// Bytes of the textures held for loaded handles: the ones a title's
     /// texture release takes away ([`loaded_release`]).
     loaded_texture_mib: usize,
@@ -912,6 +1029,7 @@ fn numbers(s: &State) -> Option<Numbers> {
         handles: s.handles.len(),
         loaded: s.loaded.len(),
         waiting: s.ready.len(),
+        partial: s.partial.len(),
         staging_mib,
         loaded_texture_mib,
         coarse_handles,
@@ -921,7 +1039,7 @@ fn numbers(s: &State) -> Option<Numbers> {
 
 /// A line every 5 s while the port runs, with no lock of ours held.
 fn report(n: Numbers) {
-    let Numbers { frames, handles, loaded, waiting, staging_mib, loaded_texture_mib, coarse_handles, read_buffers } = n;
+    let Numbers { frames, handles, loaded, waiting, partial, staging_mib, loaded_texture_mib, coarse_handles, read_buffers } = n;
     // The allocator of streamed memory's line beside it (larp's pager):
     // hand-outs, refusals for the budget or the arena, the title's counter.
     // It takes the pager's state, and the pager takes the memory table's build
@@ -942,6 +1060,8 @@ fn report(n: Numbers) {
         drain_max_mib = format_args!("{:.2}", worst.max_mib()),
         drain_parts_ms = worst.parts.ms(),
         drain_budget_ms = format_args!("{:.2}", drain_ms().as_secs_f64() * 1e3),
+        drain_room_mib = format_args!("{:.2}", crate::larp_drain::room(drain_ms()) as f64 / 1048576.0),
+        drain_partial = partial,
         burst_fix = u8::from(burst_fix()),
         read_buffers,
         reads_opened = crate::larp_mips::take_reads_opened(),
@@ -1305,13 +1425,17 @@ mod burst {
             handles.push(a_completed_change(words, size));
         }
         let mut stream = super::super::Stream::default();
-        // A budget below what one change costs, so the drain cannot make them
-        // all in one frame whatever the machine: the first frame makes one, and
-        // the frame after makes the next.
+        // A budget below what one change costs --- its room is no bytes at all
+        // --- so the drain cannot make them all in one frame whatever the
+        // machine: the first frame makes one, and the frame after makes the next.
         let budget = std::time::Duration::from_nanos(1);
         let mut frames = Vec::new();
         while pending() && frames.len() < 1_000 {
-            frames.push(with(|s| s.ready.len()));
+            // What is left of the burst: the changes nothing has made yet and
+            // the ones a drain stopped at a piece of. A drain takes every change
+            // out of the ready list into `partial` on its first frame, so the
+            // ready list alone stops moving while the burst is worked off.
+            frames.push(with(|s| s.ready.len() + s.partial.len()));
             let _ = drain_in(&mut stream, frames.len() as u64, budget);
         }
         assert!(!pending(), "every change is installed eventually, {HANDLES} handles over {frames:?}");
@@ -1414,6 +1538,104 @@ mod burst {
         }
         drop(held);
         for buffer in &buffers {
+            m.release(buffer.handle);
+        }
+    }
+
+    /// The drain's room, on the drain itself: a change whose levels do not fit
+    /// one frame's bytes is uploaded a piece a frame, and the handle shows it
+    /// --- all of it, and its own bytes --- only when the last piece is in. Both
+    /// levels are read back from the GPU and compared with the change's own
+    /// bytes, so a texture made from another change's data, from the copy heap,
+    /// or half of it (the `n-warm`, `n-a`, `n-e` corruption) cannot pass.
+    #[test]
+    fn a_change_uploaded_a_piece_a_frame_is_shown_whole_and_holds_its_own_bytes() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED a_change_uploaded_a_piece_a_frame_is_shown_whole_and_holds_its_own_bytes: no Metal bridge");
+            return;
+        };
+        let _one = one_at_a_time();
+        // SAFETY: set before the switches are first read.
+        unsafe { std::env::set_var("VICTORY_LARP_MIPS", "1") };
+        let words = words();
+        let layout = crate::resource::texture_layout(&desc_of(&words)).expect("a console layout").planes[0].layout.clone();
+        let size = layout.size as usize;
+        let element = layout.desc.element_bytes as usize;
+        // A pattern of its own per handle, so a texture made from another
+        // change's bytes cannot pass.
+        const HANDLES: u64 = 3;
+        let mut handles = Vec::new();
+        for index in 0..HANDLES {
+            let range = Range { kind: crate::larp_mips::Kind::InPlace, desc: words, first: 0, size: size as u64, ..Range::default() };
+            let handle = hand_out(range).expect("a handle");
+            let at = read_into(handle, 0, size, 0).expect("a read buffer");
+            let tiled: Vec<u8> = (0..size).map(|i| ((i * 31 + index as usize * 7) % 251) as u8).collect();
+            // SAFETY: the read buffer's own `size` bytes, as a storage request writes them.
+            unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at, size) };
+            landed(at as usize, size, true);
+            issued(handle);
+            handles.push((handle, tiled));
+        }
+        let mut stream = super::super::Stream::default();
+        // No room at all (a budget under a microsecond): a frame takes one piece
+        // of one change, and the rest of the change waits for the frame after.
+        let budget = std::time::Duration::from_nanos(1);
+        let mut held = Vec::new();
+        let mut drains = 0;
+        while pending() && drains < 1_000 {
+            drains += 1;
+            let staged = drain_in(&mut stream, drains, budget);
+            held.extend(staged);
+            // A handle whose change is not all in shows the texture it showed
+            // before --- nothing --- and never a part-uploaded one.
+            let half = with(|s| {
+                s.handles
+                    .iter()
+                    .filter(|(handle, h)| s.partial.iter().any(|c| c.handle == **handle) && h.shown.is_some())
+                    .map(|(handle, _)| *handle)
+                    .collect::<Vec<_>>()
+            });
+            assert!(half.is_empty(), "drain {drains} showed a texture its change is not all in: {half:x?}");
+        }
+        assert!(!pending(), "every change is installed, in {drains} drains");
+        assert!(drains > HANDLES, "{HANDLES} changes of two levels each took {drains} drains: none was split");
+        // Every handle shows its own bytes, on level 0 and on the level the
+        // frame after it completed.
+        let mut buffers = Vec::new();
+        for (handle, _) in &handles {
+            let t = texture(*handle).unwrap_or_else(|| panic!("{handle:#x} shows nothing"));
+            assert_eq!((t.width, t.height, t.mips), (16, 16, 2), "a handle shows a whole texture");
+            for level in 0..2u32 {
+                let info = &layout.mips[level as usize];
+                let row = info.width as usize * element;
+                let image = row * info.height as usize;
+                let buffer = m.new_buffer(image).expect("readback buffer");
+                stream.download(
+                    t.handle,
+                    level,
+                    0,
+                    [0; 3],
+                    [info.width.max(1), info.height.max(1), 1],
+                    buffer.handle,
+                    0,
+                    row as u64,
+                    image as u64,
+                );
+                buffers.push((*handle, level, buffer, row, image));
+            }
+        }
+        let serial = m.submit(&mut stream).expect("submitted");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        for (handle, level, buffer, row, image) in &buffers {
+            let (_, tiled) = handles.iter().find(|(h, _)| h == handle).expect("a handle");
+            let mut expected = vec![0u8; *image];
+            layout.detile(tiled, *level, 0, &mut expected, *row, *image).expect("detiled");
+            // SAFETY: the GPU has finished writing the shared buffer.
+            let got = unsafe { std::slice::from_raw_parts(buffer.cpu as *const u8, *image) };
+            assert_eq!(got, &expected[..], "{handle:#x} level {level} shows bytes its own change did not bring");
+        }
+        drop(held);
+        for (_, _, buffer, _, _) in &buffers {
             m.release(buffer.handle);
         }
     }

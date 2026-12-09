@@ -976,6 +976,19 @@ pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
     host_shader_with(container, runtime_options())
 }
 
+/// Reports each program `VICTORY_FACE_BARRIERS` names once, so a run's log
+/// says which programs took the whole group's wait (and, with the switch set
+/// to `0` for the A/B, says nothing at all).
+fn note_face_barriers(hash: &str) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.iter().any(|seen| seen == hash) {
+        return;
+    }
+    said.push(hash.to_owned());
+    tracing::info!(hash, "shader: the whole group waits at this program's barriers");
+}
+
 fn phone_emissive_probe() -> victory_shader::emit::PhoneEmissiveProbe {
     use victory_shader::emit::PhoneEmissiveProbe;
     static MODE: OnceLock<PhoneEmissiveProbe> = OnceLock::new();
@@ -1043,6 +1056,9 @@ pub(crate) fn host_shader_with(
     // a block some lanes skip cannot hold going where every thread reaches
     // it, after vilocity's and El1xr's `VICTORY_GROUP_SYNC_FULL`.
     options.face_barriers = crate::mac_switches::face_barriers_for(container);
+    if options.face_barriers {
+        note_face_barriers(&blake3::hash(container).to_hex()[..16]);
+    }
     // mac (`VICTORY_HAIR_NO_CULL`): the strand hair's pixel program without
     // the kills its own mask narrowing makes, so a run says whether they are
     // what leaves its visibility buffer almost empty.

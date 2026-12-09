@@ -1450,6 +1450,9 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(windows)]
 mod builder;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod depth;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(any(windows, test))]

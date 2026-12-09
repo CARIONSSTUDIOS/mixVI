@@ -18,6 +18,10 @@
 //! [`screen`], from Belobug 18e57db): the title fills its lighting tables
 //! with such draws once, at the world's first frame.
 //!
+//! A wait pays only for what the workers finish while it lasts, so
+//! `MIX_PIPELINE_WAIT_QUEUE` gives the long budget only to a pipeline a
+//! worker is making, or while the queue is nearly drained ([`wait_queue`]).
+//!
 //! shortcut: the budget (half a second of waiting per title frame) is a
 //! guess; a pass the title runs only once and whose pipeline takes longer
 //! is lost.
@@ -449,11 +453,18 @@ fn wait(p: &Pending, frame: u64) {
     if FRAME.swap(frame, Ordering::Relaxed) != frame {
         WAITED_US.store(0, Ordering::Relaxed);
     }
-    let budget = budget_for(
-        p.graphics.is_some(),
-        frame,
-        FIRST_USES.load(Ordering::Relaxed),
-        burst_threshold(),
+    let budget = super::depth::budget(
+        budget_for(
+            p.graphics.is_some(),
+            frame,
+            FIRST_USES.load(Ordering::Relaxed),
+            burst_threshold(),
+        ),
+        super::depth::Depth {
+            queued: waiting(),
+            taken: p.taken.load(Ordering::Relaxed),
+            shallow: super::depth::wait_queue(),
+        },
     );
     let left = budget.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
     if left.is_zero() {

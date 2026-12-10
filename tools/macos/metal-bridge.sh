@@ -922,6 +922,11 @@ static void pt_report(double frames)
 }
 
 static _Atomic u64 fg_2nd_shown = 0;
+// How late the generated frame's present started against the half interval it was
+// scheduled for. `metal present intervals` counts real presents only, so without this
+// nothing in a run measures the cadence of the generated frames -- which is exactly what
+// the pacing floor exists to keep even.
+static _Atomic u64 fg_late_n = 0, fg_late_us_sum = 0, fg_late_us_max = 0;
 
 static void stats_maybe_report_locked(void)
 {
@@ -935,6 +940,12 @@ static void stats_maybe_report_locked(void)
     u64 dt_ns = now - gstats.last_report_ns;
     if (dt_ns < 5000000000ull || !gstats.frames) return;
     double f = (double)gstats.frames;
+    // Cleared here, so one report covers exactly the generated frames it counted.
+    u64 late_n = atomic_exchange(&fg_late_n, 0);
+    u64 late_sum = atomic_exchange(&fg_late_us_sum, 0);
+    u64 late_max = atomic_exchange(&fg_late_us_max, 0);
+    double late_mean = late_n ? (double)late_sum / (double)late_n / 1e3 : 0.0;
+    double late_worst = (double)late_max / 1e3;
     os_unfair_lock_lock(&residency_lock);
     u64 res_allocs = 0, res_bytes = 0;
     for (int s = 0; s < RES_SHARDS; s++) {
@@ -949,7 +960,8 @@ static void stats_maybe_report_locked(void)
             "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f r=%.1f/%.1f) icu1=%.1f "
             "bar(c=%.1f r=%.1f) amb=%.1f sdepth=%.1f clruav=%.1f icopy=%.1f ifill=%.1f res_commit=%.2f "
             "t_ms(lock=%.1f scr=%.1f enc=%.1f res=%.1f com=%.1f) "
-            "tlab=%.0fKiB res=%llu(%.2fGiB) dev=%.2fGiB arch=%llu/%llu+%llu fg2=%llu\n",
+            "tlab=%.0fKiB res=%llu(%.2fGiB) dev=%.2fGiB arch=%llu/%llu+%llu fg2=%llu "
+            "fglate=%.2f/%.2fms\n",
             gstats.frames, dt_ns * 1e-9,
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
@@ -966,7 +978,8 @@ static void stats_maybe_report_locked(void)
             res_allocs, res_bytes / 1073741824.0,
             device ? device.currentAllocatedSize / 1073741824.0 : 0.0,
             atomic_load(&archive_hits), atomic_load(&archive_misses), atomic_load(&archive_grown),
-            atomic_exchange(&fg_2nd_shown, 0));
+            atomic_exchange(&fg_2nd_shown, 0),
+            late_mean, late_worst);
     pt_report(f);
     memset(&gstats, 0, sizeof(gstats));
     gstats.last_report_ns = now;
@@ -3463,8 +3476,15 @@ static NTSTATUS present(void *p)
             if (headless()) dispatch_semaphore_signal(in_flight);
             u64 done_gen = atomic_fetch_add(&fg_gen, 1) + 1;
             if (did_fg && fg_sched_hist && fg_pace_queue && fg_present_queue && done.status == MTLCommandBufferStatusCompleted) {
+                u64 fg_due_ns = now_ns() + (u64)(fg_half_dur * 1e9);
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fg_half_dur * 1e9)), fg_pace_queue, ^{
                     @autoreleasepool {
+                        u64 late_us = now_ns() > fg_due_ns ? (now_ns() - fg_due_ns) / 1000ull : 0ull;
+                        atomic_fetch_add(&fg_late_n, 1);
+                        atomic_fetch_add(&fg_late_us_sum, late_us);
+                        u64 was_max = atomic_load(&fg_late_us_max);
+                        while (late_us > was_max &&
+                               !atomic_compare_exchange_weak(&fg_late_us_max, &was_max, late_us)) {}
                         if (atomic_load(&fg_gen) != done_gen || !layer) return;
                         id<CAMetalDrawable> d2 = [layer nextDrawable];
                         if (!d2 || atomic_load(&fg_gen) != done_gen) return;

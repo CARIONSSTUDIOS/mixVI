@@ -284,6 +284,12 @@ fn stencil_op(v: u32) -> u8 {
 }
 
 fn depth_from_registers(regs: &[u32; 14], mut f: impl FnMut([u8; DEPTH])) {
+    let mut emit = |state| {
+        f(state);
+        // A compact depth state can have a flag set even when the
+        // decoded register candidate has the same depth and stencil ops.
+        name_variants(state, &[14, 15], &mut f);
+    };
     let [control, stencil, mask, ..] = *regs;
     let stencil_on = (control & 1) as u8;
     let depth_on = control >> 1 & 1 != 0;
@@ -328,11 +334,11 @@ fn depth_from_registers(regs: &[u32; 14], mut f: impl FnMut([u8; DEPTH])) {
                     b[6..10].copy_from_slice(&front);
                     b[10..14].copy_from_slice(&back);
                     b[22..].copy_from_slice(&[1, 1]);
-                    f(b);
+                    emit(b);
                     if stencil_on == 0 {
                         b[4] = (mask >> 8) as u8;
                         b[5] = (mask >> 16) as u8;
-                        f(b);
+                        emit(b);
                     }
                 }
             }

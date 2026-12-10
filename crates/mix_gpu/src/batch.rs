@@ -486,6 +486,37 @@ pub(crate) mod tests {
         assert!(split > 0, "some orders need a second batch");
     }
 
+    /// A mesh dispatch's record is `(min(x, 65535), 1, 1)` whatever its second
+    /// and third words hold, and it costs `x * 128`: all three clamp programs
+    /// write `uint3(min(g.x, 65535u), 1u, 1u)` (`indirect-clamp.hlsl`,
+    /// `WORDS_SOURCE`, `BATCH_SOURCE`), so a title's `(x, 0, 0)` record is x
+    /// groups, not none. The model read `min(w1, 1)` and `min(w2, 1)` instead,
+    /// which agrees while those words are one or more and is wrong at zero —
+    /// which is the 32 words `indirect::tests::a_batch_clamps_as_each_alone_does`
+    /// caught on the wine run, and why nothing on the host had caught it.
+    #[test]
+    fn a_mesh_record_is_x_groups_one_deep_whatever_its_other_words_say() {
+        let mesh = |second: u32, third: u32| Spec {
+            kind: 10,
+            stride: 12,
+            records: 2,
+            words: vec![70_000, second, third, 70_000, second, third],
+            count: None,
+            source: 0,
+            counter: 0,
+        };
+        // Zero: the rule before this made the record nothing at all, words and
+        // cost both.
+        let (words, spent) = alone(&[mesh(0, 0)], 0, 1 << 20);
+        assert_eq!(words[..6], [65_535, 1, 1, 65_535, 1, 1], "x groups, one deep");
+        assert_eq!(spent, 2 * 65_535 * 128, "and charged as x groups");
+        // Above one the old reading capped at one too, so the two agreed
+        // there: only the zeros ever disagreed.
+        let (words, spent) = alone(&[mesh(5, 3)], 0, 1 << 20);
+        assert_eq!(words[..6], [65_535, 1, 1, 65_535, 1, 1]);
+        assert_eq!(spent, 2 * 65_535 * 128);
+    }
+
     /// The same over random runs of clamps of every kind.
     #[test]
     fn a_batch_clamps_as_each_alone_does() {

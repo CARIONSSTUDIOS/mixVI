@@ -32,7 +32,10 @@ if [ "${MIX_MIXVI_PROFILE:-0}" = 1 ]; then
   d MIX_BVH_BUILDER 1
   d MIX_BVH_MISS 0
   d MIX_AMBIENT 0
-  d MIX_ALPHA_LIGHT 1
+  # The alpha light volume is ray-traced, and with no BVH built every alpha ray
+  # misses and takes the sky probe: indoors it holds open-sky light and lays a
+  # silver veil over the hair.
+  d MIX_ALPHA_LIGHT 0
   d MIX_RAY_SKIP 0
   d MIX_CROSS_PAGE_READS 1
   d MIX_METAL_NAME_BUFFER_RANGES 1

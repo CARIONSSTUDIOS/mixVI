@@ -10,6 +10,7 @@ final class PrewarmWindow: NSObject {
     private let launcher: pid_t
     private var pending = Data()
     private var stoppedAt: Date?
+    private var pipelineCoverageDetail: String?
 
     private let title = NSTextField(labelWithString: "Preparing mixVI")
     private let cache = NSTextField(labelWithString: "Checking the cache for this build")
@@ -83,6 +84,14 @@ final class PrewarmWindow: NSObject {
             shaders.stringValue = "Prepared shaders reused"
             library.stringValue = "Prepared archives available"
             pipelines.stringValue = "Prepared pipelines reused"
+        } else if line.hasPrefix("mixVI prewarm coverage ") {
+            let counts = line.dropFirst("mixVI prewarm coverage ".count).split(separator: " ")
+            if counts.count == 2, let resolved = Int(counts[0]), let total = Int(counts[1]),
+               resolved > 0, resolved <= total {
+                let detail = "\(resolved) / \(total) resolved, \(total - resolved) unresolved"
+                pipelineCoverageDetail = detail
+                pipelines.stringValue = detail
+            }
         } else if let statistics = line.range(of: "; all files so far: ") {
             cache.stringValue = String(line[statistics.upperBound...])
             if let (count, percent) = phaseProgress(line, kind: "containers") {
@@ -110,7 +119,7 @@ final class PrewarmWindow: NSObject {
             progress.doubleValue = percent
         } else if line == "mixVI prewarm ready" {
             title.stringValue = "Ready to launch"
-            pipelines.stringValue = "Pipeline cache ready"
+            pipelines.stringValue = pipelineCoverageDetail ?? "Pipeline cache ready"
             progress.doubleValue = 100
             stoppedAt = Date()
         } else if line.hasPrefix("mixVI prewarm failed: ") {

@@ -160,7 +160,7 @@ printf 'cache  %s (1 MB)\n' "$shader_cache"
 printf 'mix_metal: prebuild archive queue waits=0 saturated_skips=%s rescue_dropped=%s hits=0 misses=1\n' \
     "${FIXTURE_ARCHIVE_SKIPS:-0}" "${FIXTURE_ARCHIVE_DROPS:-0}"
 printf '%s\n' "${FIXTURE_QUEUED:-1} of ${FIXTURE_QUEUED:-1} pipelines to make (100%), 1 native Metal states resolved" \
-    'pipelines  1 in the pack, fixture: 1 native Metal pipeline states resolved (complete)'
+    'pipelines  3 in the pack, fixture: 1 native Metal pipeline states resolved (complete)'
 EOF
 chmod +x "$fixture/bin/prebuild"
 warm() {
@@ -169,12 +169,23 @@ warm() {
 cd "$fixture"
 printf '# fixture config\n' > mix.toml
 MIX_METAL_HUD=0 MIX_PREWARM_LOG_FILE="$fixture/prepare.log" warm
+grep -qx 'mixVI prewarm coverage 1 3' "$fixture/prepare.log"
 MIX_METAL_HUD=1 MIX_GAME_MODE=1 MIX_APP_NAME=mixVI MIX_CONFIG="Z:$fixture/mix.toml" \
     MIX_DATA_DIR="Z:$fixture/launch data" MIX_INPUT_SCRIPT="Z:$fixture/route" \
     MIX_INPUT_RECORD="Z:$fixture/recording" MIX_KEYS_FILE="Z:$fixture/shared controls" MIX_SHOTS="$fixture/shots" \
     MIX_SHOT_TIMES=120 MIX_SHOT_GAME=180,210 MIX_GIT_COMMIT=fixture MIX_GIT_BRANCH=main \
     MIX_LOG=info MIX_LOG_WINDOW=1 MIX_PREWARM_LOG_FILE="$fixture/launch.log" warm
 grep -qx 'mixVI prewarm reused' "$fixture/launch.log"
+grep -qx 'mixVI prewarm coverage 1 3' "$fixture/launch.log"
+[ "$(cat "$FIXTURE_WARM_CALLS")" = warm ]
+
+# Receipts written before coverage reporting still validate their shader and
+# archive paths without making another preparation pass.
+receipt=$(find "$MIX_METAL_CACHE/prewarm" -name '*.ready')
+sed '1d' "$receipt" >"$receipt.legacy"
+mv "$receipt.legacy" "$receipt"
+MIX_PREWARM_LOG_FILE="$fixture/legacy-receipt.log" warm
+[ "$(cat "$fixture/legacy-receipt.log")" = 'mixVI prewarm reused' ]
 [ "$(cat "$FIXTURE_WARM_CALLS")" = warm ]
 
 printf '# change profile\n' >> mix.toml

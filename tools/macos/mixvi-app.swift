@@ -181,6 +181,7 @@ final class GameSplashWindow: NSObject, NSWindowDelegate {
     private let logPath: String
     private var logHandle: FileHandle?
     private var pending = Data()
+    private var pipelineCoverageDetail: String?
     private var finished = false
     private var timer: Timer?
     private let startedAt = Date()
@@ -378,7 +379,7 @@ final class GameSplashWindow: NSObject, NSWindowDelegate {
         libraryRow.setState(.done)
         pipelinesRow.setState(.done)
         subtitleLabel.stringValue = "Starting game…"
-        pipelinesRow.detailLabel.stringValue = "Cache ready — booting title"
+        pipelinesRow.detailLabel.stringValue = pipelineCoverageDetail ?? "Cache ready — booting title"
         footerPhase.stringValue = "Launching Wine & Metal bridge…"
         percentLabel.stringValue = "100%"
         progressBar.setProgress(100)
@@ -420,6 +421,15 @@ final class GameSplashWindow: NSObject, NSWindowDelegate {
             footerPhase.stringValue = "Prepared cache ready"
             percentLabel.stringValue = "100%"
             progressBar.setProgress(100)
+        } else if line.hasPrefix("mixVI prewarm coverage ") {
+            let counts = line.dropFirst("mixVI prewarm coverage ".count).split(separator: " ")
+            if counts.count == 2, let resolved = Int(counts[0]), let total = Int(counts[1]),
+               resolved > 0, resolved <= total {
+                let detail = "\(resolved) / \(total) resolved, \(total - resolved) unresolved"
+                pipelineCoverageDetail = detail
+                pipelinesRow.detailLabel.stringValue = detail
+                pipelinesRow.setState(.done)
+            }
         } else if let statistics = line.range(of: "; all files so far: ") {
             cacheRow.detailLabel.stringValue = String(line[statistics.upperBound...])
             cacheRow.setState(.done)

@@ -53,7 +53,7 @@ tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" \
   --console series-s 2>&1 | tee "$run_log"
 ```
 
-The first launch of each mixVI build and profile opens a preparation window and uses available shader and native Metal archive entries. The terminal prints the preparation log path and totals. Use the same executable, bridge, converter, profile and Wine prefix to reuse the completed preparation on later launches. The normal launcher uses `target/wineprefix-play` and keeps preparation receipts under `~/Library/Caches/mixVI/Radicle/prewarm` by default.
+The first launch of each mixVI build and profile opens a preparation window and uses available shader and native Metal archive entries. The pipeline row shows resolved and unresolved records out of the full pack. Completed receipts retain those counts, so the window can show the same coverage when it reuses a cache. The terminal prints the preparation log path, and the preparation log lists the reasons for skipped records. Use the same executable, bridge, converter, profile and Wine prefix to reuse the completed preparation on later launches. The normal launcher uses `target/wineprefix-play` and keeps preparation receipts under `~/Library/Caches/mixVI/Radicle/prewarm` by default.
 
 Playback paths, capture timing, log settings and Git labels share a receipt when the preparation inputs match. On the base M4, the first preparation took 45 seconds for 28,146 queued pipelines. A second launch check with a different profile folder, input recording and capture destination validated the receipt in under a second.
 

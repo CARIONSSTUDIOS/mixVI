@@ -167,9 +167,14 @@ receipt="$receipts/$fingerprint.ready"
 build_dir=
 if [ -s "$receipt" ]; then
     shader_line=1
+    coverage=
+    header=$(sed -n '1p' "$receipt")
+    case "$header" in
+        'mixVI prewarm coverage '*) coverage=$header; shader_line=2 ;;
+    esac
     if [ "$rebuild" = 1 ]; then
-        shader_line=2
-        build_dir=$(sed -n '1p' "$receipt")
+        build_dir=$(sed -n "${shader_line}p" "$receipt")
+        shader_line=$((shader_line + 1))
     fi
     shader_dir=$(sed -n "${shader_line}p" "$receipt")
     archives_line=$((shader_line + 1))
@@ -181,11 +186,15 @@ if [ -s "$receipt" ]; then
         tail -n "+$archives_line" "$receipt" | while IFS= read -r archive; do [ -s "$archive" ] || exit 1; done; then
         remember_early_pipelines "$shader_dir"
         printf 'Metal prewarm: using the prepared shader and pipeline caches\n' >&2
-        if [ -n "${MIX_PREWARM_LOG_FILE:-}" ]; then
-            printf 'mixVI prewarm reused\n' >"$MIX_PREWARM_LOG_FILE"
-        elif [ "${MIX_PREWARM_WINDOW:-1}" != 0 ]; then
+        log=${MIX_PREWARM_LOG_FILE:-}
+        if [ -z "$log" ] && [ "${MIX_PREWARM_WINDOW:-1}" != 0 ]; then
             log=$(mktemp "$receipts/prewarm.XXXXXXXX")
+        fi
+        if [ -n "$log" ]; then
             printf 'mixVI prewarm reused\n' >"$log"
+            if [ -n "$coverage" ]; then printf '%s\n' "$coverage" >>"$log"; fi
+        fi
+        if [ -z "${MIX_PREWARM_LOG_FILE:-}" ] && [ -n "$log" ]; then
             start_loading
             finish_loading
         fi
@@ -243,6 +252,9 @@ fi
 queued=$(sed -n 's/.* of \([0-9][0-9]*\) pipelines to make (100%), .* native Metal states resolved$/\1/p' "$log" | tail -1)
 resolved=$(printf '%s\n' "$summary" | sed -n 's/.*: \([0-9][0-9]*\) native Metal pipeline states resolved (complete)$/\1/p')
 [ "$queued" = "$resolved" ] || fail "prebuild resolved ${resolved:-0} of ${queued:-unknown} queued pipelines"
+total=$(printf '%s\n' "$summary" | sed -n 's/^pipelines  *\([0-9][0-9]*\) in the pack,.*/\1/p')
+[ "$total" -ge "$resolved" ] || fail 'prebuild returned inconsistent pipeline coverage'
+coverage="mixVI prewarm coverage $resolved $total"
 lost_entries=$(sed -n '/^mix_metal: prebuild archive queue .*[[:space:]]saturated_skips=[1-9][0-9]*/p; /^mix_metal: prebuild archive queue .*[[:space:]]rescue_dropped=[1-9][0-9]*/p' "$log")
 if [ -n "$lost_entries" ]; then
     printf '%s\n' "$lost_entries" >&2
@@ -256,10 +268,12 @@ has_shader_entries "$shader_dir" && [ -n "$archives" ] || fail 'prepared shaders
 remember_early_pipelines "$shader_dir"
 stamp=$(mktemp "$receipts/receipt.XXXXXXXX")
 {
+    printf '%s\n' "$coverage"
     if [ "$rebuild" = 1 ]; then printf '%s\n' "$build_dir"; fi
     printf '%s\n' "$shader_dir" "$archives"
 } >"$stamp"
 mv -f "$stamp" "$receipt"
 printf '%s\n' "$summary" >&2
+printf '\n%s\n' "$coverage" >>"$log"
 finish_loading
 if [ "$rebuild" = 1 ]; then printf '%s\n' "$build_dir"; fi

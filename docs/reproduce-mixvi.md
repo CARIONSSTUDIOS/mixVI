@@ -284,6 +284,21 @@ The frame timings cover +475 to +605 game seconds from the cell to the corridor.
 
 Both runs showed the prison character's face, uniform and hair and reached the dayroom. The diner was overexposed in both captures. The dayroom views differed in character position and brightness, so the captures cannot establish a lighting improvement. The trial reduced staging and replacements in this pair. The longer present gaps and higher Metal and RSS peaks keep it opt-in. The comparison ended before the bank flashback.
 
+#### Lighting replay after the five shader updates
+
+Build `768ad3fd` reused 25,899 translations and translated the five updated shaders. It resolved all 28,161 queued pipelines in 81.9 seconds, with zero archive queue skips or rescue drops. The visible run reused that preparation receipt and rendered at 1080p with spatial MetalFX. The title reached the bank teller and finished at the 1,180-second bound with zero Metal command errors.
+
+| Route by game clock | Median FPS | Present interval p95 | Longest gap | Median GPU busy time |
+| --- | ---: | ---: | ---: | ---: |
+| Prison cell to corridor, +475 to +605 s | 7.39 | 219.2 ms | 869.4 ms | 137.1 ms |
+| Prison office to bank, +860 to +1,000 s | 11.04 | 135.6 ms | 536.4 ms | 90.8 ms |
+
+Whole-run peaks were 8,665 MiB of sampled Metal allocation, 4,657 MiB of process RSS and 4,414 MiB of system swap. Swap started at 2,186 MiB. Sampled peak CPU texture staging was 3,369 MiB. This build includes other runtime and bridge changes, and the replay enabled targeted readbacks. Compare these numbers with a repeat on the same build before assigning the FPS change to an individual fix.
+
+Use `MIX_METAL_PROBE_FRAME=request:2`, `MIX_METAL_TRACE_LIGHTING_SURFACES=1`, `MIX_METAL_TRACE_LIGHT_RESOLVE=1` and local probe directories to capture lighting inputs. Request one frame near +655 game seconds in the dayroom and another near +960 seconds at the bank. Keep readbacks outside Git.
+
+In the dayroom capture, a dark face had nonzero base color in the material input. Its corresponding lighting output had near-zero RGB before compositing or MetalFX. At the bank, bright areas were already high in the HDR lighting output. In the subsequent composite, 2.5% of sampled pixels had at least one RGB channel at its maximum. These captures locate both symptoms before upscaling. They leave the contributing light inputs and shaders to be isolated.
+
 ### Extended prison replay
 
 Keep the internal log, the 11,100 MiB soft residency target and root trimming from the 250-second comparison. For the recorded run, enable `MIX_METAL_BUFFER_METADATA_ONCE=1` and leave section reuse off. Append `,247:W:6,262:W:6,279:W:6,298:W:6,321:W:6,347:W:6` to its `MIX_KEYS` sequence. End at +650 s or the first Metal out-of-memory error. Record the furthest scene reached.

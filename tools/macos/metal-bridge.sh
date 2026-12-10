@@ -7280,33 +7280,6 @@ static NTSTATUS submit(void *p)
         }
         os_unfair_lock_unlock(&residency_lock);
         u64 ts4 = st_on ? now_ns() : 0;
-        if (st_on) {
-            gstats.cbs++;
-            gstats.words += a->words;
-            gstats.tlab_bytes += tlab_used;
-            gstats.compute_enc += st_cenc;
-            gstats.render_enc += st_renc;
-            gstats.blit_enc += st_benc;
-            gstats.dispatches += st_disp;
-            gstats.draws += st_draw;
-            gstats.mesh_draws += st_mesh;
-            gstats.ind_c_batches += st_icb;
-            gstats.ind_c_calls += st_icc;
-            gstats.ind_c_direct += st_icu1;
-            gstats.ind_r_batches += st_irb;
-            gstats.ind_r_calls += st_irc;
-            gstats.barriers_c += st_bc;
-            gstats.barriers_r += st_br;
-            gstats.ambient += st_amb;
-            gstats.sync_depth += st_sdepth;
-            gstats.clear_uav += st_cuav;
-            gstats.inline_copy += st_icopy;
-            gstats.inline_fill += st_ifill;
-            gstats.res_commits += st_rcom;
-            gstats.fence_kept += st_fence_kept;
-            gstats.fence_skipped += st_fence_skipped;
-            gstats.fence_first += st_fence_first;
-        }
         [commands encodeSignalEvent:chain_event value:serial];
         [commands encodeSignalEvent:event value:serial];
         // When this command buffer is handed to the GPU, in the same clock
@@ -7389,6 +7362,12 @@ static NTSTATUS submit(void *p)
             gstats.sync_depth += st_sdepth;
             gstats.clear_uav += st_cuav;
             gstats.res_commits += st_rcom;
+            gstats.ind_c_direct += st_icu1;
+            gstats.inline_copy += st_icopy;
+            gstats.inline_fill += st_ifill;
+            gstats.fence_kept += st_fence_kept;
+            gstats.fence_skipped += st_fence_skipped;
+            gstats.fence_first += st_fence_first;
             gstats.t_lock_ns += ts1 - ts0;
             gstats.t_scratch_ns += ts2 - ts1;
             gstats.t_enc_ns += ts3 - ts2;

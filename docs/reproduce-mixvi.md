@@ -522,6 +522,8 @@ From +70 to +290 seconds after input initialization, the run averaged 11.94 FPS 
 
 With per-program timings on, reflection resolve was the most expensive named program family in much of the opening. Its estimated GPU time peaked at 17.75 ms per frame. The DirectStorage workers averaged 36.04 ms per file read and 0.80 ms per inflate request. These figures point to testing read concurrency before adopting a new decompressor. Native Metal telemetry counted up to 183,148 retained placed-view shapes with padding normalization off. The paired run compares the shape count, memory use, frame pacing and scene captures with normalization on.
 
+The bridge now counts each submission once under the lock used by the `stats/frame` reporter. Earlier bridge logs counted several command totals twice, including command buffers, dispatches and barriers. Compare GPU times and present intervals directly across those builds. Use the corrected bridge for command-count comparisons.
+
 ### Placed-view metadata on the 16 GB M4
 
 The paired replay used `8f0ca113`, identical isolated profile copies, the same timed controls, and the default inline buffer-copy optimization. Both arms passed prewarm and ended at the 435-second bound. The frame-rate window starts at +145 seconds after input initialization to exclude an offline shader scan that overlapped the earlier control segment.

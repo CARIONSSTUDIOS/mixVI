@@ -2214,7 +2214,8 @@ static NSString *const FRAMEGEN_SOURCE =
     "                                   texture2d<float> prev_tex [[texture(0)]],\n"
     "                                   texture2d<float> curr_tex [[texture(1)]],\n"
     "                                   texture2d<half> flow_tex [[texture(2)]],\n"
-    "                                   constant float2 &cover [[buffer(0)]]) {\n"
+    "                                   constant float2 &cover [[buffer(0)]],\n"
+    "                                   constant float4 &tune [[buffer(1)]]) {\n"
     "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
     "    float2 uv = (v.uv - 0.5) * cover + 0.5;\n"
     "    half4 f = flow_tex.sample(s, uv);\n"
@@ -2224,7 +2225,16 @@ static NSString *const FRAMEGEN_SOURCE =
     "    float3 c0 = prev_tex.sample(s, uv0).rgb;\n"
     "    float3 c1 = curr_tex.sample(s, uv1).rgb;\n"
     "    float err = length(c0 - c1);\n"
-    "    float cut = smoothstep(0.22, 0.55, err);\n"
+    "    float cut = smoothstep(tune.z, tune.w, err);\n"
+    "    if (tune.x > 0.5) {\n"
+    "        // Forward-backward consistency: uv1 holds the same content as uv, so the\n"
+    "        // flow stored there must describe the same motion. Where it does not, uv1\n"
+    "        // landed on a different surface (disocclusion), and mixing the two taps\n"
+    "        // there is what smears a moving object onto the background behind it.\n"
+    "        float q = 1.5 / max(float(flow_tex.get_width()), 1.0);\n"
+    "        float2 mb = float2(flow_tex.sample(s, uv1).xy);\n"
+    "        cut = max(cut, smoothstep(q, q * 3.0, length(mb - mv)));\n"
+    "    }\n"
     "    float3 col = mix(0.5 * (c0 + c1), c1, cut);\n"
     "    return float4(col, 1.0);\n"
     "}\n";
@@ -2251,6 +2261,12 @@ static double fg_ema_dt = 0.066;
 #define FG_ON_DT 0.040
 #define FG_OFF_DT 0.034
 static int fg_generating;
+// `tune` for fg_interp_fragment: {disocclusion mask on, unused, error cut low, error cut
+// high}. The mask costs one extra flow tap and snaps an occluded pixel to the current
+// frame instead of mixing two unrelated samples. It stays off unless
+// MIX_METAL_FRAMEGEN_OCCL=1, because whether it is a net improvement in the picture is
+// something a game run has to show, not something to enable on reasoning alone.
+static float fg_tune[4] = { 0.0f, 0.0f, 0.22f, 0.55f };
 static _Atomic u64 fg_gen = 0;
 static dispatch_queue_t fg_pace_queue;
 static id<MTLCommandQueue> fg_present_queue;
@@ -2287,7 +2303,10 @@ static int fg_init_pipelines(void)
         fg_interp_pipe = nil;
         return 0;
     }
-    fprintf(stderr, "mix_metal: MIX_METAL_FRAMEGEN=1 enabled (2x optical-flow interpolation + adaptive 30 FPS pacing)\n");
+    const char *occl = getenv("MIX_METAL_FRAMEGEN_OCCL");
+    fg_tune[0] = (occl && strcmp(occl, "1") == 0) ? 1.0f : 0.0f;
+    fprintf(stderr, "mix_metal: MIX_METAL_FRAMEGEN=1 enabled (2x optical-flow interpolation + adaptive 30 FPS pacing, disocclusion mask %s)\n",
+            fg_tune[0] > 0.5f ? "on" : "off");
     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     fg_pace_queue = dispatch_queue_create("mix.metal.framegen.pace", attr);
     fg_present_queue = [device newCommandQueue];
@@ -3282,6 +3301,7 @@ static NTSTATUS present(void *p)
                 [enc1 setFragmentTexture:cur_hist atIndex:1];
                 [enc1 setFragmentTexture:fg_flow_sm atIndex:2];
                 [enc1 setFragmentBytes:cover length:sizeof(cover) atIndex:0];
+                [enc1 setFragmentBytes:fg_tune length:sizeof(fg_tune) atIndex:1];
                 [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                 if (cur_ovl && overlay_pipeline) {
                     [enc1 setRenderPipelineState:overlay_pipeline];

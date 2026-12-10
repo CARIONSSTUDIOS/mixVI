@@ -481,3 +481,20 @@ For a repeatable run, copy your existing local settings and saves into an isolat
 From +70 to +290 seconds after input initialization, the run averaged 11.94 FPS with a median of 12.80 FPS. The median of the five-second windows' 95th-percentile present intervals was 94.3 ms, and the longest gap was 919.1 ms. Peak sampled Metal allocation was 7,725 MiB. The process RSS peaked at 3,395 MiB, system swap rose from 1,980 to 3,526 MiB, and the log recorded zero Metal command errors.
 
 With per-program timings on, reflection resolve was the most expensive named program family in much of the opening. Its estimated GPU time peaked at 17.75 ms per frame. The DirectStorage workers averaged 36.04 ms per file read and 0.80 ms per inflate request. These figures point to testing read concurrency before adopting a new decompressor. Native Metal telemetry counted up to 183,148 retained placed-view shapes with padding normalization off. The paired run compares the shape count, memory use, frame pacing and scene captures with normalization on.
+
+### Placed-view metadata on the 16 GB M4
+
+The paired replay used `8f0ca113`, identical isolated profile copies, the same timed controls, and the default inline buffer-copy optimization. Both arms passed prewarm and ended at the 435-second bound. The frame-rate window starts at +145 seconds after input initialization to exclude an offline shader scan that overlapped the earlier control segment.
+
+| Measurement | Padding kept | Padding cleared |
+| --- | ---: | ---: |
+| Peak retained placed-view shapes | 292,980 | 27,146 |
+| Median FPS, +145–350 s | 16.43 | 15.64 |
+| Average FPS, +145–350 s | 16.03 | 15.33 |
+| Longest present gap, +145–350 s | 261.4 ms | 267.4 ms |
+| Peak sampled Metal allocation | 8,013 MiB | 8,021 MiB |
+| Peak sampled process RSS | 3,712 MiB | 4,202 MiB |
+| System swap, start to peak | 1,812 to 4,133 MiB | 2,180 to 3,345 MiB |
+| Metal command errors | 0 | 0 |
+
+Both arms reached the prison cell with the character's hair and clothing visible. The camera angles and dialogue timing differed, so the captures establish scene coverage. Clearing padding reduced the retained shape count by about 91%. The observed process RSS and Metal allocation were higher in that arm. Leave `MIX_VIEW_SHAPE_PADDING=1` as an opt-in pending a longer matched route.

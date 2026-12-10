@@ -503,10 +503,19 @@ final class MixVIAppDelegate: NSObject, NSApplicationDelegate {
     private var splash: GameSplashWindow?
     private var logDir: String = ""
     private var extraEnv: [String: String] = [:]
+    private var terminateSignal: DispatchSourceSignal?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let env = ProcessInfo.processInfo.environment
         self.logDir = env["MIXVI_LOG_DIR"] ?? ""
+        // The game-mode wrapper ends bounded runs with SIGTERM. Let AppKit
+        // stop its Wine child before the launcher exits. A caught rather
+        // than ignored signal keeps the child's default disposition on exec.
+        signal(SIGTERM) { _ in }
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { [weak self] in self?.quitApp() }
+        source.resume()
+        terminateSignal = source
         setupMainMenu()
         setupStatusItem()
 

@@ -8,6 +8,8 @@ The checkout contains the runtime source, build scripts and launcher. A fresh se
 
 ## Performance on the base M4
 
+The 10 December clean rebuild passed the native Metal tests and displayed the first-launch screens at 1080p through MetalFX. Gameplay performance for this rebuild is still unverified. [Rebuild results](docs/reproduce-mixvi.md#clean-rebuild-of-10-december-2026)
+
 The target is 20–30 rendered FPS with consistent textures and frame pacing on a 16 GB M4. The 7 December opening replay reached 27.2 median FPS and 22.3 low-5% FPS after removing Rosetta's per-instruction exceptions from the hot clear loops. That replay covers the opening only. [Replay notes](WHATS-NEW.md#the-exception-load-7-december-2026)
 
 ### Streaming baseline (6 December 2026)

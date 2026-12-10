@@ -13,7 +13,7 @@ Use mixVI's `main` branch and record `git rev-parse HEAD` with each measurement.
    git clone --branch main "$repo_url" mixVI
    cd mixVI
    ./setup.sh
-   file target/wine-cx/bin/wine target/metal/x86_64-unix/mix_metal.so \
+   file target/wine-cx/lib/wine/x86_64-unix/wine target/metal/x86_64-unix/mix_metal.so \
      target/metal/x86_64-windows/mix_metal.dll \
      target/metal/x86_64-unix/mix_thread.so target/metal/x86_64-windows/mix_thread.dll
    ```
@@ -149,6 +149,8 @@ python3 tools/macos/bench/abdiff.py runs/ab-a/shots runs/ab-b/shots --out runs/a
 A route is written by playing it: `MIX_INPUT_RECORD=<file>` records the pad the title receives, after the keyboard and mouse mapping and with every host pad merged in, as a timeline in game seconds that `MIX_INPUT_SCRIPT` reads back. One line per change (`12.40 A down`, `14.05 LY 1.00`); sticks and triggers in steps of 0.05 of their travel, with anything within one step of the centre at rest, so a mouse at rest writes nothing; each batch flushed as it is written. Record with the `pc` layout, and give each arm its own copy of the data folder the walk started from, so both arms load the same saved game. While a route runs the title reads that route's pad and nothing else: the keys you hold, the mouse's look and any controller are ignored, and the window neither captures nor clips the pointer, so the Mac stays usable; the route's last line hands your own input back.
 
 ## Repeat a bounded opening test
+
+On a new Wine prefix, go through the title's first-launch screens in a visible window before using an unattended benchmark. The startup key script can reach those screens, and its draw-count heuristic can mistake an animated menu for the world. Confirm the scene in a local capture before reporting gameplay FPS. The benchmark defaults to `MIX_LOG=info` so its parser receives the game clock and frame-timing records. `--set MIX_LOG=...` overrides this for diagnostics.
 
 For an automatic menu entry, launch with `MIX_KEYS=menu:Enter:4`, `MIX_HOST_PADS=0` and `MIX_PAD_REARM=0`. Apply these settings before the first warm launch and keep them for the measured repeat. Begin the timer at `gameinput: GameInputCreate` in the runtime log. Compare +70–103 s in the diner and +125–155 s around the prison cut, and close the test at +165 s. Record the scenes actually reached. End the run at the first Metal out-of-memory error.
 
@@ -446,3 +448,15 @@ The title autosaves during replays, so a later launch resumes mid-story. Move yo
 - Count frames over the same elapsed-time window using the `frame` field of `metal frame summary`. To record long gaps, set `MIX_METAL_TRACE_PRESENT_MS=155` for both runs. Report the longest present interval, peak `device_mib`, GPU error count and separately sampled process RSS and system swap. `sysctl vm.swapusage` measures system swap. Keep the log on the same type of storage for both runs.
 - Compare the phone, faces, clothing, cell wall and bunk, window exposure, and ceiling lighting at equivalent shots. The opening has reached the cell on M4, with intermittent missing assets and uneven lighting. The bank flashback can still exhaust Metal memory on the 16 GB machine. See the test history for individual runs.
 - Share sanitized settings and numeric results. Keep game files, shader and archive caches, dumps, screenshots, local saves, full logs, and artwork outside Git.
+
+## Upstream comparisons
+
+- VODKA's detiling and decode work are relevant to texture delivery. MIXVI already parallelizes row-band detiling before Metal upload. Measure the DirectStorage inflate stage before trialling VODKA's libdeflate path. [Detiling changes](https://github.com/skuza-oss/vodka/commit/bcda79bda6e29e756bcb60dd17c4a03e30eb623a) · [Decoder changes](https://github.com/skuza-oss/vodka/commit/682324b983cb97ff99b9f62ac58497bcca8785d3)
+- macbox-gdk's lazy-wrap release fix addresses stale allocations after a whole reservation is freed. MIXVI already walks the whole reservation in its default split-wrap configuration. Reproduce a leftover wrap or rising Metal allocation before changing the residency layout. [Upstream release fix](https://github.com/srt54558/macbox-gdk/commit/87f470d834cde4136cdea0a246186107c0f4c4e6)
+- WinMac's batched shadow refresh is a candidate when profiling shows repeated CPU reads of typed-view shadows. MIXVI already excludes the Apple 9 converter flag associated with flat colours. Its ambient estimate checks for invalid lighting history and compiles with fast math disabled. [Typed shadow batching](https://github.com/sahib453/WinMac/commit/03ecabaf0751d4d46c307fa0b0192bfb870473a0) · [Apple 9 lighting fix](https://github.com/sahib453/WinMac/commit/e9291b1e23a7e026e31721eb0598d41475c24aac)
+
+## Clean rebuild of 10 December 2026
+
+Apple M4 with 16 GB, macOS 26.7.3, Game Porting Toolkit 4.0 beta 3. Wine, the x86-64 Mix runtime, both bridges and the native launcher built from source. The workspace suite reported 1,841 passed and 32 ignored. The Metal filter reported 176 passing entries, including three fixtures skipped under the default switches. Separate runs exercised those three fixtures with their required switches.
+
+A cold pass translated 25,694 containers with zero cache hits and reported 195 refusals. The cold Metal archive run was stopped after 1,513 of 27,146 queued pipelines had resolved. A separate launch used the freshly translated shaders with the locally prepared pipeline archive. The runtime reported a 1066×600 scene and confirmed spatial MetalFX at 1920×1080. Captures verified the first-launch screens. The opening scene and sustained gameplay FPS still need a replay past first-launch setup.

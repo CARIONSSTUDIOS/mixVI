@@ -922,6 +922,10 @@ fn fill(
                 // cap allows finer than them, so a later change fills this
                 // texture instead of making another one.
                 let mips = crate::resource::mip_count(&c.desc);
+                if c.tiled.is_none() && c.first < mips {
+                    tracing::debug!(handle = format_args!("{:#x}", c.handle), "larp mips: a change with no bytes to upload");
+                    continue;
+                }
                 // `first` past the last level has no texture (the make refuses
                 // it, as before); the floor is then moot.
                 let from = if c.first < mips {
@@ -938,6 +942,16 @@ fn fill(
                 (t, levels, false)
             }
             _ => {
+                let mips = crate::resource::mip_count(&c.desc);
+                let needs_upload = match &kept {
+                    Some(o) if o.first_mip() > c.first => true,
+                    Some(_) => false,
+                    None => c.first < mips,
+                };
+                if c.tiled.is_none() && needs_upload {
+                    tracing::debug!(handle = format_args!("{:#x}", c.handle), "larp mips: a change with no bytes to upload");
+                    continue;
+                }
                 // Under the switch a texture grown from a finer change records
                 // the levels it holds, so a later coarser change fills it too;
                 // without the switch it is the old texture, whose levels are

@@ -182,10 +182,16 @@ fn spill(shader: &Shader, full: &[u8; 32]) {
 #[cfg(windows)]
 fn spill_to(dir: &std::path::Path, shader: &Shader, full: &[u8; 32]) {
     let path = spill_path(dir, full);
-    let there = std::fs::File::open(&path).is_ok();
-    if !there {
+    let mut container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
+    // A translation can finish between registering the shader and spilling
+    // it. Its released bytes must never replace the disk cache entry.
+    if container.is_empty() {
+        return;
+    }
+    let ready = std::fs::metadata(&path)
+        .is_ok_and(|meta| meta.is_file() && meta.len() == container.len() as u64);
+    if !ready {
         let Some(shard) = path.parent() else { return };
-        let mut container = shader.container.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         let ok = crate::make_dir(shard).is_ok()
             && std::fs::write(&tmp, &*container).is_ok()
@@ -194,11 +200,11 @@ fn spill_to(dir: &std::path::Path, shader: &Shader, full: &[u8; 32]) {
             let _ = std::fs::remove_file(&tmp);
             return;
         }
-        *container = Vec::new();
-    } else {
-        *shader.container.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
     }
+    // Publish the file before releasing the bytes. Translators use the same
+    // lock when they decide whether they need to reload the container.
     let _ = shader.spilled.set(*full);
+    *container = Vec::new();
 }
 
 impl Shader {
@@ -1715,11 +1721,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bytes: Vec<u8> = (0..5000u32).map(|i| (i * 31) as u8).collect();
         let full = *blake3::hash(&bytes).as_bytes();
+        let path = spill_path(dir.path(), &full);
         let s = Shader::new("pixel", &bytes);
+        let translated = Shader::new("pixel", &bytes);
+        translated.container.lock().unwrap().clear();
+        spill_to(dir.path(), &translated, &full);
+        assert!(!path.exists(), "released bytes cannot produce a cache entry");
+        assert!(translated.spilled.get().is_none());
+
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, []).unwrap();
         spill_to(dir.path(), &s, &full);
         assert!(s.container.lock().unwrap().is_empty(), "left memory");
         assert_eq!(s.spilled.get(), Some(&full));
-        assert_eq!(crate::read_file(&spill_path(dir.path(), &full)).unwrap(), bytes);
+        assert_eq!(crate::read_file(&path).unwrap(), bytes, "repaired the empty cache entry");
         let again = Shader::new("pixel", &bytes);
         spill_to(dir.path(), &again, &full);
         assert!(again.container.lock().unwrap().is_empty() && again.spilled.get() == Some(&full));

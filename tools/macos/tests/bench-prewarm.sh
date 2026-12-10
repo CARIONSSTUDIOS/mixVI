@@ -1,6 +1,5 @@
 #!/bin/sh
-# Check that bench/run.sh prepares the caches before the bound and leaves the
-# timed launch without the gate, without starting the game.
+# Check preparation and launch ordering with a fixture launcher.
 set -eu
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 fixture="$(mktemp -d "${TMPDIR:-/tmp}/mix-bench-prewarm.XXXXXX")"
@@ -9,9 +8,11 @@ fixture="$(cd "$fixture" && pwd -P)"
 
 mkdir -p "$fixture/tools/macos/bench" "$fixture/bin"
 cp "$root/tools/macos/bench/run.sh" "$fixture/tools/macos/bench/"
+cp "$root/tools/macos/bench/bounded.py" "$root/tools/macos/bench/report.py" \
+    "$root/tools/macos/bench/logparse.py" "$fixture/tools/macos/bench/"
 cat > "$fixture/tools/macos/play-main-mac.sh" <<'EOF'
 #!/bin/sh
-printf '%s\n' "$*" >> "$FIXTURE_CALLS"
+printf '%s %s\n' "$MIX_PREWARM" "$*" >> "$FIXTURE_CALLS"
 [ "${FIXTURE_PREPARE_FAIL:-0}" != 1 ] || { echo 'no shader pack'; exit 1; }
 [ "${1:-}" = --prepare ] || exit 0
 printf 'pipelines  1 in the pack, 0.1 s: 1 native Metal pipeline states resolved (complete)\n'
@@ -23,26 +24,32 @@ EOF
 chmod +x "$fixture/tools/macos/play-main-mac.sh" "$fixture/bin/wine"
 : > "$fixture/mix.exe"
 export WINE="$fixture/bin/wine" FIXTURE_CALLS="$fixture/calls"
+export MIX_GAME_LOCK="$fixture/game.lock" MIXVI_REPORTS="$fixture/reports"
 unset MIX_BENCH_PREWARM MIX_PREWARM
 
 bench() {
-    bash "$fixture/tools/macos/bench/run.sh" --print --label "$1" --out "$fixture/$1" \
-        -- "$fixture/mix.exe" 2>&1
+    label="$1"; shift
+    bash "$fixture/tools/macos/bench/run.sh" --seconds 20 --label "$label" --out "$fixture/$label" \
+        "$@" -- "$fixture/mix.exe" --console series-s 2>&1
 }
 
-# A run prepares first, and its header says the timed launch does not.
+bench preview --print > "$fixture/preview.out"
+[ ! -e "$FIXTURE_CALLS" ]
+[ ! -e "$fixture/preview/game.log" ]
+
+# The prepare and launch use the same switches and title arguments.
 bench prepared > "$fixture/prepared.out"
-grep -q 'native Metal pipeline states resolved (complete)' "$fixture/prepared/prewarm.log"
-[ "$(cat "$FIXTURE_CALLS")" = "--prepare $fixture/mix.exe" ]
-grep -qx '  MIX_PREWARM=0' "$fixture/prepared/header.txt"
+grep -q 'native Metal pipeline states resolved (complete)' "$fixture/prepared/preparation-runner.log"
+printf '1 --prepare %s --console series-s\n1 %s --console series-s\n' "$fixture/mix.exe" "$fixture/mix.exe" | diff - "$FIXTURE_CALLS"
+grep -qx '  MIX_PREWARM=1' "$fixture/prepared/header.txt"
 
 # MIX_BENCH_PREWARM=0 measures a cold cache: nothing is prepared.
 : > "$FIXTURE_CALLS"
 export MIX_BENCH_PREWARM=0
 bench cold > "$fixture/cold.out"
 unset MIX_BENCH_PREWARM
-[ ! -e "$fixture/cold/prewarm.log" ]
-[ ! -s "$FIXTURE_CALLS" ]
+[ ! -e "$fixture/cold/preparation-runner.log" ]
+[ "$(cat "$FIXTURE_CALLS")" = "0 $fixture/mix.exe --console series-s" ]
 
 # A preparation that fails stops the run: a cold arm must be asked for, not
 # fallen into when the pack, the converter or the shader cache is missing.
@@ -53,6 +60,7 @@ if bench failed > "$fixture/failed.out"; then
     exit 1
 fi
 unset FIXTURE_PREPARE_FAIL
-grep -q 'preparation failed' "$fixture/failed.out"
+grep -q 'no shader pack' "$fixture/failed.out"
+[ "$(cat "$FIXTURE_CALLS")" = "1 --prepare $fixture/mix.exe --console series-s" ]
 [ ! -e "$fixture/failed/game.log" ] || [ ! -s "$fixture/failed/game.log" ]
 printf 'bench preparation checks passed\n'

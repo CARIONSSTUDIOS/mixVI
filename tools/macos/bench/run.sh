@@ -21,8 +21,7 @@
 #   --keep NAME      an inherited variable to keep past the scrub (repeatable)
 #   --print          print the header and the command, run nothing
 #
-# Set MIX_BENCH_PREWARM=0 to skip the preparation before the run and measure a
-# cold cache: the run then compiles pipelines during play.
+# Set MIX_BENCH_PREWARM=0 to skip preparation before a timed run.
 #
 # Rules this script exists to enforce:
 #   * one game process at a time, through `/usr/bin/lockf` on
@@ -111,16 +110,14 @@ done
 for entry in ${kept_list[@]+"${kept_list[@]}"}; do export "$entry"; done
 
 # The measured profile, the same in every arm unless --set says otherwise.
-# MIX_PREWARM=0 is deliberate: the prepared caches are on disk and shared, and
-# the prewarm's completeness gate belongs before a session, not inside a timed
-# run. It is run there, below: `prepare` before the bound, nothing in it.
+# The prepared receipt is created before the bound and reused at launch.
 export MIX_MIXVI_PROFILE=1
 export MIX_GPU=metal
 export MIX_HEADLESS=1
 export MIX_LOG="${MIX_LOG:-info}"
 export MIX_METAL_STATS=1
 export MIX_METAL_PIPELINE_MISS_LOG=1
-export MIX_PREWARM=0
+export MIX_PREWARM=1
 # Unattended runs make no sound; the title still mixes its audio, so CPU load is
 # unchanged (crates/mix_hle/src/modules/audio/mute.rs). --set MIX_MUTE=0 plays it.
 export MIX_MUTE=1
@@ -130,6 +127,7 @@ for assignment in ${sets[@]+"${sets[@]}"}; do
         *) export "$assignment=1" ;;
     esac
 done
+[ "${MIX_BENCH_PREWARM:-1}" != 0 ] || export MIX_PREWARM=0
 
 [ -n "$label" ] || label="bench-$(date -u +%Y%m%d-%H%M%S)"
 [ -n "$out" ] || out="$runs_root/$label"
@@ -151,20 +149,6 @@ fi
 # The game clock's list goes through as it was given: it is the route's own
 # clock, not a wall clock the bound could turn into a list.
 [ -z "$shot_game" ] || export MIX_SHOT_GAME="$shot_game"
-
-# The preparation the timed run counts on: every pipeline of the shader pack
-# resolved into the archive, and every shader translated, before the bound
-# starts. A run that skips it compiles during play -- 2,200 draws without their
-# pipeline in n31-walk-cold-ctl-a, against 1 to 7 in the prewarmed n30 runs --
-# and a Mac under 32 GB has two workers doing that inside a 25 ms budget.
-# It is outside the bound and the game lock: prewarm-metal.sh serialises on its
-# own lock, and --prepare reuses the receipt when nothing it hashes changed.
-# MIX_BENCH_PREWARM=0 measures a cold cache on purpose.
-if [ "${MIX_BENCH_PREWARM:-1}" = 1 ]; then
-    echo "run.sh: preparing the shader and pipeline caches" >&2
-    sh "$repo/tools/macos/play-main-mac.sh" --prepare "$exe" >"$out/prewarm.log" 2>&1 ||
-        { echo "run.sh: preparation failed, see $out/prewarm.log" >&2; exit 1; }
-fi
 
 switches="$(env | grep '^MIX_' | sort)"
 switches_hash="$(printf '%s\n' "$switches" | shasum -a 256 | cut -c1-16)"

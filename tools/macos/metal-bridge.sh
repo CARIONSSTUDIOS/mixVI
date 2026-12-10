@@ -2258,6 +2258,10 @@ static NSString *const FRAMEGEN_SOURCE =
     "    float2 uv1 = clamp(uv + 0.5 * mv, float2(0.0), float2(1.0));\n"
     "    float3 c0 = prev_tex.sample(s, uv0).rgb;\n"
     "    float3 c1 = curr_tex.sample(s, uv1).rgb;\n"
+    "    // Where the flow is not trusted, the frame to fall back to is the current one as it\n"
+    "    // is: `c1` has already been displaced by half a vector the mask just called wrong,\n"
+    "    // which shows as the frame sliding rather than as the object ghosting.\n"
+    "    float3 trusted = (tune.x > 0.5) ? curr_tex.sample(s, uv).rgb : c1;\n"
     "    float err = length(c0 - c1);\n"
     "    float cut = smoothstep(tune.z, tune.w, err);\n"
     "    if (tune.x > 0.5) {\n"
@@ -2269,7 +2273,7 @@ static NSString *const FRAMEGEN_SOURCE =
     "        float2 mb = float2(flow_tex.sample(s, uv1).xy);\n"
     "        cut = max(cut, smoothstep(q, q * 3.0, length(mb - mv)));\n"
     "    }\n"
-    "    float3 col = mix(0.5 * (c0 + c1), c1, cut);\n"
+    "    float3 col = mix(0.5 * (c0 + c1), trusted, cut);\n"
     "    return float4(col, 1.0);\n"
     "}\n";
 

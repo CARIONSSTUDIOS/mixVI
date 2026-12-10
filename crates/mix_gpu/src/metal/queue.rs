@@ -1106,7 +1106,11 @@ pub(super) fn report_cuts(frame: u64, frames: f64) {
     // Drained whatever else is printed, so a window with no pieces does not
     // carry its counts into the next one.
     let (searches, examined) = pending_writes::take_counted();
-    let reads = READS.swap(0, Ordering::Relaxed);
+    let read = READS.swap(0, Ordering::Relaxed);
+    // Misses `MIX_METAL_WRAP_MEMO` answered without `WRAPS`' read lock: what
+    // the 16-slot ring did not, so the line's `wait_reads` are only the ones
+    // that still walked the map.
+    let memo = crate::wrap_memo::take_hits() as f64 / frames;
     // Wrap changes and what they forced: a segment re-resolves its title
     // addresses only when one of its own wraps went (or a wrap arrived where a
     // root view of it stopped), so `kept` against `segs` is the share the
@@ -1154,7 +1158,8 @@ pub(super) fn report_cuts(frame: u64, frames: f64) {
             searches as f64 / frames,
             examined as f64 / frames
         ),
-        wait_reads = format_args!("{:.1}", reads as f64 / frames),
+        wait_reads = format_args!("{:.1}", read as f64 / frames),
+        memo = format_args!("{memo:.1}"),
         // Wrap removals and adjacent wraps a frame, and the segments they made
         // the pump resolve again: `resolved` + `kept` is the frame's `segs`.
         moves = format_args!(
@@ -1603,6 +1608,13 @@ fn workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         trace_stalls();
+        if crate::wrap_memo::on() {
+            tracing::info!(
+                "MIX_METAL_WRAP_MEMO=1: the title addresses that find no wrap are kept by address \
+                 for a batch, so a segment's re-resolution does not take `WRAPS`' read lock for each \
+                 of them; the cb-cuts line counts the ones it answered as `memo=`"
+            );
+        }
         let n_enc = if sync() { 1 } else { encode_workers() };
         if n_enc > 1 {
             for wid in 0..n_enc {

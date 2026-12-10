@@ -402,6 +402,9 @@ fn blend_target(control: u32, mask: u8) -> Vec<[u8; 8]> {
         return [
             [2, 1, 1, 2, 1, 1],
             [5, 6, 1, 2, 6, 1],
+            // Source-alpha color and additive alpha can survive in the
+            // stored description even when blending is disabled.
+            [5, 6, 1, 2, 2, 1],
             [5, 6, 1, 5, 6, 1],
             [2, 2, 1, 2, 2, 1],
             [2, 6, 1, 2, 6, 1],
@@ -956,6 +959,28 @@ mod tests {
         }
         let mut found = false;
         blend_from_registers(&regs, &[28, 0, 0, 0, 0, 0, 0, 0], |b| found |= b == want);
+        assert!(found);
+    }
+
+    #[test]
+    fn registers_name_disabled_blending_with_additive_alpha() {
+        let mut want = [0u8; BLEND];
+        want[1] = 1;
+        for target in want[4..].chunks_exact_mut(8) {
+            target.copy_from_slice(&DEFAULT_TARGET);
+        }
+        // The two active targets write nothing. The first retains the
+        // source-alpha and additive-alpha factors in the compact state.
+        want[4..12].copy_from_slice(&[0, 5, 6, 1, 2, 2, 1, 0]);
+        want[19] = 0;
+        let expected = city64(&want);
+        let mut found = false;
+        blend_from_registers(&[0; 14], &[28, 28, 0, 0, 0, 0, 0, 0], |candidate| {
+            if city64(&candidate) == expected {
+                assert_eq!(candidate, want);
+                found = true;
+            }
+        });
         assert!(found);
     }
 }

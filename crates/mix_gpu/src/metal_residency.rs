@@ -641,8 +641,14 @@ pub(crate) fn dedup() -> bool {
     })
 }
 
+/// [`keep_named_resident`]'s rule, pure so it has a test: on unless the run
+/// says `0`.
+pub(crate) fn keep_named_of(value: Option<&std::ffi::OsStr>) -> bool {
+    crate::switch::value_is_on_by_default(value)
+}
+
 /// Whether a backing a live view heap's slot names stays in the residency set
-/// (`MIX_METAL_KEEP_NAMED_RESIDENT`, off by default).
+/// (`MIX_METAL_KEEP_NAMED_RESIDENT`, on by default; `=0` takes it back out).
 ///
 /// A sweep may take out only a backing nothing can reach. Two of the three
 /// ways to be reached are put back by whatever names the backing again
@@ -661,17 +667,18 @@ pub(crate) fn dedup() -> bool {
 /// a span is freed). On, such a backing is never taken out and its pages are
 /// never unnamed; every slot the title stops naming frees its wrap, so this is
 /// a cap on what is resident, not a leak.
+///
+/// On is the default, because the bug is the default's: the walk lost the hair
+/// on settings that said nothing about it. `=0` is the arm that takes the rule
+/// back out (and the wider one is `MIX_METAL_UNNAME=0`).
 pub(crate) fn keep_named_resident() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = match std::env::var("MIX_METAL_KEEP_NAMED_RESIDENT").ok().as_deref() {
-            Some(value) => value.trim() != "0",
-            None => false,
-        };
-        if on {
+        let on = keep_named_of(std::env::var_os("MIX_METAL_KEEP_NAMED_RESIDENT").as_deref());
+        if !on {
             tracing::info!(
-                "MIX_METAL_KEEP_NAMED_RESIDENT: an allocation a live view heap's slot names never leaves the \
-                 GPU's residency set, nor do its pages leave the page tables"
+                "MIX_METAL_KEEP_NAMED_RESIDENT=0: an allocation a live view heap's slot names may leave the \
+                 GPU's residency set, and a draw that names that slot then reads memory the GPU cannot reach"
             );
         }
         on
@@ -1138,6 +1145,19 @@ mod tests {
         assert!(!cold_reap_of(Some(std::ffi::OsStr::new("0"))), "=0: the A/B arm");
         for value in ["1", "", "true", "yes"] {
             assert!(cold_reap_of(Some(std::ffi::OsStr::new(value))), "{value:?}");
+        }
+    }
+
+    /// `MIX_METAL_KEEP_NAMED_RESIDENT`: on when the run says nothing. What the
+    /// defaults lost the hair with is the default's to keep, so the arm that
+    /// lets a slot-named backing out of the set is the one that has to be
+    /// asked for. `=0` is that arm.
+    #[test]
+    fn a_backing_a_slot_names_is_kept_unless_the_run_sets_it_to_zero() {
+        assert!(keep_named_of(None), "unset: the defaults keep it");
+        assert!(!keep_named_of(Some(std::ffi::OsStr::new("0"))), "=0: the A/B arm");
+        for value in ["1", "", "true", "yes"] {
+            assert!(keep_named_of(Some(std::ffi::OsStr::new(value))), "{value:?}");
         }
     }
 

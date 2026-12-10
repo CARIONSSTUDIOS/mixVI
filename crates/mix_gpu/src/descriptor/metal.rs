@@ -751,13 +751,33 @@ impl MetalHeap {
         // Check region readability with `region_at` (`wrapped_run_end` when
         // `MIX_METAL_SYNC_FAST=1`, otherwise `source_region`).
         let fast = sync_fast_on();
+        // A large heap's walk runs once a frame, so it fans out over rayon's
+        // threads in chunks of `SCAN_CHUNK` slots (whole `slot_locks` stripes).
+        // `mirror` is made for that: it takes the slot's stripe lock and reads
+        // the record again under it, as `sync_ranges_parallel`'s workers
+        // already rely on, and `region_at` keeps no state.
+        const SCAN_CHUNK: u32 = 4096;
+        if self.count >= 2 * SCAN_CHUNK {
+            use rayon::prelude::*;
+            (0..self.count.div_ceil(SCAN_CHUNK)).into_par_iter().for_each(|c| {
+                let first = c * SCAN_CHUNK;
+                self.scan_slots(first, (first + SCAN_CHUNK).min(self.count), start, step, fast);
+            });
+            return;
+        }
+        self.scan_slots(0, self.count, start, step, fast);
+    }
+
+    /// [`MetalHeap::scan`] over slots `first..end`, with its own cursor over
+    /// readable regions.
+    fn scan_slots(&self, first: u32, end: u32, start: u64, step: u64, fast: bool) {
         let mut reg_end = 0u64;
         let mut reg_ok = false;
-        for i in 0..self.count {
+        for i in first..end {
             let at = start + u64::from(i) * step;
             if at >= reg_end {
-                let (end, ok) = region_at(at as usize, fast);
-                reg_end = end as u64;
+                let (region_end, ok) = region_at(at as usize, fast);
+                reg_end = region_end as u64;
                 reg_ok = ok;
             }
             if reg_ok {
@@ -2672,9 +2692,8 @@ pub(crate) fn wrap_in_use(wrap_id: u64) -> bool {
 }
 
 /// Every wrap instance id a live view heap's slot currently names (SRV, CBV or
-/// UAV): [`wrap_in_use`] for all of them at once, one pass over [`USES`] and
-/// one heap lookup, which is what a residency sweep can afford and a per-wrap
-/// question is not.
+/// UAV): [`wrap_in_use`] for all of them at once. Each descriptor chunk can
+/// appear under many wrap ids in [`USES`]. Read its current slots once.
 ///
 /// The sweep keeps what this answers out of the residency set
 /// (`crate::metal_residency::without_slot_named`): a slot holds the range's GPU
@@ -2690,29 +2709,20 @@ pub(crate) fn wraps_in_use() -> std::collections::HashSet<u64> {
     if heaps.is_empty() {
         return out;
     }
+    let mut chunks = FastSet::default();
     for shard in &USES {
         let uses = shard.lock().unwrap_or_else(|e| e.into_inner());
         let Some(map) = uses.as_ref() else { continue };
-        for (&wrap_id, list) in map {
-            if wrap_id == 0 || out.contains(&wrap_id) {
-                continue;
-            }
-            for &(heap, chunk) in list {
-                let Some(h) = heaps.get(&heap) else { continue };
-                let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
-                if first >= h.slot_wraps.len() {
-                    continue;
-                }
-                let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.slot_wraps.len());
-                if h.slot_wraps[first..last]
-                    .iter()
-                    .any(|word| (word.load(Ordering::Relaxed) & WRAP_MASK) == wrap_id)
-                {
-                    out.insert(wrap_id);
-                    break;
-                }
-            }
-        }
+        chunks.extend(map.values().flat_map(|uses| uses.iter().copied()));
+    }
+    for (heap, chunk) in chunks {
+        let Some(h) = heaps.get(&heap) else { continue };
+        let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
+        let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.slot_wraps.len());
+        let Some(slots) = h.slot_wraps.get(first..last) else { continue };
+        // The reverse index also contains old bindings. The live slot words
+        // decide which addresses the GPU can still read.
+        out.extend(slots.iter().map(|word| word.load(Ordering::Relaxed) & WRAP_MASK).filter(|&id| id != 0));
     }
     out
 }
@@ -5523,6 +5533,10 @@ mod tests {
         h.slot_nulls[3].store(5, Ordering::Relaxed);
         h.slot_wraps[3].store(meta.wrap_id, Ordering::Relaxed);
         h.note_use_chunk(meta.wrap_id, 3 >> WRAP_CHUNK_SHIFT);
+        assert!(wraps_in_use().contains(&meta.wrap_id), "the residency snapshot keeps a live descriptor backing");
+        h.slot_wraps[3].store(0, Ordering::Relaxed);
+        assert!(!wraps_in_use().contains(&meta.wrap_id), "an old reverse-index entry alone keeps no backing resident");
+        h.slot_wraps[3].store(meta.wrap_id, Ordering::Relaxed);
         let before = forgotten();
         crate::metal::memory::unwrap(at as usize, 0);
         // SAFETY: inside the entries.
@@ -5623,6 +5637,38 @@ mod tests {
     /// refused (its slot keeps the stand-in) rather than going over it: run
     /// jd-13 made and pinned the whole heap, 6.3 GB on an 18 GB Mac
     /// (`MIX_METAL_TEXTURE_CACHE_MB`).
+    #[test]
+    fn a_large_heap_scan_mirrors_every_chunk_edge() {
+        let name = "a_large_heap_scan_mirrors_every_chunk_edge";
+        // Past two 4096-slot chunks, so `scan` takes its parallel walk and
+        // the last chunk is a short one.
+        const SLOTS: u32 = 2 * 4096 + 3;
+        let Some(h) = MetalHeap::new(false, SLOTS) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        crate::metal::texture::reset_for_test();
+        let step = 64u64;
+        let bytes = (u64::from(SLOTS) * step) as usize;
+        // SAFETY: a fresh, zeroed region to hold the heap's records.
+        let start = unsafe {
+            VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as u64;
+        let views = [0, 4095, 4096, 8191, 8192, SLOTS - 1];
+        for &i in &views {
+            let t = crate::resource::test_texture(16, 16, 87, 0);
+            let view = super::super::View::Shader(t as usize, None);
+            super::super::record(start + u64::from(i) * step, view);
+        }
+        h.scan(start, step);
+        let mirrored: Vec<u32> =
+            (0..SLOTS).filter(|&i| h.deferred_at(i) || h.tex_at(i).is_some()).collect();
+        crate::metal::texture::reset_for_test();
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(start as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(mirrored, views, "each recorded slot is mirrored, at every chunk edge");
+    }
+
     #[test]
     fn a_heap_direct_draw_over_a_large_heap_holds_the_copy_cap() {
         use crate::metal::texture::{TEST_CAP, copy_bytes, refused_copies};

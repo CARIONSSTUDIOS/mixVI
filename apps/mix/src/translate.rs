@@ -433,6 +433,11 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     let Some(dir) = mix_gpu::shader_cache::use_shader_cache(shaders.clone()) else {
         anyhow::bail!("no shader cache in {}", shaders.display());
     };
+    if pipelines {
+        // Gameplay keeps its early pipeline list beside the selected shader
+        // cache. Preparation needs the same list when that cache is overridden.
+        mix_gpu::pipeline::use_pipeline_cache(shaders.with_file_name("pipelines"));
+    }
     let threads = thread_count(jobs);
     // The pre-build's key listing (diagnostics) translates nothing.
     if pipelines && std::env::var_os("MIX_PREBUILD_KEYS").is_some() {

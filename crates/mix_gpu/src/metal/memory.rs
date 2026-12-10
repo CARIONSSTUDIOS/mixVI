@@ -709,7 +709,7 @@ impl WrapCacheGuard {
                 for e in &mut c.entries {
                     e.end = 0;
                 }
-                c.misses.clear();
+                c.misses.clear(crate::wrap_memo::on());
             }
             c.active += 1;
         });
@@ -726,7 +726,7 @@ impl Drop for WrapCacheGuard {
                 for e in &mut c.entries {
                     e.end = 0;
                 }
-                c.misses.clear();
+                c.misses.clear(crate::wrap_memo::on());
             }
         });
     }
@@ -932,7 +932,7 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
             for e in &mut c.entries {
                 e.end = 0;
             }
-            c.misses.clear();
+            c.misses.clear(memo);
         }
         let wrap_epoch = WRAP_EPOCH.load(Ordering::Acquire);
         if c.wrap_epoch != wrap_epoch {
@@ -940,7 +940,7 @@ fn translate_checked_with_padding(va: u64, len: u64, compact: bool) -> Option<(P
             // of them answered `Miss` for may be in it now, this batch's own
             // wrap included. Only the misses go; the places still hold.
             c.wrap_epoch = wrap_epoch;
-            c.misses.clear();
+            c.misses.clear(memo);
         }
         let Some(end_need) = va.checked_add(len.max(1)) else {
             return CacheLookup::Unknown;
@@ -2961,7 +2961,11 @@ fn sweep(frame: u64, m: &super::Metal) {
     // reading memory the GPU cannot reach: run n27's walk lost the hair, and
     // the client kept the drawing (`MIX_METAL_KEEP_NAMED_RESIDENT`).
     let keep_named = super::budget::keep_named_resident();
-    let in_slot = if keep_named { slot_named_handles() } else { Default::default() };
+    let in_slot = if keep_named {
+        trace_reap(frame, "named descriptor buffers", slot_named_handles)
+    } else {
+        Default::default()
+    };
     let (candidates, kept_named) = super::budget::without_slot_named(candidates, &in_slot, keep_named);
     super::budget::note_slot_kept(kept_named);
     LAST_CANDIDATES.store(candidates.len() as u64, Ordering::Relaxed);
@@ -3104,7 +3108,22 @@ fn trim_spans_to_the_budget(
         state.as_ref().map(|s| s.counts.keys().copied().collect()).unwrap_or_default()
     };
     let candidates = super::budget::candidates(&|h| pinned.contains(&h));
-    let take = super::budget::spans_to_take(frame, idle, over, &candidates);
+    // The span budget runs before the device-pressure sweep. Apply the same
+    // protection here so a live bindless address survives either path.
+    let named_spans: std::collections::HashSet<_> = if super::budget::keep_named_resident() {
+        trace_reap(frame, "named descriptor spans", || {
+            let live_wraps = crate::descriptor::metal::wraps_in_use();
+            SPANS.read().unwrap_or_else(|e| e.into_inner()).values()
+                .filter(|span| span.owned && live_wraps.contains(&span.wrap_id))
+                .map(|span| span.handle)
+                .collect()
+        })
+    } else {
+        Default::default()
+    };
+    let (take, kept_named) =
+        super::budget::spans_to_take(frame, idle, over, &candidates, |handle| named_spans.contains(&handle));
+    super::budget::note_slot_kept(kept_named);
     let (taken, taken_bytes) = if take.is_empty() { (0, 0) } else { super::budget::taken(&take) };
     // The ones just taken out are what the retirement may now let go: a span
     // whose pages a page table still names stays, as it always has, unless

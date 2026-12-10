@@ -98,6 +98,7 @@ struct ContentView: View {
     @EnvironmentObject var model: LauncherModel
     @State private var showOutput = false
     @State private var confirmCleanRebuild = false
+    @State private var controlLayer: ControlLayer = .onFoot
 
     var body: some View {
         ZStack {
@@ -722,6 +723,15 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .card()
 
+            // Visual interactive preview of the detected or selected device
+            ControllerPreviewCard(
+                kind: model.resolvedVisualDevice,
+                isAutoDetected: model.inputProfile == .auto,
+                detectedName: model.connectedPads.first?.name,
+                accent: model.theme.accent,
+                layer: $controlLayer
+            )
+
             // Input profile & MIX_* controller switches
             VStack(alignment: .leading, spacing: 14) {
                 Label("Input device & tuning", systemImage: "slider.horizontal.3").font(.headline)
@@ -766,10 +776,11 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .card()
 
-            // Dynamic button reference table for the chosen controller / KBM
+            // Dynamic button reference table for the chosen/detected device and active layer
+            let device = model.resolvedVisualDevice
             VStack(alignment: .leading, spacing: 10) {
-                Label("Button layout — \(model.inputProfile.title)", systemImage: model.inputProfile.symbol).font(.headline)
-                ForEach(Array(model.inputProfile.mappings.enumerated()), id: \.offset) { _, row in
+                Label("Button layout — \(device.title) (\(controlLayer.title))", systemImage: device.symbol).font(.headline)
+                ForEach(Array(device.mappings(for: controlLayer).enumerated()), id: \.offset) { _, row in
                     HStack {
                         Text(row.action)
                             .font(.callout)

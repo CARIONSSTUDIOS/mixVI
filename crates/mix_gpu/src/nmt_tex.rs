@@ -19,7 +19,7 @@
 //!   speed). At most [`KEPT_BUDGET`] kept in all, [`KEPT_MOST`] per
 //!   subresource; past that, hashed as before.
 //! - `micro` (from notmytempo mix-texture-microtiles.patch): whole
-//!   256-byte micro tiles are detiled one at a time
+//!   256-byte micro tiles in subresources or aligned bands are detiled one at a time
 //!   (`mix_formats::texture::set_microtiles`).
 //! - `evict` (from notmytempo's base, VItoriaBr 51448180 `host.rs` `sweep`,
 //!   once a second): the eviction pass gives up textures and copies at most
@@ -287,9 +287,9 @@ pub(crate) fn changed(kept: &mut Option<Kept>, trusted: bool, bytes: &[u8]) -> O
     Some(true)
 }
 
-/// Subresources detiled by whole micro tiles since the last line
+/// Full subresource and aligned band detiles since the last line
 /// (`micro`), from the detiler's count.
-fn micro_detiles() -> u64 {
+pub(crate) fn micro_detiles() -> u64 {
     #[cfg(windows)]
     {
         mix_formats::texture::take_microtile_count()
@@ -303,7 +303,7 @@ fn micro_detiles() -> u64 {
 /// The line: `texture_ms` and `texture_mb` are the frame line's textures
 /// (thread time and bytes read per frame), `n` the counts since the last
 /// line over `frames` frames, `kept` the bytes kept now, `micro` the
-/// subresources detiled by whole micro tiles.
+/// subresources and bands detiled by whole micro tiles.
 fn line(mode: u8, texture_ms: f64, texture_mb: f64, n: &[u64; N], kept: usize, micro: u64, frames: f64) -> String {
     let frames = frames.max(1.0);
     let f = |c: C| n[c as usize] as f64 / frames;
@@ -314,7 +314,7 @@ fn line(mode: u8, texture_ms: f64, texture_mb: f64, n: &[u64; N], kept: usize, m
          frame ({:.2} ms/MB; notmytempo pic1: 14 ms for 92 MB); of it, by the clock on the threads that refresh: read \
          {:.1} ms ({:.1} MB), hashed {:.1} ms ({:.1} MB), compared with kept bytes {:.1} ms ({:.1} MB: {:.0} equal, \
          {:.0} changed, {:.0} without room, hashed), untracked read and compared {:.1} ms ({:.1} MB), detiled {:.1} ms \
-         ({:.1} MB, {:.0} subresources by whole micro tiles); kept bytes now {:.0} MB",
+         ({:.1} MB, {:.0} detiles by whole micro tiles); kept bytes now {:.0} MB",
         name(mode),
         if texture_mb > 0.0 { texture_ms / texture_mb } else { 0.0 },
         ms(C::ReadNs),
@@ -473,7 +473,7 @@ pub(crate) mod tests {
         assert!(l.starts_with("textures (MIX_NMT_TEX=compare): refreshes 52.0 ms of thread time for 54.0 MB"), "{l}");
         assert!(l.contains("read 10.0 ms (50.0 MB), hashed 20.0 ms"), "{l}");
         assert!(l.contains("5 equal"), "{l}");
-        assert!(l.contains("2 subresources by whole micro tiles"), "{l}");
+        assert!(l.contains("2 detiles by whole micro tiles"), "{l}");
         assert!(l.contains("kept bytes now 3 MB"), "{l}");
         assert!(l.contains("gathering 37.0 ms"), "{l}");
         assert!(l.contains("0.20 full and 0.80 stamping only a frame"), "{l}");

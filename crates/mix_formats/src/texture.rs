@@ -34,20 +34,19 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 /// mac (from notmytempo mix-texture-microtiles.patch; the GPU layer's
-/// `MIX_NMT_TEX=micro`): whole 256-byte micro tiles of a subresource
+/// `MIX_NMT_TEX=micro`): whole 256-byte micro tiles of a subresource or aligned band
 /// are detiled one at a time ([`Layout::detile_microtiles`]). Off unless
 /// turned on.
 static MICROTILES: AtomicBool = AtomicBool::new(false);
-/// Subresources detiled that way since [`take_microtile_count`] last asked.
+/// Full subresource or row-band detiles since [`take_microtile_count`] last asked.
 static MICROTILE_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Detile whole micro tiles where a subresource is made of them (`on`), or
-/// walk rows as before.
+/// Detile complete micro tiles in subresources and aligned row bands when enabled.
 pub fn set_microtiles(on: bool) {
     MICROTILES.store(on, Relaxed);
 }
 
-/// Subresources detiled by whole micro tiles since the last call.
+/// Detiles completed through the whole-microtile path since the last call.
 pub fn take_microtile_count() -> u64 {
     MICROTILE_COUNT.swap(0, Relaxed)
 }
@@ -1068,11 +1067,18 @@ impl Layout {
             }
             return Ok(());
         }
-        // mac (`set_microtiles`): a whole subresource of whole micro tiles.
+        // mac (`set_microtiles`): a whole subresource or an aligned band of
+        // complete micro tiles, written relative to the requested destination.
         if microtiles()
-            && row_range == (0..m.height)
             && let Buffers::Detile { tiled, linear } = &mut copy
-            && self.detile_microtiles(tiled, linear, m, first, row_pitch)
+            && self.detile_microtiles(
+                tiled,
+                &mut linear[(row_range.start - y_base) as usize * row_pitch..],
+                m,
+                first,
+                row_pitch,
+                row_range.clone(),
+            )
         {
             MICROTILE_COUNT.fetch_add(1, Relaxed);
             return Ok(());
@@ -1098,26 +1104,34 @@ impl Layout {
 
     /// From notmytempo mix-texture-microtiles.patch: copies each
     /// complete 256-byte micro tile of mip `m` of array slice `slice` from
-    /// `src` (tiled) into `dst` (rows `pitch` bytes apart) while its cache
-    /// lines are hot. False, nothing written, for what is not whole micro
-    /// tiles: thick or deep layouts, mips in the tail, mips whose size is not
-    /// a multiple of the micro tile's. Bounds are the caller's
+    /// `src` (tiled) into `dst` (rows `pitch` bytes apart, beginning with
+    /// `rows.start`) while its cache lines are hot. False, nothing written,
+    /// for thick or deep layouts, mips in the tail, and row bands that are
+    /// not made of complete micro tiles. Bounds are the caller's
     /// ([`Layout::walk`]'s checks).
-    fn detile_microtiles(&self, src: &[u8], dst: &mut [u8], m: &Mip, slice: u32, pitch: usize) -> bool {
+    fn detile_microtiles(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        m: &Mip,
+        slice: u32,
+        pitch: usize,
+        rows: std::ops::Range<u32>,
+    ) -> bool {
         if self.thick || m.depth != 1 || m.tail.is_some() {
             return false;
         }
         match (self.desc.swizzle.display(), self.desc.element_bytes) {
-            (false, 1) => self.micro_rows::<0, 0, 16, 16>(src, dst, m, slice, pitch),
-            (true, 1) => self.micro_rows::<1, 0, 16, 8>(src, dst, m, slice, pitch),
-            (false, 2) => self.micro_rows::<0, 1, 8, 16>(src, dst, m, slice, pitch),
-            (true, 2) => self.micro_rows::<1, 1, 8, 16>(src, dst, m, slice, pitch),
-            (false, 4) => self.micro_rows::<0, 2, 8, 16>(src, dst, m, slice, pitch),
-            (true, 4) => self.micro_rows::<1, 2, 8, 16>(src, dst, m, slice, pitch),
-            (false, 8) => self.micro_rows::<0, 3, 4, 16>(src, dst, m, slice, pitch),
-            (true, 8) => self.micro_rows::<1, 3, 4, 16>(src, dst, m, slice, pitch),
-            (false, 16) => self.micro_rows::<0, 4, 4, 16>(src, dst, m, slice, pitch),
-            (true, 16) => self.micro_rows::<1, 4, 4, 32>(src, dst, m, slice, pitch),
+            (false, 1) => self.micro_rows::<0, 0, 16, 16>(src, dst, m, slice, pitch, rows),
+            (true, 1) => self.micro_rows::<1, 0, 16, 8>(src, dst, m, slice, pitch, rows),
+            (false, 2) => self.micro_rows::<0, 1, 8, 16>(src, dst, m, slice, pitch, rows),
+            (true, 2) => self.micro_rows::<1, 1, 8, 16>(src, dst, m, slice, pitch, rows),
+            (false, 4) => self.micro_rows::<0, 2, 8, 16>(src, dst, m, slice, pitch, rows),
+            (true, 4) => self.micro_rows::<1, 2, 8, 16>(src, dst, m, slice, pitch, rows),
+            (false, 8) => self.micro_rows::<0, 3, 4, 16>(src, dst, m, slice, pitch, rows),
+            (true, 8) => self.micro_rows::<1, 3, 4, 16>(src, dst, m, slice, pitch, rows),
+            (false, 16) => self.micro_rows::<0, 4, 4, 16>(src, dst, m, slice, pitch, rows),
+            (true, 16) => self.micro_rows::<1, 4, 4, 32>(src, dst, m, slice, pitch, rows),
             _ => false,
         }
     }
@@ -1132,10 +1146,16 @@ impl Layout {
         m: &Mip,
         slice: u32,
         pitch: usize,
+        rows: std::ops::Range<u32>,
     ) -> bool {
         let row_bytes = 256 / ROWS;
         let width = row_bytes >> ELEMENT_LOG2;
-        if !(m.width as usize).is_multiple_of(width) || !(m.height as usize).is_multiple_of(ROWS) {
+        let from = rows.start as usize;
+        let to = rows.end as usize;
+        if !(m.width as usize).is_multiple_of(width)
+            || !from.is_multiple_of(ROWS)
+            || !to.is_multiple_of(ROWS)
+        {
             return false;
         }
         let order = const { micro_order(KIND, ELEMENT_LOG2, ROWS, CHUNK) };
@@ -1144,12 +1164,12 @@ impl Layout {
         let base = (u64::from(self.split(slice).0) * self.slice_size + m.offset) as usize;
         let block_width = self.block[0] as usize;
         let shift = self.alignment.trailing_zeros();
-        for y in (0..m.height as usize).step_by(ROWS) {
+        for y in (from..to).step_by(ROWS) {
             let row = base + self.row(m, y as u32, 0) as usize;
             for x in (0..m.width as usize).step_by(width) {
                 let at = row + ((x >> block_width.trailing_zeros()) << shift) + self.pattern[0][x & (block_width - 1)] as usize;
                 let tile = src[at..at + 256].as_chunks::<CHUNK>().0;
-                let left = (x << ELEMENT_LOG2) + y * pitch;
+                let left = (x << ELEMENT_LOG2) + (y - from) * pitch;
                 for dy in 0..ROWS {
                     let first = left + dy * pitch;
                     let dst_chunks = dst[first..first + row_bytes].as_chunks_mut::<CHUNK>().0;
@@ -2711,13 +2731,51 @@ mod tests {
                             let (walked, tiles) = (detiled(false), detiled(true));
                             assert!(walked == tiles, "{width}x{height} {swizzle:?} {n} B mip {mip} slice {slice}");
                             let mut scratch = vec![0u8; len];
-                            whole += usize::from(l.detile_microtiles(&tiled, &mut scratch, m, slice, pitch));
+                            whole += usize::from(l.detile_microtiles(&tiled, &mut scratch, m, slice, pitch, 0..m.height));
                         }
                     }
                     if width % 16 == 0 && height % 16 == 0 && l.mips[0].tail.is_none() {
                         assert!(whole >= 2, "{width}x{height} {swizzle:?} {n} B: mip 0 of each slice by whole tiles");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn detiling_aligned_microtile_bands_preserves_texels_and_padding() {
+        for swizzle in [Swizzle::SW_256B_S, Swizzle::SW_4KB_D, Swizzle::SW_64KB_D] {
+            for bytes in [1, 2, 4, 8, 16] {
+                let d = Desc { depth: 2, ..desc(512, 175, 1, bytes, swizzle) };
+                let layout = Layout::new(&d).unwrap();
+                let m = &layout.mips[0];
+                let pitch = m.width as usize * bytes as usize + 3;
+                let plane = pitch * m.height as usize;
+                let tiled: Vec<u8> = (0..layout.size as usize)
+                    .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                    .collect();
+                let mut whole = vec![0xa5; plane];
+                TEST_MICROTILES.set(Some(false));
+                layout.detile(&tiled, 0, 1, &mut whole, pitch, plane).unwrap();
+                TEST_MICROTILES.set(Some(true));
+                for rows in [32..96, 33..95] {
+                    let span = rows.start as usize * pitch..rows.end as usize * pitch;
+                    let mut band = vec![0xa5; span.len()];
+                    let mut positioned = vec![0xa5; plane];
+                    assert_eq!(
+                        layout.detile_microtiles(&tiled, &mut band, m, 1, pitch, rows.clone()),
+                        rows.start == 32,
+                        "{swizzle:?}, {bytes} B, rows {rows:?}"
+                    );
+                    band.fill(0xa5);
+                    layout.detile_rows_band(&tiled, 0, 1, &mut band, pitch, rows.clone()).unwrap();
+                    layout.detile_rows(&tiled, 0, 1, &mut positioned, pitch, plane, rows.clone()).unwrap();
+                    assert!(band == whole[span.clone()], "band {swizzle:?}, {bytes} B, rows {rows:?}");
+                    assert!(positioned[span.clone()] == whole[span.clone()], "rows {swizzle:?}, {bytes} B, {rows:?}");
+                    assert!(positioned[..span.start].iter().all(|&byte| byte == 0xa5));
+                    assert!(positioned[span.end..].iter().all(|&byte| byte == 0xa5));
+                }
+                TEST_MICROTILES.set(None);
             }
         }
     }

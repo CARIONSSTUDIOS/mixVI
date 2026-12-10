@@ -123,6 +123,7 @@ pub(crate) fn wait_stats_frame(frame: u64) {
 
 fn make() -> Result<Metal, String> {
     let bridge = Bridge::load()?;
+    crate::nmt_tex::init();
     // Where the library records each command buffer's GPU interval, for the
     // union beside `gpu_ms` in the frame summary.
     let (intervals, interval_count, interval_slots) = crate::gpu_span::pointers();
@@ -1125,6 +1126,7 @@ impl Metal {
                 upload_job_ms = format_args!("{upload_job_ms:.1}"),
                 detile_wait_ms = format_args!("{detile_wait_ms:.2}"),
                 upload_parts_ms = format_args!("[{upload_parts}]"),
+                microtile_detiles = crate::nmt_tex::micro_detiles(),
                 sync_ms = format_args!("{sync_ms:.1}"),
                 pump_ms = format_args!("{pump_ms:.1}"),
                 encode_ms = format_args!("{encode_ms:.1}"),

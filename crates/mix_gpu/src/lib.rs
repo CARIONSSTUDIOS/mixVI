@@ -217,6 +217,10 @@ pub(crate) mod metal_ramline;
 /// chunk gets; plain std, so its rules' tests run anywhere.
 #[cfg(any(windows, test))]
 pub(crate) mod wrap_split;
+/// mac: the negative cache of title addresses that found no wrap
+/// (`MIX_METAL_WRAP_MEMO=1`); plain std, so its rules' tests run anywhere.
+#[cfg(any(windows, test))]
+pub(crate) mod wrap_memo;
 /// mac: how one heap sync's changed slots are cut for a parallel sync; plain
 /// std, so its rules' tests run anywhere.
 #[cfg(any(windows, test))]

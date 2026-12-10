@@ -3268,6 +3268,20 @@ static NTSTATUS present(void *p)
                 fg_generating = 0;
             }
             want_fg = fg_generating;
+            // Whether the title presents its UI as a separate plane decides whether the UI
+            // is composited crisply onto both generated frames or interpolated along with
+            // the world, which is the difference between a crisp crosshair and a ghosted
+            // one. Nothing can be decided about UI smearing without knowing which case a
+            // run is in, so say it once each time it changes -- at the decision, not at the
+            // generated frame, because a run that is bypassing is a case worth knowing too.
+            static int fg_said_overlay = -1;
+            int has_ovl = a->overlay != 0;
+            if (fg_said_overlay != has_ovl) {
+                fg_said_overlay = has_ovl;
+                fprintf(stderr, "mix_metal: framegen overlay plane %s\n", has_ovl
+                        ? "present (UI composited crisply onto both frames)"
+                        : "absent (UI is part of the world plane and is interpolated)");
+            }
         }
         int did_fg = 0;
         id<MTLTexture> fg_sched_hist = nil;

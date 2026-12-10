@@ -216,6 +216,9 @@ pub(super) struct Script {
     spans: Vec<Span>,
     /// The spans by start, for the log.
     queue: Vec<usize>,
+    /// Every moment a span starts or ends, earliest first and without repeats:
+    /// where what the pad shows can change.
+    edges: Vec<f64>,
     /// The last moment a span starts or ends.
     longest: f64,
 }
@@ -393,6 +396,13 @@ pub(super) fn parse(text: &str) -> Result<Script, String> {
             .total_cmp(&spans[b].start)
             .then(spans[a].order.cmp(&spans[b].order))
     });
+    let mut edges: Vec<f64> = spans
+        .iter()
+        .flat_map(|span| [span.start, span.end])
+        .filter(|edge| edge.is_finite())
+        .collect();
+    edges.sort_by(f64::total_cmp);
+    edges.dedup();
     let longest = spans.iter().fold(0.0_f64, |longest, span| {
         longest.max(if span.end.is_finite() {
             span.end
@@ -404,6 +414,7 @@ pub(super) fn parse(text: &str) -> Result<Script, String> {
         clock,
         spans,
         queue,
+        edges,
         longest,
     })
 }
@@ -509,6 +520,12 @@ pub(super) struct Runner {
     clock: GameTime,
     /// How much of `script.queue` has been logged.
     shown: usize,
+    /// How much of `script.edges` has been handed to the title.
+    handed: usize,
+    /// The frame the title last read the pad on, and the moment it read then.
+    /// The title reads once a frame, so the moment holds until the next frame.
+    read_frame: Option<u64>,
+    read_at: f64,
     /// The last of the timeline is behind us.
     spent: bool,
 }
@@ -520,6 +537,9 @@ impl Runner {
             script,
             clock: GameTime::of(clamp),
             shown: 0,
+            handed: 0,
+            read_frame: None,
+            read_at: f64::NEG_INFINITY,
             spent: false,
         }
     }
@@ -579,7 +599,7 @@ impl Runner {
     /// moment it answers the same.
     pub(super) fn step(&mut self, input: f64, frames: u64) -> (PadState, Vec<String>) {
         self.clock.advance(input, frames);
-        let at = self.at(input, frames);
+        let at = self.hand_over(self.at(input, frames), frames);
         let clock = self.script.clock.name();
         let mut lines = Vec::new();
         while self.shown < self.script.queue.len() {
@@ -612,6 +632,44 @@ impl Runner {
         !self.spent
     }
 
+    /// The moment to show: the latest transition the clock has reached, but
+    /// only one per frame the title presents, and held between frames.
+    ///
+    /// The title reads the pad once a frame (it polls every 8 ms but its pad is
+    /// whatever the last poll before the read left). Sampling the clock's own
+    /// reading therefore skips any press and release the clock stepped over —
+    /// a tap a frame or less long, or one covered by a step as long as the
+    /// clamp (1/15 s, or 0.25 s with `MIX_TIME_STEP_MAX`) when a scene change
+    /// hitches. Handing the transitions over one frame apart shows every press
+    /// and every release, in order, however fast the clock moves: the route
+    /// runs a frame late per crossed transition rather than losing it.
+    fn hand_over(&mut self, now: f64, frames: u64) -> f64 {
+        let new_frame = self.read_frame != Some(frames);
+        let waiting = self
+            .script
+            .edges
+            .get(self.handed)
+            .copied()
+            .filter(|&edge| edge <= now);
+        match waiting {
+            // A transition the clock has reached, one per frame presented.
+            Some(edge) if new_frame => {
+                self.handed += 1;
+                self.read_at = edge;
+            }
+            // The title has not read the last one yet: show it for this frame.
+            Some(_) => {}
+            // Caught up: follow the clock, read once a frame.
+            None => {
+                if new_frame {
+                    self.read_at = now;
+                }
+            }
+        }
+        self.read_frame = Some(frames);
+        self.read_at
+    }
+
     /// The clock's reading.
     fn at(&self, input: f64, frames: u64) -> f64 {
         match self.script.clock {
@@ -633,6 +691,75 @@ mod tests {
     /// The pad `text` gives at `at`.
     fn at(text: &str, at: f64) -> PadState {
         state(&script(text), at)
+    }
+
+    /// Replays `text` as the poll thread asks — every 8 ms, with a frame every
+    /// `real` seconds, the title's own timestep capped at 1/15 s — and gives the
+    /// button states the title reads, one per frame. The title reads the pad
+    /// once a frame, so what its read shows is the last poll of that frame.
+    fn replayed(text: &str, real: f64, until: f64) -> Vec<u32> {
+        let mut runner = Runner::of("test.txt".into(), script(text), 1.0 / 15.0);
+        let (mut input, mut seen) = (0.0, Vec::new());
+        let mut last = u64::MAX;
+        while input < until {
+            input += 0.008;
+            let frames = (input / real).floor() as u64;
+            let buttons = runner.step(input, frames).0.buttons;
+            if frames != last {
+                seen.push(buttons);
+                last = frames;
+            } else if let Some(frame) = seen.last_mut() {
+                *frame = buttons;
+            }
+        }
+        seen
+    }
+
+    /// The states a run showed, repeats dropped: the sequence the title saw.
+    fn changes(seen: &[u32]) -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        for &buttons in seen {
+            if out.last() != Some(&buttons) {
+                out.push(buttons);
+            }
+        }
+        out
+    }
+
+    /// A press shorter than the gap between two of the title's reads is still
+    /// seen: the title reads the pad once a frame, so the runner has to hand
+    /// over a transition the clock stepped over instead of sampling past it.
+    /// Before this, a one-frame tap at 30 fps fell between two 20 fps reads
+    /// (the clock's readings 0.10 and 0.15 are either side of it) and the title
+    /// never saw the press at all — which is the door three recorded walks of
+    /// one route disagreed on.
+    #[test]
+    fn a_tap_is_seen_once_at_every_frame_rate() {
+        let text = "clock game\n0.11 A down\n0.143 A up\n";
+        let at_20 = replayed(text, 0.05, 0.40);
+        let at_30 = replayed(text, 1.0 / 30.0, 0.40);
+        // The tap is one frame at 30 fps and two thirds of one at 20.
+        assert_eq!(at_30.iter().filter(|&&b| b == A).count(), 1, "seen at 30 fps: {at_30:?}");
+        assert_eq!(at_20.iter().filter(|&&b| b == A).count(), 1, "seen at 20 fps: {at_20:?}");
+        assert_eq!(changes(&at_20), changes(&at_30), "the same states at both rates");
+        assert_eq!(changes(&at_30), [0, A, 0], "down once, then up");
+    }
+
+    /// The clock can step further than one frame: a hitch at a scene change
+    /// costs the clamp (1/15 s, or 0.25 s with `MIX_TIME_STEP_MAX`), which is
+    /// wider than any tap a recorded walk holds. The press and its release are
+    /// handed over a frame apart, in that order, rather than both being lost.
+    #[test]
+    fn a_clock_step_wider_than_a_tap_hands_over_the_press_and_its_release() {
+        // A frame every 0.30 s of input, each taking the 0.25 s clamp, so game
+        // time steps 0.25 s at a time and the tap falls inside one step.
+        let text = "clock game\n0.30 A down\n0.37 A up\n";
+        let mut runner = Runner::of("test.txt".into(), script(text), 0.25);
+        let mut seen = Vec::new();
+        for frame in 0..5u64 {
+            seen.push(runner.step(0.30 * frame as f64, frame).0.buttons);
+        }
+        assert_eq!(changes(&seen), [0, A, 0], "the press, then its release: {seen:?}");
     }
 
     /// Plays `script` with a frame every `real` seconds, asked every 8 ms as
@@ -801,11 +928,13 @@ mod tests {
 
     #[test]
     fn the_clock_takes_its_own_times() {
-        // Input seconds: the frames do not matter.
+        // Input seconds: the frames do not set the clock, only when the pad is
+        // read, so the press is shown at the first frame after 5.0 s.
         let input = "clock input\n5.0 A press 1.0\n";
         let mut runner = Runner::of("test.txt".into(), script(input), 1.0 / 15.0);
         assert_eq!(runner.step(4.9, 0).0.buttons, 0);
-        assert_eq!(runner.step(5.0, 0).0.buttons, A);
+        assert_eq!(runner.step(5.0, 0).0.buttons, 0, "no frame yet: not read");
+        assert_eq!(runner.step(5.0, 1).0.buttons, A);
         assert_eq!(runner.step(6.0, 1000).0.buttons, 0);
         // Frames: the seconds do not.
         let frames = "clock frame\n10.0 LX 1.0 5.0\n";

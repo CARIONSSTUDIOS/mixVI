@@ -2338,8 +2338,10 @@ mod tests {
         let mut runner = gameinput_script::Runner::of("test.txt".into(), route, 1.0 / 15.0);
         // Played past its last frame through the runner itself: the poll's
         // frame count does not move on the host, so the clock cannot get there
-        // by polling.
+        // by polling. A frame hands over one transition, so the hold's start
+        // and its end take the two frames.
         let _ = runner.step(0.0, 2);
+        let _ = runner.step(0.0, 3);
         hub.state().script = Some(runner);
         host.lock().unwrap().keys = vec![key(0x0D)];
         hub.poll();

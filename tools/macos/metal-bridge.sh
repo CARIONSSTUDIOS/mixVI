@@ -1325,9 +1325,13 @@ static _Atomic int mfx_traced_success;
 static CGSize mfx_drawable_size;
 static id<MTLFXSpatialScaler> mfx_spatial;
 static u64 mfx_in_w, mfx_in_h, mfx_out_w, mfx_out_h, mfx_in_fmt, mfx_out_fmt;
-static id<MTLTexture> mfx_input, mfx_output;
+static id<MTLTexture> mfx_input, mfx_output, mfx_sharp;
 static u64 mfx_input_w, mfx_input_h, mfx_input_fmt, mfx_input_usage;
 static u64 mfx_output_w, mfx_output_h, mfx_output_fmt, mfx_output_usage;
+static u64 mfx_sharp_w, mfx_sharp_h, mfx_sharp_fmt, mfx_sharp_usage;
+static float mfx_sharpen_strength;
+static id<MTLComputePipelineState> mfx_sharpen_pso;
+static int mfx_sharpen_attempted;
 static void mfx_init(void);
 
 static void mfx_init(void)
@@ -1339,6 +1343,17 @@ static void mfx_init(void)
         (strcasecmp(mode, "spatial") == 0 || strcmp(mode, "1") == 0);
     const char *trace = getenv("MIX_METALFX_TRACE");
     mfx_trace = trace && strcmp(trace, "1") == 0;
+    const char *sharpen = getenv("MIX_METALFX_SHARPEN");
+    if (mfx_spatial_enabled && sharpen && sharpen[0]) {
+        char *end = NULL;
+        double v = strtod(sharpen, &end);
+        while (end && (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r')) end++;
+        if (end != sharpen && end && *end == '\0' && isfinite(v) && v >= 0.0 && v <= 0.5) {
+            mfx_sharpen_strength = (float)v;
+        } else {
+            fprintf(stderr, "mix_metal: MIX_METALFX_SHARPEN expects a number in [0, 0.5]\n");
+        }
+    }
     const char *output = getenv("MIX_METALFX_OUTPUT");
     if (mfx_spatial_enabled && output && output[0]) {
         unsigned w, h;
@@ -1351,10 +1366,11 @@ static void mfx_init(void)
         }
     }
     if (mode && mode[0]) {
-        fprintf(stderr, "mix_metal: MetalFX spatial %s (supported=%d, output=%lux%lu)\n",
+        fprintf(stderr, "mix_metal: MetalFX spatial %s (supported=%d, output=%lux%lu, sharpen=%.2f)\n",
                 mfx_spatial_enabled ? "enabled" : "unavailable or disabled",
                 mfx_spatial_ok, (unsigned long)mfx_drawable_size.width,
-                (unsigned long)mfx_drawable_size.height);
+                (unsigned long)mfx_drawable_size.height,
+                mfx_sharpen_strength);
     }
 }
 
@@ -1407,6 +1423,57 @@ static id<MTLFXSpatialScaler> mfx_get_spatial_scaler(MTLPixelFormat in_fmt,
     mfx_in_w = in_w; mfx_in_h = in_h; mfx_out_w = out_w; mfx_out_h = out_h;
     mfx_in_fmt = (u64)in_fmt; mfx_out_fmt = (u64)out_fmt;
     return scaler;
+}
+
+static id<MTLComputePipelineState> mfx_init_sharpen_pipeline(void)
+{
+    if (mfx_sharpen_pso) return mfx_sharpen_pso;
+    if (mfx_sharpen_attempted) return nil;
+    mfx_sharpen_attempted = 1;
+    static NSString *const MFX_SHARPEN_SOURCE = @
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "kernel void mfx_sharpen(\n"
+        "    texture2d<float, access::read> src [[texture(0)]],\n"
+        "    texture2d<float, access::write> dst [[texture(1)]],\n"
+        "    constant float &strength [[buffer(0)]],\n"
+        "    uint2 gid [[thread_position_in_grid]])\n"
+        "{\n"
+        "    uint w = dst.get_width();\n"
+        "    uint h = dst.get_height();\n"
+        "    if (gid.x >= w || gid.y >= h) return;\n"
+        "    int2 p = int2(gid);\n"
+        "    int2 maxp = int2(int(w) - 1, int(h) - 1);\n"
+        "    float4 c = src.read(gid);\n"
+        "    float3 n = src.read(uint2(clamp(p + int2( 0, -1), int2(0), maxp))).rgb;\n"
+        "    float3 s = src.read(uint2(clamp(p + int2( 0,  1), int2(0), maxp))).rgb;\n"
+        "    float3 l = src.read(uint2(clamp(p + int2(-1,  0), int2(0), maxp))).rgb;\n"
+        "    float3 r = src.read(uint2(clamp(p + int2( 1,  0), int2(0), maxp))).rgb;\n"
+        "    float3 mn = min(c.rgb, min(min(n, s), min(l, r)));\n"
+        "    float3 mx = max(c.rgb, max(max(n, s), max(l, r)));\n"
+        "    float3 avg = 0.25f * (n + s + l + r);\n"
+        "    float3 sharp = clamp(c.rgb + (4.0f * strength) * (c.rgb - avg), mn, mx);\n"
+        "    dst.write(float4(sharp, c.a), gid);\n"
+        "}\n";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:MFX_SHARPEN_SOURCE options:nil error:&err];
+    if (!lib) {
+        fprintf(stderr, "mix_metal: MetalFX sharpen shader compile failed: %s\n",
+                err ? err.localizedDescription.UTF8String : "?");
+        return nil;
+    }
+    id<MTLFunction> fn = [lib newFunctionWithName:@"mfx_sharpen"];
+    if (!fn) {
+        fprintf(stderr, "mix_metal: MetalFX sharpen function lookup failed\n");
+        return nil;
+    }
+    mfx_sharpen_pso = [device newComputePipelineStateWithFunction:fn error:&err];
+    if (!mfx_sharpen_pso) {
+        fprintf(stderr, "mix_metal: MetalFX sharpen pipeline failed: %s\n",
+                err ? err.localizedDescription.UTF8String : "?");
+        return nil;
+    }
+    return mfx_sharpen_pso;
 }
 
 static void discord_rpc_start(void);
@@ -3357,6 +3424,36 @@ static NTSTATUS present(void *p)
                     [mfx_commands commit];
                     commands = [queue commandBuffer];
                     present_src = out;
+                    if (mfx_sharpen_strength > 0.0f && commands) {
+                        id<MTLComputePipelineState> sharp_pso = mfx_init_sharpen_pipeline();
+                        if (sharp_pso) {
+                            id<MTLTexture> sharp = mfx_private_texture(
+                                &mfx_sharp, &mfx_sharp_w, &mfx_sharp_h,
+                                &mfx_sharp_fmt, &mfx_sharp_usage,
+                                target.width, target.height, MTLPixelFormatBGRA8Unorm,
+                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+                            if (sharp) {
+                                os_unfair_lock_lock(&residency_lock);
+                                if (residency_added) residency_commit_locked();
+                                os_unfair_lock_unlock(&residency_lock);
+                                id<MTLComputeCommandEncoder> enc = [commands computeCommandEncoder];
+                                if (labels_enabled()) enc.label = @"metalfx_sharpen";
+                                [enc waitForFence:fence];
+                                [enc setComputePipelineState:sharp_pso];
+                                [enc setTexture:out atIndex:0];
+                                [enc setTexture:sharp atIndex:1];
+                                [enc setBytes:&mfx_sharpen_strength
+                                       length:sizeof(mfx_sharpen_strength)
+                                      atIndex:0];
+                                [enc dispatchThreadgroups:MTLSizeMake(
+                                    (target.width + 15) / 16, (target.height + 15) / 16, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                                [enc updateFence:fence];
+                                [enc endEncoding];
+                                present_src = sharp;
+                            }
+                        }
+                    }
                 }
             }
         }

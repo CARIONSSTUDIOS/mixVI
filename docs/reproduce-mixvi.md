@@ -500,3 +500,19 @@ The paired replay used `8f0ca113`, identical isolated profile copies, the same t
 | Metal command errors | 0 | 0 |
 
 Both arms reached the prison cell with the character's hair and clothing visible. The camera angles and dialogue timing differed, so the captures establish scene coverage. Clearing padding reduced the retained shape count by about 91%. The observed process RSS and Metal allocation were higher in that arm. Leave `MIX_VIEW_SHAPE_PADDING=1` as an opt-in pending a longer matched route.
+
+### Narrow indirect clamp barriers
+
+On the base M4, two 335-second runs of `76be3c41` used the same isolated profile copies, input timings, graphics settings, and prelaunch gate. The trial used `MIX_METAL_NARROW_CLAMP_BARRIER=1`. The following measurements cover +145–255 seconds after input initialization, except peak Metal allocation and command errors, which cover the full runs.
+
+| Measurement | Full barrier scope | Buffer-only clamp barrier |
+| --- | ---: | ---: |
+| Average FPS | 15.03 | 16.26 |
+| Median FPS | 14.71 | 15.69 |
+| Median GPU time per frame | 67.8 ms | 63.0 ms |
+| Median CPU encode time per frame | 15.1 ms | 12.4 ms |
+| Longest present gap | 418.0 ms | 205.1 ms |
+| Peak sampled Metal allocation | 7,982 MiB | 8,115 MiB |
+| Metal command errors | 0 | 0 |
+
+Both runs reached the prison cell with the character, clothing, furnishings and window lighting visible. The timed inputs produced different camera positions and the cutscenes advanced at different rates. Leave the trial opt-in until the gain is repeated with matching scene positions and several alternating runs.

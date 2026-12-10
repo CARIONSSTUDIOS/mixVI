@@ -22,6 +22,11 @@
 //! `MIX_PIPELINE_WAIT_QUEUE` gives the long budget only to a pipeline a
 //! worker is making, or while the queue is nearly drained ([`wait_queue`]).
 //!
+//! The budget is spent in the order the frame meets its missing pipelines, so
+//! the first one takes all of it; `MIX_PIPELINE_WAIT_FRAME_MS` puts a cap on
+//! the whole wait a frame spends, whatever the kind of pipeline
+//! ([`super::depth::frame_budget`]).
+//!
 //! shortcut: the budget (half a second of waiting per title frame) is a
 //! guess; a pass the title runs only once and whose pipeline takes longer
 //! is lost.
@@ -454,11 +459,14 @@ fn wait(p: &Pending, frame: u64) {
         WAITED_US.store(0, Ordering::Relaxed);
     }
     let budget = super::depth::budget(
-        budget_for(
-            p.graphics.is_some(),
-            frame,
-            FIRST_USES.load(Ordering::Relaxed),
-            burst_threshold(),
+        super::depth::frame_budget(
+            budget_for(
+                p.graphics.is_some(),
+                frame,
+                FIRST_USES.load(Ordering::Relaxed),
+                burst_threshold(),
+            ),
+            super::depth::wait_frame(),
         ),
         super::depth::Depth {
             queued: waiting(),

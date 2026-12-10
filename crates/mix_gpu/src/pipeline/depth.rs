@@ -28,9 +28,20 @@
 //! taken is dropped at once while more than `n` pipelines are queued, exactly
 //! as it is dropped today once the budget is spent. Unset, nothing changes.
 //!
+//! `MIX_PIPELINE_WAIT_FRAME_MS` bounds the other side of the same account: the
+//! whole wait one frame may spend, whatever the queue ([`frame_budget`]). The
+//! budget is spent in the order the frame meets its missing pipelines, so the
+//! first cold one takes all of it; the n27 runs have frames that waited 502 ms
+//! of their 819.6 ms and 725.5 ms of their 865.3 ms for one pipeline
+//! (`pipeline_wait_frame_ms` against `metal present intervals`' `max_ms`). The
+//! compile it waited for is 100 ms to 2.4 s, so the wait brought nothing that
+//! dropping the draw would not have brought a frame later.
+//!
 //! shortcut: `n` and the rates are measurements of this Mac's two runs; a Mac
 //! that drains faster wants a larger `n`, and `n = 0` waits only for a pipeline
-//! a worker is making.
+//! a worker is making. A cap below the tight 25 ms a graphics pipeline gets
+//! drops every draw whose pipeline is not made yet, and the surfaces fill in
+//! over the next frames instead.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -66,6 +77,43 @@ pub(crate) fn budget(long: Duration, depth: Depth) -> Duration {
         Some(shallow) if !depth.taken && depth.queued > shallow => Duration::ZERO,
         _ => long,
     }
+}
+
+/// The whole wait a frame may spend on host pipelines: `long`, the budget it
+/// has, or `cap` when one is set and smaller (`MIX_PIPELINE_WAIT_FRAME_MS`).
+///
+/// The budget is per frame over all threads, and it is spent in the order the
+/// frame meets its missing pipelines, so without a cap the *first* one takes
+/// all of it: a cold compile of a compute program is 100 ms to 2.4 s on this
+/// host (the `shader translated ... cached=false ms=` lines of the n27 runs),
+/// so that draw never arrives within the half second and every later draw of
+/// the frame is dropped without a wait anyway. A cap says how much of the
+/// frame a wait may cost, in place of the half second.
+pub(crate) fn frame_budget(long: Duration, cap: Option<Duration>) -> Duration {
+    match cap {
+        Some(cap) => long.min(cap),
+        None => long,
+    }
+}
+
+/// The cap [`frame_budget`] takes (`MIX_PIPELINE_WAIT_FRAME_MS`). Unset: no
+/// cap, the budget as it was.
+pub(crate) fn wait_frame() -> Option<Duration> {
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    (*CAP.get_or_init(|| {
+        let ms = parse(std::env::var("MIX_PIPELINE_WAIT_FRAME_MS").ok().as_deref());
+        if let Some(ms) = ms {
+            tracing::info!(
+                ms,
+                "MIX_PIPELINE_WAIT_FRAME_MS: a frame spends at most this many milliseconds \
+                 waiting for host pipelines, screen passes aside (they keep their wait to the \
+                 next present), and drops a draw or dispatch past it as it does once the budget \
+                 is spent"
+            );
+        }
+        ms
+    }))
+    .map(Duration::from_millis)
 }
 
 /// The queue depth up to which a frame still spends a wait
@@ -164,5 +212,18 @@ mod tests {
         assert_eq!(parse(Some("-1")), None);
         assert_eq!(parse(Some(" 0 ")), Some(0));
         assert_eq!(parse(Some("8")), Some(8));
+    }
+
+    /// A cap bounds the whole wait a frame spends, whatever the kind of
+    /// pipeline and however the budget was arrived at; no cap is the budget as
+    /// it was, and a cap above it leaves it alone.
+    #[test]
+    fn a_cap_bounds_the_frames_whole_wait() {
+        assert_eq!(frame_budget(LONG, None), LONG, "off: the budget as it was");
+        assert_eq!(frame_budget(LONG, Some(TIGHT)), TIGHT, "a cap below the budget is the wait");
+        assert_eq!(frame_budget(LONG, Some(Duration::from_millis(16))), Duration::from_millis(16));
+        assert_eq!(frame_budget(TIGHT, Some(LONG)), TIGHT, "a cap above the budget leaves it");
+        assert_eq!(frame_budget(LONG, Some(Duration::ZERO)), Duration::ZERO, "0 drops at once");
+        assert_eq!(frame_budget(LONG, Some(LONG)), LONG);
     }
 }

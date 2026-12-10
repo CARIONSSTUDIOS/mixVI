@@ -122,6 +122,10 @@ struct State {
 enum SubmitJob {
     Batch {
         seq: u64,
+        /// `MIX_METAL_EARLY_COMMIT_FIRST_SEGS`: this buffer is the head of its
+        /// burst, cut smaller than the burst's body, so the worker must not
+        /// merge the next buffer into it and make it large again.
+        head: bool,
         words: Vec<u64>,
         keep_bytes: Vec<Vec<u128>>,
         /// Boxed: an `Owed` is 280 bytes, and the queue holds one enum per
@@ -750,7 +754,7 @@ fn pump(s: &mut State, at: Cut) -> u32 {
     let _at = stall_watch::enter(Site::Pump);
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
-    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>| {
+    let submit_chunk = |items: Vec<(Arc<Segment>, bool)>, head: bool| {
         let mut batch_words: Vec<u64> = Vec::new();
         let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
         let mut o = Owed::default();
@@ -819,7 +823,7 @@ fn pump(s: &mut State, at: Cut) -> u32 {
             let pid = record_pending(o.writes.clone(), Vec::new());
             o.pending_ids.push(pid);
         }
-        enqueue_submit(SubmitJob::Batch { seq: 0, words: batch_words, keep_bytes, owed: Box::new(o) });
+        enqueue_submit(SubmitJob::Batch { seq: 0, head, words: batch_words, keep_bytes, owed: Box::new(o) });
     };
     // Stream large batches as reasonably-sized command buffers: first chunk
     // smaller so the GPU wakes up in < 0.7 ms while `mix metal submit`
@@ -832,24 +836,33 @@ fn pump(s: &mut State, at: Cut) -> u32 {
         // `MIX_METAL_EARLY_COMMIT=1`: commit once the buffer holds this
         // many encoded segments or this much encode, whichever comes first.
         let early = crate::metal_early::cut();
+        // `MIX_METAL_EARLY_COMMIT_FIRST_SEGS`: whether a burst's first buffer
+        // is cut smaller than its body. Off, no chunk is a head and the
+        // worker's merge is exactly as it was.
+        let head_cut = early.and_then(|early| early.head_segs()).is_some();
         let mut chunk: Vec<(Arc<Segment>, bool)> = Vec::new();
         let mut non_empty = 0usize;
         let mut words = 0usize;
         let mut first = true;
         for (seg, barrier) in items {
             let w = seg.stream.words().len();
-            let (max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
-            let (max_segs, max_words) = match early {
-                Some(early) => (max_segs.min(early.segs), max_words),
-                None => (max_segs, max_words),
-            };
+            let (mut max_segs, max_words) = if first { (FIRST_MAX_SEGS, FIRST_MAX_WORDS) } else { (NEXT_MAX_SEGS, NEXT_MAX_WORDS) };
+            if let Some(early) = early {
+                max_segs = max_segs.min(early.segs);
+                // `MIX_METAL_EARLY_COMMIT_FIRST_SEGS`: the burst's head is cut
+                // smaller than its body, so the GPU starts on the burst without
+                // waiting for the segments behind its first few.
+                if first && let Some(head) = early.head_segs() {
+                    max_segs = max_segs.min(head);
+                }
+            }
             // Nothing is encoded yet here, so the time budget is an estimate
             // from the rate the submit worker measured; with none measured yet
             // the segment budget alone cuts.
             let full = early
                 .is_some_and(|early| early.full(non_empty, crate::metal_early::estimate_us(words, 0)));
             if w > 0 && non_empty > 0 && (non_empty >= max_segs || words + w > max_words || full) {
-                submit_chunk(std::mem::take(&mut chunk));
+                submit_chunk(std::mem::take(&mut chunk), first && head_cut);
                 non_empty = 0;
                 words = 0;
                 first = false;
@@ -861,7 +874,7 @@ fn pump(s: &mut State, at: Cut) -> u32 {
             chunk.push((seg, barrier));
         }
         if !chunk.is_empty() {
-            submit_chunk(chunk);
+            submit_chunk(chunk, first && head_cut);
         }
     };
     let mut run = |_queue: usize, segments: Vec<Arc<Segment>>| {
@@ -1694,7 +1707,7 @@ fn workers() {
                         SubmitJob::Uploads { seq: up_seq, mut stream, staging }
                             if matches!(q.front(), Some(SubmitJob::Batch { words, .. }) if !words.is_empty()) =>
                         {
-                            let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed }) = q.pop_front() else {
+                            let Some(SubmitJob::Batch { seq: b_seq, head: _, words, keep_bytes, mut owed }) = q.pop_front() else {
                                 unreachable!()
                             };
                             let up = stream.sealed();
@@ -1703,19 +1716,22 @@ fn workers() {
                             combined.push(super::Stream::BARRIER_WORD);
                             combined.extend_from_slice(&words);
                             owed.staging.extend(staging);
-                            SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed }
+                            SubmitJob::Batch { seq: up_seq.max(b_seq), head: false, words: combined, keep_bytes, owed }
                         }
                         other => other,
                     };
-                    if let SubmitJob::Batch { ref mut seq, ref mut words, ref mut keep_bytes, ref mut owed } = job
+                    if let SubmitJob::Batch { ref mut seq, head, ref mut words, ref mut keep_bytes, ref mut owed } = job
                         && !words.is_empty()
                     {
                         // `MIX_METAL_EARLY_COMMIT=1`: stop merging into a
                         // buffer that already holds its encoded segments or its
                         // encode time, or the small chunks `submit_batch` cut
                         // are made large again here, in front of the commit.
+                        // A burst's head is never merged into at all: it was cut
+                        // small so the GPU starts on the burst, and merging the
+                        // next buffer into it is exactly what that cut undoes.
                         let early = crate::metal_early::cut();
-                        let mut full = early.is_some_and(|early| {
+                        let mut full = head || early.is_some_and(|early| {
                             early.full(owed.segments.len(), crate::metal_early::estimate_us(words.len(), 0))
                         });
                         // A queued `Batch` is merged into this one, up to the
@@ -1730,7 +1746,7 @@ fn workers() {
                                 Some(SubmitJob::Batch { words: next, .. })
                                     if !next.is_empty() && words.len() + next.len() <= max_merged_words
                             ) {
-                                let Some(SubmitJob::Batch { seq: next_seq, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
+                                let Some(SubmitJob::Batch { seq: next_seq, head: _, words: next_words, keep_bytes: next_keep, owed: next_owed }) =
                                     q.pop_front()
                                 else {
                                     unreachable!()
@@ -1767,7 +1783,7 @@ fn workers() {
                 };
                 SUBMIT_PHASE.store(job.phase(), Ordering::Relaxed);
                 match job {
-                    SubmitJob::Batch { seq, words, keep_bytes, owed } => {
+                    SubmitJob::Batch { seq, head: _, words, keep_bytes, owed } => {
                         if words.is_empty() {
                             let ordered = order_completion();
                             let (pay_now, last) = {

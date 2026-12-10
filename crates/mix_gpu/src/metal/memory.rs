@@ -2489,6 +2489,7 @@ fn evict_idle_with_pool_guard(
     if idle == 0 || !unname() {
         return (0, 0);
     }
+    let keep_named = super::budget::keep_named_resident();
     let mut gone: Vec<(super::Handle, usize, usize)> = Vec::new();
     let mut ids: Vec<u32> = Vec::new();
     let mut bytes = 0u64;
@@ -2526,6 +2527,15 @@ fn evict_idle_with_pool_guard(
                 continue;
             };
             if crate::descriptor::metal::wrap_uav_viewed(wrap_id) {
+                continue;
+            }
+            // A slot of a live view heap holds this range's GPU address from
+            // the record that made it, and no draw resolves it again: a wrap
+            // taken out from under one stays unreachable for as long as the
+            // slot names it (`MIX_METAL_KEEP_NAMED_RESIDENT`, as in `sweep`).
+            if keep_named && crate::descriptor::metal::wrap_in_use(wrap_id) {
+                protected += 1;
+                super::budget::note_slot_kept(1);
                 continue;
             }
             // A page this wrap holds less of than another keeps that one's
@@ -2922,6 +2932,17 @@ fn sweep(frame: u64, m: &super::Metal) {
         }
     }
     candidates.retain(|c| !named.contains(&c.handle));
+    // A slot of a live view heap is the third way the GPU reaches a wrap: the
+    // heap's twin holds the range's GPU address from the record that made it
+    // and no draw resolves it again, so nothing puts the wrap back before the
+    // draw that names that slot reads it — unlike a pin or a page table, whose
+    // `translate`/`reachable` touch it. Taking one out leaves those draws
+    // reading memory the GPU cannot reach: run n27's walk lost the hair, and
+    // the client kept the drawing (`MIX_METAL_KEEP_NAMED_RESIDENT`).
+    let keep_named = super::budget::keep_named_resident();
+    let in_slot = if keep_named { slot_named_handles() } else { Default::default() };
+    let (candidates, kept_named) = super::budget::without_slot_named(candidates, &in_slot, keep_named);
+    super::budget::note_slot_kept(kept_named);
     LAST_CANDIDATES.store(candidates.len() as u64, Ordering::Relaxed);
     let set = trace_reap(frame, "residency snapshot after maintenance", || m.residency());
     if let Some(settings) = settings {
@@ -2978,6 +2999,36 @@ fn sweep(frame: u64, m: &super::Metal) {
             "metal residency: allocations out of the GPU's reach"
         );
     }
+}
+
+/// Every handle a live view heap's slot names: the wraps and the span buffers
+/// whose wrap instance id `crate::descriptor::metal::wraps_in_use` answers for.
+/// A sweep keeps these in the residency set (`MIX_METAL_KEEP_NAMED_RESIDENT`):
+/// nothing resolves a slot again, so a backing taken out from under one stays
+/// unreachable for as long as the slot names it.
+fn slot_named_handles() -> std::collections::HashSet<super::Handle> {
+    let in_use = crate::descriptor::metal::wraps_in_use();
+    let mut handles = std::collections::HashSet::new();
+    if in_use.is_empty() {
+        return handles;
+    }
+    {
+        let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+        for w in map.values() {
+            if in_use.contains(&w.wrap_id) {
+                handles.insert(w.handle);
+            }
+        }
+    }
+    {
+        let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+        for w in spans.values() {
+            if in_use.contains(&w.wrap_id) {
+                handles.insert(w.handle);
+            }
+        }
+    }
+    handles
 }
 
 /// The ageing a sweep does whether or not the device is under pressure: every

@@ -949,6 +949,7 @@ impl Metal {
             // there (`crate::slot_miss`).
             let (bytes, wraps, wraps_refused, past_wrap, no_wrap, no_wrap_at_zero, on_demand) = memory::counts();
             let (managed, taken, taken_mib, back_in) = budget::counts();
+            let named_kept = budget::slot_kept();
             let (textures_live, textures_unused, textures_out) = texture::cache_bytes();
             let textures_all = textures_live + textures_unused + textures_out;
             let (refused, refused_spare, refused_needed) = texture::refused_copies();
@@ -1150,6 +1151,11 @@ impl Metal {
                 taken_out = taken,
                 taken_out_mib = taken_mib >> 20,
                 taken_back_in = back_in,
+                // mac: how many allocations a sweep kept in the residency set
+                // because a live view heap's slot names them
+                // (`MIX_METAL_KEEP_NAMED_RESIDENT`): the proof line that the
+                // rule is what kept the geometry this run.
+                named_kept,
                 textures_mib = (textures_live + textures_unused + textures_out) >> 20,
                 textures_unused_mib = textures_unused >> 20,
                 textures_out_mib = textures_out >> 20,

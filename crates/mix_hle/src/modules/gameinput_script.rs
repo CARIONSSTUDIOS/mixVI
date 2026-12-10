@@ -82,6 +82,11 @@ pub(super) const SWITCH: &str = "MIX_INPUT_SCRIPT";
 const HOLD: f64 = 0.2;
 /// The same under the frame clock: frames.
 const HOLD_FRAMES: f64 = 4.0;
+/// Where a trigger counts as pressed. Above it a trigger's span is a press the
+/// title has to see, and one per frame is enough; below it the span is analog
+/// and nothing waits for it (a recorded walk writes a press as `1.00` and its
+/// release as `0.00`).
+const TRIGGER_PRESSED: f32 = 0.5;
 
 /// What a line's time means.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -216,9 +221,12 @@ pub(super) struct Script {
     spans: Vec<Span>,
     /// The spans by start, for the log.
     queue: Vec<usize>,
-    /// Every moment a span starts or ends, earliest first and without repeats:
-    /// where what the pad shows can change.
-    edges: Vec<f64>,
+    /// Every moment a button starts or ends and every moment a trigger crosses
+    /// its press threshold, earliest first and without repeats: the changes the
+    /// title must not miss. Analog sticks are deliberately not here - they
+    /// change faster than any frame rate (99% of a recorded walk) and queueing
+    /// them stalls the route behind the clock.
+    digital: Vec<f64>,
     /// The last moment a span starts or ends.
     longest: f64,
 }
@@ -396,13 +404,19 @@ pub(super) fn parse(text: &str) -> Result<Script, String> {
             .total_cmp(&spans[b].start)
             .then(spans[a].order.cmp(&spans[b].order))
     });
-    let mut edges: Vec<f64> = spans
+    let mut digital: Vec<f64> = spans
         .iter()
+        .filter(|span| match span.field {
+            Field::Button(_) => true,
+            // A trigger below the threshold is analog: only the crossing is a
+            // press the title has to see.
+            Field::Axis(axis) => axis.trigger() && span.value >= TRIGGER_PRESSED,
+        })
         .flat_map(|span| [span.start, span.end])
         .filter(|edge| edge.is_finite())
         .collect();
-    edges.sort_by(f64::total_cmp);
-    edges.dedup();
+    digital.sort_by(f64::total_cmp);
+    digital.dedup();
     let longest = spans.iter().fold(0.0_f64, |longest, span| {
         longest.max(if span.end.is_finite() {
             span.end
@@ -414,7 +428,7 @@ pub(super) fn parse(text: &str) -> Result<Script, String> {
         clock,
         spans,
         queue,
-        edges,
+        digital,
         longest,
     })
 }
@@ -520,7 +534,7 @@ pub(super) struct Runner {
     clock: GameTime,
     /// How much of `script.queue` has been logged.
     shown: usize,
-    /// How much of `script.edges` has been handed to the title.
+    /// How much of `script.digital` has been handed to the title.
     handed: usize,
     /// The frame the title last read the pad on, and the moment it read then.
     /// The title reads once a frame, so the moment holds until the next frame.
@@ -599,7 +613,19 @@ impl Runner {
     /// moment it answers the same.
     pub(super) fn step(&mut self, input: f64, frames: u64) -> (PadState, Vec<String>) {
         self.clock.advance(input, frames);
-        let at = self.hand_over(self.at(input, frames), frames);
+        let now = self.at(input, frames);
+        let at = self.hand_over(now, frames);
+        // The sticks are the clock's, never a queue: a look stick written from
+        // the latched moment would lag the title by however many analog
+        // changes were waiting.
+        let mut pad = state(&self.script, at);
+        let clocked = state(&self.script, now);
+        (pad.left_x, pad.left_y, pad.right_x, pad.right_y) = (
+            clocked.left_x,
+            clocked.left_y,
+            clocked.right_x,
+            clocked.right_y,
+        );
         let clock = self.script.clock.name();
         let mut lines = Vec::new();
         while self.shown < self.script.queue.len() {
@@ -621,7 +647,7 @@ impl Runner {
                 self.name
             ));
         }
-        (state(&self.script, at), lines)
+        (pad, lines)
     }
 
     /// Whether the timeline still has something to give: true until its last
@@ -632,8 +658,10 @@ impl Runner {
         !self.spent
     }
 
-    /// The moment to show: the latest transition the clock has reached, but
-    /// only one per frame the title presents, and held between frames.
+    /// The moment to show the digital half of the pad: the latest button or
+    /// trigger-threshold transition the clock has reached, but only one per
+    /// frame the title presents, and held between frames. Analog sticks never
+    /// come through here (`Runner::step` reads them at the clock).
     ///
     /// The title reads the pad once a frame (it polls every 8 ms but its pad is
     /// whatever the last poll before the read left). Sampling the clock's own
@@ -647,7 +675,7 @@ impl Runner {
         let new_frame = self.read_frame != Some(frames);
         let waiting = self
             .script
-            .edges
+            .digital
             .get(self.handed)
             .copied()
             .filter(|&edge| edge <= now);
@@ -724,6 +752,147 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A route shaped like a recorded walk: `~/MIXVI-runs/inputrec/walk.txt`
+    /// is 17,694 changes, of which 17,522 are the look stick (99.0%), 82 are
+    /// buttons and 90 are triggers. Hundreds of stick changes a second are
+    /// normal; a few buttons are not. `seconds` of it, at the same density.
+    fn walk_like(seconds: f64) -> String {
+        let mut text = String::from("clock game\n");
+        let changes = (seconds * 100.0) as usize;
+        let (mut button, mut trigger) = (0usize, 0usize);
+        for i in 0..changes {
+            let at = i as f64 * 0.01;
+            // The look stick, as the mouse leaves it: a new value nearly every
+            // hundredth of a second, which is what queued the route.
+            let look = [0.0, 0.15, 0.35, 0.7, 1.0, -0.15, -0.35, -0.7][i % 8];
+            text.push_str(&format!("{at:.2} RX {look:.2}\n"));
+            text.push_str(&format!("{at:.2} LY {:.2}\n", (i % 5) as f64 * 0.2));
+            // A button every 20 s of route, held 0.07 s like the walk's taps.
+            if i % 2000 == 500 {
+                text.push_str(&format!("{at:.2} A down\n{:.2} A up\n", at + 0.07));
+                button += 1;
+            }
+            // A trigger every 30 s, held 2 s like its gas.
+            if i % 3000 == 900 {
+                text.push_str(&format!("{at:.2} RT 1.00\n{:.2} RT 0.00\n", at + 2.0));
+                trigger += 1;
+            }
+        }
+        assert!(button > 0 && trigger > 0, "the route has both");
+        text
+    }
+
+    /// One read of the pad, as the title makes it: the moment the clock is at
+    /// and what the pad showed, with the layer's once-a-frame rule.
+    struct Read {
+        /// The clock's own reading when the title read the pad.
+        now: f64,
+        pad: PadState,
+    }
+
+    /// Replays `text` the way the title does — the poll thread every 8 ms, a
+    /// read once a frame every `real` seconds — and gives every read.
+    fn reads(text: &str, real: f64, until: f64) -> Vec<Read> {
+        let mut runner = Runner::of("test.txt".into(), script(text), 1.0 / 15.0);
+        let (mut input, mut out) = (0.0, Vec::new());
+        let mut last = u64::MAX;
+        while input < until {
+            input += 0.008;
+            let frames = (input / real).floor() as u64;
+            let (pad, _) = runner.step(input, frames);
+            if frames != last {
+                out.push(Read {
+                    now: runner.clock.seconds(),
+                    pad,
+                });
+                last = frames;
+            } else if let Some(read) = out.last_mut() {
+                read.pad = pad;
+            }
+        }
+        out
+    }
+
+    /// Every press and every release of the route is seen, in order, at every
+    /// frame rate: the analog changes of a look stick must not form a queue
+    /// that the digital ones wait behind.
+    #[test]
+    fn every_press_is_seen_in_order_at_every_frame_rate() {
+        let text = walk_like(25.0);
+        let s = script(&text);
+        // What the route asks for, as the title would see it if it read every
+        // change: the button states, repeats dropped.
+        let mut want = vec![0u32];
+        let mut moment = 0.0;
+        while moment < 25.0 {
+            moment += 0.005;
+            let buttons = state(&s, moment).buttons;
+            if want.last() != Some(&buttons) {
+                want.push(buttons);
+            }
+        }
+        for real in [0.05_f64, 1.0 / 30.0] {
+            let seen: Vec<u32> = reads(&text, real, 25.0).iter().map(|r| r.pad.buttons).collect();
+            let mut changes: Vec<u32> = Vec::new();
+            for buttons in seen {
+                if changes.last() != Some(&buttons) {
+                    changes.push(buttons);
+                }
+            }
+            assert_eq!(
+                changes, want,
+                "{:.0} fps did not see the route's presses in order",
+                1.0 / real
+            );
+        }
+    }
+
+    /// The route never falls more than one frame behind the clock: a queued
+    /// analog change costs a frame, and 99% of a walk is analog.
+    #[test]
+    fn the_route_never_falls_more_than_a_frame_behind_the_clock() {
+        let text = walk_like(25.0);
+        for real in [0.05_f64, 1.0 / 30.0] {
+            let mut runner = Runner::of("test.txt".into(), script(&text), 1.0 / 15.0);
+            let (mut input, mut worst) = (0.0, 0.0_f64);
+            let mut last = u64::MAX;
+            while input < 25.0 {
+                input += 0.008;
+                let frames = (input / real).floor() as u64;
+                runner.step(input, frames);
+                if frames != last {
+                    worst = worst.max(runner.clock.seconds() - runner.read_at);
+                    last = frames;
+                }
+            }
+            assert!(
+                worst <= real,
+                "{:.0} fps fell {worst:.2} s behind the clock, more than one frame",
+                1.0 / real
+            );
+        }
+    }
+
+    /// The sticks read the clock, never a queue: at every read the stick value
+    /// is the recording's value at that moment.
+    #[test]
+    fn the_sticks_read_the_clock() {
+        let text = walk_like(25.0);
+        let s = script(&text);
+        for real in [0.05_f64, 1.0 / 30.0] {
+            for read in reads(&text, real, 25.0) {
+                let want = state(&s, read.now);
+                assert_eq!(
+                    (read.pad.right_x, read.pad.left_y),
+                    (want.right_x, want.left_y),
+                    "{:.0} fps at {:.2} s showed a stick that was not the clock's",
+                    1.0 / real,
+                    read.now
+                );
+            }
+        }
     }
 
     /// A press shorter than the gap between two of the title's reads is still

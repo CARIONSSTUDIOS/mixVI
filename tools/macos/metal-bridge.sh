@@ -666,6 +666,7 @@ struct stream_stats {
     u64 ind_c_batches, ind_c_calls, ind_c_direct, ind_r_batches, ind_r_calls;
     u64 barriers_c, barriers_r, ambient, sync_depth, clear_uav, res_commits;
     u64 inline_copy, inline_fill;
+    u64 fence_kept, fence_skipped, fence_first;
     u64 t_lock_ns, t_scratch_ns, t_enc_ns, t_res_ns, t_com_ns;
     u64 last_report_ns;
 };
@@ -753,6 +754,35 @@ static int narrow_clamp_barrier_on(void)
         const char *v = getenv("MIX_METAL_NARROW_CLAMP_BARRIER");
         on = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
         if (on) fprintf(stderr, "mix_metal: narrow clamp pre-barrier on (buffers only)\n");
+    }
+    return on;
+}
+
+// `MIX_METAL_ENCODER_FENCES=deps` (`crates/mix_gpu/src/encfence.rs`): an
+// encoder starts without `waitForFence:local_fence` where the port's walk of
+// the stream proved it and the encoders since the last encoded wait share no
+// resource. The port writes the decision into bit 32 of the header word of the
+// command that opens the encoder (`ENC_FENCE_SKIP` below); every encoder still
+// ends with `updateFence:local_fence`, and the fence is one object per command
+// buffer, so a wait that is left out orders nothing and a later wait still
+// covers everything before it. Off by default: where the walk cannot see what a
+// command reaches (a program reading or writing through a bound descriptor
+// heap, a title address in the operands or the argument bytes) it keeps the
+// wait, and the run's `fen(k= s= f=)` and the port's own line say what it did.
+// Read once, like the localizer.
+static int fence_deps_get(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("MIX_METAL_ENCODER_FENCES");
+        on = (v && (!strcmp(v, "deps") || !strcmp(v, "1"))) ? 1 : 0;
+        if (on) {
+            fprintf(stderr,
+                    "mix_metal: MIX_METAL_ENCODER_FENCES=deps: an encoder starts without "
+                    "waitForFence:local_fence where the port proved it shares no resource with the "
+                    "encoders since the last encoded wait; stats/frame says fen(k= kept, s= left "
+                    "out, f= a buffer's first)\n");
+        }
     }
     return on;
 }
@@ -967,6 +997,7 @@ static void stats_maybe_report_locked(void)
             "mix_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
             "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f r=%.1f/%.1f) icu1=%.1f "
             "bar(c=%.1f r=%.1f) amb=%.1f sdepth=%.1f clruav=%.1f icopy=%.1f ifill=%.1f res_commit=%.2f "
+            "fen(k=%.1f s=%.1f f=%.1f) "
             "t_ms(lock=%.1f scr=%.1f enc=%.1f res=%.1f com=%.1f) "
             "tlab=%.0fKiB res=%llu(%.2fGiB) dev=%.2fGiB arch=%llu/%llu+%llu fg2=%llu "
             "fglate=%.2f/%.2fms fgrep=%llu fgbad=%.0f%%\n",
@@ -980,6 +1011,7 @@ static void stats_maybe_report_locked(void)
             gstats.ambient / f, gstats.sync_depth / f, gstats.clear_uav / f,
             gstats.inline_copy / f, gstats.inline_fill / f,
             gstats.res_commits / f,
+            gstats.fence_kept / f, gstats.fence_skipped / f, gstats.fence_first / f,
             (gstats.t_lock_ns / 1e6) / f, (gstats.t_scratch_ns / 1e6) / f,
             (gstats.t_enc_ns / 1e6) / f, (gstats.t_res_ns / 1e6) / f, (gstats.t_com_ns / 1e6) / f,
             (gstats.tlab_bytes / f) / 1024.0,
@@ -5885,6 +5917,23 @@ static NTSTATUS submit(void *p)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute updateFence:local_fence]; has_prior_enc = 1; [compute endEncoding]; compute = nil; compute_dirty = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit updateFence:local_fence]; has_prior_enc = 1; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render updateFence:local_fence afterStages:ALL_RENDER]; has_prior_enc = 1; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+// The wait an encoder starts with (`MIX_METAL_ENCODER_FENCES=deps`,
+// `crate::encfence`): every encoder before it in this command buffer ended with
+// `updateFence:local_fence`, so a wait here orders this one after all of them.
+// `fence_skip` is the port's bit 35 on the command that opened it: what it and
+// the encoders since the last encoded wait share is nothing, so it starts
+// without. A buffer's first encoder never waits (`has_prior_enc`), which is
+// what `f=` counts. Off, every encoder waits, as it always has.
+#define ENC_OPEN(enc) do { \
+            if (!has_prior_enc) { st_fence_first++; } \
+            else if (fence_skip) { st_fence_skipped++; } \
+            else { [enc waitForFence:local_fence]; st_fence_kept++; } \
+        } while (0)
+#define ENC_OPEN_STAGES(enc, stages) do { \
+            if (!has_prior_enc) { st_fence_first++; } \
+            else if (fence_skip) { st_fence_skipped++; } \
+            else { [enc waitForFence:local_fence stages]; st_fence_kept++; } \
+        } while (0)
 // The localizer's barriers (`MIX_BARRIER_*`, `barrier_mode_get`): every
 // scope the encoder can order. A compute encoder has no render targets to
 // order, and a render pass's do not move without `MTLBarrierScopeRenderTargets`.
@@ -5936,7 +5985,7 @@ static NTSTATUS submit(void *p)
             } else \
             compute = [commands computeCommandEncoderWithDispatchType:(serial_compute || (bmode & BARRIER_EVERY)) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             if (labels_enabled()) compute.label = [NSString stringWithFormat:@"c%llu", first_pipeline(stream, at, stream_words, 0)]; \
-            if (has_prior_enc) [compute waitForFence:local_fence]; st_cenc++; compute_imp_resolve(compute); }
+            ENC_OPEN(compute); st_cenc++; compute_imp_resolve(compute); }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
             if (pt_buf && pt_n < PT_ENCODERS) { \
                 MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
@@ -5948,15 +5997,25 @@ static NTSTATUS submit(void *p)
             } else \
             blit = [commands blitCommandEncoder]; \
             if (labels_enabled()) blit.label = @"blit"; \
-            if (has_prior_enc) [blit waitForFence:local_fence]; st_benc++; }
+            ENC_OPEN(blit); st_benc++; }
         u64 ts2 = st_on ? now_ns() : 0;
         u64 at = 0;
         int ok = 1;
+        // `MIX_METAL_ENCODER_FENCES=deps` (`crate::encfence`): whether this
+        // buffer's encoder waits are decided by the port's walk, and what the
+        // bridge did with them.
+        const int fence_deps = fence_deps_get();
+        u64 st_fence_kept = 0, st_fence_skipped = 0, st_fence_first = 0;
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
+            // Bit 35 of the header: this command may open its encoder without
+            // waiting (`crate::encfence::SKIP`, `MIX_METAL_ENCODER_FENCES`).
+            // Bits 0-31 are the kind and the length, 32 is `K_BARRIER_NO_IND`,
+            // and 33/34 are the port's unnamed-read/write marks.
+            int fence_skip = fence_deps && ((header >> 35) & 1) != 0;
             switch (kind) {
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
@@ -6065,8 +6124,14 @@ static NTSTATUS submit(void *p)
                                 // End and restart the compute encoder so the indirect
                                 // command processor waits on the MTLFence before reading
                                 // clamped args from `scratch`, instead of on a barrier.
+                                // The restarted encoder reads what the clamp batch it
+                                // just ran wrote, so its wait is kept whatever bit the
+                                // stream's command carried (`crate::encfence`).
+                                const int fence_skip_kept = fence_skip;
+                                fence_skip = 0;
                                 END_COMPUTE
                                 COMPUTE
+                                fence_skip = fence_skip_kept;
                             } else {
                                 // A buffer barrier does order the indirect command
                                 // processor's fetch of the clamped args, so the
@@ -6347,7 +6412,9 @@ static NTSTATUS submit(void *p)
                             // may cross it (macbox-gdk 8dd23d1, c9 6110489).
                             // Any other barrier stops the batch here. The scope
                             // itself, when the list records one, is an operand
-                            // word, never the header's bits 32-33.
+                            // word; bit 32 is the only header bit a barrier
+                            // carries (33-35 belong to `crate::encfence`, and a
+                            // barrier never opens an encoder).
                             if ((h & K_BARRIER_NO_IND) == 0) break;
                         } else if (sk == K_DISPATCH || sk == K_COPY || sk == K_FILL || sk == K_UPLOAD
                                    || sk == K_DOWNLOAD || sk == K_COPY_TEXTURE || sk == K_SYNC_DEPTH
@@ -6580,7 +6647,7 @@ static NTSTATUS submit(void *p)
                 if (labels_enabled()) render.label = [NSString stringWithFormat:@"r%llu", first_pipeline(stream, at + len, stream_words, 1)];
                 st_renc++;
                 RESET_RENDER_CACHE();
-                if (has_prior_enc) [render waitForFence:local_fence beforeStages:ALL_RENDER];
+                ENC_OPEN_STAGES(render, beforeStages:ALL_RENDER);
                 pass_w = o[48];
                 pass_h = o[49];
                 break;
@@ -6768,6 +6835,13 @@ static NTSTATUS submit(void *p)
                 MTLBlitOption write = dst.pixelFormat == MTLPixelFormatDepth32Float_Stencil8
                     ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
                 // Fence both uses of the untracked scratch, including consecutive copies.
+                // The second encoder reads what the first wrote into it, so
+                // neither may start without the wait whatever the port's bit
+                // says (`crate::encfence`: the copy is marked as reaching
+                // what its operands do not name, and this is the same rule on
+                // the one encoder the walk cannot see).
+                const int fence_skip_kept = fence_skip;
+                fence_skip = 0;
                 END_BLIT
                 BLIT
                 [blit copyFromTexture:src sourceSlice:o[1] sourceLevel:o[2]
@@ -6780,6 +6854,7 @@ static NTSTATUS submit(void *p)
                     sourceBytesPerImage:image sourceSize:size toTexture:dst destinationSlice:o[10]
                     destinationLevel:o[11] destinationOrigin:MTLOriginMake(o[12], o[13], o[14]) options:write];
                 END_BLIT
+                fence_skip = fence_skip_kept;
                 break;
             }
             case K_COPY_TEXTURE:
@@ -7200,6 +7275,9 @@ static NTSTATUS submit(void *p)
             gstats.inline_copy += st_icopy;
             gstats.inline_fill += st_ifill;
             gstats.res_commits += st_rcom;
+            gstats.fence_kept += st_fence_kept;
+            gstats.fence_skipped += st_fence_skipped;
+            gstats.fence_first += st_fence_first;
         }
         [commands encodeSignalEvent:chain_event value:serial];
         [commands encodeSignalEvent:event value:serial];

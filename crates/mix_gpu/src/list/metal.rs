@@ -1652,7 +1652,7 @@ impl Recording {
                     // lays them out after an odd count of constants.
                     out.resize(out.len().next_multiple_of(8), 0);
                     if let Some((va, len)) = fix {
-                        arg_fixes.push(ArgFix::Gpu { byte: out.len(), va, len });
+                        arg_fixes.push(ArgFix::Gpu { byte: out.len(), va, len, uav: matches!(param.kind, ParamKind::Uav) });
                     }
                     out.extend(gpu.to_le_bytes());
                 }
@@ -2675,8 +2675,16 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
+        // mac (`MIX_METAL_ENCODER_FENCES=deps`): what the heaps these stages
+        // bind are to them, so the rule knows whether the draws reach views
+        // their operands do not name, and whether they may write them
+        // (`crate::encfence`).
+        let reach = (crate::encfence::on() && (heaps.0 != 0 || heaps.1 != 0)).then(|| p.heap_reach());
         for (stage, args, fixes) in &stages[..n_stages] {
             s.args(*stage, heaps, args);
+            if let Some(reach) = reach {
+                s.heap_reach(reach);
+            }
             s.fix_bytes(fixes);
         }
         self.stage_args = stages;
@@ -3337,7 +3345,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                 Some(sizes) => {
                     let indices_at = crate::metal::stream::GeometryIndices { wide, address: place.gpu };
                     s.draw_geometry(sizes, Some(indices_at), indices, instances, first, base, first_instance);
-                    s.fix_gpu(1, address, u64::from(size));
+                    s.fix_gpu(1, address, u64::from(size), true);
                 }
                 None => {
                     let skip = u64::from(first) * if wide { 4 } else { 2 };
@@ -3536,6 +3544,12 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             }
         }
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
+        // mac (`MIX_METAL_ENCODER_FENCES=deps`): what the heaps this dispatch
+        // binds are to its program (`crate::encfence`).
+        if crate::encfence::on() && (heaps.0 != 0 || heaps.1 != 0) {
+            let reach = p.heap_reach();
+            r.current.stream.heap_reach(reach);
+        }
         // mac (`MIX_METAL_DEAD_STORES`): what this dispatch's bindings
         // resolve to, for the rule that drops the stores nothing reads
         // (`crate::dead_store`).
@@ -4326,7 +4340,7 @@ impl Recording {
         // An indexed one's index buffer: operands 10 and 11 (plain) or operand 12 (geometry GPU address).
         if let Some((_, _, _, _, va, len)) = index {
             if geometry.is_some() {
-                self.current.stream.fix_gpu(12, va, len);
+                self.current.stream.fix_gpu(12, va, len, true);
             } else {
                 self.current.stream.fix_place(10, 11, va, len);
             }

@@ -909,6 +909,9 @@ extern "system" fn present(
         // end where the next binds exactly the attachments they stored, and
         // what stands between the two, on the same cadence.
         crate::tile_pass::report(frame);
+        // mac (`MIX_METAL_ENCODER_FENCES=deps`): the encoder waits kept and
+        // left out since the last line, and why, on the same cadence.
+        crate::encfence::report(frame);
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();

@@ -183,6 +183,10 @@ mod dead_store;
 // where the next binds exactly the attachments they stored; plain std, so its
 // tests run everywhere.
 mod tile_pass;
+// mac: `MIX_METAL_ENCODER_FENCES=deps`, an encoder starting without waiting
+// for the one before it where the two share no resource; plain std, so its
+// tests run everywhere.
+mod encfence;
 mod hold;
 #[cfg(windows)]
 mod host;

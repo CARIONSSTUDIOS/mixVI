@@ -1654,6 +1654,9 @@ fn workers() {
                             }
                             EncodeJob::Uploads { cb_handle, serial, mut stream } => {
                                 let words = stream.sealed();
+                                // A prelude's own small stream: the same
+                                // decision as a batch's (`crate::encfence`).
+                                crate::encfence::annotate(words);
                                 if let Err(bad) = m.submit_words_enqueued(words, cb_handle, serial)
                                     && STREAM_ERRORS.fetch_add(1, Ordering::Relaxed) == 0
                                 {
@@ -1771,6 +1774,13 @@ fn workers() {
                             // place: this buffer is committed first.
                             break;
                         }
+                        // Which encoders this buffer may start without waiting
+                        // for the one before them (`MIX_METAL_ENCODER_FENCES=deps`,
+                        // `crate::encfence`). The words are the whole buffer —
+                        // every segment's, every prelude's — so the decision
+                        // sees one encoder chain, and it is made here because
+                        // this is the last place that holds them.
+                        crate::encfence::annotate(words);
                     }
                     // Nothing is queued behind it, so it becomes a command
                     // buffer of its own (`MIX_METAL_WAIT_STATS`).

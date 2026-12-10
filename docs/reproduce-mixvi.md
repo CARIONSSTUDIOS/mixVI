@@ -236,6 +236,14 @@ For an isolated descriptor comparison, keep section reuse off in both runs and s
 
 The Metal regression `oversized_single_mip_refusals_do_not_starve_later_deferred_slots` fills most of a small test cache, refuses 40 large single-mip speculative copies, and checks that the smaller textures later in the descriptor heap still load. Run it under Wine with the native Metal bridge enabled. It also checks that later passes cool down repeated refusals of the same large textures.
 
+### Check texture staging memory
+
+Run `sh tools/macos/test-wine.sh -p mix_gpu --lib larp_textures`. The staging regression covers both a skipped change and a change deferred by the upload budget. The skipped change releases its bytes. The deferred change returns to the queue with its bytes available for upload.
+
+For a visible replay, compare the `larp mips (5 s)` lines after the same scene loads. When `waiting=0` and `drain_partial=0`, check `staging_mib`, `staging_loaded_mib` and `staging_streamed_mib`. The loaded field counts CPU copies retained for those texture handles. The streamed field counts CPU staging on other handles and can rise while uploads arrive. Before the fix, one bank replay reached 603 MiB of staging with the queue empty. The contributor's 16 GB M4 verification reported 133–138 MiB total staging and no measured streamed staging across 72 five-second samples.
+
+Use game captures to confirm the scene before comparing frame rates or memory. A saved-game prompt that sits at 30 FPS can look like a successful run in frame timing alone. If the test save cannot load, start a new game using a separate test profile and match that profile and route across both arms.
+
 ### Extended prison replay
 
 Keep the internal log, the 11,100 MiB soft residency target and root trimming from the 250-second comparison. For the recorded run, enable `MIX_METAL_BUFFER_METADATA_ONCE=1` and leave section reuse off. Append `,247:W:6,262:W:6,279:W:6,298:W:6,321:W:6,347:W:6` to its `MIX_KEYS` sequence. End at +650 s or the first Metal out-of-memory error. Record the furthest scene reached.

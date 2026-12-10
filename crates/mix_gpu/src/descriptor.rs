@@ -1189,6 +1189,12 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
     }
 }
 
+/// Number of distinct inline placed-view shapes kept for this run.
+#[cfg(windows)]
+pub(crate) fn placed_shape_count() -> usize {
+    inline::shapes()
+}
+
 /// mac: with the frame line (`frames` since the last one): the view table's
 /// size and growth, the records named whole, and the waits for its lock.
 #[cfg(windows)]
@@ -1223,7 +1229,7 @@ pub(crate) fn log_views(frames: f64) {
          written {entries:.0} as entries and {whole:.0} whole; lock waits {read:.0} shared ({:.2} ms) and \
          {write:.0} alone ({:.2} ms)",
         bytes as f64 / 1e6,
-        inline::shapes(),
+        placed_shape_count(),
         read_ns / 1e6,
         write_ns / 1e6,
     );

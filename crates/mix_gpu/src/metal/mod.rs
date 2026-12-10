@@ -1269,6 +1269,7 @@ impl Metal {
                 own_textures = set.textures,
                 own_buffers_mib = set.buf_bytes >> 20,
                 own_buffers = set.buffers,
+                placed_shapes = crate::descriptor::placed_shape_count(),
                 shadows,
                 shadows_mib = shadows_bytes >> 20,
                 shadow_blocks_mib = shadow_blocks_bytes >> 20,

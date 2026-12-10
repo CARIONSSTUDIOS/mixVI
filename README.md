@@ -10,6 +10,8 @@ The checkout contains the runtime source, build scripts and launcher. A fresh se
 
 The 10 December clean rebuild passed the native Metal tests and rendered the opening arrest scene through MetalFX at 1080p. The opening sample ran at 13.5 median FPS, below the 20–30 FPS target. The prelaunch pass using the shader archive and the title executable resolved 27,177 of 28,164 pipeline records. [Rebuild results](docs/reproduce-mixvi.md#clean-rebuild-of-10-december-2026)
 
+The recorded bank replay reached the teller and returned to the prison office with zero Metal command errors. The bank segment ran at 10.27 median FPS and still showed severe overexposure. [Recorded bank route](docs/reproduce-mixvi.md#recorded-16-gb-m4-route)
+
 The target is 20–30 rendered FPS with consistent textures and frame pacing on a 16 GB M4. The 7 December opening replay reached 27.2 median FPS and 22.3 low-5% FPS after removing Rosetta's per-instruction exceptions from the hot clear loops. That replay covers the opening only. [Replay notes](WHATS-NEW.md#the-exception-load-7-december-2026)
 
 ### Streaming baseline (6 December 2026)

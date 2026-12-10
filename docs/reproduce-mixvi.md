@@ -139,7 +139,8 @@ It runs control, trial, control, trial ... and prints each arm's median together
 Run the same scripted route twice with `MIX_INPUT_SCRIPT` and `--shots-at`, then put the two shot folders side by side:
 
 ```sh
-MIX_INPUT_SCRIPT=<route script> \
+route="/absolute/path/to/route.txt"
+MIX_INPUT_SCRIPT="Z:$route" \
   tools/macos/bench/run.sh --seconds 600 --shots-at 60,120,300,600 --label ab-a --out runs/ab-a \
   -- "$game_dir"/game_scarlett_master.exe --console series-s
 # ... the same for arm B with --label ab-b --out runs/ab-b ...
@@ -230,6 +231,14 @@ Follow the guard from the cell through the dayroom. Give the guard room to pass 
 With the same Series S profile and an 11,100 MiB soft residency target, the M4 replay reached the outdoor flashback and stopped at its first Metal out-of-memory error around +578 s. The last complete sample reported 12,320 MiB of sampled device allocation against a 12,124 MiB recommended working set and 0.62 FPS. Its longest gameplay gap was 3,271 ms.
 
 A repeat with a 10,600 MiB soft target reached the teller's aim tutorial before its first Metal out-of-memory error. Hold `Z` for the stand-in pad's left trigger and use `J` or `L` in short pulses to turn while aiming. The trial reached the second aim prompt, then fell to 0.68 FPS and sampled 13,139 MiB of Metal allocation. The soft target remains a test override. Record how far the replay advances before comparing the two memory peaks.
+
+#### Recorded 16 GB M4 route
+
+On 10 December, a 930-second replay of `76be3c41` reached the teller, completed the interaction and returned to the prison office. It used the normal residency profile, a copied local save, the prelaunch shader and pipeline gate, and span diagnostics. It recorded zero Metal command errors. Peak sampled Metal allocation was 8,515 MiB, peak process RSS was 4,663 MiB, and system swap went from 3,000 to 4,025 MiB at peak.
+
+From +600 to +755 seconds after input initialization, the bank segment averaged 9.33 FPS with a median of 10.27 FPS and a longest present gap of 947.6 ms. The bank interior and teller interaction were visible. The character's hood and clothing and parts of the counter were severely overexposed. A diner capture also showed a character's face nearly black.
+
+Keep the input recording local and replay it with `MIX_INPUT_SCRIPT="Z:$route"` from another copy of the same starting profile. The benchmark header records the route's content hash. Compare the teller and exposure at matching captured positions before promoting any performance switch.
 
 ### Compact read-only buffer views
 

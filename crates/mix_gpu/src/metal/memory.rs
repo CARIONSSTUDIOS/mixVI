@@ -1377,10 +1377,22 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
 /// (start -> len). Wrapping CPU-only game heaps eagerly pins ~2.5-3 GiB in
 /// `device.currentAllocatedSize` on 18 GB Macs even though the GPU never reads
 /// them; if any GPU operation touches an address here, [`ensure_lazy_wrapped`]
-/// wraps only the 4 MiB chunk(s) covering that access on demand.
+/// wraps only the aligned region covering that access on demand.
 static LAZY_COMMITS: RwLock<BTreeMap<usize, usize>> = RwLock::new(BTreeMap::new());
 static LAZY_NONEMPTY: AtomicBool = AtomicBool::new(false);
-const LAZY_CHUNK: usize = 4 << 20;
+/// Smaller alignment for a 16 GB streaming comparison. The default keeps
+/// the 4 MiB windows used by the launch profile.
+fn lazy_chunk_bytes() -> usize {
+    static CHUNK: OnceLock<usize> = OnceLock::new();
+    *CHUNK.get_or_init(|| {
+        if std::env::var("MIX_METAL_LAZY_CHUNK_MB").is_ok_and(|value| value.trim() == "2") {
+            tracing::info!("MIX_METAL_LAZY_CHUNK_MB=2: align lazy Metal wraps to 2 MiB");
+            2 << 20
+        } else {
+            4 << 20
+        }
+    })
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LazyMode {
@@ -1455,13 +1467,14 @@ fn remove_lazy_range(at: usize, len: usize) {
     }
 }
 
-/// Wraps any 4 MiB-aligned chunk(s) of [`LAZY_COMMITS`] overlapping `[va, va + len)`.
+/// Wraps the aligned portions of [`LAZY_COMMITS`] that cover `[va, va + len)`.
 /// Returns true if at least one chunk was wrapped. Must be called with no `WRAPS` lock held.
 fn ensure_lazy_wrapped(va: usize, len: usize) -> bool {
     if !has_lazy_overlap(va, len) {
         return false;
     }
     let req_end = va.saturating_add(len.max(1));
+    let chunk_bytes = lazy_chunk_bytes();
     let mut chunks: Vec<(usize, usize)> = Vec::new();
     {
         let mut lazy = LAZY_COMMITS.write().unwrap_or_else(|e| e.into_inner());
@@ -1478,8 +1491,8 @@ fn ensure_lazy_wrapped(va: usize, len: usize) -> bool {
         }
         for (s, l) in keys {
             let se = s.saturating_add(l);
-            let lo = (va.max(s) & !(LAZY_CHUNK - 1)).max(s);
-            let hi = req_end.min(se).next_multiple_of(LAZY_CHUNK).min(se);
+            let lo = (va.max(s) & !(chunk_bytes - 1)).max(s);
+            let hi = req_end.min(se).checked_next_multiple_of(chunk_bytes).unwrap_or(se).min(se);
             if hi <= lo {
                 continue;
             }
@@ -3706,6 +3719,36 @@ mod tests {
         unwrap(at, len);
         // SAFETY: the bridge no longer retains this test allocation.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn lazy_wrap_materializes_only_the_requested_window() {
+        let _held = counting_tests();
+        if super::super::metal().is_none() {
+            println!("SKIPPED lazy_wrap_materializes_only_the_requested_window: no Metal bridge");
+            return;
+        }
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const MIB: usize = 1 << 20;
+        const PAGE: usize = 64 << 10;
+        // SAFETY: private test storage with room to align an 8 MiB range.
+        let allocation = unsafe { VirtualAlloc(std::ptr::null(), 12 * MIB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(allocation, 0);
+        let start = allocation.next_multiple_of(4 * MIB);
+        LAZY_COMMITS.write().unwrap_or_else(|e| e.into_inner()).insert(start, 8 * MIB);
+        LAZY_NONEMPTY.store(true, Ordering::Release);
+
+        let address = start + 3 * MIB;
+        assert!(ensure_lazy_wrapped(address, PAGE));
+        assert_eq!(wrapped_run_end(address), Some(start + 4 * MIB));
+        assert!(has_lazy_overlap(start + 4 * MIB, PAGE));
+        let smaller = std::env::var("MIX_METAL_LAZY_CHUNK_MB").is_ok_and(|value| value.trim() == "2");
+        assert_eq!(has_lazy_overlap(start, PAGE), smaller);
+        assert_eq!(wrapped_run_end(start).is_none(), smaller);
+
+        unwrap(start, 8 * MIB);
+        // SAFETY: the complete lazy range and its test wrap have been removed.
+        unsafe { VirtualFree(allocation as *mut _, 0, MEM_RELEASE) };
     }
 
     /// A miss cached early in a batch must not answer for a wrap the same batch

@@ -3534,6 +3534,29 @@ fn is_texture_only(res: This) -> bool {
     crate::metal::texture::texture(res).is_some() && crate::resource::buffer_bytes(res).is_none()
 }
 
+/// `MIX_DEPTH_TWIN_LAZY=1` (from macbox-gdk `2df13f8`): whether a barrier
+/// syncs only the writable twin of a depth texture that is already there,
+/// leaving the making of one to the write that first needs it.
+///
+/// A twin is a pooled writable plane of the texture's own, held for the rest
+/// of the run or until it is evicted, and a write-to-read transition of a
+/// depth texture named one whether or not a shader ever wrote through it: a
+/// depth texture the title only reads held a writable copy of itself of the
+/// same size. Off, the barrier makes the twin as before.
+fn lazy_depth_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MIX_DEPTH_TWIN_LAZY");
+        if on {
+            tracing::info!(
+                "MIX_DEPTH_TWIN_LAZY: a barrier syncs the writable depth twins that are already \
+                 there; a write that needs one makes it"
+            );
+        }
+        on
+    })
+}
+
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
     // The slots this barrier names, in the order it names them.
@@ -3613,7 +3636,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             if before_uav != after_uav
                 && let Some(t) = crate::metal::texture::texture(b.first)
                 && format::has_depth(t.format)
-                && t.depth_twin().is_some()
+                && (t.twin_newer().is_some() || (!lazy_depth_twins() && t.depth_twin().is_some()))
             {
                 let to_depth = before_uav && !after_uav;
                 static LOG_TWIN: AtomicU64 = AtomicU64::new(0);

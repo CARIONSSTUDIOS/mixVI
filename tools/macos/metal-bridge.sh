@@ -3462,9 +3462,13 @@ static NTSTATUS present(void *p)
         // broke that everywhere the latch generates: at 25 FPS the pair came out 24 ms and
         // then 16 ms apart, which is the uneven cadence this is meant to remove. The floor
         // only has to keep the pair off a single refresh, so it is 8 ms (a 120 Hz refresh).
+        // A ceiling of 45 ms broke it the other way on slow frames: a 187 ms frame showed the
+        // pair 45 ms apart and then nothing for 142 ms, one frame held for three refreshes and
+        // the other for nine. The hold is half the interval by construction, so let it be, up
+        // to 120 ms, past which the interval is a stall and not a frame.
         double fg_half_dur = fg_ema_dt * 0.5;
         if (fg_half_dur < 0.008) fg_half_dur = 0.008;
-        if (fg_half_dur > 0.045) fg_half_dur = 0.045;
+        if (fg_half_dur > 0.120) fg_half_dur = 0.120;
         id<MTLRenderPipelineState> fg_pipe_ref = pipeline;
         float fg_cover0 = cover[0], fg_cover1 = cover[1];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {

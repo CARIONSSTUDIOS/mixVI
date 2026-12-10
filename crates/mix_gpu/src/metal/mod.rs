@@ -1417,7 +1417,16 @@ impl Metal {
                 }
             },
         };
-        let mut args = LayerArgs { hwnd: hwnd.0 as usize as u64, ok: 0, width: 0, height: 0, err: [0; 128] };
+        let input_controls = mix_core::input::game_input_controls()
+            .map_or(0, |control| std::ptr::from_ref(control) as usize as u64);
+        let mut args = LayerArgs {
+            hwnd: hwnd.0 as usize as u64,
+            input_controls,
+            ok: 0,
+            width: 0,
+            height: 0,
+            err: [0; 128],
+        };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Layer, &mut args) };
         if args.ok == 0 {

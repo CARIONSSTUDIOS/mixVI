@@ -344,6 +344,12 @@ impl Flipper {
         self.layer
     }
 
+    /// Discard a press interrupted by disabling keyboard input.
+    pub(super) fn clear_pressed(&mut self) {
+        self.enter = false;
+        self.resync = false;
+    }
+
     /// The keys of one poll: `Some(layer)` when the layer changed.
     pub(super) fn step(&mut self, held: &[u8]) -> Option<Layer> {
         let enter = held.iter().any(|key| self.enter_keys.contains(key));
@@ -351,14 +357,15 @@ impl Flipper {
         let changed = (self.enter && !enter) || (resync && !self.resync);
         self.enter = enter;
         self.resync = resync;
-        if !changed {
-            return None;
-        }
+        changed.then(|| self.toggle())
+    }
+
+    pub(super) fn toggle(&mut self) -> Layer {
         self.layer = match self.layer {
             Layer::OnFoot => Layer::Driving,
             Layer::Driving => Layer::OnFoot,
         };
-        Some(self.layer)
+        self.layer
     }
 }
 
@@ -540,6 +547,25 @@ mod tests {
         assert_eq!(fold(&pc, Layer::Driving, b"R").buttons, B);
         assert_eq!(fold(&pc, Layer::Driving, b"C").buttons, RIGHT_STICK);
         assert_eq!(fold(&pc, Layer::Driving, &[0x1B]).buttons, MENU);
+    }
+
+    #[test]
+    fn selecting_driving_swaps_both_pedals_and_switching_back_restores_walking() {
+        let layout = pc();
+        let mut layer = Flipper::new(&Input::default());
+        for expected in [Layer::OnFoot, Layer::Driving, Layer::OnFoot] {
+            let w = layout.fold(layer.layer(), &[b'W']);
+            let s = layout.fold(layer.layer(), &[b'S']);
+            assert_eq!(layer.layer(), expected);
+            if expected == Layer::Driving {
+                assert_eq!(w, PadState { right_trigger: 1.0, ..PadState::default() });
+                assert_eq!(s, PadState { left_trigger: 1.0, ..PadState::default() });
+            } else {
+                assert_eq!(w, PadState { left_y: 1.0, ..PadState::default() });
+                assert_eq!(s, PadState { left_y: -1.0, ..PadState::default() });
+            }
+            layer.toggle();
+        }
     }
 
     /// `[input] enter_or_leave = 'F'`: the release flip the earlier build had,

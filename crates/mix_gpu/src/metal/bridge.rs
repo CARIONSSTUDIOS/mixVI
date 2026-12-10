@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 27;
+pub(crate) const ABI: u64 = 30;
 
 /// Pool flag bits packed in [`TextureArgs::exclusive`].
 pub(crate) const TEX_FLAG_EXCLUSIVE: u64 = 1;
@@ -230,6 +230,8 @@ pub(crate) struct PassStatsArgs {
 #[repr(C)]
 pub(crate) struct LayerArgs {
     pub(crate) hwnd: u64,
+    /// The address of the process-wide game input controls, or zero.
+    pub(crate) input_controls: u64,
     pub(crate) ok: u64,
     pub(crate) width: u64,
     pub(crate) height: u64,

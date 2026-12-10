@@ -296,6 +296,33 @@ struct KeyState {
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
+/// Keep gameplay keys quiet while disabled and until held keys are released.
+#[derive(Default)]
+struct KeyboardGate {
+    muted: bool,
+    held_on_resume: Vec<u8>,
+    #[cfg(windows)]
+    toggle_key_down: bool,
+}
+
+impl KeyboardGate {
+    fn filter(&mut self, toggle: bool, keys: &mut Vec<KeyState>) {
+        if toggle {
+            self.muted = !self.muted;
+            if !self.muted {
+                self.held_on_resume = held_keys(keys);
+            }
+        }
+        if self.muted {
+            keys.clear();
+        } else if !self.held_on_resume.is_empty() {
+            self.held_on_resume
+                .retain(|blocked| keys.iter().any(|key| key.virtual_key == *blocked));
+            keys.retain(|key| !self.held_on_resume.contains(&key.virtual_key));
+        }
+    }
+}
+
 /// Host input, or a fake in tests.
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
@@ -585,12 +612,17 @@ struct State {
     record: Option<gameinput_record::Recorder>,
     /// macOS port: the `[input]` layout the keys fold through.
     keys: keys::Layout,
+    keyboard_gate: KeyboardGate,
+    #[cfg(windows)]
+    driving_key_down: bool,
     /// macOS port: the layer, and the keys that change it.
     flip: keys::Flipper,
     /// macOS port: the mouse's motion the title has not read yet.
     look: mouse::Look,
     /// macOS port: whether the pointer is captured, and what frees it.
     pointer: mouse::Pointer,
+    #[cfg(windows)]
+    capture_frames: mouse::CaptureFrames,
     /// The click that recaptured the pointer, swallowed until it comes up.
     swallow: bool,
     /// macOS port: the device the prompts belong to.
@@ -647,8 +679,13 @@ impl Hub {
                     record: None,
                     flip: keys::Flipper::new(&input),
                     keys: layout,
+                    keyboard_gate: KeyboardGate::default(),
+                    #[cfg(windows)]
+                    driving_key_down: false,
                     look: mouse::Look::new(input.mouse_sensitivity, input.mouse_deadzone),
                     pointer: mouse::Pointer::default(),
+                    #[cfg(windows)]
+                    capture_frames: mouse::CaptureFrames::default(),
                     swallow: false,
                     active: Active::default(),
                 }
@@ -765,12 +802,68 @@ impl Hub {
 }
 
 impl State {
+    #[cfg(windows)]
+    fn control_shortcuts(
+        &mut self,
+        focused: bool,
+        scripted_run: bool,
+        keys: &mut Vec<KeyState>,
+    ) -> (bool, bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        const F8: u8 = 0x77;
+        const F9: u8 = 0x78;
+        const F10: u8 = 0x79;
+        let Some(control) = mix_core::input::game_input_controls() else {
+            return (false, false);
+        };
+        let mouse_available = !scripted_run && self.keys.pc();
+        let keyboard_available = control.keyboard.state.load(Relaxed) != 0;
+        let driving_available = mouse_available && keyboard_available;
+        let mut f8_down = false;
+        let mut f9_down = false;
+        let mut f10_down = false;
+        keys.retain(|key| {
+            match key.virtual_key {
+                F8 if mouse_available => f8_down = true,
+                F9 if keyboard_available => f9_down = true,
+                F10 if driving_available => f10_down = true,
+                _ => return true,
+            }
+            false
+        });
+        let mouse_hotkey = self.pointer.toggle_key_pressed(focused && f8_down);
+        if mouse_available && focused {
+            let menu = control.mouse.toggle.swap(0, Relaxed) != 0;
+            if menu || mouse_hotkey {
+                self.pointer.toggle_capture();
+                eprintln!("mouse capture: {}", if self.pointer.capture_enabled() { "on" } else { "off" });
+            }
+        }
+        let state = if mouse_available { 1 + u32::from(self.pointer.capture_enabled()) } else { 0 };
+        control.mouse.state.store(state, Relaxed);
+
+        let f9_down = focused && f9_down;
+        let keyboard_hotkey = f9_down && !self.keyboard_gate.toggle_key_down;
+        self.keyboard_gate.toggle_key_down = f9_down;
+        let keyboard_menu = keyboard_available && focused && control.keyboard.toggle.swap(0, Relaxed) != 0;
+        let f10_down = focused && f10_down;
+        let driving_hotkey = f10_down && !self.driving_key_down;
+        self.driving_key_down = f10_down;
+        let driving_menu = driving_available && focused && control.driving.toggle.swap(0, Relaxed) != 0;
+        let driving_toggle = driving_hotkey || driving_menu;
+        let driving = (self.flip.layer() == Layer::Driving) ^ driving_toggle;
+        let state = if driving_available { 1 + u32::from(driving) } else { 0 };
+        control.driving.state.store(state, Relaxed);
+        (keyboard_hotkey || keyboard_menu, driving_toggle)
+    }
+
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
         one_pad: bool,
         pads: [Option<PadState>; PADS],
-        keys: Vec<KeyState>,
+        mut keys: Vec<KeyState>,
         mouse: Option<Motion>,
         scripted: &[KeyState],
     ) -> Vec<Event> {
@@ -814,29 +907,55 @@ impl State {
         // window's focus frees it; a click in gameplay takes it back.
         let focused = mouse.is_some();
         let Motion { dx, dy, mut buttons } = mouse.unwrap_or_default();
+        let scripted_run = script.is_some();
+        #[cfg(windows)]
+        let (keyboard_toggle, driving_toggle) = self.control_shortcuts(focused, scripted_run, &mut keys);
+        #[cfg(not(windows))]
+        let (keyboard_toggle, driving_toggle) = (false, false);
+        self.keyboard_gate.filter(keyboard_toggle, &mut keys);
+        if keyboard_toggle {
+            let muted = self.keyboard_gate.muted;
+            #[cfg(windows)]
+            if let Some(control) = mix_core::input::game_input_controls() {
+                control.keyboard.state.store(
+                    if muted { 1 } else { 2 },
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            eprintln!("game keyboard input: {}", if muted { "off" } else { "on" });
+            if muted {
+                self.flip.clear_pressed();
+                let _ = self.mac.latch(FALLBACK, None, now);
+            }
+        }
+        let scripted = if self.keyboard_gate.muted { &[] } else { scripted };
         let release_key = keys.iter().any(|key| key.virtual_key == 0x1B || key.virtual_key == 0x50)
             || pads.iter().flatten().any(|pad| pad.buttons & MENU != 0);
         let click = buttons.iter().any(|b| b.virtual_key == keys::LEFT_BUTTON);
         let (frames, draws) = mix_gpu::queue::last_presented();
-        let in_menu = frames > 0 && draws < 150;
-        // macOS port: while a route runs (`MIX_INPUT_SCRIPT`) the pointer
-        // is freed and never taken — asked off the focus, `Pointer::step` lets
-        // it go and waits for a click to take it back — so the window does not
-        // clip it (`keep_clipped` asks `may_clip(focused, captured)`) and the
-        // Mac stays usable through a scripted run.
-        let scripted_run = script.is_some();
+        let keep_free = frames > 0 && draws < 150;
+        #[cfg(windows)]
+        let keep_free = if mix_core::input::game_input_controls().is_some() {
+            !self.capture_frames.ready(frames, draws, now)
+        } else {
+            keep_free
+        };
+        // The pointer stays free for the duration of a scripted route.
         // The console layout has no mouse: the pointer stays the window's.
         let step = if scripted_run {
             self.pointer.step(false, false, false, false)
         } else if self.keys.pc() {
-            self.pointer.step(focused, release_key, click, in_menu)
+            self.pointer.step(focused, release_key, click, keep_free)
         } else {
             mouse::Step::Nothing
         };
         match step {
             mouse::Step::Take => mouse::take(),
             mouse::Step::LetGo => mouse::let_go(),
-            mouse::Step::Nothing => {}
+            mouse::Step::Nothing => {
+                #[cfg(windows)]
+                mouse::keep_clipped(focused);
+            }
         }
         // The click that took the pointer back does not fire, for as long as
         // it is held (a click lasts 50-150 ms, many polls), and while the
@@ -886,12 +1005,15 @@ impl State {
                 _ => PromptDevice::Keys,
             });
         }
-        // macOS port: the resync key on its press, and `[input] enter_or_leave`
-        // on its release when one is named.
-        if self.keys.pc()
-            && let Some(layer) = self.flip.step(&held)
-        {
-            show_layer(layer);
+        // An explicit Driving Controls action and a resync in the same poll
+        // still switch the layout only once.
+        if self.keys.pc() {
+            let layer = self.flip.step(&held).or_else(|| driving_toggle.then(|| self.flip.toggle()));
+            if let Some(layer) = layer {
+                // A latched driving trigger must not survive into walking.
+                let _ = self.mac.latch(FALLBACK, None, now);
+                show_layer(layer);
+            }
         }
         let keyboard = stand_in(
             &self.keys,
@@ -1760,11 +1882,6 @@ mod host {
                 super::mouse::motion()
             };
             let focused = focused();
-            // The window in front can change (the first capture can come
-            // before the title's window exists); the pointer stays in it. A
-            // poll that loses the focus does not clip: the capture is still
-            // set and the window in front is another app's.
-            super::mouse::keep_clipped(focused);
             // The five buttons are polled, not messaged, and filtered like the
             // keys: Wine can leave one down that was let go in another app.
             let mut held: Vec<u8> = if focused {
@@ -2074,6 +2191,30 @@ mod tests {
             dy: 0.0,
             buttons: buttons.iter().copied().map(key).collect(),
         }
+    }
+
+    #[test]
+    fn keyboard_gate_blocks_keys_and_waits_for_held_keys_to_be_released() {
+        let mut gate = KeyboardGate::default();
+        let forward = key(b'W');
+        let left = key(b'A');
+        let mut keys = vec![forward];
+        gate.filter(true, &mut keys);
+        assert!(keys.is_empty());
+        keys.push(forward);
+        gate.filter(false, &mut keys);
+        assert!(keys.is_empty());
+
+        keys.push(forward);
+        gate.filter(true, &mut keys);
+        assert!(keys.is_empty());
+        keys = vec![forward, left];
+        gate.filter(false, &mut keys);
+        assert_eq!(keys, vec![left]);
+        gate.filter(false, &mut keys);
+        keys.push(forward);
+        gate.filter(false, &mut keys);
+        assert_eq!(keys, vec![left, forward]);
     }
 
     fn key(virtual_key: u8) -> KeyState {

@@ -102,7 +102,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 27
+#define ABI 30
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -2101,8 +2101,22 @@ static int fg_present_tuned(void)
     return e && strcmp(e, "1") == 0;
 }
 
-@interface MixVIMenuTarget : NSObject
+// The process-lifetime switches in mix_core::input::GameInputControls.
+struct input_toggle { _Atomic(uint32_t) state, toggle; };
+struct game_input_controls { struct input_toggle mouse, keyboard, driving; };
+
+static BOOL request_input_toggle(struct input_toggle *control)
+{
+    if (!control || atomic_load_explicit(&control->state, memory_order_relaxed) == 0) return NO;
+    atomic_fetch_xor_explicit(&control->toggle, 1, memory_order_relaxed);
+    return YES;
+}
+
+@interface MixVIMenuTarget : NSObject <NSMenuItemValidation>
 @property (nonatomic, weak) NSWindow *gameWindow;
+@property (nonatomic, assign) struct game_input_controls *inputControls;
+@property (nonatomic) BOOL graphicsHotkeys;
+- (NSEvent *)filterGameKeyDown:(NSEvent *)event;
 @end
 
 @implementation MixVIMenuTarget
@@ -2121,6 +2135,76 @@ static int fg_present_tuned(void)
     atomic_store(&framegen_state, next);
     sender.state = next ? NSControlStateValueOn : NSControlStateValueOff;
 }
+- (void)toggleMouseCapture:(NSMenuItem *)sender {
+    NSEvent *event = NSApp.currentEvent;
+    if (self.inputControls && (event.type != NSEventTypeKeyDown || !event.isARepeat))
+        request_input_toggle(&self.inputControls->mouse);
+}
+- (void)toggleGameKeyboard:(NSMenuItem *)sender {
+    NSEvent *event = NSApp.currentEvent;
+    if (self.inputControls && (event.type != NSEventTypeKeyDown || !event.isARepeat))
+        request_input_toggle(&self.inputControls->keyboard);
+}
+- (void)toggleDrivingControls:(NSMenuItem *)sender {
+    NSEvent *event = NSApp.currentEvent;
+    if (self.inputControls && (event.type != NSEventTypeKeyDown || !event.isARepeat))
+        request_input_toggle(&self.inputControls->driving);
+}
+- (struct input_toggle *)inputToggleForAction:(SEL)action {
+    struct game_input_controls *controls = self.inputControls;
+    if (!controls) return NULL;
+    if (action == @selector(toggleMouseCapture:)) return &controls->mouse;
+    if (action == @selector(toggleGameKeyboard:)) return &controls->keyboard;
+    if (action == @selector(toggleDrivingControls:)) return &controls->driving;
+    return NULL;
+}
+- (NSEvent *)handleControlKey:(NSEvent *)event {
+    NSEventModifierFlags modifiers = NSEventModifierFlagCommand | NSEventModifierFlagShift
+        | NSEventModifierFlagControl | NSEventModifierFlagOption;
+    NSString *characters = event.charactersIgnoringModifiers;
+    if ((event.modifierFlags & modifiers) || characters.length != 1) return event;
+    SEL action = NULL;
+    switch ([characters characterAtIndex:0]) {
+        case NSF6FunctionKey:
+            if (!self.graphicsHotkeys) return event;
+            if (!event.isARepeat) [self toggleFpsOverlay:nil];
+            return nil;
+        case NSF7FunctionKey:
+            if (!self.graphicsHotkeys) return event;
+            if (!event.isARepeat) [self toggleFrameGen:nil];
+            return nil;
+        case NSF8FunctionKey: action = @selector(toggleMouseCapture:); break;
+        case NSF9FunctionKey: action = @selector(toggleGameKeyboard:); break;
+        case NSF10FunctionKey: action = @selector(toggleDrivingControls:); break;
+        default: return event;
+    }
+    struct input_toggle *control = [self inputToggleForAction:action];
+    if (!control || atomic_load_explicit(&control->state, memory_order_relaxed) == 0) return event;
+    if (!event.isARepeat) request_input_toggle(control);
+    return nil;
+}
+- (NSEvent *)filterGameKeyDown:(NSEvent *)event {
+    event = [self handleControlKey:event];
+    // Leave Mac command shortcuts in AppKit. GameInput separately suppresses
+    // the Windows key snapshot, even if Wine receives a keyboard event.
+    if (!event || !self.inputControls || (event.modifierFlags & NSEventModifierFlagCommand))
+        return event;
+    uint32_t state = atomic_load_explicit(&self.inputControls->keyboard.state, memory_order_relaxed);
+    return state == 1 ? nil : event;
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    struct input_toggle *control = [self inputToggleForAction:item.action];
+    if (item.action == @selector(toggleFpsOverlay:)) {
+        item.state = fps_overlay_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
+    } else if (item.action == @selector(toggleFrameGen:)) {
+        item.state = framegen_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
+    } else if (control) {
+        uint32_t state = atomic_load_explicit(&control->state, memory_order_relaxed);
+        item.state = state == 2 ? NSControlStateValueOn : NSControlStateValueOff;
+        return state != 0;
+    }
+    return YES;
+}
 - (void)openLogs:(id)sender {
     const char *dir = getenv("MIXVI_LOG_DIR");
     if (dir && dir[0]) {
@@ -2133,8 +2217,9 @@ static int fg_present_tuned(void)
 @end
 
 static MixVIMenuTarget *menu_target = nil;
+static id control_key_monitor = nil;
 
-static void configure_macos_app(NSWindow *window)
+static void configure_macos_app(NSWindow *window, struct game_input_controls *input_controls)
 {
     [[NSProcessInfo processInfo] setProcessName:@"mixVI"];
     typedef CFTypeRef (*ls_get_asn_fn)(void);
@@ -2181,6 +2266,16 @@ static void configure_macos_app(NSWindow *window)
     }
     menu_target = [[MixVIMenuTarget alloc] init];
     menu_target.gameWindow = window;
+    menu_target.inputControls = input_controls;
+    const char *hotkeys = getenv("MIX_CONTROL_HOTKEYS");
+    menu_target.graphicsHotkeys = hotkeys && strcmp(hotkeys, "1") == 0;
+    if ((menu_target.graphicsHotkeys || input_controls) && !control_key_monitor) {
+        // Handle these before Wine sends keyboard events on to the title.
+        control_key_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+            handler:^NSEvent *(NSEvent *event) {
+                return [menu_target filterGameKeyDown:event];
+            }];
+    }
 
     NSMenu *mainMenu = [[NSMenu alloc] init];
 
@@ -2202,16 +2297,40 @@ static void configure_macos_app(NSWindow *window)
     NSMenuItem *controlsItem = [[NSMenuItem alloc] init];
     [mainMenu addItem:controlsItem];
     NSMenu *controlsMenu = [[NSMenu alloc] initWithTitle:@"Controls"];
-    NSMenuItem *fpsItem = [controlsMenu addItemWithTitle:@"FPS Overlay" action:@selector(toggleFpsOverlay:) keyEquivalent:@""];
+    NSString *fpsKey = menu_target.graphicsHotkeys ? [NSString stringWithFormat:@"%C", (unichar)NSF6FunctionKey] : @"";
+    NSMenuItem *fpsItem = [controlsMenu addItemWithTitle:@"FPS Overlay" action:@selector(toggleFpsOverlay:) keyEquivalent:fpsKey];
+    fpsItem.keyEquivalentModifierMask = 0;
     fpsItem.target = menu_target;
-    fpsItem.state = fps_overlay_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
-    NSMenuItem *fgItem = [controlsMenu addItemWithTitle:@"Frame Generation (2x)" action:@selector(toggleFrameGen:) keyEquivalent:@""];
+    NSString *frameGenKey = menu_target.graphicsHotkeys ? [NSString stringWithFormat:@"%C", (unichar)NSF7FunctionKey] : @"";
+    NSMenuItem *fgItem = [controlsMenu addItemWithTitle:@"Frame Generation (2x)" action:@selector(toggleFrameGen:) keyEquivalent:frameGenKey];
+    fgItem.keyEquivalentModifierMask = 0;
     fgItem.target = menu_target;
-    fgItem.state = framegen_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
     [controlsMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *fsItem = [controlsMenu addItemWithTitle:@"Toggle Fullscreen" action:@selector(toggleFullscreen:) keyEquivalent:@"f"];
     fsItem.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
     fsItem.target = menu_target;
+    if (input_controls) {
+        NSString *mouseKey = [NSString stringWithFormat:@"%C", (unichar)NSF8FunctionKey];
+        NSMenuItem *mouseItem = [controlsMenu addItemWithTitle:@"Mouse Capture"
+                                                       action:@selector(toggleMouseCapture:)
+                                                keyEquivalent:mouseKey];
+        mouseItem.keyEquivalentModifierMask = 0;
+        mouseItem.target = menu_target;
+    }
+    if (menu_target.graphicsHotkeys && input_controls) {
+        NSString *keyboardKey = [NSString stringWithFormat:@"%C", (unichar)NSF9FunctionKey];
+        NSMenuItem *keyboardItem = [controlsMenu addItemWithTitle:@"Game Keyboard Input"
+                                                           action:@selector(toggleGameKeyboard:)
+                                                    keyEquivalent:keyboardKey];
+        keyboardItem.keyEquivalentModifierMask = 0;
+        keyboardItem.target = menu_target;
+        NSString *drivingKey = [NSString stringWithFormat:@"%C", (unichar)NSF10FunctionKey];
+        NSMenuItem *drivingItem = [controlsMenu addItemWithTitle:@"Driving Controls"
+                                                          action:@selector(toggleDrivingControls:)
+                                                   keyEquivalent:drivingKey];
+        drivingItem.keyEquivalentModifierMask = 0;
+        drivingItem.target = menu_target;
+    }
     controlsItem.submenu = controlsMenu;
 
     NSMenuItem *windowItem = [[NSMenuItem alloc] init];
@@ -2226,7 +2345,7 @@ static void configure_macos_app(NSWindow *window)
 }
 
 // 2: a Metal layer on window `hwnd`'s client area, through winemac.
-struct layer_args { u64 hwnd, ok, width, height; char err[128]; };
+struct layer_args { u64 hwnd, input_controls, ok, width, height; char err[128]; };
 static NTSTATUS make_layer(void *p)
 {
     struct layer_args *a = p;
@@ -2292,7 +2411,7 @@ static NTSTATUS make_layer(void *p)
                         }];
                     }
                     if (!headless()) {
-                        configure_macos_app(window);
+                        configure_macos_app(window, (struct game_input_controls *)(uintptr_t)a->input_controls);
                         restore_window_frame(window);
                         [[NSDistributedNotificationCenter defaultCenter]
                             postNotificationName:@"org.mixvi.game.windowReady"

@@ -16,6 +16,10 @@
 //! No host calls here: the tables and the labels are plain data, tested on the
 //! host beside them.
 
+#[cfg(windows)]
+use std::sync::OnceLock;
+#[cfg(windows)]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::config::Layout;
@@ -302,6 +306,50 @@ fn label_in(layout: Layout, device: Device, layer: Layer, input: PadInput) -> Op
         .into_iter()
         .find(|&(seen, _)| seen == input)
         .map(|(_, cap)| cap)
+}
+
+/// One switch shared by GameInput and the native Metal window's Controls menu.
+#[cfg(windows)]
+#[repr(C)]
+pub struct InputToggle {
+    /// GameInput publishes 0 for unavailable, 1 for off, or 2 for on.
+    pub state: AtomicU32,
+    /// The menu flips this bit. GameInput clears it when it handles the toggle.
+    pub toggle: AtomicU32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+pub struct GameInputControls {
+    pub mouse: InputToggle,
+    pub keyboard: InputToggle,
+    pub driving: InputToggle,
+}
+
+/// The bridge borrows these switches for the life of the game window.
+#[cfg(windows)]
+pub fn game_input_controls() -> Option<&'static GameInputControls> {
+    static CONTROLS: OnceLock<Option<GameInputControls>> = OnceLock::new();
+    CONTROLS
+        .get_or_init(|| {
+            let enabled = |name| std::env::var(name).is_ok_and(|value| value == "1");
+            let all = enabled("MIX_CONTROL_HOTKEYS");
+            (all || enabled("MIX_MOUSE_CAPTURE_TOGGLE")).then(|| GameInputControls {
+                mouse: InputToggle {
+                    state: AtomicU32::new(0),
+                    toggle: AtomicU32::new(0),
+                },
+                keyboard: InputToggle {
+                    state: AtomicU32::new(if all { 2 } else { 0 }),
+                    toggle: AtomicU32::new(0),
+                },
+                driving: InputToggle {
+                    state: AtomicU32::new(0),
+                    toggle: AtomicU32::new(0),
+                },
+            })
+        })
+        .as_ref()
 }
 
 /// The layout in force, written by `gameinput` from `[input] layout`.

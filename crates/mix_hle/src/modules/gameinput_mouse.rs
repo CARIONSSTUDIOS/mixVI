@@ -220,6 +220,28 @@ pub(super) enum Step {
     LetGo,
 }
 
+/// Stops clipping through startup, 2D screens and loading stalls.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(super) struct CaptureFrames {
+    frame: u64,
+    last_present_us: u64,
+}
+
+#[cfg(any(windows, test))]
+impl CaptureFrames {
+    const STALL_US: u64 = 2_000_000;
+
+    /// Called from the input poll, even when the title is blocked in a load.
+    pub(super) fn ready(&mut self, frame: u64, draws: u64, now: u64) -> bool {
+        if frame != self.frame {
+            self.frame = frame;
+            self.last_present_us = now;
+        }
+        frame != 0 && draws >= 150 && now.saturating_sub(self.last_present_us) < Self::STALL_US
+    }
+}
+
 /// Whether the pointer is captured, and what frees it or takes it back. Off
 /// the focus, or after Esc, the pointer is free and a click takes it back,
 /// which is swallowed so it cannot fire.
@@ -231,6 +253,10 @@ pub(super) struct Pointer {
     waiting: bool,
     /// The last poll saw the window's focus.
     focused: bool,
+    /// The Controls toggle turned off capture, including click-to-capture.
+    capture_disabled: bool,
+    #[cfg(any(windows, test))]
+    toggle_key_down: bool,
 }
 
 impl Pointer {
@@ -239,9 +265,27 @@ impl Pointer {
         self.captured
     }
 
+    /// Turning capture back on lets the next gameplay poll take the pointer.
+    pub(super) fn toggle_capture(&mut self) {
+        self.capture_disabled = !self.capture_disabled;
+        self.waiting = self.capture_disabled;
+    }
+
+    /// F8 can reach GameInput even when Wine owns keyboard dispatch.
+    #[cfg(any(windows, test))]
+    pub(super) fn toggle_key_pressed(&mut self, down: bool) -> bool {
+        let pressed = down && !self.toggle_key_down;
+        self.toggle_key_down = down;
+        pressed
+    }
+
+    pub(super) fn capture_enabled(&self) -> bool {
+        !self.capture_disabled
+    }
+
     /// One poll: the window's focus, a release key (Esc/P/Menu), a click in
-    /// the window, and whether a 2D menu screen is active.
-    pub(super) fn step(&mut self, focused: bool, esc: bool, click: bool, in_menu: bool) -> Step {
+    /// the window, and whether loading or a 2D screen needs the pointer free.
+    pub(super) fn step(&mut self, focused: bool, esc: bool, click: bool, keep_free: bool) -> Step {
         if !focused {
             let step = self.let_go();
             // A window that had the focus and lost it waits for a click; one
@@ -251,8 +295,11 @@ impl Pointer {
             return step;
         }
         self.focused = true;
-        if in_menu || esc {
+        if keep_free || esc {
             self.waiting = true;
+            return self.let_go();
+        }
+        if !self.capture_enabled() {
             return self.let_go();
         }
         if !self.captured && self.waiting && click {
@@ -402,6 +449,64 @@ mod tests {
         assert_eq!(pointer.step(true, false, false, false), Step::Nothing);
         assert_eq!(pointer.step(true, false, true, false), Step::Take);
         assert!(pointer.captured());
+    }
+
+    #[test]
+    fn disabling_capture_releases_the_pointer_and_disables_click_to_capture() {
+        let mut pointer = Pointer::default();
+        assert_eq!(pointer.step(true, false, false, false), Step::Take);
+        pointer.toggle_capture();
+        assert_eq!(pointer.step(true, false, false, false), Step::LetGo);
+        assert_eq!(pointer.step(true, false, true, false), Step::Nothing);
+        assert_eq!(pointer.step(false, false, false, false), Step::Nothing);
+        assert_eq!(pointer.step(true, false, true, false), Step::Nothing);
+        pointer.toggle_capture();
+        assert_eq!(pointer.step(true, false, false, false), Step::Take);
+    }
+
+    #[test]
+    fn loading_keeps_the_mouse_free_until_gameplay_resumes_and_the_user_clicks() {
+        let mut frames = CaptureFrames::default();
+        let mut pointer = Pointer::default();
+        let mut poll = |frame, draws, now, click| {
+            pointer.step(true, false, click, !frames.ready(frame, draws, now))
+        };
+        assert_eq!(poll(0, 0, 0, true), Step::Nothing);
+        assert_eq!(poll(1, 10, 100, true), Step::Nothing);
+        assert_eq!(poll(2, 200, 200, false), Step::Nothing);
+        assert_eq!(poll(3, 200, 300, true), Step::Take);
+        assert_eq!(poll(3, 200, 300 + CaptureFrames::STALL_US, false), Step::LetGo);
+        assert_eq!(poll(3, 200, 301 + CaptureFrames::STALL_US, true), Step::Nothing);
+        assert_eq!(poll(4, 200, 400 + CaptureFrames::STALL_US, false), Step::Nothing);
+        assert_eq!(poll(5, 200, 500 + CaptureFrames::STALL_US, true), Step::Take);
+    }
+
+    #[test]
+    fn disabling_mouse_capture_during_loading_stays_in_effect_when_gameplay_resumes() {
+        let mut frames = CaptureFrames::default();
+        let mut pointer = Pointer::default();
+        assert_eq!(pointer.step(true, false, false, !frames.ready(0, 0, 0)), Step::Nothing);
+        pointer.toggle_capture();
+        assert_eq!(pointer.step(true, false, true, !frames.ready(1, 200, 100)), Step::Nothing);
+        assert!(!pointer.captured());
+    }
+
+    #[test]
+    fn the_capture_hotkey_toggles_once_per_press() {
+        let mut pointer = Pointer::default();
+        assert!(pointer.toggle_key_pressed(true));
+        assert!(!pointer.toggle_key_pressed(true));
+        assert!(!pointer.toggle_key_pressed(false));
+        assert!(pointer.toggle_key_pressed(true));
+    }
+
+    #[test]
+    fn enabling_capture_does_not_capture_in_a_menu() {
+        let mut pointer = Pointer::default();
+        pointer.toggle_capture();
+        pointer.toggle_capture();
+        assert_eq!(pointer.step(true, false, true, true), Step::Nothing);
+        assert_eq!(pointer.step(true, false, true, false), Step::Take);
     }
 
     /// Losing the window's focus frees it; coming back alone does not take it
@@ -696,7 +801,9 @@ mod host {
         // SAFETY: plain calls; a null clip frees the pointer, and the window's
         // class cursor (the arrow) is set again since hiding it set no state.
         unsafe {
-            ClipCursor(std::ptr::null());
+            if ClipCursor(std::ptr::null()) == 0 {
+                tracing::warn!("mouse: Wine did not release the cursor clip");
+            }
             SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW));
         }
     }

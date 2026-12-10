@@ -260,6 +260,25 @@ The visible `56cae13d` replay reproduced the bank overexposure and stayed at the
 
 A later visible replay disabled title sharpening in a copied profile. In the bank entrance capture, the left wall sample rose from 11 to 149 on the 8-bit luma scale, and the central ceiling tube's sampled edge widened from 2.5 to 3.2 pixels. Lighting and animation differed between the replays. A flat ceiling patch measured 1.57 and 1.59 of 255 high-frequency luma RMS. The bank probe measured that patch at 0.00020 RMS after temporal AA and 0.00284 after the color composite, in their respective stored luma scales.
 
+#### Live view-heap residency comparison
+
+Two 890-second visible replays of `5f4ffc89` used the same input route, profile seed, prepared cache and 1080p spatial MetalFX. Only the trial set `MIX_METAL_KEEP_NAMED_RESIDENT=1`. The frame statistics use complete reports between the +605 and +750 game-second captures. Memory peaks cover the whole run.
+
+| Measurement | Default | Keep named backings |
+| --- | ---: | ---: |
+| Median rendered FPS | 10.40 | 10.34 |
+| Median p95 present interval | 138.9 ms | 211.8 ms |
+| Longest present gap | 546.6 ms | 1,656.3 ms |
+| Median GPU busy time per frame | 100.2 ms | 90.2 ms |
+| Median CPU encode time per frame | 17.0 ms | 49.1 ms |
+| Peak Metal allocation | 8,459 MiB | 8,641 MiB |
+| Peak evicted Metal memory | 797 MiB | 392 MiB |
+| Peak sampled process RSS | 4,331 MiB | 4,770 MiB |
+| System swap, start to peak | 2,250 to 4,155 MiB | 2,357 to 4,461 MiB |
+| Metal command errors | 0 | 0 |
+
+Both prison captures at +210 game seconds show the full ponytail and shoulders. At the bank entrance in the +605 capture, some counter surfaces are dark in the trial and lit in the control. At +685 the counter is visible in both captures, and the hood and counter highlights still overexpose. The guard engaged at the flashback and recorded 220,859 cumulative candidate protections, including repeated protections of the same backing. The trial also overlapped background compilation shortly before the bank. One run per setting leaves normal variability unmeasured. Keep the guard opt-in.
+
 #### Prison character check after shader preparation
 
 Use `tools/macos/play-main-mac.sh` with the standard prepared cache, the recorded route and a copy of the starting profile. Keep the title's sharpening enabled and the native MetalFX output at 1080p. Compare the character's hair, neck and shoulder in the prison cell around +210 seconds after input initialization. For pipeline readiness, compare the log's `title pipelines to start early` and `still compiling after wait budget` lines over the same section of both runs.

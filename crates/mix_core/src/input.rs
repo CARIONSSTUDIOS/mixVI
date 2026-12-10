@@ -146,7 +146,7 @@ pub enum Device {
 }
 
 /// On foot: the base table (`docs/plans/keyboard-mouse.md`, "The layout").
-pub const ON_FOOT: [(&str, PadInput); 24] = [
+pub const ON_FOOT: [(&str, PadInput); 29] = [
     ("W", stick(Axis::LeftY, 1)),
     ("S", stick(Axis::LeftY, -1)),
     ("A", stick(Axis::LeftX, -1)),
@@ -171,10 +171,15 @@ pub const ON_FOOT: [(&str, PadInput); 24] = [
     ("P", button(MENU)),
     ("Enter", button(A)),
     ("Backspace", button(B)),
+    ("M", button(VIEW)),
+    ("Z", button(DOWN)),
+    ("Alt", button(DOWN)),
+    ("G", button(LEFT)),
+    ("T", button(UP)),
 ];
 
 /// Driving: the rows that clash, by name; every other row stays as on foot.
-pub const DRIVING: [(&str, PadInput); 12] = [
+pub const DRIVING: [(&str, PadInput); 14] = [
     ("W", trigger(false)),
     ("S", trigger(true)),
     ("A", stick(Axis::LeftX, -1)),
@@ -187,6 +192,8 @@ pub const DRIVING: [(&str, PadInput); 12] = [
     ("E", button(LEFT_STICK)),
     ("Q", button(LEFT)),
     ("H", button(RIGHT)),
+    ("X", button(A)),
+    ("Tab", button(X)),
 ];
 
 /// Every row of `layer`, in the order the fold reads them: on foot the base
@@ -573,14 +580,14 @@ mod tests {
         let driving = rows(Layer::Driving);
         let on_foot = rows(Layer::OnFoot);
 
-        // Same rows in the same order, plus `H`, which only driving has.
-        assert_eq!(driving.len(), on_foot.len() + 1);
+        // Same rows in the same order, plus the driving-only keys (`H`, `X`).
+        assert_eq!(driving.len(), on_foot.len() + 2);
         let names: Vec<&str> = driving.iter().map(|&(name, _)| name).collect();
         assert_eq!(
             names[..on_foot.len()],
             *on_foot.iter().map(|&(n, _)| n).collect::<Vec<_>>()
         );
-        assert_eq!(names.last(), Some(&"H"));
+        assert_eq!(&names[on_foot.len()..], &["H", "X"]);
         // Every key is named once.
         let mut sorted = names.clone();
         sorted.sort_unstable();
@@ -655,5 +662,35 @@ mod tests {
             Some(stick(super::Axis::LeftY, 1))
         );
         assert_eq!(PadInput::from_name("W"), None);
+    }
+
+    #[test]
+    fn gta_v_pc_default_keybinds_are_present_and_preserve_primary_caps() {
+        let on_foot = rows(Layer::OnFoot);
+        for &(name, input) in &[
+            ("M", button(VIEW)),
+            ("Z", button(super::DOWN)),
+            ("Alt", button(super::DOWN)),
+            ("G", button(super::LEFT)),
+            ("T", button(UP)),
+        ] {
+            assert!(
+                on_foot.contains(&(name, input)),
+                "missing on-foot binding {name} -> {input:?}"
+            );
+        }
+
+        let driving = rows(Layer::Driving);
+        assert!(driving.contains(&("X", button(A))));
+        assert!(driving.contains(&("Tab", button(X))));
+        // In Driving mode, Space becomes Handbrake (RB) so Tab takes X (weapon switch).
+        assert_eq!(label(Device::Keys, Layer::Driving, button(X)), Some("Tab"));
+        // Primary on-foot prompt caps stay intact.
+        assert_eq!(label(Device::Keys, Layer::OnFoot, button(VIEW)), Some("V"));
+        assert_eq!(label(Device::Keys, Layer::OnFoot, button(UP)), Some("Up"));
+        assert_eq!(
+            label(Device::Keys, Layer::OnFoot, button(super::LEFT)),
+            Some("Left")
+        );
     }
 }

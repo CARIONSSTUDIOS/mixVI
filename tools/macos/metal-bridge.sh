@@ -3264,8 +3264,10 @@ static NTSTATUS present(void *p)
                 // must only prime it: `fg_seq == 0` skips the flow estimate, which would
                 // otherwise interpolate against a frame from before the gap.
                 fg_seq = 0;
+                fprintf(stderr, "mix_metal: framegen latch on (ema %.1f ms)\n", fg_ema_dt * 1e3);
             } else if (fg_generating && fg_ema_dt <= FG_OFF_DT) {
                 fg_generating = 0;
+                fprintf(stderr, "mix_metal: framegen latch off (ema %.1f ms)\n", fg_ema_dt * 1e3);
             }
             want_fg = fg_generating;
             // Whether the title presents its UI as a separate plane decides whether the UI

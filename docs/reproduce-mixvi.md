@@ -55,6 +55,8 @@ tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" \
 
 The first launch of each mixVI build and profile opens a preparation window and uses available shader and native Metal archive entries. The terminal prints the preparation log path and totals. Use the same executable, bridge, converter, profile and Wine prefix to reuse the completed preparation on later launches. The normal launcher uses `target/wineprefix-play` and keeps preparation receipts under `~/Library/Caches/mixVI/Radicle/prewarm` by default.
 
+Playback paths, capture timing, log settings and Git labels share a receipt when the preparation inputs match. On the base M4, the first preparation took 45 seconds for 28,146 queued pipelines. A second launch check with a different profile folder, input recording and capture destination validated the receipt in under a second.
+
 Offline preparation writes into archive shards 32–99 by default. Gameplay reads both sets of shards and writes its new pipelines into 0–31 by default. A full rebuild waits for archive writes when its queue fills. Ordinary preparation uses the non-blocking queue. Set `MIX_METAL_PREBUILD_ARCHIVE=1` to wait for archive writes while reusing existing translations. The `prebuild archive queue` line reports hits, misses, waits, and additions skipped when the queue was saturated.
 
 A warm M4 test with the gameplay write range found 100 readable shards. It resolved all 27,177 queued records in 30.8 seconds, with 15,749 archive hits and 11,428 misses. The write queue skipped 11,045 additions when saturated. The resolved count includes pipelines compiled during preparation. Use the archive counters to measure reuse across launches.

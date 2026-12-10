@@ -106,11 +106,16 @@ config_id=
 [ ! -f "$config_path" ] || config_id=$(shasum -a 256 "$config_path" | cut -d ' ' -f 1)
 # A progress log gets a different path on every app launch. The config is
 # hashed above, even when the app passes its absolute path to Wine.
+# Ignore playback paths and presentation metadata. The prebuild reads the
+# title, shader pack and translation settings before gameplay starts.
 profile=$(
     env | LC_ALL=C sort | sed -n \
         -e '/^MIX_PREWARM_WINDOW=/d; /^MIX_PREWARM_LOG_FILE=/d; /^MIX_PREWARM_BUILD_ROOT=/d' \
         -e '/^MIX_CONFIG=/d; /^MIX_METAL_HUD=/d; /^MIX_METAL_FPS_OVERLAY=/d; /^MIX_GAME_MODE=/d' \
-        -e '/^MIX_APP_NAME=/d; /^MIX_APP_ICON=/d; /^MIX_/p'
+        -e '/^MIX_APP_NAME=/d; /^MIX_APP_ICON=/d; /^MIX_LOG=/d; /^MIX_LOG_WINDOW=/d' \
+        -e '/^MIX_DATA_DIR=/d; /^MIX_INPUT_SCRIPT=/d; /^MIX_INPUT_RECORD=/d' \
+        -e '/^MIX_SHOTS=/d; /^MIX_SHOT_TIMES=/d; /^MIX_SHOT_GAME=/d' \
+        -e '/^MIX_GIT_COMMIT=/d; /^MIX_GIT_BRANCH=/d; /^MIX_/p'
 )
 fingerprint=$(
     printf '%s\n' "$WINEPREFIX" "$wine_id" "$binary_id" "$config_id" "$pack_path" "$pack_version" \

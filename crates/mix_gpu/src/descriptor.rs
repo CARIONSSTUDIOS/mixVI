@@ -2059,6 +2059,11 @@ pub(crate) mod tests {
         let words = |handle: u64| unsafe { (handle as *const [u32; 3]).read_unaligned() };
         let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee2_0000 + k as u32);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a72_0000 + k as u32);
+        // (The padding words are 0: a view named whole comes back with them 0,
+        // `inline::shape_key`.)
+        let mut resource = resource;
+        (resource[1], resource[13]) = (0, 0);
+        desc[3] = 0;
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_2000_0000..0x6_3000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,

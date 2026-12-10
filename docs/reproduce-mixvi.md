@@ -298,6 +298,14 @@ Both runs ended at the 1,180-second bound with zero Metal command errors. Across
 
 The trial's prison cell capture showed a fuller ponytail and visible bunk detail. The camera at the corridor capture differed, so the prison timing gain needs a repeat with closer visual alignment. Both teller captures still showed clipped highlights. The diner and full bank sequence had longer gaps with the switch on, so it remains opt-in.
 
+#### Named buffers with the earlier cold reap settings
+
+A follow-up on `8c786b16` used the same route and cache, kept the earlier cold reap and span settings, and enabled `MIX_METAL_KEEP_NAMED_RESIDENT=1` with the texture queue shortcut off. This build includes the updated launcher and Metal diagnostics, with encoder error collection off. The launcher reused its preparation receipt and displayed 28,161 resolved and three unresolved pack records before opening the title.
+
+The visible replay passed the earlier prison failure point and ended at the 690-second bound with zero Metal command errors. The cell capture showed a full ponytail and lit bunk detail. The later capture showed hair and both shoulders in the corridor sequence. From +475 to +605 game seconds, median FPS was 13.90, the median five-second p95 interval was 101.3 ms, the longest gap was 314.3 ms, median GPU busy time was 75.0 ms and median CPU encode time was 10.1 ms. Metal allocation reached 7,409 MiB in that interval. It peaked at 8,335 MiB across the run, process RSS peaked at 5,110 MiB, and system swap grew from 2,543 to a peak of 4,390 MiB.
+
+This replay covers the opening and prison. It gives a single successful data point for named retention with cold reap and the earlier span setting. Repeat with the span override unset before changing the regular launch profile.
+
 #### Streamed mip extent comparison
 
 Both visible runs used `92b27727` on the base M4 with 16 GB, 1080p spatial MetalFX, `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, and the same script and isolated starting profile. Set `MIX_LARP_MATCH_MIP_EXTENT=0` for the control and `1` for the trial. Each arm ended at the 780-second bound. Pass `--set MIX_PREWARM=1` to the benchmark to prepare each arm with the full environment before timing it, then verify that the timed launch reused the receipt. With `MIX_PREBUILD_PACK_COMPUTE=1`, both preparation passes resolved 28,161 of 28,164 pack records with zero archive queue skips and zero rescue drops.

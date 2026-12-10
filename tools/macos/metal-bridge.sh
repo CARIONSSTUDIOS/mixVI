@@ -927,6 +927,11 @@ static _Atomic u64 fg_2nd_shown = 0;
 // nothing in a run measures the cadence of the generated frames -- which is exactly what
 // the pacing floor exists to keep even.
 static _Atomic u64 fg_late_n = 0, fg_late_us_sum = 0, fg_late_us_max = 0;
+// The whole-frame confidence verdict's proof, per report: how many frames fell back to a repeat
+// of the real frame instead of an invented one, and the mean share of blocks the flow could not
+// match. Both are what a run needs to calibrate FG_BAD_SHARE_PCT against a real picture.
+static _Atomic u64 fg_repeat_shown = 0;
+static _Atomic u64 fg_conf_pct_sum = 0, fg_conf_n = 0;
 
 static void stats_maybe_report_locked(void)
 {
@@ -946,6 +951,9 @@ static void stats_maybe_report_locked(void)
     u64 late_max = atomic_exchange(&fg_late_us_max, 0);
     double late_mean = late_n ? (double)late_sum / (double)late_n / 1e3 : 0.0;
     double late_worst = (double)late_max / 1e3;
+    u64 conf_n = atomic_exchange(&fg_conf_n, 0);
+    u64 conf_sum = atomic_exchange(&fg_conf_pct_sum, 0);
+    double conf_mean_pct = conf_n ? (double)conf_sum / (double)conf_n : 0.0;
     os_unfair_lock_lock(&residency_lock);
     u64 res_allocs = 0, res_bytes = 0;
     for (int s = 0; s < RES_SHARDS; s++) {
@@ -961,7 +969,7 @@ static void stats_maybe_report_locked(void)
             "bar(c=%.1f r=%.1f) amb=%.1f sdepth=%.1f clruav=%.1f icopy=%.1f ifill=%.1f res_commit=%.2f "
             "t_ms(lock=%.1f scr=%.1f enc=%.1f res=%.1f com=%.1f) "
             "tlab=%.0fKiB res=%llu(%.2fGiB) dev=%.2fGiB arch=%llu/%llu+%llu fg2=%llu "
-            "fglate=%.2f/%.2fms\n",
+            "fglate=%.2f/%.2fms fgrep=%llu fgbad=%.0f%%\n",
             gstats.frames, dt_ns * 1e-9,
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
@@ -979,7 +987,8 @@ static void stats_maybe_report_locked(void)
             device ? device.currentAllocatedSize / 1073741824.0 : 0.0,
             atomic_load(&archive_hits), atomic_load(&archive_misses), atomic_load(&archive_grown),
             atomic_exchange(&fg_2nd_shown, 0),
-            late_mean, late_worst);
+            late_mean, late_worst,
+            atomic_exchange(&fg_repeat_shown, 0), conf_mean_pct);
     pt_report(f);
     memset(&gstats, 0, sizeof(gstats));
     gstats.last_report_ns = now;
@@ -2188,6 +2197,7 @@ static NSString *const FRAMEGEN_SOURCE =
     "kernel void fg_flow_est(texture2d<float, access::read> prev_y [[texture(0)]],\n"
     "                        texture2d<float, access::read> curr_y [[texture(1)]],\n"
     "                        texture2d<half, access::write> flow_out [[texture(2)]],\n"
+    "                        device atomic_uint *stats [[buffer(0)]],\n"
     "                        uint2 p [[thread_position_in_grid]]) {\n"
     "    uint fw = flow_out.get_width(), fh = flow_out.get_height();\n"
     "    if (p.x >= fw || p.y >= fh) return;\n"
@@ -2213,6 +2223,13 @@ static NSString *const FRAMEGEN_SOURCE =
     "            }\n"
     "        }\n"
     "    }\n"
+    "    // Whole-frame confidence inputs: how many blocks could not be matched at all, and how\n"
+    "    // many found their best match on the edge of the search window, which means the true\n"
+    "    // motion is larger than anything this search can express and the vector is arbitrary.\n"
+    "    atomic_fetch_add_explicit(&stats[0], 1u, memory_order_relaxed);\n"
+    "    if (best_sad > 0.60) atomic_fetch_add_explicit(&stats[1], 1u, memory_order_relaxed);\n"
+    "    if (best_d.x <= -10 || best_d.x >= 10 || best_d.y <= -10 || best_d.y >= 10)\n"
+    "        atomic_fetch_add_explicit(&stats[2], 1u, memory_order_relaxed);\n"
     "    float2 uv_flow = float2(best_d) / float2(prev_y.get_width(), prev_y.get_height());\n"
     "    flow_out.write(half4(half2(uv_flow), half(min(best_sad, 4.0)), half(1.0)), p);\n"
     "}\n"
@@ -2285,6 +2302,13 @@ static id<MTLTexture> fg_hist[4];
 static id<MTLTexture> fg_luma[4];
 static id<MTLTexture> fg_flow_raw;
 static id<MTLTexture> fg_flow_sm;
+// One shared counter buffer per slot: [0] blocks measured, [1] blocks that could not be matched,
+// [2] blocks whose best match sat on the edge of the search window. The flow kernel fills it and
+// the completion handler reads it, so the buffer a frame writes is only read once its command
+// buffer has finished, and the slot ring keeps a frame from writing another's.
+#define FG_STATS_WORDS 4
+static id<MTLBuffer> fg_stats[4];
+static _Atomic int fg_repeat;      // the previous frame's verdict: present the real frame again
 static id<MTLTexture> fg_ovl[4];
 static u64 fg_w, fg_h, fg_fmt;
 static u64 fg_ovl_w, fg_ovl_h, fg_ovl_fmt;
@@ -2308,6 +2332,23 @@ static float fg_tune[4] = { 0.0f, 0.0f, 0.22f, 0.55f };
 static _Atomic u64 fg_gen = 0;
 static dispatch_queue_t fg_pace_queue;
 static id<MTLCommandQueue> fg_present_queue;
+
+// Whole-frame confidence: can a frame be invented from this flow field at all? Both inputs are
+// shares of the flow grid. A block that could not be matched (`sad_bad`) means the two frames
+// disagree there; a block whose best match sat on the edge of the search window (`edge`) means
+// the true motion is larger than the search can express, so its vector is arbitrary. Either one
+// on its own is enough to stop inventing - the second is what a camera turn looks like, and a
+// field of arbitrary-but-smooth vectors warps the whole picture into liquid instead of failing
+// visibly, which is the melting this exists to prevent. A repeat is never worse than that.
+#define FG_BAD_SHARE_PCT 35
+#define FG_EDGE_SHARE_PCT 50
+static int fg_frame_is_repeat(u64 sad_bad, u64 edge, u64 total)
+{
+    if (!total) return 1;                       // nothing measured: do not invent a frame
+    if (sad_bad * 100 >= total * FG_BAD_SHARE_PCT) return 1;
+    if (edge * 100 >= total * FG_EDGE_SHARE_PCT) return 1;
+    return 0;
+}
 
 static int fg_init_pipelines(void)
 {
@@ -2378,6 +2419,9 @@ static int fg_ensure_textures(id<MTLTexture> src)
     }
     fg_flow_raw = [device newTextureWithDescriptor:fd];
     fg_flow_sm = [device newTextureWithDescriptor:fd];
+    for (int i = 0; i < 4; i++)
+        fg_stats[i] = [device newBufferWithLength:FG_STATS_WORDS * sizeof(uint32_t)
+                                         options:MTLResourceStorageModeShared];
     return fg_hist[0] && fg_hist[1] && fg_hist[2] && fg_hist[3] && fg_luma[0] && fg_flow_raw && fg_flow_sm;
 }
 
@@ -3303,6 +3347,8 @@ static NTSTATUS present(void *p)
             }
         }
         int did_fg = 0;
+        int did_flow = 0;
+        id<MTLBuffer> flow_stats = nil;
         id<MTLTexture> fg_sched_hist = nil;
         id<MTLTexture> fg_sched_ovl = nil;
         if (want_fg && fg_ensure_textures(present_src)) {
@@ -3334,6 +3380,16 @@ static NTSTATUS present(void *p)
             [cenc dispatchThreadgroups:MTLSizeMake((cur_luma.width + 7) / 8, (cur_luma.height + 7) / 8, 1)
                  threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             if (fg_seq > 0 && fg_pace_queue && fg_present_queue) {
+                // The counters are cleared here and read by the completion handler; the slot is
+                // reused four frames later, by which time this frame's command buffer is long
+                // done, the same lease the history ring above relies on.
+                id<MTLBuffer> stats = fg_stats[cur_slot];
+                if (stats) {
+                    memset(stats.contents, 0, FG_STATS_WORDS * sizeof(uint32_t));
+                    [cenc setBuffer:stats offset:0 atIndex:0];
+                    did_flow = 1;
+                    flow_stats = stats;
+                }
                 [cenc setComputePipelineState:fg_flow_pipe];
                 [cenc setTexture:prev_luma atIndex:0];
                 [cenc setTexture:cur_luma atIndex:1];
@@ -3347,34 +3403,44 @@ static NTSTATUS present(void *p)
                      threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                 [cenc updateFence:fence];
                 [cenc endEncoding];
-                id<MTLRenderCommandEncoder> enc1 = [commands renderCommandEncoderWithDescriptor:pass];
-                if (labels_enabled()) enc1.label = @"present_fg";
-                [enc1 waitForFence:fence beforeStages:MTLRenderStageFragment];
-                [enc1 setRenderPipelineState:fg_interp_pipe];
-                [enc1 setFragmentTexture:prev_hist atIndex:0];
-                [enc1 setFragmentTexture:cur_hist atIndex:1];
-                [enc1 setFragmentTexture:fg_flow_sm atIndex:2];
-                [enc1 setFragmentBytes:cover length:sizeof(cover) atIndex:0];
-                [enc1 setFragmentBytes:fg_tune length:sizeof(fg_tune) atIndex:1];
-                [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                if (cur_ovl && overlay_pipeline) {
-                    [enc1 setRenderPipelineState:overlay_pipeline];
-                    [enc1 setFragmentTexture:cur_ovl atIndex:0];
+                // `fg_repeat` is the verdict on the previous frame's flow field. When it says the
+                // field cannot be trusted, this frame presents the real one again instead of
+                // inventing one from it: no interp render, no second present, `did_fg` stays 0
+                // and the plain present below draws the frame as it is.
+                // `fg_repeat` is the verdict on the previous frame's flow field. When it says
+                // the field cannot be trusted, this frame presents the real one again instead of
+                // inventing one from it: no interp render, no second present. `did_fg` stays 0
+                // and the plain present below draws the frame exactly as it is.
+                if (!atomic_load(&fg_repeat)) {
+                    id<MTLRenderCommandEncoder> enc1 = [commands renderCommandEncoderWithDescriptor:pass];
+                    if (labels_enabled()) enc1.label = @"present_fg";
+                    [enc1 waitForFence:fence beforeStages:MTLRenderStageFragment];
+                    [enc1 setRenderPipelineState:fg_interp_pipe];
+                    [enc1 setFragmentTexture:prev_hist atIndex:0];
+                    [enc1 setFragmentTexture:cur_hist atIndex:1];
+                    [enc1 setFragmentTexture:fg_flow_sm atIndex:2];
+                    [enc1 setFragmentBytes:cover length:sizeof(cover) atIndex:0];
+                    [enc1 setFragmentBytes:fg_tune length:sizeof(fg_tune) atIndex:1];
                     [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    if (cur_ovl && overlay_pipeline) {
+                        [enc1 setRenderPipelineState:overlay_pipeline];
+                        [enc1 setFragmentTexture:cur_ovl atIndex:0];
+                        [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    }
+                    if (fps_overlay_enabled() && fps_hud_pipeline) {
+                        struct fps_hud_uniform hud;
+                        fill_fps_hud(&hud, (float)target.width, (float)target.height, 0, 1);
+                        [enc1 setRenderPipelineState:fps_hud_pipeline];
+                        [enc1 setVertexBytes:&hud length:sizeof(hud) atIndex:0];
+                        [enc1 setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
+                        [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    }
+                    [enc1 updateFence:fence afterStages:MTLRenderStageFragment];
+                    [enc1 endEncoding];
+                    fg_sched_hist = cur_hist;
+                    fg_sched_ovl = cur_ovl;
+                    did_fg = 1;
                 }
-                if (fps_overlay_enabled() && fps_hud_pipeline) {
-                    struct fps_hud_uniform hud;
-                    fill_fps_hud(&hud, (float)target.width, (float)target.height, 0, 1);
-                    [enc1 setRenderPipelineState:fps_hud_pipeline];
-                    [enc1 setVertexBytes:&hud length:sizeof(hud) atIndex:0];
-                    [enc1 setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
-                    [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-                }
-                [enc1 updateFence:fence afterStages:MTLRenderStageFragment];
-                [enc1 endEncoding];
-                fg_sched_hist = cur_hist;
-                fg_sched_ovl = cur_ovl;
-                did_fg = 1;
             } else {
                 [cenc updateFence:fence];
                 [cenc endEncoding];
@@ -3482,6 +3548,19 @@ static NTSTATUS present(void *p)
                           shot_buffer.contents, shot_pitch);
             }
             if (headless()) dispatch_semaphore_signal(in_flight);
+            if (did_flow && flow_stats && done.status == MTLCommandBufferStatusCompleted) {
+                // Read after completion, so the numbers are this frame's own. The verdict is
+                // applied to the *next* frame: the counters for the frame being encoded cannot be
+                // read before the interp that needs them is encoded into the same command buffer.
+                const uint32_t *c = (const uint32_t *)flow_stats.contents;
+                int rep = (fg_tune[0] > 0.5f) ? fg_frame_is_repeat(c[1], c[2], c[0]) : 0;
+                atomic_store(&fg_repeat, rep);
+                if (rep) atomic_fetch_add(&fg_repeat_shown, 1);
+                if (c[0]) {
+                    atomic_fetch_add(&fg_conf_pct_sum, (u64)((u64)c[1] * 100ull / c[0]));
+                    atomic_fetch_add(&fg_conf_n, 1);
+                }
+            }
             u64 done_gen = atomic_fetch_add(&fg_gen, 1) + 1;
             if (did_fg && fg_sched_hist && fg_pace_queue && fg_present_queue && done.status == MTLCommandBufferStatusCompleted) {
                 u64 fg_due_ns = now_ns() + (u64)(fg_half_dur * 1e9);

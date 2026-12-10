@@ -29,6 +29,22 @@
 //! reads the actions the GPU will actually be given: it runs on the segment's
 //! sealed words, after that rule's patches.
 //!
+//! **`MIX_METAL_BARRIER_IN_PASS` (off by default) acts on the biggest bucket.**
+//! A guest barrier that names one of the open pass's targets ends the encoder
+//! (`list::metal`'s `barrier`), and the next draw into those targets reopens it
+//! with the same attachments — a full store and reload of every one of them for
+//! one barrier word. The port already encodes a barrier that arrives inside an
+//! encoder as `memoryBarrierWithScope` on it (`BARRIER_ALL_RENDER`), so the
+//! split is only needed when something has to *see* the stored tile: a draw
+//! that samples one of the pass's attachments, or one whose bindings the port
+//! cannot resolve ([`keep_open`]). The barrier holds the encoder open instead,
+//! and the first draw into that pass that reads an attachment closes it, once,
+//! exactly where the split was needed. `held=` counts the barriers that left an
+//! encoder open; what each came to is this census's own `passes=`, `same=` and
+//! `barrier=` on the sealed words — a hold that ends before the pass does
+//! removed nothing, and one that survives to the pass's next encoder removed a
+//! store and a reload.
+//!
 //! The rules are plain std and take words, so their tests run everywhere.
 
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -42,6 +58,10 @@ const NAME: &str = "MIX_METAL_STATS";
 /// The switch one timing run sets: the line is printed under it too, so an
 /// A/B reads both sides the same way.
 const PERF: &str = "MIX_PERF_STATS";
+
+/// `MIX_METAL_BARRIER_IN_PASS`: a barrier that names an open pass's target
+/// leaves the encoder open (see [`keep_open`]). Off by default.
+const PASS_BARRIER: &str = "MIX_METAL_BARRIER_IN_PASS";
 
 /// The command kinds this census reads, as `metal::stream::Kind` encodes them
 /// (`Stream::push`: kind in bits 0-15, its length in words in bits 16-31).
@@ -385,6 +405,55 @@ pub(crate) fn counts() -> (Census, u64) {
     (since.take().unwrap_or_default(), SEGMENTS.swap(0, Ordering::Relaxed))
 }
 
+/// Whether `MIX_METAL_BARRIER_IN_PASS` is on, read once.
+pub(crate) fn barrier_in_pass() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on(PASS_BARRIER);
+        if on {
+            tracing::info!(
+                "{PASS_BARRIER}=1: a guest barrier that names an open render pass's target leaves \
+                 the encoder open — a memoryBarrierWithScope on it orders the barrier's work — and \
+                 the first draw into that pass that reads one of the attachments ends it, once, \
+                 where the tile store is what the draw needs; the frame line counts both"
+            );
+        }
+        on
+    })
+}
+
+/// Whether the port must know which textures a draw reads: the liveness rule
+/// needs it (`crate::dead_store`), and so does a barrier's hold on an encoder
+/// ([`keep_open`]).
+pub(crate) fn reads_wanted() -> bool {
+    crate::dead_store::on() || barrier_in_pass()
+}
+
+/// Whether a barrier that named one of the open pass's targets may leave its
+/// encoder open: the draw about to be recorded into that pass reads none of
+/// the pass's attachments.
+///
+/// A draw that samples an attachment has to see what the pass wrote, and Metal
+/// has no sampling of an attachment inside the encoder writing it, so that draw
+/// is where the store is needed (`false`: the pass ends, as it always did). A
+/// draw whose bindings could not be resolved at record time may read any
+/// texture at all, so it ends the pass too. Otherwise nothing between the
+/// barrier and this draw could have observed the tile, and the two encoders are
+/// one.
+pub(crate) fn keep_open(reads: &[usize], reads_anything: bool, attachments: &[usize]) -> bool {
+    !reads_anything && !reads.iter().any(|r| attachments.contains(r))
+}
+
+/// Barriers that left an encoder open since the last line.
+static HELD: AtomicU64 = AtomicU64::new(0);
+
+/// One barrier left an encoder open. What that came to is the census's own
+/// `passes=`, `same=` and `barrier=` (a hold a later draw's read, a clamp
+/// look-ahead or a depth-twin sync ends is a split that was needed anyway).
+pub(crate) fn note_held() {
+    HELD.fetch_add(1, Ordering::Relaxed);
+}
+
 /// The census of what ran since the last line, on the frame summary's
 /// cadence. Printed under `MIX_PERF_STATS` too, so an A/B reads both sides
 /// the same way.
@@ -393,7 +462,8 @@ pub(crate) fn report(frame: u64) {
         return;
     }
     let (c, segments) = counts();
-    if c.passes == 0 {
+    let held = HELD.swap(0, Ordering::Relaxed);
+    if c.passes == 0 && held == 0 {
         return;
     }
     tracing::info!(
@@ -413,10 +483,12 @@ pub(crate) fn report(frame: u64) {
         pair_mib = mib(c.pair_bytes),
         load_mib = mib(c.load_bytes),
         store_mib = mib(c.store_bytes),
+        held,
+        on = barrier_in_pass(),
         "{}: the render encoders since the last line, the adjacent ones that bind exactly the \
          attachments the encoder before them stored, what stands between the two, and the tile \
          traffic those pairs imply (a pass's extent at four bytes a pixel a plane, so an \
-         estimate)",
+         estimate); and, under `{PASS_BARRIER}`, the barriers that left an encoder open",
         NAME
     );
 }
@@ -586,6 +658,24 @@ mod tests {
         ]));
         assert_eq!(c.same, 1);
         assert_eq!(c.why[Bucket::Bare as usize], 1, "the dispatch is inside the first encoder");
+    }
+
+    #[test]
+    fn a_barrier_holds_an_encoder_open_for_a_draw_that_reads_none_of_its_attachments() {
+        let attachments = [7, 8, 9];
+        assert!(keep_open(&[], false, &attachments), "a draw that samples nothing needs no store");
+        assert!(keep_open(&[11, 12], false, &attachments), "nor one that reads other textures");
+        assert!(!keep_open(&[12, 8], false, &attachments), "a read of one attachment needs the store");
+        assert!(!keep_open(&[], true, &attachments), "an unresolved binding may read anything");
+    }
+
+    #[test]
+    fn a_pass_with_no_attachment_read_holds_however_many_draws_it_takes() {
+        // Every draw of the pass is asked; none of them names the depth plane.
+        let attachments = [7];
+        for reads in [vec![], vec![1, 2, 3], vec![9]] {
+            assert!(keep_open(&reads, false, &attachments), "{reads:?}");
+        }
     }
 
     #[test]

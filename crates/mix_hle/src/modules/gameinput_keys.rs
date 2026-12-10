@@ -554,8 +554,8 @@ mod tests {
         let layout = pc();
         let mut layer = Flipper::new(&Input::default());
         for expected in [Layer::OnFoot, Layer::Driving, Layer::OnFoot] {
-            let w = layout.fold(layer.layer(), &[b'W']);
-            let s = layout.fold(layer.layer(), &[b'S']);
+            let w = layout.fold(layer.layer(), b"W");
+            let s = layout.fold(layer.layer(), b"S");
             assert_eq!(layer.layer(), expected);
             if expected == Layer::Driving {
                 assert_eq!(w, PadState { right_trigger: 1.0, ..PadState::default() });

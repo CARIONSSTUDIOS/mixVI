@@ -89,6 +89,16 @@ mixVI's own fixes to the texture system keep a handle's texture in place until a
 
 ## Play
 
+### macOS Launcher
+
+The repository includes a native SwiftUI launcher (`tools/macos/launcher/`) with presets for Apple Silicon Macs, MetalFX resolution/sharpening sliders, a Controls & Live Controller Tester view, integrated shader prewarm progress, and run history. Build and open it with:
+
+```sh
+sh tools/macos/launcher.sh
+```
+
+### Command line
+
 Use `MIX_*` for runtime switches, `tools/macos/mix.sh` for the command-line launcher, and `mix.toml` for local configuration. An existing `victory.toml` is read when `mix.toml` is absent.
 
 ```sh

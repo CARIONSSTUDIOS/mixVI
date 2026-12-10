@@ -966,8 +966,8 @@ mod tests {
     fn registers_name_disabled_blending_with_additive_alpha() {
         let mut want = [0u8; BLEND];
         want[1] = 1;
-        for target in want[4..].chunks_exact_mut(8) {
-            target.copy_from_slice(&DEFAULT_TARGET);
+        for target in want[4..].as_chunks_mut::<8>().0 {
+            *target = DEFAULT_TARGET;
         }
         // The two active targets write nothing. The first retains the
         // source-alpha and additive-alpha factors in the compact state.

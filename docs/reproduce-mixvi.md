@@ -571,3 +571,9 @@ The visible repeat on `da3e6ad5` used four 335-second runs in A/B/A/B order, wit
 | Metal command errors | 0 | 0 | 0 | 0 |
 
 The buffer-only trial was slower in the first pair and faster in the second. The regular wall-clock benchmark also showed a 2.5% difference within the controls' 3.5% spread. Keep the default clamp barrier. At the +210-second close-up, B2 showed a shorter ponytail and about 103 MiB reported evicted. The controls showed a full ponytail and zero reported evictions at that checkpoint. Test the existing named-buffer residency guard in its own comparison to isolate that difference.
+
+### Direct dispatch argument barrier
+
+`MIX_METAL_NARROW_DIRECT_BARRIER=1` is a separate opt-in. It scopes the barrier before a single direct indirect compute dispatch to buffers. The dispatch reads its arguments from title memory. Explicit barriers and the counted or multi-record clamp path retain their existing scopes. Keep `MIX_METAL_NARROW_CLAMP_BARRIER=0` when comparing this switch.
+
+The native Metal producer fixture passed with either setting. It writes an argument record on the GPU, then reads it from a direct indirect dispatch in the same encoder. Gameplay performance and scene fidelity still need a paired comparison.

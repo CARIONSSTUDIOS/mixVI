@@ -438,6 +438,10 @@ pub(crate) struct Recording {
     /// True when a barrier that breaks `K_PASS` indirect-clamp lookahead
     /// (any non-texture-only barrier) was emitted inside the open render pass.
     pass_saw_ind_barrier: bool,
+    /// mac (`MIX_METAL_BARRIER_IN_PASS`): a guest barrier named one of the open
+    /// pass's targets and left its encoder open, so the first draw into that
+    /// pass that reads an attachment ends it (`crate::tile_pass`).
+    pass_barrier_holds: bool,
     /// Epoch-validated per-segment wrap & root-view translation caches (cleared
     /// on segment close or `unmap_epoch` change so every hit is already pinned
     /// in `self.current.pins`; a `grow_epoch` change clears only the root-view
@@ -725,6 +729,9 @@ impl Recording {
     fn end_pass(&mut self) {
         if let Some(pass) = self.pass.take() {
             self.current.stream.end_pass();
+            // mac (`MIX_METAL_BARRIER_IN_PASS`): the encoder a barrier held
+            // open is closed, so no hold outlives it (`crate::tile_pass`).
+            self.pass_barrier_holds = false;
             // mac (`MIX_METAL_DEAD_STORES`): the pass is complete, so what
             // its draws read is final (`crate::dead_store`).
             if let Some(step) = self.pass_step.take() {
@@ -1019,6 +1026,28 @@ impl Recording {
                     .is_some_and(|d| crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == handle)))
     }
 
+    /// mac (`MIX_METAL_BARRIER_IN_PASS`): the title memories the open pass
+    /// binds as attachments. `MetalTexture::memory` is the key
+    /// `crate::dead_store` compares a draw's bindings with, so it is what says
+    /// whether a draw could read one of them (`crate::tile_pass`).
+    fn open_pass_memories(&self) -> Vec<usize> {
+        let memory = |res: This| crate::metal::texture::texture(res).map_or(0, |t| t.memory);
+        let mut memories: Vec<usize> = self
+            .colors
+            .iter()
+            .flatten()
+            .map(|c| memory(c.resource))
+            .filter(|&m| m != 0)
+            .collect();
+        if let Some(d) = self.depth {
+            let m = memory(d.resource);
+            if m != 0 {
+                memories.push(m);
+            }
+        }
+        memories
+    }
+
     /// mac (`MIX_VISHAIR_PROBE`): the hair's visibility output `t`,
     /// downloaded once a window into a shared buffer and counted when the GPU
     /// has run the copy. Nothing is written back: a target's memory holds no
@@ -1243,6 +1272,11 @@ impl Recording {
         segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
         segment.uploads = uploads;
         segment.stream.sealed();
+        // mac (`MIX_METAL_STATS`): the segment is sealed and its attachment
+        // actions are final, so its render encoders can be counted — and the
+        // ones that end where the next binds exactly what they stored
+        // (`crate::tile_pass`).
+        crate::tile_pass::note(segment.stream.words());
         self.done.push(Arc::new(segment));
     }
 
@@ -1638,7 +1672,9 @@ impl Recording {
         // descriptors out of the heap itself may name any slot in it, so the
         // pass may read anything (`crate::dead_store`).
         if t.heap {
-            self.reads_anything |= crate::dead_store::on();
+            // mac (`MIX_METAL_BARRIER_IN_PASS`): the hold needs the same set,
+            // so it is collected for either switch (`crate::tile_pass`).
+            self.reads_anything |= crate::tile_pass::reads_wanted();
         }
         if t.heap
             && let Some((start, _, step, twin)) = self.heap_spans[0]
@@ -1700,8 +1736,10 @@ impl Recording {
         // (`unbounded` on the line) instead of against a slot.
         let mut unbounded = 0u64;
         // mac (`MIX_METAL_DEAD_STORES`): whether this stage's reads are
-        // worth collecting for the rule (`crate::dead_store`).
-        let dead_stores = crate::dead_store::on();
+        // worth collecting for the rule (`crate::dead_store`) — and for a
+        // barrier's hold on an open pass's encoder, which asks the same
+        // question (`MIX_METAL_BARRIER_IN_PASS`, `crate::tile_pass`).
+        let dead_stores = crate::tile_pass::reads_wanted();
         for u in translated.used.iter() {
             let (slot, word) = match crate::standin_by_program::read_of(u) {
                 crate::standin_by_program::Read::Descriptor { slot, word } => (slot, word),
@@ -2457,6 +2495,14 @@ impl Recording {
         // (`crate::dead_store`).
         let reads = std::mem::take(&mut self.reads);
         let reads_anything = std::mem::take(&mut self.reads_anything);
+        // mac (`MIX_METAL_BARRIER_IN_PASS`): a barrier held this pass's
+        // encoder open for a draw that reads none of its attachments. This one
+        // names one, so the tiles are stored here — the one place the split was
+        // ever needed, and the pass reopens below as it always did
+        // (`crate::tile_pass`).
+        if self.pass_barrier_holds && !crate::tile_pass::keep_open(&reads, reads_anything, &self.open_pass_memories()) {
+            self.end_pass();
+        }
         if !self.pass() {
             self.stage_args = stages;
             self.reads = reads;
@@ -3686,7 +3732,21 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 r.flush_clears_for(res);
             }
             if hits_target {
-                r.end_pass();
+                // mac (`MIX_METAL_BARRIER_IN_PASS`): a barrier that names one
+                // of the open pass's targets has to store the tiles before
+                // something reads them, and a draw into that pass is the only
+                // command that can read one inside the encoder writing it. So
+                // the encoder stays open — the barrier word below becomes a
+                // `memoryBarrierWithScope` on it — and the pass ends at the
+                // first draw whose bindings name an attachment
+                // (`bind_draw_rects`, `crate::tile_pass`). `pass` is asked
+                // again because the flush above ends a pass it had a clear for.
+                if crate::tile_pass::barrier_in_pass() && r.pass.is_some() {
+                    r.pass_barrier_holds = true;
+                    crate::tile_pass::note_held();
+                } else {
+                    r.end_pass();
+                }
             }
         }
         if need_barrier {

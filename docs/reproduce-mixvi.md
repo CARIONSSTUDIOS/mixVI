@@ -278,6 +278,26 @@ With the native bridge configured, run `sh tools/macos/test-wine.sh -p mix_gpu -
 
 Set `MIX_LARP_SPENT_ROOM_FAST=1` to leave later ready textures queued once the frame has spent its existing upload byte budget. The oldest pending work can still make progress, and subsequent changes keep their staging bytes and order. Compare visible replays with identical caches and controls. Use `spent_room_fast_drains` to confirm the path ran, and compare `drain_parts_ms`, peak staging memory and present intervals at each scene transition. The switch is off by default.
 
+#### Texture queue comparison through the bank
+
+Both visible replays used `319eceb0` on the 16 GB M4 with the Series S profile, 1080p spatial MetalFX, `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, and the same route and initial test profile. The newer residency defaults had hung in the prison cell, so both runs used `MIX_METAL_KEEP_NAMED_RESIDENT=0`, `MIX_METAL_REAP_COLD=1` and `MIX_METAL_SPAN_BUDGET_MB=512` for this comparison. The span setting affects the diagnostic runs' cached span buffers. The queue switch was the only rendering switch changed between arms.
+
+With `MIX_PREBUILD_PACK_COMPUTE=1`, each preparation resolved 28,161 of 28,164 records, with zero archive queue skips or rescue drops. The remaining records involved two graphics pipelines with separate vertex-fetch stages and a debug compute program with a wave halt. Both timed launches reused their preparation receipts. The second preparation could reuse entries added to the shared cache by the first.
+
+| Game-time window | Median FPS, off → on | Present p95, ms | Longest gap, ms | Median GPU busy, ms | Median encode, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Opening, +60 to +95 s | 14.84 → 14.34 | 88.9 → 84.5 | 170.0 → 157.1 | 62.0 → 67.5 | 9.9 → 9.1 |
+| Diner transition, +350 to +415 s | 13.64 → 11.31 | 169.0 → 186.5 | 440.8 → 481.5 | 71.3 → 81.6 | 14.6 → 15.8 |
+| Prison cell to corridor, +475 to +605 s | 11.39 → 15.67 | 107.4 → 77.2 | 262.4 → 226.7 | 86.6 → 63.4 | 10.1 → 10.6 |
+| Bank sequence, +860 to +1000 s | 11.69 → 11.40 | 116.7 → 116.7 | 556.3 → 798.4 | 86.3 → 88.4 | 11.9 → 12.1 |
+| Teller, +960 to +1000 s | 11.72 → 11.63 | 106.7 → 102.1 | 208.5 → 176.0 | 86.3 → 87.2 | 10.6 → 10.7 |
+
+The p95 column gives the median of the five-second p95 present intervals. In the diner, the trial cut ready entries taken from roughly 13.9 million to 5.1 million across 13 reports. This count includes repeated visits to the same pending entries. The longest sampled drain in each five-second report sometimes still spent more time in the queue with the switch on.
+
+Both runs ended at the 1,180-second bound with zero Metal command errors. Across the full runs, peak Metal allocation fell from 9,057 to 8,925 MiB and peak CPU staging from 2,866 to 2,548 MiB. Peak process RSS rose from 4,832 to 5,314 MiB. Machine-wide swap moved from 2,609 to a peak of 5,302 MiB in the control and from 2,782 to a peak of 4,705 MiB in the trial.
+
+The trial's prison cell capture showed a fuller ponytail and visible bunk detail. The camera at the corridor capture differed, so the prison timing gain needs a repeat with closer visual alignment. Both teller captures still showed clipped highlights. The diner and full bank sequence had longer gaps with the switch on, so it remains opt-in.
+
 #### Streamed mip extent comparison
 
 Both visible runs used `92b27727` on the base M4 with 16 GB, 1080p spatial MetalFX, `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, and the same script and isolated starting profile. Set `MIX_LARP_MATCH_MIP_EXTENT=0` for the control and `1` for the trial. Each arm ended at the 780-second bound. Pass `--set MIX_PREWARM=1` to the benchmark to prepare each arm with the full environment before timing it, then verify that the timed launch reused the receipt. With `MIX_PREBUILD_PACK_COMPUTE=1`, both preparation passes resolved 28,161 of 28,164 pack records with zero archive queue skips and zero rescue drops.

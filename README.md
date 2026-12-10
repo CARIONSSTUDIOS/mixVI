@@ -18,6 +18,8 @@ The default Mac profile keeps four lighting shader updates and leaves the shader
 
 The texture streamer releases CPU-side staging bytes when it skips a change permanently. Uploads deferred by the frame budget keep their bytes for the next drain. The mip extent trial reduced replacement textures and peak CPU staging. Median FPS fell from 14.18 to 13.68 from the prison cell to the corridor, and the longest gap grew from 169 to 286 ms. The switch remains opt-in. [Texture streaming verification](docs/reproduce-mixvi.md#check-texture-staging-memory) · [Visible comparison](docs/reproduce-mixvi.md#streamed-mip-extent-comparison)
 
+A separate texture-queue trial reached 15.67 median FPS through the prison cell and corridor and 11.63 at the bank teller. The cell capture showed fuller hair, and bank highlights still clipped. The switch remains opt-in because the diner and bank transition had longer stalls. The preparation window now shows the full pack's resolved and unresolved counts, including on receipt reuse. [Queue replay](docs/reproduce-mixvi.md#texture-queue-comparison-through-the-bank)
+
 An opt-in ray intersection change skips unused calculations and matched every result in the native Metal test. Gameplay verification is pending. [Ray intersection verification](docs/reproduce-mixvi.md#ray-intersection-branches-on-native-metal)
 
 The target is 20–30 rendered FPS with consistent textures and frame pacing on a 16 GB M4. The 7 December opening replay reached 27.2 median FPS and 22.3 low-5% FPS after removing Rosetta's per-instruction exceptions from the hot clear loops. That replay covers the opening only. [Replay notes](WHATS-NEW.md#the-exception-load-7-december-2026)

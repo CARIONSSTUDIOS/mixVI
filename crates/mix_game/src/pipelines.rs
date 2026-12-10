@@ -164,6 +164,9 @@ const SLOPES: [f32; 30] = [
     -1.0, -1.5, -2.0, -4.0, 0.75, 1.25, 6.0, 7.0, 20.0, 32.0, 64.0, 100.0,
 ];
 
+const SHADOW_BIAS_CLAMP: f32 = 0.003;
+const SHADOW_SLOPE_BIAS: f32 = 1.8125;
+
 fn raster_space(mut f: impl FnMut([u8; RASTER])) {
     let mut biases: Vec<i8> = (-16..=16).collect();
     biases.extend([-128, 127, 100, -100, 50, -50, 64, -64, 32, -32]);
@@ -177,6 +180,18 @@ fn raster_space(mut f: impl FnMut([u8; RASTER])) {
                     b[..3].copy_from_slice(&[fill, cull, ccw]);
                     b[12..].copy_from_slice(&tail);
                     f(b);
+                    // Shadow rasterizers use a scaled clamp and slope
+                    // together, with an integer bias of zero.
+                    for clamp_scale in [0.75, 1.0, 1.25] {
+                        let clamp = SHADOW_BIAS_CLAMP * clamp_scale;
+                        b[4..8].copy_from_slice(&clamp.to_le_bytes());
+                        for slope_scale in [1.0, 1.15, 1.25] {
+                            let slope = SHADOW_SLOPE_BIAS * slope_scale;
+                            b[8..12].copy_from_slice(&slope.to_le_bytes());
+                            f(b);
+                        }
+                    }
+                    b[4..8].fill(0);
                     for &bias in &biases {
                         for slope in SLOPES {
                             if bias == 0 && slope == 0.0 {

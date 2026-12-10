@@ -246,6 +246,8 @@ Use game captures to confirm the scene before comparing frame rates or memory. A
 
 An independent visible replay on the 16 GB M4 used the merged fix, a fresh test save, and 1080p spatial MetalFX. It reached the prison dayroom and recorded zero Metal command errors. Across 86 samples with neither queued nor partial uploads, CPU staging peaked at 173 MiB and streamed staging stayed at 0 MiB. From the cell to the dayroom, median FPS was 11.48, the median of the five-second p95 frame intervals was 131.0 ms, and the longest gap was 480.2 ms. Peak sampled Metal allocation in that interval was 8,344 MiB. Over the replay, process RSS peaked at 3,900 MiB and system swap rose from 2,184 MiB to a peak of 4,318 MiB. The fresh save changed the opening timing, so the replay ended in the dayroom and supplies no matched bank result.
 
+Set `MIX_LARP_KEEP_COMPLETE_TEXTURES=1` to try the upload-failure guard. When a replacement upload loses a piece, the guard keeps the previously displayed texture and retires the incomplete replacement after the GPU is finished with it. The switch is off by default. The `a_replacement_with_missing_texture_bytes_keeps_the_displayed_mip` fixture uses deliberately truncated texture data and checks that the coarse texture survives. Use `MIX_LOG=info,mix_gpu::metal::larp_textures=debug` to log when the guard acts during play.
+
 ### Extended prison replay
 
 Keep the internal log, the 11,100 MiB soft residency target and root trimming from the 250-second comparison. For the recorded run, enable `MIX_METAL_BUFFER_METADATA_ONCE=1` and leave section reuse off. Append `,247:W:6,262:W:6,279:W:6,298:W:6,321:W:6,347:W:6` to its `MIX_KEYS` sequence. End at +650 s or the first Metal out-of-memory error. Record the furthest scene reached.

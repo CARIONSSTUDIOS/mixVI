@@ -630,6 +630,8 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
         return Vec::new();
     }
     let in_place = in_place();
+    static KEEP_COMPLETE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep_complete = *KEEP_COMPLETE.get_or_init(|| crate::switch::on("MIX_LARP_KEEP_COMPLETE_TEXTURES"));
     // The most a handle's texture may hold; None is the whole chain (v1).
     let cap = chain_cap().unwrap_or(u64::MAX);
     // The most changes this drain takes: all of them unless the burst fix is on.
@@ -665,7 +667,7 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
         // frame whose budget the take ate would make no texture at all and the
         // backlog would never move. Opened here it is the making's own time, and
         // a frame that has a backlog always makes its first change.
-        |taken| fill(taken, in_place, cap, stream, frame_allowance(frame, per_frame), room),
+        |taken| fill(taken, in_place, cap, stream, frame_allowance(frame, per_frame), room, keep_complete),
         |s, taken, made| install(s.get_or_insert_with(State::default), taken, made, started, take_us.get()),
         |made| {
             count(made);
@@ -839,6 +841,7 @@ fn fill(
     stream: &mut super::Stream,
     allowance: Option<crate::larp_drain::Slot>,
     room: u64,
+    keep_complete: bool,
 ) -> Made {
     let mut made = Made::default();
     let mut bytes = 0u64;
@@ -885,6 +888,9 @@ fn fill(
             let Some((from, to)) = crate::larp_mips::levels_to_upload(c.first, t.loaded_from()) else {
                 continue;
             };
+            if keep_complete && c.tiled.is_none() {
+                continue;
+            }
             bytes += levels_bytes(&layout, from, to, slices);
             c.levels = crate::larp_mips::own_levels(from, to, t.first_mip());
             c.into = Some(Fit::Kept(t));
@@ -977,6 +983,17 @@ fn fill(
     // is not installed, and is the frames after's work.
     for (k, ran) in progress.into_iter().enumerate() {
         let c = &mut taken[item_of[k]];
+        if keep_complete && ran.failed {
+            // A replacement with missing rows must never become the visible
+            // texture. The current stream may still reference it until its
+            // submission finishes.
+            if let Some(Fit::Made(t)) = c.into.take() {
+                made.retired.push((Arc::new(*t), Slots::Leave));
+            }
+            c.incomplete = false;
+            tracing::debug!(handle = c.handle, "larp mips: preserving the texture after an incomplete upload");
+            continue;
+        }
         c.at = ran.at;
         c.incomplete = !ran.complete;
     }
@@ -1955,6 +1972,41 @@ mod staging_tests {
     }
 
     #[test]
+    fn a_replacement_with_missing_texture_bytes_keeps_the_displayed_mip() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED a_replacement_with_missing_texture_bytes_keeps_the_displayed_mip: no Metal bridge");
+            return;
+        }
+        let handle = 0x1001;
+        let desc = desc_of(&burst::words());
+        let layout = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.clone();
+        let original = Arc::new(external_texture_chain(handle as usize, &desc, 1, 1).expect("coarse texture"));
+        let mut state = State::default();
+        state.handles.insert(handle, Handle {
+            desc,
+            layout: Some(Arc::new(layout)),
+            slices: 1,
+            size: 1,
+            staging: Some(vec![0; 1]),
+            cpu_read: false,
+            shown: Some(original.clone()),
+        });
+        state.ready.push((handle, 0));
+        let mut taken = take(&mut state, usize::MAX);
+        let mut stream = super::super::Stream::default();
+        let mut made = fill(&mut taken, false, u64::MAX, &mut stream, None, u64::MAX, true);
+        install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0);
+        let shown = state.handles[&handle].shown.as_ref().expect("previous texture");
+        assert!(Arc::ptr_eq(shown, &original), "the truncated replacement never became visible");
+        assert_eq!(made.retired.len(), 1, "the failed replacement was retired");
+        for (texture, slots) in made.retired {
+            retire(texture, slots);
+        }
+        drop(state);
+        retire(original, Slots::Leave);
+    }
+
+    #[test]
     fn permanent_skip_drops_staging_while_budget_deferral_restores_it() {
         let mut s = State::default();
         let h_perm = 0x1001u64;
@@ -1980,7 +2032,7 @@ mod staging_tests {
         s_single.ready.push((h_perm, 0));
         let mut stream = super::super::Stream::default();
         let mut taken = take(&mut s_single, usize::MAX);
-        let mut made = fill(&mut taken, false, u64::MAX, &mut stream, None, 1);
+        let mut made = fill(&mut taken, false, u64::MAX, &mut stream, None, 1, false);
         assert!(made.left.is_empty());
         assert!(!taken[0].deferred);
         install(&mut s_single, &mut taken, &mut made, std::time::Instant::now(), 0);
@@ -1992,7 +2044,7 @@ mod staging_tests {
         // Now verify that when `handled > 0` and room == 0, `c` is marked `deferred = true`
         // and its staging bytes are preserved for the next drain.
         let mut taken2 = take(&mut s, usize::MAX);
-        let mut made2 = fill(&mut taken2, false, u64::MAX, &mut stream, None, 0);
+        let mut made2 = fill(&mut taken2, false, u64::MAX, &mut stream, None, 0, false);
         assert_eq!(made2.left, vec![(h_first, 0), (h_deferred, 0)]);
         assert!(!taken2[0].deferred);
         assert!(taken2[1].deferred);

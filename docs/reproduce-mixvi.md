@@ -238,11 +238,13 @@ The Metal regression `oversized_single_mip_refusals_do_not_starve_later_deferred
 
 ### Check texture staging memory
 
-Run `sh tools/macos/test-wine.sh -p mix_gpu --lib larp_textures`. The staging regression covers both a skipped change and a change deferred by the upload budget. The skipped change releases its bytes. The deferred change returns to the queue with its bytes available for upload.
+Export the settings under [Verify the native Metal build](#verify-the-native-metal-build), then run `sh tools/macos/test-wine.sh -p mix_gpu --lib larp_textures -- --nocapture`. Check that the output has no `SKIPPED` lines. The staging regression covers both a skipped change and a change deferred by the upload budget. The skipped change releases its bytes. The deferred change returns to the queue with its bytes available for upload.
 
 For a visible replay, compare the `larp mips (5 s)` lines after the same scene loads. When `waiting=0` and `drain_partial=0`, check `staging_mib`, `staging_loaded_mib` and `staging_streamed_mib`. The loaded field counts CPU copies retained for those texture handles. The streamed field counts CPU staging on other handles and can rise while uploads arrive. Before the fix, one bank replay reached 603 MiB of staging with the queue empty. The contributor's 16 GB M4 verification reported 133–138 MiB total staging and no measured streamed staging across 72 five-second samples.
 
 Use game captures to confirm the scene before comparing frame rates or memory. A saved-game prompt that sits at 30 FPS can look like a successful run in frame timing alone. If the test save cannot load, start a new game using a separate test profile and match that profile and route across both arms.
+
+An independent visible replay on the 16 GB M4 used the merged fix, a fresh test save, and 1080p spatial MetalFX. It reached the prison dayroom and recorded zero Metal command errors. Across 86 samples with neither queued nor partial uploads, CPU staging peaked at 173 MiB and streamed staging stayed at 0 MiB. From the cell to the dayroom, median FPS was 11.48, the median of the five-second p95 frame intervals was 131.0 ms, and the longest gap was 480.2 ms. Peak sampled Metal allocation in that interval was 8,344 MiB. Over the replay, process RSS peaked at 3,900 MiB and system swap rose from 2,184 MiB to a peak of 4,318 MiB. The fresh save changed the opening timing, so the replay ended in the dayroom and supplies no matched bank result.
 
 ### Extended prison replay
 

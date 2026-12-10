@@ -2122,8 +2122,8 @@ static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pi
 // Interpolates only the world plane between consecutive completed frames, composites the
 // UI/subtitles overlay and FPS HUD crisply on top of both frames, and paces the 2nd frame
 // halfway between GPU completions on a dedicated `fg_present_queue` to avoid stalling
-// `nextDrawable` or queuing behind the next frame's render work. Auto-bypasses when native FPS >= 26.
-// 2x optical-flow frame generation + adaptive 30 FPS pacing (framegen_enabled() defined above).
+// `nextDrawable` or queuing behind the next frame's render work. Bypasses while the native
+// frame interval is short enough that a generated frame is worthless (see FG_ON_DT).
 
 static NSString *const FRAMEGEN_SOURCE =
     @"#include <metal_stdlib>\n"
@@ -2243,6 +2243,14 @@ static u64 fg_ovl_w, fg_ovl_h, fg_ovl_fmt;
 static u64 fg_seq;
 static u64 fg_last_ns;
 static double fg_ema_dt = 0.066;
+// The adaptive gate is a latch, not a per-frame test. `fg_ema_dt` is a 0.8/0.2 EMA of the
+// present interval, so at a native 26-27 FPS it walks across any single threshold on its
+// own every few frames; generating on alternating frames shows up as 19 ms, 38 ms, 19 ms
+// judder, which is the worst possible state to be in near 30 FPS. Latch on at 25 FPS
+// (0.040 s) and off at 29.4 FPS (0.034 s) so the decision survives the EMA's own wobble.
+#define FG_ON_DT 0.040
+#define FG_OFF_DT 0.034
+static int fg_generating;
 static _Atomic u64 fg_gen = 0;
 static dispatch_queue_t fg_pace_queue;
 static id<MTLCommandQueue> fg_present_queue;
@@ -3210,7 +3218,16 @@ static NTSTATUS present(void *p)
                 }
             }
             fg_last_ns = now;
-            want_fg = 1;
+            if (!fg_generating && fg_ema_dt >= FG_ON_DT) {
+                fg_generating = 1;
+                // Every slot's history predates the bypass, so the first generated frame
+                // must only prime it: `fg_seq == 0` skips the flow estimate, which would
+                // otherwise interpolate against a frame from before the gap.
+                fg_seq = 0;
+            } else if (fg_generating && fg_ema_dt <= FG_OFF_DT) {
+                fg_generating = 0;
+            }
+            want_fg = fg_generating;
         }
         int did_fg = 0;
         id<MTLTexture> fg_sched_hist = nil;
@@ -3243,7 +3260,7 @@ static NTSTATUS present(void *p)
             [cenc setTexture:cur_luma atIndex:1];
             [cenc dispatchThreadgroups:MTLSizeMake((cur_luma.width + 7) / 8, (cur_luma.height + 7) / 8, 1)
                  threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-            if (fg_seq > 0 && fg_ema_dt >= 0.038 && fg_pace_queue && fg_present_queue) {
+            if (fg_seq > 0 && fg_pace_queue && fg_present_queue) {
                 [cenc setComputePipelineState:fg_flow_pipe];
                 [cenc setTexture:prev_luma atIndex:0];
                 [cenc setTexture:cur_luma atIndex:1];

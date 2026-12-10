@@ -1,4 +1,101 @@
+import GameController
 import SwiftUI
+
+// MARK: - Live GameController Tester Monitor
+
+/// Polls the first connected extendedGamepad at 30 Hz ONLY while the Controls page
+/// is visible and the game is not running, giving live stick/trigger/button feedback.
+final class LivePadMonitor: ObservableObject {
+    @Published var connected = false
+    @Published var lsX: Float = 0
+    @Published var lsY: Float = 0
+    @Published var rsX: Float = 0
+    @Published var rsY: Float = 0
+    @Published var lt: Float = 0
+    @Published var rt: Float = 0
+    @Published var pressed: Set<String> = []
+
+    private var timer: Timer?
+
+    deinit {
+        stop()
+    }
+
+    func updatePolling(paused: Bool) {
+        if paused {
+            stop()
+        } else {
+            start()
+        }
+    }
+
+    func start() {
+        guard timer == nil else { return }
+        poll()
+        let t = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            self?.poll()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        if connected || !pressed.isEmpty || lsX != 0 || lsY != 0 || rsX != 0 || rsY != 0 || lt != 0 || rt != 0 {
+            connected = false
+            lsX = 0
+            lsY = 0
+            rsX = 0
+            rsY = 0
+            lt = 0
+            rt = 0
+            pressed = []
+        }
+    }
+
+    private func poll() {
+        guard let gp = GCController.controllers().first?.extendedGamepad else {
+            if connected {
+                connected = false
+                lsX = 0
+                lsY = 0
+                rsX = 0
+                rsY = 0
+                lt = 0
+                rt = 0
+                pressed = []
+            }
+            return
+        }
+
+        connected = true
+        lsX = gp.leftThumbstick.xAxis.value
+        lsY = gp.leftThumbstick.yAxis.value
+        rsX = gp.rightThumbstick.xAxis.value
+        rsY = gp.rightThumbstick.yAxis.value
+        lt = gp.leftTrigger.value
+        rt = gp.rightTrigger.value
+
+        var down: Set<String> = []
+        if gp.buttonA.isPressed { down.insert("face_a") }
+        if gp.buttonB.isPressed { down.insert("face_b") }
+        if gp.buttonX.isPressed { down.insert("face_x") }
+        if gp.buttonY.isPressed { down.insert("face_y") }
+        if gp.leftShoulder.isPressed { down.insert("lb") }
+        if gp.rightShoulder.isPressed { down.insert("rb") }
+        if lt > 0.08 { down.insert("lt") }
+        if rt > 0.08 { down.insert("rt") }
+        if gp.leftThumbstickButton?.isPressed == true { down.insert("ls") }
+        if gp.rightThumbstickButton?.isPressed == true { down.insert("rs") }
+        if gp.dpad.up.isPressed || gp.dpad.down.isPressed || gp.dpad.left.isPressed || gp.dpad.right.isPressed {
+            down.insert("dpad")
+        }
+        if gp.buttonOptions?.isPressed == true { down.insert("view") }
+        if gp.buttonMenu.isPressed { down.insert("menu") }
+        if down != pressed { pressed = down }
+    }
+}
 
 // MARK: - Control Spec Data
 
@@ -31,20 +128,26 @@ private enum DeviceBindings {
         if kind == .keyboardMouse {
             add("k_esc", "Esc / P", onFoot: "Pause Map · Free Mouse", driving: "Pause Map · Free Mouse")
             add("k_backtick", "` (Backtick)", onFoot: "Resync On-Foot/Car Layer", driving: "Resync On-Foot/Car Layer")
-            add("k_tab", "Tab", onFoot: "Weapon Wheel", driving: "Weapon Wheel")
+            add("k_tab", "Tab", onFoot: "Weapon Wheel", driving: "Switch Drive-by Weapon")
             add("k_q", "Q", onFoot: "Take Cover", driving: "Radio Station")
             add("k_w", "W", onFoot: "Move Forward", driving: "Throttle / Accelerate")
             add("k_e", "E", onFoot: "Interact", driving: "Horn")
             add("k_r", "R", onFoot: "Reload / Melee", driving: "Cinematic / Reload")
+            add("k_t", "T", onFoot: "Quick Phone", driving: "Quick Phone")
             add("k_f", "F", onFoot: "Enter Vehicle", driving: "Exit Vehicle")
+            add("k_g", "G", onFoot: "Throw / Context Left", driving: "Throw / Context Left")
             add("k_h", "H", onFoot: "Headlight / Action", driving: "Headlights")
             add("k_shift", "Left Shift", onFoot: "Sprint", driving: "Lean Forward (Bike/Air)")
             add("k_a", "A", onFoot: "Strafe Left", driving: "Steer Left")
             add("k_s", "S", onFoot: "Move Back", driving: "Brake / Reverse")
             add("k_d", "D", onFoot: "Strafe Right", driving: "Steer Right")
+            add("k_z", "Z", onFoot: "Expand Radar", driving: "Expand Radar")
+            add("k_x", "X", onFoot: "Action", driving: "Duck in Vehicle")
             add("k_ctrl", "Ctrl", onFoot: "Crouch / Stealth", driving: "Pitch Back (Bike/Air)")
             add("k_c", "C", onFoot: "Look Behind", driving: "Look Behind")
             add("k_v", "V", onFoot: "Camera View", driving: "Camera View")
+            add("k_m", "M", onFoot: "Interaction Menu", driving: "Interaction Menu")
+            add("k_alt", "Alt", onFoot: "Character Wheel", driving: "Character Wheel")
             add("k_space", "Space", onFoot: "Jump / Climb", driving: "Handbrake")
             add("k_enter", "Enter", onFoot: "Confirm / Select", driving: "Confirm / Select")
             add("k_arrows", "Arrows", onFoot: "Phone / Menu Nav", driving: "Phone / Menu Nav")
@@ -69,10 +172,10 @@ private enum DeviceBindings {
         }
 
         if isPS {
-            let triColor: Color = isPS5 ? .white.opacity(0.9) : Color(red: 0.25, green: 0.85, blue: 0.55)
-            let cirColor: Color = isPS5 ? .white.opacity(0.9) : Color(red: 0.95, green: 0.38, blue: 0.38)
-            let crsColor: Color = isPS5 ? .white.opacity(0.9) : Color(red: 0.42, green: 0.68, blue: 1.0)
-            let sqColor: Color = isPS5 ? .white.opacity(0.9) : Color(red: 0.95, green: 0.48, blue: 0.78)
+            let triColor: Color = isPS5 ? .white.opacity(0.92) : Color(red: 0.25, green: 0.85, blue: 0.55)
+            let cirColor: Color = isPS5 ? .white.opacity(0.92) : Color(red: 0.95, green: 0.38, blue: 0.38)
+            let crsColor: Color = isPS5 ? .white.opacity(0.92) : Color(red: 0.42, green: 0.68, blue: 1.0)
+            let sqColor: Color = isPS5 ? .white.opacity(0.92) : Color(red: 0.95, green: 0.48, blue: 0.78)
             add("face_y", "△", onFoot: "Enter / Exit Vehicle", driving: "Exit Vehicle", tint: triColor)
             add("face_b", "○", onFoot: "Reload / Melee", driving: "Cinematic Camera", tint: cirColor)
             add("face_a", "✕", onFoot: "Sprint / Confirm", driving: "Sprint / Duck", tint: crsColor)
@@ -87,15 +190,18 @@ private enum DeviceBindings {
     }
 }
 
-// MARK: - Interactive Preview Card
+// MARK: - Interactive Preview & Live Tester Card
 
 struct ControllerPreviewCard: View {
     let kind: ControllerVisualKind
     let isAutoDetected: Bool
     let detectedName: String?
+    let deadzone: Double
+    let paused: Bool
     let accent: Color
     @Binding var layer: ControlLayer
 
+    @StateObject private var monitor = LivePadMonitor()
     @State private var hoveredID: String?
     @State private var pinnedID: String?
 
@@ -147,11 +253,21 @@ struct ControllerPreviewCard: View {
             .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.12)))
 
-            // Footer inspector
+            // Live controller axis & trigger readout strip when a physical pad is active
+            if kind != .keyboardMouse && monitor.connected {
+                liveTesterStrip
+            }
+
+            // Footer command inspector
             inspectorBar(specs: specs)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .card()
+        .onAppear { monitor.updatePolling(paused: paused) }
+        .onDisappear { monitor.stop() }
+        .onChange(of: paused) { _, isPaused in
+            monitor.updatePolling(paused: isPaused)
+        }
         .onChange(of: kind) { _, _ in
             hoveredID = nil
             pinnedID = nil
@@ -168,9 +284,35 @@ struct ControllerPreviewCard: View {
         return "Selected"
     }
 
+    private var liveTesterStrip: some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 6) {
+                Circle().fill(.green).frame(width: 7, height: 7)
+                Text("LIVE TESTER")
+                    .font(.caption2.weight(.bold).monospaced())
+                    .foregroundStyle(.green)
+            }
+            Text(String(format: "LS (%.2f, %.2f)", monitor.lsX, monitor.lsY))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.82))
+            Text(String(format: "RS (%.2f, %.2f)", monitor.rsX, monitor.rsY))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.82))
+            Spacer()
+            Text(String(format: "LT %3.0f%%  RT %3.0f%%", monitor.lt * 100, monitor.rt * 100))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.white.opacity(0.9))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.black.opacity(0.28), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.green.opacity(0.32)))
+    }
+
     private func inspectorBar(specs: [String: ControlSpec]) -> some View {
-        HStack(spacing: 10) {
-            if let id = activeID, let spec = specs[id] {
+        let inspectedID = activeID ?? monitor.pressed.sorted().first
+        return HStack(spacing: 10) {
+            if let id = inspectedID, let spec = specs[id] {
                 Text(spec.label)
                     .font(.caption.weight(.bold).monospaced())
                     .padding(.horizontal, 8)
@@ -190,7 +332,9 @@ struct ControllerPreviewCard: View {
                 Image(systemName: "hand.point.up.left.fill")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.55))
-                Text("Hover or click any button or key above to inspect both On-Foot and Driving commands.")
+                Text(monitor.connected
+                    ? "Press any button/trigger or move sticks to test live, or hover/click any label."
+                    : "Hover or click any button or key above to inspect both On-Foot and Driving commands.")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.65))
             }
@@ -206,7 +350,7 @@ struct ControllerPreviewCard: View {
     }
 
     private func isHighlighted(_ id: String) -> Bool {
-        activeID == id
+        activeID == id || (kind != .keyboardMouse && monitor.pressed.contains(id))
     }
 
     // MARK: - Gamepad Stage
@@ -219,14 +363,14 @@ struct ControllerPreviewCard: View {
             HStack(alignment: .center, spacing: 14) {
                 calloutColumn(ids: leftOrder, specs: specs, trailingAlign: true)
                 gamepadSilhouette(specs: specs)
-                    .frame(width: 256, height: 176)
+                    .frame(width: 276, height: 192)
                 calloutColumn(ids: rightOrder, specs: specs, trailingAlign: false)
             }
             .frame(maxWidth: .infinity)
 
             VStack(spacing: 12) {
                 gamepadSilhouette(specs: specs)
-                    .frame(width: 256, height: 176)
+                    .frame(width: 276, height: 192)
                 HStack(alignment: .top, spacing: 12) {
                     calloutColumn(ids: leftOrder, specs: specs, trailingAlign: false)
                     calloutColumn(ids: rightOrder, specs: specs, trailingAlign: false)
@@ -269,7 +413,7 @@ struct ControllerPreviewCard: View {
                         }
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(active ? .white.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                        .background(active ? .white.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: 6))
                     }
                     .buttonStyle(.plain)
                     .onHover { over in hoveredID = over ? id : (hoveredID == id ? nil : hoveredID) }
@@ -286,17 +430,17 @@ struct ControllerPreviewCard: View {
         let isPS = isPS5 || isPS4
 
         ZStack {
-            // Triggers L2/LT & R2/RT
-            triggerCap(id: "lt", label: specs["lt"]?.label ?? "LT")
-                .offset(x: -74, y: -66)
-            triggerCap(id: "rt", label: specs["rt"]?.label ?? "RT")
-                .offset(x: 74, y: -66)
+            // Triggers L2/LT & R2/RT with analog live fill
+            triggerCap(id: "lt", label: specs["lt"]?.label ?? "LT", value: monitor.lt)
+                .offset(x: -76, y: -74)
+            triggerCap(id: "rt", label: specs["rt"]?.label ?? "RT", value: monitor.rt)
+                .offset(x: 76, y: -74)
 
-            // Bumpers L1/LB & R1/RB
+            // Bumpers L1/LB & R1/RB completely clear above shell top edge
             bumperCap(id: "lb", label: specs["lb"]?.label ?? "LB")
-                .offset(x: -74, y: -50)
+                .offset(x: -76, y: -56)
             bumperCap(id: "rb", label: specs["rb"]?.label ?? "RB")
-                .offset(x: 74, y: -50)
+                .offset(x: 76, y: -56)
 
             // Main controller body shape
             ControllerShellShape(isPS: isPS)
@@ -316,21 +460,21 @@ struct ControllerPreviewCard: View {
                         .strokeBorder(.white.opacity(isPS5 ? 0.55 : 0.24), lineWidth: 1.2)
                 )
                 .shadow(color: .black.opacity(0.45), radius: 10, y: 5)
-                .frame(width: 224, height: 124)
-                .offset(y: 6)
+                .frame(width: 240, height: 128)
+                .offset(y: 12)
 
-            // DualSense dark inner core + blue light strips, or DualShock 4 touchpad
+            // DualSense inner trim + narrower touchpad, or DualShock 4 narrower touchpad
             if isPS5 {
                 DualSenseCenterTrim()
                     .fill(Color(white: 0.11))
-                    .frame(width: 112, height: 86)
-                    .offset(y: 22)
+                    .frame(width: 108, height: 84)
+                    .offset(y: 26)
 
                 TouchpadTrapezoid()
                     .fill(Color(white: 0.94))
                     .overlay(TouchpadTrapezoid().strokeBorder(Color(red: 0.28, green: 0.62, blue: 1.0).opacity(0.85), lineWidth: 1.6))
-                    .frame(width: 78, height: 34)
-                    .offset(y: -20)
+                    .frame(width: 60, height: 30)
+                    .offset(y: -14)
             } else if isPS4 {
                 RoundedRectangle(cornerRadius: 6)
                     .fill(Color(white: 0.10))
@@ -338,14 +482,14 @@ struct ControllerPreviewCard: View {
                         VStack(spacing: 0) {
                             Capsule()
                                 .fill(Color(red: 0.25, green: 0.65, blue: 1.0).opacity(0.85))
-                                .frame(width: 56, height: 3)
+                                .frame(width: 44, height: 3)
                                 .padding(.top, 2)
                             Spacer()
                         }
                     )
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.white.opacity(0.2), lineWidth: 1))
-                    .frame(width: 74, height: 36)
-                    .offset(y: -20)
+                    .frame(width: 60, height: 30)
+                    .offset(y: -14)
             } else {
                 // Xbox Nexus glowing badge
                 Circle()
@@ -357,55 +501,55 @@ struct ControllerPreviewCard: View {
                             .foregroundStyle(.white.opacity(0.85))
                     )
                     .frame(width: 20, height: 20)
-                    .offset(y: -22)
+                    .offset(y: -16)
             }
 
-            // Center utility pills (View / Share / Menu or Create / Options)
+            // Center utility pills positioned clear of touchpad, D-Pad & face buttons
             if isPS {
-                pillButton(id: "view", label: specs["view"]?.label ?? "Share", lightSurface: false)
-                    .offset(x: -50, y: -22)
-                pillButton(id: "menu", label: specs["menu"]?.label ?? "Opt", lightSurface: false)
-                    .offset(x: 50, y: -22)
+                pillButton(id: "view", label: isPS5 ? "Create" : "Share", lightSurface: false, compact: true)
+                    .offset(x: -44, y: -22)
+                pillButton(id: "menu", label: "Opt", lightSurface: false, compact: true)
+                    .offset(x: 44, y: -22)
                 Circle()
                     .fill(Color(white: 0.18))
                     .overlay(Circle().strokeBorder(.white.opacity(0.35), lineWidth: 1))
                     .frame(width: 14, height: 14)
-                    .offset(y: 12)
+                    .offset(y: 18)
             } else {
-                pillButton(id: "view", label: "⧉", lightSurface: false)
-                    .offset(x: -18, y: -4)
-                pillButton(id: "menu", label: "☰", lightSurface: false)
-                    .offset(x: 18, y: -4)
+                pillButton(id: "view", label: "⧉", lightSurface: false, compact: false)
+                    .offset(x: -20, y: 2)
+                pillButton(id: "menu", label: "☰", lightSurface: false, compact: false)
+                    .offset(x: 20, y: 2)
                 if specs["share"] != nil {
-                    pillButton(id: "share", label: "↑", lightSurface: false)
-                        .offset(y: 11)
+                    pillButton(id: "share", label: "↑", lightSurface: false, compact: false)
+                        .offset(y: 16)
                 }
             }
 
-            // Sticks + D-Pad layout (PS symmetrical vs Xbox asymmetrical)
+            // Sticks (with live position & deadzone ring) + D-Pad
             if isPS {
-                thumbstick(id: "ls", label: "LS", size: 30)
-                    .offset(x: -36, y: 20)
-                thumbstick(id: "rs", label: "RS", size: 30)
-                    .offset(x: 36, y: 20)
+                thumbstick(id: "ls", label: "LS", size: 30, x: monitor.lsX, y: monitor.lsY)
+                    .offset(x: -38, y: 26)
+                thumbstick(id: "rs", label: "RS", size: 30, x: monitor.rsX, y: monitor.rsY)
+                    .offset(x: 38, y: 26)
                 dpadWidget(id: "dpad", style: .playstation, lightSurface: isPS5)
-                    .offset(x: -68, y: -6)
+                    .offset(x: -78, y: -2)
             } else {
-                thumbstick(id: "ls", label: "LS", size: 32)
-                    .offset(x: -66, y: -10)
-                thumbstick(id: "rs", label: "RS", size: 32)
-                    .offset(x: 36, y: 20)
+                thumbstick(id: "ls", label: "LS", size: 32, x: monitor.lsX, y: monitor.lsY)
+                    .offset(x: -74, y: -4)
+                thumbstick(id: "rs", label: "RS", size: 32, x: monitor.rsX, y: monitor.rsY)
+                    .offset(x: 40, y: 26)
                 dpadWidget(
                     id: "dpad",
                     style: kind == .xboxSeries ? .xboxSeriesHybrid : .xboxOneCross,
                     lightSurface: false
                 )
-                .offset(x: -40, y: 20)
+                .offset(x: -42, y: 26)
             }
 
-            // 4 Face Buttons diamond
-            let faceCenterX: CGFloat = 68
-            let faceCenterY: CGFloat = -6
+            // 4 Face Buttons diamond (clear of Options pill & edges)
+            let faceCenterX: CGFloat = 78
+            let faceCenterY: CGFloat = -2
             faceButton(id: "face_y", spec: specs["face_y"])
                 .offset(x: faceCenterX, y: faceCenterY - 15)
             faceButton(id: "face_b", spec: specs["face_b"])
@@ -417,15 +561,28 @@ struct ControllerPreviewCard: View {
         }
     }
 
-    private func triggerCap(id: String, label: String) -> some View {
+    private func triggerCap(id: String, label: String, value: Float) -> some View {
         let active = isHighlighted(id)
+        let fillFrac = CGFloat(max(0, min(1, value)))
         return Button { togglePin(id) } label: {
-            Text(label)
-                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                .foregroundStyle(.white)
-                .frame(width: 34, height: 14)
-                .background(active ? accent : Color(white: 0.24), in: RoundedRectangle(cornerRadius: 4))
-                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.white.opacity(active ? 0.9 : 0.3)))
+            ZStack(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(Color(white: 0.24))
+                if fillFrac > 0.01 {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(accent.opacity(0.85))
+                        .frame(width: 36 * fillFrac)
+                } else if active {
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(accent)
+                }
+                Text(label)
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 14)
+            }
+            .frame(width: 36, height: 14)
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.white.opacity(active ? 0.9 : 0.3)))
         }
         .buttonStyle(.plain)
         .onHover { over in hoveredID = over ? id : (hoveredID == id ? nil : hoveredID) }
@@ -445,13 +602,13 @@ struct ControllerPreviewCard: View {
         .onHover { over in hoveredID = over ? id : (hoveredID == id ? nil : hoveredID) }
     }
 
-    private func pillButton(id: String, label: String, lightSurface: Bool) -> some View {
+    private func pillButton(id: String, label: String, lightSurface: Bool, compact: Bool) -> some View {
         let active = isHighlighted(id)
         return Button { togglePin(id) } label: {
             Text(label)
-                .font(.system(size: 7, weight: .bold))
+                .font(.system(size: compact ? 6.5 : 7.5, weight: .bold))
                 .foregroundStyle(lightSurface && !active ? .black : .white)
-                .padding(.horizontal, 4)
+                .padding(.horizontal, compact ? 3 : 4)
                 .frame(minWidth: 14, minHeight: 11)
                 .background(active ? accent : Color(white: 0.26), in: Capsule())
                 .overlay(Capsule().strokeBorder(.white.opacity(active ? 0.9 : 0.35)))
@@ -460,17 +617,26 @@ struct ControllerPreviewCard: View {
         .onHover { over in hoveredID = over ? id : (hoveredID == id ? nil : hoveredID) }
     }
 
-    private func thumbstick(id: String, label: String, size: CGFloat) -> some View {
+    private func thumbstick(id: String, label: String, size: CGFloat, x: Float, y: Float) -> some View {
         let active = isHighlighted(id)
+        let mag = hypot(Double(x), Double(y))
+        let pastDeadzone = monitor.connected && mag > deadzone
+        let dx = CGFloat(x) * 7.5
+        let dy = CGFloat(-y) * 7.5
+        let dzDiameter = max(6, size * CGFloat(min(0.95, deadzone * 1.8)))
+
         return Button { togglePin(id) } label: {
             ZStack {
                 Circle()
                     .fill(Color(white: 0.08))
-                    .frame(width: size + 6, height: size + 6)
+                    .frame(width: size + 8, height: size + 8)
+                Circle()
+                    .strokeBorder(accent.opacity(monitor.connected ? 0.45 : 0.18), lineWidth: 1)
+                    .frame(width: dzDiameter, height: dzDiameter)
                 Circle()
                     .fill(
                         RadialGradient(
-                            colors: [Color(white: 0.32), Color(white: 0.14)],
+                            colors: [Color(white: 0.34), Color(white: 0.14)],
                             center: .topLeading,
                             startRadius: 2,
                             endRadius: size * 0.7
@@ -478,11 +644,17 @@ struct ControllerPreviewCard: View {
                     )
                     .frame(width: size, height: size)
                     .overlay(
-                        Circle().strokeBorder(active ? accent : .white.opacity(0.38), lineWidth: active ? 2.2 : 1)
+                        Circle().strokeBorder(
+                            (active || pastDeadzone) ? accent : .white.opacity(0.38),
+                            lineWidth: (active || pastDeadzone) ? 2.2 : 1
+                        )
                     )
-                Text(label)
-                    .font(.system(size: 8, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.85))
+                    .overlay(
+                        Text(label)
+                            .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.85))
+                    )
+                    .offset(x: dx, y: dy)
             }
         }
         .buttonStyle(.plain)
@@ -561,7 +733,7 @@ struct ControllerPreviewCard: View {
             HStack(alignment: .center, spacing: 14) {
                 keyboardView(specs: specs)
                 mouseView(specs: specs)
-                    .frame(width: 158)
+                    .frame(width: 146)
             }
             .frame(maxWidth: .infinity)
 
@@ -574,38 +746,47 @@ struct ControllerPreviewCard: View {
     }
 
     private func keyboardView(specs: [String: ControlSpec]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            // Top / Function strip
+        VStack(alignment: .leading, spacing: 5) {
+            // Top strip
             HStack(spacing: 5) {
-                keyCap("Esc", short: shortCmd(specs["k_esc"], "Pause"), id: "k_esc", specs: specs, width: 44)
+                keyCap("Esc", short: shortCmd(specs["k_esc"], "Pause"), id: "k_esc", specs: specs, width: 42)
                 keyCap("`", short: "Resync", id: "k_backtick", specs: specs, width: 40)
                 Spacer(minLength: 4)
-                keyCap("Arrows", short: "Phone/UI", id: "k_arrows", specs: specs, width: 66)
-                keyCap("Enter", short: "Select", id: "k_enter", specs: specs, width: 54)
+                keyCap("Arrows", short: "Phone/UI", id: "k_arrows", specs: specs, width: 62)
+                keyCap("Enter", short: "Select", id: "k_enter", specs: specs, width: 52)
             }
-            // Q W E R T row (subset of mapped gaming cluster)
+            // Q W E R T row
             HStack(spacing: 5) {
-                keyCap("Tab", short: shortCmd(specs["k_tab"], "Wheel"), id: "k_tab", specs: specs, width: 44)
-                keyCap("Q", short: layer == .onFoot ? "Cover" : "Radio", id: "k_q", specs: specs, width: 44)
-                keyCap("W", short: layer == .onFoot ? "Forward" : "Throttle", id: "k_w", specs: specs, width: 48, primary: true)
-                keyCap("E", short: layer == .onFoot ? "Interact" : "Horn", id: "k_e", specs: specs, width: 44)
-                keyCap("R", short: layer == .onFoot ? "Reload" : "Action", id: "k_r", specs: specs, width: 44)
-                keyCap("H", short: layer == .driving ? "Lights" : "Light", id: "k_h", specs: specs, width: 42)
+                keyCap("Tab", short: layer == .onFoot ? "Wheel" : "Weapon", id: "k_tab", specs: specs, width: 42)
+                keyCap("Q", short: layer == .onFoot ? "Cover" : "Radio", id: "k_q", specs: specs, width: 42)
+                keyCap("W", short: layer == .onFoot ? "Forward" : "Throttle", id: "k_w", specs: specs, width: 46, primary: true)
+                keyCap("E", short: layer == .onFoot ? "Interact" : "Horn", id: "k_e", specs: specs, width: 42)
+                keyCap("R", short: layer == .onFoot ? "Reload" : "Action", id: "k_r", specs: specs, width: 42)
+                keyCap("T", short: "Phone", id: "k_t", specs: specs, width: 42)
             }
             // Home row
             HStack(spacing: 5) {
-                keyCap("Shift", short: layer == .onFoot ? "Sprint" : "Lean", id: "k_shift", specs: specs, width: 48)
-                keyCap("A", short: layer == .onFoot ? "Left" : "Steer L", id: "k_a", specs: specs, width: 44, primary: true)
-                keyCap("S", short: layer == .onFoot ? "Back" : "Brake", id: "k_s", specs: specs, width: 48, primary: true)
-                keyCap("D", short: layer == .onFoot ? "Right" : "Steer R", id: "k_d", specs: specs, width: 44, primary: true)
-                keyCap("F", short: layer == .onFoot ? "Vehicle" : "Exit", id: "k_f", specs: specs, width: 46)
+                keyCap("Shift", short: layer == .onFoot ? "Sprint" : "Lean", id: "k_shift", specs: specs, width: 44)
+                keyCap("A", short: layer == .onFoot ? "Left" : "Steer L", id: "k_a", specs: specs, width: 42, primary: true)
+                keyCap("S", short: layer == .onFoot ? "Back" : "Brake", id: "k_s", specs: specs, width: 44, primary: true)
+                keyCap("D", short: layer == .onFoot ? "Right" : "Steer R", id: "k_d", specs: specs, width: 42, primary: true)
+                keyCap("F", short: layer == .onFoot ? "Vehicle" : "Exit", id: "k_f", specs: specs, width: 42)
+                keyCap("G", short: "Throw", id: "k_g", specs: specs, width: 40)
+                keyCap("H", short: "Lights", id: "k_h", specs: specs, width: 40)
             }
-            // Bottom modifier row
+            // Bottom Z X C V M row
+            HStack(spacing: 5) {
+                keyCap("Z", short: "Radar", id: "k_z", specs: specs, width: 40)
+                keyCap("X", short: layer == .driving ? "Duck" : "Action", id: "k_x", specs: specs, width: 40)
+                keyCap("C", short: "Behind", id: "k_c", specs: specs, width: 40)
+                keyCap("V", short: "Camera", id: "k_v", specs: specs, width: 40)
+                keyCap("M", short: "Menu", id: "k_m", specs: specs, width: 42)
+            }
+            // Modifiers + Space
             HStack(spacing: 5) {
                 keyCap("Ctrl", short: layer == .onFoot ? "Crouch" : "Pitch", id: "k_ctrl", specs: specs, width: 48)
-                keyCap("C", short: "Behind", id: "k_c", specs: specs, width: 40)
-                keyCap("V", short: "Camera", id: "k_v", specs: specs, width: 42)
-                keyCap("Space", short: layer == .onFoot ? "Jump" : "Brake", id: "k_space", specs: specs, width: 108)
+                keyCap("Alt", short: "Wheel", id: "k_alt", specs: specs, width: 44)
+                keyCap("Space", short: layer == .onFoot ? "Jump" : "Brake", id: "k_space", specs: specs, width: 120)
             }
         }
         .padding(10)
@@ -644,7 +825,7 @@ struct ControllerPreviewCard: View {
                     .foregroundStyle(.white.opacity(active ? 1.0 : 0.72))
                     .lineLimit(1)
             }
-            .frame(width: width, height: 34)
+            .frame(width: width, height: 32)
             .background(fill, in: RoundedRectangle(cornerRadius: 7))
             .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(stroke, lineWidth: active ? 1.5 : 1))
         }
@@ -765,7 +946,6 @@ private struct ControllerShellShape: InsettableShape {
 
         var p = Path()
         if isPS {
-            // DualSense / DualShock sculpted silhouette with angled outward horns
             p.move(to: CGPoint(x: x0 + w * 0.24, y: y0 + h * 0.04))
             p.addLine(to: CGPoint(x: x0 + w * 0.76, y: y0 + h * 0.04))
             p.addCurve(
@@ -801,7 +981,6 @@ private struct ControllerShellShape: InsettableShape {
             )
             p.closeSubpath()
         } else {
-            // Xbox contoured body with rounded shoulders and ergonomic grips
             p.move(to: CGPoint(x: x0 + w * 0.26, y: y0 + h * 0.03))
             p.addQuadCurve(
                 to: CGPoint(x: x0 + w * 0.50, y: y0 + h * 0.07),

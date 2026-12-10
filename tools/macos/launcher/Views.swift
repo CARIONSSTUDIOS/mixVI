@@ -723,11 +723,13 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .card()
 
-            // Visual interactive preview of the detected or selected device
+            // Visual interactive preview & live tester of the detected or selected device
             ControllerPreviewCard(
                 kind: model.resolvedVisualDevice,
                 isAutoDetected: model.inputProfile == .auto,
                 detectedName: model.connectedPads.first?.name,
+                deadzone: model.stickDeadzone,
+                paused: model.activity == .playing,
                 accent: model.theme.accent,
                 layer: $controlLayer
             )

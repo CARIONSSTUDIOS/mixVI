@@ -20,6 +20,7 @@ mod run;
 mod shader;
 #[cfg(windows)]
 mod translate;
+mod workers;
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;

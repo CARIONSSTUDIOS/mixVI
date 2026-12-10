@@ -110,6 +110,15 @@ trap stop_game EXIT
 trap 'exit 130' INT TERM HUP
 before=$(/usr/bin/pgrep -f -- "mix.exe" 2>/dev/null | tr '\n' ' ')
 if [ -z "$attach" ]; then
+    # The same preparation the bench runs do, outside the windows: a profile of
+    # a cold cache measures the pipeline compiles, not the passes
+    # (`MIX_BENCH_PREWARM=0` leaves the cache as it is).
+    if [ "${MIX_BENCH_PREWARM:-1}" = 1 ]; then
+        say "preparing the shader and pipeline caches"
+        mkdir -p "$out_root"
+        sh "$repo/tools/macos/play-main-mac.sh" --prepare "$exe" >"$out_root/prewarm.log" 2>&1 ||
+            { say "preparation failed, see $out_root/prewarm.log"; exit 1; }
+    fi
     say "starting the game"
     : > "$log"
     (

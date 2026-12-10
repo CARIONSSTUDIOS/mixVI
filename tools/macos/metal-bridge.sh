@@ -581,7 +581,18 @@ static void mark_archive_dirty_on_queue(void)
 {
     u64 n = atomic_fetch_add(&archive_dirty_count, 1) + 1;
     if (!archive_save_queue) return;
-    if (n >= 64) {
+    // Each save serializes the whole shard, and the system's archiver leaves
+    // a gpuarchiver-* folder of its own in the app's cache folder per save
+    // that is never reused: at 64 adds a save, a long session left about
+    // 7,000 of them a day (gigabytes). Saving in bigger batches
+    // (`MIX_METAL_ARCHIVE_SAVE_EVERY`, 256 by default) cuts that; the 15 s
+    // timer below still saves a smaller batch.
+    static u64 save_every;
+    if (!save_every) {
+        u64 v = env_u64("MIX_METAL_ARCHIVE_SAVE_EVERY", 256);
+        save_every = v ? v : 256;
+    }
+    if (n >= save_every) {
         save_archive_on_queue();
         return;
     }

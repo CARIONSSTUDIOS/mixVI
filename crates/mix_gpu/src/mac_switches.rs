@@ -942,6 +942,28 @@ pub(crate) fn sample_mask() -> bool {
     })
 }
 
+/// Whether the host reads denormals as zeros, in its compares and in its
+/// products (`mix_shader::emit::Options::host_daz`, `lower::Mac::fast_flush`,
+/// `Lower::daz`): only with `MIX_SHADER_DAZ=1`. Apple GPUs, where a denormal
+/// operand of a compare or a product is its zero, as the console's IEEE-off
+/// mode reads it; the translation is then exact and the flush of an operand
+/// is one compare, or nothing at all for a minimum or maximum (measured
+/// 1.10 % of the translation, 6.70 % more from the legacy multiply's
+/// operands, `~/MIXVI-runs/shadercost/report.md`). Off, the flush is read
+/// off the exponent bits, which is exact on any host.
+pub(crate) fn host_daz() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MIX_SHADER_DAZ").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "MIX_SHADER_DAZ=1: the translation reads a denormal as its zero, as the host's compares and products do"
+            );
+        }
+        on
+    })
+}
+
 /// `MIX_DISPATCH_CLAMPS`'s rule: on only for `1`.
 fn dispatch_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")

@@ -931,6 +931,15 @@ pub struct Options {
     /// reader's own half. Without half-local reads that hand-over is always
     /// made, as in VIctory-macOS. The shader cache keys on it.
     pub halves_across: bool,
+    /// The host reads denormals as zeros: its compares and its products
+    /// answer with one compare where the lowering otherwise reads a value's
+    /// exponent bits, and a minimum or maximum needs no flush at all
+    /// (`lower::Mac::fast_flush`, `Lower::daz`; Apple GPUs, `MIX_SHADER_DAZ`).
+    /// The console runs with IEEE mode off, so a host that flushes is the
+    /// console's own arithmetic and the flush of its operands is the
+    /// identity. Exact only on such a host, so off unless a run asks, and a
+    /// frame that looked right decided it. The shader cache keys on it. Mac.
+    pub host_daz: bool,
     /// The dwords of one console load (`s_buffer_load_dwordx2` to `x16`
     /// from a raw view, `global_load_dwordx2` to `x4`) are read by one
     /// `rawBufferLoad` for every four of them, not one each, where the
@@ -1868,9 +1877,10 @@ fn emit_form_with(
             uniform_strict: options.halves_uniform_strict,
             halves_order: options.halves_order,
             fast_first: options.halves_fast_first,
-            // c9 removed the `Options` fields these two read; main's shader
-            // shortcuts that use them stay off, as on c9.
-            fast_flush: false,
+            // The host reads denormals as zeros (`Options::host_daz`,
+            // `MIX_SHADER_DAZ`). `fast_math`'s rules are the translation
+            // now and nothing reads it.
+            fast_flush: options.host_daz,
             fast_math: false,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,

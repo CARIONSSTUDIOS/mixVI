@@ -6020,7 +6020,7 @@ mod tests {
     }
 
     /// `MIX_METAL_KEEP_STALE`: a slot whose *own* picture is not made yet
-    /// (the copy went, the record still names that texture) keeps the one it
+    /// (the record asks for another block view of the same texture) keeps the one it
     /// showed, still marked to be made again, and the draw that samples it
     /// makes the copy as before. This is the case the switch was written for:
     /// a camera cut needs many pictures at once and the stand-in reads black.
@@ -6047,7 +6047,11 @@ mod tests {
         // SAFETY: a fresh page for the title heap records.
         let address = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
         assert_ne!(address, 0);
-        let own = crate::resource::test_texture_mips(64, 64, 28, 0, 4);
+        const BC1_UNORM: u32 = 71;
+        const BC4_UNORM: u32 = 80;
+        const TEXTURE2D: u32 = 4;
+        const DEFAULT_COMPONENT_MAPPING: u32 = 5768;
+        let own = crate::resource::test_texture_mips(64, 64, BC1_UNORM, 0, 4);
         let (memory, _) = crate::resource::texture_memory(own).unwrap();
 
         super::super::record(address, super::super::View::Shader(own as usize, None));
@@ -6055,11 +6059,10 @@ mod tests {
         let shown = heap.tex_at(0).expect("the picture it shows");
         let shown_view = heap.probe_entry(0).unwrap().1.view;
 
-        // The copy goes and the slot is made again, with the record still
-        // naming that same texture: the slot's own picture is late, which is
-        // not another texture's.
-        crate::metal::texture::forget_at(memory as u64);
-        assert_eq!(heap.requeue_texture(&shown), 1, "the slot is made again");
+        // BC4 uses the same block size but needs a separate Metal copy. A
+        // non-creating sync waits for it while the slot still names this memory.
+        let view = [BC4_UNORM, TEXTURE2D, DEFAULT_COMPONENT_MAPPING, 0, 0, 4, 0, 0, 0, 0];
+        super::super::record(address, super::super::View::Shader(own as usize, Some(view)));
         heap.mirror(0, address);
         assert!(heap.deferred_at(0), "the slot is still to be made again");
         assert!(
@@ -6072,9 +6075,11 @@ mod tests {
             "a draw samples that same texture's last picture, not zeros"
         );
 
-        // The draw that samples it makes the new copy, as before.
+        // The draw that samples it makes the new copy and keeps the address.
         heap.sync_indices(&mut [(0, address)], true);
-        assert_eq!(heap.tex_at(0).unwrap().memory, memory as usize);
+        let current = heap.tex_at(0).unwrap();
+        assert_eq!(current.memory, memory as usize);
+        assert!(!Arc::ptr_eq(&current, &shown));
         assert!(!heap.deferred_at(0));
 
         drop(heap);

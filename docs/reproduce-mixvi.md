@@ -308,6 +308,19 @@ The visible replay passed the earlier prison failure point and ended at the 690-
 
 This replay covers the opening and prison. It gives a single successful data point for named retention with cold reap and the earlier span setting. Repeat with the span override unset before changing the regular launch profile.
 
+#### Cold reap without the span override
+
+A full replay on `d864d7c6` kept `MIX_METAL_KEEP_NAMED_RESIDENT=1` and `MIX_METAL_REAP_COLD=1`, left `MIX_METAL_SPAN_BUDGET_MB` unset, and kept the texture-queue shortcut off. It reused the prepared 28,161 of 28,164 Metal pipelines on the same 16 GB M4 route at 1080p spatial MetalFX. It passed the earlier prison hang, reached the teller and finished at the 1,180-second bound with zero Metal command errors.
+
+| Game-time window | Median FPS | Present p95, ms | Longest gap, ms | Median GPU busy, ms | Median encode, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Diner transition, +350 to +415 s | 11.27 | 178.0 | 563.0 | 85.9 | 15.6 |
+| Prison cell to corridor, +475 to +605 s | 13.99 | 82.1 | 188.3 | 70.7 | 10.5 |
+| Bank sequence, +860 to +1000 s | 11.61 | 131.7 | 813.1 | 89.2 | 12.1 |
+| Teller, +960 to +1000 s | 12.00 | 115.3 | 189.5 | 87.5 | 10.7 |
+
+Peak Metal allocation was 8,753 MiB, peak process RSS was 4,914 MiB, peak CPU staging was 2,200 MiB, and machine-wide swap rose from 2,622 to a peak of 4,458 MiB. The two prison shots showed hair, shoulders and bunk detail. The prison frame-time tail improved relative to the shorter replay with the span override, while the diner transition had a longer gap. The teller image continued to show clipped highlights at two captures 40 game seconds apart. The regular launch profile still leaves cold reap opt-in while this one-run comparison is repeated.
+
 #### Streamed mip extent comparison
 
 Both visible runs used `92b27727` on the base M4 with 16 GB, 1080p spatial MetalFX, `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, and the same script and isolated starting profile. Set `MIX_LARP_MATCH_MIP_EXTENT=0` for the control and `1` for the trial. Each arm ended at the 780-second bound. Pass `--set MIX_PREWARM=1` to the benchmark to prepare each arm with the full environment before timing it, then verify that the timed launch reused the receipt. With `MIX_PREBUILD_PACK_COMPUTE=1`, both preparation passes resolved 28,161 of 28,164 pack records with zero archive queue skips and zero rescue drops.

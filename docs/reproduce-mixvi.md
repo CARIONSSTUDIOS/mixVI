@@ -252,6 +252,8 @@ The follow-up adjusted the recorded movement timings for a fresh test profile. I
 
 The prison cell and corridor captures still show gaps in the ponytail and uniform. The affected cell capture had 106 MiB evicted and no nearby pipeline skips. The bank counter and hood highlights still clipped. These captures establish the remaining visual failures with the upload-failure guard enabled.
 
+With `MIX_METAL_KEEP_NAMED_RESIDENT=1`, each residency scan now reads a descriptor chunk once and the span budget looks up protected buffers in that snapshot. The native Metal descriptor fixture verifies that an active slot protects its backing and that clearing the slot removes this protection. Set `MIX_METAL_TRACE_REAP_MS=3` to time the `named descriptor spans` and `named descriptor buffers` scans in a visible comparison.
+
 ### Extended prison replay
 
 Keep the internal log, the 11,100 MiB soft residency target and root trimming from the 250-second comparison. For the recorded run, enable `MIX_METAL_BUFFER_METADATA_ONCE=1` and leave section reuse off. Append `,247:W:6,262:W:6,279:W:6,298:W:6,321:W:6,347:W:6` to its `MIX_KEYS` sequence. End at +650 s or the first Metal out-of-memory error. Record the furthest scene reached.

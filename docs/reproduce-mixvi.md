@@ -307,7 +307,15 @@ Use `MIX_METAL_PROBE_FRAME=request:2`, `MIX_METAL_TRACE_LIGHTING_SURFACES=1`, `M
 
 In the dayroom capture, a dark face had nonzero base color in the material input. Its corresponding lighting output had near-zero RGB before compositing or MetalFX. At the bank, bright areas were already high in the HDR lighting output. In the subsequent composite, 2.5% of sampled pixels had at least one RGB channel at its maximum. These captures locate both symptoms before upscaling. They leave the contributing light inputs and shaders to be isolated.
 
-A follow-up used the same runtime and bridge, the same controls and profile, and the original seven hashes in `MIX_HALVES_WHOLE_WAVE_LDS`. Both arms began with the same archive and shader seeds and reused validated receipts. The follow-up ended at the 720-second bound with zero Metal command errors. The original list reached 13.22 median FPS from +475 to +605 game seconds, with a 90.2 ms present interval p95, a 286.2 ms longest gap and 75.4 ms median GPU busy time. The capture at +475 shows darker shadowed bunk and uniform details than the updated list. Dayroom faces still go dark with both lists. The normal profile retains the updated shaders while the individual changes are measured.
+A follow-up used the same runtime and bridge, the same controls and profile, and the original seven hashes in `MIX_HALVES_WHOLE_WAVE_LDS`. Both arms began with the same archive and shader seeds and reused validated receipts. The follow-up ended at the 720-second bound with zero Metal command errors. The original list reached 13.22 median FPS from +475 to +605 game seconds, with a 90.2 ms present interval p95, a 286.2 ms longest gap and 75.4 ms median GPU busy time. The capture at +475 shows darker shadowed bunk and uniform details than the updated list. Dayroom faces still go dark with both lists.
+
+##### Prison and bank replay with four lighting updates
+
+The standard launcher leaves `CS_GenerateShaderBinOffsets` (`8dd8d739047fe557`) out of the whole-wave LDS list. It keeps the other four lighting shader updates. Set `MIX_HALVES_SHADER_BIN_LDS=1` to add the shader-bin offset update for comparison. An explicit `MIX_HALVES_WHOLE_WAVE_LDS` list takes precedence.
+
+The four-shader profile ran at 14.35 and 14.31 median FPS between +475 and +605 game seconds in two separate visible runs. In the longer run the p95 present interval was 88.7 ms, the longest gap was 220.2 ms and median GPU busy time was 70.9 ms. The replay kept the brighter cell details, reached the bank teller and finished at the 1,180-second bound with zero Metal command errors. From +860 to +1,000 game seconds, it measured 11.27 median FPS, a 125.4 ms p95 present interval and a 604.7 ms worst gap. The bank highlights still clip. Both runs enabled the upload-failure guard and the optional prebuild of the three packed compute programs.
+
+Peak Metal allocation in the full replay was 8,804 MiB. Process RSS peaked at 5,017 MiB and system swap rose from 2,334 to 4,808 MiB. All three peaks were higher than in the five-shader replay.
 
 ### Extended prison replay
 

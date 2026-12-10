@@ -25,6 +25,9 @@ cat > "$fixture/wine/bin/wine" <<'EOF'
 #!/bin/sh
 printf '%s %s %s %s\n' "$2" "${MTL_HUD_ENABLED-unset}" "${MIX_METAL_FPS_OVERLAY-unset}" \
     "${MIX_ALPHA_LIGHT-unset}"
+if [ "${FIXTURE_LIGHTING_LDS:-0}" = 1 ]; then
+    printf '%s\n' "$MIX_HALVES_WHOLE_WAVE_LDS"
+fi
 if [ -n "${FIXTURE_PREPARED_CACHE:-}" ]; then
     [ "$MIX_METAL_CACHE" = "$FIXTURE_PREPARED_CACHE" ] &&
         [ "$MIX_SHADER_CACHE_DIR" = "Z:$FIXTURE_PREPARED_CACHE/shaders" ] || exit 1
@@ -70,6 +73,8 @@ check() {
     fi
 }
 
+unset FIXTURE_LIGHTING_LDS MIX_HALVES_WHOLE_WAVE_LDS MIX_HALVES_SHADER_BIN_LDS
+
 MIX_GAME_MODE=0 check 'prewarm unset 1
 run unset 1 1' fixture.exe
 MIX_METAL_DLL= MIX_GAME_MODE=0 check 'prewarm unset 1
@@ -105,6 +110,17 @@ MIX_METAL_HUD=1 check 'prewarm unset 1
 fullscreen launch
 run 1 0 1' fixture.exe
 MIX_GAME_MODE=1 check 'translate unset 1 1' --prebuild "$fixture/shader-pack"
+default_lds=$(FIXTURE_LIGHTING_LDS=1 sh "$fixture/tools/macos/play-main-mac.sh" --prebuild "$fixture/shader-pack" | tail -1)
+exact_lds=$(FIXTURE_LIGHTING_LDS=1 MIX_HALVES_SHADER_BIN_LDS=1 sh "$fixture/tools/macos/play-main-mac.sh" --prebuild "$fixture/shader-pack" | tail -1)
+[ "$exact_lds" = "${default_lds%,ce2378e5e8711aad},8dd8d739047fe557,ce2378e5e8711aad" ]
+case ",$default_lds," in
+    *,8dd8d739047fe557,*) echo 'shader-bin offset synchronization unexpectedly defaulted on' >&2; exit 1 ;;
+esac
+(
+    FIXTURE_LIGHTING_LDS=1 MIX_HALVES_SHADER_BIN_LDS=1 MIX_HALVES_WHOLE_WAVE_LDS=11276d0c8bbe180a \
+        check 'translate unset 1 1
+11276d0c8bbe180a' --prebuild "$fixture/shader-pack"
+)
 FIXTURE_PREPARED_CACHE="$fixture/ready build" MIX_PREWARM_REBUILD=1 MIX_GAME_MODE=0 MIX_METAL_HUD=0 \
     check 'run unset 1 1' fixture.exe
 

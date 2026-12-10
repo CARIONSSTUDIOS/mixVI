@@ -266,9 +266,13 @@ case "${MIX_BVH_BUILDER:-}" in
   *) d MIX_ALPHA_LIGHT 0 ;;
 esac
 d MIX_RAY_SKIP activate,shadow
-# Include larp's 5 core irradiance/cluster/local-light/sky-probe hashes while
-# keeping the hair shadow mask and decal/light-atlas suspects out.
-d MIX_HALVES_WHOLE_WAVE_LDS 03e3e26783a5799b,fd8393c7f4e0e3da,7168dd781ca7efb9,d2b169b82f67ec5b,edb8e66237fc38e6,049459e0c78e0d50,11276d0c8bbe180a,c4183d3cbee28e8e,e4a9f58e3acfcf7b,136986812880cead,8dd8d739047fe557,ce2378e5e8711aad
+# Keep four of larp's lighting shaders in the default LDS list. The
+# shader-bin offset pass is opt-in after the M4 prison comparison.
+lighting_lds=03e3e26783a5799b,fd8393c7f4e0e3da,7168dd781ca7efb9,d2b169b82f67ec5b,edb8e66237fc38e6,049459e0c78e0d50,11276d0c8bbe180a,c4183d3cbee28e8e,e4a9f58e3acfcf7b,136986812880cead
+if [ "${MIX_HALVES_SHADER_BIN_LDS:-0}" = 1 ]; then
+  lighting_lds="$lighting_lds,8dd8d739047fe557"
+fi
+d MIX_HALVES_WHOLE_WAVE_LDS "$lighting_lds,ce2378e5e8711aad"
 d MIX_NULL_PAGE 1
 d MIX_METAL_BC_CASTS 1
 d MIX_NO_DEPTH_WRITE edc1cad8ffb79bc9

@@ -41,6 +41,13 @@ printf 'fullscreen launch\n'
 wine="$1"; shift 2
 exec "$wine" "$@"
 EOF
+cat > "$fixture/tools/macos/metal-bridge.sh" <<'EOF'
+set -eu
+[ "$3" = --ensure ]
+[ "${FIXTURE_BRIDGE_FAIL:-0}" != 1 ] || exit 5
+mkdir -p "$1/x86_64-windows" "$1/x86_64-unix"
+touch "$1/x86_64-windows/mix_metal.dll" "$1/x86_64-unix/mix_metal.so" "$1/ensure-called"
+EOF
 chmod +x "$fixture/bin/cargo" "$fixture/wine/bin/wine"
 touch "$fixture/converter" "$fixture/shader-pack"
 unset MTL_HUD_ENABLED MIX_METAL_HUD MIX_METAL_FPS_OVERLAY MIX_GAME_MODE MIX_PREWARM_REBUILD
@@ -61,6 +68,18 @@ check() {
 }
 
 MIX_GAME_MODE=0 check 'prewarm unset 1
+run unset 1' fixture.exe
+MIX_METAL_DLL= MIX_GAME_MODE=0 check 'prewarm unset 1
+run unset 1' fixture.exe
+[ -f "$fixture/target/metal/ensure-called" ]
+if FIXTURE_BRIDGE_FAIL=1 MIX_METAL_DLL= MIX_GAME_MODE=0 \
+    sh "$fixture/tools/macos/play-main-mac.sh" fixture.exe >"$fixture/failed-bridge"; then
+    echo 'play unexpectedly succeeded after bridge validation failed' >&2
+    exit 1
+fi
+[ ! -s "$fixture/failed-bridge" ]
+MIX_METAL_DLL= MIX_METAL_BRIDGE_DIR="$fixture/target/metal" FIXTURE_BRIDGE_FAIL=1 MIX_GAME_MODE=0 \
+    check 'prewarm unset 1
 run unset 1' fixture.exe
 MIX_METAL_HUD=1 MIX_GAME_MODE=0 check 'prewarm unset 1
 run 1 0' fixture.exe

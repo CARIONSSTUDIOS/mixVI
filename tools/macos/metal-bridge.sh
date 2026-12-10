@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the bridge to Metal for MIX_GPU=metal (crates/mix_gpu/src/metal):
-#   tools/macos/metal-bridge.sh OUTPUT_DIR WINDOWS_CC
+#   tools/macos/metal-bridge.sh OUTPUT_DIR WINDOWS_CC [--ensure]
 # It writes OUTPUT_DIR/x86_64-unix/mix_metal.so, an x86_64 macOS library
 # that calls Metal, and OUTPUT_DIR/x86_64-windows/mix_metal.dll, a PE stub
 # marked as a Wine builtin DLL. Wine loads the stub with the library as its
@@ -16,13 +16,41 @@
 set -e
 out="$1"
 cc="$2"
-[ -n "$out" ] && [ -n "$cc" ] || { echo "usage: $0 OUTPUT_DIR WINDOWS_CC" >&2; exit 2; }
+mode="${3:-build}"
+if [ -z "$out" ] || [ -z "$cc" ] || { [ "$mode" != build ] && [ "$mode" != --ensure ]; }; then
+    echo "usage: $0 OUTPUT_DIR WINDOWS_CC [--ensure]" >&2
+    exit 2
+fi
 mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
+if [ "${4:-}" != locked ]; then
+    exec /usr/bin/lockf -k "$out/.mix-metal-build.lock" /bin/sh "$0" "$out" "$cc" "$mode" locked
+fi
 so="$out/x86_64-unix/mix_metal.so"
 dll="$out/x86_64-windows/mix_metal.dll"
+receipt="$out/.mix-metal-build"
+cc_file="$(command -v "$cc")"
+
+# The receipt covers the build inputs and both outputs. Hash contents so
+# restoring a file with an old timestamp or replacing one output is detected.
+fingerprint() {
+    for input do
+        digest="$(shasum -a 256 <"$input")" || return 1
+        printf '%s\n' "${digest%% *}"
+    done
+}
+
+sources="$(fingerprint "$0" "$cc_file")"
+if [ "$mode" = --ensure ] && [ -s "$receipt" ] && [ -s "$so" ] && [ -s "$dll" ]; then
+    if built="$(fingerprint "$so" "$dll")" && [ "$(cat "$receipt")" = "$(printf '%s\n' "$sources" "$built")" ]; then
+        exit 0
+    fi
+fi
+
+printf '%s\n' "Preparing the native Metal bridge" >&2
 so_tmp="$so.tmp.$$"
 dll_tmpdir=$(mktemp -d); dll_tmp="$dll_tmpdir/mix_metal.dll"
-trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
+receipt_tmp="$receipt.tmp.$$"
+trap 'rm -f "$so_tmp" "$dll_tmp" "$receipt_tmp"; rmdir "$dll_tmpdir" 2>/dev/null || true' EXIT
 
 build_commit=$(git rev-parse --short HEAD 2>/dev/null || echo "")
 build_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
@@ -8117,5 +8145,12 @@ pe=$(od -An -t u4 -j 60 -N 4 "$dll_tmp" | tr -d ' ')
 [ "$pe" -ge 96 ] || { echo "$dll: PE header at $pe, inside the builtin mark" >&2; exit 1; }
 { printf 'Wine builtin DLL'; head -c 16 /dev/zero; } | dd of="$dll_tmp" bs=1 seek=64 conv=notrunc 2>/dev/null
 nm -gU "$so_tmp" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
+[ "$(fingerprint "$0" "$cc_file")" = "$sources" ] || {
+    echo "Metal bridge sources changed during the build. Launch again to build the current version." >&2
+    exit 1
+}
+built="$(fingerprint "$so_tmp" "$dll_tmp")"
+printf '%s\n' "$sources" "$built" >"$receipt_tmp"
 mv -f "$so_tmp" "$so"
 mv -f "$dll_tmp" "$dll"
+mv -f "$receipt_tmp" "$receipt"

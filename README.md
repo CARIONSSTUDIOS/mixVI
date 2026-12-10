@@ -89,7 +89,7 @@ mixVI's own fixes to the texture system keep a handle's texture in place until a
 
 ## Play
 
-Use `MIX_*` for runtime switches, `tools/macos/mix.sh` for the command-line launcher, and `mix.toml` for local configuration. An existing `victory.toml` is read when `mix.toml` is absent. Rebuild the Metal bridge after upgrading from a build that used the old executable and bridge names.
+Use `MIX_*` for runtime switches, `tools/macos/mix.sh` for the command-line launcher, and `mix.toml` for local configuration. An existing `victory.toml` is read when `mix.toml` is absent.
 
 ```sh
 game_dir="/Volumes/YourDrive/YourGameFolder"
@@ -98,7 +98,7 @@ export MIX_MIXVI_PROFILE=1
 tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console series-s
 ```
 
-The first launch shows shader translation and pipeline build progress. An earlier cold build took about 11 minutes on an M4. Later launches can reuse the prepared caches. When the optional local larp tables are available, the log reports the texture and rain hooks and the applied code patches.
+The standard launcher checks the bundled Metal bridge and rebuilds it when its sources or outputs have changed. The first launch shows shader translation and pipeline build progress. An earlier cold build took about 11 minutes on an M4. Later launches can reuse the prepared caches. When the optional local larp tables are available, the log reports the texture and rain hooks and the applied code patches.
 
 To rebuild every shader and pipeline from scratch, set `MIX_PREWARM_REBUILD=1`. Each larp piece can be turned off for a comparison: `MIX_LARP_MIPS=0`, `MIX_LARP_LANE_PAIRS=0`, `MIX_LARP_RAIN=0`. [docs/macos.md](docs/macos.md) lists every switch.
 

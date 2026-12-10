@@ -116,6 +116,12 @@ if [ "${MIX_GPU:-}" = metal ]; then
   metal_dll="$metal_root/x86_64-windows/mix_metal.dll"
   metal_so="$metal_root/x86_64-unix/mix_metal.so"
   if [ -z "${MIX_METAL_DLL:-}" ]; then
+    if [ -z "${MIX_METAL_BRIDGE_DIR:-}" ]; then
+      (cd "$repo_root" && sh tools/macos/metal-bridge.sh "$metal_root" tools/macos/gnullvm-cc.sh --ensure) || {
+        echo "play-main-mac.sh: native Metal bridge preparation failed" >&2
+        exit 1
+      }
+    fi
     if [ ! -f "$metal_dll" ] || [ ! -f "$metal_so" ]; then
       echo "play-main-mac.sh: native Metal bridge is missing; build it with: sh tools/macos/metal-bridge.sh target/metal tools/macos/gnullvm-cc.sh" >&2
       exit 1

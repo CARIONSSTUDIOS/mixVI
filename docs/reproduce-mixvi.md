@@ -18,7 +18,7 @@ Use mixVI's `main` branch and record `git rev-parse HEAD` with each measurement.
      target/metal/x86_64-unix/mix_thread.so target/metal/x86_64-windows/mix_thread.dll
    ```
 
-   Expect x86-64 binaries for Wine and both libraries. Rerun setup after pulling changes to refresh the libraries for the current checkout. Use this build and bridge for both preparation and play.
+   Expect x86-64 binaries for Wine and both libraries. The standard launcher builds the runtime and validates both files of its Metal bridge before shader preparation. It rebuilds a missing or out-of-date bridge under the same lock used by setup. Run setup again when a change requires rebuilding Wine or the thread QoS library.
 4. Use your own matching Series S title files. Keep the original archive layout. The commands below expect `game_scarlett_master.exe` and `shaders.rpf` in that directory. Substitute your actual absolute path.
 
 ## Verify the native Metal build

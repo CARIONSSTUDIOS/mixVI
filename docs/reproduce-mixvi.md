@@ -254,6 +254,10 @@ The prison cell and corridor captures still show gaps in the ponytail and unifor
 
 With `MIX_METAL_KEEP_NAMED_RESIDENT=1`, each residency scan now reads a descriptor chunk once and the span budget looks up protected buffers in that snapshot. The native Metal descriptor fixture verifies that an active slot protects its backing and that clearing the slot removes this protection. Set `MIX_METAL_TRACE_REAP_MS=3` to time the `named descriptor spans` and `named descriptor buffers` scans in a visible comparison.
 
+For the mip allocation comparison, use `MIX_LARP_MATCH_MIP_EXTENT=1` in the trial and keep the native launcher's in-place streaming and mip allocation settings in both arms. Compare matching cell and corridor captures, along with `textures_made`, `remakes`, `levels_in_place`, Metal allocation and the longest present intervals. Use the same settings for texture uploads and residency in both arms.
+
+With the native bridge configured, run `sh tools/macos/test-wine.sh -p mix_gpu --lib a_reduced_mip_allocation_keeps_its_texels_when_reused_or_grown -- --nocapture`. The fixture reads back all visible mips after filling an existing allocation and after making a larger one. It checks that the fresh levels carry their new texels and that the coarser levels keep theirs.
+
 ### Extended prison replay
 
 Keep the internal log, the 11,100 MiB soft residency target and root trimming from the 250-second comparison. For the recorded run, enable `MIX_METAL_BUFFER_METADATA_ONCE=1` and leave section reuse off. Append `,247:W:6,262:W:6,279:W:6,298:W:6,321:W:6,347:W:6` to its `MIX_KEYS` sequence. End at +650 s or the first Metal out-of-memory error. Record the furthest scene reached.

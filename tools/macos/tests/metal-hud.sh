@@ -1,5 +1,6 @@
 #!/bin/sh
-# Check which Wine launches receive the HUD setting without starting the game.
+# Check which Wine launches receive the HUD and play-profile settings without
+# starting the game.
 set -eu
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 fixture="$(mktemp -d "${TMPDIR:-/tmp}/mix-metal-hud.XXXXXX")"
@@ -22,7 +23,8 @@ esac
 EOF
 cat > "$fixture/wine/bin/wine" <<'EOF'
 #!/bin/sh
-printf '%s %s %s\n' "$2" "${MTL_HUD_ENABLED-unset}" "${MIX_METAL_FPS_OVERLAY-unset}"
+printf '%s %s %s %s\n' "$2" "${MTL_HUD_ENABLED-unset}" "${MIX_METAL_FPS_OVERLAY-unset}" \
+    "${MIX_ALPHA_LIGHT-unset}"
 if [ -n "${FIXTURE_PREPARED_CACHE:-}" ]; then
     [ "$MIX_METAL_CACHE" = "$FIXTURE_PREPARED_CACHE" ] &&
         [ "$MIX_SHADER_CACHE_DIR" = "Z:$FIXTURE_PREPARED_CACHE/shaders" ] || exit 1
@@ -50,7 +52,8 @@ touch "$1/x86_64-windows/mix_metal.dll" "$1/x86_64-unix/mix_metal.so" "$1/ensure
 EOF
 chmod +x "$fixture/bin/cargo" "$fixture/wine/bin/wine"
 touch "$fixture/converter" "$fixture/shader-pack"
-unset MTL_HUD_ENABLED MIX_METAL_HUD MIX_METAL_FPS_OVERLAY MIX_GAME_MODE MIX_PREWARM_REBUILD
+unset MTL_HUD_ENABLED MIX_METAL_HUD MIX_METAL_FPS_OVERLAY MIX_ALPHA_LIGHT MIX_GAME_MODE
+unset MIX_PREWARM_REBUILD MIX_BVH_BUILDER
 unset MIX_METAL_EXTEND_ARCHIVE MIX_METAL_PREBUILD_ARCHIVE
 export PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export WINE="$fixture/wine/bin/wine" MIX_METAL_DLL=fixture
@@ -68,9 +71,9 @@ check() {
 }
 
 MIX_GAME_MODE=0 check 'prewarm unset 1
-run unset 1' fixture.exe
+run unset 1 1' fixture.exe
 MIX_METAL_DLL= MIX_GAME_MODE=0 check 'prewarm unset 1
-run unset 1' fixture.exe
+run unset 1 1' fixture.exe
 [ -f "$fixture/target/metal/ensure-called" ]
 if FIXTURE_BRIDGE_FAIL=1 MIX_METAL_DLL= MIX_GAME_MODE=0 \
     sh "$fixture/tools/macos/play-main-mac.sh" fixture.exe >"$fixture/failed-bridge"; then
@@ -80,12 +83,17 @@ fi
 [ ! -s "$fixture/failed-bridge" ]
 MIX_METAL_DLL= MIX_METAL_BRIDGE_DIR="$fixture/target/metal" FIXTURE_BRIDGE_FAIL=1 MIX_GAME_MODE=0 \
     check 'prewarm unset 1
-run unset 1' fixture.exe
+run unset 1 1' fixture.exe
 MIX_METAL_HUD=1 MIX_GAME_MODE=0 check 'prewarm unset 1
-run 1 0' fixture.exe
+run 1 0 1' fixture.exe
 MIX_METAL_HUD=0 MIX_GAME_MODE=0 check 'prewarm unset 1
-run unset 1' fixture.exe
-MIX_METAL_HUD=1 check 'translate unset 1' --prebuild "$fixture/shader-pack"
+run unset 1 1' fixture.exe
+# The volume stays on because the profile's BVH builder runs; a value of your own wins.
+export MIX_ALPHA_LIGHT=0
+check 'prewarm unset 1
+run unset 1 0' fixture.exe
+unset MIX_ALPHA_LIGHT
+MIX_METAL_HUD=1 check 'translate unset 1 1' --prebuild "$fixture/shader-pack"
 MIX_METAL_HUD=1 check 'prewarm unset 1' --prepare fixture.exe
 if FIXTURE_PREPARE_FAIL=1 MIX_GAME_MODE=0 sh "$fixture/tools/macos/play-main-mac.sh" fixture.exe > "$fixture/failed-play"; then
     echo 'play unexpectedly succeeded after failed preparation' >&2
@@ -95,10 +103,10 @@ fi
 unset MIX_GAME_MODE
 MIX_METAL_HUD=1 check 'prewarm unset 1
 fullscreen launch
-run 1 0' fixture.exe
-MIX_GAME_MODE=1 check 'translate unset 1' --prebuild "$fixture/shader-pack"
+run 1 0 1' fixture.exe
+MIX_GAME_MODE=1 check 'translate unset 1 1' --prebuild "$fixture/shader-pack"
 FIXTURE_PREPARED_CACHE="$fixture/ready build" MIX_PREWARM_REBUILD=1 MIX_GAME_MODE=0 MIX_METAL_HUD=0 \
-    check 'run unset 1' fixture.exe
+    check 'run unset 1 1' fixture.exe
 
 export MIX_METAL_CACHE="$fixture/cache" MIX_PREWARM_WINDOW=0 MIX_PREWARM_REBUILD=0 WINEPREFIX="$fixture/prefix"
 export MIX_METAL_DLL="$fixture/metal/x86_64-windows/mix_metal.dll"

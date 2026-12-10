@@ -120,6 +120,14 @@ shadow rays and the screen probes' ray activation), and some rooms overexpose.
 `MIX_BVH_BUILDER=0 MIX_RAY_SKIP=resolve,activate,shadow` removes the masks and smears and holds
 30 fps, but rooms lose their bounce light and reflections.
 
+The hair indoors also went silver, which was not the masks: the title lights the hair, the fog, the
+glass and the particles from a ray-traced alpha light volume, and the launcher clears that volume
+(`MIX_ALPHA_LIGHT=0`, [the macOS switch table](macos.md)) only when the BVH builder is off, because
+only then does every ray of it miss and take the sky probe. The profile runs the builder, so it keeps
+the volume, and the hair came out silver in a game run on the opening route; setting
+`MIX_ALPHA_LIGHT=0` by hand instead took the silver off, with the frame rate difference between the
+two arms inside that route's run-to-run spread.
+
 ## Headless runs, screenshots and the benchmark
 
 `MIX_HEADLESS=1` presents the frame into an offscreen target under the native Metal backend: nothing is on the screen, the run takes no focus and Game Mode is forced off. The drawable size, the MetalFX target and the number of frames the GPU may hold (three, as a layer's three drawables) are unchanged, so the frame pacing of a headless run is the one a windowed run gets: over the same 300 s bound and window on this Mac, 19.76 fps headless against 19.65 windowed, `p50 33.3 ms` each in the 30 fps scenes. It is off by default; `MIX_GAME_MODE` keeps its own default otherwise. The screenshots and the benchmark require nothing of it, and a windowed comparison is `MIX_HEADLESS=0`.

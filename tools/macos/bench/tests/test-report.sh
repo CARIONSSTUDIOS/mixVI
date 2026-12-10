@@ -32,6 +32,7 @@ parsed="$(python3 "$bench/logparse.py" "$log" --window 10:25)"
 field() { printf '%s\n' "$parsed" | sed -n "s/^$1=//p"; }
 expect anchor gameinput "$(field anchor)"
 expect frames 300 "$(field frames)"
+expect mean_fps 20.0 "$(field mean_fps)"
 expect median_fps 20.0 "$(field median_fps)"
 expect low5_fps 16.67 "$(field low5_fps)"
 expect low1_fps 10.0 "$(field low1_fps)"
@@ -45,6 +46,20 @@ expect drawable 1920x1080 "$(field drawable)"
 expect windows 4 "$(field windows)"
 expect shaders_translated 1 "$(field shaders_translated)"
 expect shot /tmp/fake-run/shots/shot-0010-frame-000200.png "$(field shot)"
+
+# Diagnostic lines share the summary prefix. A stall can also delay the next sample.
+cat > "$work/stalled.txt" <<'LOG'
+2026-12-05T12:00:00.000000Z INFO mix_hle::modules::gameinput: GameInputCreate
+2026-12-05T12:00:05.000000Z INFO mix_gpu::metal: metal frame summary frame=100 fps=20.0 drawable=1920x1080
+2026-12-05T12:00:05.000000Z INFO mix_gpu::metal: metal frame summary gpu-ro: no warnings
+2026-12-05T12:00:15.000000Z INFO mix_gpu::metal: metal frame summary frame=200 fps=10.0 drawable=1920x1080
+2026-12-05T12:00:15.000000Z INFO mix_gpu::metal: metal frame summary dropped=0
+LOG
+parsed="$(python3 "$bench/logparse.py" "$work/stalled.txt")"
+expect stalled_frames 100 "$(field frames)"
+expect stalled_mean_fps 10.0 "$(field mean_fps)"
+expect stalled_windows 2 "$(field windows)"
+expect stalled_drawable 1920x1080 "$(field drawable)"
 
 # A window with no summaries is a run that never got there: no numbers, no crash.
 empty="$(python3 "$bench/logparse.py" "$log" --window 900:1000)"

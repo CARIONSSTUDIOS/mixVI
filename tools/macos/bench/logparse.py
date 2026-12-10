@@ -12,6 +12,9 @@ line, which `docs/reproduce-mixvi.md` uses as the run's anchor:
   metal present intervals frame=3757 samples=102 over_100_ms=0 p50_ms=53.9 p95_ms=62.4 max_ms=67.8
       every ~5 s: the percentiles of the present-to-present intervals in it.
 
+`mean_fps` divides the change in frame count by the elapsed time between the
+first and last frame summaries inside the requested window.
+
 So `median_fps` is the median of the windows' median interval, `low5_fps` the median
 of their 95th percentiles, and `low1_fps` the worst interval of the whole window -
 not per-frame percentiles, which mixVI does not print yet. A field the log never
@@ -89,10 +92,13 @@ def parse(path, window=None):
                     anchor = at
             if "metal frame summary" in line:
                 fields = pairs(line)
+                frame = number(fields.get("frame"))
+                if frame is None:
+                    continue
                 summaries.append(
                     {
                         "at": at,
-                        "frame": number(fields.get("frame")),
+                        "frame": frame,
                         "fps": number(fields.get("fps")),
                         "frame_ms": number(fields.get("frame_ms")),
                         "device_mib": number(fields.get("device_mib")),
@@ -166,18 +172,13 @@ def parse(path, window=None):
     spans = [i for i in intervals if inside(i)]
     result["windows"] = len(kept)
     if kept:
-        frames = 0.0
-        previous = None
-        for entry in kept:
-            if previous is not None and entry["frame"] is not None:
-                frames += entry["frame"] - previous
-            previous = entry["frame"]
-        if len(kept) > 1:
-            result["frames"] = int(round(frames))
-            # Each summary covers its own ~5 s window, so the count over the
-            # count of windows is the mean rate, however the window is clipped.
-            result["mean_fps"] = round(frames / (5.0 * (len(kept) - 1)), 2)
         last = kept[-1]
+        if len(kept) > 1:
+            frames = last["frame"] - kept[0]["frame"]
+            elapsed = last["at"] - kept[0]["at"]
+            if elapsed > 0 and frames >= 0:
+                result["frames"] = int(round(frames))
+                result["mean_fps"] = round(frames / elapsed, 2)
         result["reached_s"] = round(last["at"] - base, 1)
         result["drawable"] = last["drawable"]
         device = [s["device_mib"] for s in summaries if s["device_mib"] is not None]

@@ -299,6 +299,8 @@ Use `MIX_METAL_PROBE_FRAME=request:2`, `MIX_METAL_TRACE_LIGHTING_SURFACES=1`, `M
 
 In the dayroom capture, a dark face had nonzero base color in the material input. Its corresponding lighting output had near-zero RGB before compositing or MetalFX. At the bank, bright areas were already high in the HDR lighting output. In the subsequent composite, 2.5% of sampled pixels had at least one RGB channel at its maximum. These captures locate both symptoms before upscaling. They leave the contributing light inputs and shaders to be isolated.
 
+A follow-up used the same runtime and bridge, the same controls and profile, and the original seven hashes in `MIX_HALVES_WHOLE_WAVE_LDS`. Both arms began with the same archive and shader seeds and reused validated receipts. The follow-up ended at the 720-second bound with zero Metal command errors. The original list reached 13.22 median FPS from +475 to +605 game seconds, with a 90.2 ms present interval p95, a 286.2 ms longest gap and 75.4 ms median GPU busy time. The capture at +475 shows darker shadowed bunk and uniform details than the updated list. Dayroom faces still go dark with both lists. The normal profile retains the updated shaders while the individual changes are measured.
+
 ### Extended prison replay
 
 Keep the internal log, the 11,100 MiB soft residency target and root trimming from the 250-second comparison. For the recorded run, enable `MIX_METAL_BUFFER_METADATA_ONCE=1` and leave section reuse off. Append `,247:W:6,262:W:6,279:W:6,298:W:6,321:W:6,347:W:6` to its `MIX_KEYS` sequence. End at +650 s or the first Metal out-of-memory error. Record the furthest scene reached.

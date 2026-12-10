@@ -63,7 +63,7 @@
 //!   3840x2160. `MIX_UI_SIZE=<w>x<h>` writes that mode entry. Not yet
 //!   traced: which reader of the list sizes the interface (a game run
 //!   decides).
-// Ported from avatarmanz/VIctory-7900XTX (crates/mix_loader/src/resolution.rs,
+// Ported from avatarmanz/VIctory-7900XTX (crates/victory-loader/src/resolution.rs,
 // commit e151e71 and its follow-up for the back buffer pool check), GPL-3.0-or-later.
 
 /// What became of a site.

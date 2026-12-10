@@ -297,6 +297,8 @@ mod halves_ballot_tests;
 #[cfg(test)]
 mod lane_pairs_tests;
 #[cfg(test)]
+mod paired_tests;
+#[cfg(test)]
 mod halves_local_tests;
 #[cfg(test)]
 mod halves_order_tests;
@@ -341,6 +343,8 @@ mod sampler;
 #[cfg(all(test, windows))]
 mod semantics_tests;
 mod shader;
+#[cfg(test)]
+mod strand_width_tests;
 #[cfg(all(test, windows))]
 mod stride_tests;
 #[cfg(all(test, windows))]
@@ -927,6 +931,15 @@ pub struct Options {
     /// reader's own half. Without half-local reads that hand-over is always
     /// made, as in VIctory-macOS. The shader cache keys on it.
     pub halves_across: bool,
+    /// The host reads denormals as zeros: its compares and its products
+    /// answer with one compare where the lowering otherwise reads a value's
+    /// exponent bits, and a minimum or maximum needs no flush at all
+    /// (`lower::Mac::fast_flush`, `Lower::daz`; Apple GPUs, `MIX_SHADER_DAZ`).
+    /// The console runs with IEEE mode off, so a host that flushes is the
+    /// console's own arithmetic and the flush of its operands is the
+    /// identity. Exact only on such a host, so off unless a run asks, and a
+    /// frame that looked right decided it. The shader cache keys on it. Mac.
+    pub host_daz: bool,
     /// The dwords of one console load (`s_buffer_load_dwordx2` to `x16`
     /// from a raw view, `global_load_dwordx2` to `x4`) are read by one
     /// `rawBufferLoad` for every four of them, not one each, where the
@@ -985,6 +998,16 @@ pub struct Options {
     /// LakshanSivakumar/Native-Victory-macOS 0ae6cfcd. Mac; the shader cache
     /// keys on it.
     pub thread_counts: bool,
+    /// A `v_readfirstlane_b32` whose site narrows EXEC answers the first set
+    /// bit of the console's EXEC there — a ballot of the site's guard, then
+    /// `Fbits`, then that lane's value — instead of the first lane the host's
+    /// wave has live (`waveReadLaneFirst`; `lower::first_lane`). A read
+    /// without such a guard keeps the single host read, which is exact and
+    /// cheaper, so the emitted code changes only at a site that narrows EXEC
+    /// around a first-lane read. It rests on the module's waves being one
+    /// console wave of 32 lanes in the console's lane order; a program
+    /// without that is left as it was. Mac; the shader cache keys on it.
+    pub first_lane_exact: bool,
     /// With [`Options::halves_walk`]: the walk also opens a region whose
     /// whole-wave code (EXEC set to every lane, as the console's compiler
     /// does for a wave's sums and prefix sums) runs in lanes outside the
@@ -1056,6 +1079,16 @@ pub struct Options {
     /// tiled cascade-shadow programs); falls back to the other forms when the
     /// pairing refuses the program.
     pub lane_pairs: bool,
+    /// The whole group waits at every barrier this program's split waves
+    /// need, even where the code around one is divergent
+    /// (`lower::barriers::split_wave_barriers_whole`): the barrier that
+    /// cannot go in a block some lanes skip goes at the end of the block
+    /// every thread runs that leads into it, where the default gives the
+    /// program no barrier at all and its group's LDS race stays. Set per
+    /// program by the host (the face, skin and hair programs;
+    /// `MIX_FACE_BARRIERS`, after vilocity's and El1xr's
+    /// `MIX_GROUP_SYNC_FULL`). The shader cache keys on it.
+    pub face_barriers: bool,
     /// Disable resolving scalar copies, trivial phis and restored SGPR spills
     /// when opening EXEC skips in `emit::walk` / `emit::lockstep` (escape hatch;
     /// off by default so scalar origins are always resolved).
@@ -1077,6 +1110,16 @@ pub struct Options {
     /// upscaler expects. From BareMetalVI 41f52b2d (PR #688). The shader
     /// cache keys on it. Mac (`MIX_SAMPLE_MASK=1`).
     pub quad_sample_mask: bool,
+    /// The program's own kills are not written: the lanes its mask
+    /// narrowing takes out of the live mask (`structure::Structured::discards`)
+    /// stay on and reach its exports, so a pixel it would have killed writes
+    /// what it computed instead of nothing. Set for one program only, the
+    /// strand hair's pixel program (`MIX_HAIR_NO_CULL`, mac), whose two
+    /// kills are a 2x2 dither and a stochastic alpha test; a run with it off
+    /// and on says whether those kills are what leaves the hair's visibility
+    /// buffer almost empty. Not exact, and not for a default. The shader cache
+    /// keys on it. Applied where the structure is built, not in `lower`.
+    pub strand_no_kill: bool,
     /// In halves, the analysis of which values are the same in every lane
     /// of a console wave (`lower::halves::lane_uniform`, what a first-lane
     /// read is kept for) no longer takes three lane-dependent inputs as
@@ -1102,25 +1145,17 @@ pub struct Options {
     /// The shader cache keys on it. Mac.
     pub halves_order: bool,
     /// The clean-up passes run over each translated module before it is
-    /// written ([`clean`]: a set of its bits; 0, the default: none, the
-    /// module as lowering made it). Every pass is exact: the program
+    /// written ([`clean`]: a set of its bits; 0: none, the module as
+    /// lowering made it). Every pass is exact: the program
     /// computes the same values and has the same effects for every input,
     /// with fewer instructions (unread values and duplicates left out,
     /// integer constants folded, guards a branch already decided taken as
     /// decided). From notmytempo (ryriiiigh), `emit/bitcode/opt.rs`. The
-    /// shader cache keys on it. Mac.
+    /// shader cache keys on it. Mac: the port asks for every pass
+    /// (`mix_gpu`'s `mac_switches::shader_clean`, `MIX_SHADER_CLEAN=0`
+    /// turns them off); this crate's default is 0, the translation of the
+    /// rounds before.
     pub shader_clean: u32,
-    /// Exact shortcuts in the float lowering (`lower::fast_math`): a
-    /// minimum or maximum of one value twice, or with a constant that is no
-    /// zero after the flush, leaves out the fix-up for zeros of opposite
-    /// signs, and the other operand's flush where the constant beats every
-    /// denormal; a legacy multiply with a constant whose exponent bits are
-    /// 0 is +0, and a legacy square, or a positive normal constant times a
-    /// value converted from an integer, is the plain product. Results are
-    /// what they are without it, bit for bit. After notmytempo's
-    /// `FAST_MATH` (ryriiiigh, `fork/mix_shader-speed.patch`). The
-    /// shader cache keys on it. Mac.
-    pub fast_math: bool,
     /// With [`Options::halves_whole_wave`]: a first-lane read under a
     /// narrowed EXEC is handed over across the halves at one group barrier
     /// (each half's ballot of EXEC and the value of its own first lane in
@@ -1130,15 +1165,6 @@ pub struct Options {
     /// (ryriiiigh, `fork/mix_shader-speed.patch`: the fused pair
     /// exchange). The shader cache keys on it. Mac.
     pub halves_fast_first: bool,
-    /// The console's flush of 32-bit denormals (`Lower::ftz`, five
-    /// instructions) is left out where the value cannot be one
-    /// (`lower::fast_math`, "Values known flushed"): the result of a
-    /// minimum, maximum or median (so `v_max3_f32`'s second step, and a
-    /// minimum of a maximum), a result after an output modifier, a flushed
-    /// value clamped, a value converted from an integer; a constant's flush
-    /// is a constant. The same results, bit for bit. Mac (in the spirit of
-    /// notmytempo's `FAST_MATH`). The shader cache keys on it.
-    pub fast_flush: bool,
     /// With [`Options::view_marks`]: no read marks (module notes, "Read
     /// marks"); write marks as before. The host then never learns which
     /// texture views a program takes from the heap reads, so views left
@@ -1168,6 +1194,13 @@ pub struct Options {
     /// [`VIEW_READS_VERIFY`], so the host can count reads it did not work
     /// out. The shader cache keys on it.
     pub read_marks_verify: bool,
+    /// Multi-wave64 compute shaders on a 32-lane host (`host_wave32`): run
+    /// each 64-lane console wave in one 32-thread host SIMD group, with each
+    /// host thread executing console lanes `n` and `n + 32` (`lower::paired`).
+    /// Makes cross-half ballots, lane reads, reductions and intra-wave LDS
+    /// exact with zero threadgroup barriers or shared-memory hand-overs.
+    /// The shader cache keys on it.
+    pub paired_waves: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1330,10 +1363,11 @@ fn prepare_for(container: &[u8], options: Options) -> Result<Prepared<'_>, Shade
     }
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
-    let st = st?;
+    let mut st = st?;
     if options.pppc_wave64 {
         pppc::verify(&p, &st)?;
     }
+    no_kills(&mut st, options.strand_no_kill);
     Ok(Prepared {
         c,
         native,
@@ -1342,6 +1376,16 @@ fn prepare_for(container: &[u8], options: Options) -> Result<Prepared<'_>, Shade
         io,
         res,
     })
+}
+
+/// [`Options::strand_no_kill`] applied to a built structure: the program's own
+/// kills are not written, so the lanes its mask narrowing takes out stay on and
+/// reach its exports and the pixels it would have killed write what they
+/// computed. Nothing else reads them (`lower`'s discard site is the only one).
+pub(crate) fn no_kills(st: &mut crate::structure::Structured, on: bool) {
+    if on {
+        st.discards.clear();
+    }
 }
 
 /// Arbitrary (`kind == 0`) input channels read by an emitted pixel shader,
@@ -1545,6 +1589,31 @@ pub fn code_table_loads() -> u32 {
     lower::take_code_table_loads()
 }
 
+/// First-lane reads whose site narrows EXEC but whose EXEC has no mask, in
+/// the translations this thread made since the last call
+/// (`Options::first_lane_exact` is what asks; mac). Such a read is left as
+/// it was rather than refused, so that the setting cannot make a program
+/// untranslatable; this is what it leaves. A program lowered twice counts
+/// twice: only none or some is meant.
+pub fn first_lane_left() -> u32 {
+    lower::take_first_lane_left()
+}
+
+/// What paired wave64 lowering ([`Options::paired_waves`]) did with a
+/// program ([`take_paired_waves`]), and what the module it made holds.
+pub use lower::Paired as PairedWaves;
+/// The decision [`PairedWaves`] carries.
+pub use lower::Waves as PairedWavesOutcome;
+
+/// What paired wave64 lowering did with the program this thread translated
+/// last, since the last call: `Some` where the switch applies to the program
+/// (the group's host threads, or why it was refused), `None` where it does not
+/// (another stage, a 32-lane console, one console wave in the group, or a
+/// program the halves already lowered exactly).
+pub fn take_paired_waves() -> Option<PairedWaves> {
+    lower::take_waves()
+}
+
 /// Wave64 compute programs of more than 32 threads that load a UAV (or run
 /// an atomic on one) after a UAV store with no group barrier between, which
 /// the console's lockstep orders and 32-lane host waves do not
@@ -1604,6 +1673,9 @@ fn emit_pruned(
             Err(e) => LANE_PAIRS_REFUSED.with(|w| *w.borrow_mut() = Some(e.to_string())),
         }
     }
+    // Paired wave64 (`Options::paired_waves`) reports what it did with this
+    // program (`take_paired_waves`), not the last one's.
+    lower::note_waves(None);
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {
@@ -1799,17 +1871,22 @@ fn emit_form_with(
             frame_seconds_at: options.frame_seconds_at,
             quad_sample_mask: options.quad_sample_mask,
             lds_rounds: options.lds_rounds,
+            first_lane_exact: options.first_lane_exact,
             whole_wave: options.halves_whole_wave,
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
             uniform_strict: options.halves_uniform_strict,
             halves_order: options.halves_order,
-            fast_math: options.fast_math,
             fast_first: options.halves_fast_first,
-            fast_flush: options.fast_flush,
+            // The host reads denormals as zeros (`Options::host_daz`,
+            // `MIX_SHADER_DAZ`). `fast_math`'s rules are the translation
+            // now and nothing reads it.
+            fast_flush: options.host_daz,
+            fast_math: false,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
+            face_barriers: options.face_barriers,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {
@@ -1823,6 +1900,10 @@ fn emit_form_with(
         }
         l => l?,
     };
+    // The module's own counts (`Lowered`) are for tests only, so the switch's
+    // report carries them there and not in a run's translation.
+    #[cfg(test)]
+    lower::note_module(l.barriers, l.group_barriers, l.shared);
     Ok(HostShader {
         stage: native.stage,
         dxil: l.dxil,

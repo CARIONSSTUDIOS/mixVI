@@ -75,6 +75,8 @@ pub fn run(
     // Before the import registry is first used: it holds the module only
     // when the host's FidelityFX serves.
     mix_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
+    // macOS port: `[input]` — the key layout and the mouse (gameinput_keys.rs).
+    mix_hle::modules::gameinput::use_input(&cfg.input);
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = mix_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -161,7 +163,7 @@ pub fn run(
         println!("clwb loops     left as they are");
     }
     // clzero clears a console cache line and Rosetta has no clzero: every
-    // pass of the title's six clear loops is an illegal-instruction
+    // pass of the title's clear loops is an illegal-instruction
     // exception through the handler, and they are the whole exception load
     // of a run (measured: 8.6 M in 300 s, ~30,000 a second, 99% of every
     // exception the process takes, in the threads that clear memory). So
@@ -186,6 +188,20 @@ pub fn run(
     {
         let count = mix_loader::translate_insertq(image.base() as usize, image.info(), build.insertq_sites);
         println!("insertq        {count} of {} translated to SSE2", build.insertq_sites.len());
+    }
+    // Rosetta has no `monitorx`/`mwaitx` either, so every pass of the two
+    // loops that wait on a shared word is an exception (measured: 596 a
+    // second, all that was left after the clear loops and `insertq`). Each
+    // site becomes a no-op or a `pause` in place, which is what the
+    // instructions do for this title: their `mwaitx` asks for no wait and
+    // both loops already hand the CPU over every pass. On unless
+    // `MIX_NATIVE_WAITS=0`.
+    #[cfg(windows)]
+    if std::env::var("MIX_NATIVE_WAITS").as_deref() != Ok("0")
+        && let Some(build) = known
+    {
+        let count = mix_loader::translate_waits(image.base() as usize, image.info(), build.wait_sites);
+        println!("waits          {count} of {} translated to a no-op and a pause", build.wait_sites.len());
     }
     // The title's hang watchdog off, for world loads from slow storage.
     #[cfg(windows)]
@@ -271,6 +287,22 @@ pub fn run(
             Err(why) => println!("lookup guard   not applied: {why}"),
         }
     }
+    // macOS port: a probe that logs every Scaleform movie the title's UI
+    // store hands over, and dumps it (mix_loader::prompts_probe); off
+    // unless its switch names a folder outside this source tree.
+    if let Some(folder) =
+        mix_loader::prompts_probe::asked(std::env::var(mix_loader::prompts_probe::SWITCH).ok())
+    {
+        println!(
+            "prompts probe  {}",
+            mix_loader::prompts_probe::at_start(
+                image.base() as u64,
+                &image.info().sections,
+                &hash,
+                &folder,
+            )
+        );
+    }
     // macOS port: the title's time budget for placing map pieces, made
     // larger (mix_loader::map_budget); off unless asked for.
     if let Some(k) = mix_loader::map_budget::wanted(std::env::var(mix_loader::map_budget::SWITCH).ok().as_deref())
@@ -353,6 +385,28 @@ pub fn run(
         match crate::larp_rain_hooks::rain_height_range(&hash, image.base()) {
             Ok(()) => println!("larp rain      on: the rain height map reads the range its depth was drawn with"),
             Err(why) => println!("larp rain      off: {why}"),
+        }
+    }
+    // mac: the button prompts say the keyboard's keys instead of the title's
+    // pad pictures, drawn into the one movie the UI store hands over
+    // (mix_game::prompts, docs/plans/key-prompts.md);
+    // `MIX_KEY_PROMPTS=0` leaves the title's own pictures.
+    #[cfg(windows)]
+    if std::env::var("MIX_KEY_PROMPTS").map_or(true, |v| v.trim() != "0") {
+        match known {
+            // SAFETY: this build's image is mapped and bound, and no title
+            // thread runs yet.
+            Some(build) => match unsafe { mix_game::prompts::hook::install(&image, build) } {
+                Ok(()) => println!(
+                    "key prompts    on: the UI's icon movie is handed over with keyboard keys drawn in the layer in force (MIX_KEY_PROMPTS=0 leaves the pad pictures)"
+                ),
+                Err(why) => println!(
+                    "key prompts    not applied: {why}; the title's own pad pictures stay"
+                ),
+            },
+            None => println!(
+                "key prompts    not applied: this is not a build the hook was written for; the pad pictures stay"
+            ),
         }
     }
     // macOS port: on a Series S the title's upscaler choice returns its own

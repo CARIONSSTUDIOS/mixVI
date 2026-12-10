@@ -286,13 +286,17 @@ pub(crate) fn shader_writable(f: u64) -> bool {
         && !has_stencil(f)
 }
 
-/// Apple's packed BGR5A1 can be sampled and attached, but cannot be written
-/// through a shader texture. The sun mask needs normalized shader writes.
-pub(crate) fn writable_color(format: u64) -> u64 {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if format == mtl::BGR5A1_UNORM
-        && *ENABLED.get_or_init(|| crate::switch::on("MIX_METAL_WRITABLE_SUN_MASK"))
-    {
+/// The storage format for a colour target or UAV of console format `console`
+/// whose plain Metal form is `format`.
+///
+/// Apple's packed `BGR5A1` can be sampled and attached, but a shader cannot
+/// write it ([`shader_writable`]). The sun mask is one, at the render size, and
+/// the title writes it from eighteen `sun-cascade` dispatches a frame, so with
+/// the packed storage every one of those writes is dropped and the mask keeps
+/// the binary unshadowed value a draw last left in it. [`crate::packed_color`]
+/// is that rule, its history and the switch that turns it off.
+pub(crate) fn writable_color(console: u32, format: u64) -> u64 {
+    if crate::packed_color::writable(console, crate::packed_color::on()) {
         mtl::RGBA8_UNORM
     } else {
         format
@@ -302,6 +306,19 @@ pub(crate) fn writable_color(format: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mask's own pairing: expanded storage, and Metal can write it.
+    /// [`crate::packed_color`] holds the rule itself, where its tests run
+    /// everywhere; this one pins what the storage format is.
+    #[test]
+    fn a_packed_colour_target_is_stored_as_rgba8() {
+        assert!(!shader_writable(mtl::BGR5A1_UNORM), "packed 16-bit cannot be shader-written");
+        assert_eq!(writable_color(86, mtl::BGR5A1_UNORM), mtl::RGBA8_UNORM, "the mask's storage");
+        assert!(shader_writable(mtl::RGBA8_UNORM), "the storage a shader writes the mask through");
+        // Anything else is its own format.
+        assert_eq!(writable_color(28, mtl::RGBA8_UNORM), mtl::RGBA8_UNORM);
+        assert_eq!(writable_color(10, mtl::RGBA16_FLOAT), mtl::RGBA16_FLOAT);
+    }
 
     #[test]
     fn metal_views_block_formats_only_as_their_srgb_twins() {

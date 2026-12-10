@@ -10,6 +10,10 @@
 # is already installed gets its server, ntdll and HID bus rebuilt, and
 #   tools/macos/build-crossover-wine.sh --stamp
 # prints the patch/SDL2 stamp that setup.sh compares with the install's.
+#   tools/macos/build-crossover-wine.sh --incremental
+# succeeds when that rebuild would take every patch, and fails when one
+# changes a file it does not install (the Dock's winemac source does), which
+# setup.sh reads before promising a rebuild.
 set -eu
 VERSION="${CROSSOVER_VERSION:-26.3.0}"
 ROOT="${0:A:h:h:h}"
@@ -17,6 +21,21 @@ PATCHES=("${0:A:h}"/patches/*.patch(N))
 # Include SDL2 so setup.sh upgrades Wine installs built without it.
 stamp() { { cat "${PATCHES[@]}" /dev/null; print 'with SDL2'; } | shasum -a 256 | cut -c1-64; }
 if [[ ${1-} == --stamp ]]; then stamp; exit 0; fi
+# The paths the patches change that the incremental rebuild installs: an
+# installed Wine can take a patch that stays inside them, and needs a fresh
+# build for one that does not.
+outside_paths() {
+  grep -h '^+++ ' "${PATCHES[@]}" /dev/null | awk '{sub(/^b\//, "", $2); print $2}' \
+    | grep -v -e '^server/' -e '^dlls/ntdll/unix/' -e '^dlls/winebus.sys/' || true
+}
+# `--incremental` answers whether an installed Wine can be brought up to date,
+# for setup.sh: it would otherwise announce a few-minute rebuild that the guard
+# below refuses to make, because a patch like the Dock's changes a file the
+# incremental install does not touch.
+if [[ ${1-} == --incremental ]]; then
+  outside=($(outside_paths))
+  if (( ${#outside} == 0 )); then exit 0; else exit 1; fi
+fi
 DEPS_REAL="${DEPS:?set DEPS to an x86_64 prefix with FreeType, GnuTLS and SDL2}"
 # Wine's build splits flags at spaces, and both the project and the deps
 # can live under folders with spaces in their names. Space-free links to
@@ -84,7 +103,7 @@ fi
 installed=0
 if [[ -x $PREFIX/bin/wine ]]; then
   installed=1
-  outside=($(grep -h '^+++ ' "${PATCHES[@]}" /dev/null | awk '{sub(/^b\//, "", $2); print $2}' | grep -v -e '^server/' -e '^dlls/ntdll/unix/' -e '^dlls/winebus.sys/' || true))
+  outside=($(outside_paths))
   (( ${#outside} == 0 )) || { echo "the patches change ${outside[*]}: remove $PREFIX and build Wine again" >&2; exit 1; }
 fi
 

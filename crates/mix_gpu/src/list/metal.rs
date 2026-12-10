@@ -203,6 +203,12 @@ pub(crate) struct Segment {
     target_dumps: Vec<probe::TargetDump>,
     /// `MIX_TEXTURE_BACK` GPU->CPU texture copy-backs tiled into title memory on completion.
     pub(crate) texbacks: Vec<Arc<crate::texback::MetalBack>>,
+    /// mac (`MIX_VISHAIR_PROBE`): the hair's visibility output, downloaded
+    /// once a window and counted on completion (never written back).
+    pub(crate) snapshots: Vec<Arc<crate::texback::Snapshot>>,
+    /// mac (`MIX_STENCIL_PROBE`): the stencil planes copied out once a
+    /// window, tallied on completion (never written back).
+    stencil_reads: Vec<crate::stencil_probe::Read>,
     /// Title memory ranges written directly on the GPU (`copy_memory`, `t2b`),
     /// notified to `crate::watch` once the segment finishes.
     gpu_writes: Vec<(usize, usize)>,
@@ -212,10 +218,14 @@ pub(crate) struct Segment {
     uploads: Vec<Arc<super::Upload>>,
     /// The wraps and spans its commands name, kept alive while it lives.
     pub(crate) pins: crate::metal::memory::Pins,
-    /// `memory::move_epoch()` captured before the first command in this segment
-    /// was recorded (0: no commands yet). When unchanged at submission and
-    /// `!pins.had_miss`, no title address in `stream` could have moved.
-    pub(crate) move_epoch: u64,
+    /// `memory::epochs()` captured before the first command in this segment was
+    /// recorded (`unmap_epoch == 0`: no commands yet). Checked through
+    /// `memory::segment_valid` at submission: only unmapping one of `pins`'
+    /// own wraps (or growing one right at a clipped root view) forces
+    /// re-resolution, unless `MIX_METAL_FINE_EPOCHS=0` asks for the whole
+    /// comparison, where any of either does.
+    pub(crate) unmap_epoch: u64,
+    pub(crate) grow_epoch: u64,
 }
 
 impl Segment {
@@ -277,6 +287,11 @@ impl Segment {
     /// `crate::watch` of any GPU writes into title memory.
     pub(crate) fn finish_downloads(&self) {
         for dump in &self.target_dumps { dump.finish(); }
+        // mac (`MIX_STENCIL_PROBE`): what the copied stencil planes hold, as
+        // the GPU left them, counted here and nowhere else (`crate::stencil_probe`).
+        for read in &self.stencil_reads {
+            crate::stencil_probe::note(read.plane());
+        }
         for d in &self.buffer_downloads {
             if d.len > 0 {
                 let _writing = crate::watch::writing(d.dst_va as usize, d.len);
@@ -353,6 +368,25 @@ pub(crate) struct Recording {
     heap_spans: [Option<(u64, u64, u64, &'static crate::descriptor::metal::MetalHeap)>; 2],
     /// Reusable scratch buffers for `arguments_into` (avoiding per-draw/dispatch Vec allocs).
     arg_buf: Vec<u8>,
+    /// mac (`MIX_TINY_DISPATCH_OPT`): the last `CS_ZeroOperation` this
+    /// list recorded, so a repeat of the same write right after it can be
+    /// left out (`crate::tiny_dispatch::same_zero_write`).
+    tiny_zero: Option<crate::tiny_dispatch::Remembered>,
+    /// mac (`MIX_VISHAIR_CLEAR`): the texture the hair's visibility pass
+    /// writes through `u10`, as the last `arguments_into` resolved that slot;
+    /// taken by the dispatch that zeroes it once a frame.
+    vis_out: Option<Arc<MetalTexture>>,
+    /// mac (`MIX_UAV_STANDIN_FIX`): an unordered slot the last
+    /// `arguments_into` named whose view is the port's stand-in — a stage
+    /// that stores through it writes into the dummy — with the heap it is in,
+    /// so the dispatch that follows asks once more after the makes this
+    /// recording scheduled, and leaves itself out if it is still one
+    /// (`crate::uav_standin`).
+    uav_dummy: Option<(u32, &'static crate::descriptor::metal::MetalHeap)>,
+    /// mac (`MIX_VISHAIR_PROBE`): the target the strand hair's draws
+    /// rendered into this window, downloaded at the end of the pass they were
+    /// in so its texels can be counted (`crate::vishair::note_strand_snapshot`).
+    strand_target: Option<Arc<MetalTexture>>,
     stage_args: Vec<(RenderStage, Vec<u8>, ArgFixes)>,
     colors: Vec<Option<RtvRecord>>,
     depth: Option<RtvRecord>,
@@ -379,6 +413,15 @@ pub(crate) struct Recording {
     texback_targets: Vec<crate::texback::MetalTarget>,
     /// Deferred full-target RTV/DSV clears merged into the next matching render pass.
     pending_clears: Vec<PendingClear>,
+    /// mac (`MIX_METAL_DEAD_STORES`): this segment's commands as the rule
+    /// needs to see them (`crate::dead_store`) — its render passes with their
+    /// attachments and the memories their bindings resolve to — and, beside
+    /// them, what the command being bound reads.
+    steps: Vec<crate::dead_store::Step>,
+    reads: Vec<usize>,
+    reads_anything: bool,
+    /// The step of the render pass that is open, pushed when it ends.
+    pass_step: Option<crate::dead_store::Step>,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
     pass_probe_shaders: Option<std::collections::BTreeMap<String, u32>>,
@@ -395,10 +438,16 @@ pub(crate) struct Recording {
     /// True when a barrier that breaks `K_PASS` indirect-clamp lookahead
     /// (any non-texture-only barrier) was emitted inside the open render pass.
     pass_saw_ind_barrier: bool,
+    /// mac (`MIX_METAL_BARRIER_IN_PASS`): a guest barrier named one of the open
+    /// pass's targets and left its encoder open, so the first draw into that
+    /// pass that reads an attachment ends it (`crate::tile_pass`).
+    pass_barrier_holds: bool,
     /// Epoch-validated per-segment wrap & root-view translation caches (cleared
-    /// on segment close or `move_epoch` change so every hit is already pinned
-    /// in `self.current.pins`).
-    cache_epoch: u64,
+    /// on segment close or `unmap_epoch` change so every hit is already pinned
+    /// in `self.current.pins`; a `grow_epoch` change clears only the root-view
+    /// entries, whose spans an adjacent wrap can extend).
+    cache_unmap_epoch: u64,
+    cache_grow_epoch: u64,
     caches: Option<Box<RecordingCaches>>,
 }
 
@@ -485,6 +534,12 @@ impl RecordingCaches {
         })
     }
 
+    fn clear_roots(&mut self) {
+        for entry in &mut self.root_entries {
+            entry.stamp = 0;
+        }
+    }
+
     fn clear(&mut self) {
         self.stamp = self.stamp.wrapping_add(1);
         if self.stamp == 0 {
@@ -539,15 +594,25 @@ fn with(this: This, f: impl FnOnce(&mut Recording)) {
     let list = unsafe { &*this.cast::<List>() };
     let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
     let r = r.get_or_insert_with(new_recording);
-    let epoch = crate::metal::memory::move_epoch();
-    if r.current.move_epoch == 0 {
-        r.current.move_epoch = epoch;
-        r.cache_epoch = epoch;
-    } else if r.cache_epoch != epoch {
+    let (unmap_epoch, grow_epoch) = crate::metal::memory::epochs();
+    if r.current.unmap_epoch == 0 {
+        r.current.unmap_epoch = unmap_epoch;
+        r.current.grow_epoch = grow_epoch;
+        r.cache_unmap_epoch = unmap_epoch;
+        r.cache_grow_epoch = grow_epoch;
+    } else if r.cache_unmap_epoch != unmap_epoch {
         if let Some(c) = r.caches.as_mut() {
             c.clear();
         }
-        r.cache_epoch = epoch;
+        r.cache_unmap_epoch = unmap_epoch;
+        r.cache_grow_epoch = grow_epoch;
+    } else if r.cache_grow_epoch != grow_epoch {
+        // Only a root view's span can be extended by a wrap arriving next to
+        // it; a wrap translation is good for the life of its wrap.
+        if let Some(c) = r.caches.as_mut() {
+            c.clear_roots();
+        }
+        r.cache_grow_epoch = grow_epoch;
     }
     // Pin directly into `r.current.pins` so wraps already pinned by this
     // segment never touch `PIN_STATE` again.
@@ -635,6 +700,16 @@ impl Recording {
         Some(p)
     }
 
+    /// The place of a title address a draw's buffer slot names:
+    /// [`Recording::translate_cached`], and, when no wrap holds it, its page
+    /// wrapped from the title's committed memory and the lookup made again
+    /// (`crate::slot_miss`). A vertex slot whose address came back with
+    /// nothing used to be bound over `metal::pages::zeros` and drawn as a
+    /// point; a valid address always reads the title's bytes on D3D12.
+    fn translate_slot(&mut self, va: u64, len: u64) -> Option<crate::metal::memory::Place> {
+        self.translate_cached(va, len).or_else(|| crate::metal::memory::translate_slot(va, len))
+    }
+
     fn translate_root_view_cached(&mut self, va: u64) -> Option<crate::metal::memory::Place> {
         if va == 0 {
             return None;
@@ -654,6 +729,26 @@ impl Recording {
     fn end_pass(&mut self) {
         if let Some(pass) = self.pass.take() {
             self.current.stream.end_pass();
+            // mac (`MIX_METAL_BARRIER_IN_PASS`): the encoder a barrier held
+            // open is closed, so no hold outlives it (`crate::tile_pass`).
+            self.pass_barrier_holds = false;
+            // mac (`MIX_METAL_DEAD_STORES`): the pass is complete, so what
+            // its draws read is final (`crate::dead_store`).
+            if let Some(step) = self.pass_step.take() {
+                self.steps.push(step);
+            }
+            // mac (`MIX_VISHAIR_PROBE`): the strand hair's target is
+            // downloaded now, with the pass that drew it ended - however that
+            // pass ended (another pass opening, a compute dispatch between two
+            // draws, the segment or the list closing). Left to the next pass to
+            // open, the arm went with the recording at the frame's `Reset`
+            // (`reset`) whenever the hair's draws were the frame's last render
+            // work, which is every frame whose window has no visibility pass
+            // dispatch in it.
+            if let Some(t) = self.strand_target.take() {
+                let recorded = self.snapshot_of(&t, true);
+                crate::vishair::land_strand_snapshot(recorded);
+            }
             self.probe_post_output();
             self.probe_targets(pass);
             self.pass_probe_shaders = None;
@@ -683,49 +778,176 @@ impl Recording {
         let mut a = c.a;
         let first = a.slice;
         let layered = c.slice_count > 1 && c.tex.kind != crate::metal::texture::kind::THREE;
+        // mac (`MIX_METAL_DEAD_STORES`): a clear-only pass writes the whole
+        // plane it clears and nothing at all to the other plane of a combined
+        // depth-stencil texture, so the rule can throw that plane's load and
+        // its store away whatever the rest of the segment does
+        // (`crate::dead_store`).
+        let counted = crate::dead_store::on();
+        let memory = c.tex.memory;
+        let bytes = crate::metal::texture::console_bytes(&c.tex) as u64;
+        let level = a.level;
+        let mut steps = Vec::new();
         if c.depth {
             let has_stencil = format::has_stencil(c.tex.format);
-            let emit = |stream: &mut crate::metal::Stream, base: Attachment, layers: u32| {
+            let emit = |stream: &mut crate::metal::Stream, base: Attachment, layers: u32, steps: &mut Vec<crate::dead_store::Step>| {
                 let d = Attachment { load: if c.flags & 1 != 0 { 1 } else { 0 }, ..base };
                 let s = Attachment { load: if c.flags & 2 != 0 { 1 } else { 0 }, ..base };
-                stream.pass(&[], Some((d, c.dval)), has_stencil.then_some((s, c.sval)), c.size, 1, layers);
+                let at = stream.pass(&[], Some((d, c.dval)), has_stencil.then_some((s, c.sval)), c.size, 1, layers);
                 stream.end_pass();
+                if counted {
+                    let range = |load, store, untouched| crate::dead_store::Bound {
+                        memory,
+                        actions: 0,
+                        load,
+                        store,
+                        depth: true,
+                        level,
+                        slice: base.slice,
+                        slices: layers,
+                        bytes,
+                        untouched,
+                    };
+                    let mut attachments = vec![crate::dead_store::Bound {
+                        actions: crate::dead_store::depth_actions(at),
+                        ..range(d.load, d.store, c.flags & 1 == 0)
+                    }];
+                    if has_stencil {
+                        attachments.push(crate::dead_store::Bound {
+                            actions: crate::dead_store::stencil_actions(at),
+                            ..range(s.load, s.store, c.flags & 2 == 0)
+                        });
+                    }
+                    steps.push(crate::dead_store::Step { at, attachments, ..Default::default() });
+                }
             };
             if layered && first == 0 {
-                emit(&mut self.current.stream, a, c.slice_count);
+                emit(&mut self.current.stream, a, c.slice_count, &mut steps);
             } else if layered
                 && let Some(v) = c.tex.view((c.view_format, c.tex.kind, 0, c.tex.mips, u32::from(first), c.slice_count, 0))
             {
                 a.texture = v.handle;
                 a.slice = 0;
-                emit(&mut self.current.stream, a, c.slice_count);
+                emit(&mut self.current.stream, a, c.slice_count, &mut steps);
             } else {
                 for s in 0..c.slice_count {
                     a.slice = first + s as u16;
-                    emit(&mut self.current.stream, a, 1);
+                    emit(&mut self.current.stream, a, 1, &mut steps);
                 }
             }
         } else {
             a.load = 1;
+            let emit = |stream: &mut crate::metal::Stream, base: Attachment, layers: u32, steps: &mut Vec<crate::dead_store::Step>| {
+                let at = stream.pass(&[(base, c.color)], None, None, c.size, 1, layers);
+                stream.end_pass();
+                if counted {
+                    steps.push(crate::dead_store::Step {
+                        at,
+                        attachments: vec![crate::dead_store::Bound {
+                            memory,
+                            actions: crate::dead_store::color_actions(at, 0),
+                            load: base.load,
+                            store: base.store,
+                            depth: false,
+                            level,
+                            slice: base.slice,
+                            slices: layers,
+                            bytes,
+                            untouched: false,
+                        }],
+                        ..Default::default()
+                    });
+                }
+            };
             if layered && first == 0 {
-                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
-                self.current.stream.end_pass();
+                emit(&mut self.current.stream, a, c.slice_count, &mut steps);
             } else if layered
                 && let Some(v) = c.tex.view((c.view_format, c.tex.kind, 0, c.tex.mips, u32::from(first), c.slice_count, 0))
             {
                 a.texture = v.handle;
                 a.slice = 0;
-                self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, c.slice_count);
-                self.current.stream.end_pass();
+                emit(&mut self.current.stream, a, c.slice_count, &mut steps);
             } else {
                 for s in 0..c.slice_count {
                     a.slice = first + s as u16;
-                    self.current.stream.pass(&[(a, c.color)], None, None, c.size, 1, 1);
-                    self.current.stream.end_pass();
+                    emit(&mut self.current.stream, a, 1, &mut steps);
                 }
             }
         }
+        self.steps.append(&mut steps);
         self.current.keep.push(c.tex);
+    }
+
+    /// The shape a pending clear can share a render pass in, when it can
+    /// (`MIX_METAL_MERGE_CLEARS`, `crate::clear_merge`): a colour clear
+    /// that [`Recording::emit_clear`] would express as one attachment — not a
+    /// depth or stencil target (a pass has one of each), not a 3D texture, and
+    /// not a clear of several layers whose first slice is not 0 (`emit_clear`
+    /// emits one pass per slice for those).
+    fn entry(c: &PendingClear) -> Option<crate::clear_merge::Entry> {
+        Some(crate::clear_merge::Entry {
+            shape: crate::clear_merge::shape_of(&crate::clear_merge::ClearShape {
+                depth: c.depth,
+                three_d: c.tex.kind == crate::metal::texture::kind::THREE,
+                size: c.size,
+                slice_count: c.slice_count,
+                slice: c.a.slice,
+                level: c.a.level,
+            })?,
+            texture: c.tex.handle,
+        })
+    }
+
+    /// One render pass for a run of colour clears of the same shape: one
+    /// attachment each, each with its own clear colour and layer, and one
+    /// `EndPass`. Exact — the clears were already back to back with no command
+    /// between them, and none of them reads or writes another's memory.
+    fn emit_clear_run(&mut self, group: Vec<PendingClear>) {
+        let mut group = group.into_iter();
+        let Some(first) = group.next() else {
+            return;
+        };
+        let rest: Vec<PendingClear> = group.collect();
+        if rest.is_empty() {
+            self.emit_clear(first);
+            return;
+        }
+        let (size, layers) = (first.size, first.slice_count);
+        let mut colors = Vec::with_capacity(1 + rest.len());
+        // mac (`MIX_METAL_DEAD_STORES`): each attachment of the one pass,
+        // for the rule that drops the stores nothing reads
+        // (`crate::dead_store`).
+        let counted = crate::dead_store::on();
+        let mut bound = Vec::new();
+        for c in std::iter::once(first).chain(rest) {
+            let mut a = c.a;
+            a.load = 1;
+            bound.push((colors.len(), a.load, a.store, crate::metal::texture::console_bytes(&c.tex) as u64, c.tex.memory, a.level, a.slice));
+            colors.push((a, c.color));
+            self.current.keep.push(c.tex);
+        }
+        let attachments = colors.len() as u64;
+        let at = self.current.stream.pass(&colors, None, None, size, 1, layers);
+        self.current.stream.end_pass();
+        if counted {
+            let attachments = bound
+                .drain(..)
+                .map(|(i, load, store, bytes, memory, level, slice)| crate::dead_store::Bound {
+                    memory,
+                    actions: crate::dead_store::color_actions(at, i),
+                    load,
+                    store,
+                    depth: false,
+                    level,
+                    slice,
+                    slices: layers,
+                    bytes,
+                    untouched: false,
+                })
+                .collect();
+            self.steps.push(crate::dead_store::Step { at, attachments, ..Default::default() });
+        }
+        crate::clear_merge::note_merged(attachments - 1, attachments);
     }
 
     fn flush_pending_clears(&mut self) {
@@ -734,8 +956,19 @@ impl Recording {
         }
         self.end_pass();
         let pending = std::mem::take(&mut self.pending_clears);
-        for c in pending {
-            self.emit_clear(c);
+        if !crate::clear_merge::on() {
+            for c in pending {
+                self.emit_clear(c);
+            }
+            return;
+        }
+        // mac (`MIX_METAL_MERGE_CLEARS`): clears of one shape that this
+        // flush was already emitting back to back go into one render pass.
+        let entries: Vec<_> = pending.iter().map(Self::entry).collect();
+        let mut clears = pending.into_iter();
+        for n in crate::clear_merge::runs(&entries) {
+            let group: Vec<PendingClear> = clears.by_ref().take(n).collect();
+            self.emit_clear_run(group);
         }
     }
 
@@ -793,6 +1026,211 @@ impl Recording {
                     .is_some_and(|d| crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == handle)))
     }
 
+    /// mac (`MIX_METAL_BARRIER_IN_PASS`): the title memories the open pass
+    /// binds as attachments. `MetalTexture::memory` is the key
+    /// `crate::dead_store` compares a draw's bindings with, so it is what says
+    /// whether a draw could read one of them (`crate::tile_pass`).
+    fn open_pass_memories(&self) -> Vec<usize> {
+        let memory = |res: This| crate::metal::texture::texture(res).map_or(0, |t| t.memory);
+        let mut memories: Vec<usize> = self
+            .colors
+            .iter()
+            .flatten()
+            .map(|c| memory(c.resource))
+            .filter(|&m| m != 0)
+            .collect();
+        if let Some(d) = self.depth {
+            let m = memory(d.resource);
+            if m != 0 {
+                memories.push(m);
+            }
+        }
+        memories
+    }
+
+    /// mac (`MIX_VISHAIR_PROBE`): the hair's visibility output `t`,
+    /// downloaded once a window into a shared buffer and counted when the GPU
+    /// has run the copy. Nothing is written back: a target's memory holds no
+    /// layout the title reads (`texback`), and this only says what the pass
+    /// left in the texture.
+    fn snapshot_out(&mut self, t: &Arc<MetalTexture>) {
+        if !crate::vishair::arm_snapshot() {
+            return;
+        }
+        let recorded = self.snapshot_of(t, false);
+        crate::vishair::land_snapshot(recorded);
+    }
+
+    /// mac (`MIX_VISHAIR_PROBE`): download `t`'s level 0 into a shared
+    /// buffer, counted once the GPU has run the copy - the pass's own output
+    /// (`strand` false, `u10`) or the target the strand hair's draws rendered
+    /// into (`strand` true). A target's memory holds no layout the title reads
+    /// (`texback`), so nothing is written back: this only says what the draws
+    /// left in the texture. Returns whether a copy was recorded, for the
+    /// window's [`crate::vishair`] state to know whether it is done.
+    fn snapshot_of(&mut self, t: &Arc<MetalTexture>, strand: bool) -> bool {
+        let Some(snapshot) = crate::texback::record_snapshot(&mut self.current.stream, t, strand) else {
+            return false;
+        };
+        self.current.keep.push(t.clone());
+        self.current.snapshots.push(snapshot);
+        true
+    }
+
+    /// mac (`MIX_STENCIL_PROBE`): copy the stencil plane of the
+    /// depth-stencil texture the slot at `index` holds, once a window, for the
+    /// window line (`crate::stencil_probe`). The pass reads that texture's depth
+    /// plane (its `.g` is a constant 0), so the plane is what says whether
+    /// binding the stencil instead would give the shader anything at all.
+    /// Nothing is bound differently and nothing is written back.
+    ///
+    /// Only ever reached for a compute stage (the `ray` line's), where the
+    /// compute and blit encoders this records are the ones a dispatch opens and
+    /// reopens itself; a render pass would be ended under the commands that
+    /// still mean to use it.
+    fn stencil_plane(
+        &mut self,
+        u: &mix_shader::UsedResource,
+        index: u32,
+        twin: &crate::descriptor::metal::MetalHeap,
+    ) {
+        if !crate::stencil_probe::probe_on() {
+            return;
+        }
+        let Some(t) = twin.tex_at(index) else { return };
+        if !crate::stencil_probe::stencil_plane_at(t.format) {
+            return;
+        }
+        let label = format!(
+            "{}{} {} i{index} {}x{} fmt={}/{}",
+            crate::standin_by_program::register_space(u.kind),
+            u.lower_bound,
+            crate::standin_by_program::view_kind(u.kind),
+            t.width,
+            t.height,
+            t.console_format,
+            t.format
+        );
+        if !crate::stencil_probe::copy_wanted(&label) {
+            return;
+        }
+        let Some(read) = crate::stencil_probe::record(&mut self.current.stream, &t, label) else {
+            return;
+        };
+        self.current.keep.push(t);
+        self.current.stencil_reads.push(read);
+    }
+
+    /// mac (`MIX_VISHAIR_PROBE`): the state the strand hair's draws of this
+    /// window get, and - once a window - the target they render into, for the
+    /// line's `strand_state` and `strand_snapshot`.
+    fn note_strand_draw(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        let mut attached = [0u64; 8];
+        let mut size = (0u32, 0u32);
+        let mut target = None;
+        for (i, record) in self.colors.iter().take(8).enumerate() {
+            let Some((_, t, dims, _, view_format)) = record.and_then(|r| attachment(&r, false)) else {
+                continue;
+            };
+            attached[i] = view_format;
+            if i == 0 {
+                size = dims;
+                target = Some(t);
+            }
+        }
+        // The depth the draw's depth test reads against and writes: the pass's
+        // own depth attachment, and the program that last wrote it with a depth
+        // write on this texture (`crate::vishair::note_depth_writer`).
+        let depth_attachment =
+            self.depth
+                .and_then(|r| attachment(&r, true))
+                .map(|(a, t, size, _, format)| crate::vishair::DepthAttachment {
+                    handle: a.texture,
+                    format,
+                    size,
+                    samples: t.samples,
+                    memory: t.memory,
+                });
+        let depth_writer =
+            self.depth.and_then(|r| crate::vishair::depth_writer(r.resource as usize));
+        // The object record the pixel program reads its dither nibble from: the
+        // fourth graphics root constant indexes `t71`, the first picks the byte
+        // of the record count (as the compute path's `hair work` line reads
+        // them).
+        let (flag, index) = vis_constants(&self.roots[0]).unwrap_or((0, 0));
+        let record = crate::vishair::object_record(index, flag).map(|g| (index, flag, g));
+        // The draw's root constants, which is where the vertex program's width
+        // seed is: the third of them, its high half as an `f16`
+        // (`crate::vishair`, the line's `strand_widths`).
+        if let Some(constants) = strand_constants(&self.roots[0]) {
+            crate::vishair::note_strand_constants(constants);
+        }
+        crate::vishair::note_raster(&crate::vishair::RasterState {
+            made: p.targets.colors,
+            blend: p.targets.blend,
+            samples: p.targets.samples,
+            alpha_to_coverage: p.targets.alpha_to_coverage,
+            depth_compare: p.depth_args.compare,
+            depth_write: p.depth_args.write,
+            depth_attachment,
+            depth_writer,
+            attached,
+            size,
+            sample_mask: self.sample_mask,
+            viewport: self.viewports.first().copied(),
+            scissor: self.scissors.first().copied(),
+            record,
+            cull: p.raster.cull,
+            winding: p.raster.winding,
+            fill: p.raster.fill,
+            bias: p.raster.bias,
+            clip: p.raster.clip,
+            conservative: p.raster.conservative,
+        });
+        if let Some(t) = target
+            && crate::vishair::arm_strand_snapshot()
+        {
+            self.strand_target = Some(t);
+        }
+    }
+
+    /// mac (`MIX_CONSERVATIVE_EMULATE`, off by default): the draw `again`
+    /// encodes, encoded a second time with its triangles as their edges only -
+    /// the pixels the console's conservative rasterization would have covered
+    /// and Metal's fill rules do not, since a triangle thinner than a pixel
+    /// covers no pixel centre. `MTLTriangleFillModeLines` rasterises every pixel
+    /// a triangle's edges cross, so the two passes together cover about what the
+    /// console covered; the pixel program, its key, the depth state, the
+    /// viewport and the write are the ones the draw already had.
+    ///
+    /// The title's own fill mode comes back afterwards, so the next draw of the
+    /// pass sees the raster state its own pipeline asked for (the stream's
+    /// `pass_raster` still names that state, and the bridge sets the fill mode
+    /// it is sent).
+    ///
+    /// It is an approximation, and two things say so. A pipeline that blends
+    /// would blend again where its edges lie over its own fill (this path's
+    /// blend word is in `p.targets.blend`; the strand hair's target has no
+    /// blend at all). And a draw issued from a record table
+    /// (`ExecuteIndirect`) is not encoded twice: its command is built once,
+    /// with fixups that name the command before them, so the hair probe's
+    /// `indirect=` field is what says whether a window's hair came this way.
+    fn conservative_lines(&mut self, p: &crate::pipeline::metal::MetalPipeline, again: impl FnOnce(&mut Stream)) {
+        // A rectangle list runs the converter's geometry emulation, whatever
+        // program it expands through: its fill is not this pass's triangles.
+        let triangles = p.targets.topology == 3 && !p.mesh && p.geometry.is_none() && self.topology != RECTANGLE_LIST;
+        if !crate::conservative::second_pass(p.raster.conservative, triangles, crate::conservative::emulate()) {
+            return;
+        }
+        let Some((cull, winding, fill, bias, clip)) = self.pass_raster else { return };
+        let bias = bias.map(f32::from_bits);
+        let s = &mut self.current.stream;
+        s.raster(cull, winding, crate::conservative::FILL_LINES, bias, clip);
+        again(s);
+        s.raster(cull, winding, fill, bias, clip);
+        crate::conservative::note_emulated();
+    }
+
     fn close_with(&mut self, uploads: Vec<Arc<super::Upload>>) {
         self.flush_pending_clears();
         self.end_pass();
@@ -809,11 +1247,36 @@ impl Recording {
         if let Some(c) = self.caches.as_mut() {
             c.clear();
         }
-        self.cache_epoch = 0;
+        self.cache_unmap_epoch = 0;
+        self.cache_grow_epoch = 0;
+        // mac (`MIX_TINY_DISPATCH_OPT`): the next segment's stream starts
+        // empty, so a position remembered in this one would compare equal to it
+        // by accident.
+        self.tiny_zero = None;
+        // mac (`MIX_METAL_DEAD_STORES`): the segment is complete, so the
+        // rule can say which of its attachment stores nothing reads before the
+        // plane is cleared or overwritten, and which loads are of a plane the
+        // pass never writes — and rewrite those actions before it is sealed
+        // (`crate::dead_store`).
+        let steps = std::mem::take(&mut self.steps);
+        self.reads.clear();
+        self.reads_anything = false;
+        self.pass_step = None;
+        if crate::dead_store::on() {
+            let (dropped, _) = crate::dead_store::segment(&steps, self.current.stream.words());
+            for (at, actions) in dropped.patches {
+                self.current.stream.patch_word(at, actions);
+            }
+        }
         let mut segment = std::mem::take(&mut self.current);
         segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
         segment.uploads = uploads;
         segment.stream.sealed();
+        // mac (`MIX_METAL_STATS`): the segment is sealed and its attachment
+        // actions are final, so its render encoders can be counted — and the
+        // ones that end where the next binds exactly what they stored
+        // (`crate::tile_pass`).
+        crate::tile_pass::note(segment.stream.words());
         self.done.push(Arc::new(segment));
     }
 
@@ -986,8 +1449,31 @@ impl Recording {
         use crate::metal::stream::ArgFix;
         out.clear();
         arg_fixes.clear();
+        self.vis_out = None;
+        self.uav_dummy = None;
         let (shader, visibility) = &p.stages[stage];
         let Some(translated) = shader.translated() else { return false };
+        // mac: the draw's pixel program (or this stage's when it has none),
+        // which is the program the frame line names and the dump names
+        // (`MIX_STANDIN_DUMP`).
+        let named = p
+            .stages
+            .iter()
+            .rev()
+            .find(|(_, v)| *v == Visibility::Pixel)
+            .map_or(shader, |(s, _)| s);
+        // mac: the program whose binds `MIX_KEEP_STALE_STRICT` names, so
+        // that a slot it reads takes the stand-in rather than another
+        // texture's picture (`crate::keep_stale::strict_now`), held while this
+        // stage's slots are made and written below.
+        let _strict = crate::keep_stale::strict_scope(&named.hash);
+        // mac: the pipeline these binds are for — both its stages, so a note
+        // names the draw and not one hash of it — named on the notes
+        // `MIX_ALIAS_BLAME` makes while they are made (the switches are
+        // off in an ordinary run, and nothing is parsed then).
+        let _program = crate::alias_blame::program_scope(
+            p.stages.iter().map(|(s, v)| (s.stage, s.hash.as_str(), *v == Visibility::Pixel)),
+        );
         if compute {
             self.name_screen_probe_trees(p);
         }
@@ -1166,7 +1652,7 @@ impl Recording {
                     // lays them out after an odd count of constants.
                     out.resize(out.len().next_multiple_of(8), 0);
                     if let Some((va, len)) = fix {
-                        arg_fixes.push(ArgFix::Gpu { byte: out.len(), va, len });
+                        arg_fixes.push(ArgFix::Gpu { byte: out.len(), va, len, uav: matches!(param.kind, ParamKind::Uav) });
                     }
                     out.extend(gpu.to_le_bytes());
                 }
@@ -1181,9 +1667,15 @@ impl Recording {
         // A shader taking views from the heap itself may sample any slot:
         // refresh any re-queued/woken slots immediately, and make deferred
         // copies (once a frame) into the cache's spare room
-        // (`MIX_METAL_TEXTURE_CULL`). A slot whose copy brought nothing for
-        // want of the title texture's memory is asked again here too, a bounded
-        // number a frame (`MIX_METAL_STANDIN_FIX`, `crate::standin_retry`).
+        // (`MIX_METAL_TEXTURE_CULL`).
+        // mac (`MIX_METAL_DEAD_STORES`): a program that takes its
+        // descriptors out of the heap itself may name any slot in it, so the
+        // pass may read anything (`crate::dead_store`).
+        if t.heap {
+            // mac (`MIX_METAL_BARRIER_IN_PASS`): the hold needs the same set,
+            // so it is collected for either switch (`crate::tile_pass`).
+            self.reads_anything |= crate::tile_pass::reads_wanted();
+        }
         if t.heap
             && let Some((start, _, step, twin)) = self.heap_spans[0]
         {
@@ -1191,7 +1683,18 @@ impl Recording {
             if crate::metal::texture::cull_on() {
                 twin.make_all_deferred(crate::frame::current(), start, step);
             }
-            twin.retry_stand_ins(crate::frame::current(), start, step);
+        }
+        // A slot whose copy brought nothing for want of the title texture's
+        // memory is woken here, once a frame, when that memory arrives
+        // (`MIX_METAL_STANDIN_FIX`, `crate::standin_retry`). Every draw, not
+        // only a heap-direct one: `t.heap` is the program that takes its
+        // descriptors from the heap itself, and none of this title's does (0
+        // reads at `RootType::ResourceHeap` in all 19,097 cached containers), so
+        // inside that block the retry that stood here never ran and
+        // `standin_retries` stayed `(0, 0, 0, 0)` in every window of runs c6-a/b
+        // while the makes that brought nothing ran 25,444 to 269,078 a window.
+        if let Some((start, _, step, twin)) = self.heap_spans[0] {
+            twin.wake_stand_ins(crate::frame::current(), start, step);
         }
         // Each table the stage reads: batch-mirror any newly written slots
         // (sharing one `BUILDING` read lock, `WrapCacheGuard`, stripe lock,
@@ -1201,11 +1704,59 @@ impl Recording {
         let mut dirty_stack = [(0u32, 0u64); 32];
         let mut dirty_len = 0usize;
         let mut dirty_heap: Vec<(u32, u64)> = Vec::new();
-        for u in translated.used.iter().filter(|u| u.root == RootType::Table) {
+        let dumping = crate::standin_by_program::dumping(&named.hash);
+        // mac (`MIX_HEAP_UNTOLD`): whether a slot whose record this stage's
+        // table takes clears its told mark as it takes it
+        // (`crate::descriptor::reports::untold`), so the sync before the
+        // submission is not made to look at a slot the draw already made.
+        let untold = crate::mac_switches::heap_untold();
+        // mac: whether this window counts the slots a program reads a kept
+        // picture through (`MIX_STANDIN_BY_PROGRAM`'s kept-stale line).
+        let kept_stale_counted = crate::keep_stale::count_on();
+        // mac: whether this draw's stages include the hair's, whose strand
+        // records the line reads (`crate::vishair`).
+        let hair_program = p.stages.iter().any(|(shader, _)| crate::vishair::draws_hair(&shader.hash));
+        // mac (`MIX_VISHAIR_CLEAR`, `MIX_VISHAIR_PROBE`): whether this
+        // stage is the hair's visibility pass, whose output slot is `u10`.
+        let vis = crate::vishair::counting() && crate::vishair::is_vis(&shader.hash);
+        // mac (`MIX_RAY_PROBE`): whether this stage is the screen probes'
+        // ray activation's, whose reads the window line prints
+        // (`crate::ray_probe`): once a stage, and nothing at all with the
+        // switch off.
+        let ray = compute && crate::ray_probe::on() && crate::ray_probe::watched(&named.hash);
+        if ray {
+            crate::ray_probe::note_dispatch();
+        }
+        let mut dump_reads: Vec<crate::standin_by_program::DumpRead> = Vec::new();
+        // mac: the descriptors this stage reads, as the title's converter
+        // listed them (`crate::standin_by_program::read_of`): only a slot one
+        // of those names can be counted as a stand-in a draw shows. What the
+        // program takes out of the heap itself has its index worked out as it
+        // runs, so no descriptor can be named for it: it is counted apart
+        // (`unbounded` on the line) instead of against a slot.
+        let mut unbounded = 0u64;
+        // mac (`MIX_METAL_DEAD_STORES`): whether this stage's reads are
+        // worth collecting for the rule (`crate::dead_store`) — and for a
+        // barrier's hold on an open pass's encoder, which asks the same
+        // question (`MIX_METAL_BARRIER_IN_PASS`, `crate::tile_pass`).
+        let dead_stores = crate::tile_pass::reads_wanted();
+        for u in translated.used.iter() {
+            let (slot, word) = match crate::standin_by_program::read_of(u) {
+                crate::standin_by_program::Read::Descriptor { slot, word } => (slot, word),
+                crate::standin_by_program::Read::Unbounded { .. } => {
+                    unbounded += 1;
+                    // The index this read names is worked out as the shader
+                    // runs, so no descriptor here says which texture it is:
+                    // the pass may read any of them.
+                    self.reads_anything |= dead_stores;
+                    continue;
+                }
+                crate::standin_by_program::Read::NotADescriptor => continue,
+            };
             let resolved = match last_slot {
-                Some((s, handle, start, end, step, twin)) if s == u.slot => Some((handle, start, end, step, twin)),
+                Some((s, handle, start, end, step, twin)) if s == slot => Some((handle, start, end, step, twin)),
                 _ => {
-                    let found = self.roots[roots_i].get(usize::from(u.slot)).and_then(|r| {
+                    let found = self.roots[roots_i].get(usize::from(slot)).and_then(|r| {
                         let Root::Table(handle) = *r else { return None };
                         for span in self.heap_spans.into_iter().flatten() {
                             if handle >= span.0 && handle < span.1 {
@@ -1215,15 +1766,137 @@ impl Recording {
                         None
                     });
                     if let Some((h, st, en, sp, tw)) = found {
-                        last_slot = Some((u.slot, h, st, en, sp, tw));
+                        last_slot = Some((slot, h, st, en, sp, tw));
                     }
                     found
                 }
             };
             if let Some((handle, start, end, step, twin)) = resolved {
-                let at = handle + u64::from(u.table_offset_dwords) * 4;
+                let at = handle + u64::from(word) * 4;
                 if at >= start && at < end {
                     let index = ((at - start) / step) as u32;
+                    // mac (`MIX_RAY_PROBE`): what the screen probes' ray
+                    // activation reads, and what the port put in the slot for
+                    // it: its own window line names the input that comes to
+                    // the pass as another picture (`crate::ray_probe`).
+                    if ray {
+                        // mac (`MIX_STENCIL_PROBE`): a depth-stencil slot's
+                        // stencil plane copied out once a window, for the line
+                        // that says whether the `.g` the pass reads from it
+                        // would hold a mask (`crate::stencil_probe`).
+                        self.stencil_plane(u, index, twin);
+                        crate::ray_probe::note(ray_input(u, at, index, twin));
+                    }
+                    // mac (`MIX_METAL_DEAD_STORES`): the title memory this
+                    // slot's view names, so a render pass that stores it can be
+                    // told from a pass that reads it (`crate::dead_store`). The
+                    // slot's copy, its depth twin and a view of the resource all
+                    // carry the memory they were made from, which is what an
+                    // attachment names too.
+                    if dead_stores {
+                        for t in [twin.tex_at(index), twin.depth_at(index).map(|(t, _)| t)].into_iter().flatten() {
+                            if t.memory != 0 {
+                                self.reads.push(t.memory);
+                            }
+                        }
+                    }
+                    // mac: a writable slot holding the port's stand-in
+                    // (`crate::uav_standin`): a formatted store through it goes
+                    // into the dummy while whatever reads the buffer next reads
+                    // the title's own, so a run counts them (`uav_standins` on
+                    // the frame line) and the dispatch that follows may leave
+                    // itself out (`MIX_UAV_STANDIN_FIX`).
+                    if crate::uav_standin::loses_writes(
+                        u.kind,
+                        twin.stands_in(index),
+                        twin.buffer_by_design(index),
+                    ) {
+                        crate::uav_standin::note(&named.hash, twin.stand_in_reason(index));
+                        self.uav_dummy = Some((index, twin));
+                    }
+                    // mac: one read of this stage of this draw, for a program
+                    // the dump names: whether the slot stands in is what says
+                    // whether the program's own input is missing.
+                    if dumping {
+                        dump_reads.push(crate::standin_by_program::DumpRead::of(
+                            u,
+                            index,
+                            twin.stands_in(index),
+                            twin.needs_mirror(index, at),
+                            read_picture(twin, index, at),
+                        ));
+                    }
+                    // mac: whether this slot shows a picture its bind kept
+                    // because the view it now names is not made yet, and
+                    // whether that picture is another texture's: the frame
+                    // line's count by program, so one run says whether a
+                    // program reads what D3D12's null view would have read as
+                    // zeros (`MIX_STANDIN_BY_PROGRAM`, kept-stale line).
+                    if kept_stale_counted && let Some(other) = twin.kept_stale(index) {
+                        crate::keep_stale::note(&named.hash, other);
+                    }
+                    // mac (`MIX_VISHAIR_PROBE`): the strand records a hair
+                    // draw reads (`t73`), the bytes the vertex program takes
+                    // its two half floats out of - the strand's own width and
+                    // the ribbon's seed - copied once a window for the frame
+                    // line's `strand_widths` (`crate::vishair`).
+                    if crate::vishair::wants_strands(hair_program)
+                        && u.kind == mix_shader::native::ResourceType::Srv
+                        && u.lower_bound == 73
+                        && let Some((bytes, len)) = strand_bytes(at)
+                    {
+                        // SAFETY: a title buffer is wrapped in place and the
+                        // bytes are readable at encode time, as the hair probe
+                        // reads them.
+                        let bytes = unsafe { std::slice::from_raw_parts(bytes, len as usize) };
+                        crate::vishair::note_strands(bytes);
+                    }
+                    // mac (`MIX_VISHAIR_PROBE`): the object records the
+                    // strand hair's pixel program dithered through (`t71`'s
+                    // `0x8c` nibble), copied once a window so the line can say
+                    // whether that nibble leaves any pixel at all - the gate the
+                    // raster path kills with before it exports anything.
+                    if u.kind == mix_shader::native::ResourceType::Srv
+                        && u.lower_bound == 71
+                        && crate::vishair::draws_hair(&shader.hash)
+                        && crate::vishair::wants_object()
+                        && let Some((bytes, len)) = strand_bytes(at)
+                    {
+                        // SAFETY: a title buffer is wrapped in place and the
+                        // bytes are readable at encode time, as the hair probe
+                        // reads them.
+                        let bytes = unsafe { std::slice::from_raw_parts(bytes, len as usize) };
+                        crate::vishair::note_objects(bytes);
+                    }
+                    // mac (`MIX_VISHAIR_PROBE`): the pass decides its own
+                    // work from two slots it reads by address - the object
+                    // records (`t71`) and the strand records (`t73`) - so the
+                    // first dispatches of a window keep those bytes to say, in
+                    // the window's line, whether the work the shader asks for
+                    // is the work the dispatch launches (`crate::vishair`).
+                    if vis
+                        && u.kind == mix_shader::native::ResourceType::Srv
+                        && crate::vishair::wants_work()
+                        && let Some((bytes, len)) = strand_bytes(at)
+                    {
+                        // SAFETY: a title buffer is wrapped in place and the
+                        // bytes are readable at encode time, as `vishair`'s
+                        // other reads are.
+                        let bytes = unsafe { std::slice::from_raw_parts(bytes, len as usize) };
+                        crate::vishair::note_read(u.lower_bound, bytes);
+                    }
+                    // mac (`MIX_VISHAIR_CLEAR`): the hair's visibility pass
+                    // writes its output through `u10`; the slot's own texture is
+                    // what the switch zeroes before the pass runs, and the title
+                    // memory the probe matches writes against.
+                    if vis
+                        && u.kind == mix_shader::native::ResourceType::Uav
+                        && crate::vishair::is_out(u.lower_bound)
+                        && let Some(out) = twin.tex_at(index)
+                    {
+                        crate::vishair::note_out(out.memory, crate::metal::texture::console_bytes(&out));
+                        self.vis_out = Some(out);
+                    }
                     // mac: this draw names this slot, so a stand-in in it is
                     // content missing on screen, not a heap entry no draw
                     // reads (`slots_stood_in_sampled`); whether the make the
@@ -1231,25 +1904,31 @@ impl Recording {
                     // on sampling black (`slots_stood_in_sampled_stuck`). A
                     // slot whose record has not changed is never mirrored, so
                     // nothing asks for its picture at all: that stand-in is
-                    // the lasting one.
-                    if twin.stands_in(index) {
-                        crate::descriptor::metal::note_sampled_stand_in();
-                        if !twin.needs_mirror(index, at) {
-                            crate::descriptor::metal::note_sampled_after_make();
-                            // Which programs that count is made of, so one
-                            // run can name what it is missing
-                            // (`MIX_STANDIN_BY_PROGRAM`). The pixel
-                            // program where the pipeline has one: it is what
-                            // samples a material's textures, and one per draw
-                            // rather than one per stage.
-                            let named = p
-                                .stages
-                                .iter()
-                                .rev()
-                                .find(|(_, v)| *v == Visibility::Pixel)
-                                .map_or(shader, |(s, _)| s);
-                            crate::standin_by_program::note(&named.hash);
+                    // the lasting one. A slot whose view is a raw or structured
+                    // buffer holds its stand-in by design — the shader reads
+                    // the data by address — so it is counted apart
+                    // (`buffer_by_design`) rather than as content missing
+                    // (`standin_by_program::stand_in_of`).
+                    match crate::standin_by_program::stand_in_of(
+                        twin.stands_in(index),
+                        twin.buffer_by_design(index),
+                    ) {
+                        crate::standin_by_program::StandInKind::Missing => {
+                            crate::descriptor::metal::note_sampled_stand_in();
+                            if !twin.needs_mirror(index, at) {
+                                crate::descriptor::metal::note_sampled_after_make(twin.stand_in_reason(index));
+                                // Which programs that count is made of, so one
+                                // run can name what it is missing
+                                // (`MIX_STANDIN_BY_PROGRAM`), by the draw's
+                                // pixel program: one per draw rather than one
+                                // per stage.
+                                crate::standin_by_program::note(&named.hash);
+                            }
                         }
+                        crate::standin_by_program::StandInKind::BufferByDesign => {
+                            crate::descriptor::metal::note_buffer_by_design();
+                        }
+                        crate::standin_by_program::StandInKind::NotAStandIn => {}
                     }
                     // A draw reads this slot now, even where its record has not
                     // changed since it was mirrored: note the copy in use so it
@@ -1270,6 +1949,15 @@ impl Recording {
                             let last = (index as u64 + u64::from(reach)).min((end - start) / step) as u32;
                             twin.make_deferred(index + 1, last, start, step);
                         }
+                    }
+                    // mac (`MIX_HEAP_UNTOLD`): this slot's record is read
+                    // here, and the slot is made from it below or found made
+                    // from it already, so the sync before the submission would
+                    // find nothing to make: the slot's told mark goes first,
+                    // that a store of the title's landing after this sets it
+                    // again for the next sync (`reports::untold`).
+                    if untold {
+                        crate::descriptor::reports::untold(at);
                     }
                     if twin.needs_mirror(index, at) {
                         if dirty_twin.is_some_and(|dt| !std::ptr::eq(dt, twin)) {
@@ -1323,8 +2011,10 @@ impl Recording {
             if !dirty_heap.is_empty() {
                 twin.sync_indices(&mut dirty_heap, true);
                 for &(idx, _) in &dirty_heap {
-                    if twin.stands_in(idx) {
-                        crate::descriptor::metal::note_sampled_after_make();
+                    // A raw or structured buffer's stand-in is by design, and
+                    // was counted as such above (`stand_in_of`).
+                    if twin.stands_in(idx) && !twin.buffer_by_design(idx) {
+                        crate::descriptor::metal::note_sampled_after_make(twin.stand_in_reason(idx));
                     }
                     if let Some(dt) = twin.depth_at(idx) {
                         self.pending_twin_uses.push(dt);
@@ -1336,8 +2026,8 @@ impl Recording {
             } else if dirty_len > 0 {
                 twin.sync_indices(&mut dirty_stack[..dirty_len], true);
                 for &(idx, _) in &dirty_stack[..dirty_len] {
-                    if twin.stands_in(idx) {
-                        crate::descriptor::metal::note_sampled_after_make();
+                    if twin.stands_in(idx) && !twin.buffer_by_design(idx) {
+                        crate::descriptor::metal::note_sampled_after_make(twin.stand_in_reason(idx));
                     }
                     if let Some(dt) = twin.depth_at(idx) {
                         self.pending_twin_uses.push(dt);
@@ -1350,6 +2040,14 @@ impl Recording {
         }
         if !compute && *visibility == Visibility::Pixel && t.heap {
             self.prepare_material_textures(&shader.hash);
+        }
+        // mac: what this stage of the draw reads of the heap itself, which no
+        // slot can be counted for (`MIX_STANDIN_BY_PROGRAM`'s
+        // `unbounded`), and the read dump for a program
+        // `MIX_STANDIN_DUMP` names.
+        crate::standin_by_program::note_unbounded(unbounded);
+        if dumping {
+            crate::standin_by_program::dump(&named.hash, shader.stage, &shader.hash, &dump_reads);
         }
         if compute {
             self.histogram_sync(&shader.hash);
@@ -1368,18 +2066,42 @@ impl Recording {
         true
     }
 
-    fn histogram_sync(&mut self, hash: &str) {
-        if !matches!(hash, "214cae4f6e1ef745" | "e622b718b6d9b057") {
-            return;
+    /// mac (`MIX_UAV_STANDIN_FIX`): whether the dispatch this stage just
+    /// recorded must be left out because an unordered slot it names still
+    /// holds the port's stand-in after the makes this recording scheduled
+    /// (`crate::uav_standin`). Only where the slot is a **buffer** view with no
+    /// address either: then no store through it, formatted or byte-addressed,
+    /// could have landed, so leaving the dispatch out loses nothing and
+    /// whatever reads those buffers reads the last dispatch that ran. A buffer
+    /// stand-in *with* its address still runs (its byte-addressed stores do
+    /// land), and so does a **texture** stand-in: every texture slot carries
+    /// `gpu` 0 whether its picture is there or not, so a zero there says
+    /// nothing about where its stores go, and leaving that dispatch out would
+    /// throw away the rest of its work for a store the 1×1 dummy lost already
+    /// (`crate::uav_standin::stores_land_nowhere`). Both are counted. Says so,
+    /// a bounded number of times a run.
+    fn writes_into_a_dummy(&mut self, p: &crate::pipeline::metal::MetalPipeline) -> bool {
+        let Some((index, twin)) = self.uav_dummy.take() else { return false };
+        if !crate::uav_standin::fix()
+            || !twin.stands_in(index)
+            || twin.buffer_by_design(index)
+            || !crate::uav_standin::stores_land_nowhere(twin.address_at(index), twin.stand_in_reason(index))
+        {
+            return false;
         }
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ON.get_or_init(|| {
-            let on = crate::switch::on("MIX_METAL_HISTOGRAM_SYNC");
-            if on {
-                tracing::info!("MIX_METAL_HISTOGRAM_SYNC=1: isolate the histogram builder and reducer on Metal");
-            }
-            on
-        }) {
+        if crate::uav_standin::next_left_out_line() {
+            tracing::warn!(
+                program = p.stages.first().map_or("-", |(shader, _)| shader.hash.as_str()),
+                slot = index,
+                "MIX_UAV_STANDIN_FIX=1: a dispatch stores through a slot holding the stand-in, so \
+                 it is left out and whatever reads those buffers reads the last dispatch that ran"
+            );
+        }
+        true
+    }
+
+    fn histogram_sync(&mut self, hash: &str) {
+        if crate::exposure_chain::isolated(hash, crate::exposure_chain::sync_on()) {
             self.current.stream.compute_boundary();
         }
     }
@@ -1523,8 +2245,13 @@ impl Recording {
                 layers = 1;
             }
         }
+        // mac (`MIX_METAL_DEAD_STORES`): what this pass is bound to, for
+        // the rule that drops the stores nothing reads (`crate::dead_store`).
+        // The actions words are only known once the pass is pushed below.
+        let mut bound: Vec<(usize, crate::dead_store::Bound)> = Vec::new();
         let mut colors = Vec::with_capacity(color_meta.len());
         for entry in color_meta {
+            let index = colors.len();
             let (a, clear_color) = match entry {
                 Some((mut a, t, slice_count, view_format)) => {
                     let orig_tex = a.texture;
@@ -1548,6 +2275,24 @@ impl Recording {
                         a.texture = v.handle;
                         a.slice = 0;
                     }
+                    bound.push((
+                        index,
+                        crate::dead_store::Bound {
+                            memory: t.memory,
+                            actions: 0,
+                            load: a.load,
+                            store: a.store,
+                            depth: false,
+                            // The range the pass renders into: the view's own
+                            // slices when one slice, the whole run when the
+                            // layered view above replaced it.
+                            level: a.level,
+                            slice: if layers > 1 { orig_slice } else { a.slice },
+                            slices: if layers > 1 { layers } else { 1 },
+                            bytes: crate::metal::texture::console_bytes(&t) as u64,
+                            untouched: false,
+                        },
+                    ));
                     self.current.keep.push(t);
                     (a, cval)
                 }
@@ -1555,6 +2300,7 @@ impl Recording {
             };
             colors.push((a, clear_color));
         }
+        let mut bound_depth: Option<(crate::dead_store::Bound, Option<u8>)> = None;
         let depth = depth.take().map(|(mut a, t, view_format, stencil)| {
             let orig_tex = a.texture;
             let orig_slice = a.slice;
@@ -1585,6 +2331,21 @@ impl Recording {
                 a.texture = v.handle;
                 a.slice = 0;
             }
+            bound_depth = Some((
+                crate::dead_store::Bound {
+                    memory: t.memory,
+                    actions: 0,
+                    load: d_load,
+                    store: a.store,
+                    depth: true,
+                    level: a.level,
+                    slice: if layers > 1 { orig_slice } else { a.slice },
+                    slices: if layers > 1 { layers } else { 1 },
+                    bytes: crate::metal::texture::console_bytes(&t) as u64,
+                    untouched: false,
+                },
+                stencil.then_some(s_load),
+            ));
             self.current.keep.push(t);
             let d = Attachment { load: d_load, ..a };
             let s = Attachment { load: s_load, ..a };
@@ -1605,7 +2366,7 @@ impl Recording {
             colors.clear();
             layers = 1;
         }
-        self.current.stream.pass(
+        let at = self.current.stream.pass(
             &colors,
             depth.as_ref().map(|&(d, dval, _)| (d, dval)),
             depth.as_ref().and_then(|&(_, _, s)| s),
@@ -1613,9 +2374,50 @@ impl Recording {
             1,
             layers,
         );
+        // mac (`MIX_METAL_DEAD_STORES`): the pass's attachments, kept until
+        // it ends and can be handed to the rule with what its draws read
+        // (`crate::dead_store`).
+        if crate::dead_store::on() {
+            let mut attachments = Vec::with_capacity(bound.len() + 2);
+            for (index, b) in bound.drain(..) {
+                let actions = crate::dead_store::color_actions(at, index);
+                attachments.push(crate::dead_store::Bound { actions, ..b });
+            }
+            if let Some((b, stencil)) = bound_depth {
+                attachments.push(crate::dead_store::Bound { actions: crate::dead_store::depth_actions(at), ..b });
+                if let Some(load) = stencil {
+                    attachments.push(crate::dead_store::Bound {
+                        actions: crate::dead_store::stencil_actions(at),
+                        load,
+                        ..b
+                    });
+                }
+            }
+            self.pass_step = Some(crate::dead_store::Step { at, attachments, ..Default::default() });
+        }
         self.pass = Some(key);
         self.reset_pass_state();
         true
+    }
+
+    /// mac (`MIX_METAL_DEAD_STORES`): a command that is not a render pass,
+    /// with the memories its bindings resolve to (`crate::dead_store`).
+    fn push_step(&mut self, at: usize) {
+        if !crate::dead_store::on() {
+            return;
+        }
+        let mut step = crate::dead_store::Step {
+            at,
+            reads: std::mem::take(&mut self.reads),
+            reads_anything: self.reads_anything,
+            ..Default::default()
+        };
+        self.reads_anything = false;
+        if step.reads.is_empty() && !step.reads_anything {
+            return;
+        }
+        step.reads.shrink_to_fit();
+        self.steps.push(step);
     }
 
     /// Records the draw's state and arguments; false if it cannot draw.
@@ -1652,13 +2454,21 @@ impl Recording {
             stages.resize_with(n_stages, || (RenderStage::Vertex, Vec::new(), Vec::new()));
         }
         let mut ok_stages = true;
+        // mac (`MIX_RECT_LIST_FIX`): a rectangle list of a pipeline with no
+        // geometry program of its own runs the `rectangle_gs` variant made for
+        // it, whose vertex program is the object program of the converter's
+        // geometry emulation (`MetalPipeline::rect_geometry`).
+        let lazy_rect = (self.topology == RECTANGLE_LIST && p.geometry.is_none() && p.rect_inputs.is_empty())
+            .then(|| p.rect_geometry())
+            .flatten();
+        let use_geo = p.geometry.is_some() || lazy_rect.is_some();
         for (i, stage_arg) in p.stages.iter().enumerate() {
             let stage = match stage_arg.1 {
                 Visibility::Pixel => RenderStage::Fragment,
                 Visibility::Mesh => RenderStage::Mesh,
                 // The converter's geometry emulation runs the vertex
                 // program as an object program.
-                _ if p.geometry.is_some() => RenderStage::Object,
+                _ if use_geo => RenderStage::Object,
                 _ => RenderStage::Vertex,
             };
             let entry = &mut stages[i];
@@ -1680,14 +2490,45 @@ impl Recording {
         self.probe_material_inputs(p);
         self.probe_skin_lighting(p);
         let post_probe = self.probe_post_inputs(p);
+        // mac (`MIX_METAL_DEAD_STORES`): the pass this draw goes in is open
+        // now, so what its stages read belongs to it and to no other
+        // (`crate::dead_store`).
+        let reads = std::mem::take(&mut self.reads);
+        let reads_anything = std::mem::take(&mut self.reads_anything);
+        // mac (`MIX_METAL_BARRIER_IN_PASS`): a barrier held this pass's
+        // encoder open for a draw that reads none of its attachments. This one
+        // names one, so the tiles are stored here — the one place the split was
+        // ever needed, and the pass reopens below as it always did
+        // (`crate::tile_pass`).
+        if self.pass_barrier_holds && !crate::tile_pass::keep_open(&reads, reads_anything, &self.open_pass_memories()) {
+            self.end_pass();
+        }
         if !self.pass() {
             self.stage_args = stages;
+            self.reads = reads;
+            self.reads_anything = reads_anything;
             return None;
+        }
+        if let Some(step) = self.pass_step.as_mut() {
+            step.reads.extend(reads);
+            step.reads_anything |= reads_anything;
         }
         if post_probe.is_some() {
             self.post_probe = post_probe;
         }
         self.probe_pipeline(p);
+        // mac (`MIX_VISHAIR_PROBE`): the strand hair's draws render the
+        // visibility buffer a later pass classifies, so a window says what the
+        // port gave them - the formats, blend, depth state and the quad sample
+        // mask - and, once a window, what they left in that target
+        // (`crate::vishair`, the frame line's `strand_` fields).
+        if crate::vishair::on()
+            && p.stages
+                .iter()
+                .any(|(shader, v)| *v == Visibility::Pixel && crate::vishair::draws_hair(&shader.hash))
+        {
+            self.note_strand_draw(p);
+        }
         // Prepare any expanded rectangle vertex buffers before writing into stream.
         let mut expanded_slots: Vec<(u32, Handle, u32)> = Vec::new();
         if let Some((rects, first, indexed)) = expand {
@@ -1739,10 +2580,19 @@ impl Recording {
             }
         }
         let (depth, cull) = self.clothing_probe_raster(p);
+        // mac (`MIX_DRAW_DROP_STATS`): a rectangle list `MIX_RECT_LIST_FIX`
+        // draws where the port used to drop it - a pipeline with an input layout
+        // expanded at submission, or one given the `rectangle_gs` variant above -
+        // counted per frame and named by its pipeline.
+        if self.topology == RECTANGLE_LIST && p.rect_list_fixed() {
+            let pipeline = self.pipeline as This;
+            crate::dropstat::note_rect_list_draw(|| crate::pipeline::key_of(pipeline));
+        }
         let s = &mut self.current.stream;
-        if self.pass_rpipe != Some((p.handle, depth)) {
-            s.render_pipeline(p.handle, depth);
-            self.pass_rpipe = Some((p.handle, depth));
+        let rpipe = lazy_rect.map_or(p.handle, |(handle, _)| handle);
+        if self.pass_rpipe != Some((rpipe, depth)) {
+            s.render_pipeline(rpipe, depth);
+            self.pass_rpipe = Some((rpipe, depth));
         }
         let r = p.raster;
         let rkey = (cull, r.winding, r.fill, r.bias.map(f32::to_bits), r.clip);
@@ -1777,6 +2627,7 @@ impl Recording {
             let mut n_fixes = 0usize;
             let mut buffers = [(0u32, 0 as Handle, 0u64, 0u32); 16];
             let mut n_bufs = 0usize;
+            let pipeline = self.pipeline as This;
             for slot in 0..16u32 {
                 if p.vertex_slots & (1 << slot) == 0 {
                     continue;
@@ -1788,12 +2639,23 @@ impl Recording {
                     let v = self.vertex[slot as usize].filter(|v| v.address != 0);
                     let place = v
                         .inspect(|v| crate::metal::pages::name_holding(v.address, u64::from(v.size)))
-                        .and_then(|v| Some((self.translate_cached(v.address, u64::from(v.size))?, v.stride)));
+                        .and_then(|v| Some((self.translate_slot(v.address, u64::from(v.size))?, v.stride)));
                     match (place, v) {
                         (Some((p, stride)), Some(v)) => {
                             fixes[n_fixes] = (k, v.address, u64::from(v.size));
                             n_fixes += 1;
                             (slot, p.handle, p.offset, stride)
+                        }
+                        // mac: the slot names title memory and the port has none
+                        // to read there - the title freed it, or never committed
+                        // it (a miss `crate::slot_miss` could not repair): the
+                        // fetch reads zeros and every vertex of this draw is the
+                        // origin. The draw is not dropped, it is drawn as nothing,
+                        // and `crate::dropstat` counts it (`MIX_DRAW_DROP_STATS=1`).
+                        (None, Some(_)) => {
+                            let key = || crate::pipeline::key_of(pipeline);
+                            crate::dropstat::note_zero_vertex_buffer(key);
+                            (slot, zeros, 0, 0)
                         }
                         _ => (slot, zeros, 0, 0),
                     }
@@ -1813,11 +2675,29 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
+        // mac (`MIX_METAL_ENCODER_FENCES=deps`): what the heaps these stages
+        // bind are to them, so the rule knows whether the draws reach views
+        // their operands do not name, and whether they may write them
+        // (`crate::encfence`).
+        let reach = (crate::encfence::on() && (heaps.0 != 0 || heaps.1 != 0)).then(|| p.heap_reach());
         for (stage, args, fixes) in &stages[..n_stages] {
             s.args(*stage, heaps, args);
+            if let Some(reach) = reach {
+                s.heap_reach(reach);
+            }
             s.fix_bytes(fixes);
         }
         self.stage_args = stages;
+        // mac (`MIX_VISHAIR_PROBE`): the program this draw writes depth
+        // through, so a strand draw after it says what its own depth test reads
+        // (`crate::vishair`, the frame line's `depth_att=`; nothing while the
+        // probe is off).
+        if crate::vishair::on()
+            && p.depth_args.write != 0
+            && let Some(d) = self.depth
+        {
+            crate::vishair::note_depth_writer(d.resource as usize, p.pixel_program);
+        }
         if crate::ambient_estimate::on()
             && crate::pipeline::ambient_role(self.pipeline as This) & crate::ambient::DRAWS_SKY != 0
             && let Some(Some(sky)) = self.colors.first()
@@ -2068,8 +2948,9 @@ const RECTANGLE_LIST: u32 = 17;
 
 /// `D3D_PRIMITIVE_TOPOLOGY` as `MTLPrimitiveType`. The console's triangle
 /// fans, line loops, quads and quad strips are drawn as triangle lists, as
-/// the D3D12 path draws them; rectangle lists only through a pipeline with a
-/// geometry program ([`Recording::geometry_draw`]).
+/// the D3D12 path draws them; rectangle lists only through a geometry
+/// program, their own or the one `MetalPipeline::rect_geometry` makes for
+/// them ([`Recording::geometry_draw`]).
 fn primitive(topology: u32) -> Option<u64> {
     match topology {
         1 => Some(0),
@@ -2102,6 +2983,10 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
+        // mac (`MIX_VISHAIR_PROBE`): a target armed by the list that just
+        // ended and never downloaded goes with the recording here, so the
+        // window goes on wanting its snapshot rather than having spent it.
+        crate::vishair::land_strand_snapshot(false);
         *r = Recording {
             pipeline: pipeline as usize,
             arg_buf,
@@ -2273,13 +3158,26 @@ extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
 extern "system" fn index_buffer(this: This, view: *const IndexView) {
     // SAFETY: an index view or null.
     let v = (!view.is_null()).then(|| unsafe { view.read_unaligned() });
-    with_state(this, |r| r.index = v.map(|v| (v.address, v.size, v.format)));
+    with_state(this, |r| {
+        r.index = v.map(|v| (v.address, v.size, v.format));
+        // mac: what this draw's index range is missing, named with the
+        // pipeline the recording has set (`MIX_METAL_GEOMETRY_PROBE=1`, off
+        // by default: `crate::geometry_probe`).
+        if crate::geometry_probe::on()
+            && let Some(v) = v.filter(|v| v.address != 0 && v.size != 0)
+        {
+            let program = crate::pipeline::key_of(r.pipeline as This);
+            crate::geometry_probe::probe(v.address, u64::from(v.size), program);
+        }
+    });
 }
 
 extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *const VertexView) {
     // Translated vertex programs fetch from memory themselves; pipelines
     // with input layouts read these.
     with_state(this, |r| {
+        let probing = crate::geometry_probe::on();
+        let mut program = None;
         for i in 0..count {
             let slot = (start + i) as usize;
             if slot < r.vertex.len() {
@@ -2287,6 +3185,14 @@ extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *co
                 let next = (!views.is_null()).then(|| unsafe { views.add(i as usize).read_unaligned() });
                 r.vertex[slot] = next;
                 r.pass_vb_valid &= !(1u32 << slot);
+                // mac: what this draw's vertex range is missing, the same
+                // question `index_buffer` asks (`MIX_METAL_GEOMETRY_PROBE`).
+                if probing
+                    && let Some(v) = next.filter(|v| v.address != 0 && v.size != 0)
+                {
+                    let key = program.get_or_insert_with(|| crate::pipeline::key_of(r.pipeline as This));
+                    crate::geometry_probe::probe(v.address, u64::from(v.size), key.clone());
+                }
             }
         }
     });
@@ -2308,6 +3214,18 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
     }
     // SAFETY: a depth handle or null.
     let depth = (!depth.is_null()).then(|| crate::descriptor::dsv_record(unsafe { *depth })).flatten();
+    // mac (`MIX_DUMP_TARGETS`): what the frame renders to, noted here
+    // with the Metal texture's handle whatever frame is being recorded: the
+    // D3D12 note asks for a host texture, which is never made under Metal, and
+    // the present decides which of the notes it reads.
+    #[cfg(feature = "diagnostics")]
+    if crate::capture::dump_on() {
+        for record in colors.iter().flatten() {
+            if let Some(t) = crate::metal::texture::texture(record.resource) {
+                crate::capture::note_metal_target(record.resource, &t);
+            }
+        }
+    }
     with_state(this, |r| {
         r.colors = colors;
         r.depth = depth;
@@ -2315,15 +3233,21 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
 }
 
 impl Recording {
-    /// Whether the draw goes through the pipeline's geometry program (its
-    /// sizes), the input being triangles: a rectangle list, or a triangle
-    /// list for a pipeline that has one. `None` for other draws; a
-    /// rectangle list without a geometry program is dropped (counted).
+    /// Whether the draw goes through a geometry program (its sizes), the input
+    /// being triangles: a rectangle list's, its own or the `rectangle_gs`
+    /// variant made for it (`MetalPipeline::rect_geometry`), or a triangle
+    /// list's for a pipeline that has one. `None` for other draws; a rectangle
+    /// list with neither program is dropped (counted).
     fn geometry_draw(&self) -> Result<Option<crate::metal::stream::GeometrySizes>, ()> {
-        let sizes = crate::pipeline::metal_pipeline(self.pipeline as This).and_then(|p| p.geometry);
+        let p = crate::pipeline::metal_pipeline(self.pipeline as This);
+        if self.topology == RECTANGLE_LIST {
+            return match p.and_then(|p| p.rect_geometry()) {
+                Some((_, sizes)) => Ok(Some(sizes)),
+                None => Err(()),
+            };
+        }
+        let sizes = p.and_then(|p| p.geometry);
         match (self.topology, sizes) {
-            (RECTANGLE_LIST, None) => Err(()),
-            (RECTANGLE_LIST, Some(s)) => Ok(Some(s)),
             (t, Some(s)) if primitive(t) == Some(3) => Ok(Some(s)),
             _ => Ok(None),
         }
@@ -2337,7 +3261,8 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
         {
             let rects = vertices / 3;
-            if rects > 0 && instances > 0 && r.bind_draw_rects(Some((rects, first, None)), None).is_some() {
+            if rects > 0 && instances > 0 && let Some(p) = r.bind_draw_rects(Some((rects, first, None)), None) {
+                hair_draw(p, rects * 6, instances);
                 r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
                 r.probe_character_draw(None);
             }
@@ -2351,11 +3276,17 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
             dropped(r.pipeline as This, crate::dropstat::Why::Primitive);
             return;
         };
-        if r.bind_draw().is_some() {
-            match geometry {
-                Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
-                None => r.current.stream.draw(kind, first, vertices, instances, first_instance),
-            }
+        if let Some(p) = r.bind_draw() {
+            hair_draw(p, vertices, instances);
+            let emit = |s: &mut Stream| match geometry {
+                Some(sizes) => s.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
+                None => s.draw(kind, first, vertices, instances, first_instance),
+            };
+            emit(&mut r.current.stream);
+            // mac (`MIX_CONSERVATIVE_EMULATE`): the same draw again, as its
+            // triangles' edges, for a pipeline that asked for conservative
+            // rasterization - which Metal has not (`crate::conservative`).
+            r.conservative_lines(p, emit);
             r.probe_character_draw(None);
         }
     });
@@ -2375,8 +3306,9 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                 let wide = idx_fmt == 42;
                 let skip = u64::from(first) * if wide { 4 } else { 2 };
                 if skip < u64::from(idx_size)
-                    && r.bind_draw_rects(Some((rects, 0, Some((idx_addr + skip, wide, base)))), None).is_some()
+                    && let Some(p) = r.bind_draw_rects(Some((rects, 0, Some((idx_addr + skip, wide, base)))), None)
                 {
+                    hair_draw(p, rects * 6, instances);
                     r.current.stream.draw(3, 0, rects * 6, instances, first_instance);
                     r.probe_character_draw(None);
                 }
@@ -2398,26 +3330,35 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
         crate::metal::pages::name_holding(address, u64::from(size));
         // R16_UINT (57) or R32_UINT (42).
         let wide = format == 42;
-        let Some(place) = r.translate_cached(address, u64::from(size)) else {
+        let Some(place) = r.translate_slot(address, u64::from(size)) else {
             dropped(r.pipeline as This, crate::dropstat::Why::Place);
             return;
         };
-        if r.bind_draw().is_some() {
-            match geometry {
+        if let Some(p) = r.bind_draw() {
+            hair_draw(p, indices, instances);
+            // The draw and the fixups its own start leaves in the stream: what
+            // the second pass of `MIX_CONSERVATIVE_EMULATE` repeats, since a
+            // fix names the command before it.
+            let emit = |s: &mut Stream| match geometry {
                 // The converter's emulation reads the indices from their
                 // start, at the first index.
                 Some(sizes) => {
                     let indices_at = crate::metal::stream::GeometryIndices { wide, address: place.gpu };
-                    r.current.stream.draw_geometry(sizes, Some(indices_at), indices, instances, first, base, first_instance);
-                    r.current.stream.fix_gpu(1, address, u64::from(size));
+                    s.draw_geometry(sizes, Some(indices_at), indices, instances, first, base, first_instance);
+                    s.fix_gpu(1, address, u64::from(size), true);
                 }
                 None => {
                     let skip = u64::from(first) * if wide { 4 } else { 2 };
                     let offset = place.offset + skip;
-                    r.current.stream.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
-                    r.current.stream.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
+                    s.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
+                    s.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
                 }
-            }
+            };
+            emit(&mut r.current.stream);
+            // mac (`MIX_CONSERVATIVE_EMULATE`): the same draw again, as its
+            // triangles' edges, for a pipeline that asked for conservative
+            // rasterization - which Metal has not (`crate::conservative`).
+            r.conservative_lines(p, emit);
             r.probe_character_draw(None);
         }
     });
@@ -2460,6 +3401,13 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         if held_back(r.pipeline as This) {
             return;
         }
+        // mac (`MIX_TINY_DISPATCH_OPT`): a dispatch of no threadgroup
+        // launches none, and D3D12 gives it no side effect, so it is left out
+        // before anything of it is resolved or recorded.
+        if crate::tiny_dispatch::on() && crate::tiny_dispatch::no_work(asked) {
+            crate::tiny_dispatch::note_elided();
+            return;
+        }
         let (mut form, mut groups, mut threads) = (None, asked, [0; 3]);
         // Flag 0x20: counted in threads, not groups (as `draw::State::dispatch_x`).
         if flags & 0x20 != 0 {
@@ -2483,6 +3431,13 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             dropped(r.pipeline as This, crate::dropstat::Why::Pipeline);
             return;
         };
+        // mac: the dispatch is counted by its program, so a run says whether a
+        // pass ran at all (`MIX_DISPATCHES_BY_PROGRAM`). Past the returns
+        // above, so a dispatch held back with the builder, left out by
+        // `MIX_RAY_SKIP` or dropped for a missing pipeline is not counted.
+        if let Some((shader, _)) = p.stages.first() {
+            crate::standin_by_program::note_dispatch(&shader.hash);
+        }
         let alternate = p.shadow_comparison().filter(|_| probe::compare_checkerboard_this_frame());
         let shadow_sample = p.shadow_sample_pipeline(probe::compare_checkerboard_this_frame)
             .and_then(|pipeline| probe::checkerboard_sample_capture().map(|dump| (pipeline, dump)));
@@ -2501,6 +3456,15 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         });
         r.thread_counts = [0; 3];
         if !ok {
+            r.arg_buf = args;
+            r.arg_fixes = arg_fixes;
+            return;
+        }
+        // mac (`MIX_UAV_STANDIN_FIX`): a stage that stores through a slot
+        // holding the stand-in would write into the dummy
+        // (`crate::uav_standin`): left out, its consumer reads the last data
+        // that landed.
+        if r.writes_into_a_dummy(p) {
             r.arg_buf = args;
             r.arg_fixes = arg_fixes;
             return;
@@ -2531,7 +3495,86 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
         if let Some((_, dump)) = &sample_capture {
             r.probe_material_resolve_io(dump, true);
         }
+        // mac (`MIX_VISHAIR_CLEAR`): zero the hair's visibility output once a
+        // frame, before this frame's first pass writes it. A `umax` onto bytes a
+        // previous frame left can never write a lower value, so an output nobody
+        // seeded shows what was there instead of what this frame drew.
+        let vis_out = r.vis_out.take();
+        if let Some(t) = &vis_out {
+            crate::vishair::clear_out(&mut r.current.stream, t);
+        }
+        // mac (`MIX_VISHAIR_FIX`): the hair's visibility pass runs between two
+        // compute boundaries, so the 64-bit atomics it makes into its output are
+        // complete before anything after it in the command buffer can read them.
+        let alone = crate::vishair::alone(
+            p.stages.first().map_or("-", |(shader, _)| shader.hash.as_str()),
+        );
+        if alone {
+            r.current.stream.compute_boundary();
+        }
+        // mac (`MIX_VISHAIR_PROBE`): the threads this dispatch launches
+        // against the work the pass's own record and strand bytes say there is
+        // (`crate::vishair::note_work`).
+        if crate::vishair::wants_work()
+            && p.stages
+                .first()
+                .is_some_and(|(shader, _)| crate::vishair::is_vis(&shader.hash))
+        {
+            crate::vishair::note_work(Some(groups), p.threads, None, vis_constants(&r.roots[1]));
+        }
+        // mac (`MIX_TINY_DISPATCH_OPT`): `CS_ZeroOperation`
+        // (`crate::tiny_dispatch::ZERO`) is a write-only zero fill of
+        // `base * 8 + (group * 64 + lane) * 8` over its group counts, so a
+        // second dispatch with the same pipeline, heaps, arguments and groups
+        // and nothing recorded between the two leaves the buffer exactly as
+        // the first left it.
+        let zero_fill = crate::tiny_dispatch::on()
+            && p.stages.len() == 1
+            && p.stages[0].0.hash == crate::tiny_dispatch::ZERO;
+        let at = r.current.stream.words().len();
+        if zero_fill {
+            let repeated = r.tiny_zero.as_ref().is_some_and(|prev| {
+                crate::tiny_dispatch::same_zero_write(prev, p.handle, heaps, groups, &args, at)
+            });
+            if repeated {
+                crate::tiny_dispatch::note_replaced();
+                r.arg_buf = args;
+                r.arg_fixes = arg_fixes;
+                return;
+            }
+        }
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
+        // mac (`MIX_METAL_ENCODER_FENCES=deps`): what the heaps this dispatch
+        // binds are to its program (`crate::encfence`).
+        if crate::encfence::on() && (heaps.0 != 0 || heaps.1 != 0) {
+            let reach = p.heap_reach();
+            r.current.stream.heap_reach(reach);
+        }
+        // mac (`MIX_METAL_DEAD_STORES`): what this dispatch's bindings
+        // resolve to, for the rule that drops the stores nothing reads
+        // (`crate::dead_store`).
+        r.push_step(at);
+        // mac (`MIX_TINY_DISPATCH_OPT`): where that command ended, for
+        // the repeat of it that may follow.
+        if zero_fill {
+            r.tiny_zero = Some(crate::tiny_dispatch::Remembered {
+                pipeline: p.handle,
+                heaps,
+                groups,
+                args: args.clone(),
+                end: r.current.stream.words().len(),
+            });
+        }
+        if alone {
+            r.current.stream.compute_boundary();
+            crate::vishair::note_island();
+        }
+        // mac (`MIX_VISHAIR_PROBE`): once a window, copy what this dispatch
+        // left in the pass's output into a shared buffer and count it when the
+        // GPU has run the copy - what no run has been able to say about `u10`.
+        if let Some(t) = &vis_out {
+            r.snapshot_out(t);
+        }
         if alternate.is_some() {
             tracing::info!(frame = crate::frame::current(), ?groups, "metal checkerboard lockstep comparison dispatched");
         }
@@ -2564,26 +3607,49 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 
 const PACKED_PRESKIN_SHADER: &str = "512416d975ace48b";
 
+/// Whether a barrier's resource is a texture and nothing else: a barrier that
+/// names textures only orders no buffer, so it cannot be what made an indirect
+/// command's argument buffer visible. A handle that is both, or neither, is
+/// not texture-only.
+fn is_texture_only(res: This) -> bool {
+    crate::metal::texture::texture(res).is_some() && crate::resource::buffer_bytes(res).is_none()
+}
+
+/// `MIX_DEPTH_TWIN_LAZY=1` (from macbox-gdk `2df13f8`): whether a barrier
+/// syncs only the writable twin of a depth texture that is already there,
+/// leaving the making of one to the write that first needs it.
+///
+/// A twin is a pooled writable plane of the texture's own, held for the rest
+/// of the run or until it is evicted, and a write-to-read transition of a
+/// depth texture named one whether or not a shader ever wrote through it: a
+/// depth texture the title only reads held a writable copy of itself of the
+/// same size. Off, the barrier makes the twin as before.
+fn lazy_depth_twins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MIX_DEPTH_TWIN_LAZY");
+        if on {
+            tracing::info!(
+                "MIX_DEPTH_TWIN_LAZY: a barrier syncs the writable depth twins that are already \
+                 there; a write that needs one makes it"
+            );
+        }
+        on
+    })
+}
+
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
-    let mut touched_stack: [This; 16] = [std::ptr::null_mut(); 16];
-    let mut touched_len: usize = 0;
-    let mut touched_heap: Vec<This> = Vec::new();
-    let mut push_touched = |res: This| {
-        if !touched_heap.is_empty() {
-            touched_heap.push(res);
-        } else if touched_len < touched_stack.len() {
-            touched_stack[touched_len] = res;
-            touched_len += 1;
-        } else {
-            touched_heap.reserve(32);
-            touched_heap.extend_from_slice(&touched_stack);
-            touched_heap.push(res);
-        }
-    };
-    let mut global_barrier = count == 0 || barriers.is_null();
+    // The slots this barrier names, in the order it names them.
+    let mut touched: Vec<This> = Vec::new();
+    // Whether what the list names is textures only: such a barrier orders no
+    // buffer, so it cannot be the one that made an indirect command's argument
+    // buffer visible, and the clamp look-ahead may batch across it
+    // (`crate::encode_state::BarrierSides`, macbox-gdk `8dd23d1`).
+    let mut sides = crate::encode_state::BarrierSides::new(count, barriers.is_null());
+    // What the sides say, so a list of no barriers counts as global here too.
+    let mut global_barrier = sides.is_global();
     let mut need_barrier = global_barrier;
-    let mut scope: u8 = if global_barrier { 3 } else { 0 };
     if count > 0 && !barriers.is_null() {
         const BEGIN_ONLY: u32 = 1;
         const UAV: u32 = 0x8;
@@ -2596,47 +3662,62 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
         let list = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         for b in list {
             if b.flags & BEGIN_ONLY != 0 {
+                // mac (`MIX_BARRIER_EVERY_DISPATCH`): the first half of a
+                // split barrier is still the guest saying what it will read and
+                // write; encode it rather than wait for the second half.
+                if !crate::barrier_all::every_dispatch() {
+                    continue;
+                }
+                need_barrier = true;
+                if b.first.is_null() {
+                    sides.global();
+                } else {
+                    touched.push(b.first);
+                    sides.resource(is_texture_only(b.first));
+                }
                 continue;
             }
             if b.kind != 0 {
                 // Aliasing (1) or UAV (2) barrier.
                 need_barrier = true;
+                if b.kind == 1 {
+                    // mac (`MIX_TEX_EPOCH`): an aliasing barrier is the
+                    // console saying this memory changed hands — the resource
+                    // it says held it, and the one it says holds it now.
+                    crate::metal::texture::changed_hands_of(b.first);
+                    crate::metal::texture::changed_hands_of(b.second as This);
+                }
                 if b.kind == 1 || b.first.is_null() {
+                    sides.global();
                     global_barrier = true;
-                    scope = 3;
                 } else {
-                    push_touched(b.first);
-                    if crate::resource::buffer_bytes(b.first).is_some() {
-                        scope |= 1;
-                    } else {
-                        scope |= 2;
-                    }
+                    touched.push(b.first);
+                    sides.resource(is_texture_only(b.first));
                 }
                 continue;
             }
             let before = ((b.second >> 32) as u32) & 0x01ff_ffff;
             let after = (b.last as u32) & 0x01ff_ffff;
-            if pure_read(before) && pure_read(after) {
+            // mac (`MIX_BARRIER_NO_RO_SKIP`): two read-only states order
+            // nothing on paper; a resource read while an earlier write to it is
+            // still in flight is exactly the flash this localizer exists for.
+            if pure_read(before) && pure_read(after) && !crate::barrier_all::no_ro_skip() {
                 continue;
             }
             need_barrier = true;
             if b.first.is_null() {
+                sides.global();
                 global_barrier = true;
-                scope = 3;
                 continue;
             }
-            push_touched(b.first);
-            if crate::resource::buffer_bytes(b.first).is_some() {
-                scope |= 1;
-            } else {
-                scope |= 2;
-            }
+            touched.push(b.first);
+            sides.resource(is_texture_only(b.first));
             let before_uav = before & UAV != 0;
             let after_uav = after & UAV != 0;
             if before_uav != after_uav
                 && let Some(t) = crate::metal::texture::texture(b.first)
                 && format::has_depth(t.format)
-                && t.depth_twin().is_some()
+                && (t.twin_newer().is_some() || (!lazy_depth_twins() && t.depth_twin().is_some()))
             {
                 let to_depth = before_uav && !after_uav;
                 static LOG_TWIN: AtomicU64 = AtomicU64::new(0);
@@ -2653,18 +3734,14 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     );
                 }
                 syncs.push((t, to_depth));
-                global_barrier = true;
+                sides.global();
             }
         }
     }
     if !need_barrier && syncs.is_empty() {
         return 0;
     }
-    let touched: &[This] = if !touched_heap.is_empty() {
-        &touched_heap
-    } else {
-        &touched_stack[..touched_len]
-    };
+    let texture_only = sides.texture_only();
     with_state(this, |r| {
         if global_barrier {
             r.flush_pending_clears();
@@ -2688,19 +3765,38 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                             crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == th)
                         })
                 });
-            for &res in touched {
+            for &res in &touched {
                 r.flush_clears_for(res);
             }
             if hits_target {
-                r.end_pass();
+                // mac (`MIX_METAL_BARRIER_IN_PASS`): a barrier that names one
+                // of the open pass's targets has to store the tiles before
+                // something reads them, and a draw into that pass is the only
+                // command that can read one inside the encoder writing it. So
+                // the encoder stays open — the barrier word below becomes a
+                // `memoryBarrierWithScope` on it — and the pass ends at the
+                // first draw whose bindings name an attachment
+                // (`bind_draw_rects`, `crate::tile_pass`). `pass` is asked
+                // again because the flush above ends a pass it had a clear for.
+                if crate::tile_pass::barrier_in_pass() && r.pass.is_some() {
+                    r.pass_barrier_holds = true;
+                    crate::tile_pass::note_held();
+                } else {
+                    r.end_pass();
+                }
             }
         }
         if need_barrier {
-            let effective_scope = if global_barrier || scope == 0 { 3 } else { scope };
-            if r.pass.is_some() && effective_scope != 2 {
+            if texture_only {
+                r.current.stream.barrier_no_indirect();
+            } else {
+                r.current.stream.barrier();
+            }
+            // A barrier that names no buffer blocks the clamp hoist: the pass is
+            // closed before the next indirect draw (`prepare_render_indirect`).
+            if r.pass.is_some() && !texture_only {
                 r.pass_saw_ind_barrier = true;
             }
-            r.current.stream.barrier_scoped(effective_scope);
             if std::mem::take(&mut r.current.preskin_batch) {
                 // Keep the guest barrier, including render ordering, and end the
                 // compute encoder once the parallel skinning batch reaches it.
@@ -2947,6 +4043,9 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         r.current.stream.fix_place(0, 1, src, bytes);
         r.current.stream.fix_place(2, 3, dst, bytes);
         r.current.gpu_writes.push((dst as usize, bytes as usize));
+        // mac (`MIX_VISHAIR_PROBE`): a buffer copy writes title memory, not
+        // a texture: counted when a live render target's span covers it.
+        crate::vishair::note_write(crate::vishair::Write::Copy, dst as usize, bytes as usize);
         r.probe_watched_ray_buffer_copy(dst, src, bytes);
     });
 }
@@ -3041,13 +4140,63 @@ impl Recording {
                 return true;
             }
             self.apply_pending_twin_uses();
+            // mac (`MIX_UAV_STANDIN_FIX`): as the direct dispatch above.
+            if self.writes_into_a_dummy(p) {
+                self.arg_buf = arguments;
+                self.arg_fixes = arg_fixes;
+                return true;
+            }
             self.probe_before_dispatch(p);
             self.probe_ray_dispatch_indirect(p, records_va, at, stride, max, count_va.zip(counted));
             if let Some((_, dump)) = &trace_capture {
                 self.probe_material_resolve_io(dump, true);
             }
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
+            // mac (`MIX_VISHAIR_CLEAR`, `MIX_VISHAIR_PROBE`): as the
+            // direct dispatch above.
+            let vis_out = self.vis_out.take();
+            if let Some(t) = &vis_out {
+                crate::vishair::clear_out(&mut self.current.stream, t);
+            }
+            // mac (`MIX_VISHAIR_FIX`): as the direct dispatch above, for the
+            // hair's visibility pass issued from a record table.
+            let alone = crate::vishair::alone(
+                p.stages.first().map_or("-", |(shader, _)| shader.hash.as_str()),
+            );
+            if alone {
+                self.current.stream.compute_boundary();
+            }
+            // mac (`MIX_VISHAIR_PROBE`): as the direct dispatch above. The
+            // record's counts are read here, at encode time, only to say what
+            // they held: the dispatch itself takes them on the GPU
+            // (`Stream::indirect`), so a record the pass upstream has not
+            // written yet is not what is launched.
+            if crate::vishair::wants_work()
+                && p.stages
+                    .first()
+                    .is_some_and(|(shader, _)| crate::vishair::is_vis(&shader.hash))
+            {
+                let mut record = [0u8; 12];
+                let args = crate::host::read_into(records_va as *const u8, &mut record).then(|| {
+                    std::array::from_fn(|i| {
+                        u32::from_le_bytes([record[4 * i], record[4 * i + 1], record[4 * i + 2], record[4 * i + 3]])
+                    })
+                });
+                crate::vishair::note_work(None, p.threads, args, vis_constants(&self.roots[1]));
+            }
+            let word = self.current.stream.words().len();
             self.current.stream.indirect(what, at, stride, max, counted, widest);
+            // mac (`MIX_METAL_DEAD_STORES`): the records this dispatched,
+            // as the direct path above (`crate::dead_store`).
+            self.push_step(word);
+            if alone {
+                self.current.stream.compute_boundary();
+                crate::vishair::note_island();
+            }
+            // mac (`MIX_VISHAIR_PROBE`): as the direct dispatch above.
+            if let Some(t) = &vis_out {
+                self.snapshot_out(t);
+            }
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
             self.probe_sun_indirect(p, records_va, at, stride, max, count_va.zip(counted));
@@ -3079,7 +4228,7 @@ impl Recording {
                 let Some((address, size, format)) = self.index else {
                     return why(6, "no index buffer");
                 };
-                let Some(place) = self.translate_cached(address, u64::from(size)) else {
+                let Some(place) = self.translate_slot(address, u64::from(size)) else {
                     return why(5, "index outside wrap");
                 };
                 let wide = format == 42;
@@ -3093,6 +4242,7 @@ impl Recording {
                 None
             };
             let Some(p) = self.bind_draw() else { return true };
+            hair_indirect(p);
             let mut expands = Vec::new();
             for slot in 0..16u32 {
                 if p.vertex_slots & (1 << slot) == 0 {
@@ -3113,7 +4263,7 @@ impl Recording {
                 let Some(v) = self.vertex[slot as usize].filter(|v| v.address != 0 && v.stride > 0) else {
                     continue;
                 };
-                let Some(place) = self.translate_cached(v.address, u64::from(v.size)) else {
+                let Some(place) = self.translate_slot(v.address, u64::from(v.size)) else {
                     return why(4, "rect vertex outside wrap");
                 };
                 let avail = u64::from(v.size).min(place.left as u64);
@@ -3171,7 +4321,7 @@ impl Recording {
         let index = match kind {
             1 => match self.index {
                 // R32_UINT (42), else R16_UINT.
-                Some((address, size, format)) => match self.translate_cached(address, u64::from(size)) {
+                Some((address, size, format)) => match self.translate_slot(address, u64::from(size)) {
                     Some(p) => Some((p.handle, p.offset, p.gpu, format == 42, address, u64::from(size))),
                     None => return why(5, "index outside wrap"),
                 },
@@ -3185,6 +4335,7 @@ impl Recording {
             None
         };
         let Some(p) = self.bind_draw_rects(None, direct_groups.map(|(_, word)| word)) else { return true };
+        hair_indirect(p);
         if let Some((groups, _)) = direct_groups {
             self.current.stream.draw_mesh([groups, 1, 1], p.threads);
             tracing::info!(frame = crate::frame::current(), groups,
@@ -3212,7 +4363,7 @@ impl Recording {
         // An indexed one's index buffer: operands 10 and 11 (plain) or operand 12 (geometry GPU address).
         if let Some((_, _, _, _, va, len)) = index {
             if geometry.is_some() {
-                self.current.stream.fix_gpu(12, va, len);
+                self.current.stream.fix_gpu(12, va, len, true);
             } else {
                 self.current.stream.fix_place(10, 11, va, len);
             }
@@ -3521,7 +4672,9 @@ impl Recording {
                     s.barrier();
                     s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, dst_size);
                     s.barrier();
-                    to.gpu_wrote();
+                    // One subresource: the others are still title memory's
+                    // (`MIX_CARD_MIPS_TRACK`, `crate::card_mips`).
+                    to.gpu_wrote_sub(to_level, to_slice);
                     if fb == 1 && tb == 4 {
                         Self::probe_block_upload(&from, &to, to_level, to_slice, dst_size);
                     }
@@ -3581,7 +4734,7 @@ impl Recording {
                 if bracket {
                     s.barrier();
                 }
-                to.gpu_wrote();
+                to.gpu_wrote_sub(to_level, to_slice);
                 self.current.keep.extend([from, to]);
                 self.note_texback(dst.resource);
                 true
@@ -3632,7 +4785,7 @@ impl Recording {
                         handle: buf.handle,
                     });
                 }
-                to.gpu_wrote();
+                to.gpu_wrote_sub(level, slice);
                 self.current.keep.push(to);
                 true
             }
@@ -3808,11 +4961,22 @@ extern "system" fn clear_unordered_float(
 }
 
 fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, count: u32, rects: *const RECT) {
+    use crate::vishair::Clear;
+    // mac (`MIX_VISHAIR_PROBE`): what the title asked to be cleared, and
+    // whether this body carried it out - every `return` below has a name, so a
+    // window can say whether the hair's visibility output (`u10`) was asked for
+    // and dropped, instead of only what reached the GPU (`clruav`).
     // SAFETY: four 32-bit values (null tolerated).
-    let Some(&vals) = (unsafe { values.as_ref() }) else { return };
+    let Some(&vals) = (unsafe { values.as_ref() }) else {
+        crate::vishair::note_clear(Clear::UnknownView);
+        return;
+    };
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
-    let Some(view) = crate::descriptor::view(cpu) else { return };
+    let Some(view) = crate::descriptor::view(cpu) else {
+        crate::vishair::note_clear(Clear::UnknownView);
+        return;
+    };
     let (buf_target, tex_target) = match &*view {
         crate::descriptor::View::Unordered(res, _, desc) => match crate::resource::buffer_bytes(*res as This) {
             Some((at, len)) => (Some((at as u64, len, *desc)), None),
@@ -3834,15 +4998,24 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         if let Some((at, len, desc)) = buf_target {
             let (offset, size) = desc.as_ref().map_or((0, len), |d| crate::descriptor::metal::buffer_range(d, true, len));
             if size == 0 {
+                crate::vishair::note_clear(Clear::EmptyRange);
                 return;
             }
             let va = at.saturating_add(offset);
-            let Some(place) = r.translate_cached(va, size) else { return };
+            let Some(place) = r.translate_cached(va, size) else {
+                crate::vishair::note_clear(Clear::EmptyRange);
+                return;
+            };
             let avail = size.min(place.left as u64);
             if avail == 0 {
+                crate::vishair::note_clear(Clear::EmptyRange);
                 return;
             }
             r.end_pass();
+            // mac (`MIX_VISHAIR_PROBE`): a buffer clear writes title memory,
+            // not a texture: counted when a live render target's span covers it.
+            crate::vishair::note_clear(Clear::Memory);
+            crate::vishair::note_write(crate::vishair::Write::Fill, va as usize, avail as usize);
             let channels: u32 = desc.as_ref().map_or(1, |d| {
                 if d[1] != 1 || d[8] & 1 != 0 || d[5] != 0 || d[0] == 0 {
                     1
@@ -3877,12 +5050,18 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             r.current.gpu_writes.push((va as usize, avail as usize));
             return;
         }
-        let Some((resource, desc)) = tex_target else { return };
+        let Some((resource, desc)) = tex_target else {
+            crate::vishair::note_clear(Clear::UnknownView);
+            return;
+        };
         let t = match desc.map(|d| d[0]) {
             Some(dxgi) if dxgi != 0 => crate::metal::texture::texture_as(resource, dxgi),
             _ => crate::metal::texture::texture(resource),
         };
-        let Some(t) = t else { return };
+        let Some(t) = t else {
+            crate::vishair::note_clear(Clear::NoTexture);
+            return;
+        };
         r.flush_clears_for(resource);
         r.end_pass();
         crate::metal::texture::note_unordered(&t);
@@ -3906,8 +5085,14 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         };
         let pc = if dxgi == 0 { 0 } else { crate::resource::pc_format(dxgi) };
         let (dst_tex, view_format, int_kind) = if format::has_depth(t.format) || format::has_stencil(t.format) {
-            let Some(twin) = t.depth_twin() else { return };
-            let Some(pt) = twin.planes.get(plane) else { return };
+            let Some(twin) = t.depth_twin() else {
+                crate::vishair::note_clear(Clear::NoTwin);
+                return;
+            };
+            let Some(pt) = twin.planes.get(plane) else {
+                crate::vishair::note_clear(Clear::NoTwin);
+                return;
+            };
             r.use_depth_twin(&t, crate::metal::texture::TWIN, true);
             let vf = if plane == 1 {
                 format::mtl::R8_UINT
@@ -3919,6 +5104,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             (pt.clone(), vf, Some(false))
         } else {
             if !format::shader_writable(t.format) {
+                crate::vishair::note_clear(Clear::NotWritable);
                 return;
             }
             let req = if pc == 0 { format::mtl::INVALID } else { format::pixel(pc) };
@@ -3952,7 +5138,10 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
         };
         let view_slices = if view_kind == crate::metal::texture::kind::TWO { 1 } else { slice_count.min(avail_slices).max(1) };
         let (v_sl, v_cnt) = if is_3d { (0, 1) } else { (first_slice, view_slices) };
-        let Some(v) = dst_tex.view((view_format, view_kind, level, 1, v_sl, v_cnt, 0)) else { return };
+        let Some(v) = dst_tex.view((view_format, view_kind, level, 1, v_sl, v_cnt, 0)) else {
+            crate::vishair::note_clear(Clear::NoView);
+            return;
+        };
         let mip_w = (dst_tex.width >> level).max(1);
         let mip_h = (dst_tex.height >> level).max(1);
         let base = match view_kind {
@@ -4017,6 +5206,11 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
                 }
             }
         }
+        // mac (`MIX_VISHAIR_PROBE`): the clear kernel ran on a texture - the
+        // case the hair's visibility output would take - and whether that
+        // texture is the pass's own output.
+        crate::vishair::note_clear(Clear::Texture);
+        crate::vishair::note_clear_out(dst_tex.memory, crate::metal::texture::console_bytes(&dst_tex));
         r.current.keep.push(dst_tex);
         if !Arc::ptr_eq(&t, r.current.keep.last().unwrap()) {
             r.current.keep.push(t);
@@ -4028,6 +5222,9 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     if address == 0 {
         return;
     }
+    // mac (`MIX_VISHAIR_PROBE`): a value write into title memory, counted
+    // when a live render target's span covers it.
+    crate::vishair::note_write(crate::vishair::Write::Value, address as usize, bytes);
     with_state(this, |r| r.current.after.push((address, what, bytes)));
 }
 
@@ -4171,6 +5368,265 @@ fn table_reach() -> u32 {
     })
 }
 
+/// mac: one graphics draw's counts for the vis-hair probe, when any of its
+/// stages is one of the hair's (`crate::vishair::draws_hair`): the frame
+/// line's `strand_counts` compares what a draw launches with the strands its
+/// object record says exist.
+fn hair_draw(p: &crate::pipeline::metal::MetalPipeline, vertices: u32, instances: u32) {
+    if p.stages.iter().any(|(shader, _)| crate::vishair::draws_hair(&shader.hash)) {
+        crate::vishair::note_counts(vertices, instances, false);
+    }
+}
+
+/// mac: one hair draw issued from a record table (`crate::vishair`): the
+/// records are title memory, so what they ask for is read without a readback.
+fn hair_indirect(p: &crate::pipeline::metal::MetalPipeline) {
+    if p.stages.iter().any(|(shader, _)| crate::vishair::draws_hair(&shader.hash)) {
+        // mac (`MIX_VISHAIR_PROBE`): counted apart, since these draws'
+        // counts are read on the GPU (`crate::vishair::DrawCounts`).
+        crate::vishair::note_counts(0, 0, true);
+    }
+}
+
+/// mac: the compute roots' constants, as the pass reads its own work from them:
+/// `s6` (the first dword) picks the byte of `t71`'s record that is a strand's
+/// record count, and `s9` (the fourth) is the object record the shader
+/// multiplies by 336 bytes. The last constant root is the one the console keeps
+/// its 4 immediate dwords in.
+/// mac: the four dwords of the draw's first root parameters, when it has as
+/// many (the strand hair's vertex program reads its width out of the third).
+fn strand_constants(roots: &[Root]) -> Option<[u32; 4]> {
+    roots.iter().find_map(|r| match r {
+        Root::Constants(c) if c.len() >= 4 => Some([c[0], c[1], c[2], c[3]]),
+        _ => None,
+    })
+}
+
+fn vis_constants(roots: &[Root]) -> Option<(u32, u32)> {
+    roots.iter().find_map(|r| match r {
+        Root::Constants(c) if c.len() >= 4 => Some((c[0], c[3])),
+        _ => None,
+    })
+}
+
+/// mac: the title memory a strand read names, as the CPU sees it — a buffer's
+/// own memory (`buffer_bytes`), or the memory a placed buffer's view points
+/// at with its size (`descriptor::metal`'s `entry`, which lays a placed
+/// buffer out this way). The bytes the GPU reads are these, since a title
+/// buffer is wrapped in place with no copy (`crate::metal::memory`).
+fn strand_bytes(at: u64) -> Option<(*const u8, u64)> {
+    match &*crate::descriptor::view(at)? {
+        crate::descriptor::View::Shader(resource, _) => {
+            let (bytes, len) = crate::resource::buffer_bytes(*resource as This)?;
+            (!bytes.is_null() && len > 0).then_some((bytes.cast_const(), len))
+        }
+        crate::descriptor::View::Placed(_, resource, desc) if resource[0] == 1 => {
+            let va = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            (va != 0 && len > 0).then_some((va as *const u8, len))
+        }
+        _ => None,
+    }
+}
+
+/// mac (`MIX_RAY_PROBE`): the view description a descriptor holds, as the
+/// title wrote it — a shader or an unordered view's ten words, or a placed
+/// view's first ten. `None` for a view with none (the resource's own
+/// description) and for a slot whose record names no view at all.
+///
+/// A **buffer** view's record comes along too, ten words and all: its first
+/// word is the element format and its second the view dimension, which is the
+/// only place a run can read what a slot whose texture fields are all zero
+/// asked for. (`buf=` decodes that range; a buffer's shape says nothing about
+/// width, height, mips or a texture format, so those fields are zero by
+/// construction, not because the slot is empty.)
+fn view_record(view: Option<&crate::descriptor::View>) -> Option<[u32; 10]> {
+    match view? {
+        crate::descriptor::View::Shader(_, desc) => *desc,
+        crate::descriptor::View::Unordered(_, _, desc) => *desc,
+        crate::descriptor::View::Placed(_, resource, desc) if resource[0] != 1 => {
+            desc[..10].try_into().ok()
+        }
+        _ => None,
+    }
+}
+
+/// mac (`MIX_RAY_PROBE`): the range a buffer view's record names, for a
+/// slot whose record is a buffer — the fields `out=` names for a buffer the
+/// pass writes, which a shader-resource buffer had no line for until now, so a
+/// slot the pass reads as 4-byte words said nothing about them at all.
+///
+/// `None` for a texture view, for a record that names no view, and for a
+/// buffer whose resource has gone.
+fn buffer_slot(view: Option<&crate::descriptor::View>) -> Option<crate::ray_probe::Buf> {
+    let (d, unordered, len) = match view? {
+        crate::descriptor::View::Shader(resource, desc) => {
+            (*desc.as_ref()?, false, crate::resource::buffer_bytes(*resource as This)?.1)
+        }
+        crate::descriptor::View::Unordered(resource, _, desc) => {
+            (*desc.as_ref()?, true, crate::resource::buffer_bytes(*resource as This)?.1)
+        }
+        // A buffer the title placed in memory itself: the record's first ten
+        // words, the size its resource description gives, as `entry` reads it.
+        crate::descriptor::View::Placed(unordered, resource, desc) if resource[0] == 1 => {
+            let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            (desc[..10].try_into().ok()?, *unordered, len)
+        }
+        _ => return None,
+    };
+    if d[1] != 1 {
+        return None;
+    }
+    let (offset, size) = crate::descriptor::metal::buffer_range(&d, unordered, len);
+    let stride = if unordered { 5 } else { 7 };
+    Some(crate::ray_probe::Buf {
+        offset,
+        size,
+        format: d[0],
+        stride: d[stride],
+        raw: d[8] & 1 != 0,
+    })
+}
+
+/// mac (`MIX_RAY_PROBE`): one descriptor of the screen probes' ray
+/// activation's reads, with what the port bound for it — the Metal texture
+/// behind the slot, the alias doors that let it be another resource's picture,
+/// and, for a buffer the pass writes, what the words of its own range hold.
+fn ray_input(
+    u: &mix_shader::UsedResource,
+    at: u64,
+    index: u32,
+    twin: &crate::descriptor::metal::MetalHeap,
+) -> crate::ray_probe::Input {
+    let texture = twin.tex_at(index);
+    let (twins, span) = texture
+        .as_ref()
+        .map_or((0, false), |t| crate::metal::texture::twins_at(t.memory));
+    let out = (u.kind == mix_shader::native::ResourceType::Uav)
+        .then(|| buffer_words(at))
+        .flatten();
+    // The record, and — for a slot holding a depth-stencil texture — the plane
+    // that record asks for (`crate::stencil_probe::view_asks_stencil`, the rule
+    // `texture_entry` binds with).
+    let view = crate::descriptor::view(at);
+    let record = view_record(view.as_deref());
+    let depth_stencil = texture.as_ref().is_some_and(|t| {
+        crate::stencil_probe::stencil_plane_at(t.format)
+            || t.format == crate::stencil_probe::X32_STENCIL8
+    });
+    crate::ray_probe::Input {
+        register: format!(
+            "{}{}",
+            crate::standin_by_program::register_space(u.kind),
+            u.lower_bound
+        ),
+        kind: crate::standin_by_program::view_kind(u.kind),
+        slot: u.slot,
+        word: u.table_offset_dwords,
+        index,
+        dwords: u.dwords,
+        width: texture.as_ref().map_or(0, |t| t.width),
+        height: texture.as_ref().map_or(0, |t| t.height),
+        mips: texture.as_ref().map_or(0, |t| t.mips),
+        first_mip: texture.as_ref().map_or(0, |t| t.first_mip),
+        console_format: texture.as_ref().map_or(0, |t| t.console_format),
+        metal_format: texture.as_ref().map_or(0, |t| t.format),
+        record,
+        plane: depth_stencil.then(|| crate::stencil_probe::view_asks_stencil(record.as_ref())),
+        buffer: buffer_slot(view.as_deref()),
+        view: twin.bound_view(index),
+        addr: twin.address_at(index),
+        no_record: twin.no_record(index),
+        memory: texture.as_ref().map_or(0, |t| t.memory as u64),
+        twins,
+        span,
+        placed: view
+            .as_deref()
+            .is_some_and(|v| matches!(v, crate::descriptor::View::Placed(..))),
+        target: texture.as_ref().is_some_and(|t| t.target),
+        depth: twin.depth_at(index).is_some(),
+        stand_in: twin.stands_in(index),
+        by_design: twin.buffer_by_design(index),
+        kept_stale: twin.kept_stale(index),
+        out,
+    }
+}
+
+/// mac (`MIX_RAY_PROBE`): what a buffer view at `at` holds, for a scan of
+/// what a dispatch left in it — the words NaN and Inf read as floats, the
+/// range and the record they were read from (`crate::ray_probe::Out`).
+///
+/// The range is the **view's** own: its first element and element count, from
+/// its record (`descriptor::metal::buffer_range`), not the whole allocation
+/// from its base. A title buffer is wrapped whole and a view can start
+/// anywhere in it, so a scan from the base can read another resource's words
+/// and count them as this one's. The record comes along because a NaN count
+/// means nothing without it: an integer or raw record's words are not floats.
+///
+/// None for a texture, for a view of memory without a resource object, and
+/// for anything else.
+fn buffer_words(at: u64) -> Option<crate::ray_probe::Out> {
+    let (resource, desc, unordered) = match &*crate::descriptor::view(at)? {
+        crate::descriptor::View::Shader(resource, desc) => (*resource, *desc, false),
+        crate::descriptor::View::Unordered(resource, _, desc) => (*resource, *desc, true),
+        _ => return None,
+    };
+    let (bytes, len) = crate::resource::buffer_bytes(resource as This)?;
+    if bytes.is_null() || len == 0 {
+        return None;
+    }
+    // The view's own range of it, as its record names it: the same fields
+    // `buffer_view` lays the bound view out with.
+    let (offset, size) = desc.map_or((0, len), |d| crate::descriptor::metal::buffer_range(&d, unordered, len));
+    let (format, stride, raw) = desc.map_or((0, 0, false), |d| {
+        let at = if unordered { 5 } else { 7 };
+        (d[0], d[at], d[8] & 1 != 0)
+    });
+    // SAFETY: a title buffer is wrapped in place and readable at encode time,
+    // as the stand-in dump and the hair probe read them, and `offset` is
+    // inside the range `buffer_range` clamped to it.
+    Some(unsafe { crate::ray_probe::scan_view(bytes.wrapping_add(offset as usize).cast_const(), size, format, stride, raw) })
+}
+
+/// What a read's record names and the size of its copy, for the dump
+/// (`MIX_STANDIN_DUMP`): the slot's copy where one is made, else the
+/// title's own description of what the record names, else what kind of a
+/// record it is. Nothing is made here: a dump never changes what a run does.
+fn read_picture(twin: &crate::descriptor::metal::MetalHeap, index: u32, at: u64) -> String {
+    let shown = |t: &MetalTexture| format!("{}x{} m{} f{}", t.width, t.height, t.mips, t.format);
+    if let Some(t) = twin.tex_at(index) {
+        return shown(&t);
+    }
+    let Some(view) = crate::descriptor::view(at) else { return "no record".into() };
+    match &*view {
+        // A texture the title placed in memory itself: the description it
+        // wrote, which is what any copy of it would be made from.
+        crate::descriptor::View::Placed(_, resource, _) => {
+            // SAFETY: the words are a resource description, as the title wrote
+            // them (`crate::resource::texture_desc`).
+            let d = unsafe {
+                resource.as_ptr().cast::<crate::resource::ResourceDesc>().read_unaligned()
+            };
+            if d.dimension == 1 {
+                format!("placed buffer {}B", d.width)
+            } else {
+                format!("placed {}x{} m{} f{}", d.width, d.height, d.mip_levels, d.format)
+            }
+        }
+        crate::descriptor::View::Shader(resource, _) => {
+            let resource = *resource as This;
+            if crate::resource::texture_memory(resource).is_none() {
+                return "buffer".into();
+            }
+            crate::metal::texture::cached_as(resource, 0)
+                .map_or_else(|| "texture no copy".to_string(), |t| shown(&t))
+        }
+        crate::descriptor::View::Unordered(..) => "uav".into(),
+        crate::descriptor::View::Constant(_, size) => format!("cbv {size}B"),
+        _ => "sampler".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4286,8 +5742,11 @@ mod tests {
 
     #[test]
     fn packed_sun_mask_accepts_normalized_writes() {
-        if !crate::switch::on("MIX_METAL_WRITABLE_SUN_MASK") {
-            println!("SKIPPED packed_sun_mask_accepts_normalized_writes: needs MIX_METAL_WRITABLE_SUN_MASK=1");
+        // The mask's storage is the expanded one unless the run says `0`
+        // (`crate::packed_color`); with the packed storage there is no shader
+        // write to test.
+        if !crate::packed_color::on() {
+            println!("SKIPPED packed_sun_mask_accepts_normalized_writes: MIX_METAL_WRITABLE_SUN_MASK=0");
             return;
         }
         let Some(m) = crate::metal::metal() else {

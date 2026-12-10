@@ -75,7 +75,7 @@ const DPP: u16 = 0xFA;
 /// A lane mask read as data: per thread `l` of a group of 64, the two
 /// dwords of `29 < l` over the wave (lanes 30 to 63 on the console:
 /// `0xC000_0000`, `0xFFFF_FFFF`).
-fn mask_as_data() -> Vec<u32> {
+pub(super) fn mask_as_data() -> Vec<u32> {
     let mut w = PROLOGUE.to_vec();
     w.extend([
         V16_IS_32_TIMES_V0,
@@ -90,7 +90,7 @@ fn mask_as_data() -> Vec<u32> {
 }
 
 /// A lane read: the thread id of lane 40 (40 on the console).
-fn lane_read() -> Vec<u32> {
+pub(super) fn lane_read() -> Vec<u32> {
     let mut w = PROLOGUE.to_vec();
     w.extend([
         V16_IS_32_TIMES_V0,
@@ -105,7 +105,7 @@ fn lane_read() -> Vec<u32> {
 
 /// A first-lane read of a value that differs between the halves: the
 /// thread id (0 on the console), with console lanes (`v_mbcnt`).
-fn first_lane() -> Vec<u32> {
+pub(super) fn first_lane() -> Vec<u32> {
     let mut w = PROLOGUE.to_vec();
     w.extend([
         V16_IS_32_TIMES_V0,
@@ -133,7 +133,7 @@ fn section_start() -> Vec<u32> {
 /// (2,016 on the console), as the console compiler expands it: within
 /// quads, rows of 16 and the two rows of a half by DPP and
 /// `v_permlanex16_b32`, then one lane of each half added.
-fn wave_sum() -> Vec<u32> {
+pub(super) fn wave_sum() -> Vec<u32> {
     let mut w = section_start();
     // quad_perm:[1,0,3,2], quad_perm:[2,3,0,1], row_xmask:4, row_xmask:8
     for ctrl in [0x00B1u16, 0x004E, 0x0164, 0x0168] {
@@ -156,7 +156,7 @@ fn wave_sum() -> Vec<u32> {
 /// below it (`l * (l - 1) / 2` on the console), as the console compiler
 /// expands it: row shifts by DPP, then each row of 16 takes the row
 /// below's total through `v_readlane_b32`, and the whole shifted up a lane.
-fn wave_prefix_sum() -> Vec<u32> {
+pub(super) fn wave_prefix_sum() -> Vec<u32> {
     let mut w = section_start();
     for shift in [1u16, 2, 4, 8] {
         w.push(vop2(1, V_ADD_NC_U32, DPP, 1)); // v_add_nc_u32 v1, v1, v1 row_shr:<shift>
@@ -215,7 +215,7 @@ fn exec_is(w: &mut Vec<u32>, lo: Option<u32>, hi: Option<u32>) {
 
 /// LDS a group of one console wave64 shares: no read across the halves in
 /// the lowering's sense, and not what the setting is about.
-fn shared_lds() -> Vec<u32> {
+pub(super) fn shared_lds() -> Vec<u32> {
     let mut w = PROLOGUE.to_vec();
     w.extend([
         V16_IS_32_TIMES_V0,
@@ -236,7 +236,7 @@ fn shared_lds() -> Vec<u32> {
 
 /// A program that stays within its halves: `v_mbcnt` of all lanes (the
 /// lane's number) and a lane write to lane 40.
-fn within_halves() -> Vec<u32> {
+pub(super) fn within_halves() -> Vec<u32> {
     let mut w = PROLOGUE.to_vec();
     w.extend([
         V16_IS_32_TIMES_V0,

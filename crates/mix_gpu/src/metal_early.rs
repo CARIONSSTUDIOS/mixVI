@@ -34,6 +34,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) struct Cut {
     pub(crate) segs: usize,
     pub(crate) us: u64,
+    /// [`Self::head_segs`]: the segments the first buffer of a burst may hold,
+    /// or 0 for the burst's head to be cut like its body.
+    pub(crate) first_segs: usize,
 }
 
 impl Cut {
@@ -41,6 +44,18 @@ impl Cut {
     /// spent on them (or expected to be), is full and should be committed.
     pub(crate) fn full(self, segs: usize, us: u64) -> bool {
         segs >= self.segs || us >= self.us
+    }
+
+    /// What the burst's first buffer may hold (`MIX_METAL_EARLY_COMMIT_FIRST_SEGS`),
+    /// or `None` for it to be cut like the rest (`MIX_METAL_EARLY_COMMIT_SEGS`).
+    ///
+    /// A frame reaches the GPU in one burst per `ExecuteCommandLists`, and the
+    /// GPU cannot start on a burst until its first buffer is encoded and
+    /// committed. Cutting that first buffer smaller commits the head of the
+    /// burst sooner, which is the only part of the burst the GPU is waiting for;
+    /// the rest of the burst still cuts at `segs`.
+    pub(crate) fn head_segs(self) -> Option<usize> {
+        (self.first_segs > 0).then(|| self.first_segs.min(self.segs))
     }
 }
 
@@ -51,12 +66,24 @@ pub(crate) fn cut() -> Option<Cut> {
         if !crate::switch::on("MIX_METAL_EARLY_COMMIT") {
             return None;
         }
-        let cut = Cut { segs: setting("MIX_METAL_EARLY_COMMIT_SEGS", 4) as usize, us: setting("MIX_METAL_EARLY_COMMIT_US", 800) };
+        let cut = Cut {
+            segs: setting("MIX_METAL_EARLY_COMMIT_SEGS", 4) as usize,
+            us: setting("MIX_METAL_EARLY_COMMIT_US", 800),
+            first_segs: setting("MIX_METAL_EARLY_COMMIT_FIRST_SEGS", 0) as usize,
+        };
         tracing::info!(
             segs = cut.segs,
             us = cut.us,
+            first_segs = cut.first_segs,
             "MIX_METAL_EARLY_COMMIT=1: a command buffer is committed once it holds this many encoded segments or this many microseconds of encode, whichever comes first"
         );
+        if let Some(head) = cut.head_segs() {
+            tracing::info!(
+                head,
+                segs = cut.segs,
+                "MIX_METAL_EARLY_COMMIT_FIRST_SEGS: the first buffer of each ExecuteCommandLists burst commits on this many segments, so the GPU starts on the burst sooner"
+            );
+        }
         Some(cut)
     })
 }
@@ -111,7 +138,20 @@ fn estimate(words: u64, rate: u64) -> u64 {
 mod tests {
     use super::{Cut, estimate, limit};
 
-    const FOUR_IN_800: Cut = Cut { segs: 4, us: 800 };
+    const FOUR_IN_800: Cut = Cut { segs: 4, us: 800, first_segs: 0 };
+
+    #[test]
+    fn the_head_is_cut_like_the_body_until_it_is_asked_for() {
+        // Off: the burst's first buffer uses the same budget as its body, which
+        // is what every run before the switch did.
+        assert_eq!(FOUR_IN_800.head_segs(), None);
+        // On: the head commits on its own budget, never above the body's.
+        let head = Cut { segs: 16, us: 3_000, first_segs: 4 };
+        assert_eq!(head.head_segs(), Some(4));
+        // A head budget larger than the body's cannot undo the body's cut.
+        let under = Cut { segs: 16, us: 3_000, first_segs: 64 };
+        assert_eq!(under.head_segs(), Some(16));
+    }
 
     #[test]
     fn a_buffer_under_both_budgets_keeps_encoding() {

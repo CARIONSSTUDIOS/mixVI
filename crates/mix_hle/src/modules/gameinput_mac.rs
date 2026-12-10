@@ -85,7 +85,37 @@
 //! and the title showed "CONTROLLER DISCONNECTED" until the pad was off again
 //! (queue89, 4:21 into the run). The title's rumble goes to every host pad.
 
+use std::sync::{Mutex, PoisonError};
+
+use mix_core::input::{Layer, ProbeSource, SignalProbe};
+
 use super::{FALLBACK, PADS, PadState};
+
+/// `MIX_INPUT_SIGNAL_PROBE`'s state: the title's rumble is set from
+/// whichever thread the title is on, and the poll thread reads it too.
+static SIGNAL: Mutex<SignalProbe> = Mutex::new(SignalProbe::new());
+
+/// The probe's line for the motor levels the title set, with the layer in
+/// force. Car from foot is the question one run has to answer.
+#[must_use]
+pub(super) fn rumble_line(low: f32, high: f32, layer: Layer) -> String {
+    format!(
+        "input signal: rumble low={low:.2} high={high:.2} layer=\"{}\"",
+        layer.name()
+    )
+}
+
+/// Logs the levels the title set on the pad's motors, when the probe is on and
+/// a line is due: the search for a signal that says the player is in a car.
+pub(super) fn probe_rumble(low: f32, high: f32, now: u64) {
+    let due = SIGNAL
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .due(ProbeSource::Rumble, now);
+    if due {
+        tracing::info!("{}", rumble_line(low, high, mix_core::input::layer()));
+    }
+}
 
 /// Devices with a latch: the host pads and the keyboard's stand-in pad.
 const LATCHED: usize = FALLBACK + 1;
@@ -1065,6 +1095,20 @@ mod tests {
     use super::*;
 
     const A: u32 = 4;
+
+    /// The probe's line carries the levels and the layer, which is what the
+    /// next run reads to see whether a car rumbles differently from a street.
+    #[test]
+    fn the_signal_probe_names_the_levels_and_the_layer() {
+        assert_eq!(
+            rumble_line(0.35, 0.0, Layer::OnFoot),
+            "input signal: rumble low=0.35 high=0.00 layer=\"On foot\""
+        );
+        assert_eq!(
+            rumble_line(1.0, 0.25, Layer::Driving),
+            "input signal: rumble low=1.00 high=0.25 layer=\"Driving\""
+        );
+    }
 
     #[test]
     fn one_pad_takes_every_button_and_the_furthest_axis() {

@@ -45,6 +45,7 @@ build_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
+#include <objc/runtime.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <mach/mach.h>
@@ -153,6 +154,9 @@ static os_unfair_lock archive_read_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLBinaryArchive> write_archive;
 static int write_archive_loaded;
 static int write_shard_idx;
+/// The first shard the writer owns: 0, or 32 when the extension is in use and
+/// the first 32 belong to launchers that do not know about it.
+static int write_first_shard;
 static dispatch_queue_t archive_save_queue;
 static _Atomic u64 archive_dirty_count, archive_save_scheduled, archive_pending;
 static _Atomic u64 archive_hits, archive_misses, archive_grown;
@@ -184,6 +188,29 @@ static u64 file_size_bytes(NSString *path)
     if (!path) return 0;
     struct stat st;
     return (stat(path.UTF8String, &st) == 0 && st.st_size > 0) ? (u64)st.st_size : 0;
+}
+
+/// The shard the writer owns that was written longest ago (`except`: skip one,
+/// the current write shard), or -1 when it owns none with a file. With every
+/// shard at the cap this is the slot the writer retires, so the archive cycles
+/// through its shards instead of rewriting the newest one from empty every run.
+static int coldest_shard(int except)
+{
+    int best = -1;
+    struct timespec best_t = {0};
+    for (int idx = write_first_shard; idx <= archive_last_shard; idx++) {
+        if (idx == except) continue;
+        NSString *p = archive_shard_path(idx);
+        if (!p) continue;
+        struct stat st;
+        if (stat(p.UTF8String, &st) != 0) continue;
+        if (best < 0 || st.st_mtimespec.tv_sec < best_t.tv_sec
+            || (st.st_mtimespec.tv_sec == best_t.tv_sec && st.st_mtimespec.tv_nsec < best_t.tv_nsec)) {
+            best = idx;
+            best_t = st.st_mtimespec;
+        }
+    }
+    return best;
 }
 
 /// The Mac's memory. The driver's working set on this M3 Pro (18 GB) is 13.3 GiB
@@ -346,11 +373,11 @@ static void init_cache(void)
         // Rescan while holding the lock: a preceding writer may have just exited.
         last_existing = LEGACY_LAST_SHARD;
         last_size = ARCHIVE_SHARD_MAX_BYTES;
+        write_first_shard = LEGACY_LAST_SHARD + 1;
         for (int i = LEGACY_LAST_SHARD + 1; i <= archive_last_shard; i++) {
             u64 size = file_size_bytes(archive_shard_path(i));
             if (size) { last_existing = i; last_size = size; }
         }
-        if (last_existing == archive_last_shard && last_size >= ARCHIVE_SHARD_MAX_BYTES) return;
     }
     if (last_existing < 0) {
         write_shard_idx = 0;
@@ -359,7 +386,11 @@ static void init_cache(void)
     } else if (last_existing < archive_last_shard) {
         write_shard_idx = last_existing + 1;
     } else {
-        write_shard_idx = archive_last_shard;
+        // Every shard the writer owns is at the cap. Write into the one written
+        // longest ago rather than the newest: rewriting the newest from empty
+        // each run keeps only the run before this one and freezes the rest.
+        int slot = coldest_shard(-1);
+        write_shard_idx = slot >= 0 ? slot : archive_last_shard;
     }
     write_archive_path = archive_shard_path(write_shard_idx);
 }
@@ -464,18 +495,17 @@ static int archive_rescue_on_queue(NSString *tmp)
 
 static void archive_roll_on_queue(void)
 {
-    if (archive_last_shard == EXTENDED_LAST_SHARD && write_shard_idx == archive_last_shard
-        && file_size_bytes(write_archive_path) >= ARCHIVE_SHARD_MAX_BYTES) {
-        write_archive = nil;
-        write_archive_path = nil;
-        return;
-    }
-    if (file_size_bytes(write_archive_path) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx < archive_last_shard) {
-        write_shard_idx++;
-        write_archive_path = archive_shard_path(write_shard_idx);
-        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-        write_archive = [device newBinaryArchiveWithDescriptor:bd error:nil];
-    }
+    if (file_size_bytes(write_archive_path) < ARCHIVE_SHARD_MAX_BYTES) return;
+    // The next shard, or with the last one full the coldest of the others: the
+    // shard just written keeps its file, so a run's pipelines survive the runs
+    // after it instead of being rewritten from empty again and again.
+    int next = write_shard_idx < archive_last_shard ? write_shard_idx + 1
+                                                    : coldest_shard(write_shard_idx);
+    if (next < 0 || next == write_shard_idx) return;
+    write_shard_idx = next;
+    write_archive_path = archive_shard_path(write_shard_idx);
+    MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+    write_archive = [device newBinaryArchiveWithDescriptor:bd error:nil];
 }
 
 static void save_archive_on_queue(void)
@@ -633,8 +663,10 @@ struct stream_stats {
     u64 frames, cbs, words, tlab_bytes;
     u64 compute_enc, render_enc, blit_enc;
     u64 dispatches, draws, mesh_draws;
-    u64 ind_c_batches, ind_c_calls, ind_r_batches, ind_r_calls;
+    u64 ind_c_batches, ind_c_calls, ind_c_direct, ind_r_batches, ind_r_calls;
     u64 barriers_c, barriers_r, ambient, sync_depth, clear_uav, res_commits;
+    u64 inline_copy, inline_fill;
+    u64 fence_kept, fence_skipped, fence_first;
     u64 t_lock_ns, t_scratch_ns, t_enc_ns, t_res_ns, t_com_ns;
     u64 last_report_ns;
 };
@@ -662,6 +694,97 @@ static int labels_enabled(void)
         profile_labels = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
     }
     return profile_labels;
+}
+
+// The hazard localizer: a picture that flashes dark and bright at random is a
+// read-before-write between two passes, so these switches ask for the barriers
+// the port otherwise leaves out and see whether the flashes go.
+//
+//   MIX_BARRIER_EVERY_DISPATCH=1  every one of them at once, plus a barrier
+//                                     before every dispatch and render pass and
+//                                     serial dispatch instead of concurrent
+//   MIX_BARRIER_NO_RO_SKIP=1      the read-only state transition the guest
+//                                     asks for becomes a real barrier
+//                                     (crates/mix_gpu/src/list/metal.rs)
+//   MIX_BARRIER_NO_DIRTY_SKIP=1   no barrier is left out for having only
+//                                     state commands since the one before it
+//                                     (the compute_dirty/render_dirty gates
+//                                     here, `Stream::barrier` on the Rust side)
+//   MIX_BARRIER_NO_BATCH=1        the indirect clamp batch stops looking
+//                                     past a dispatch for a barrier-free region
+//
+// All off by default: each costs encoder time, and the picture is unchanged
+// unless one of the rules they override is hiding a hazard.
+enum {
+    BARRIER_FORCE_RO = 1,
+    BARRIER_FORCE_DIRTY = 2,
+    BARRIER_FORCE_BATCH = 4,
+    BARRIER_EVERY = 8,
+};
+static int barrier_mode_get(void)
+{
+    static _Atomic int mode = -1;
+    int m = atomic_load(&mode);
+    if (m >= 0) return m;
+    const char *v;
+    m = 0;
+    v = getenv("MIX_BARRIER_EVERY_DISPATCH");
+    if (v && strcmp(v, "0") != 0) m |= BARRIER_FORCE_RO | BARRIER_FORCE_DIRTY | BARRIER_FORCE_BATCH | BARRIER_EVERY;
+    v = getenv("MIX_BARRIER_NO_RO_SKIP");
+    if (v && strcmp(v, "0") != 0) m |= BARRIER_FORCE_RO;
+    v = getenv("MIX_BARRIER_NO_DIRTY_SKIP");
+    if (v && strcmp(v, "0") != 0) m |= BARRIER_FORCE_DIRTY;
+    v = getenv("MIX_BARRIER_NO_BATCH");
+    if (v && strcmp(v, "0") != 0) m |= BARRIER_FORCE_BATCH;
+    atomic_store(&mode, m);
+    return m;
+}
+
+// `MIX_METAL_NARROW_CLAMP_BARRIER=1`: the barrier the indirect clamp batch
+// puts before itself orders buffers only, not `MTLBarrierScopeTextures` as
+// well. The batch reads the title's argument and count buffers and writes this
+// submission's scratch; clamping a draw or dispatch's arguments never reads or
+// rewrites a texture, so the wide scope made every clamp wait on texture caches
+// it does not touch (macbox-gdk 8edfffc). The barrier after the batch is
+// already buffers-only. Off by default.
+static int narrow_clamp_barrier_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("MIX_METAL_NARROW_CLAMP_BARRIER");
+        on = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+        if (on) fprintf(stderr, "mix_metal: narrow clamp pre-barrier on (buffers only)\n");
+    }
+    return on;
+}
+
+// `MIX_METAL_ENCODER_FENCES=deps` (`crates/mix_gpu/src/encfence.rs`): an
+// encoder starts without `waitForFence:local_fence` where the port's walk of
+// the stream proved it and the encoders since the last encoded wait share no
+// resource. The port writes the decision into bit 32 of the header word of the
+// command that opens the encoder (`ENC_FENCE_SKIP` below); every encoder still
+// ends with `updateFence:local_fence`, and the fence is one object per command
+// buffer, so a wait that is left out orders nothing and a later wait still
+// covers everything before it. Off by default: where the walk cannot see what a
+// command reaches (a program reading or writing through a bound descriptor
+// heap, a title address in the operands or the argument bytes) it keeps the
+// wait, and the run's `fen(k= s= f=)` and the port's own line say what it did.
+// Read once, like the localizer.
+static int fence_deps_get(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("MIX_METAL_ENCODER_FENCES");
+        on = (v && (!strcmp(v, "deps") || !strcmp(v, "1"))) ? 1 : 0;
+        if (on) {
+            fprintf(stderr,
+                    "mix_metal: MIX_METAL_ENCODER_FENCES=deps: an encoder starts without "
+                    "waitForFence:local_fence where the port proved it shares no resource with the "
+                    "encoders since the last encoded wait; stats/frame says fen(k= kept, s= left "
+                    "out, f= a buffer's first)\n");
+        }
+    }
+    return on;
 }
 
 // Opt-in GPU time per pipeline (`MIX_METAL_PASS_TIMING=1`, or
@@ -829,6 +952,16 @@ static void pt_report(double frames)
 }
 
 static _Atomic u64 fg_2nd_shown = 0;
+// How late the generated frame's present started against the half interval it was
+// scheduled for. `metal present intervals` counts real presents only, so without this
+// nothing in a run measures the cadence of the generated frames -- which is exactly what
+// the pacing floor exists to keep even.
+static _Atomic u64 fg_late_n = 0, fg_late_us_sum = 0, fg_late_us_max = 0;
+// The whole-frame confidence verdict's proof, per report: how many frames fell back to a repeat
+// of the real frame instead of an invented one, and the mean share of blocks the flow could not
+// match. Both are what a run needs to calibrate FG_BAD_SHARE_PCT against a real picture.
+static _Atomic u64 fg_repeat_shown = 0;
+static _Atomic u64 fg_conf_pct_sum = 0, fg_conf_n = 0;
 
 static void stats_maybe_report_locked(void)
 {
@@ -842,6 +975,15 @@ static void stats_maybe_report_locked(void)
     u64 dt_ns = now - gstats.last_report_ns;
     if (dt_ns < 5000000000ull || !gstats.frames) return;
     double f = (double)gstats.frames;
+    // Cleared here, so one report covers exactly the generated frames it counted.
+    u64 late_n = atomic_exchange(&fg_late_n, 0);
+    u64 late_sum = atomic_exchange(&fg_late_us_sum, 0);
+    u64 late_max = atomic_exchange(&fg_late_us_max, 0);
+    double late_mean = late_n ? (double)late_sum / (double)late_n / 1e3 : 0.0;
+    double late_worst = (double)late_max / 1e3;
+    u64 conf_n = atomic_exchange(&fg_conf_n, 0);
+    u64 conf_sum = atomic_exchange(&fg_conf_pct_sum, 0);
+    double conf_mean_pct = conf_n ? (double)conf_sum / (double)conf_n : 0.0;
     os_unfair_lock_lock(&residency_lock);
     u64 res_allocs = 0, res_bytes = 0;
     for (int s = 0; s < RES_SHARDS; s++) {
@@ -853,25 +995,32 @@ static void stats_maybe_report_locked(void)
     os_unfair_lock_unlock(&residency_lock);
     fprintf(stderr,
             "mix_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
-            "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f r=%.1f/%.1f) "
-            "bar(c=%.1f r=%.1f) amb=%.1f sdepth=%.1f clruav=%.1f res_commit=%.2f "
+            "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f r=%.1f/%.1f) icu1=%.1f "
+            "bar(c=%.1f r=%.1f) amb=%.1f sdepth=%.1f clruav=%.1f icopy=%.1f ifill=%.1f res_commit=%.2f "
+            "fen(k=%.1f s=%.1f f=%.1f) "
             "t_ms(lock=%.1f scr=%.1f enc=%.1f res=%.1f com=%.1f) "
-            "tlab=%.0fKiB res=%llu(%.2fGiB) dev=%.2fGiB arch=%llu/%llu+%llu fg2=%llu\n",
+            "tlab=%.0fKiB res=%llu(%.2fGiB) dev=%.2fGiB arch=%llu/%llu+%llu fg2=%llu "
+            "fglate=%.2f/%.2fms fgrep=%llu fgbad=%.0f%%\n",
             gstats.frames, dt_ns * 1e-9,
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
             gstats.ind_c_batches / f, gstats.ind_c_calls / f,
             gstats.ind_r_batches / f, gstats.ind_r_calls / f,
+            gstats.ind_c_direct / f,
             gstats.barriers_c / f, gstats.barriers_r / f,
             gstats.ambient / f, gstats.sync_depth / f, gstats.clear_uav / f,
+            gstats.inline_copy / f, gstats.inline_fill / f,
             gstats.res_commits / f,
+            gstats.fence_kept / f, gstats.fence_skipped / f, gstats.fence_first / f,
             (gstats.t_lock_ns / 1e6) / f, (gstats.t_scratch_ns / 1e6) / f,
             (gstats.t_enc_ns / 1e6) / f, (gstats.t_res_ns / 1e6) / f, (gstats.t_com_ns / 1e6) / f,
             (gstats.tlab_bytes / f) / 1024.0,
             res_allocs, res_bytes / 1073741824.0,
             device ? device.currentAllocatedSize / 1073741824.0 : 0.0,
             atomic_load(&archive_hits), atomic_load(&archive_misses), atomic_load(&archive_grown),
-            atomic_exchange(&fg_2nd_shown, 0));
+            atomic_exchange(&fg_2nd_shown, 0),
+            late_mean, late_worst,
+            atomic_exchange(&fg_repeat_shown, 0), conf_mean_pct);
     pt_report(f);
     memset(&gstats, 0, sizeof(gstats));
     gstats.last_report_ns = now;
@@ -881,6 +1030,38 @@ static void stats_maybe_report_locked(void)
 #define OBJ(handle) ((__bridge id)(void *)(uintptr_t)(handle))
 
 static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void *)object; }
+
+// App Nap: while this process's window is not frontmost - or while macOS
+// decides it has been idle - it throttles the process's timers and its
+// background threads, which stalls the frame the title is presenting from.
+// `beginActivityWithOptions:` suppresses that for this process only, for as
+// long as the returned activity object lives, and leaves the system's idle
+// sleep and other apps alone (from macbox-gdk 3d4f061). Never
+// `NSAppSleepDisabled`, which is process-global and persists.
+//
+// On by default once a presentation window attaches; `MIX_NO_APPNAP=0`
+// turns it off, and `=1` also starts it at init, before any window.
+static id<NSObject> app_nap_activity;
+
+static void app_nap_suppress(int from_init)
+{
+    const char *e = getenv("MIX_NO_APPNAP");
+    if (e && (strcmp(e, "0") == 0 || strcmp(e, "off") == 0)) return;
+    if (from_init && (!e || !e[0])) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSActivityOptions opts = NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical;
+        app_nap_activity = [[NSProcessInfo processInfo] beginActivityWithOptions:opts
+                                                                         reason:@"Mix Metal rendering"];
+        if (app_nap_activity) {
+            fprintf(stderr, "mix_metal: App Nap suppressed for this process "
+                    "(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)%s\n",
+                    from_init ? ", from init" : "");
+        } else {
+            fprintf(stderr, "mix_metal: App Nap: the system gave no activity object\n");
+        }
+    });
+}
 
 // GPU memory and residency summary, reported on GPU errors and refused wraps.
 static void say_memory(const char *when)
@@ -1254,6 +1435,9 @@ static NTSTATUS init(void *p)
                 }
             }
             init_cache();
+            // `MIX_NO_APPNAP=1`: before any window, for a title that
+            // spends its first seconds loading while macOS counts it idle.
+            app_nap_suppress(1);
         }
         if (!mfx_initialized) { mfx_init(); mfx_initialized = 1; }
         int all_shards_ok = 1;
@@ -1735,6 +1919,20 @@ static int framegen_enabled(void)
     return cur;
 }
 
+// Frame generation commits two drawables per real frame. The second one is taken on the
+// pace queue, at a moment when the game is very likely already blocked in its own
+// `nextDrawable`; with display sync on, both wait for the display link and the pair
+// presents as a stall rather than as an extra frame. The ring cannot be widened --
+// CAMetalLayer clamps maximumDrawableCount to [2, 3] and raises
+// CAMetalLayerInvalidMaximumDrawableCount above that -- so the fix is display sync alone.
+// MIX_METAL_FRAMEGEN_PRESENT=1 turns it off while generating. Off by default: it changes
+// how frames reach the screen, so a game run has to show it helps first.
+static int fg_present_tuned(void)
+{
+    const char *e = getenv("MIX_METAL_FRAMEGEN_PRESENT");
+    return e && strcmp(e, "1") == 0;
+}
+
 @interface MixVIMenuTarget : NSObject
 @property (nonatomic, weak) NSWindow *gameWindow;
 @end
@@ -1890,6 +2088,16 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                if (framegen_enabled() && fg_present_tuned()) {
+                    // maximumDrawableCount is clamped to [2, 3] and setting 4 raises
+                    // CAMetalLayerInvalidMaximumDrawableCount, so the ring cannot be
+                    // widened; 3 is what the layer already uses.
+                    if (layer.maximumDrawableCount < 3) layer.maximumDrawableCount = 3;
+                    layer.displaySyncEnabled = NO;
+                }
+                // A window to present to: the frames are worth keeping the
+                // process awake for.
+                app_nap_suppress(0);
                 NSView *view = (__bridge NSView *)metal_view;
                 NSWindow *window = view.window;
                 if (window) {
@@ -1989,8 +2197,8 @@ static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pi
 // Interpolates only the world plane between consecutive completed frames, composites the
 // UI/subtitles overlay and FPS HUD crisply on top of both frames, and paces the 2nd frame
 // halfway between GPU completions on a dedicated `fg_present_queue` to avoid stalling
-// `nextDrawable` or queuing behind the next frame's render work. Auto-bypasses when native FPS >= 26.
-// 2x optical-flow frame generation + adaptive 30 FPS pacing (framegen_enabled() defined above).
+// `nextDrawable` or queuing behind the next frame's render work. Bypasses while the native
+// frame interval is short enough that a generated frame is worthless (see FG_ON_DT).
 
 static NSString *const FRAMEGEN_SOURCE =
     @"#include <metal_stdlib>\n"
@@ -2021,6 +2229,7 @@ static NSString *const FRAMEGEN_SOURCE =
     "kernel void fg_flow_est(texture2d<float, access::read> prev_y [[texture(0)]],\n"
     "                        texture2d<float, access::read> curr_y [[texture(1)]],\n"
     "                        texture2d<half, access::write> flow_out [[texture(2)]],\n"
+    "                        device atomic_uint *stats [[buffer(0)]],\n"
     "                        uint2 p [[thread_position_in_grid]]) {\n"
     "    uint fw = flow_out.get_width(), fh = flow_out.get_height();\n"
     "    if (p.x >= fw || p.y >= fh) return;\n"
@@ -2046,6 +2255,13 @@ static NSString *const FRAMEGEN_SOURCE =
     "            }\n"
     "        }\n"
     "    }\n"
+    "    // Whole-frame confidence inputs: how many blocks could not be matched at all, and how\n"
+    "    // many found their best match on the edge of the search window, which means the true\n"
+    "    // motion is larger than anything this search can express and the vector is arbitrary.\n"
+    "    atomic_fetch_add_explicit(&stats[0], 1u, memory_order_relaxed);\n"
+    "    if (best_sad > 0.60) atomic_fetch_add_explicit(&stats[1], 1u, memory_order_relaxed);\n"
+    "    if (best_d.x <= -10 || best_d.x >= 10 || best_d.y <= -10 || best_d.y >= 10)\n"
+    "        atomic_fetch_add_explicit(&stats[2], 1u, memory_order_relaxed);\n"
     "    float2 uv_flow = float2(best_d) / float2(prev_y.get_width(), prev_y.get_height());\n"
     "    flow_out.write(half4(half2(uv_flow), half(min(best_sad, 4.0)), half(1.0)), p);\n"
     "}\n"
@@ -2081,7 +2297,8 @@ static NSString *const FRAMEGEN_SOURCE =
     "                                   texture2d<float> prev_tex [[texture(0)]],\n"
     "                                   texture2d<float> curr_tex [[texture(1)]],\n"
     "                                   texture2d<half> flow_tex [[texture(2)]],\n"
-    "                                   constant float2 &cover [[buffer(0)]]) {\n"
+    "                                   constant float2 &cover [[buffer(0)]],\n"
+    "                                   constant float4 &tune [[buffer(1)]]) {\n"
     "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
     "    float2 uv = (v.uv - 0.5) * cover + 0.5;\n"
     "    half4 f = flow_tex.sample(s, uv);\n"
@@ -2090,9 +2307,22 @@ static NSString *const FRAMEGEN_SOURCE =
     "    float2 uv1 = clamp(uv + 0.5 * mv, float2(0.0), float2(1.0));\n"
     "    float3 c0 = prev_tex.sample(s, uv0).rgb;\n"
     "    float3 c1 = curr_tex.sample(s, uv1).rgb;\n"
+    "    // Where the flow is not trusted, the frame to fall back to is the current one as it\n"
+    "    // is: `c1` has already been displaced by half a vector the mask just called wrong,\n"
+    "    // which shows as the frame sliding rather than as the object ghosting.\n"
+    "    float3 trusted = (tune.x > 0.5) ? curr_tex.sample(s, uv).rgb : c1;\n"
     "    float err = length(c0 - c1);\n"
-    "    float cut = smoothstep(0.22, 0.55, err);\n"
-    "    float3 col = mix(0.5 * (c0 + c1), c1, cut);\n"
+    "    float cut = smoothstep(tune.z, tune.w, err);\n"
+    "    if (tune.x > 0.5) {\n"
+    "        // Forward-backward consistency: uv1 holds the same content as uv, so the\n"
+    "        // flow stored there must describe the same motion. Where it does not, uv1\n"
+    "        // landed on a different surface (disocclusion), and mixing the two taps\n"
+    "        // there is what smears a moving object onto the background behind it.\n"
+    "        float q = 1.5 / max(float(flow_tex.get_width()), 1.0);\n"
+    "        float2 mb = float2(flow_tex.sample(s, uv1).xy);\n"
+    "        cut = max(cut, smoothstep(q, q * 3.0, length(mb - mv)));\n"
+    "    }\n"
+    "    float3 col = mix(0.5 * (c0 + c1), trusted, cut);\n"
     "    return float4(col, 1.0);\n"
     "}\n";
 
@@ -2104,15 +2334,53 @@ static id<MTLTexture> fg_hist[4];
 static id<MTLTexture> fg_luma[4];
 static id<MTLTexture> fg_flow_raw;
 static id<MTLTexture> fg_flow_sm;
+// One shared counter buffer per slot: [0] blocks measured, [1] blocks that could not be matched,
+// [2] blocks whose best match sat on the edge of the search window. The flow kernel fills it and
+// the completion handler reads it, so the buffer a frame writes is only read once its command
+// buffer has finished, and the slot ring keeps a frame from writing another's.
+#define FG_STATS_WORDS 4
+static id<MTLBuffer> fg_stats[4];
+static _Atomic int fg_repeat;      // the previous frame's verdict: present the real frame again
 static id<MTLTexture> fg_ovl[4];
 static u64 fg_w, fg_h, fg_fmt;
 static u64 fg_ovl_w, fg_ovl_h, fg_ovl_fmt;
 static u64 fg_seq;
 static u64 fg_last_ns;
 static double fg_ema_dt = 0.066;
+// The adaptive gate is a latch, not a per-frame test. `fg_ema_dt` is a 0.8/0.2 EMA of the
+// present interval, so at a native 26-27 FPS it walks across any single threshold on its
+// own every few frames; generating on alternating frames shows up as 19 ms, 38 ms, 19 ms
+// judder, which is the worst possible state to be in near 30 FPS. Latch on at 25 FPS
+// (0.040 s) and off at 29.4 FPS (0.034 s) so the decision survives the EMA's own wobble.
+#define FG_ON_DT 0.040
+#define FG_OFF_DT 0.034
+static int fg_generating;
+// `tune` for fg_interp_fragment: {disocclusion mask on, unused, error cut low, error cut
+// high}. The mask costs one extra flow tap and snaps an occluded pixel to the current
+// frame instead of mixing two unrelated samples. It stays off unless
+// MIX_METAL_FRAMEGEN_OCCL=1, because whether it is a net improvement in the picture is
+// something a game run has to show, not something to enable on reasoning alone.
+static float fg_tune[4] = { 0.0f, 0.0f, 0.22f, 0.55f };
 static _Atomic u64 fg_gen = 0;
 static dispatch_queue_t fg_pace_queue;
 static id<MTLCommandQueue> fg_present_queue;
+
+// Whole-frame confidence: can a frame be invented from this flow field at all? Both inputs are
+// shares of the flow grid. A block that could not be matched (`sad_bad`) means the two frames
+// disagree there; a block whose best match sat on the edge of the search window (`edge`) means
+// the true motion is larger than the search can express, so its vector is arbitrary. Either one
+// on its own is enough to stop inventing - the second is what a camera turn looks like, and a
+// field of arbitrary-but-smooth vectors warps the whole picture into liquid instead of failing
+// visibly, which is the melting this exists to prevent. A repeat is never worse than that.
+#define FG_BAD_SHARE_PCT 35
+#define FG_EDGE_SHARE_PCT 50
+static int fg_frame_is_repeat(u64 sad_bad, u64 edge, u64 total)
+{
+    if (!total) return 1;                       // nothing measured: do not invent a frame
+    if (sad_bad * 100 >= total * FG_BAD_SHARE_PCT) return 1;
+    if (edge * 100 >= total * FG_EDGE_SHARE_PCT) return 1;
+    return 0;
+}
 
 static int fg_init_pipelines(void)
 {
@@ -2146,7 +2414,10 @@ static int fg_init_pipelines(void)
         fg_interp_pipe = nil;
         return 0;
     }
-    fprintf(stderr, "mix_metal: MIX_METAL_FRAMEGEN=1 enabled (2x optical-flow interpolation + adaptive 30 FPS pacing)\n");
+    const char *occl = getenv("MIX_METAL_FRAMEGEN_OCCL");
+    fg_tune[0] = (occl && strcmp(occl, "1") == 0) ? 1.0f : 0.0f;
+    fprintf(stderr, "mix_metal: MIX_METAL_FRAMEGEN=1 enabled (2x optical-flow interpolation + adaptive 30 FPS pacing, disocclusion mask %s)\n",
+            fg_tune[0] > 0.5f ? "on" : "off");
     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     fg_pace_queue = dispatch_queue_create("mix.metal.framegen.pace", attr);
     fg_present_queue = [device newCommandQueue];
@@ -2180,6 +2451,9 @@ static int fg_ensure_textures(id<MTLTexture> src)
     }
     fg_flow_raw = [device newTextureWithDescriptor:fd];
     fg_flow_sm = [device newTextureWithDescriptor:fd];
+    for (int i = 0; i < 4; i++)
+        fg_stats[i] = [device newBufferWithLength:FG_STATS_WORDS * sizeof(uint32_t)
+                                         options:MTLResourceStorageModeShared];
     return fg_hist[0] && fg_hist[1] && fg_hist[2] && fg_hist[3] && fg_luma[0] && fg_flow_raw && fg_flow_sm;
 }
 
@@ -3077,9 +3351,36 @@ static NTSTATUS present(void *p)
                 }
             }
             fg_last_ns = now;
-            want_fg = 1;
+            if (!fg_generating && fg_ema_dt >= FG_ON_DT) {
+                fg_generating = 1;
+                // Every slot's history predates the bypass, so the first generated frame
+                // must only prime it: `fg_seq == 0` skips the flow estimate, which would
+                // otherwise interpolate against a frame from before the gap.
+                fg_seq = 0;
+                fprintf(stderr, "mix_metal: framegen latch on (ema %.1f ms)\n", fg_ema_dt * 1e3);
+            } else if (fg_generating && fg_ema_dt <= FG_OFF_DT) {
+                fg_generating = 0;
+                fprintf(stderr, "mix_metal: framegen latch off (ema %.1f ms)\n", fg_ema_dt * 1e3);
+            }
+            want_fg = fg_generating;
+            // Whether the title presents its UI as a separate plane decides whether the UI
+            // is composited crisply onto both generated frames or interpolated along with
+            // the world, which is the difference between a crisp crosshair and a ghosted
+            // one. Nothing can be decided about UI smearing without knowing which case a
+            // run is in, so say it once each time it changes -- at the decision, not at the
+            // generated frame, because a run that is bypassing is a case worth knowing too.
+            static int fg_said_overlay = -1;
+            int has_ovl = a->overlay != 0;
+            if (fg_said_overlay != has_ovl) {
+                fg_said_overlay = has_ovl;
+                fprintf(stderr, "mix_metal: framegen overlay plane %s\n", has_ovl
+                        ? "present (UI composited crisply onto both frames)"
+                        : "absent (UI is part of the world plane and is interpolated)");
+            }
         }
         int did_fg = 0;
+        int did_flow = 0;
+        id<MTLBuffer> flow_stats = nil;
         id<MTLTexture> fg_sched_hist = nil;
         id<MTLTexture> fg_sched_ovl = nil;
         if (want_fg && fg_ensure_textures(present_src)) {
@@ -3110,7 +3411,17 @@ static NTSTATUS present(void *p)
             [cenc setTexture:cur_luma atIndex:1];
             [cenc dispatchThreadgroups:MTLSizeMake((cur_luma.width + 7) / 8, (cur_luma.height + 7) / 8, 1)
                  threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-            if (fg_seq > 0 && fg_ema_dt >= 0.038 && fg_pace_queue && fg_present_queue) {
+            if (fg_seq > 0 && fg_pace_queue && fg_present_queue) {
+                // The counters are cleared here and read by the completion handler; the slot is
+                // reused four frames later, by which time this frame's command buffer is long
+                // done, the same lease the history ring above relies on.
+                id<MTLBuffer> stats = fg_stats[cur_slot];
+                if (stats) {
+                    memset(stats.contents, 0, FG_STATS_WORDS * sizeof(uint32_t));
+                    [cenc setBuffer:stats offset:0 atIndex:0];
+                    did_flow = 1;
+                    flow_stats = stats;
+                }
                 [cenc setComputePipelineState:fg_flow_pipe];
                 [cenc setTexture:prev_luma atIndex:0];
                 [cenc setTexture:cur_luma atIndex:1];
@@ -3124,33 +3435,44 @@ static NTSTATUS present(void *p)
                      threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                 [cenc updateFence:fence];
                 [cenc endEncoding];
-                id<MTLRenderCommandEncoder> enc1 = [commands renderCommandEncoderWithDescriptor:pass];
-                if (labels_enabled()) enc1.label = @"present_fg";
-                [enc1 waitForFence:fence beforeStages:MTLRenderStageFragment];
-                [enc1 setRenderPipelineState:fg_interp_pipe];
-                [enc1 setFragmentTexture:prev_hist atIndex:0];
-                [enc1 setFragmentTexture:cur_hist atIndex:1];
-                [enc1 setFragmentTexture:fg_flow_sm atIndex:2];
-                [enc1 setFragmentBytes:cover length:sizeof(cover) atIndex:0];
-                [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                if (cur_ovl && overlay_pipeline) {
-                    [enc1 setRenderPipelineState:overlay_pipeline];
-                    [enc1 setFragmentTexture:cur_ovl atIndex:0];
+                // `fg_repeat` is the verdict on the previous frame's flow field. When it says the
+                // field cannot be trusted, this frame presents the real one again instead of
+                // inventing one from it: no interp render, no second present, `did_fg` stays 0
+                // and the plain present below draws the frame as it is.
+                // `fg_repeat` is the verdict on the previous frame's flow field. When it says
+                // the field cannot be trusted, this frame presents the real one again instead of
+                // inventing one from it: no interp render, no second present. `did_fg` stays 0
+                // and the plain present below draws the frame exactly as it is.
+                if (!atomic_load(&fg_repeat)) {
+                    id<MTLRenderCommandEncoder> enc1 = [commands renderCommandEncoderWithDescriptor:pass];
+                    if (labels_enabled()) enc1.label = @"present_fg";
+                    [enc1 waitForFence:fence beforeStages:MTLRenderStageFragment];
+                    [enc1 setRenderPipelineState:fg_interp_pipe];
+                    [enc1 setFragmentTexture:prev_hist atIndex:0];
+                    [enc1 setFragmentTexture:cur_hist atIndex:1];
+                    [enc1 setFragmentTexture:fg_flow_sm atIndex:2];
+                    [enc1 setFragmentBytes:cover length:sizeof(cover) atIndex:0];
+                    [enc1 setFragmentBytes:fg_tune length:sizeof(fg_tune) atIndex:1];
                     [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    if (cur_ovl && overlay_pipeline) {
+                        [enc1 setRenderPipelineState:overlay_pipeline];
+                        [enc1 setFragmentTexture:cur_ovl atIndex:0];
+                        [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    }
+                    if (fps_overlay_enabled() && fps_hud_pipeline) {
+                        struct fps_hud_uniform hud;
+                        fill_fps_hud(&hud, (float)target.width, (float)target.height, 0, 1);
+                        [enc1 setRenderPipelineState:fps_hud_pipeline];
+                        [enc1 setVertexBytes:&hud length:sizeof(hud) atIndex:0];
+                        [enc1 setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
+                        [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    }
+                    [enc1 updateFence:fence afterStages:MTLRenderStageFragment];
+                    [enc1 endEncoding];
+                    fg_sched_hist = cur_hist;
+                    fg_sched_ovl = cur_ovl;
+                    did_fg = 1;
                 }
-                if (fps_overlay_enabled() && fps_hud_pipeline) {
-                    struct fps_hud_uniform hud;
-                    fill_fps_hud(&hud, (float)target.width, (float)target.height, 0, 1);
-                    [enc1 setRenderPipelineState:fps_hud_pipeline];
-                    [enc1 setVertexBytes:&hud length:sizeof(hud) atIndex:0];
-                    [enc1 setFragmentBytes:&hud length:sizeof(hud) atIndex:0];
-                    [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
-                }
-                [enc1 updateFence:fence afterStages:MTLRenderStageFragment];
-                [enc1 endEncoding];
-                fg_sched_hist = cur_hist;
-                fg_sched_ovl = cur_ovl;
-                did_fg = 1;
             } else {
                 [cenc updateFence:fence];
                 [cenc endEncoding];
@@ -3233,9 +3555,18 @@ static NTSTATUS present(void *p)
         }
         // `a` is the caller's stack struct: copy what the handler needs.
         u64 shot_frame = a->frame;
+        // The generated frame is the midpoint of the interval that ends at this present, so
+        // the two frames it produces have to be half an interval apart. A floor of 24 ms
+        // broke that everywhere the latch generates: at 25 FPS the pair came out 24 ms and
+        // then 16 ms apart, which is the uneven cadence this is meant to remove. The floor
+        // only has to keep the pair off a single refresh, so it is 8 ms (a 120 Hz refresh).
+        // A ceiling of 45 ms broke it the other way on slow frames: a 187 ms frame showed the
+        // pair 45 ms apart and then nothing for 142 ms, one frame held for three refreshes and
+        // the other for nine. The hold is half the interval by construction, so let it be, up
+        // to 120 ms, past which the interval is a stall and not a frame.
         double fg_half_dur = fg_ema_dt * 0.5;
-        if (fg_half_dur < 0.024) fg_half_dur = 0.024;
-        if (fg_half_dur > 0.045) fg_half_dur = 0.045;
+        if (fg_half_dur < 0.008) fg_half_dur = 0.008;
+        if (fg_half_dur > 0.120) fg_half_dur = 0.120;
         id<MTLRenderPipelineState> fg_pipe_ref = pipeline;
         float fg_cover0 = cover[0], fg_cover1 = cover[1];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
@@ -3249,10 +3580,30 @@ static NTSTATUS present(void *p)
                           shot_buffer.contents, shot_pitch);
             }
             if (headless()) dispatch_semaphore_signal(in_flight);
+            if (did_flow && flow_stats && done.status == MTLCommandBufferStatusCompleted) {
+                // Read after completion, so the numbers are this frame's own. The verdict is
+                // applied to the *next* frame: the counters for the frame being encoded cannot be
+                // read before the interp that needs them is encoded into the same command buffer.
+                const uint32_t *c = (const uint32_t *)flow_stats.contents;
+                int rep = (fg_tune[0] > 0.5f) ? fg_frame_is_repeat(c[1], c[2], c[0]) : 0;
+                atomic_store(&fg_repeat, rep);
+                if (rep) atomic_fetch_add(&fg_repeat_shown, 1);
+                if (c[0]) {
+                    atomic_fetch_add(&fg_conf_pct_sum, (u64)((u64)c[1] * 100ull / c[0]));
+                    atomic_fetch_add(&fg_conf_n, 1);
+                }
+            }
             u64 done_gen = atomic_fetch_add(&fg_gen, 1) + 1;
             if (did_fg && fg_sched_hist && fg_pace_queue && fg_present_queue && done.status == MTLCommandBufferStatusCompleted) {
+                u64 fg_due_ns = now_ns() + (u64)(fg_half_dur * 1e9);
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(fg_half_dur * 1e9)), fg_pace_queue, ^{
                     @autoreleasepool {
+                        u64 late_us = now_ns() > fg_due_ns ? (now_ns() - fg_due_ns) / 1000ull : 0ull;
+                        atomic_fetch_add(&fg_late_n, 1);
+                        atomic_fetch_add(&fg_late_us_sum, late_us);
+                        u64 was_max = atomic_load(&fg_late_us_max);
+                        while (late_us > was_max &&
+                               !atomic_compare_exchange_weak(&fg_late_us_max, &was_max, late_us)) {}
                         if (atomic_load(&fg_gen) != done_gen || !layer) return;
                         id<CAMetalDrawable> d2 = [layer nextDrawable];
                         if (!d2 || atomic_load(&fg_gen) != done_gen) return;
@@ -3310,52 +3661,158 @@ static NTSTATUS present(void *p)
     return 0;
 }
 
+// Wine implements MEM_WRITE_WATCH by keeping untouched pages at Mach
+// VM_PROT_READ while VirtualQuery reports PAGE_READWRITE (and
+// VirtualProtect(PAGE_READWRITE) leaves VPROT_WRITEWATCH pages VM_PROT_READ).
+// On Apple Silicon, newBufferWithBytesNoCopy maps VM_PROT_READ pages read-only
+// in the GPU MMU, so a GPU write there faults. Lift any writable-max read-only
+// Mach subregions before wrapping so every page receives a read-write GPU
+// mapping. Returns how many subregions it lifted.
+static int lift_readonly(u64 va, u64 len)
+{
+    int lifted = 0;
+    mach_vm_address_t cur = (mach_vm_address_t)va;
+    mach_vm_address_t end = cur + (mach_vm_address_t)len;
+    natural_t depth = 0;
+    while (cur < end) {
+        mach_vm_address_t reg_addr = cur;
+        mach_vm_size_t reg_size = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &reg_addr, &reg_size, &depth,
+                                                  (vm_region_recurse_info_t)&info, &count);
+        if (kr != KERN_SUCCESS || reg_size == 0) break;
+        if (info.is_submap) {
+            depth++;
+            continue;
+        }
+        if (reg_addr >= end) break;
+        mach_vm_address_t seg_start = reg_addr > cur ? reg_addr : cur;
+        mach_vm_address_t seg_end = reg_addr + reg_size;
+        if (seg_end > end) seg_end = end;
+        if (seg_end <= cur) break;
+        if ((info.protection & VM_PROT_READ) && !(info.protection & VM_PROT_WRITE)
+            && (info.max_protection & VM_PROT_WRITE)) {
+            if (mach_vm_protect(mach_task_self(), seg_start, seg_end - seg_start, FALSE,
+                                info.protection | VM_PROT_WRITE) == KERN_SUCCESS)
+                lifted++;
+        }
+        cur = seg_end;
+        depth = 0;
+    }
+    return lifted;
+}
+
+// Opt-in report of why Metal refused a wrap (`MIX_METAL_TRACE_REFUSED_WRAP=1`):
+// a no-copy buffer needs both ends aligned to the 16 KiB page, and every page
+// of the range writable, resident and backed by this task's own VM object. The
+// alignment of both ends and each Mach subregion's protection, share mode and
+// backing object name which of those a refused range lacks.
+static int trace_refused_wraps_state = -1;
+static int trace_refused_wraps(void)
+{
+    if (trace_refused_wraps_state < 0) {
+        const char *v = getenv("MIX_METAL_TRACE_REFUSED_WRAP");
+        trace_refused_wraps_state = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return trace_refused_wraps_state;
+}
+
+static const char *share_mode_name(unsigned mode)
+{
+    switch (mode) {
+    case SM_COW: return "cow";
+    case SM_PRIVATE: return "private";
+    case SM_EMPTY: return "empty";
+    case SM_SHARED: return "shared";
+    case SM_TRUESHARED: return "true-shared";
+    case SM_PRIVATE_ALIASED: return "private-aliased";
+    case SM_SHARED_ALIASED: return "shared-aliased";
+    case SM_LARGE_PAGE: return "large-page";
+    default: return "?";
+    }
+}
+
+// The protection as three letters and, for zero, that it is a hole.
+static void protection_str(vm_prot_t p, char out[4])
+{
+    out[0] = (p & VM_PROT_READ) ? 'r' : '-';
+    out[1] = (p & VM_PROT_WRITE) ? 'w' : '-';
+    out[2] = (p & VM_PROT_EXECUTE) ? 'x' : '-';
+    out[3] = 0;
+}
+
+static void report_refused_wrap(u64 va, u64 len)
+{
+    const u64 page = (u64)vm_page_size;
+    fprintf(stderr,
+            "mix_metal: refused wrap va=0x%llx len=%llu (mib %llu): page %llu, start off %llu (16 KiB off %llu), length off %llu (16 KiB off %llu)\n",
+            va, len, len >> 20, page, va % page, va % (16 << 10), len % page, len % (16 << 10));
+    mach_vm_address_t cur = (mach_vm_address_t)va;
+    mach_vm_address_t end = cur + (mach_vm_address_t)len;
+    natural_t depth = 0;
+    int n = 0;
+    while (cur < end) {
+        mach_vm_address_t addr = cur;
+        mach_vm_size_t size = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &addr, &size, &depth,
+                                                  (vm_region_recurse_info_t)&info, &count);
+        if (kr != KERN_SUCCESS || size == 0) {
+            fprintf(stderr, "mix_metal:   region %d: none at 0x%llx (kr %d): the range is not mapped\n",
+                    n, (u64)cur, (int)kr);
+            break;
+        }
+        if (info.is_submap) {
+            depth++;
+            continue;
+        }
+        depth = 0;
+        char prot[4], maxprot[4];
+        protection_str(info.protection, prot);
+        protection_str(info.max_protection, maxprot);
+        fprintf(stderr,
+                "mix_metal:   region %d: 0x%llx +%llu, prot %s max %s, share %s, object 0x%llx, refs %u, resident %u/%llu%s%s\n",
+                n, (u64)addr, (u64)size, prot, maxprot, share_mode_name(info.share_mode),
+                (u64)info.object_id, (unsigned)info.ref_count, (unsigned)info.pages_resident,
+                (u64)(size / (4 << 10)),
+                addr < (mach_vm_address_t)va ? " [starts before the range]" : "",
+                addr + size > end ? " [ends after the range]" : "");
+        cur = addr + size;
+        if (++n >= 64) {
+            fprintf(stderr, "mix_metal:   stopped after 64 subregions\n");
+            break;
+        }
+    }
+    fprintf(stderr, "mix_metal:   %d subregions in the range\n", n);
+}
+
 // 4: wraps PE memory [va, va + len) as a shared, untracked Metal buffer with
 // no copy, and makes it resident. Both ends must be page-aligned.
 struct wrap_args { u64 va, len, ok, handle, gpu; };
+enum { WRAP_RETRIES = 2 };
 static NTSTATUS wrap(void *p)
 {
     struct wrap_args *a = p;
     @autoreleasepool {
-        // Wine implements MEM_WRITE_WATCH by keeping untouched pages at Mach
-        // VM_PROT_READ while VirtualQuery reports PAGE_READWRITE (and
-        // VirtualProtect(PAGE_READWRITE) leaves VPROT_WRITEWATCH pages
-        // VM_PROT_READ). On Apple Silicon, newBufferWithBytesNoCopy maps
-        // VM_PROT_READ pages read-only in the GPU MMU, so a GPU write there
-        // faults. Lift any writable-max read-only Mach subregions before
-        // wrapping so every page receives a read-write GPU mapping.
-        mach_vm_address_t cur = (mach_vm_address_t)a->va;
-        mach_vm_address_t end = cur + (mach_vm_address_t)a->len;
-        natural_t depth = 0;
-        while (cur < end) {
-            mach_vm_address_t reg_addr = cur;
-            mach_vm_size_t reg_size = 0;
-            vm_region_submap_info_data_64_t info;
-            mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
-            kern_return_t kr = mach_vm_region_recurse(mach_task_self(), &reg_addr, &reg_size, &depth,
-                                                      (vm_region_recurse_info_t)&info, &count);
-            if (kr != KERN_SUCCESS || reg_size == 0) break;
-            if (info.is_submap) {
-                depth++;
-                continue;
-            }
-            if (reg_addr >= end) break;
-            mach_vm_address_t seg_start = reg_addr > cur ? reg_addr : cur;
-            mach_vm_address_t seg_end = reg_addr + reg_size;
-            if (seg_end > end) seg_end = end;
-            if (seg_end <= cur) break;
-            if ((info.protection & VM_PROT_READ) && !(info.protection & VM_PROT_WRITE)
-                && (info.max_protection & VM_PROT_WRITE)) {
-                mach_vm_protect(mach_task_self(), seg_start, seg_end - seg_start, FALSE,
-                                info.protection | VM_PROT_WRITE);
-            }
-            cur = seg_end;
-            depth = 0;
-        }
+        // Wine's write watch can set pages read-only again on another
+        // thread between the lift and the wrap, and newBufferWithBytesNoCopy
+        // then refuses the range; lift again and retry.
+        lift_readonly(a->va, a->len);
         id<MTLBuffer> b = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)a->va length:a->len
                                                     options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
                                                 deallocator:nil];
+        for (int k = 1; !b && k <= WRAP_RETRIES; k++) {
+            int lifted = lift_readonly(a->va, a->len);
+            b = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)a->va length:a->len
+                                         options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
+                                     deallocator:nil];
+            fprintf(stderr, "mix_metal: wrap retry %d of %d (%d read-only subregions lifted again): %s\n",
+                    k, WRAP_RETRIES, lifted, b ? "made" : "still refused");
+        }
         if (!b) {
+            if (trace_refused_wraps()) report_refused_wrap(a->va, a->len);
             static _Atomic u64 refused;
             if (atomic_fetch_add(&refused, 1) < 4) {
                 char why[96];
@@ -4199,6 +4656,12 @@ enum {
     K_COPY_DEPTH_PLANE = 28, // same operands as K_COPY_TEXTURE
     K_PROBE_CLAMPED_MESH = 27, // output buffer, records to capture
 };
+// Header bit 32 on K_BARRIER (macbox-gdk 8dd23d1, their K_BARRIER_NO_IND): a
+// texture-only barrier, which cannot make an indirect command's argument
+// buffer visible, so the clamp look-ahead may batch across it while the
+// barrier itself still executes at its exact stream position. Set by
+// crates/mix_gpu/src/metal/stream.rs (`barrier_no_indirect`).
+static const u64 K_BARRIER_NO_IND = 1ull << 32;
 
 // The pipeline an encoder created at word `at` will first run. Read ahead
 // because a label set after encoding starts is merged into the old one, not
@@ -4570,31 +5033,60 @@ static const char *CLEAR_UAV_SOURCE =
     "}\n"
     "kernel void scale_tex3d_f(texture3d<float, access::read_write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint3 p [[thread_position_in_grid]]) {\n"
     "    if (p.x < a.w && p.y < a.h && p.z < a.slices) { uint3 c = uint3(a.x0 + p.x, a.y0 + p.y, a.z0 + p.z); d.write(d.read(c) * as_type<float>(a.v.x), c); }\n"
+    "}\n"
+    // Inline buffer copy/fill, one `uint` a thread: `MIX_METAL_INLINE_COPY`.
+    "kernel void inline_copy_u32(const device uint *src [[buffer(0)]], device uint *dst [[buffer(1)]], constant uint &n [[buffer(2)]], uint id [[thread_position_in_grid]]) {\n"
+    "    if (id < n) dst[id] = src[id];\n"
+    "}\n"
+    "kernel void inline_fill_u32(device uint *dst [[buffer(0)]], constant uint2 &a [[buffer(1)]], uint id [[thread_position_in_grid]]) {\n"
+    "    if (id < a.x) dst[id] = a.y;\n"
     "}\n";
 
 struct clear_uav_args { uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels, z0, _pad; };
 
+enum { CLEAR_UAV_PIPES = 13, CLEAR_UAV_INLINE_COPY = 11, CLEAR_UAV_INLINE_FILL = 12 };
+
 static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
 {
-    static id<MTLComputePipelineState> made[11];
+    static id<MTLComputePipelineState> made[CLEAR_UAV_PIPES];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLEAR_UAV_SOURCE] options:nil error:&e];
-        static NSString *names[11] = {
+        static NSString *names[CLEAR_UAV_PIPES] = {
             @"clear_buf_u32",
             @"clear_tex2d_f", @"clear_tex2d_u", @"clear_tex2d_i",
             @"clear_tex2da_f", @"clear_tex2da_u", @"clear_tex2da_i",
             @"clear_tex3d_f", @"clear_tex3d_u", @"clear_tex3d_i",
-            @"scale_tex3d_f"
+            @"scale_tex3d_f",
+            @"inline_copy_u32", @"inline_fill_u32"
         };
-        for (int i = 0; i < 11; i++) {
+        for (int i = 0; i < CLEAR_UAV_PIPES; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!made[i]) fprintf(stderr, "mix_metal: clear_uav[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
     });
-    return mode < 11 ? made[mode] : nil;
+    return mode < CLEAR_UAV_PIPES ? made[mode] : nil;
+}
+
+// `MIX_METAL_INLINE_COPY=1`: a small 4-byte-aligned buffer copy or fill that
+// overlaps nothing runs as one tiny kernel inside the compute encoder that is
+// already open, instead of closing it, opening a blit encoder and opening
+// another compute encoder. Each of those two switches drains the fence both
+// ways, so a title that copies a constant buffer between two dispatches pays
+// two encoder ends and two `waitForFence:`s for a 200-byte copy. Off by
+// default; the blit path is unchanged when it is off.
+#define INLINE_COPY_MAX (256ull << 10)
+static int inline_copy_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("MIX_METAL_INLINE_COPY");
+        on = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+        if (on) fprintf(stderr, "mix_metal: inline copy/fill on (<= %llu KiB, compute encoder)\n", INLINE_COPY_MAX >> 10);
+    }
+    return on;
 }
 
 // Compute kernels for GPU-side indirect RECTANGLE_LIST vertex expansion (3 corners -> 6 triangle vertices).
@@ -5164,6 +5656,44 @@ static NTSTATUS begin_submit(void *p)
     }
     return 0;
 }
+
+// `MIX_METAL_IMP_CACHE=1`: the four MTLComputeCommandEncoder methods a
+// dispatch calls and the indirect draw methods of a render pass are looked up
+// once per encoder class with `methodForSelector:` and then called through the
+// IMP, so encoding a frame stops paying an `objc_msgSend` class lookup on each
+// one. Off by default; an unresolved IMP means the message send, so the switch
+// only changes the calls it resolved (macbox-gdk 78666b3 and abc9ac6).
+static int imp_cache = -1;
+static int imp_cache_on(void)
+{
+    if (imp_cache < 0) {
+        const char *v = getenv("MIX_METAL_IMP_CACHE");
+        imp_cache = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+        if (imp_cache) fprintf(stderr, "mix_metal: IMP cache on (compute dispatch and indirect draw)\n");
+    }
+    return imp_cache;
+}
+
+static void (*fn_c_pipe)(id, SEL, id<MTLComputePipelineState>);
+static void (*fn_c_boff)(id, SEL, NSUInteger, NSUInteger);
+static void (*fn_c_disp)(id, SEL, MTLSize, MTLSize);
+static void (*fn_c_idisp)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize);
+
+/// Resolves the compute encoder's IMPs for its class the first time one is
+/// needed, and again only if a later encoder is of another class.
+static void compute_imp_resolve(id<MTLComputeCommandEncoder> enc)
+{
+    static Class cached = Nil;
+    if (!imp_cache_on()) return;
+    if (fn_c_pipe && object_getClass((id)enc) == cached) return;
+    cached = object_getClass((id)enc);
+    fn_c_pipe = (void (*)(id, SEL, id<MTLComputePipelineState>))[(id)enc methodForSelector:@selector(setComputePipelineState:)];
+    fn_c_boff = (void (*)(id, SEL, NSUInteger, NSUInteger))[(id)enc methodForSelector:@selector(setBufferOffset:atIndex:)];
+    fn_c_disp = (void (*)(id, SEL, MTLSize, MTLSize))[(id)enc methodForSelector:@selector(dispatchThreadgroups:threadsPerThreadgroup:)];
+    fn_c_idisp = (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize))[(id)enc
+        methodForSelector:@selector(dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:)];
+}
+
 static NTSTATUS submit(void *p)
 {
     static _Thread_local int submit_qos_set = 0;
@@ -5310,6 +5840,7 @@ static NTSTATUS submit(void *p)
         u64 cur_vb[16][3] = {{0}};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
+        // `compute_dirty` is a 2-bit mask: bit 1 = buffers dirty, bit 2 = textures dirty (3 = both).
         u64 cur_nviewports = 0, cur_nscissors = 0;
         u64 cur_vp_raw[16 * 3], cur_sc_raw[16 * 2];
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
@@ -5321,14 +5852,30 @@ static NTSTATUS submit(void *p)
             const char *v = getenv("MIX_METAL_SERIAL_COMPUTE");
             serial_compute = (v && strcmp(v, "1") == 0);
         }
-        // Keep the compute encoder open across a clamp batch instead of ending and
-        // restarting it (`MIX_METAL_CLAMP_NO_RESTART=1`), which removes ~103 of
-        // a frame's ~200 compute encoders: one buffer barrier orders the indirect
-        // command processor's fetch of the clamped args (see the clamp batch below).
-        static int clamp_no_restart = -1;
-        if (clamp_no_restart < 0) {
-            const char *v = getenv("MIX_METAL_CLAMP_NO_RESTART");
-            clamp_no_restart = (v && strcmp(v, "1") == 0);
+        // A clamp batch leaves the compute encoder it ran in open: one buffer
+        // barrier orders the indirect command processor's fetch of the clamped args
+        // (see the clamp batch below), so a frame opens about half the compute
+        // encoders it did when the batch ended and restarted one
+        // (`MIX_METAL_CLAMP_RESTART=1` opts back into that end and restart).
+        // `MIX_METAL_CLAMP_NO_RESTART=1`, the switch this began as before the
+        // default was measured and turned on, still asks for the same thing: it
+        // keeps the encoder open, which is now what happens anyway.
+        static int clamp_restart = -1;
+        if (clamp_restart < 0) {
+            const char *v = getenv("MIX_METAL_CLAMP_RESTART");
+            const char *keep = getenv("MIX_METAL_CLAMP_NO_RESTART");
+            clamp_restart = (v && strcmp(v, "1") == 0) &&
+                            !(keep && strcmp(keep, "1") == 0);
+        }
+        // A single-record, uncounted indirect compute dispatch has nothing for
+        // the clamp batch to bound, so it dispatches straight from the title's
+        // buffer (macbox-gdk 8dd23d1's MACBOX_METAL_DIRECT_INDIRECT_COMPUTE).
+        // The port reads the same switch: with it on, `Stream::indirect` records
+        // the barrier the clamp path used to emit before reading the arguments.
+        static int direct_ind_c = -1;
+        if (direct_ind_c < 0) {
+            const char *v = getenv("MIX_METAL_DIRECT_INDIRECT_COMPUTE");
+            direct_ind_c = (v && strcmp(v, "0") == 0) ? 0 : 1;
         }
         static id<MTLDepthStencilState> default_depth = nil;
         static dispatch_once_t default_depth_once;
@@ -5340,14 +5887,78 @@ static NTSTATUS submit(void *p)
         });
         u64 st_cenc = 0, st_renc = 0, st_benc = 0;
         u64 st_disp = 0, st_draw = 0, st_mesh = 0;
-        u64 st_icb = 0, st_icc = 0, st_irb = 0, st_irc = 0;
+        u64 st_icb = 0, st_icc = 0, st_icu1 = 0, st_irb = 0, st_irc = 0;
         u64 st_bc = 0, st_br = 0, st_amb = 0, st_sdepth = 0, st_cuav = 0, st_rcom = 0;
+        u64 st_icopy = 0, st_ifill = 0;
         u64 pass_w = 0, pass_h = 0;
+        // The hazard localizer: which barrier-skip rules this run overrides.
+        const int bmode = barrier_mode_get();
+        static _Atomic int barrier_said;
+        if (bmode && !atomic_exchange(&barrier_said, 1)) {
+            fprintf(stderr,
+                    "mix_metal: barrier localizer: every_dispatch=%d no_ro_skip=%d no_dirty_skip=%d "
+                    "no_batch=%d (every barrier the port leaves out is encoded)\n",
+                    (bmode & BARRIER_EVERY) != 0, (bmode & BARRIER_FORCE_RO) != 0,
+                    (bmode & BARRIER_FORCE_DIRTY) != 0, (bmode & BARRIER_FORCE_BATCH) != 0);
+        }
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; cur_ctlab_len = 0; } while (0)
+// The hot compute calls, through the IMP when `MIX_METAL_IMP_CACHE=1` has
+// resolved it and as the message send when it has not.
+#define C_PIPE(obj) do { if (fn_c_pipe) fn_c_pipe(compute, @selector(setComputePipelineState:), (obj)); \
+            else [compute setComputePipelineState:(obj)]; } while (0)
+#define C_BOFF2(off) do { if (fn_c_boff) fn_c_boff(compute, @selector(setBufferOffset:atIndex:), (NSUInteger)(off), 2); \
+            else [compute setBufferOffset:(off) atIndex:2]; } while (0)
+#define C_DISPATCH(g, t) do { if (fn_c_disp) fn_c_disp(compute, @selector(dispatchThreadgroups:threadsPerThreadgroup:), (g), (t)); \
+            else [compute dispatchThreadgroups:(g) threadsPerThreadgroup:(t)]; } while (0)
+#define C_IDISPATCH(buf, off, t) do { if (fn_c_idisp) fn_c_idisp(compute, \
+            @selector(dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:), (buf), (NSUInteger)(off), (t)); \
+            else [compute dispatchThreadgroupsWithIndirectBuffer:(buf) indirectBufferOffset:(off) threadsPerThreadgroup:(t)]; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); memset(cur_rtlab_len, 0, sizeof(cur_rtlab_len)); memset(cur_vb, 0, sizeof(cur_vb)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_nviewports = 0; cur_nscissors = 0; } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:local_fence]; has_prior_enc = 1; [compute endEncoding]; compute = nil; compute_dirty = 0; RESET_COMPUTE_CACHE(); }
-#define END_BLIT if (blit) { [blit updateFence:local_fence]; has_prior_enc = 1; [blit endEncoding]; blit = nil; }
-#define END_RENDER if (render) { [render updateFence:local_fence afterStages:ALL_RENDER]; has_prior_enc = 1; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute updateFence:local_fence]; has_prior_enc = 1; [compute endEncoding]; compute = nil; compute_dirty = 0; RESET_COMPUTE_CACHE(); }
+#define END_BLIT if (blit) { [blit updateFence:fence]; [blit updateFence:local_fence]; has_prior_enc = 1; [blit endEncoding]; blit = nil; }
+#define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render updateFence:local_fence afterStages:ALL_RENDER]; has_prior_enc = 1; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+// The wait an encoder starts with (`MIX_METAL_ENCODER_FENCES=deps`,
+// `crate::encfence`): every encoder before it in this command buffer ended with
+// `updateFence:local_fence`, so a wait here orders this one after all of them.
+// `fence_skip` is the port's bit 35 on the command that opened it: what it and
+// the encoders since the last encoded wait share is nothing, so it starts
+// without. A buffer's first encoder never waits (`has_prior_enc`), which is
+// what `f=` counts. Off, every encoder waits, as it always has.
+#define ENC_OPEN(enc) do { \
+            if (!has_prior_enc) { st_fence_first++; } \
+            else if (fence_skip) { st_fence_skipped++; } \
+            else { [enc waitForFence:local_fence]; st_fence_kept++; } \
+        } while (0)
+#define ENC_OPEN_STAGES(enc, stages) do { \
+            if (!has_prior_enc) { st_fence_first++; } \
+            else if (fence_skip) { st_fence_skipped++; } \
+            else { [enc waitForFence:local_fence stages]; st_fence_kept++; } \
+        } while (0)
+// The localizer's barriers (`MIX_BARRIER_*`, `barrier_mode_get`): every
+// scope the encoder can order. A compute encoder has no render targets to
+// order, and a render pass's do not move without `MTLBarrierScopeRenderTargets`.
+#define BARRIER_ALL_COMPUTE [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]
+#define BARRIER_ALL_RENDER [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets afterStages:ALL_RENDER beforeStages:ALL_RENDER]
+// Whether a barrier is owed before the work that follows: something ran since
+// the last one, or `MIX_BARRIER_NO_DIRTY_SKIP` says to run anyway.
+#define BARRIER_OWED(dirty) ((dirty) || (bmode & BARRIER_FORCE_DIRTY))
+// The barrier a clamp batch puts before itself: buffers only (clearing only bit
+// 1 so any pending texture write stays dirty for the next K_BARRIER) with
+// `MIX_METAL_NARROW_CLAMP_BARRIER=1`, every domain otherwise.
+#define CLAMP_PRE_BARRIER do { \
+            if (narrow_clamp_barrier_on()) { \
+                if (BARRIER_OWED(compute_dirty & 1)) { \
+                    [compute memoryBarrierWithScope:MTLBarrierScopeBuffers]; \
+                    compute_dirty &= ~1; \
+                } \
+            } else if (BARRIER_OWED(compute_dirty)) { \
+                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]; \
+                compute_dirty = 0; \
+            } \
+        } while (0)
+// A sampled encoder opened, and a draw or dispatch it runs: the program that
+// runs first in an encoder would otherwise take the whole encoder's GPU time
+// (`pt_collect` splits it by these).
 #define PT_START() do { if (pt_at && pt_n < PT_ENCODERS) { pt_at[pt_n] = pt_used; pt_ns[pt_n] = 0; pt_n++; } } while (0)
 #define PT_NOTE(key, count) do { \
             if (pt_pk && (key) && (count) && pt_n) { \
@@ -5365,16 +5976,16 @@ static NTSTATUS submit(void *p)
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
             if (pt_buf && pt_n < PT_ENCODERS) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
-                cpd.dispatchType = serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
+                cpd.dispatchType = (serial_compute || (bmode & BARRIER_EVERY)) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
                 cpd.sampleBufferAttachments[0].sampleBuffer = pt_buf; \
                 cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2 * pt_n; \
                 cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2 * pt_n + 1; \
                 compute = [commands computeCommandEncoderWithDescriptor:cpd]; \
                 PT_START(); \
             } else \
-            compute = [commands computeCommandEncoderWithDispatchType:serial_compute ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
+            compute = [commands computeCommandEncoderWithDispatchType:(serial_compute || (bmode & BARRIER_EVERY)) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             if (labels_enabled()) compute.label = [NSString stringWithFormat:@"c%llu", first_pipeline(stream, at, stream_words, 0)]; \
-            if (has_prior_enc) [compute waitForFence:local_fence]; st_cenc++; }
+            ENC_OPEN(compute); st_cenc++; compute_imp_resolve(compute); }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
             if (pt_buf && pt_n < PT_ENCODERS) { \
                 MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
@@ -5386,15 +5997,25 @@ static NTSTATUS submit(void *p)
             } else \
             blit = [commands blitCommandEncoder]; \
             if (labels_enabled()) blit.label = @"blit"; \
-            if (has_prior_enc) [blit waitForFence:local_fence]; st_benc++; }
+            ENC_OPEN(blit); st_benc++; }
         u64 ts2 = st_on ? now_ns() : 0;
         u64 at = 0;
         int ok = 1;
+        // `MIX_METAL_ENCODER_FENCES=deps` (`crate::encfence`): whether this
+        // buffer's encoder waits are decided by the port's walk, and what the
+        // bridge did with them.
+        const int fence_deps = fence_deps_get();
+        u64 st_fence_kept = 0, st_fence_skipped = 0, st_fence_first = 0;
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
+            // Bit 35 of the header: this command may open its encoder without
+            // waiting (`crate::encfence::SKIP`, `MIX_METAL_ENCODER_FENCES`).
+            // Bits 0-31 are the kind and the length, 32 is `K_BARRIER_NO_IND`,
+            // and 33/34 are the port's unnamed-read/write marks.
+            int fence_skip = fence_deps && ((header >> 35) & 1) != 0;
             switch (kind) {
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
@@ -5404,6 +6025,32 @@ static NTSTATUS submit(void *p)
                 u64 off = ~0ull;
                 if (o[0] == 2) {
                     COMPUTE
+                    // One uncounted record: the clamp would copy it unchanged,
+                    // so read the title's buffer where it lies. The barrier the
+                    // batch emitted before reading those bytes is in the stream
+                    // already (`Stream::indirect`).
+                    if (direct_ind_c && o[5] == 0 && records == 1 && o[1]) {
+                        if (cur_cpipe != o[8]) { C_PIPE(OBJ(o[8])); cur_cpipe = o[8]; }
+                        if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
+                        if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
+                        if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
+                            u64 toff = tlab_used;
+                            memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[11], o[12]);
+                            tlab_used += (o[12] + 15) & ~15ull;
+                            if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
+                            else C_BOFF2(toff);
+                        } else {
+                            [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
+                            cur_ctlab = 0;
+                        }
+                        PT_NOTE(o[8], 1);
+                        if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
+                        C_IDISPATCH(OBJ(o[1]), o[2], MTLSizeMake(o[13], o[14], o[15]));
+                        st_icu1++;
+                        st_icc += 1;
+                        compute_dirty = 3;
+                        break;
+                    }
                     if (clamped_at && clamped_at[k]) {
                         off = clamped_at[k];
                     } else if (scratch && clamped_at) {
@@ -5417,8 +6064,14 @@ static NTSTATUS submit(void *p)
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                 if (!clamped_at[sk] && w[si + 5] && w[si + 2]) n_jobs++;
                                 sk++;
-                            } else if (skind == K_DISPATCH && sl == 12) {
-                                // Barrier-free compute dispatch: safe to look past.
+                            } else if (skind == K_DISPATCH && sl == 12 && !(bmode & BARRIER_FORCE_BATCH)) {
+                                // Barrier-free compute dispatch: safe to look past
+                                // (`MIX_BARRIER_NO_BATCH` ends the region here,
+                                // and the next indirect starts its own batch).
+                            } else if (skind == K_BARRIER && (sh & K_BARRIER_NO_IND) != 0) {
+                                // A texture-only barrier orders no buffer, so the
+                                // arguments the batch reads cannot have changed
+                                // across it.
                             } else {
                                 break;
                             }
@@ -5454,20 +6107,32 @@ static NTSTATUS submit(void *p)
                                         clamped_at[sk] = out_off;
                                     }
                                     sk++;
-                                } else if (skind == K_DISPATCH && sl == 12) {
+                                } else if (skind == K_DISPATCH && sl == 12 && !(bmode & BARRIER_FORCE_BATCH)) {
                                     // Barrier-free compute dispatch: keep scanning.
+                                } else if (skind == K_BARRIER && (sh & K_BARRIER_NO_IND) != 0) {
+                                    // Texture-only barrier: keep scanning.
                                 } else {
                                     break;
                                 }
                                 si += sl;
                             }
-                            if (compute_dirty & 1) {
-                                [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                                compute_dirty &= ~1;
-                            }
+                            CLAMP_PRE_BARRIER;
+                            if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
                             dispatch_clamp_batch(compute, scratch, jobs_off, ji);
                             st_icb++;
-                            if (clamp_no_restart) {
+                            if (clamp_restart) {
+                                // End and restart the compute encoder so the indirect
+                                // command processor waits on the MTLFence before reading
+                                // clamped args from `scratch`, instead of on a barrier.
+                                // The restarted encoder reads what the clamp batch it
+                                // just ran wrote, so its wait is kept whatever bit the
+                                // stream's command carried (`crate::encfence`).
+                                const int fence_skip_kept = fence_skip;
+                                fence_skip = 0;
+                                END_COMPUTE
+                                COMPUTE
+                                fence_skip = fence_skip_kept;
+                            } else {
                                 // A buffer barrier does order the indirect command
                                 // processor's fetch of the clamped args, so the
                                 // encoder can stay open (dispatching 0 threadgroups
@@ -5476,18 +6141,12 @@ static NTSTATUS submit(void *p)
                                 // cache it invalidated.
                                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
                                 RESET_COMPUTE_CACHE();
-                            } else {
-                                // End and restart the compute encoder so the indirect
-                                // command processor waits on the MTLFence before reading
-                                // clamped args from `scratch`, instead of on a barrier.
-                                END_COMPUTE
-                                COMPUTE
                             }
                         }
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }
                     if (off == ~0ull) break;
-                    if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
+                    if (cur_cpipe != o[8]) { C_PIPE(OBJ(o[8])); cur_cpipe = o[8]; }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
                     if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
@@ -5495,15 +6154,15 @@ static NTSTATUS submit(void *p)
                         memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[11], o[12]);
                         tlab_used += (o[12] + 15) & ~15ull;
                         if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
-                        else [compute setBufferOffset:toff atIndex:2];
+                        else C_BOFF2(toff);
                     } else {
                         [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
                         cur_ctlab = 0;
                     }
                     PT_NOTE(o[8], records);
+                    if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
                     for (u64 r = 0; r < records; r++)
-                        [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:off + 20 * r
-                                                 threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
+                        C_IDISPATCH(scratch, off + 20 * r, MTLSizeMake(o[13], o[14], o[15]));
                     st_icc += records;
                     compute_dirty = 3;
                     break;
@@ -5538,17 +6197,49 @@ static NTSTATUS submit(void *p)
                     }
                     break;
                 }
-                for (u64 r = 0; r < records; r++) {
-                    u64 rec = off + 20 * r;
-                    if (o[0] == 0 || (o[0] == 1 && rect_expanded_next))
-                        [render drawPrimitives:(MTLPrimitiveType)o[8] indirectBuffer:scratch indirectBufferOffset:rec];
-                    else if (o[0] == 1)
-                        [render drawIndexedPrimitives:(MTLPrimitiveType)o[8] indexType:o[9] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16
-                                          indexBuffer:OBJ(o[10]) indexBufferOffset:o[11] indirectBuffer:scratch indirectBufferOffset:rec];
-                    else
-                        [render drawMeshThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:rec
-                                           threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
-                                             threadsPerMeshThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
+                if (o[0] == 0 || (o[0] == 1 && rect_expanded_next)) {
+                    // `MIX_METAL_IMP_CACHE=1`: one selector lookup for the
+                    // whole run of records instead of a message send each, and
+                    // the message send when the switch is off.
+                    MTLPrimitiveType prim = (MTLPrimitiveType)o[8];
+                    SEL sel = @selector(drawPrimitives:indirectBuffer:indirectBufferOffset:);
+                    void (*fn)(id, SEL, MTLPrimitiveType, id<MTLBuffer>, NSUInteger) = imp_cache_on()
+                        ? (void (*)(id, SEL, MTLPrimitiveType, id<MTLBuffer>, NSUInteger))[(id)render methodForSelector:sel]
+                        : NULL;
+                    for (u64 r = 0; r < records; r++) {
+                        u64 rec = off + 20 * r;
+                        if (fn) fn(render, sel, prim, scratch, (NSUInteger)rec);
+                        else [render drawPrimitives:prim indirectBuffer:scratch indirectBufferOffset:rec];
+                    }
+                } else if (o[0] == 1) {
+                    MTLPrimitiveType prim = (MTLPrimitiveType)o[8];
+                    MTLIndexType itype = o[9] ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
+                    __unsafe_unretained id<MTLBuffer> ibuf = OBJ(o[10]);
+                    NSUInteger ioff = (NSUInteger)o[11];
+                    SEL sel = @selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:);
+                    void (*fn)(id, SEL, MTLPrimitiveType, MTLIndexType, id<MTLBuffer>, NSUInteger, id<MTLBuffer>, NSUInteger) = imp_cache_on()
+                        ? (void (*)(id, SEL, MTLPrimitiveType, MTLIndexType, id<MTLBuffer>, NSUInteger, id<MTLBuffer>, NSUInteger))[(id)render methodForSelector:sel]
+                        : NULL;
+                    for (u64 r = 0; r < records; r++) {
+                        u64 rec = off + 20 * r;
+                        if (fn) fn(render, sel, prim, itype, ibuf, ioff, scratch, (NSUInteger)rec);
+                        else [render drawIndexedPrimitives:prim indexType:itype indexBuffer:ibuf indexBufferOffset:ioff
+                                            indirectBuffer:scratch indirectBufferOffset:rec];
+                    }
+                } else {
+                    MTLSize obj_tg = MTLSizeMake(1, 1, 1);
+                    MTLSize mesh_tg = MTLSizeMake(o[8], o[9], o[10]);
+                    SEL sel = @selector(drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:);
+                    void (*fn)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize, MTLSize) = imp_cache_on()
+                        ? (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize, MTLSize))[(id)render methodForSelector:sel]
+                        : NULL;
+                    for (u64 r = 0; r < records; r++) {
+                        u64 rec = off + 20 * r;
+                        if (fn) fn(render, sel, scratch, (NSUInteger)rec, obj_tg, mesh_tg);
+                        else [render drawMeshThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:rec
+                                               threadsPerObjectThreadgroup:obj_tg
+                                                 threadsPerMeshThreadgroup:mesh_tg];
+                    }
                 }
                 rect_expanded_next = 0;
                 break;
@@ -5556,7 +6247,7 @@ static NTSTATUS submit(void *p)
             case K_DISPATCH:
                 if (len != 12) { ok = 0; break; }
                 COMPUTE
-                if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
+                if (cur_cpipe != o[0]) { C_PIPE(OBJ(o[0])); cur_cpipe = o[0]; }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
                 if (tlab_ptr && o[4] && tlab_used + o[4] <= tlab_cap) {
@@ -5566,7 +6257,7 @@ static NTSTATUS submit(void *p)
                         memcpy(tlab_ptr + toff, cbytes, o[4]);
                         tlab_used += (o[4] + 15) & ~15ull;
                         if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
-                        else [compute setBufferOffset:toff atIndex:2];
+                        else C_BOFF2(toff);
                         cur_ctlab_off = toff;
                         cur_ctlab_len = o[4];
                     }
@@ -5576,8 +6267,11 @@ static NTSTATUS submit(void *p)
                     cur_ctlab_len = 0;
                 }
                 PT_NOTE(o[0], 1);
-                [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
-                        threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
+                // `MIX_BARRIER_EVERY_DISPATCH`: order everything this
+                // dispatch reads against everything the one before it wrote,
+                // whatever the guest did or did not ask for.
+                if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
+                C_DISPATCH(MTLSizeMake(o[5], o[6], o[7]), MTLSizeMake(o[8], o[9], o[10]));
                 st_disp++;
                 compute_dirty = 3;
                 break;
@@ -5592,7 +6286,10 @@ static NTSTATUS submit(void *p)
                 // Inside a compute encoder or a render pass, a scoped memory barrier;
                 // skip redundant barriers with no intervening work (new encoders
                 // already synchronized via `waitForFence:`).
-                if (compute) {
+                // `MIX_BARRIER_NO_DIRTY_SKIP` encodes it anyway: a rule that
+                // is wrong about what counts as work would otherwise lose the
+                // guest's barrier silently.
+                if (compute && BARRIER_OWED(compute_dirty)) {
                     int want = compute_dirty & (int)sc;
                     if (want) {
                         MTLBarrierScope bs = ((want & 1) ? MTLBarrierScopeBuffers : 0)
@@ -5602,10 +6299,8 @@ static NTSTATUS submit(void *p)
                         compute_dirty &= ~want;
                     }
                 }
-                if (render && render_dirty) {
-                    [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
-                                       afterStages:ALL_RENDER
-                                      beforeStages:ALL_RENDER];
+                if (render && (BARRIER_OWED(render_dirty) || (bmode & BARRIER_EVERY))) {
+                    BARRIER_ALL_RENDER;
                     st_br++;
                     render_dirty = 0;
                 }
@@ -5628,16 +6323,71 @@ static NTSTATUS submit(void *p)
             }
             case K_COPY:
                 if (len != 6) { ok = 0; break; }
+                // `MIX_METAL_INLINE_COPY=1`: a small copy that stays inside
+                // the buffer it reads runs in the open compute encoder.
+                if (inline_copy_on() && compute && o[4] > 0 && o[4] <= INLINE_COPY_MAX
+                    && ((o[1] | o[3] | o[4]) & 3) == 0
+                    && (o[0] != o[2] || o[1] + o[4] <= o[3] || o[3] + o[4] <= o[1])) {
+                    __unsafe_unretained id<MTLComputePipelineState> cp = clear_uav_pipeline(CLEAR_UAV_INLINE_COPY);
+                    if (cp) {
+                        // The copy reads what ran before it in this encoder.
+                        if (BARRIER_OWED(compute_dirty & 1)) {
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            compute_dirty &= ~1;
+                        }
+                        uint32_t nw = (uint32_t)(o[4] >> 2);
+                        C_PIPE(cp);
+                        [compute setBuffer:OBJ(o[0]) offset:o[1] atIndex:0];
+                        [compute setBuffer:OBJ(o[2]) offset:o[3] atIndex:1];
+                        [compute setBytes:&nw length:sizeof(nw) atIndex:2];
+                        C_DISPATCH(MTLSizeMake((nw + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1));
+                        // And what runs after it reads what the copy wrote: a
+                        // barrier the other way round as well (macbox-gdk
+                        // 4025563's fix -- without it the next dispatch saw the
+                        // buffer as it was before the copy).
+                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        RESET_COMPUTE_CACHE();
+                        compute_dirty &= ~1;
+                        st_icopy++;
+                        break;
+                    }
+                }
                 BLIT
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] toBuffer:OBJ(o[2]) destinationOffset:o[3] size:o[4]];
                 break;
             case K_FILL:
                 if (len != 5) { ok = 0; break; }
+                // `MIX_METAL_INLINE_COPY=1`: a small fill, same as the copy.
+                if (inline_copy_on() && compute && o[2] > 0 && o[2] <= INLINE_COPY_MAX
+                    && ((o[1] | o[2]) & 3) == 0) {
+                    __unsafe_unretained id<MTLComputePipelineState> fp = clear_uav_pipeline(CLEAR_UAV_INLINE_FILL);
+                    if (fp) {
+                        if (BARRIER_OWED(compute_dirty & 1)) {
+                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                            compute_dirty &= ~1;
+                        }
+                        uint32_t b = (uint32_t)(o[3] & 0xffu);
+                        uint32_t args[2] = { (uint32_t)(o[2] >> 2), b | (b << 8) | (b << 16) | (b << 24) };
+                        C_PIPE(fp);
+                        [compute setBuffer:OBJ(o[0]) offset:o[1] atIndex:0];
+                        [compute setBytes:args length:sizeof(args) atIndex:1];
+                        C_DISPATCH(MTLSizeMake((args[0] + 255) / 256, 1, 1), MTLSizeMake(256, 1, 1));
+                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                        RESET_COMPUTE_CACHE();
+                        compute_dirty &= ~1;
+                        st_ifill++;
+                        break;
+                    }
+                }
                 BLIT
                 [blit fillBuffer:OBJ(o[0]) range:NSMakeRange(o[1], o[2]) value:(uint8_t)o[3]];
                 break;
             case K_PASS: {
                 if (len != 53) { ok = 0; break; }
+                // `MIX_BARRIER_EVERY_DISPATCH`: a pass boundary is an order
+                // between every pass before it and this one, nestled in the
+                // fence the encoder ends with.
+                if ((bmode & BARRIER_EVERY) && render) { BARRIER_ALL_RENDER; }
                 END_BLIT
                 END_RENDER
                 // Clamp this pass's indirect draws — and any following consecutive render
@@ -5654,7 +6404,18 @@ static NTSTATUS submit(void *p)
                             if (!clamped_at[k] && w[i + 5] && w[i + 2]) n_jobs++;
                             k++;
                         } else if (sk == K_BARRIER) {
-                            if (((h >> 32) & 3u) != 2u) break;
+                            // Bit 32 of the header is the port's texture-only
+                            // barrier (`K_BARRIER_NO_IND`, stream.rs
+                            // `BARRIER_NO_INDIRECT_BIT`): a barrier that names
+                            // no buffer cannot be what made an indirect
+                            // command's argument buffer visible, so the batch
+                            // may cross it (macbox-gdk 8dd23d1, c9 6110489).
+                            // Any other barrier stops the batch here. The scope
+                            // itself, when the list records one, is an operand
+                            // word; bit 32 is the only header bit a barrier
+                            // carries (33-35 belong to `crate::encfence`, and a
+                            // barrier never opens an encoder).
+                            if ((h & K_BARRIER_NO_IND) == 0) break;
                         } else if (sk == K_DISPATCH || sk == K_COPY || sk == K_FILL || sk == K_UPLOAD
                                    || sk == K_DOWNLOAD || sk == K_COPY_TEXTURE || sk == K_SYNC_DEPTH
                                    || sk == K_AMBIENT || sk == K_CLEAR_UAV) {
@@ -5695,7 +6456,9 @@ static NTSTATUS submit(void *p)
                                 }
                                 k++;
                             } else if (sk == K_BARRIER) {
-                                if (((h >> 32) & 3u) != 2u) break;
+                                // See the first walk above: only a texture-only
+                                // barrier may be crossed.
+                                if ((h & K_BARRIER_NO_IND) == 0) break;
                             } else if (sk == K_DISPATCH || sk == K_COPY || sk == K_FILL || sk == K_UPLOAD
                                        || sk == K_DOWNLOAD || sk == K_COPY_TEXTURE || sk == K_SYNC_DEPTH
                                        || sk == K_AMBIENT || sk == K_CLEAR_UAV) {
@@ -5704,10 +6467,8 @@ static NTSTATUS submit(void *p)
                             i += l;
                         }
                         COMPUTE
-                        if (compute_dirty & 1) {
-                            [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
-                            compute_dirty &= ~1;
-                        }
+                        CLAMP_PRE_BARRIER;
+                        if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
                         dispatch_clamp_batch(compute, scratch, jobs_off, ji);
                         st_irb++;
                         RESET_COMPUTE_CACHE();
@@ -5886,12 +6647,13 @@ static NTSTATUS submit(void *p)
                 if (labels_enabled()) render.label = [NSString stringWithFormat:@"r%llu", first_pipeline(stream, at + len, stream_words, 1)];
                 st_renc++;
                 RESET_RENDER_CACHE();
-                if (has_prior_enc) [render waitForFence:local_fence beforeStages:ALL_RENDER];
+                ENC_OPEN_STAGES(render, beforeStages:ALL_RENDER);
                 pass_w = o[48];
                 pass_h = o[49];
                 break;
             }
             case K_END_PASS:
+                if ((bmode & BARRIER_EVERY) && render) { BARRIER_ALL_RENDER; }
                 END_RENDER
                 break;
             case K_RENDER_PIPELINE:
@@ -6073,6 +6835,13 @@ static NTSTATUS submit(void *p)
                 MTLBlitOption write = dst.pixelFormat == MTLPixelFormatDepth32Float_Stencil8
                     ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
                 // Fence both uses of the untracked scratch, including consecutive copies.
+                // The second encoder reads what the first wrote into it, so
+                // neither may start without the wait whatever the port's bit
+                // says (`crate::encfence`: the copy is marked as reaching
+                // what its operands do not name, and this is the same rule on
+                // the one encoder the walk cannot see).
+                const int fence_skip_kept = fence_skip;
+                fence_skip = 0;
                 END_BLIT
                 BLIT
                 [blit copyFromTexture:src sourceSlice:o[1] sourceLevel:o[2]
@@ -6085,6 +6854,7 @@ static NTSTATUS submit(void *p)
                     sourceBytesPerImage:image sourceSize:size toTexture:dst destinationSlice:o[10]
                     destinationLevel:o[11] destinationOrigin:MTLOriginMake(o[12], o[13], o[14]) options:write];
                 END_BLIT
+                fence_skip = fence_skip_kept;
                 break;
             }
             case K_COPY_TEXTURE:
@@ -6159,9 +6929,11 @@ static NTSTATUS submit(void *p)
                     __unsafe_unretained id<MTLComputePipelineState> sp = sync_depth_pipeline(pidx);
                     if (!sp) break;
                     COMPUTE
-                    if (compute_dirty & 2) {
-                        [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
-                        compute_dirty &= ~2;
+                    if (BARRIER_OWED(compute_dirty)) {
+                        // Compute may have written buffers as well as textures, so
+                        // a texture-only barrier cannot clear the dirty flag.
+                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                        compute_dirty = 0;
                     }
                     u64 sp_tag = (u64)(uintptr_t)sp | (1ull << 63);
                     if (cur_cpipe != sp_tag) {
@@ -6252,10 +7024,7 @@ static NTSTATUS submit(void *p)
                             next_at += 6;
                         }
                         COMPUTE
-                        if (compute_dirty & 2) {
-                            [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
-                            compute_dirty &= ~2;
-                        }
+                        if (BARRIER_OWED(compute_dirty)) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         [compute setComputePipelineState:sp];
                         RESET_COMPUTE_CACHE();
                         for (int j = 0; j < nb; j++) {
@@ -6354,7 +7123,7 @@ static NTSTATUS submit(void *p)
                     {8, 4, 1}, {256, 1, 1}, {8, 4, 1}, {8, 4, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}
                 };
                 COMPUTE
-                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                if (BARRIER_OWED(compute_dirty)) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 [compute setComputePipelineState:ap];
                 RESET_COMPUTE_CACHE();
                 [compute setBuffer:ambient_cells offset:0 atIndex:0];
@@ -6389,7 +7158,7 @@ static NTSTATUS submit(void *p)
                 if (mode == 0) {
                     if (!ca.w) break;
                     COMPUTE
-                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    if (BARRIER_OWED(compute_dirty)) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                     [compute setComputePipelineState:cp];
                     RESET_COMPUTE_CACHE();
                     [compute setBuffer:OBJ(o[1]) offset:o[2] atIndex:0];
@@ -6404,7 +7173,7 @@ static NTSTATUS submit(void *p)
                     if (!ca.w || !ca.h) break;
                     u64 z = (mode >= 4) ? (ca.slices ? ca.slices : 1) : 1;
                     COMPUTE
-                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    if (BARRIER_OWED(compute_dirty)) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                     [compute setComputePipelineState:cp];
                     RESET_COMPUTE_CACHE();
                     [compute setTexture:OBJ(o[1]) atIndex:0];
@@ -6446,6 +7215,11 @@ static NTSTATUS submit(void *p)
         free(clamped_at);
         free(rect_offs);
 #undef RESET_COMPUTE_CACHE
+#undef C_PIPE
+#undef C_BOFF2
+#undef C_DISPATCH
+#undef C_IDISPATCH
+#undef CLAMP_PRE_BARRIER
 #undef RESET_RENDER_CACHE
 #undef END_COMPUTE
 #undef END_BLIT
@@ -6478,6 +7252,33 @@ static NTSTATUS submit(void *p)
         }
         os_unfair_lock_unlock(&residency_lock);
         u64 ts4 = st_on ? now_ns() : 0;
+        if (st_on) {
+            gstats.cbs++;
+            gstats.words += a->words;
+            gstats.tlab_bytes += tlab_used;
+            gstats.compute_enc += st_cenc;
+            gstats.render_enc += st_renc;
+            gstats.blit_enc += st_benc;
+            gstats.dispatches += st_disp;
+            gstats.draws += st_draw;
+            gstats.mesh_draws += st_mesh;
+            gstats.ind_c_batches += st_icb;
+            gstats.ind_c_calls += st_icc;
+            gstats.ind_c_direct += st_icu1;
+            gstats.ind_r_batches += st_irb;
+            gstats.ind_r_calls += st_irc;
+            gstats.barriers_c += st_bc;
+            gstats.barriers_r += st_br;
+            gstats.ambient += st_amb;
+            gstats.sync_depth += st_sdepth;
+            gstats.clear_uav += st_cuav;
+            gstats.inline_copy += st_icopy;
+            gstats.inline_fill += st_ifill;
+            gstats.res_commits += st_rcom;
+            gstats.fence_kept += st_fence_kept;
+            gstats.fence_skipped += st_fence_skipped;
+            gstats.fence_first += st_fence_first;
+        }
         [commands encodeSignalEvent:chain_event value:serial];
         [commands encodeSignalEvent:event value:serial];
         // When this command buffer is handed to the GPU, in the same clock
@@ -6593,6 +7394,7 @@ static NTSTATUS wait_serial(void *p)
 static NSMutableArray<id<MTLHeap>> *tex_heaps;
 static NSMutableArray<id<MTLHeap>> *low_mip_heaps;
 static NSMutableArray<id<MTLHeap>> *rt_heaps;
+static NSMutableArray<id<MTLHeap>> *rt_heaps_small;
 static NSMutableArray<id<MTLHeap>> *alias_rt_heaps;
 static NSMutableArray<id<MTLHeap>> *buf_heaps;
 static os_unfair_lock tex_heap_lock = OS_UNFAIR_LOCK_INIT;
@@ -6608,8 +7410,34 @@ static NSUInteger tex_heap_bytes(void)
     return small_mac() ? (16ull << 20) : (64ull << 20);
 }
 
+// Small render targets have their own pool and their own heap size: a 2 MiB
+// heap fits four 512 KiB targets and leaves no 30 MiB of slack behind them.
+static const NSUInteger RT_SMALL_HEAP_BYTES = 2ull << 20;
+static const NSUInteger RT_SMALL_MAX_ALLOC = 512ull << 10;
+
+// `MIX_METAL_SMALL_RT_HEAPS=1`: render targets of at most 512 KiB are
+// allocated from `rt_heaps_small` (2 MiB heaps) instead of sharing `rt_heaps`
+// with the frame-sized ones, and `rt_heaps` uses 8 MiB heaps on a Mac under
+// 32 GB instead of 32 MiB. A target that a pass frees and the next one takes
+// again could not use the slack of a heap that a full-size target was holding,
+// so the small ones piled up in fresh 32 MiB heaps while those sat half empty
+// -- the fragmented growth this pool stops (macbox-gdk a22accf). Off by
+// default.
+static int small_rt_heaps_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("MIX_METAL_SMALL_RT_HEAPS");
+        on = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+        if (on) fprintf(stderr, "mix_metal: small render-target heaps on (<= %llu KiB in %llu MiB heaps)\n",
+                        (unsigned long long)(RT_SMALL_MAX_ALLOC >> 10), (unsigned long long)(RT_SMALL_HEAP_BYTES >> 20));
+    }
+    return on;
+}
+
 static NSUInteger rt_heap_bytes(void)
 {
+    if (small_mac() && small_rt_heaps_on()) return 8ull << 20;
     return small_mac() ? (32ull << 20) : (64ull << 20);
 }
 
@@ -6645,6 +7473,7 @@ static void prune_empty_tex_heaps(void)
     prune_heap_pool_locked(tex_heaps, 0);
     prune_heap_pool_locked(low_mip_heaps, 0);
     prune_heap_pool_locked(rt_heaps, 0);
+    prune_heap_pool_locked(rt_heaps_small, 0);
     prune_heap_pool_locked(alias_rt_heaps, 0);
     os_unfair_lock_unlock(&tex_heap_lock);
     os_unfair_lock_lock(&buf_heap_lock);
@@ -6673,13 +7502,17 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d, u64 flags)
     int is_alias = (flags & TEX_FLAG_ALIAS_POOL) != 0;
     int is_rt = !is_alias && (((flags & TEX_FLAG_RT_POOL) != 0) || ((d.usage & MTLTextureUsageRenderTarget) != 0));
     int is_low_mip = !is_alias && !is_rt && (flags & TEX_FLAG_LOW_MIP_POOL) != 0;
+    int is_rt_small = is_rt && small_rt_heaps_on() && sa.size <= RT_SMALL_MAX_ALLOC;
     os_unfair_lock_lock(&tex_heap_lock);
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
     if (!alias_rt_heaps) alias_rt_heaps = [NSMutableArray new];
+    if (is_rt_small && !rt_heaps_small) rt_heaps_small = [NSMutableArray new];
     if (is_low_mip && !low_mip_heaps) low_mip_heaps = [NSMutableArray new];
-    NSMutableArray<id<MTLHeap>> *pool = is_alias ? alias_rt_heaps : (is_rt ? rt_heaps : (is_low_mip ? low_mip_heaps : tex_heaps));
-    NSUInteger heap_bytes = is_alias ? alias_rt_heap_bytes() : (is_rt ? rt_heap_bytes() : tex_heap_bytes());
+    NSMutableArray<id<MTLHeap>> *pool = is_alias ? alias_rt_heaps
+        : (is_rt_small ? rt_heaps_small : (is_rt ? rt_heaps : (is_low_mip ? low_mip_heaps : tex_heaps)));
+    NSUInteger heap_bytes = is_alias ? alias_rt_heap_bytes()
+        : (is_rt_small ? RT_SMALL_HEAP_BYTES : (is_rt ? rt_heap_bytes() : tex_heap_bytes()));
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
     // First-fit from oldest heap so long-lived textures pack into early heaps
@@ -6994,6 +7827,10 @@ static NTSTATUS resident_call(void *p)
         copy_heap_bytes += low_mip_bytes;
         copy_heap_used += low_mip_used;
         heap_pool_bytes(rt_heaps, &rt_heap_bytes_out, &rt_heap_used_out);
+        u64 rt_small_bytes = 0, rt_small_used = 0;
+        heap_pool_bytes(rt_heaps_small, &rt_small_bytes, &rt_small_used);
+        rt_heap_bytes_out += rt_small_bytes;
+        rt_heap_used_out += rt_small_used;
         heap_pool_bytes(alias_rt_heaps, &alias_rt_bytes, &alias_rt_used);
         os_unfair_lock_unlock(&tex_heap_lock);
         os_unfair_lock_lock(&buf_heap_lock);

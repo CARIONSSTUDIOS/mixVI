@@ -33,6 +33,7 @@ pub mod map_evict;
 pub mod masked;
 pub mod pool_watch;
 pub mod probe_guard;
+pub mod prompts_probe;
 pub mod srl_slice;
 pub mod time_step;
 pub mod wide;
@@ -66,14 +67,18 @@ mod insertq;
 #[cfg(windows)]
 pub use insertq::translate_insertq;
 #[cfg(windows)]
+mod waits;
+#[cfg(windows)]
+pub use waits::translate_waits;
+#[cfg(windows)]
 mod windows;
 
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
 #[cfg(windows)]
 pub use crash::{
-    locate, log_crash, log_crashes_to, nop_clwb_loops, note_title_output, report_crashes,
-    report_unhandled,
+    locate, log_crash, log_crashes_to, nop_clwb_loops, note_title_output, page_readable,
+    read_guarded, report_crashes, report_unhandled,
 };
 #[cfg(windows)]
 pub use exccount::start as count_exceptions;

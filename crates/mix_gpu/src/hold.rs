@@ -111,6 +111,11 @@ pub(crate) struct Pumped {
     pub(crate) met_by_piece: u32,
     pub(crate) fences_by_piece: u32,
     pub(crate) splits: u32,
+    /// Heads the piece left for a later pump, by why: a wait its writes
+    /// reach but do not meet (the piece runs first, then the CPU looks
+    /// again), and a fence Wait no Signal behind the piece meets.
+    pub(crate) blocked_memory: u32,
+    pub(crate) blocked_fence: u32,
 }
 
 /// Every queue's held work.

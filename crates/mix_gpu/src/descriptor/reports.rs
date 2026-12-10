@@ -375,6 +375,149 @@ pub(crate) fn take(start: u64) -> Vec<(u32, u32)> {
     runs
 }
 
+/// Slot `handle` of the marked heap was taken by a draw's own bind: its told
+/// mark is cleared, that the sync before the submission does not look at it
+/// again (`MIX_HEAP_UNTOLD`, on by default; `crate::mac_switches`).
+///
+/// Why it may be cleared. The caller reads the slot's record after this and
+/// leaves the slot made from it — `MetalHeap::needs_mirror` finds it made, or
+/// `sync_indices` makes it from the record it reads under the slot's stripe
+/// lock — so the sync's look would find what the draw found and make nothing.
+/// A store of the title's writes its record before its mark: one that lands
+/// after this sets the mark again, and the next sync finds it. Nothing outside
+/// the marked heap is touched.
+pub(crate) fn untold(handle: u64) {
+    if !crate::mac_switches::heap_untold() {
+        return;
+    }
+    let len = MARKS.len.load(Relaxed);
+    if len == 0 {
+        return;
+    }
+    let start = MARKS.start.load(Relaxed);
+    let at = handle.wrapping_sub(start);
+    if handle < start || at >= len {
+        return;
+    }
+    let slot = (at >> 5) as usize;
+    // SAFETY: the map is leaked and as long as the length checked above.
+    let mark = unsafe { &*MARKS.slots.load(Relaxed).add(slot) };
+    // Most slots a draw names are not told of: a load, and no write to the
+    // map the title's stores write.
+    if mark.load(Relaxed) == 0 {
+        return;
+    }
+    if mark.swap(0, AcqRel) != 0 {
+        COUNTS[UNTOLD].fetch_add(1, Relaxed);
+    }
+}
+
+/// The told slots of the heap at `start` whose record is not the one their
+/// host slot was made from, each mark taken, appended to `changed` as
+/// `(index, handle)` in ascending order; nothing if it is not the marked
+/// heap.
+///
+/// What [`take`] and a look at every told record were, in one pass: a dirty
+/// chunk's window is read eight slots at a time, and only a slot whose byte
+/// is set has its record read, [`super::slots::stale`] asked of it and the
+/// key `made` gives (the record the host slot was made from) — the same
+/// rule, so the same slots come out changed. `region` is the caller's guard
+/// for the title's memory (`(end, readable)` for an address): a record it
+/// refuses is left, its mark taken with the others, as a written page with
+/// nothing mapped was left. It is asked once a region, as the caller's own
+/// walks ask it.
+///
+/// A store writes its record first and its mark after: a mark taken here is
+/// of a record that is there to read, and a record whose mark comes after
+/// this taking is found by the next.
+pub(crate) fn take_changed(
+    start: u64,
+    step: u64,
+    made: impl Fn(u32) -> u64,
+    mut region: impl FnMut(u64) -> (u64, bool),
+    changed: &mut Vec<(u32, u64)>,
+) {
+    let adopted = ADOPTED.read().unwrap_or_else(|e| e.into_inner());
+    let Some(a) = adopted.as_ref().filter(|a| a.start == start) else {
+        return;
+    };
+    let before = changed.len();
+    let (mut reg_end, mut reg_ok) = (0u64, false);
+    let mut by = [0u64; 2];
+    let (mut reads, mut asked) = (0u64, 0u64);
+    for (c, chunk) in a.chunks.iter().enumerate() {
+        // Cleared before its slots are read: a mark set meanwhile sets it again.
+        if chunk.load(Relaxed) == 0 || chunk.swap(0, AcqRel) == 0 {
+            continue;
+        }
+        let first = c * CHUNK;
+        let end = (first + CHUNK).min(a.count);
+        let mut at = first;
+        while at < end {
+            let n = (end - at).min(8);
+            let word = slot_bytes(a.slots, at, n);
+            if word != 0 {
+                for k in 0..n {
+                    if word >> (8 * k) & 0xff == 0 {
+                        continue;
+                    }
+                    let mark = a.slots[at + k].swap(0, AcqRel);
+                    if mark == 0 {
+                        continue;
+                    }
+                    by[usize::from(mark != STORE)] += 1;
+                    let index = (at + k) as u32;
+                    let handle = start + u64::from(index) * step;
+                    if handle >= reg_end {
+                        let (end, ok) = region(handle);
+                        (reg_end, reg_ok) = (end, ok);
+                        asked += 1;
+                    }
+                    if !reg_ok {
+                        continue;
+                    }
+                    // SAFETY: the region guard says the record at `handle` may
+                    // be read, and a slot's record is 32 bytes of the title's.
+                    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                    reads += 1;
+                    if super::slots::stale(tag == VIEW_TAG, i, generation, Some(made(index))) {
+                        changed.push((index, handle));
+                    }
+                }
+            }
+            at += n;
+        }
+    }
+    COUNTS[TOLD_BY_STORE].fetch_add(by[0], Relaxed);
+    COUNTS[TOLD_BY_COPY].fetch_add(by[1], Relaxed);
+    COUNTS[TAKINGS].fetch_add(1, Relaxed);
+    COUNTS[TOLD_CHANGED].fetch_add((changed.len() - before) as u64, Relaxed);
+    COUNTS[READ].fetch_add(reads, Relaxed);
+    COUNTS[REGIONS].fetch_add(asked, Relaxed);
+}
+
+/// Eight of the map's slots from `at` as the word they are (fewer at the
+/// heap's end, low byte first). The title's stores write these bytes one at
+/// a time; a word is how a chunk's window is passed over without a load and
+/// a branch for each slot. A byte set while the word is read is the one its
+/// own swap takes, or the next pass's.
+#[inline]
+fn slot_bytes(slots: &[AtomicU8], at: usize, n: usize) -> u64 {
+    // SAFETY: `n <= 8` slots from `at` lie inside the map (the caller clamps
+    // them to its length), and the map is bytes.
+    unsafe {
+        let from = slots.as_ptr().add(at).cast::<u8>();
+        if n == 8 {
+            return from.cast::<u64>().read_unaligned();
+        }
+        let mut word = 0u64;
+        for k in 0..n {
+            word |= u64::from(*from.add(k)) << (8 * k);
+        }
+        word
+    }
+}
+
 /// Slots `first..first + count` of the heap at `start` are told again: a
 /// round ahead of a submission took them and ended before it looked.
 pub(crate) fn put_back(start: u64, first: u32, count: u32) {
@@ -612,7 +755,29 @@ const FOUND_OTHER_TOLD: usize = 10;
 const TOLD_SAME: usize = 11;
 const TOLD_ELSEWHERE: usize = 12;
 const COPIES: usize = 13;
-static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+/// Of the told slots, those whose record was read ([`take_changed`]: the
+/// taking and the look at those records, now one pass), and the questions
+/// asked of the guard that says a record may be read (a `VirtualQuery` on
+/// the path without `MIX_METAL_SYNC_FAST`).
+const READ: usize = 14;
+const REGIONS: usize = 15;
+/// Of the slots a heap sync made, the makes it made for them (a batch makes
+/// each distinct record once, `crate::descriptor::makes`) and the slots that
+/// were given one.
+const MAKES: usize = 16;
+const MADE_SLOTS: usize = 17;
+/// Told marks a draw cleared because it took the slot's record itself
+/// ([`untold`]).
+const UNTOLD: usize = 18;
+static COUNTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+
+/// A heap sync's batch made `makes` makes for `slots` slots: the count of
+/// what a batch with duplicates in it saves (each distinct record once,
+/// `crate::descriptor::makes`).
+pub(crate) fn made_once(makes: u64, slots: u64) {
+    COUNTS[MAKES].fetch_add(makes, Relaxed);
+    COUNTS[MADE_SLOTS].fetch_add(slots, Relaxed);
+}
 
 /// Since the start: view records nothing told of, by the place that last
 /// faulted on their block; the title's imports bound to our copies.
@@ -628,7 +793,7 @@ pub(crate) fn log(frames: f64) {
     if mode == Mode::Off {
         return;
     }
-    let c: [f64; 14] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
+    let c: [f64; 19] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed) as f64 / frames);
     let [patched, sites] = [2, 3].map(|i| IMAGE[i].load(Relaxed));
     let told = ADOPTED.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|a| a.told);
     let writers = {
@@ -661,14 +826,33 @@ pub(crate) fn log(frames: f64) {
         None => tracing::info!("heap reports (MIX_HEAP_REPORTS): no placed view heap is marked yet; {since}"),
         Some(Told::Use) => tracing::info!(
             "heap reports (MIX_HEAP_REPORTS=1, the reports decide): {:.0} slots/frame told ({:.0} by patched \
-             stores, {:.0} by copies) in {:.1} takings/frame, {:.0} of them changed and made, {:.0} put back by \
-             rounds cut short; the fallback, every {} frames: {found}; {since}",
+             stores, {:.0} by copies) in {:.1} takings/frame, {:.0} of them changed and made (their record read and \
+             compared once: {:.0} records read a frame, {:.0} regions asked of the guard) in {:.0} makes for {:.0} \
+             slots a frame ({}: {:.0} of those slots were given a make their batch had already made), {:.0} put back \
+             by rounds cut short; {:.0} told marks/frame cleared by the draws that took their slot's record \
+             ({}); the fallback, every {} frames: {found}; {since}",
             c[TOLD_BY_STORE] + c[TOLD_BY_COPY],
             c[TOLD_BY_STORE],
             c[TOLD_BY_COPY],
             c[TAKINGS],
             c[TOLD_CHANGED],
+            c[READ],
+            c[REGIONS],
+            c[MAKES],
+            c[MADE_SLOTS],
+            if crate::mac_switches::heap_makes_once() {
+                "each distinct record of a batch made once"
+            } else {
+                "MIX_HEAP_MAKES_ONCE=0, every slot its own as before"
+            },
+            (c[MADE_SLOTS] - c[MAKES]).max(0.0),
             c[PUT_BACK],
+            c[UNTOLD],
+            if crate::mac_switches::heap_untold() {
+                "MIX_HEAP_UNTOLD"
+            } else {
+                "MIX_HEAP_UNTOLD=0, the syncs look at them as before"
+            },
             every(),
         ),
         Some(_) => tracing::info!(
@@ -768,6 +952,151 @@ pub(crate) mod tests {
     }
 
     use super::let_go as let_go_now;
+
+    /// The one pass finds the slots the taking and the look after it found, on
+    /// a heap of slots that changed, slots told of again with the record they
+    /// already had, and slots nothing told of; it reads the told slots'
+    /// records and no others, and leaves no mark behind.
+    #[test]
+    fn the_one_pass_finds_what_the_taking_and_the_look_found() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        const SLOTS: usize = 4096;
+        let view = |n: u32| [VIEW_TAG, n, 1 + n % 5, 0, 0, 0, 0, 0];
+        let key = |record: &[u32; 8]| u64::from(record[2]) << 32 | u64::from(record[1]);
+        // The title's records, and the record each host slot was made from.
+        let mut records = vec![[0u32; 8]; SLOTS];
+        let mut made = vec![0u64; SLOTS];
+        let start = records.as_ptr() as u64;
+        // Slot 3: a view the slot was not made from (changed).
+        records[3] = view(7);
+        // Slot 4: told of again with the record it already has (unchanged).
+        records[4] = view(9);
+        made[4] = key(&records[4]);
+        // Slot 5: told of, and it holds no record at all (unchanged).
+        // Slot 130: other data where a view was made (changed to no view).
+        records[130] = [0x1234, 0x5678, 0, 0, 0, 0, 0, 0];
+        made[130] = key(&view(11));
+        // Slot 2000: a view nothing told of (neither way looks at it).
+        records[2000] = view(13);
+        // Slot 4095: the heap's last slot, changed.
+        records[4095] = view(17);
+        // Five slots told of, and slots 3, 4 and 5 share one chunk of 128.
+        let told = [3u32, 4, 5, 130, 4095];
+        assert!(adopt_as(start, SLOTS as u32, Mode::Use, true));
+        let _guard = AdoptedGuard(start);
+        for count in &COUNTS {
+            count.store(0, Relaxed);
+        }
+        let by_hand = |slots: &[u32]| -> Vec<u32> {
+            slots
+                .iter()
+                .copied()
+                .filter(|&slot| {
+                    let [tag, i, generation, ..] = records[slot as usize];
+                    crate::descriptor::slots::stale(tag == VIEW_TAG, i, generation, Some(made[slot as usize]))
+                })
+                .collect()
+        };
+        // The two steps: the marks taken as runs, then a look at every slot of
+        // them (what the twin does from a run of told slots).
+        for &slot in &told {
+            mark_slot(slot as usize, STORE);
+        }
+        let runs = take(start);
+        let told_the_two_steps: Vec<u32> = runs.iter().flat_map(|&(first, n)| first..first + n).collect();
+        let two_steps = by_hand(&told_the_two_steps);
+        assert_eq!(two_steps, [3, 130, 4095], "the records their host slot was not made from");
+        // The one pass, from the same marks.
+        for &slot in &told {
+            mark_slot(slot as usize, STORE);
+        }
+        let mut changed = Vec::new();
+        take_changed(start, 32, |index| made[index as usize], |_| (u64::MAX, true), &mut changed);
+        let one_pass: Vec<u32> = changed.iter().map(|&(index, _)| index).collect();
+        assert_eq!(one_pass, two_steps, "the same slots come out changed");
+        assert_eq!(
+            changed,
+            [(3, start + 3 * 32), (130, start + 130 * 32), (4095, start + 4095 * 32)],
+            "with the address of each slot's record"
+        );
+        // Only the told slots' records were read, the five of them: the taking
+        // and the look make a chunk's whole window their business.
+        let c = |i: usize| COUNTS[i].load(Relaxed);
+        assert_eq!(c(READ), told.len() as u64, "records read");
+        assert_eq!(
+            (c(TOLD_BY_STORE), c(TOLD_BY_COPY), c(TAKINGS)),
+            (2 * told.len() as u64, 0, 2),
+            "both ways count every mark they take"
+        );
+        assert_eq!(c(TOLD_CHANGED), one_pass.len() as u64);
+        // Nothing is left to take.
+        let mut again = Vec::new();
+        take_changed(start, 32, |index| made[index as usize], |_| (u64::MAX, true), &mut again);
+        assert!(again.is_empty() && take(start).is_empty());
+        // A record the guard refuses is not read and not made, and its mark
+        // goes with the others, as a written page with nothing mapped did.
+        mark_slot(3, STORE);
+        for count in &COUNTS {
+            count.store(0, Relaxed);
+        }
+        take_changed(start, 32, |index| made[index as usize], |_| (0, false), &mut again);
+        assert!(again.is_empty() && c(READ) == 0 && c(REGIONS) == 1);
+        assert_eq!(take(start), [], "the mark was taken");
+    }
+
+    /// A draw that takes a slot's record clears its told mark: the sync finds
+    /// nothing at that slot, while a store that lands after the taking is
+    /// looked at as ever; handles outside the marked heap, and a heap that
+    /// went, are touched by nothing.
+    #[test]
+    fn a_slot_a_draw_took_is_not_looked_at_again() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        const SLOTS: usize = 64;
+        let records: Vec<[u32; 8]> = (0..SLOTS as u32).map(|n| [VIEW_TAG, n, 1, 0, 0, 0, 0, 0]).collect();
+        let start = records.as_ptr() as u64;
+        let made = |_index: u32| 0u64;
+        assert!(adopt_as(start, SLOTS as u32, Mode::Use, true));
+        let guard = AdoptedGuard(start);
+        for count in &COUNTS {
+            count.store(0, Relaxed);
+        }
+        let c = |i: usize| COUNTS[i].load(Relaxed);
+        let look = || {
+            let mut changed = Vec::new();
+            take_changed(start, 32, made, |_| (u64::MAX, true), &mut changed);
+            changed.len()
+        };
+        // A draw takes slot 7's record: the store's mark goes with it, and the
+        // sync before the submission reads no record at all.
+        store_marks(start + 7 * 32);
+        untold(start + 7 * 32);
+        assert_eq!(look(), 0, "the slot the draw made is not looked at again");
+        assert_eq!((c(READ), c(UNTOLD)), (0, 1), "no record read, one mark cleared");
+        // A store of the title's after the taking is looked at: the record it
+        // wrote is not the one the slot was made from.
+        untold(start + 7 * 32);
+        store_marks(start + 7 * 32);
+        assert_eq!(look(), 1, "a mark set after the taking stays");
+        assert_eq!(c(UNTOLD), 1, "and nothing more was cleared");
+        // Handles outside the marked heap are touched by nothing.
+        untold(start - 32);
+        untold(start + SLOTS as u64 * 32);
+        untold(0);
+        assert_eq!(c(UNTOLD), 1);
+        assert_eq!(take(start), [], "nothing was marked there either");
+        // A heap that went is marked no more.
+        drop(guard);
+        store_marks(start + 7 * 32);
+        untold(start + 7 * 32);
+        assert_eq!(c(UNTOLD), 1, "nothing is cleared for a heap that went");
+    }
+
+    #[test]
+    fn the_untold_switch_is_on_unless_asked() {
+        assert!(crate::mac_switches::heap_untold_rule(None));
+        assert!(crate::mac_switches::heap_untold_rule(Some("1")));
+        assert!(!crate::mac_switches::heap_untold_rule(Some("0")));
+    }
 
     #[test]
     fn the_fallback_asks_the_first_time_and_then_every_so_many_frames() {
@@ -898,8 +1227,17 @@ pub(crate) mod tests {
             // The sync both ways, from the same state of the title's heap.
             let by_look = scan.stale(0..SLOTS);
             let told_model = Model { records: std::mem::take(&mut scan.records), made: std::mem::take(&mut told_made) };
-            let told: Vec<usize> =
-                take(start).into_iter().flat_map(|(first, n)| first as usize..(first + n) as usize).collect();
+            // The two ways the sync looks: the taking and the look after it
+            // (a look at every told slot), and the one pass that reads and
+            // compares the told slots' records itself. A round each, so both
+            // are held to the same model.
+            let told: Vec<usize> = if round % 2 == 0 {
+                take(start).into_iter().flat_map(|(first, n)| first as usize..(first + n) as usize).collect()
+            } else {
+                let mut changed = Vec::new();
+                take_changed(start, 32, |index| told_model.made[index as usize], |_| (u64::MAX, true), &mut changed);
+                changed.into_iter().map(|(index, _)| index as usize).collect()
+            };
             let by_report = told_model.stale(told.iter().copied());
             let views: Vec<usize> = by_look.iter().copied().filter(|&s| told_model.is_view(s)).collect();
             let view_reports: Vec<usize> = by_report.iter().copied().filter(|&s| told_model.is_view(s)).collect();

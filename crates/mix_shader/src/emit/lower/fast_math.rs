@@ -1,7 +1,7 @@
-//! Exact shortcuts in the float lowering ([`Mac::fast_math`],
-//! `emit::Options::fast_math`, `MIX_FAST_MATH=1`). After notmytempo's
-//! `FAST_MATH` (ryriiiigh, `fork/mix_shader-speed.patch`: `max_min` and
-//! `legacy_mul`), adapted to this line's float mode.
+//! What a known operand leaves out of the float lowering. After
+//! notmytempo's `FAST_MATH` (ryriiiigh,
+//! `fork/mix_shader-speed.patch`: `max_min` and `legacy_mul`), adapted
+//! to this line's float mode.
 //!
 //! The console runs with IEEE mode off and reads 32-bit denormals as zeros.
 //! The host does neither, so [`Lower::max_min`] flushes both operands and
@@ -27,7 +27,14 @@
 //! * a legacy multiply of a positive normal constant and a value converted
 //!   from an integer ([`Known::from_int`]: +0, or finite and at least 1 in
 //!   size, never -0): the plain product is +0 exactly where the integer is
-//!   0, and the legacy test says the same.
+//!   0, and the legacy test says the same;
+//! * a legacy multiply with a constant whose exponent bits are not all 0 —
+//!   a normal, an infinity or a NaN: that operand is no zero and no
+//!   denormal, so the rule cannot fire on it, and its own exponent test and
+//!   the `or` that would have combined the two are left out
+//!   ([`Lower::known_no_zero`]). With two such constants no test is left and
+//!   the product is the answer: `0 × inf` is +0 and `0 × NaN` is +0 in D3D9,
+//!   and a zero constant of either sign took the +0 branch above.
 //!
 //! Constants are known as the lowering makes float operands of literals and
 //! inline constants: an integer constant cast to a float
@@ -39,13 +46,18 @@
 //! denormal constant as no zero; here a constant's exponent bits decide, as
 //! the lowering's own tests do.
 //!
+//! Each rule is exact — the same bits as the console's instruction on every
+//! input, in either denormal mode and whichever of two equal operands the
+//! host's minimum or maximum returns (`emit/fast_math_tests.rs` checks each
+//! of them against the hardware's over every constant it fires on) — so
+//! there is no switch, as there is none for the facts below.
+//!
 //! # Values known flushed
 //!
-//! Mac ([`Mac::fast_flush`], `emit::Options::fast_flush`,
-//! `MIX_FAST_FLUSH=1`; this line's, in the same spirit). The flush
-//! ([`Lower::ftz`]: five instructions on the bits) is the identity on a
-//! value that is no denormal, and some values the lowering makes cannot
-//! be one ([`Known::flushed`]):
+//! The flush ([`Lower::ftz`]: four instructions on the bits) is the
+//! identity on a value that is no denormal, and some values the lowering
+//! makes cannot be one ([`Known::flushed`], [`Known::from_int`],
+//! [`Known::consts`]):
 //!
 //! * what the flush itself gives;
 //! * a minimum or maximum ([`Lower::max_min`], with or without the
@@ -55,19 +67,21 @@
 //!   constant beats it and a denormal gives the constant;
 //! * a result after the output modifier, which flushes ([`Lower::write_f`]),
 //!   and a clamp to [0, 1] of a flushed value (it gives the value, 0 or 1);
-//! * a value converted from an integer ([`Known::from_int`]);
-//! * a constant: its flush is worked out here, as a constant.
+//! * a value converted from an integer: +0, or finite and at least 1 in
+//!   size;
+//! * a constant: its flush is the constant itself, or the zero of its sign
+//!   where its exponent bits are all 0.
 //!
 //! So `v_max3_f32` flushes its first result no more, nor does a minimum of
 //! a maximum (`min(max(x, 0), 1)` written as two instructions) or a
-//! median of a clamp.
+//! median of a clamp, and a constant is never flushed.
 
 use super::*;
 
 /// 32-bit float exponent bits.
 const EXP: u32 = 0x7F80_0000;
 
-/// What the lowering knows of float values it made ([`Mac::fast_math`]).
+/// What the lowering knows of float values it made.
 #[derive(Default)]
 pub(super) struct Known {
     /// Float casts of integer constants, by their bits.
@@ -75,15 +89,25 @@ pub(super) struct Known {
     /// Values converted from integers (`v_cvt_f32_*`): +0, or finite and at
     /// least 1 in size.
     pub from_int: Set<V>,
-    /// Values that are no denormal ([`Mac::fast_flush`]; the module notes).
+    /// Values that are no denormal (the module notes, "Values known
+    /// flushed").
     pub flushed: Set<V>,
+    /// Values known to hold no zero and no denormal: their exponent bits are
+    /// not all zeros (the module notes, the same section). The legacy
+    /// multiply's rule cannot fire on one, and neither can a minimum's or a
+    /// maximum's `-0`/`+0` fix-up.
+    pub no_zero: Set<V>,
 }
 
 impl Lower<'_> {
     /// Notes that `f`, a float cast of `x`, is a constant where `x` is one.
     pub(super) fn note_float_const(&mut self, x: V, f: V) {
         if let Some(k) = self.s.m.int_value(x) {
-            self.known.consts.insert(f, k as u32);
+            let k = k as u32;
+            self.known.consts.insert(f, k);
+            if k & EXP != 0 {
+                self.known.no_zero.insert(f);
+            }
         }
     }
 
@@ -93,20 +117,18 @@ impl Lower<'_> {
     }
 
     /// Notes that `f` is no denormal (the module notes, "Values known
-    /// flushed"), with [`Mac::fast_flush`].
+    /// flushed").
     pub(super) fn note_flushed(&mut self, f: V) {
-        if self.x.mac.fast_flush {
-            self.known.flushed.insert(f);
-        }
+        self.known.flushed.insert(f);
     }
 
     /// [`Lower::ftz`] of a value known: itself, or a constant's flush as a
-    /// constant; `None` otherwise, or without [`Mac::fast_flush`].
+    /// constant; `None` otherwise.
     pub(super) fn ftz_known(&mut self, f: V) -> Option<V> {
-        if !self.x.mac.fast_flush {
-            return None;
+        if self.known.flushed.contains(&f) || self.known.no_zero.contains(&f) {
+            return Some(f);
         }
-        if self.known.flushed.contains(&f) || self.known.from_int.contains(&f) {
+        if self.known.from_int.contains(&f) {
             return Some(f);
         }
         let k = *self.known.consts.get(&f)?;
@@ -121,7 +143,7 @@ impl Lower<'_> {
     }
 
     /// The output modifier `clamp` (DXIL `saturate`) of `f`: no denormal
-    /// where `f` is none ([`Mac::fast_flush`]).
+    /// where `f` is none.
     pub(super) fn saturate_known(&mut self, f: V) -> V {
         let r = self.unary(7, f);
         if self.known.flushed.contains(&f) || self.known.from_int.contains(&f) {
@@ -130,24 +152,26 @@ impl Lower<'_> {
         r
     }
 
-    /// The bits of a float constant operand, with [`Mac::fast_math`].
+    /// The bits of a float constant operand.
     fn known_bits(&self, v: V) -> Option<u32> {
-        self.x
-            .mac
-            .fast_math
-            .then(|| self.known.consts.get(&v).copied())
-            .flatten()
+        self.known.consts.get(&v).copied()
     }
 
-    /// Whether sources 0 and 1 of `inst` are one value: the same operand,
-    /// the same modifiers, no DPP or SDWA, with [`Mac::fast_math`].
+    /// Whether `v` holds no zero and no denormal: its exponent bits are not
+    /// all zeros (a normal, an infinity or a NaN), so the legacy multiply's
+    /// rule and a minimum's or maximum's fix-up cannot fire on it.
+    pub(super) fn known_no_zero(&self, v: V) -> bool {
+        self.known.no_zero.contains(&v)
+    }
+
+    /// Whether sources 0 and 1 of `inst` are one value: the same operand
+    /// with the same modifiers, no DPP or SDWA.
     pub(super) fn same_sources(&self, inst: &Inst) -> bool {
         let Fields::Valu(v) = &inst.fields else {
             return false;
         };
         let bit = |m: u8, k: u8| m >> k & 1;
-        self.x.mac.fast_math
-            && self.src0.is_none()
+        self.src0.is_none()
             && v.dpp.is_none()
             && v.sdwa.is_none()
             && v.src.len() >= 2
@@ -159,9 +183,6 @@ impl Lower<'_> {
     /// [`Lower::max_min`] where an operand makes part of it unnecessary (the
     /// module notes); `None`: as before.
     pub(super) fn max_min_known(&mut self, max: bool, a: V, b: V) -> Option<V> {
-        if !self.x.mac.fast_math {
-            return None;
-        }
         let op = if max { 35 } else { 36 };
         if a == b {
             let f = self.ftz(a);
@@ -188,8 +209,18 @@ impl Lower<'_> {
                 continue;
             };
             let other = if beats(k) { other } else { self.ftz(other) };
-            let (x, y) = if constant_second { (other, constant) } else { (constant, other) };
-            return Some(self.binary(op, x, y));
+            let (x, y) = if constant_second {
+                (other, constant)
+            } else {
+                (constant, other)
+            };
+            let r = self.binary(op, x, y);
+            // The answer is at least that constant in size, so it holds no
+            // zero and no denormal either.
+            if beats(k) {
+                self.known.no_zero.insert(r);
+            }
+            return Some(r);
         }
         None
     }
@@ -197,9 +228,6 @@ impl Lower<'_> {
     /// [`Lower::legacy_mul`] where an operand decides it (the module notes);
     /// `None`: as before.
     pub(super) fn legacy_mul_known(&mut self, a: V, b: V) -> Option<V> {
-        if !self.x.mac.fast_math {
-            return None;
-        }
         let zero_exp = |l: &Self, v: V| l.known_bits(v).is_some_and(|k| k & EXP == 0);
         if zero_exp(self, a) || zero_exp(self, b) {
             return Some(self.s.m.f32(0));
@@ -212,55 +240,6 @@ impl Lower<'_> {
         None
     }
 
-    /// A 32-bit denormal as the console's float mode reads it: a zero of its
-    /// sign, decided on the bits (the host's own denormal mode varies), or
-    /// by a compare with zero on a host that compares denormals as zeros
-    /// ([`Self::daz`]).
-    pub(super) fn ftz(&mut self, f: V) -> V {
-        if let Some(r) = self.ftz_known(f) {
-            return r;
-        }
-        let c = self.cur;
-        let x = self.as_int(f);
-        let tiny = if self.daz(&[f]) {
-            let zero = self.s.m.f32(0);
-            self.s.m.cmp(c, pred::OEQ, f, zero)
-        } else {
-            let (exp, zero) = (self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
-            let e = self.s.m.bin(c, Bin::And, x, exp);
-            self.s.m.cmp(c, pred::EQ, e, zero)
-        };
-        let sign = self.s.m.i32(0x8000_0000);
-        let s = self.s.m.bin(c, Bin::And, x, sign);
-        let r = self.s.m.select(c, tiny, s, x);
-        let r = self.as_float(r);
-        self.note_flushed(r);
-        r
-    }
-
-    /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
-    /// FMax/FMin, but of the operands with denormals read as zeros and with
-    /// -0 ordered below +0 (RDNA2 ISA, `v_max_f32`), where the compare and
-    /// select DXIL specifies gives either zero.
-    pub(super) fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        let flushed = |l: &Self, v: V| l.known.flushed.contains(&v) || l.known.from_int.contains(&v);
-        let r = match self.max_min_known(max, a, b) {
-            Some(r) => r,
-            None if flushed(self, a) && flushed(self, b) => self.max_min_flushed(max, a, b),
-            // Equal operands are the host's equal ones, denormals among them.
-            None if self.daz(&[a, b]) => {
-                let r = self.max_min_flushed(max, a, b);
-                self.ftz(r)
-            }
-            None => {
-                let (a, b) = (self.ftz(a), self.ftz(b));
-                self.max_min_flushed(max, a, b)
-            }
-        };
-        self.note_flushed(r);
-        r
-    }
-
     /// Whether the host compares and adds `operands` with denormals read as
     /// zeros where it may (Apple GPUs, [`super::Mac::fast_flush`]): none is a
     /// constant, which its compiler would fold as IEEE numbers.
@@ -268,16 +247,4 @@ impl Lower<'_> {
         self.x.mac.fast_flush && !operands.iter().any(|&v| self.s.m.maybe_constant(v))
     }
 
-    /// [`Self::max_min`] of operands without denormals: the host's, except
-    /// that of equal operands (two zeros, the one place it may choose) it
-    /// is +0 unless both are -0 (max), -0 unless neither (min).
-    pub(super) fn max_min_flushed(&mut self, max: bool, a: V, b: V) -> V {
-        let c = self.cur;
-        let r = self.binary(if max { 35 } else { 36 }, a, b);
-        let (ia, ib) = (self.as_int(a), self.as_int(b));
-        let tie = self.s.m.bin(c, if max { Bin::And } else { Bin::Or }, ia, ib);
-        let tie = self.as_float(tie);
-        let equal = self.s.m.cmp(c, pred::OEQ, a, b);
-        self.s.m.select(c, equal, tie, r)
-    }
 }

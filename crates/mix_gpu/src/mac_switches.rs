@@ -189,27 +189,6 @@ pub(crate) fn halves_order() -> bool {
     })
 }
 
-/// After notmytempo's `FAST_MATH` (ryriiiigh, `fork/mix_shader-speed.patch`):
-/// whether the float lowering leaves out what a known operand makes
-/// unnecessary (`mix_shader::emit::Options::fast_math`): the signed-zero
-/// fix-up of a minimum or maximum of one value twice or with a constant that
-/// is no zero, the flush of the other operand where that constant beats every
-/// denormal, and the zero tests of a legacy multiply with a constant, of a
-/// square, or of a positive constant times a value converted from an integer.
-/// Only with `MIX_FAST_MATH=1`. The same results, bit for bit.
-pub(crate) fn fast_math() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = setting(std::env::var("MIX_FAST_MATH").ok().as_deref(), false);
-        if on {
-            tracing::info!(
-                "MIX_FAST_MATH=1: minimum, maximum and legacy multiply leave out the fix-ups a known operand makes unnecessary"
-            );
-        }
-        on
-    })
-}
-
 /// After notmytempo's `FAST_EXCHANGE` (ryriiiigh, `fork/mix_shader-speed.patch`,
 /// the fused pair exchange): whether, with `MIX_HALVES_WHOLE_WAVE=1`, a
 /// first-lane read under a narrowed EXEC is handed over across the 32-lane
@@ -229,20 +208,24 @@ pub(crate) fn fast_first() -> bool {
     })
 }
 
-/// Whether the console's flush of 32-bit denormals is left out where the
-/// value cannot be one (`mix_shader::emit::Options::fast_flush`): the
-/// result of a minimum, maximum or median, after an output modifier, a
-/// flushed value clamped, a converted integer, a constant. Only with
-/// `MIX_FAST_FLUSH=1`. The same results, bit for bit.
-pub(crate) fn fast_flush() -> bool {
+/// Whether a `v_readfirstlane_b32` whose site narrows `EXEC` answers the
+/// first set bit of that `EXEC`, balloted, and that lane's value
+/// (`mix_shader::emit::Options::first_lane_exact`, `lower::first_lane`),
+/// instead of the first lane the host's wave has live there: on by default,
+/// `MIX_FIRST_LANE_EXACT=0` turns it off. A read whose site narrows
+/// nothing keeps the single host read, which is exact there and cheaper, so
+/// the emitted code moves only where it was wrong (the ray audit's §8: the
+/// `CS_RaytracingResolve_*` passes read a foreign lane's descriptor dword
+/// under a narrowed `EXEC`). The shader cache keys on it
+/// (`shader_cache::settings_key`).
+pub(crate) fn first_lane_exact() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = setting(std::env::var("MIX_FAST_FLUSH").ok().as_deref(), false);
-        if on {
-            tracing::info!(
-                "MIX_FAST_FLUSH=1: values that cannot be denormals are not flushed again"
-            );
-        }
+        let on = setting(std::env::var("MIX_FIRST_LANE_EXACT").ok().as_deref(), true);
+        tracing::info!(
+            on,
+            "MIX_FIRST_LANE_EXACT: a first-lane read under a narrowed EXEC answers the first set bit of the console's EXEC"
+        );
         on
     })
 }
@@ -288,6 +271,30 @@ pub(crate) fn whole_wave() -> bool {
         if on {
             tracing::info!(
                 "MIX_HALVES_WHOLE_WAVE=1: the halves' walk opens regions with whole-wave code, and first-lane reads under a narrowed EXEC are handed over, where that is exact"
+            );
+        }
+        on
+    })
+}
+
+/// Whether a console wave64 compute program whose thread group is not one
+/// console wave runs each 64-lane console wave in one 32-thread host SIMD
+/// group, each host thread executing console lanes `n` and `n + 32`
+/// (`mix_shader::emit::Options::paired_waves`; `lower::paired`, from the
+/// read-only fork's paired wave64 lowering): only with
+/// `MIX_PAIRED_WAVES=1`. A ballot, a lane read, a first-lane read, a wave
+/// reduction and intra-wave LDS are then the console's exactly, with no
+/// threadgroup barrier and no staging through shared memory between host
+/// waves; where it applies it takes precedence over the halves' own settings
+/// (`MIX_HALVES_*`). Off by default: it changes every such program, and
+/// the night run decides.
+pub(crate) fn paired_waves() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MIX_PAIRED_WAVES").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "MIX_PAIRED_WAVES=1: console wave64 compute programs run each 64-lane wave in one 32-thread host SIMD group (console lanes n and n+32 on one thread)"
             );
         }
         on
@@ -347,6 +354,89 @@ pub(crate) fn lane_pairs_for(container: &[u8]) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("MIX_LARP_LANE_PAIRS").map_or(true, |v| v.trim() != "0"))
         && LARP_LANE_PAIRS.contains(&&blake3::hash(container).to_hex()[..16])
+}
+
+/// The programs whose every barrier waits for the whole group, by part of
+/// their entry point's name, as the face, skin and hair programs vilocity
+/// and El1xr list for `MIX_GROUP_SYNC_FULL` (from vilocity `cb8bcc58e7`
+/// with `d1e08f5e28` and `0871f6208a`, through El1xr's `sync_full.rs`,
+/// GPL-3.0). Our title's names carry them: `CS_SSS*` (the subsurface
+/// tiles and its resolve), `*Blendshape*` (the blend-shape normals), the
+/// sticky lips, the eye cap, `*Skinning*` (ped and compute skinning),
+/// `*BatchCull*` (meshlet culling) and `CS_HairTile*`.
+const FACE_BARRIERS: [&str; 7] = [
+    "CS_SSS",
+    "Blendshape",
+    "StickyLips",
+    "EyeCap",
+    "Skinning",
+    "BatchCull",
+    "CS_HairTile",
+];
+
+/// Whether the program `container` makes the whole group wait at every
+/// barrier its split waves need
+/// (`mix_shader::emit::Options::face_barriers`): on for the programs
+/// [`FACE_BARRIERS`] names, `MIX_FACE_BARRIERS=0` turns it off for the
+/// A/B, and a comma list of name parts in its place names others (to
+/// bisect). Its barriers are group barriers, which the console's lockstep
+/// let it place in code only some lanes run: those go at the end of the
+/// block every thread runs that leads into them instead
+/// (`lower::barriers::split_wave_barriers_whole`).
+#[cfg(any(windows, test))]
+pub(crate) fn face_barriers_for(container: &[u8]) -> bool {
+    face_barriers_in(
+        face_barriers_parts().as_deref(),
+        crate::pass_stats::program_name(container).as_deref(),
+    )
+}
+
+/// Whether the program `name` holds one of `parts` (`None`: no program).
+fn face_barriers_in(parts: Option<&[String]>, name: Option<&str>) -> bool {
+    let (Some(parts), Some(name)) = (parts, name) else {
+        return false;
+    };
+    parts.iter().any(|part| name.contains(part.as_str()))
+}
+
+/// `MIX_FACE_BARRIERS`'s name parts: `None` is no program, otherwise the
+/// parts a program's name must hold one of.
+fn face_barriers_parts() -> &'static Option<Vec<String>> {
+    static PARTS: OnceLock<Option<Vec<String>>> = OnceLock::new();
+    PARTS.get_or_init(|| {
+        let value = std::env::var("MIX_FACE_BARRIERS").ok();
+        let parts = face_barriers(value.as_deref());
+        match &parts {
+            None => tracing::info!(
+                "MIX_FACE_BARRIERS=0: no program makes the whole group wait at its barriers"
+            ),
+            Some(parts) => tracing::info!(
+                parts = ?parts,
+                "MIX_FACE_BARRIERS: these programs make the whole group wait at their barriers"
+            ),
+        }
+        parts
+    })
+}
+
+/// [`face_barriers_parts`] from the switch's value: unset, empty, `1` or
+/// `all` is [`FACE_BARRIERS`], `0` or `none` is no program, and a comma list
+/// is those name parts instead.
+fn face_barriers(value: Option<&str>) -> Option<Vec<String>> {
+    let value = value.unwrap_or_default().trim();
+    if value.is_empty() || value == "1" || value.eq_ignore_ascii_case("all") {
+        return Some(FACE_BARRIERS.map(str::to_owned).to_vec());
+    }
+    if value == "0" || value.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let parts: Vec<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect();
+    (!parts.is_empty()).then_some(parts)
 }
 
 /// `MIX_HALVES_WHOLE_WAVE_LDS`'s rule: `None` is every program (unset,
@@ -702,30 +792,39 @@ fn shader_opt_wide(value: Option<&str>) -> bool {
 
 /// The clean-up passes over each translated module
 /// (`mix_shader::emit::Options::shader_clean`; from notmytempo's
-/// `emit/bitcode/opt.rs`): `MIX_SHADER_CLEAN=1` turns them on, every
-/// pass unless `MIX_SHADER_CLEAN_PASSES` names some (a mask of
-/// `mix_shader::emit::clean`'s bits, decimal or `0x` hex: 1 dead code,
-/// 2 constants and identities, 4 one instruction for one value, 8 what a
-/// branch taken says, 16 one read for one place within a block). Off by
-/// default. Exact: fewer instructions, the same results. It changes every
-/// translation, so the first run with it translates every program again.
+/// `emit/bitcode/opt.rs`): every pass, unless `MIX_SHADER_CLEAN_PASSES`
+/// names some (a mask of `mix_shader::emit::clean`'s bits, decimal or
+/// `0x` hex: 1 dead code, 2 constants and identities, 4 one instruction for
+/// one value, 8 what a branch taken says, 16 one read for one place within a
+/// block). On unless `MIX_SHADER_CLEAN` reads `0`
+/// ([`crate::switch::on_unless_off`]): they are the translation, not an
+/// experiment, so a run compares them by switching them off. Exact, and the
+/// same results: their own tests, and `capture_scan::shader_clean_scan`'s
+/// check of the SSA form and of what a program does, over the recorded
+/// containers. On this sample they are 26.7 % of the translation. They change
+/// every translation, so the first run with them translates every program
+/// again.
 pub(crate) fn shader_clean() -> u32 {
     static PASSES: OnceLock<u32> = OnceLock::new();
     *PASSES.get_or_init(|| {
-        let on = std::env::var("MIX_SHADER_CLEAN").ok();
+        let on = crate::switch::on_unless_off("MIX_SHADER_CLEAN");
         let passes = std::env::var("MIX_SHADER_CLEAN_PASSES").ok();
-        let passes = shader_clean_passes(on.as_deref(), passes.as_deref());
+        let passes = shader_clean_passes(on, passes.as_deref());
         if passes != 0 {
-            tracing::info!(passes, "MIX_SHADER_CLEAN=1: translated modules get the clean-up passes (notmytempo)");
+            tracing::info!(
+                passes,
+                "the clean-up passes are on (MIX_SHADER_CLEAN=0 turns them off; notmytempo)"
+            );
         }
         passes
     })
 }
 
-/// [`shader_clean`]'s passes from the two variables; 0 (off) unless the
-/// first is `1`, every pass unless the second is a number.
-fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
-    if on.map(str::trim) != Some("1") {
+/// [`shader_clean`]'s passes from the two variables; 0 when
+/// `MIX_SHADER_CLEAN` reads `0`, every pass unless the second names a
+/// mask.
+fn shader_clean_passes(on: bool, passes: Option<&str>) -> u32 {
+    if !on {
         return 0;
     }
     let all = mix_shader::emit::clean::ALL;
@@ -739,19 +838,31 @@ fn shader_clean_passes(on: Option<&str>, passes: Option<&str>) -> u32 {
 #[cfg(test)]
 mod shader_clean_tests {
     use super::shader_clean_passes;
+    use crate::switch::value_is_on_by_default;
+    use std::ffi::OsStr;
 
+    /// The passes are the translation and not an experiment: a run that says
+    /// nothing about `MIX_SHADER_CLEAN` gets every one of them, and a run
+    /// turns them off by spelling `0`, and only so.
+    /// `MIX_SHADER_CLEAN_PASSES` still names a mask.
     #[test]
-    fn the_clean_up_switch_is_off_or_names_its_passes() {
+    fn the_clean_up_passes_are_on_unless_the_switch_says_off() {
         let all = mix_shader::emit::clean::ALL;
-        assert_eq!(shader_clean_passes(None, None), 0);
-        assert_eq!(shader_clean_passes(Some("0"), Some("31")), 0);
-        assert_eq!(shader_clean_passes(Some("on"), None), 0);
-        assert_eq!(shader_clean_passes(Some(" 1 "), None), all);
-        assert_eq!(shader_clean_passes(Some("1"), Some("lots")), all);
-        assert_eq!(shader_clean_passes(Some("1"), Some("6")), 6);
-        assert_eq!(shader_clean_passes(Some("1"), Some("0x1")), 1);
-        assert_eq!(shader_clean_passes(Some("1"), Some("0xffff")), all);
-        assert_eq!(shader_clean_passes(Some("1"), Some("0")), 0);
+        let passes = |on: Option<&str>, mask: Option<&str>| {
+            shader_clean_passes(value_is_on_by_default(on.map(OsStr::new)), mask)
+        };
+        assert_eq!(passes(None, None), all);
+        assert_eq!(passes(Some("1"), None), all);
+        assert_eq!(passes(Some("0"), None), 0);
+        assert_eq!(passes(Some("0"), Some("31")), 0);
+        assert_eq!(passes(None, Some("6")), 6);
+        assert_eq!(passes(Some("1"), Some("0x1")), 1);
+        assert_eq!(passes(Some("1"), Some("lots")), all);
+        assert_eq!(passes(Some("1"), Some("0xffff")), all);
+        assert_eq!(passes(None, Some("0")), 0);
+        for value in ["", "on", "true", " 0"] {
+            assert_eq!(passes(Some(value), None), all, "{value:?}");
+        }
     }
 }
 
@@ -825,6 +936,28 @@ pub(crate) fn sample_mask() -> bool {
         if on {
             tracing::info!(
                 "MIX_SAMPLE_MASK=1: a pixel program discards the pixels of a quad that the draw's sample mask leaves out"
+            );
+        }
+        on
+    })
+}
+
+/// Whether the host reads denormals as zeros, in its compares and in its
+/// products (`mix_shader::emit::Options::host_daz`, `lower::Mac::fast_flush`,
+/// `Lower::daz`): only with `MIX_SHADER_DAZ=1`. Apple GPUs, where a denormal
+/// operand of a compare or a product is its zero, as the console's IEEE-off
+/// mode reads it; the translation is then exact and the flush of an operand
+/// is one compare, or nothing at all for a minimum or maximum (measured
+/// 1.10 % of the translation, 6.70 % more from the legacy multiply's
+/// operands, `~/MIXVI-runs/shadercost/report.md`). Off, the flush is read
+/// off the exponent bits, which is exact on any host.
+pub(crate) fn host_daz() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MIX_SHADER_DAZ").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "MIX_SHADER_DAZ=1: the translation reads a denormal as its zero, as the host's compares and products do"
             );
         }
         on
@@ -1050,12 +1183,13 @@ fn heap_sync_fast_rule(value: Option<&str>) -> bool {
 }
 
 /// Whether a slot whose copy could not be made because the title's texture has
-/// no memory yet is asked for again on a later frame, instead of settling on
-/// its 1x1 stand-in under its own record's key, where nothing asks again and
-/// the picture stays black for good (`StandIn::MakeFailed`). The asking is
-/// bounded per heap and per resource by `crate::standin_retry`: asking on every
-/// sync that covered the slot's page cost run iso4-a a third of its frames. Off
-/// unless `MIX_METAL_STANDIN_FIX=1`.
+/// no memory yet waits for that memory and is woken when it arrives, instead of
+/// settling on its 1x1 stand-in under its own record's key, where nothing asks
+/// again and the picture stays black for good (`StandIn::MakeFailed`). The
+/// waiting is bounded per heap and gated by the memory itself
+/// (`crate::standin_retry`): a slot is rebuilt only once a copy can be made, and
+/// marked-forgotten-every-sync cost run iso4-a a third of its frames. Off unless
+/// `MIX_METAL_STANDIN_FIX=1`.
 ///
 /// The larp handle path already treats "not made yet" as a refusal, for the
 /// same reason (`metal/texture.rs`: "Without it the slot stayed null for good
@@ -1066,7 +1200,7 @@ pub(crate) fn standin_fix() -> bool {
         let on = standin_fix_rule(std::env::var("MIX_METAL_STANDIN_FIX").ok().as_deref());
         if on {
             tracing::info!(
-                "MIX_METAL_STANDIN_FIX=1: a slot whose copy brought nothing for want of the title texture's memory is asked for again on a later frame (a bounded batch a frame, one ask per resource every MIX_METAL_STANDIN_RETRY_FRAMES frames), instead of settling on its 1x1 stand-in"
+                "MIX_METAL_STANDIN_FIX=1: a slot whose copy brought nothing for want of the title texture's memory waits for that memory and is woken, and made again, the frame it arrives (a bounded batch a frame, counted as standin_woken, with the slots it waits for as standin_queued and the frames it was held back as standin_refused_room), instead of settling on its 1x1 stand-in"
             );
         }
         on
@@ -1077,13 +1211,14 @@ fn standin_fix_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")
 }
 
-/// Whether a make that brought no copy leaves its slot to be asked for again:
-/// only where the copy failed for want of the title texture's memory, which
-/// may still arrive, and the fix is on. A record nothing can make a copy from
-/// never becomes makeable, so it keeps its stand-in without a retry of every
-/// sync that touches its page.
-pub(crate) fn retry_failed_make(fix_on: bool, title_has_memory: bool) -> bool {
-    fix_on && !title_has_memory
+/// Whether a make that brought no copy leaves its slot to be woken when the
+/// memory comes: only where the record names a title texture, whose memory may
+/// still be placed, and the fix is on. A record with no texture behind it (a
+/// null one) can never have a copy made — `make_failed_why`'s first number,
+/// `crate::descriptor::metal::note_make_failed` — so waiting for it would cost
+/// a slot rebuild a frame for good.
+pub(crate) fn retry_failed_make(fix_on: bool, names_texture: bool) -> bool {
+    fix_on && names_texture
 }
 
 /// Whether marked and snapshot copy-backs scan 8 bytes at a time, batch
@@ -1278,6 +1413,28 @@ pub(crate) fn view_inline() -> ViewInline {
             ),
         }
         mode
+    })
+}
+
+/// Whether a placed view's shape leaves out the words of its two descriptions
+/// that the title leaves on its stack (`crate::descriptor::inline::shape_of`;
+/// from WinMac a96774a, on there): `MIX_VIEW_SHAPE_PADDING=1`, off until a
+/// run shows the shapes it saves.
+///
+/// The title fills a resource and a view description field by field on its
+/// stack, so the words between their fields hold whatever was there: nearly
+/// every view of a buffer is a shape of its own, and past a shape table's
+/// worth each such view is a view-table entry, which nothing releases.
+pub(crate) fn view_shape_padding() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("MIX_VIEW_SHAPE_PADDING").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "MIX_VIEW_SHAPE_PADDING=1: a placed view's shape leaves out the padding words of its resource and view descriptions"
+            );
+        }
+        on
     })
 }
 
@@ -1791,6 +1948,27 @@ pub(crate) fn scalar_origins() -> bool {
     })
 }
 
+/// Whether an unordered view that asks for `RGB9E5Float` over an `R32UINT`
+/// copy of a title R9G9B9E5 texture takes the copy's own `R32UINT` format
+/// instead (`descriptor::metal::texture_entry`): only with
+/// `MIX_E5_FIX=1`. Apple GPUs do not let a shader write RGB9E5, so such a
+/// view's writes can be dropped; the copy's bits are the R32_UINT alias the
+/// title itself makes for that memory. Neither form decodes the shared
+/// exponent for a shader's reads, so this is a choice between bits written and
+/// bits dropped, and a run says which the picture at issue wanted.
+pub(crate) fn e5_fix() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MIX_E5_FIX").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "MIX_E5_FIX=1: an unordered view asking for RGB9E5Float over the R32UINT copy of a title R9G9B9E5 texture takes the copy's own format, whose writes the GPU keeps"
+            );
+        }
+        on
+    })
+}
+
 /// A switch's state: `0` off, `1` on, anything else (and unset) `default`.
 fn setting(value: Option<&str>, default: bool) -> bool {
     match value {
@@ -1798,6 +1976,52 @@ fn setting(value: Option<&str>, default: bool) -> bool {
         Some("1") => true,
         _ => default,
     }
+}
+
+/// `MIX_HEAP_MAKES_ONCE`'s rule (`crate::descriptor::makes`): whether a
+/// heap sync makes each distinct record of a batch once and gives that make
+/// to every slot that names it, which is what a sync does; `0` makes each
+/// slot's record on its own, as the sync did before, for an A/B.
+pub(crate) fn heap_makes_once_rule(value: Option<&str>) -> bool {
+    setting(value, true)
+}
+
+/// `MIX_HEAP_MAKES_ONCE`, read once.
+pub(crate) fn heap_makes_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = heap_makes_once_rule(std::env::var("MIX_HEAP_MAKES_ONCE").ok().as_deref());
+        if !on {
+            tracing::info!(
+                "MIX_HEAP_MAKES_ONCE=0: a heap sync makes each changed slot's record on its own, as before, \
+                 instead of once for each distinct record of the batch (the frame line's \"heap reports\")"
+            );
+        }
+        on
+    })
+}
+
+/// `MIX_HEAP_UNTOLD`'s rule (`crate::descriptor::reports::untold`): whether
+/// a draw that takes a heap slot's record clears the slot's told mark, so the
+/// sync before the submission does not look at a slot the draw already made;
+/// `0` leaves the mark, as before, for an A/B.
+pub(crate) fn heap_untold_rule(value: Option<&str>) -> bool {
+    setting(value, true)
+}
+
+/// `MIX_HEAP_UNTOLD`, read once.
+pub(crate) fn heap_untold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = heap_untold_rule(std::env::var("MIX_HEAP_UNTOLD").ok().as_deref());
+        if !on {
+            tracing::info!(
+                "MIX_HEAP_UNTOLD=0: a draw that takes a heap slot's record leaves its told mark set, so \
+                 heap syncs look at the slots the draws made as before (the frame line's \"heap reports\")"
+            );
+        }
+        on
+    })
 }
 
 /// mac: why `MIX_AB` (`crate::ab`) cannot flip switch `name` in this
@@ -2015,13 +2239,14 @@ pub(crate) mod tests {
         }
     }
 
-    /// A make that brought nothing is asked for again only for a texture whose
-    /// memory has not come yet: anything else was not a copy to wait for.
+    /// A make that brought nothing is waited for only where its record names a
+    /// texture whose memory has not come yet: a null record never becomes
+    /// makeable, and a copy can only arrive for the other kind.
     #[test]
-    fn a_failed_make_is_retried_only_for_a_texture_still_to_come() {
-        assert!(retry_failed_make(true, false), "no memory yet, fix on: ask again");
-        assert!(!retry_failed_make(false, false), "fix off: settle on the stand-in");
-        assert!(!retry_failed_make(true, true), "the memory is there: a retry asks the same again");
+    fn a_failed_make_waits_only_where_a_texture_is_named() {
+        assert!(!retry_failed_make(true, false), "a null record: nothing can ever be made");
+        assert!(!retry_failed_make(false, true), "fix off: settle on the stand-in");
+        assert!(retry_failed_make(true, true), "a named texture whose memory has not come: wait for it");
     }
 
     thread_local! {
@@ -2340,5 +2565,63 @@ pub(crate) mod tests {
         assert!(setting(None, true));
         assert!(setting(Some("1"), true));
         assert!(!setting(Some("0"), true));
+    }
+
+    #[test]
+    fn face_barriers_names_the_face_skin_and_hair_programs() {
+        use super::{FACE_BARRIERS, face_barriers};
+        let seven = FACE_BARRIERS.map(str::to_owned);
+        assert_eq!(face_barriers(None).unwrap(), seven);
+        assert_eq!(face_barriers(Some("")).unwrap(), seven);
+        assert_eq!(face_barriers(Some("1")).unwrap(), seven);
+        assert_eq!(face_barriers(Some("all")).unwrap(), seven);
+        assert!(face_barriers(Some("0")).is_none());
+        assert!(face_barriers(Some("none")).is_none());
+        // A list instead of the seven, to bisect.
+        assert_eq!(
+            face_barriers(Some(" CS_SSS , EyeCap ")).unwrap(),
+            ["CS_SSS".to_owned(), "EyeCap".to_owned()]
+        );
+        assert!(face_barriers(Some(" , ")).is_none());
+    }
+
+    #[test]
+    fn face_barriers_selects_our_own_face_skin_and_hair_programs() {
+        use super::{face_barriers, face_barriers_in};
+        let seven = face_barriers(None);
+        let on = seven.as_deref();
+        // The names the seven take, as the title writes them
+        // (`origins/on/list.txt`, `_Wrapped` and the variant hash aside).
+        for yes in [
+            "CS_SSSTileClassification",
+            "CS_SSSResolve",
+            "CS_SSSResolve_MaterialClassification",
+            "CS_ReconstructBlendshapeNormals",
+            "CS_ComputeStickyLips",
+            "CS_ClearEyeCapFlagBuffer",
+            "CS_PedStandardSkinning_3",
+            "CSComputeSkinningPed",
+            "CS_BatchCullPreSkinnedMeshlets_Prev",
+            "CS_HairTileClassify",
+        ] {
+            assert!(face_barriers_in(on, Some(yes)), "{yes}");
+        }
+        // Not faces, skin or hair.
+        for no in [
+            "CS_ShadowRenderTiledCascadesPPPC",
+            "CS_FinalGather_0_1_1_0",
+            "PS_TAA2_SpatialUpscaleWithDithering",
+            "CS_SunTanUpdate",
+            "CS_GenerateHairVB",
+        ] {
+            assert!(!face_barriers_in(on, Some(no)), "{no}");
+        }
+        // Off, and a name no program gives: no program.
+        assert!(!face_barriers_in(None, Some("CS_SSSTileClassification")));
+        assert!(!face_barriers_in(on, None));
+        // One name part instead of the seven.
+        let only = face_barriers(Some("EyeCap"));
+        assert!(face_barriers_in(only.as_deref(), Some("CS_ClearEyeCapFlagBuffer")));
+        assert!(!face_barriers_in(only.as_deref(), Some("CS_SSSTileClassification")));
     }
 }

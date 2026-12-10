@@ -66,7 +66,7 @@ fn start() -> Vec<u32> {
 /// store 30 * 256 + 34 = 7,714; a second console wave (lanes 64 to 127, all
 /// inside) stores 64 * 256 + 64 = 16,448. Each half on its own would store
 /// 7,682 (lanes 30, 31) and 8,224.
-fn in_an_if() -> Vec<u32> {
+pub(super) fn in_an_if() -> Vec<u32> {
     let mut w = start();
     w.extend([SAVE, INSIDE, execz(BODY.len() as u32 - 1)]);
     w.extend(BODY);
@@ -77,7 +77,7 @@ fn in_an_if() -> Vec<u32> {
 
 /// The same `if` twice round a loop the group goes round together, as the
 /// title's program goes round its bins: the same values.
-fn in_a_loop() -> Vec<u32> {
+pub(super) fn in_a_loop() -> Vec<u32> {
     let mut w = start();
     w.push(S20_IS_0);
     let body = 3 + BODY.len() as u32;
@@ -92,7 +92,7 @@ fn in_a_loop() -> Vec<u32> {
 /// [`in_an_if`] storing v2 as well after the `if` (at `+4`): what the
 /// whole-wave code left in a lane outside the `if` is read, so the walk
 /// must not open it.
-fn whole_wave_value_read_after() -> Vec<u32> {
+pub(super) fn whole_wave_value_read_after() -> Vec<u32> {
     let mut w = start();
     w.extend([SAVE, INSIDE, execz(BODY.len() as u32 - 1)]);
     w.extend(BODY);
@@ -119,7 +119,7 @@ const fn ds(op: u32, addr: u8, data: u8, dst: u8) -> [u32; 2] {
 /// lanes from 30 on stay), threads 30 to 37 clear an LDS counter, every lane
 /// left adds 1, and threads 30 to 37 read it back. One console wave runs
 /// it in lockstep, without a barrier: they store 34, every other lane 0.
-fn lds_behind_an_early_out() -> Vec<u32> {
+pub(super) fn lds_behind_an_early_out() -> Vec<u32> {
     let mut w = start();
     w.extend([INSIDE, execz(15)]);
     w.extend([0x7E06_0280, 0x7E08_0281, BELOW_38, ONLY_BELOW_38]); // v3 = 0, v4 = 1
@@ -397,6 +397,57 @@ fn without_the_lds_part_the_lds_stays_as_it_was() {
     assert!(with_lds(&words, false, false, no_lds).is_err());
     let raced = with_lds(&words, true, true, walking(false)).expect("raced").dxil;
     assert_eq!(with_lds(&words, true, true, no_lds).expect("raced").dxil, raced);
+}
+
+/// Multi-wave64 compute shader (`128` threads) whose divergent `s_cbranch_execz`
+/// cannot be opened by `walk` (because a VGPR written inside is read after):
+/// refused without `paired_waves` when `halves_local = false`, and translated
+/// cleanly with `paired_waves = true` (each 32-thread host SIMD group executes
+/// one full 64-lane console wave, so the emitted shader has `128 / 2 = 64` host
+/// threads per group and zero threadgroup barriers).
+#[test]
+fn paired_waves_translates_multi_wave64_without_halves_local() {
+    let run_emit = |words: &[u32], threads: u32, lds: u32, opts: super::Options| {
+        let n = native(words, threads, lds);
+        let bytes = crate::dxbc::build(&[]);
+        let c = crate::dxbc::Container::parse(&bytes).unwrap();
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &n).expect("io::raise");
+        super::emit_with(&c, &n, &p, &st, &io, &res, opts)
+    };
+    let words = whole_wave_value_read_after();
+    let base = super::Options {
+        host_wave32: true,
+        narrow_waves: true,
+        halves_exchange: true,
+        halves_walk: true,
+        halves_whole_wave: true,
+        halves_local: false,
+        halves_shared_lds: false,
+        paired_waves: false,
+        ..Default::default()
+    };
+    assert!(
+        run_emit(&words, 128, 0, base).is_err(),
+        "expected refusal without paired_waves when halves_local=false"
+    );
+    let paired = super::Options {
+        paired_waves: true,
+        ..base
+    };
+    let shader = run_emit(&words, 128, 0, paired).expect("paired_waves should translate");
+    assert!(!shader.dxil.is_empty());
+    // Also verify LDS-using multi-wave64 shader translates with paired_waves=true.
+    let lds_words = lds_behind_an_early_out();
+    let shader_lds =
+        run_emit(&lds_words, 128, 16, paired).expect("paired_waves with LDS should translate");
+    assert!(!shader_lds.dxil.is_empty());
+    // Non-multiple-of-64 threadgroup (e.g. 100 threads = [10,10,1]) pads to 2 host waves.
+    let shader_100 =
+        run_emit(&words, 100, 0, paired).expect("paired_waves with 100 threads should translate");
+    assert!(!shader_100.dxil.is_empty());
 }
 
 #[cfg(windows)]

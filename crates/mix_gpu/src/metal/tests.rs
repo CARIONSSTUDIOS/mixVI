@@ -17,6 +17,87 @@ fn bridge(test: &str) -> Option<&'static Metal> {
     m
 }
 
+/// `MIX_METAL_MERGE_CLEARS`: the clears a segment defers become one render
+/// pass, so one pass has to carry several colour attachments, each with its own
+/// layer, load/store actions and clear colour. This is the word layout that
+/// merge emits, and it needs no bridge.
+#[test]
+fn one_render_pass_carries_a_clear_per_colour_attachment() {
+    let clear = |texture: u64, slice: u16, colour: [f32; 4]| {
+        (stream::Attachment { texture, level: 0, slice, load: 1, store: 0 }, colour)
+    };
+    let colours = [[1.0, 0.0, 0.0, 1.0], [0.0, 2.0, 0.0, 1.0], [0.0, 0.0, 3.0, 0.5]];
+    let attachments: Vec<_> = colours
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| clear(100 + i as u64, i as u16, c))
+        .collect();
+    let mut s = Stream::default();
+    s.pass(&attachments, None, None, (1920, 1080), 1, 1);
+    s.end_pass();
+    let words = s.words();
+    const HEADER: usize = 1;
+    const PER_ATTACHMENT: usize = 5;
+    assert_eq!(words[0] & 0xffff, 5, "one Pass command, the clear-only kind");
+    assert_eq!((words[0] >> 16) as usize, HEADER + 52, "its 52 operands");
+    assert_eq!(words.len(), 1 + 52 + 1, "one Pass and one EndPass for three clears");
+    for (i, &colour) in colours.iter().enumerate() {
+        let a = &words[HEADER + PER_ATTACHMENT * i..][..PER_ATTACHMENT];
+        assert_eq!(a[0], 100 + i as u64, "attachment {i}'s own texture");
+        // `Attachment::place`: the level in the low half, the slice in the high
+        // one, which is how the bridge decodes it (`metal-bridge.sh`, `c[1] >>
+        // 16 & 0xffff`).
+        assert_eq!(a[1] & 0xffff, 0, "attachment {i}'s own level");
+        assert_eq!(a[1] >> 16 & 0xffff, i as u64, "its own slice");
+        assert_eq!(a[2], 1, "clear, and store: what the flush asked for");
+        let pair = |x: f32, y: f32| u64::from(x.to_bits()) | u64::from(y.to_bits()) << 32;
+        assert_eq!(a[3], pair(colour[0], colour[1]), "attachment {i}'s own colour");
+        assert_eq!(a[4], pair(colour[2], colour[3]));
+    }
+    assert_eq!(words[1 + 52] & 0xffff, 6, "then the EndPass");
+    // The last attachment is not one of the clear's: the record stops there.
+    let fourth = HEADER + PER_ATTACHMENT * 3;
+    assert_eq!(words[fourth], 0, "a pass with three attachments names no fourth");
+}
+
+/// `MIX_METAL_DEAD_STORES`: the rule rewrites an attachment's actions by
+/// word index before the stream is sealed, so the index it computes has to be
+/// the word `Stream::pass` wrote that attachment's actions into. This is that
+/// layout, and it needs no bridge.
+#[test]
+fn the_dead_store_rule_names_the_word_each_attachment_actions_are_in() {
+    use crate::dead_store::{color_actions, depth_actions, stencil_actions, NO_STORE, STORE};
+    let colour = |texture: u64, load: u8| (stream::Attachment { texture, level: 0, slice: 0, load, store: STORE }, [0.0; 4]);
+    let colours = [colour(200, 0), colour(201, 1)];
+    let depth = stream::Attachment { texture: 300, level: 0, slice: 0, load: 1, store: STORE };
+    let stencil = stream::Attachment { texture: 300, level: 0, slice: 0, load: 0, store: STORE };
+    let mut s = Stream::default();
+    let at = s.pass(&colours, Some((depth, 0.25)), Some((stencil, 0x5a)), (64, 64), 1, 1);
+    assert_eq!(at, 0, "the first command of a fresh stream");
+    s.end_pass();
+    let words = s.words();
+    // What the bridge reads (`tools/macos/metal-bridge.sh`, `loads[3]` and
+    // `stores[2]`) is the low byte and the second byte of each of these.
+    for (i, (a, _)) in colours.iter().enumerate() {
+        let actions = words[color_actions(at, i)];
+        assert_eq!(actions & 0xff, u64::from(a.load), "colour attachment {i}'s load action");
+        assert_eq!(actions >> 8 & 0xff, u64::from(a.store), "and its store action");
+    }
+    assert_eq!(words[depth_actions(at)] & 0xff, 1, "the depth attachment's clear");
+    assert_eq!(words[depth_actions(at)] >> 8 & 0xff, u64::from(depth.store));
+    assert_eq!(words[stencil_actions(at)] & 0xff, 0, "the stencil attachment's load");
+    assert_eq!(words[stencil_actions(at)] >> 8 & 0xff, u64::from(stencil.store));
+    // A rewrite is a rewrite of that attachment's actions and nothing else.
+    let before = words.to_vec();
+    s.patch_word(color_actions(at, 1), 1u64 | u64::from(NO_STORE) << 8);
+    let after = s.words();
+    let changed: Vec<usize> = (0..before.len()).filter(|&i| before[i] != after[i]).collect();
+    assert_eq!(changed, vec![color_actions(at, 1)], "one word, the second colour attachment's");
+    assert_eq!(after[color_actions(at, 1)] >> 8 & 0xff, u64::from(NO_STORE));
+    assert_eq!(after[color_actions(at, 0)], before[color_actions(at, 0)]);
+    assert_eq!(after[depth_actions(at)], before[depth_actions(at)]);
+}
+
 /// Committed memory of our own, 64 KiB aligned as title memory is.
 struct Memory {
     at: *mut u8,
@@ -1888,4 +1969,91 @@ fn integer_render_targets_clear_to_the_closest_value() {
     }
     m.release(out.handle);
     assert!(wrong.is_empty(), "{}", wrong.join("; "));
+}
+
+// From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola Shuliak): a
+// segment held behind a wait, run once the wait is met.
+fn held_segment(
+    waits: Vec<crate::hold::ValueWait>,
+    done: u64,
+    value: u64,
+) -> std::sync::Arc<crate::list::metal::Segment> {
+    let mut segment = crate::list::metal::Segment::default();
+    segment.waits = waits;
+    segment.after = vec![(done, crate::queue::Written::Value(value), 8)];
+    std::sync::Arc::new(segment)
+}
+
+/// Waits for the held work's bottom-of-pipe write to land in `at`.
+fn wait_for_word(at: u64, value: u64) {
+    let start = Instant::now();
+    // SAFETY: a word of the test's own memory, written by the completion
+    // thread or the submit worker once the GPU has run the segment.
+    while unsafe { (at as *const u64).read_volatile() } != value {
+        assert!(start.elapsed() < Duration::from_secs(5), "the held work's write never landed");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn a_cpu_signal_runs_work_held_behind_its_fence_at_once() {
+    // From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola
+    // Shuliak): the title's `Fence::Signal` runs what the queue holds behind a
+    // wait for that fence before it returns, not at the next poll tick (50 ms
+    // before, 1 ms now): the assert below is made the instant it returns.
+    use crate::object::{HRESULT, S_OK, This, slot};
+    let Some(_m) = bridge("a_cpu_signal_runs_work_held_behind_its_fence_at_once") else { return };
+    let memory = Memory::new(1 << 16);
+    let done = memory.at as u64;
+    let mut fence = std::ptr::null();
+    assert_eq!(
+        crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence),
+        S_OK
+    );
+    let queue = memory.at as usize + 0x100;
+    crate::metal::queue::wait(queue as This, fence, 1);
+    crate::metal::queue::hold(queue as This, held_segment(Vec::new(), done, 7));
+    assert!(crate::metal::queue::holds(queue as This), "nothing held behind the fence wait");
+    assert_eq!(slot::<extern "system" fn(This, u64) -> HRESULT>(fence, 0x50)(fence, 1), S_OK);
+    assert!(!crate::metal::queue::holds(queue as This), "the CPU Signal left the work held");
+    wait_for_word(done, 7);
+    assert_eq!(slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
+}
+
+#[test]
+fn work_held_behind_a_title_store_runs_soon_with_no_call() {
+    // From macbox-gdk 73e1d67 (GPL-3.0-or-later; (c) 0xjohnny, Mykola
+    // Shuliak): a store the title makes from the CPU meets a held head's wait
+    // with no call of ours, so the completion thread tests held work on its
+    // own: 1 ms while work is held instead of the 50 ms idle tick.
+    use crate::object::This;
+    let Some(_m) = bridge("work_held_behind_a_title_store_runs_soon_with_no_call") else { return };
+    let memory = Memory::new(1 << 16);
+    let flag = memory.at as u64;
+    let done = flag + 64;
+    let queue = memory.at as usize + 0x200;
+    for round in 1..=3u64 {
+        // D3D12_COMPARISON_FUNC_GREATER_EQUAL.
+        let wait = crate::hold::ValueWait {
+            address: flag,
+            bytes: 8,
+            comparison: 7,
+            reference: round,
+            mask: u64::MAX,
+        };
+        crate::metal::queue::hold(queue as This, held_segment(vec![wait], done, round));
+        assert!(crate::metal::queue::holds(queue as This), "round {round}: nothing held behind the memory wait");
+        // SAFETY: a word of the test's own memory, as a title's CPU store.
+        unsafe { (flag as *mut u64).write_volatile(round) };
+        let start = Instant::now();
+        while crate::metal::queue::holds(queue as This) {
+            assert!(
+                start.elapsed() < Duration::from_millis(20),
+                "round {round}: the work was held {:?} after the store",
+                start.elapsed()
+            );
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        wait_for_word(done, round);
+    }
 }

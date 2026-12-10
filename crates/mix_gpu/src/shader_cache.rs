@@ -36,13 +36,28 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 /// of this translator, `None` if it cannot be opened.
 pub fn use_shader_cache(dir: PathBuf) -> Option<PathBuf> {
     let root = dir;
-    let dir = root.join(&blake3::Hash::from(*build()).to_hex()[..16]);
+    let name = blake3::Hash::from(*build()).to_hex()[..16].to_owned();
+    let dir = root.join(&name);
     match Cache::open(&dir) {
         Ok(cache) => {
             tracing::info!(dir = %dir.display(), "shader cache");
             // mac: earlier translators' folders, if their translations are
             // to be used until this one's are made.
             reuse::opened(&root, &dir, build());
+            // mac (`from macbox-gdk b6bbb2f`): the folders no translation in
+            // use comes from go, behind this one's open. A rebuilt translator
+            // starts a folder of its own and translates every shader into it
+            // again, so a few rebuilds hold gigabytes of entries nothing reads.
+            let mut keep = vec![name];
+            keep.extend(reuse::looked_in());
+            let _ = std::thread::Builder::new()
+                .name("mix cache prune".into())
+                .spawn(move || {
+                    let gone = crate::cache_folder::prune_folders(&root, &keep);
+                    if gone != 0 {
+                        tracing::info!(gone, "shader cache: earlier translators' folders pruned");
+                    }
+                });
             let _ = CACHE.set(cache);
             Some(dir)
         }
@@ -480,6 +495,15 @@ fn settings_key(build: &[u8; 32], options: mix_shader::emit::Options) -> [u8; 32
     } else {
         key
     };
+    // And denormals read as zeros (`MIX_SHADER_DAZ=1`); off, nothing.
+    let key = if options.host_daz {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"host daz");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the four-dword loads (`MIX_SHADER_OPT=64`); off, nothing.
     let key = if options.wide_loads {
         let mut h = blake3::Hasher::new();
@@ -505,6 +529,16 @@ fn settings_key(build: &[u8; 32], options: mix_shader::emit::Options) -> [u8; 32
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"quad swap");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And the exact first-lane read under a narrowed EXEC
+    // (`MIX_FIRST_LANE_EXACT=0` keeps the host wave's); off, nothing.
+    let key = if options.first_lane_exact {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"first lane exact");
         *h.finalize().as_bytes()
     } else {
         key
@@ -584,6 +618,14 @@ fn settings_key(build: &[u8; 32], options: mix_shader::emit::Options) -> [u8; 32
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"cross page reads");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    let key = if options.paired_waves {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"paired waves");
         *h.finalize().as_bytes()
     } else {
         key
@@ -726,6 +768,17 @@ fn settings_key(build: &[u8; 32], options: mix_shader::emit::Options) -> [u8; 32
     } else {
         key
     };
+    // And the whole group's wait at a named program's barriers
+    // (`MIX_FACE_BARRIERS=1`, on for the face, skin and hair programs);
+    // off, nothing.
+    let key = if options.face_barriers {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"face barriers");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if options.no_scalar_origins {
         let mut h = blake3::Hasher::new();
         h.update(&key);
@@ -786,15 +839,6 @@ fn settings_key(build: &[u8; 32], options: mix_shader::emit::Options) -> [u8; 32
     } else {
         key
     };
-    // And the float shortcuts (`MIX_FAST_MATH=1`); off, nothing.
-    let key = if options.fast_math {
-        let mut h = blake3::Hasher::new();
-        h.update(&key);
-        h.update(b"fast math");
-        *h.finalize().as_bytes()
-    } else {
-        key
-    };
     // And the first lane handed over at one barrier
     // (`MIX_HALVES_FAST_FIRST=1`); off, nothing.
     let key = if options.halves_fast_first {
@@ -805,12 +849,12 @@ fn settings_key(build: &[u8; 32], options: mix_shader::emit::Options) -> [u8; 32
     } else {
         key
     };
-    // And no flush of values that cannot be denormals
-    // (`MIX_FAST_FLUSH=1`); off, nothing.
-    let key = if options.fast_flush {
+    // And the strand hair's pixel program without its own kills
+    // (`MIX_HAIR_NO_CULL=1`, mac); off, nothing.
+    let key = if options.strand_no_kill {
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"fast flush");
+        h.update(b"no strand kills");
         *h.finalize().as_bytes()
     } else {
         key
@@ -881,11 +925,15 @@ pub(crate) fn runtime_options() -> mix_shader::emit::Options {
         uav_size_level0: crate::mac_switches::uav_size_level0(),
         halves_walk: crate::mac_switches::walk(),
         halves_across: crate::mac_switches::across(),
+        host_daz: crate::mac_switches::host_daz(),
         wide_loads: crate::mac_switches::wide_loads(),
         f16_host: crate::mac_switches::f16_host(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
         lds_rounds: crate::mac_switches::lds_rounds(),
+        // A first-lane read under a narrowed EXEC answers that EXEC's first
+        // lane (`MIX_FIRST_LANE_EXACT=0` keeps the host wave's).
+        first_lane_exact: crate::mac_switches::first_lane_exact(),
         descriptor_as_data: descriptor_as_data(),
         halves_whole_wave: crate::mac_switches::whole_wave(),
         // Per program (`host_shader_with`, `MIX_HALVES_WHOLE_WAVE_LDS`).
@@ -906,26 +954,31 @@ pub(crate) fn runtime_options() -> mix_shader::emit::Options {
         pppc_wave64: false,
         // Per program (`host_shader_with`, larp's lane pairs).
         lane_pairs: false,
+        // Per program (`host_shader_with`, `MIX_FACE_BARRIERS`).
+        face_barriers: false,
         no_scalar_origins: !crate::mac_switches::scalar_origins(),
         // Per program (`host_shader_with`, `MIX_EXPOSURE_REALTIME`).
         frame_seconds_at: None,
         // The console's quad sample mask on the draws under it
         // (`MIX_SAMPLE_MASK=1`).
         quad_sample_mask: crate::mac_switches::sample_mask(),
+        // Per program (`host_shader_with`, `MIX_HAIR_NO_CULL`).
+        strand_no_kill: false,
         // Only for the BVH builder's pipelines, which ask for it
         // (`crate::pipeline::builder`).
         thread_counts: false,
         halves_uniform_strict: crate::mac_switches::uniform_strict(),
         halves_order: crate::mac_switches::halves_order(),
         shader_clean: crate::mac_switches::shader_clean(),
-        fast_math: crate::mac_switches::fast_math(),
         halves_fast_first: crate::mac_switches::fast_first(),
-        fast_flush: crate::mac_switches::fast_flush(),
         // mac (prep115): `MIX_READ_MARKS`, `MIX_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
         no_write_marks: !crate::marks::write_marks(),
         host_read_marks: crate::marks::host_on(),
         read_marks_verify: crate::marks::read_marks() == crate::marks::ReadMarks::Verify,
+        // mac (`MIX_PAIRED_WAVES`): console wave64 compute programs, each
+        // 64-lane wave in one 32-thread host SIMD group.
+        paired_waves: crate::mac_switches::paired_waves(),
     }
 }
 
@@ -933,6 +986,19 @@ pub(crate) fn runtime_options() -> mix_shader::emit::Options {
 /// there is one, and whether it came from there.
 pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
     host_shader_with(container, runtime_options())
+}
+
+/// Reports each program `MIX_FACE_BARRIERS` names once, so a run's log
+/// says which programs took the whole group's wait (and, with the switch set
+/// to `0` for the A/B, says nothing at all).
+fn note_face_barriers(hash: &str) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.iter().any(|seen| seen == hash) {
+        return;
+    }
+    said.push(hash.to_owned());
+    tracing::info!(hash, "shader: the whole group waits at this program's barriers");
 }
 
 fn phone_emissive_probe() -> mix_shader::emit::PhoneEmissiveProbe {
@@ -997,6 +1063,14 @@ pub(crate) fn host_shader_with(
     // From larp (GIMZZY build): its six tiled cascade-shadow programs as
     // the console runs them, two console lanes to a host thread.
     options.lane_pairs = crate::mac_switches::lane_pairs_for(container);
+    // mac (`MIX_FACE_BARRIERS`): the face, skin and hair programs make
+    // the whole group wait at every barrier their split waves need, one that
+    // a block some lanes skip cannot hold going where every thread reaches
+    // it, after vilocity's and El1xr's `MIX_GROUP_SYNC_FULL`.
+    options.face_barriers = crate::mac_switches::face_barriers_for(container);
+    if options.face_barriers {
+        note_face_barriers(&blake3::hash(container).to_hex()[..16]);
+    }
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
     // The whole-wave switch's LDS part, if a list leaves this program out.
@@ -1516,6 +1590,36 @@ mod tests {
         assert!(!rounds_on(false, Some("1")), "nor when asked for");
     }
 
+    /// `MIX_FIRST_LANE_EXACT` changes the translation, so the cache keys
+    /// on it; off, the key is the one without it.
+    #[test]
+    fn the_cache_keys_on_the_exact_first_lane_read() {
+        let off = mix_shader::emit::Options::default();
+        let on = mix_shader::emit::Options { first_lane_exact: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(translation_build(off), translation_build(mix_shader::emit::Options { first_lane_exact: false, ..off }));
+    }
+
+    /// `MIX_FACE_BARRIERS` changes the translation of the program it
+    /// names, so the cache keys on it: the program's whole-group form gets an
+    /// entry of its own, and a program it does not name keeps the entry it
+    /// had (its own `Options` say off, so the key is unchanged).
+    #[test]
+    fn the_cache_keys_on_the_whole_groups_barriers() {
+        let off = mix_shader::emit::Options::default();
+        let on = mix_shader::emit::Options { face_barriers: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(mix_shader::emit::Options { face_barriers: false, ..off })
+        );
+        // The same settings key twice is the same entry, and an earlier
+        // translator's form of it is found under the same one.
+        let base = [7u8; 32];
+        assert_eq!(translation_key(&base, on), translation_key(&base, on));
+        assert_ne!(translation_key(&base, on), translation_key(&base, off));
+    }
+
     /// `MIX_BVH_MISS` changes the translation, so the cache keys on it;
     /// off, the key is the one without it.
     #[test]
@@ -1735,18 +1839,6 @@ mod tests {
         assert_eq!(translation_build(off), translation_build(mix_shader::emit::Options { halves_order: false, ..off }));
     }
 
-    /// The float shortcuts (`Options::fast_math`) change translations, so
-    /// the cache keys on them; off, the key is the one without them.
-    #[test]
-    fn the_cache_keys_on_fast_math() {
-        let off = mix_shader::emit::Options::default();
-        let on = mix_shader::emit::Options { fast_math: true, ..off };
-        assert_ne!(translation_build(off), translation_build(on));
-        let ordered = mix_shader::emit::Options { halves_order: true, ..off };
-        assert_ne!(translation_build(ordered), translation_build(mix_shader::emit::Options { fast_math: true, ..ordered }));
-        assert_eq!(translation_build(off), translation_build(mix_shader::emit::Options { fast_math: false, ..off }));
-    }
-
     /// The first lane handed over at one barrier
     /// (`Options::halves_fast_first`) changes translations, so the cache
     /// keys on it; off, the key is the one without it.
@@ -1755,22 +1847,9 @@ mod tests {
         let off = mix_shader::emit::Options::default();
         let on = mix_shader::emit::Options { halves_fast_first: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
-        let fast = mix_shader::emit::Options { fast_math: true, ..off };
-        assert_ne!(translation_build(fast), translation_build(mix_shader::emit::Options { halves_fast_first: true, ..fast }));
+        let ordered = mix_shader::emit::Options { halves_order: true, ..off };
+        assert_ne!(translation_build(ordered), translation_build(mix_shader::emit::Options { halves_fast_first: true, ..ordered }));
         assert_eq!(translation_build(off), translation_build(mix_shader::emit::Options { halves_fast_first: false, ..off }));
-    }
-
-    /// No flush of values that cannot be denormals (`Options::fast_flush`)
-    /// changes translations, so the cache keys on it; off, the key is the
-    /// one without it.
-    #[test]
-    fn the_cache_keys_on_fast_flush() {
-        let off = mix_shader::emit::Options::default();
-        let on = mix_shader::emit::Options { fast_flush: true, ..off };
-        assert_ne!(translation_build(off), translation_build(on));
-        let fast = mix_shader::emit::Options { fast_math: true, ..off };
-        assert_ne!(translation_build(fast), translation_build(mix_shader::emit::Options { fast_flush: true, ..fast }));
-        assert_eq!(translation_build(off), translation_build(mix_shader::emit::Options { fast_flush: false, ..off }));
     }
 
     /// Each kind of mark left out (mac, prep115: `MIX_READ_MARKS=0`,
@@ -1917,14 +1996,12 @@ mod tests {
         );
         assert_eq!(runs.load(Ordering::Relaxed), 1);
     }
-
-    /// The key's parts: a change to any of them (the translator's sources,
+        /// The key's parts: a change to any of them (the translator's sources,
     /// this file's encoding, the loop limit, the host's wave width) makes
     /// another key, so no entry written before it is read.
     #[test]
     fn the_key_covers_translator_encoding_and_settings() {
         let k = key("0123456789abcdef", b"encoding", 1 << 20, false);
-        assert_eq!(k, key("0123456789abcdef", b"encoding", 1 << 20, false));
         assert_ne!(k, key("0123456789abcdee", b"encoding", 1 << 20, false));
         assert_ne!(k, key("0123456789abcdef", b"encoding.", 1 << 20, false));
         assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 19, false));

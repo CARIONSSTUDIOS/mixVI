@@ -18,6 +18,15 @@
 //! [`screen`], from Belobug 18e57db): the title fills its lighting tables
 //! with such draws once, at the world's first frame.
 //!
+//! A wait pays only for what the workers finish while it lasts, so
+//! `MIX_PIPELINE_WAIT_QUEUE` gives the long budget only to a pipeline a
+//! worker is making, or while the queue is nearly drained ([`wait_queue`]).
+//!
+//! The budget is spent in the order the frame meets its missing pipelines, so
+//! the first one takes all of it; `MIX_PIPELINE_WAIT_FRAME_MS` puts a cap on
+//! the whole wait a frame spends, whatever the kind of pipeline
+//! ([`super::depth::frame_budget`]).
+//!
 //! shortcut: the budget (half a second of waiting per title frame) is a
 //! guess; a pass the title runs only once and whose pipeline takes longer
 //! is lost.
@@ -449,21 +458,37 @@ fn wait(p: &Pending, frame: u64) {
     if FRAME.swap(frame, Ordering::Relaxed) != frame {
         WAITED_US.store(0, Ordering::Relaxed);
     }
-    let budget = budget_for(
-        p.graphics.is_some(),
-        frame,
-        FIRST_USES.load(Ordering::Relaxed),
-        burst_threshold(),
+    let budget = super::depth::budget(
+        super::depth::frame_budget(
+            budget_for(
+                p.graphics.is_some(),
+                frame,
+                FIRST_USES.load(Ordering::Relaxed),
+                burst_threshold(),
+            ),
+            super::depth::wait_frame(),
+        ),
+        super::depth::Depth {
+            queued: waiting(),
+            taken: p.taken.load(Ordering::Relaxed),
+            shallow: super::depth::wait_queue(),
+        },
     );
     let left = budget.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
     if left.is_zero() {
         return;
     }
     let started = Instant::now();
+    let taken_only = wait_taken();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
     while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
+        let rest = screen::hold_for(
+            left.saturating_sub(started.elapsed()),
+            p.taken.load(Ordering::Relaxed),
+            taken_only,
+            graphics_budget(),
+        );
         if rest.is_zero() {
             break;
         }
@@ -472,7 +497,40 @@ fn wait(p: &Pending, frame: u64) {
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
-    WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let waited = started.elapsed().as_micros() as u64;
+    let frame_total = WAITED_US.fetch_add(waited, Ordering::Relaxed) + waited;
+    WAITED_ALL.fetch_add(waited, Ordering::Relaxed);
+    WAITED_FRAME_MOST.fetch_max(frame_total, Ordering::Relaxed);
+}
+
+/// The wait for pipelines since the last call: microseconds of it over all
+/// frames, and the most one frame of it took (for the frame line).
+pub(crate) fn wait_times() -> (u64, u64) {
+    (
+        WAITED_ALL.swap(0, Ordering::Relaxed),
+        WAITED_FRAME_MOST.swap(0, Ordering::Relaxed),
+    )
+}
+
+/// The wait for pipelines since the last [`wait_times`]: over all frames, and
+/// in the frame that took most of it.
+static WAITED_ALL: AtomicU64 = AtomicU64::new(0);
+static WAITED_FRAME_MOST: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the long budget is spent only on a pipeline a worker is making
+/// (`MIX_PIPELINE_WAIT_TAKEN=1`, off by default: the frame waits as it
+/// did).
+fn wait_taken() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("MIX_PIPELINE_WAIT_TAKEN");
+        if on {
+            tracing::info!(
+                "MIX_PIPELINE_WAIT_TAKEN: a draw or dispatch waits the long budget only for a pipeline a worker is making"
+            );
+        }
+        on
+    })
 }
 
 /// A screen pass's own wait (see [`screen`]): for `p`, to the end of the

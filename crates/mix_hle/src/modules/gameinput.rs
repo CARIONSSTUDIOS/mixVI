@@ -1,8 +1,8 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
 //! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
-//! and runs device callbacks on connect and disconnect.
+//! stand-in gamepad (`gameinput_keys.rs`'s layout). The keyboard is a device
+//! of its own too. A poll thread turns host state into readings (a new one per
+//! change) and runs device callbacks on connect and disconnect.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -12,19 +12,28 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use super::lock;
 use super::xasync::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
+use mix_core::config::{Input as MixInput, Layout as MixLayout};
+use mix_core::input::{Device as PromptDevice, Layer, set_device, set_layer};
+
 use crate::{HleExport, HleModule};
 
 // macOS port: input switches of our own (`MIX_INPUT_*`), off by default.
 #[path = "gameinput_mac.rs"]
 mod mac;
+// macOS port: the `[input]` layout: keys and mouse buttons to pad inputs.
+#[path = "gameinput_keys.rs"]
+mod keys;
+// macOS port: the mouse's motion to the right stick, until the title reads it.
+#[path = "gameinput_mouse.rs"]
+mod mouse;
 // macOS port: `MIX_KEYS=menu:<key>`, presses at the start screens by state.
 #[cfg(any(windows, test))]
 #[path = "gameinput_menu.rs"]
@@ -33,24 +42,17 @@ mod menu;
 // (benchmark routes).
 #[path = "gameinput_script.rs"]
 mod gameinput_script;
+// macOS port: `MIX_INPUT_RECORD=<file>`, the pad the title receives written
+// as a timeline `MIX_INPUT_SCRIPT` replays (a person's walk, once).
+#[path = "gameinput_record.rs"]
+mod gameinput_record;
 
-/// A `MIX_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
-/// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
-/// buttons).
+/// A `MIX_KEYS` key: one of the layout's key names (`gameinput_keys.rs`),
+/// so a script can press what the layout can send: a letter, a digit,
+/// `Enter`, `Esc`, `Tab`, `Back`, `Space`, the arrows.
 #[cfg(any(windows, test))]
 fn virtual_key(name: &str) -> Option<u8> {
-    Some(match name.trim() {
-        "Enter" => 0x0D,
-        "Esc" => 0x1B,
-        "Tab" => 0x09,
-        "Back" => 0x08,
-        "Up" => 0x26,
-        "Down" => 0x28,
-        "Left" => 0x25,
-        "Right" => 0x27,
-        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase(),
-        _ => return None,
-    })
+    keys::virtual_keys(name).and_then(|keys| keys.first().copied())
 }
 
 /// The documented errors.
@@ -66,21 +68,13 @@ const GAMEPAD_KIND: u32 = 0x4_0000;
 const STATUS_CONNECTED: u32 = 0x3;
 const ASYNC_ENUMERATION: u32 = 1;
 
-/// Gamepad buttons; the title maps each bit to one of its pad buttons.
-const MENU: u32 = 0x1;
-const VIEW: u32 = 0x2;
-const A: u32 = 0x4;
-const B: u32 = 0x8;
-const X: u32 = 0x10;
-const Y: u32 = 0x20;
-const UP: u32 = 0x40;
-const DOWN: u32 = 0x80;
-const LEFT: u32 = 0x100;
-const RIGHT: u32 = 0x200;
-const LEFT_SHOULDER: u32 = 0x400;
-const RIGHT_SHOULDER: u32 = 0x800;
-const LEFT_STICK: u32 = 0x1000;
-const RIGHT_STICK: u32 = 0x2000;
+/// Gamepad buttons; the title maps each bit to one of its pad buttons. The
+/// bits are `mix_core`'s, so the layout's rows and the prompts' key caps
+/// cannot drift apart.
+pub(crate) use mix_core::input::{
+    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, RIGHT, RIGHT_SHOULDER, RIGHT_STICK, UP,
+    VIEW, X, Y,
+};
 
 /// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
 const PADS: usize = 4;
@@ -92,25 +86,38 @@ const DEVICES: usize = PADS + 2;
 const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
-/// The keyboard's stand-in gamepad (virtual key, button); `docs/macos.md`
-/// lists it under Controls.
-/// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
-    (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
-    (0x0D, A),    // Enter
-    (0x08, B),    // Backspace
-    (b'X', X),
-    (b'Y', Y),
-    (0x26, UP), // arrows
-    (0x28, DOWN),
-    (0x25, LEFT),
-    (0x27, RIGHT),
-    (b'Q', LEFT_SHOULDER),
-    (b'E', RIGHT_SHOULDER),
-    (b'F', LEFT_STICK),
-    (b'H', RIGHT_STICK),
-];
+/// The `[input]` section of `mix.toml`, as `run.rs` hands it over
+/// (`use_input`), or its defaults.
+static SETTINGS: OnceLock<MixInput> = OnceLock::new();
+
+/// macOS port: `[input] mouse = 'cursor'`: the pointer read instead of raw
+/// input, for a Wine that delivers no `WM_INPUT`.
+static CURSOR_MODE: AtomicBool = AtomicBool::new(false);
+
+/// macOS port: hands `[input]` to the runtime, before the title runs.
+pub fn use_input(input: &MixInput) {
+    tracing::info!(
+        layout = ?input.layout,
+        mouse = ?input.mouse,
+        sensitivity = input.mouse_sensitivity,
+        deadzone = input.mouse_deadzone,
+        keys = input.keys.len(),
+        "input: the key layout and the mouse ([input] in mix.toml)"
+    );
+    CURSOR_MODE.store(
+        input.mouse == mix_core::config::Mouse::Cursor,
+        Ordering::Relaxed,
+    );
+    // The prompts' key caps are the pc layout's; the console one keeps the
+    // title's own pictures.
+    mix_core::input::set_layout(input.layout);
+    let _ = SETTINGS.set(input.clone());
+}
+
+/// The `[input]` section, or its defaults.
+fn input() -> MixInput {
+    SETTINGS.get().cloned().unwrap_or_default()
+}
 
 /// A gamepad reading: triggers 0 to 1, sticks -1 to 1 (up positive).
 #[repr(C)]
@@ -123,6 +130,158 @@ struct PadState {
     left_y: f32,
     right_x: f32,
     right_y: f32,
+}
+
+/// The stand-in window's title: the title's own text, then the input layer
+/// (`docs/plans/keyboard-mouse.md`: a wrong layer is visible at once).
+#[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct Title {
+    /// The title's own window text, without the layer.
+    base: Vec<u16>,
+    layer: Option<Layer>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Title {
+    /// The text the stand-in shows, NUL-terminated.
+    fn shown(&self) -> Vec<u16> {
+        let mut shown = self.base.clone();
+        if let Some(layer) = self.layer {
+            if !shown.is_empty() {
+                shown.extend(" - ".encode_utf16());
+            }
+            shown.extend(layer.name().encode_utf16());
+        }
+        shown.push(0);
+        shown
+    }
+}
+
+/// macOS port: the window title `lifecycle.rs` gives the stand-in.
+static TITLE: Mutex<Title> = Mutex::new(Title {
+    base: Vec::new(),
+    layer: None,
+});
+
+/// macOS port: `WM_INPUT` on the stand-in window (`lifecycle.rs`): the mouse's
+/// motion since the last poll.
+#[cfg(windows)]
+pub(crate) fn mouse_input(lparam: isize) {
+    mouse::raw_input(lparam);
+}
+
+/// macOS port: `WM_SETCURSOR` on the stand-in window: whether the pointer is
+/// ours to keep hidden (true: answer 1, no default handling).
+#[cfg(windows)]
+pub(crate) fn mouse_cursor() -> bool {
+    mouse::set_cursor()
+}
+
+/// macOS port: the stand-in's title (`lifecycle.rs` shows it).
+#[cfg(windows)]
+pub(crate) fn window_title() -> Vec<u16> {
+    lock(&TITLE).shown()
+}
+
+/// macOS port: the title's own window text, as `lifecycle.rs` reads it; the
+/// stand-in shows this and the layer.
+#[cfg(windows)]
+pub(crate) fn set_window_text(text: &[u16]) {
+    lock(&TITLE).base = text.iter().copied().take_while(|&c| c != 0).collect();
+}
+
+/// macOS port: shows `layer` in the stand-in's title, and logs the flip.
+fn show_layer(layer: Layer) {
+    tracing::info!(layer = layer.name(), "input layer");
+    set_layer(layer);
+    let mut title = lock(&TITLE);
+    title.layer = Some(layer);
+    drop(title);
+    #[cfg(windows)]
+    crate::modules::lifecycle::retitle();
+}
+
+/// The mouse since the last poll: its motion in pixels (screen axes, `dy`
+/// down) and the buttons held, as the keys the layout folds.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Motion {
+    dx: f32,
+    dy: f32,
+    buttons: Vec<KeyState>,
+}
+
+/// A few pixels of mouse movement are a real input, a smaller jitter is not.
+const MOVED: f32 = 3.0;
+
+/// The device that last sent a real input. What it decides is which prompts
+/// the screen shows: pick up the pad and they are pad buttons again, touch the
+/// mouse and they are keys (`docs/plans/keyboard-mouse.md`, "Last used device
+/// wins"). This replaces the `when_pad` setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Active {
+    /// Nothing has been touched yet.
+    #[default]
+    Nothing,
+    /// The keyboard or the mouse.
+    Keys,
+    /// A real pad.
+    Pad,
+}
+
+impl Active {
+    /// What phase 2's key pictures are for; `None` before a first input.
+    fn name(self) -> Option<&'static str> {
+        match self {
+            Active::Nothing => None,
+            Active::Keys => Some("keyboard and mouse"),
+            Active::Pad => Some("pad"),
+        }
+    }
+
+    /// One poll: whether the keys or the mouse saw a real input, and whether a
+    /// pad did. `Some(device)` when the device in use changed.
+    fn step(&mut self, keys: bool, pad: bool) -> Option<Active> {
+        let used = if keys {
+            Active::Keys
+        } else if pad {
+            Active::Pad
+        } else {
+            return None;
+        };
+        if *self == used {
+            return None;
+        }
+        *self = used;
+        Some(used)
+    }
+}
+
+/// Whether `pad` is off rest: a button, a trigger, or a stick past the dead
+/// zone a title applies anyway.
+fn used(pad: &PadState) -> bool {
+    pad.buttons != 0
+        || pad.left_trigger > 0.1
+        || pad.right_trigger > 0.1
+        || [pad.left_x, pad.left_y, pad.right_x, pad.right_y]
+            .iter()
+            .any(|axis| axis.abs() > 0.1)
+}
+
+/// macOS port: the device the screen's prompts belong to, from `last_device`;
+/// one line per change is logged beside it.
+static LAST_DEVICE: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// macOS port: the device that last sent a real input, which the prompts
+/// belong to: `Some("keyboard and mouse")`, `Some("pad")`, or `None` before
+/// the first one. Phase 2 draws key pictures while this says the keys.
+pub fn last_device() -> Option<&'static str> {
+    *lock(&LAST_DEVICE)
+}
+
+/// The virtual keys of `keys`, the form the layout folds.
+fn held_keys(keys: &[KeyState]) -> Vec<u8> {
+    keys.iter().map(|k| k.virtual_key).collect()
 }
 
 /// One key held down: scan code (0xE0xx when extended), character, key.
@@ -143,6 +302,11 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    /// Mouse motion since the last call; `None` while the title's window
+    /// lacks focus (nothing is pending then).
+    fn mouse(&mut self) -> Option<Motion> {
+        None
+    }
     /// Scripted diagnostic keys (`MIX_KEYS`), independent of focus.
     #[cfg(any(test, feature = "diagnostics"))]
     fn scripted_keys(&mut self) -> Vec<KeyState> {
@@ -152,29 +316,10 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
-    let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
-    }
-}
-
 /// Combines `extra` (from `MIX_KEYS`) onto `base` (a physical host pad).
+/// Only the scripted keys use it — `MIX_INPUT_SCRIPT`'s pad replaces the
+/// pad rather than adding to it — so it lives with them.
+#[cfg(any(test, feature = "diagnostics"))]
 fn merge_pad(base: PadState, extra: PadState) -> PadState {
     PadState {
         buttons: base.buttons | extra.buttons,
@@ -187,22 +332,40 @@ fn merge_pad(base: PadState, extra: PadState) -> PadState {
     }
 }
 
-/// The keyboard's stand-in pad: the keys, the scripted ones (`MIX_KEYS`)
-/// over them, and the input script's pad (`MIX_INPUT_SCRIPT`) last.
-fn stand_in(keys: &[KeyState], scripted: &[KeyState], script: Option<PadState>) -> PadState {
-    let pad = fallback(keys);
+/// The keyboard's stand-in pad: the layout's fold of the keys, with the
+/// scripted ones (`MIX_KEYS`, always in the console table) over it — or,
+/// while an input script runs (`MIX_INPUT_SCRIPT`), that script's pad and
+/// nothing of the user's.
+fn stand_in(
+    layout: &keys::Layout,
+    layer: Layer,
+    held: &[u8],
+    look: (f32, f32),
+    scripted: &[KeyState],
+    script: Option<PadState>,
+) -> PadState {
+    // macOS port: while a route runs its pad is the pad, exactly. The keys the
+    // user holds, the mouse's look and `MIX_KEYS` are their own input, and
+    // a benchmark must not be disturbed by a hand left on the desk.
+    if let Some(script) = script {
+        return script;
+    }
+    let mut pad = layout.fold(layer, held);
+    // The mouse turns the right stick (`[input] layout = 'pc'`); a key row
+    // that sends it too adds to it.
+    if layout.pc() {
+        pad.right_x = (pad.right_x + look.0).clamp(-1.0, 1.0);
+        pad.right_y = (pad.right_y + look.1).clamp(-1.0, 1.0);
+    }
     #[cfg(any(test, feature = "diagnostics"))]
     let pad = if scripted.is_empty() {
         pad
     } else {
-        merge_pad(pad, fallback(scripted))
+        merge_pad(pad, keys::console_fold(scripted))
     };
     #[cfg(not(any(test, feature = "diagnostics")))]
     let _ = scripted;
-    match script {
-        Some(script) => merge_pad(pad, script),
-        None => pad,
-    }
+    pad
 }
 
 /// Applies `scripted` keys to the first connected host pad, so `MIX_KEYS`
@@ -212,7 +375,7 @@ fn merge_scripted(pads: &mut [Option<PadState>; PADS], scripted: &[KeyState]) {
     if scripted.is_empty() {
         return;
     }
-    let extra = fallback(scripted);
+    let extra = keys::console_fold(scripted);
     if let Some(pad) = pads.iter_mut().flatten().next() {
         *pad = merge_pad(*pad, extra);
     }
@@ -418,6 +581,20 @@ struct State {
     mac: mac::Mac,
     /// macOS port: `MIX_INPUT_SCRIPT`'s timeline (`gameinput_script.rs`).
     script: Option<gameinput_script::Runner>,
+    /// macOS port: `MIX_INPUT_RECORD`'s file (`gameinput_record.rs`).
+    record: Option<gameinput_record::Recorder>,
+    /// macOS port: the `[input]` layout the keys fold through.
+    keys: keys::Layout,
+    /// macOS port: the layer, and the keys that change it.
+    flip: keys::Flipper,
+    /// macOS port: the mouse's motion the title has not read yet.
+    look: mouse::Look,
+    /// macOS port: whether the pointer is captured, and what frees it.
+    pointer: mouse::Pointer,
+    /// The click that recaptured the pointer, swallowed until it comes up.
+    swallow: bool,
+    /// macOS port: the device the prompts belong to.
+    active: Active,
 }
 
 pub struct Hub {
@@ -456,14 +633,25 @@ impl Hub {
             devices: std::array::from_fn(|index| Device::new(index, one_pad)),
             source: Mutex::new(source),
             one_pad,
-            state: Mutex::new(State {
-                slots: Default::default(),
-                seen_input: [false; PADS],
-                callbacks: Vec::new(),
-                pending: Vec::new(),
-                running: Vec::new(),
-                mac: mac::Mac::default(),
-                script: None,
+            state: Mutex::new({
+                let input = input();
+                let layout = keys::Layout::new(&input);
+                State {
+                    slots: Default::default(),
+                    seen_input: [false; PADS],
+                    callbacks: Vec::new(),
+                    pending: Vec::new(),
+                    running: Vec::new(),
+                    mac: mac::Mac::default(),
+                    script: None,
+                    record: None,
+                    flip: keys::Flipper::new(&input),
+                    keys: layout,
+                    look: mouse::Look::new(input.mouse_sensitivity, input.mouse_deadzone),
+                    pointer: mouse::Pointer::default(),
+                    swallow: false,
+                    active: Active::default(),
+                }
             }),
             returned: Condvar::new(),
         }));
@@ -479,10 +667,29 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source, mac::one_pad_from_env());
+        // The pc layout drives one pad from the keyboard, the mouse and any
+        // real pad at once, so the title reads one device (`MIX_ONE_PAD`'s
+        // route, `gameinput_mac.rs`); the console layout keeps today's
+        // enumeration.
+        let one_pad = mac::one_pad_from_env();
+        let pc = input().layout == MixLayout::Pc;
+        if pc && !one_pad {
+            tracing::info!(
+                "input: one pad, fed by the keyboard, the mouse and any connected pad (the pc layout)"
+            );
+        }
+        let hub = Hub::new(source, pc || one_pad);
+        if pc {
+            lock(&TITLE).layer = Some(Layer::OnFoot);
+            // The title may have its window already.
+            #[cfg(windows)]
+            crate::modules::lifecycle::retitle();
+        }
         hub.state().mac = mac::Mac::from_env();
         // macOS port: the benchmark route, if this run was given one.
         hub.state().script = gameinput_script::Runner::from_env();
+        // macOS port: the walk this run records, if it was asked to.
+        hub.state().record = gameinput_record::Recorder::from_env();
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -499,18 +706,26 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, scripted) = {
+        let (pads, keys, scripted, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             #[cfg(any(test, feature = "diagnostics"))]
             let scripted = source.scripted_keys();
             #[cfg(not(any(test, feature = "diagnostics")))]
             let scripted: [KeyState; 0] = [];
-            (pads, source.keys(), scripted)
+            // Keys first: the focus edge they track (`MIX_INPUT_REFOCUS`)
+            // has to be seen before the mouse's buttons are filtered too.
+            let keys = source.keys();
+            (pads, keys, scripted, source.mouse())
         };
-        let events = self
-            .state()
-            .poll(&self.devices, self.one_pad, pads, keys, &scripted);
+        let events = self.state().poll(
+            &self.devices,
+            self.one_pad,
+            pads,
+            keys,
+            mouse,
+            &scripted,
+        );
         self.deliver(events);
     }
 
@@ -556,19 +771,22 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: Option<Motion>,
         scripted: &[KeyState],
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         // macOS port: `MIX_INPUT_SCRIPT` (gameinput_script.rs): the pad a
         // route's timeline gives, and what it did since the last poll.
-        let script = self.script.as_mut().map(|script| {
+        let script = self.script.as_mut().and_then(|script| {
             let (frames, _) = mix_gpu::queue::last_presented();
             let (pad, lines) = script.step(now as f64 / 1_000_000.0, frames);
             for line in &lines {
                 tracing::info!("{line}");
             }
-            pad
+            // A route whose last line is behind us is over: its pad is no
+            // longer offered, and the user's own input comes back.
+            script.running().then_some(pad)
         });
         // A wireless receiver answers for a switched-off pad with an all-zero
         // report; ignore a slot until its current connection reports input.
@@ -589,7 +807,97 @@ impl State {
             self.seen_input = [false; PADS];
         }
         self.mac.dead_zones(&mut pads);
-        let keyboard = stand_in(&keys, scripted, script);
+        // A pad has sent a real input on this poll.
+        let pad_used = pads.iter().flatten().any(used);
+        // macOS port: the pointer. Esc frees it, so the pause menu has one;
+        // losing the window's focus frees it; a click in the window takes it
+        // back. Off it, no motion reaches the view.
+        let focused = mouse.is_some();
+        let Motion { dx, dy, mut buttons } = mouse.unwrap_or_default();
+        let esc = keys.iter().any(|key| key.virtual_key == 0x1B);
+        let click = buttons.iter().any(|b| b.virtual_key == keys::LEFT_BUTTON);
+        // macOS port: while a route runs (`MIX_INPUT_SCRIPT`) the pointer
+        // is freed and never taken — asked off the focus, `Pointer::step` lets
+        // it go and waits for a click to take it back — so the window does not
+        // clip it (`keep_clipped` asks `may_clip(focused, captured)`) and the
+        // Mac stays usable through a scripted run.
+        let scripted_run = script.is_some();
+        // The console layout has no mouse: the pointer stays the window's.
+        let step = if scripted_run {
+            self.pointer.step(false, false, false)
+        } else if self.keys.pc() {
+            self.pointer.step(focused, esc, click)
+        } else {
+            mouse::Step::Nothing
+        };
+        match step {
+            mouse::Step::Take => mouse::take(),
+            mouse::Step::LetGo => mouse::let_go(),
+            mouse::Step::Nothing => {}
+        }
+        // The click that took the pointer back does not fire, for as long as
+        // it is held (a click lasts 50-150 ms, many polls), and while the
+        // pointer is free no button reaches the game.
+        if click && step == mouse::Step::Take {
+            self.swallow = true;
+        }
+        if !click {
+            self.swallow = false;
+        }
+        if !self.pointer.captured() {
+            buttons.clear();
+        } else if self.swallow {
+            buttons.retain(|b| b.virtual_key != keys::LEFT_BUTTON);
+        }
+        // The motion since the title's last reading. While the pointer is
+        // free nothing is pending, and what a warp left behind is dropped
+        // rather than applied later.
+        if self.pointer.captured() {
+            self.look.add(dx, dy);
+        } else {
+            self.look.clear();
+        }
+        let mut held = held_keys(&keys);
+        // The mouse's buttons are the layout's; the keyboard's own reading
+        // carries none of them.
+        held.extend(buttons.iter().map(|button| button.virtual_key));
+        // macOS port: with a route running the title reads the route's pad and
+        // nothing else, so the keys it could read through the keyboard device
+        // are not the user's either — and with none held, no resync flip and
+        // no prompt-device switch comes from their hands.
+        let (keys, held) = if scripted_run {
+            (Vec::new(), Vec::new())
+        } else {
+            (keys, held)
+        };
+        // Which device the prompts belong to now, and one line per change.
+        let moved = self.pointer.captured() && dx.hypot(dy) >= MOVED;
+        if let Some(active) = self.active.step(!held.is_empty() || moved, pad_used) {
+            tracing::info!(
+                device = active.name().unwrap_or_default(),
+                "input prompts belong to this device"
+            );
+            *lock(&LAST_DEVICE) = active.name();
+            set_device(match active {
+                Active::Pad => PromptDevice::Pad,
+                _ => PromptDevice::Keys,
+            });
+        }
+        // macOS port: the resync key on its press, and `[input] enter_or_leave`
+        // on its release when one is named.
+        if self.keys.pc()
+            && let Some(layer) = self.flip.step(&held)
+        {
+            show_layer(layer);
+        }
+        let keyboard = stand_in(
+            &self.keys,
+            self.flip.layer(),
+            &held,
+            self.look.stick(),
+            scripted,
+            script,
+        );
         if one_pad {
             return self.poll_one_pad(devices, pads, keys, keyboard, now, events);
         }
@@ -598,12 +906,17 @@ impl State {
         #[cfg(not(any(test, feature = "diagnostics")))]
         let _ = (&mut pads, scripted);
         let any_pad = pads.iter().any(Option::is_some);
+        let mut host: Option<PadState> = None;
         for (slot, pad) in pads.into_iter().enumerate() {
             let pad = self.mac.latch(slot, pad, now);
+            host = host.or(pad);
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         let fallback = (!any_pad).then_some(keyboard);
         let fallback = self.mac.latch(FALLBACK, fallback, now);
+        // macOS port: the pad the title reads here is a host pad's, or the
+        // keyboard's stand-in while none is connected (`MIX_INPUT_RECORD`).
+        self.record(host.or(fallback), now);
         self.update(
             devices,
             FALLBACK,
@@ -634,9 +947,32 @@ impl State {
         let pad = self
             .mac
             .latch(FALLBACK, Some(mac::one_pad(keyboard, &pads)), now);
+        // macOS port: the one pad the title reads is what a recording keeps
+        // (`MIX_INPUT_RECORD`).
+        self.record(pad, now);
         self.update(devices, FALLBACK, pad.map(Value::Pad), now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
+    }
+
+    /// macOS port: hands the pad the title receives to the recorder
+    /// (`MIX_INPUT_RECORD`), in the game seconds the scripts count in.
+    fn record(&mut self, pad: Option<PadState>, now: u64) {
+        let Some(pad) = pad else { return };
+        let Some(record) = self.record.as_mut() else {
+            return;
+        };
+        let (frames, _) = mix_gpu::queue::last_presented();
+        record.step(pad, now as f64 / 1_000_000.0, frames);
+    }
+
+    /// macOS port: the title took a reading of device `index`. The mouse's
+    /// motion is spent: the next stick is the motion after this one, so a
+    /// still mouse hands a centred stick.
+    fn handed(&mut self, index: usize) {
+        if index == FALLBACK {
+            self.look.clear();
+        }
     }
 
     /// Records a device's state: a reading when it changed, callbacks when
@@ -799,6 +1135,7 @@ extern "system" fn current_reading(
         && let Some(index) = handed
     {
         state.mac.handed(index, now());
+        state.handed(index);
     }
     hr
 }
@@ -893,6 +1230,7 @@ extern "system" fn temporal_reading(
     let hr = hand(out, history.iter().rev().find(|r| r.timestamp <= time));
     if hr == S_OK {
         state.mac.handed(index, now());
+        state.handed(index);
     }
     hr
 }
@@ -1124,6 +1462,10 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    // macOS port: `MIX_INPUT_SIGNAL_PROBE`, the search for a real vehicle
+    // signal: the levels the title drives the pad with, and the layer, once a
+    // second (gameinput_mac.rs). Nothing changes for the pad itself.
+    mac::probe_rumble(low, high, now());
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The host pads the one pad takes in (asking the host again here would
     // move the pad watchdog's and watch's counts).
@@ -1346,6 +1688,9 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         /// macOS port: `MIX_INPUT_REFOCUS`.
         refocus: super::mac::Refocus,
+        /// The same filter for the mouse buttons, which the keyboard's list
+        /// leaves out (they are below 0x08).
+        buttons: super::mac::Refocus,
         /// macOS port: `MIX_INPUT_WATCH`.
         watch: super::mac::Watch,
         /// macOS port: `MIX_PAD_REARM`.
@@ -1394,6 +1739,50 @@ mod host {
             let packet = state.dwPacketNumber;
             self.watch.pad(slot, Some((pad, packet)), now());
             self.rearm.pad(slot, Some(Some((pad, packet))), now())
+        }
+
+        fn mouse(&mut self) -> Option<Motion> {
+            // Drained every poll: what a free pointer moved is never applied
+            // when it is taken back.
+            let (dx, dy) = if super::CURSOR_MODE.load(Ordering::Relaxed) {
+                // While the pointer is free (the pause menu, or after
+                // Cmd-Tab) it is left where it is, or it could not reach a
+                // menu item.
+                if super::mouse::captured() {
+                    super::mouse::cursor_motion()
+                } else {
+                    (0.0, 0.0)
+                }
+            } else {
+                super::mouse::motion()
+            };
+            let focused = focused();
+            // The window in front can change (the first capture can come
+            // before the title's window exists); the pointer stays in it. A
+            // poll that loses the focus does not clip: the capture is still
+            // set and the window in front is another app's.
+            super::mouse::keep_clipped(focused);
+            // The five buttons are polled, not messaged, and filtered like the
+            // keys: Wine can leave one down that was let go in another app.
+            let mut held: Vec<u8> = if focused {
+                super::keys::BUTTONS
+                    .iter()
+                    .copied()
+                    // SAFETY: plain queries.
+                    .filter(|&button| unsafe { GetAsyncKeyState(i32::from(button)) } < 0)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.buttons.filter(focused, &mut held);
+            if !focused {
+                return None;
+            }
+            Some(Motion {
+                dx,
+                dy,
+                buttons: held.into_iter().map(key_state).collect(),
+            })
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -1631,6 +2020,8 @@ mod tests {
         keys: Vec<KeyState>,
         scripted: Vec<KeyState>,
         rumble: Vec<(usize, u16, u16)>,
+        /// `None` while the window lacks focus.
+        mouse: Option<Motion>,
     }
 
     struct Fake(Arc<Mutex<FakeHost>>);
@@ -1641,6 +2032,9 @@ mod tests {
         }
         fn keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().keys.clone()
+        }
+        fn mouse(&mut self) -> Option<Motion> {
+            self.0.lock().unwrap().mouse.clone()
         }
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             self.0.lock().unwrap().scripted.clone()
@@ -1659,6 +2053,24 @@ mod tests {
         let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad);
         hub.poll();
         (hub, host)
+    }
+
+    /// The mouse with `dx`, `dy` and no buttons held.
+    fn motion(dx: f32, dy: f32) -> Motion {
+        Motion {
+            dx,
+            dy,
+            buttons: Vec::new(),
+        }
+    }
+
+    /// The mouse, still, holding `buttons`.
+    fn holding(buttons: &[u8]) -> Motion {
+        Motion {
+            dx: 0.0,
+            dy: 0.0,
+            buttons: buttons.iter().copied().map(key).collect(),
+        }
     }
 
     fn key(virtual_key: u8) -> KeyState {
@@ -1824,6 +2236,39 @@ mod tests {
     }
 
     /// `MIX_INPUT_SCRIPT`: while a route runs, its pad is the only pad.
+    /// `MIX_INPUT_RECORD` keeps the pad the title reads: the one pad of the
+    /// `pc` layout, with the host pad merged into the keyboard's stand-in, and
+    /// the keyboard's own keys, in the seconds the scripts count in.
+    #[test]
+    fn the_recorder_keeps_the_pad_the_title_reads() {
+        let (hub, host) = fake_with(true);
+        let path = std::env::temp_dir().join(format!(
+            "mixvi-record-{}-{:?}.txt",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let file = path.to_str().expect("a UTF-8 temp path").to_owned();
+        hub.state().record = Some(gameinput_record::Recorder::of(&file).expect("a recorder"));
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: B,
+            left_y: 1.0,
+            ..Default::default()
+        });
+        hub.poll();
+        // The keyboard presses into the same pad, as `MIX_KEYS` does.
+        host.lock().unwrap().keys = vec![key(0x0D)];
+        hub.poll();
+        // Close the file before reading it.
+        let _ = hub.state().record.take();
+        let text = std::fs::read_to_string(&path).expect("the recording");
+        let _ = std::fs::remove_file(&path);
+        assert!(text.starts_with("# Recorded by MIX_INPUT_RECORD"), "{text}");
+        assert!(text.contains("clock game"), "{text}");
+        assert!(text.contains(" B down"), "{text}");
+        assert!(text.contains(" LY 1.00"), "{text}");
+        assert!(text.contains(" A down"), "{text}");
+    }
+
     #[test]
     fn the_input_script_takes_the_host_pads_place() {
         let (hub, host) = fake_with(true);
@@ -1850,12 +2295,81 @@ mod tests {
         assert_eq!(current(hub, GAMEPAD_KIND, 0), Err(DEVICE_DISCONNECTED));
         release(routed);
 
-        // The keyboard still presses into the same pad, as `MIX_KEYS` does.
+        // The keyboard does not: while the route runs the title reads the
+        // route's pad and nothing the user holds.
         host.lock().unwrap().keys = vec![key(0x0D)];
         hub.poll();
-        let both = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        assert_eq!((pad(both).buttons, pad(both).left_y), (A, 1.0));
-        release(both);
+        let quiet = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!((pad(quiet).buttons, pad(quiet).left_y), (0, 1.0));
+        release(quiet);
+    }
+
+    /// `MIX_INPUT_SCRIPT`: while a route runs the title's own input is not
+    /// the user's. The keys they hold and the mouse's look are ignored, so a
+    /// hand left on the desk cannot disturb a benchmark.
+    #[test]
+    fn a_route_ignores_the_keys_and_the_mouse_the_user_holds() {
+        let (hub, host) = fake_with(true);
+        // The window has the focus, so the mouse would drive the view (30 px
+        // is half deflection at 1.0) if it were read.
+        host.lock().unwrap().mouse = Some(motion(30.0, 0.0));
+        let route = gameinput_script::parse("clock frame\n0.0 LY 1.0 600.0\n").expect("parses");
+        hub.state().script =
+            Some(gameinput_script::Runner::of("test.txt".into(), route, 1.0 / 15.0));
+        // Enter sends A through the pc layout's table.
+        host.lock().unwrap().keys = vec![key(0x0D)];
+        hub.poll();
+        let routed = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let state = pad(routed);
+        // The route's pad, exactly: no A from the keyboard, no look on the
+        // right stick.
+        assert_eq!(
+            (state.buttons, state.left_y, state.right_x, state.right_y),
+            (0, 1.0, 0.0, 0.0),
+            "the route's pad is the pad"
+        );
+        release(routed);
+    }
+
+    /// The other side of it: once the route's last line is behind us the keys
+    /// are the title's again.
+    #[test]
+    fn the_keys_come_back_when_the_route_is_spent() {
+        let (hub, host) = fake_with(true);
+        let route = gameinput_script::parse("clock frame\n0.0 LY 1.0 1.0\n").expect("parses");
+        let mut runner = gameinput_script::Runner::of("test.txt".into(), route, 1.0 / 15.0);
+        // Played past its last frame through the runner itself: the poll's
+        // frame count does not move on the host, so the clock cannot get there
+        // by polling.
+        let _ = runner.step(0.0, 2);
+        hub.state().script = Some(runner);
+        host.lock().unwrap().keys = vec![key(0x0D)];
+        hub.poll();
+        let back = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!((pad(back).buttons, pad(back).left_y), (A, 0.0));
+        release(back);
+    }
+
+    /// While a route runs the pointer is not captured, so the window does not
+    /// clip it and the Mac stays usable. Clipping asks `may_clip(focused,
+    /// captured)`, so a pointer that is not captured is never clipped.
+    #[test]
+    fn a_route_frees_the_pointer_and_a_click_takes_it_back_after() {
+        let (hub, host) = fake_with(true);
+        // The window has the focus, which is when the pc layout takes it.
+        host.lock().unwrap().mouse = Some(motion(0.0, 0.0));
+        let route = gameinput_script::parse("clock frame\n0.0 LY 1.0 600.0\n").expect("parses");
+        hub.state().script =
+            Some(gameinput_script::Runner::of("test.txt".into(), route, 1.0 / 15.0));
+        hub.poll();
+        assert!(!hub.state().pointer.captured(), "the pointer stays the user's");
+        hub.poll();
+        assert!(!hub.state().pointer.captured(), "still the user's");
+        // The route over, the next click takes it back as it always did.
+        hub.state().script = None;
+        host.lock().unwrap().mouse = Some(holding(&[keys::LEFT_BUTTON]));
+        hub.poll();
+        assert!(hub.state().pointer.captured(), "a click takes it back");
     }
 
     /// Off (the default), the stand-in has no motors and its rumble goes
@@ -1985,6 +2499,204 @@ mod tests {
         }
     }
 
+    /// The mouse's motion turns the right stick, stays there until the title
+    /// reads it (a slow frame loses nothing), and the reading spends it (a
+    /// still mouse hands a centred stick).
+    #[test]
+    fn the_mouse_turns_the_right_stick_until_the_title_reads_it() {
+        let (hub, host) = fake();
+        host.lock().unwrap().mouse = Some(motion(30.0, 0.0));
+        hub.poll();
+        // No new motion: what the title has not read may not be lost.
+        host.lock().unwrap().mouse = Some(Motion::default());
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).right_x, 0.5);
+        release(r);
+        // The reading spent it.
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!((pad(r).right_x, pad(r).right_y), (0.0, 0.0));
+        release(r);
+        // A diagonal is no faster than a straight move, and screen down is
+        // stick down.
+        host.lock().unwrap().mouse = Some(motion(120.0, 120.0));
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        let (x, y) = (pad(r).right_x, pad(r).right_y);
+        assert!(x.hypot(y) <= 1.0 + 1e-6, "{x} {y}");
+        assert!(x > 0.0 && y < 0.0, "down is down: {x} {y}");
+        release(r);
+    }
+
+    /// The mouse's buttons reach the pad through the layout's rows, and never
+    /// the keyboard's own reading.
+    #[test]
+    fn the_mouse_buttons_reach_the_pad_but_not_the_keyboard() {
+        let (hub, host) = fake();
+        host.lock().unwrap().mouse = Some(holding(&[keys::BUTTONS[1]]));
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).left_trigger, 1.0, "the right button aims");
+        release(r);
+        let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+        let count = slot::<extern "system" fn(*const Reading) -> u32, _>(r, 0x70);
+        assert_eq!(count(r), 0, "a button is no key of the keyboard's");
+        release(r);
+        // The left button fires.
+        host.lock().unwrap().mouse = Some(holding(&[keys::LEFT_BUTTON]));
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).right_trigger, 1.0, "the left button fires");
+        release(r);
+    }
+
+    /// Esc frees the pointer for the pause menu, and the click that takes it
+    /// back does not fire.
+    #[test]
+    fn a_click_takes_the_pointer_back_without_firing() {
+        let (hub, host) = fake();
+        host.lock().unwrap().mouse = Some(Motion::default());
+        hub.poll();
+        // Esc: the menu, and the pointer free.
+        host.lock().unwrap().keys = vec![key(0x1B)];
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).buttons, MENU, "Esc is the pause menu");
+        release(r);
+        // A click takes it back, and is swallowed.
+        host.lock().unwrap().keys.clear();
+        host.lock().unwrap().mouse = Some(holding(&[keys::LEFT_BUTTON]));
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r), PadState::default(), "the recapturing click is swallowed");
+        release(r);
+        // Still held on the next polls (a click lasts 50-150 ms), it stays
+        // swallowed.
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).right_trigger, 0.0, "the recapturing click is swallowed until it comes up");
+        release(r);
+        // Let go, then a new click fires.
+        host.lock().unwrap().mouse = Some(Motion::default());
+        hub.poll();
+        host.lock().unwrap().mouse = Some(holding(&[keys::LEFT_BUTTON]));
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).right_trigger, 1.0, "the next click fires");
+        release(r);
+    }
+
+    /// Off the focus: no motion, no buttons, and what was pending is dropped.
+    #[test]
+    fn without_the_focus_the_mouse_moves_nothing() {
+        let (hub, host) = fake();
+        host.lock().unwrap().mouse = Some(motion(30.0, 0.0));
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).right_x, 0.5);
+        release(r);
+        // Cmd-Tab away: what was pending goes with the focus, buttons too.
+        host.lock().unwrap().mouse = Some(holding(&[keys::LEFT_BUTTON]));
+        hub.poll();
+        host.lock().unwrap().mouse = Some(motion(12.0, 0.0));
+        hub.poll();
+        host.lock().unwrap().mouse = None;
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r), PadState::default());
+        release(r);
+        // Back, with no motion since: still centred.
+        host.lock().unwrap().mouse = Some(Motion::default());
+        hub.poll();
+        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r).right_x, 0.0);
+        release(r);
+    }
+
+    /// The prompts belong to the device that last sent a real input.
+    #[test]
+    fn the_last_used_device_follows_the_input() {
+        let mut active = Active::default();
+        assert_eq!(active.step(false, false), None, "nothing touched yet");
+        assert_eq!(active.name(), None);
+        assert_eq!(active.step(true, false), Some(Active::Keys));
+        assert_eq!(active.step(true, true), None, "already the keys");
+        assert_eq!(active.step(false, true), Some(Active::Pad));
+        assert_eq!(active.step(false, true), None);
+        // A key and a pad at once: the keys, as a mouse move and a pad are.
+        assert_eq!(active.step(true, true), Some(Active::Keys));
+        assert_eq!(Active::Keys.name(), Some("keyboard and mouse"));
+        assert_eq!(Active::Pad.name(), Some("pad"));
+    }
+
+    /// A pad takes the prompts from the keys on its first input and gives them
+    /// back on theirs; a still stick and a still mouse change nothing.
+    #[test]
+    fn a_pad_and_the_keys_hand_the_prompts_back_and_forth() {
+        let (hub, host) = fake();
+        host.lock().unwrap().keys = vec![key(b'W')];
+        hub.poll();
+        assert_eq!(hub.state().active, Active::Keys);
+        host.lock().unwrap().keys.clear();
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        hub.poll();
+        assert_eq!(hub.state().active, Active::Pad);
+        // A stick that does not leave the dead zone is no input.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            left_x: 0.05,
+            ..Default::default()
+        });
+        hub.poll();
+        assert_eq!(hub.state().active, Active::Pad);
+        // The mouse's motion is.
+        host.lock().unwrap().pads[0] = None;
+        host.lock().unwrap().mouse = Some(Motion {
+            dx: 5.0,
+            dy: 0.0,
+            buttons: Vec::new(),
+        });
+        hub.poll();
+        assert_eq!(hub.state().active, Active::Keys);
+        // And the mouse's buttons are too, after a pad has taken the prompts.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        host.lock().unwrap().mouse = Some(Motion::default());
+        hub.poll();
+        assert_eq!(hub.state().active, Active::Pad);
+        host.lock().unwrap().mouse = Some(holding(&[keys::LEFT_BUTTON]));
+        hub.poll();
+        assert_eq!(hub.state().active, Active::Keys);
+    }
+
+    /// The stand-in's title carries the input layer beside the title's own
+    /// text, so a wrong layer is visible at once.
+    #[test]
+    fn the_window_title_carries_the_input_layer() {
+        let base: Vec<u16> = "Grand Theft Auto VI".encode_utf16().collect();
+        let mut title = Title {
+            base: base.clone(),
+            layer: None,
+        };
+        assert_eq!(title.shown(), [base.clone(), vec![0]].concat());
+        title.layer = Some(Layer::Driving);
+        assert_eq!(
+            title.shown(),
+            [base, " - Driving".encode_utf16().collect(), vec![0]].concat()
+        );
+        // A window with no title of its own shows the layer alone.
+        let bare = Title {
+            base: Vec::new(),
+            layer: Some(Layer::OnFoot),
+        };
+        assert_eq!(bare.shown(), "On foot\0".encode_utf16().collect::<Vec<_>>());
+    }
+
     #[test]
     fn keys_feed_the_keyboard_and_the_stand_in_pad() {
         let (hub, host) = fake();
@@ -1992,7 +2704,8 @@ mod tests {
         register(hub, KEYBOARD_KIND, 2, &log);
         assert_eq!(*log.lock().unwrap(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
 
-        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
+        // The keyboard's own reading keeps every key, the layout's or not.
+        let keys = vec![key(b'W'), key(0x0D), key(b'R'), key(b'I')];
         host.lock().unwrap().keys = keys.clone();
         hub.poll();
         let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
@@ -2005,14 +2718,14 @@ mod tests {
         assert_eq!(got[..4], keys[..]);
         release(r);
 
+        // The stand-in pad is the pc layout's: W walks, Enter is A, R is B,
+        // and I (the console layout's right stick up) sends nothing.
         let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(
             pad(r),
             PadState {
-                buttons: A,
+                buttons: A | B,
                 left_y: 1.0,
-                right_x: 1.0,
-                right_trigger: 1.0,
                 ..Default::default()
             }
         );

@@ -2,7 +2,8 @@
 //! waves the console's lockstep did not have: the blocks every lane of the
 //! group runs together ([`in_step`]), and the barriers a group that is one
 //! console wave needs between its lanes' LDS accesses
-//! ([`split_wave_barriers`]).
+//! ([`split_wave_barriers`], or [`split_wave_barriers_whole`] where a
+//! program's whole group waits at all of them).
 
 use super::*;
 
@@ -26,17 +27,39 @@ use super::*;
 /// since the last barrier. A write in divergent code after a read there gets
 /// no barrier, as before.
 pub(crate) fn split_wave_barriers(p: &Program, st: &Structured) -> Option<Set<(usize, usize)>> {
-    split_wave_barriers_in(p, &in_step(p, st), false)
+    split_wave_barriers_in(p, &in_step(p, st), false, false)
+}
+
+/// [`split_wave_barriers`] where the whole group waits, whatever the code
+/// around the barrier: a barrier that divergent code needs and cannot hold
+/// is put at the end of the block every thread runs that leads into it,
+/// instead of the program getting none (`emit::Options::face_barriers`,
+/// after vilocity's and El1xr's `MIX_GROUP_SYNC_FULL`).
+///
+/// The console's lockstep lets a barrier sit in code only some lanes run; a
+/// host group barrier in such a block is undefined, so the group's wait is
+/// taken where every host thread reaches it. That orders the accesses made
+/// before that block, not the divergent ones after it, so it is the form for
+/// programs whose group writes and reads LDS with no barrier the console
+/// left out between them (`notes/faces.md`).
+pub(crate) fn split_wave_barriers_whole(
+    p: &Program,
+    st: &Structured,
+) -> Option<Set<(usize, usize)>> {
+    split_wave_barriers_in(p, &in_step(p, st), false, true)
 }
 
 /// [`split_wave_barriers`] with the blocks barriers may go in given
 /// (`step`: every thread of the group that runs on runs them as often as
 /// every other, [`super::lds_rounds`]); `strict`: also `None` where a write
-/// in divergent code may overwrite what a read there has yet to see.
+/// in divergent code may overwrite what a read there has yet to see;
+/// `whole`: a place a barrier cannot go gets one in the block every thread
+/// runs that leads into it, instead of `None`.
 pub(crate) fn split_wave_barriers_in(
     p: &Program,
     step: &[bool],
     strict: bool,
+    whole: bool,
 ) -> Option<Set<(usize, usize)>> {
     /// LDS accesses since the last barrier.
     #[derive(Clone, Copy, Default, PartialEq)]
@@ -77,6 +100,9 @@ pub(crate) fn split_wave_barriers_in(
     });
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut out = vec![Since::default(); n];
+    // Blocks whose code needs a barrier it cannot hold, for `whole` to place
+    // in the block every thread runs that leads into them.
+    let mut hoist = Set::default();
     loop {
         let mut at = Set::default();
         let mut changed = false;
@@ -101,7 +127,10 @@ pub(crate) fn split_wave_barriers_in(
                         at.insert((b, i));
                         since = Since::default();
                     } else if stale || strict {
-                        return None;
+                        if !whole {
+                            return None;
+                        }
+                        hoist.insert(b);
                     }
                 }
                 since = since.or(Since {
@@ -122,9 +151,34 @@ pub(crate) fn split_wave_barriers_in(
             changed |= std::mem::replace(&mut out[b], since) != since;
         }
         if !changed {
+            for &b in &hoist {
+                for q in enclosing(p, step, b) {
+                    at.insert((q, p.blocks[q].insts.len()));
+                }
+            }
             return Some(at);
         }
     }
+}
+
+/// The blocks every lane of the group runs that lead into `b` through
+/// blocks only some lanes run: where a barrier `b`'s code needs can go
+/// instead (`split_wave_barriers_in`'s `whole`).
+fn enclosing(p: &Program, step: &[bool], b: usize) -> Set<usize> {
+    let mut out = Set::default();
+    let mut seen = Set::default();
+    let mut stack: Vec<usize> = p.blocks[b].preds.clone();
+    while let Some(q) = stack.pop() {
+        if !seen.insert(q) {
+            continue;
+        }
+        if step[q] {
+            out.insert(q);
+        } else {
+            stack.extend(p.blocks[q].preds.iter().copied());
+        }
+    }
+    out
 }
 
 /// Per block, whether every lane of the group runs it together, the same

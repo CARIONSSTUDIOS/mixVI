@@ -158,10 +158,38 @@ fn constant_of(i: u32, generation: u32) -> View {
 
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
+    shape_key(unordered, resource, desc, crate::mac_switches::view_shape_padding())
+}
+
+/// [`shape_of`], with the padding words of the two descriptions kept or
+/// cleared (`MIX_VIEW_SHAPE_PADDING`, from WinMac a96774a): word 1 of the
+/// resource description (after its dimension, before the 8-byte alignment)
+/// and its last word (after the flags); word 3 of a shader view's (before its
+/// union, which holds 8-byte fields); word 9 of a buffer view's (`desc[1]`,
+/// the view dimension, is 1: after the flags of the buffer member, where the
+/// union's other members reach further). Nothing reads them: a view's first
+/// ten words are taken as the D3D12 structure, whose fields those words hold
+/// elsewhere, and `SHAPE_TABLE` keeps what is written here.
+fn shape_key(
+    unordered: bool,
+    resource: &[u32; 14],
+    desc: &[u32; 16],
+    clear_padding: bool,
+) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
-    ((unordered, *resource, rest), u64::from(desc[10]) | u64::from(desc[11]) << 32)
+    let mut resource = *resource;
+    if clear_padding {
+        (resource[1], resource[13]) = (0, 0);
+        if !unordered {
+            rest[3] = 0;
+        }
+        if rest[1] == 1 {
+            rest[9] = 0;
+        }
+    }
+    ((unordered, resource, rest), u64::from(desc[10]) | u64::from(desc[11]) << 32)
 }
 
 /// The number of `shape`, a new one if it is not there yet; `None` when the
@@ -343,8 +371,12 @@ mod tests {
     /// another; memory past 1 TiB is a table entry.
     #[test]
     fn placed_views_share_a_shape() {
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee1_0000 + k as u32);
+        // (The padding words are 0: a view named whole comes back with them 0,
+        // `shape_key`.)
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee1_0000 + k as u32);
+        (resource[1], resource[13]) = (0, 0);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a71_0000 + k as u32);
+        desc[3] = 0;
         let view = |unordered, desc: [u32; 16]| View::Placed(unordered, resource, desc);
         assert_eq!(words(&view(false, desc), false), None, "not without =all");
         let mut seen = None;
@@ -374,5 +406,44 @@ mod tests {
         assert_eq!(kind(GENERATIONS), 0);
         assert!(!current(5, 1));
         assert_eq!(view_of(5, 1), None);
+    }
+
+    /// The padding words of the two descriptions are no part of a shape with
+    /// `MIX_VIEW_SHAPE_PADDING` on: views alike but for what the title's stack
+    /// left in them are one shape, and their address is no part of it. A
+    /// texture view's word 9 is a field of its union and stays, and so does an
+    /// unordered view's word 3 (the high half of its first element).
+    #[test]
+    fn padding_is_no_part_of_a_shape() {
+        let resource: [u32; 14] = [1, 0, 0, 0, 0x5ee3_0044, 0, 1, 0x1_0001, 0, 1, 0, 1, 0, 0];
+        let desc: [u32; 16] =
+            [0x27, 1, 0x1688, 0, 0, 0, 0x11, 0, 1, 0, 0x4950_0000, 0xd, 0x16, 0, 0, 0];
+        let (clean, address) = shape_key(false, &resource, &desc, true);
+        assert_eq!(address, 0xd_4950_0000, "the address is no part of a shape");
+        let mut dirty = desc;
+        let mut dirty_resource = resource;
+        (dirty_resource[1], dirty_resource[13]) = (0x3d77_27ff, 0x0af0_6950);
+        (dirty[3], dirty[9]) = (0x3b80_0000, 0x3d5c_9fff);
+        assert_eq!(
+            shape_key(false, &dirty_resource, &dirty, true).0,
+            clean,
+            "one shape whatever the padding holds"
+        );
+        assert_ne!(
+            shape_key(false, &dirty_resource, &dirty, false).0,
+            clean,
+            "kept without the switch"
+        );
+        // A texture view (dimension 4): word 9 is a field of its union and stays.
+        let mut texture = desc;
+        texture[1] = 4;
+        let (a, _) = shape_key(false, &resource, &texture, true);
+        texture[9] = 7;
+        assert_ne!(shape_key(false, &resource, &texture, true).0, a, "a texture view's word 9");
+        // An unordered view's word 3 is the high half of its first element.
+        let (a, _) = shape_key(true, &resource, &desc, true);
+        let mut other = desc;
+        other[3] = 1;
+        assert_ne!(shape_key(true, &resource, &other, true).0, a, "an unordered view's word 3");
     }
 }

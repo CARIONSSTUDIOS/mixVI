@@ -41,7 +41,7 @@ finish_loading() {
 
 posix_path() {
     case "$1" in
-        /*) printf '%s\n' "$1" ;;
+        /*) printf '%s\n' "$1" | tr '\\\\' '/' ;;
         [zZ]:*) printf '%s\n' "${1#??}" | tr '\\\\' '/' ;;
         [A-Za-z]:*)
             drive=$(printf '%.1s' "$1" | tr '[:upper:]' '[:lower:]')

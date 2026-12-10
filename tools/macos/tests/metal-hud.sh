@@ -4,6 +4,7 @@ set -eu
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 fixture="$(mktemp -d "${TMPDIR:-/tmp}/mix-metal-hud.XXXXXX")"
 trap 'rm -rf "$fixture"' EXIT
+fixture="$(cd "$fixture" && pwd -P)"
 
 mkdir -p "$fixture/tools/macos" "$fixture/bin" "$fixture/wine/bin" \
     "$fixture/wine/lib/external/D3DMetal.framework"
@@ -82,15 +83,20 @@ FIXTURE_PREPARED_CACHE="$fixture/ready build" MIX_PREWARM_REBUILD=1 MIX_GAME_MOD
 export MIX_METAL_CACHE="$fixture/cache" MIX_PREWARM_WINDOW=0 MIX_PREWARM_REBUILD=0 WINEPREFIX="$fixture/prefix"
 export MIX_METAL_DLL="$fixture/metal/x86_64-windows/mix_metal.dll"
 export FIXTURE_SHADER_CACHE="$fixture/shaders" FIXTURE_WARM_CALLS="$fixture/warm-calls"
-mkdir -p "$fixture/game" "$fixture/metal/x86_64-windows" "$fixture/metal/x86_64-unix" \
+export FIXTURE_TITLE="$fixture/game files/title.exe" FIXTURE_PACK="$fixture/game files/shaders.rpf"
+mkdir -p "$fixture/game files" "$fixture/metal/x86_64-windows" "$fixture/metal/x86_64-unix" \
     "$FIXTURE_SHADER_CACHE/ab" "$MIX_METAL_CACHE/metal-cache-v1-fixture"
-touch "$fixture/game/title.exe" "$fixture/game/shaders.rpf" "$fixture/mix.exe" \
+touch "$FIXTURE_TITLE" "$FIXTURE_PACK" "$fixture/mix.exe" \
     "$MIX_METAL_DLL" "$fixture/metal/x86_64-unix/mix_metal.so"
 printf 'fixture\n' > "$FIXTURE_SHADER_CACHE/ab/entry"
 printf 'fixture\n' > "$MIX_METAL_CACHE/metal-cache-v1-fixture/pipelines.metallib"
 cat > "$fixture/bin/prebuild" <<'EOF'
 #!/bin/sh
 set -eu
+[ "$2" = translate ]
+[ "$3" = "Z:$FIXTURE_PACK" ]
+[ "$4" = "Z:$FIXTURE_TITLE" ]
+[ "$5" = --cache ] && [ "$6" = --pipelines ]
 printf 'warm\n' >> "$FIXTURE_WARM_CALLS"
 shader_cache="$FIXTURE_SHADER_CACHE"
 if [ "${MIX_PREWARM_REBUILD:-0}" = 1 ]; then
@@ -110,7 +116,7 @@ printf '%s\n' "${FIXTURE_QUEUED:-1} of ${FIXTURE_QUEUED:-1} pipelines to make (1
 EOF
 chmod +x "$fixture/bin/prebuild"
 warm() {
-    sh "$root/tools/macos/prewarm-metal.sh" "$fixture/bin/prebuild" "$fixture/mix.exe" "$fixture/game/title.exe"
+    sh "$root/tools/macos/prewarm-metal.sh" "$fixture/bin/prebuild" "$fixture/mix.exe" "$FIXTURE_TITLE"
 }
 cd "$fixture"
 printf '# fixture config\n' > mix.toml
@@ -128,17 +134,21 @@ fi
 FIXTURE_QUEUED=1 MIX_PREWARM_LOG_FILE="$fixture/retry.log" warm
 [ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 3 ]
 
+printf 'updated title\n' > "$FIXTURE_TITLE"
+MIX_PREWARM_LOG_FILE="$fixture/title-changed.log" warm
+[ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 4 ]
+
 export MIX_PREWARM_REBUILD=1 MIX_PREWARM_BUILD_ROOT="$fixture/rebuilt"
 first=$(warm)
 [ -s "$first/shaders/fixture/ab/entry" ]
 [ -s "$first/metal-cache-v1-fixture/pipelines.metallib" ]
 [ "$(MIX_METAL_HUD=1 warm)" = "$first" ]
 [ "$(env -u MIX_PREWARM_BUILD_ROOT sh "$root/tools/macos/prewarm-metal.sh" \
-    "$fixture/bin/prebuild" "$fixture/mix.exe" "$fixture/game/title.exe")" = "$first" ]
+    "$fixture/bin/prebuild" "$fixture/mix.exe" "$FIXTURE_TITLE")" = "$first" ]
 printf 'new build\n' > "$fixture/mix.exe"
 second=$(warm)
 [ "$second" != "$first" ]
 [ -s "$second/shaders/fixture/ab/entry" ]
 [ -s "$first/shaders/fixture/ab/entry" ]
-[ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 5 ]
+[ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 6 ]
 printf 'Metal launch, cache reuse, and full shader rebuild checks passed\n'

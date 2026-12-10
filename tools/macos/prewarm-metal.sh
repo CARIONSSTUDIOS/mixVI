@@ -78,12 +78,15 @@ if [ "${4:-}" != locked ]; then
 fi
 title_path=$(posix_path "$title")
 [ -f "$title_path" ] || fail "game executable missing at $title_path"
-pack_path=$(posix_path "${MIX_PREWARM_PACK:-$(dirname "$title_path")/shaders.rpf}")
+title_dir=$(cd "$(dirname "$title_path")" && pwd -P)
+title_path="$title_dir/$(basename "$title_path")"
+pack_path=$(posix_path "${MIX_PREWARM_PACK:-$title_dir/shaders.rpf}")
 [ -f "$pack_path" ] || fail "shader pack missing at $pack_path"
 pack_dir=$(cd "$(dirname "$pack_path")" && pwd -P)
 pack_path="$pack_dir/$(basename "$pack_path")"
 
 pack_version=$(stat -f '%d:%i:%z:%m:%c' "$pack_path")
+title_version=$(stat -f '%d:%i:%z:%m:%c' "$title_path")
 binary_id=$(shasum -a 256 "$exe")
 converter_id=$(stat -f '%d:%i:%z:%m:%c' "${MIX_MSC_LIB:?set MIX_MSC_LIB}")
 bridge=$(posix_path "${MIX_METAL_DLL:?set MIX_METAL_DLL}")
@@ -111,7 +114,7 @@ profile=$(
 )
 fingerprint=$(
     printf '%s\n' "$WINEPREFIX" "$wine_id" "$binary_id" "$config_id" "$pack_path" "$pack_version" \
-        "$converter_id" "$bridge_id" "$unix_bridge_id" "$host_build" "$profile"
+        "$title_path" "$title_version" "$converter_id" "$bridge_id" "$unix_bridge_id" "$host_build" "$profile"
     if [ "$rebuild" = 1 ]; then
         # Launcher-only changes can affect what gets prepared even when the
         # Rust executable and bridge are byte-for-byte the same.
@@ -174,7 +177,7 @@ fi
 printf 'Metal prewarm: log at %s\n' "$log" >&2
 start_loading
 status=0
-"$wine" "$exe" translate "Z:$pack_path" --cache --pipelines >"$log" 2>&1 || status=$?
+"$wine" "$exe" translate "Z:$pack_path" "Z:$title_path" --cache --pipelines >"$log" 2>&1 || status=$?
 summary=$(sed -n '/^pipelines  *[0-9][0-9]* in the pack, .*: [1-9][0-9]* native Metal pipeline states resolved (complete)$/p' "$log")
 if [ "$status" -ne 0 ]; then
     tail -12 "$log" >&2

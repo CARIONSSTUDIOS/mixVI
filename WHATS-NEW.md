@@ -8,7 +8,7 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 `setup.sh` builds the native Metal and thread QoS bridges, then checks Mix under the rebuilt CrossOver Wine. The [reproduction guide](docs/reproduce-mixvi.md) covers bridge-dependent fixtures, cold prewarm and the standard launch profile. See [Credits](CREDITS.md) for upstream ports.
 
-The launcher validates the shader cache and Metal archive before opening the title. The updated prebuild resolved 27,162 pipeline records. The Windows tests under Wine also passed for disk-backed shader caching and the native Metal retry of a late texture. [Rebuild results](docs/reproduce-mixvi.md#clean-rebuild-of-10-december-2026)
+The launcher validates the shader cache and Metal archive before opening the title. It now searches the title executable for embedded shaders alongside the shader archive and resolves 27,177 pipeline records. The Windows tests under Wine also passed for disk-backed shader caching and the native Metal retry of a late texture. [Rebuild results](docs/reproduce-mixvi.md#clean-rebuild-of-10-december-2026)
 
 ## The exception load (7 December 2026)
 

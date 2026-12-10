@@ -39,6 +39,8 @@ trap 'rm -f "$so_tmp"; rm -rf "$dll_tmpdir"' EXIT
 // throughput policy: Wine's apply_thread_priority sets one from the title's
 // first SetThreadPriority onwards, after which this returns EPERM for good.
 // The caller asks as its thread's first act for that reason.
+#include <mach/mach.h>
+#include <mach/thread_policy.h>
 #include <pthread.h>
 #include <stdint.h>
 
@@ -47,7 +49,7 @@ typedef int32_t NTSTATUS;
 #endif
 
 // Raised with any change; crates/mix_core/src/thread_qos.rs has the same.
-#define ABI 1
+#define ABI 2
 
 struct abi_args { uint64_t abi; };
 struct qos_args { uint64_t class; };
@@ -62,8 +64,44 @@ static NTSTATUS abi_call(void *p)
 static NTSTATUS qos_call(void *p)
 {
     struct qos_args *a = p;
-    // What pthread_set_qos_class_self_np returned: 0, or EPERM as above.
-    a->class = (uint64_t)(int64_t)pthread_set_qos_class_self_np((qos_class_t)a->class, 0);
+    uint64_t raw = a->class;
+    qos_class_t cls = (qos_class_t)(raw & 0xffu);
+    int boost = (raw & 0x100u) != 0;
+    int rc = pthread_set_qos_class_self_np(cls, 0);
+    if (rc != 0) {
+        // Wine sets pthread_setschedparam on its threads, causing
+        // pthread_set_qos_class_self_np to return EPERM. Use
+        // pthread_override_qos_class_start_np to keep Frame/Title threads on
+        // P-cores, and boost Mach precedence (+15) only for latency-critical
+        // Frame/submit/encode/heap threads so spinning title threads cannot
+        // starve them.
+        if (cls == QOS_CLASS_USER_INTERACTIVE) {
+            static _Thread_local pthread_override_t qos_ov = NULL;
+            qos_class_t target = boost ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED;
+            if (!qos_ov) {
+                qos_ov = pthread_override_qos_class_start_np(pthread_self(), target, 0);
+            }
+            if (boost) {
+                thread_precedence_policy_data_t tp = { .importance = 15 };
+                int pr = (thread_policy_set(mach_thread_self(), THREAD_PRECEDENCE_POLICY,
+                                            (thread_policy_t)&tp, THREAD_PRECEDENCE_POLICY_COUNT) == KERN_SUCCESS);
+                if (qos_ov || pr) rc = 0;
+            } else if (qos_ov) {
+                rc = 0;
+            }
+        } else if (cls == QOS_CLASS_UTILITY || cls == QOS_CLASS_BACKGROUND) {
+            thread_precedence_policy_data_t tp = { .importance = (cls == QOS_CLASS_BACKGROUND) ? -20 : -10 };
+            if (thread_policy_set(mach_thread_self(), THREAD_PRECEDENCE_POLICY,
+                                  (thread_policy_t)&tp, THREAD_PRECEDENCE_POLICY_COUNT) == KERN_SUCCESS) {
+                rc = 0;
+            }
+        }
+    } else if (cls == QOS_CLASS_USER_INTERACTIVE && boost) {
+        thread_precedence_policy_data_t tp = { .importance = 15 };
+        (void)thread_policy_set(mach_thread_self(), THREAD_PRECEDENCE_POLICY,
+                                (thread_policy_t)&tp, THREAD_PRECEDENCE_POLICY_COUNT);
+    }
+    a->class = (uint64_t)(int64_t)rc;
     return 0;
 }
 

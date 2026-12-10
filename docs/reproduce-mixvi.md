@@ -133,6 +133,14 @@ One bounded run, one row. The runner holds `~/Library/Caches/mix-macos/game.lock
 
 The frame numbers come from the lines the log already prints, measured inside `--window`: `metal frame summary` for the passes in each five-second window and `metal present intervals` for their percentiles. `median_fps` is the median of the windows' median interval, `low5_fps` the median of their 95th percentiles, `low1_fps` the worst interval of the window; a field the run never printed is `-`.
 
+To compare the same part of a recorded route across replays, pass the two game seconds captured with `--shots-at` to the parser.
+
+```sh
+python3 tools/macos/bench/logparse.py "$run/game.log" --game-window 180:240 --json
+```
+
+The parser looks up the two capture frames and uses only complete present reports between them. It reports median FPS, median GPU busy and encode time, frame-time percentiles as described above, and the longest gap. It stops with an error if either capture is missing. Peak Metal allocation and GPU error counts still cover the whole run.
+
 For a comparison, let the batch define the floor:
 
 ```sh

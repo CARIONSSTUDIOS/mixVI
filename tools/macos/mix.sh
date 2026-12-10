@@ -65,6 +65,10 @@ if [ -z "${MIX_CONSOLE:-}" ]; then
         *" series-s "*|*" --console=series-s "*) export MIX_CONSOLE=series-s ;;
     esac
 fi
+# macOS port: MIX_XBOX_USB=1 lets Wine's SDL2 reach the original wired Xbox One
+# controller (045e:02d1/02dd) through libusb (tools/macos/patches/sdl2). Off
+# by default: SDL2 then skips libusb as before.
+[ "${MIX_XBOX_USB:-0}" = 1 ] || export SDL_HIDAPI_DISABLE_LIBUSB=1
 # Rosetta tells the game about AVX and AVX2, which it may check for.
 export ROSETTA_ADVERTISE_AVX=1
 exe="$target_dir/$TARGET/release/mix.exe"

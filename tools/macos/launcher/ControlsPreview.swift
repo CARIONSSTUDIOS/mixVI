@@ -16,6 +16,7 @@ final class LivePadMonitor: ObservableObject {
     @Published var pressed: Set<String> = []
 
     private var timer: Timer?
+    private let usbReader = XboxOneUSB.Reader()
 
     deinit {
         stop()
@@ -31,6 +32,7 @@ final class LivePadMonitor: ObservableObject {
 
     func start() {
         guard timer == nil else { return }
+        usbReader.start()
         poll()
         let t = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             self?.poll()
@@ -40,6 +42,7 @@ final class LivePadMonitor: ObservableObject {
     }
 
     func stop() {
+        usbReader.stop()
         timer?.invalidate()
         timer = nil
         if connected || !pressed.isEmpty || lsX != 0 || lsY != 0 || rsX != 0 || rsY != 0 || lt != 0 || rt != 0 {
@@ -55,45 +58,57 @@ final class LivePadMonitor: ObservableObject {
     }
 
     private func poll() {
-        guard let gp = GCController.controllers().first?.extendedGamepad else {
-            if connected {
-                connected = false
-                lsX = 0
-                lsY = 0
-                rsX = 0
-                rsY = 0
-                lt = 0
-                rt = 0
-                pressed = []
+        if let gp = GCController.controllers().first?.extendedGamepad {
+            connected = true
+            lsX = gp.leftThumbstick.xAxis.value
+            lsY = gp.leftThumbstick.yAxis.value
+            rsX = gp.rightThumbstick.xAxis.value
+            rsY = gp.rightThumbstick.yAxis.value
+            lt = gp.leftTrigger.value
+            rt = gp.rightTrigger.value
+
+            var down: Set<String> = []
+            if gp.buttonA.isPressed { down.insert("face_a") }
+            if gp.buttonB.isPressed { down.insert("face_b") }
+            if gp.buttonX.isPressed { down.insert("face_x") }
+            if gp.buttonY.isPressed { down.insert("face_y") }
+            if gp.leftShoulder.isPressed { down.insert("lb") }
+            if gp.rightShoulder.isPressed { down.insert("rb") }
+            if lt > 0.08 { down.insert("lt") }
+            if rt > 0.08 { down.insert("rt") }
+            if gp.leftThumbstickButton?.isPressed == true { down.insert("ls") }
+            if gp.rightThumbstickButton?.isPressed == true { down.insert("rs") }
+            if gp.dpad.up.isPressed || gp.dpad.down.isPressed || gp.dpad.left.isPressed || gp.dpad.right.isPressed {
+                down.insert("dpad")
             }
+            if gp.buttonOptions?.isPressed == true { down.insert("view") }
+            if gp.buttonMenu.isPressed { down.insert("menu") }
+            if down != pressed { pressed = down }
             return
         }
 
-        connected = true
-        lsX = gp.leftThumbstick.xAxis.value
-        lsY = gp.leftThumbstick.yAxis.value
-        rsX = gp.rightThumbstick.xAxis.value
-        rsY = gp.rightThumbstick.yAxis.value
-        lt = gp.leftTrigger.value
-        rt = gp.rightTrigger.value
-
-        var down: Set<String> = []
-        if gp.buttonA.isPressed { down.insert("face_a") }
-        if gp.buttonB.isPressed { down.insert("face_b") }
-        if gp.buttonX.isPressed { down.insert("face_x") }
-        if gp.buttonY.isPressed { down.insert("face_y") }
-        if gp.leftShoulder.isPressed { down.insert("lb") }
-        if gp.rightShoulder.isPressed { down.insert("rb") }
-        if lt > 0.08 { down.insert("lt") }
-        if rt > 0.08 { down.insert("rt") }
-        if gp.leftThumbstickButton?.isPressed == true { down.insert("ls") }
-        if gp.rightThumbstickButton?.isPressed == true { down.insert("rs") }
-        if gp.dpad.up.isPressed || gp.dpad.down.isPressed || gp.dpad.left.isPressed || gp.dpad.right.isPressed {
-            down.insert("dpad")
+        if let usb = usbReader.state {
+            connected = true
+            lsX = usb.lsX
+            lsY = usb.lsY
+            rsX = usb.rsX
+            rsY = usb.rsY
+            lt = usb.lt
+            rt = usb.rt
+            if usb.pressed != pressed { pressed = usb.pressed }
+            return
         }
-        if gp.buttonOptions?.isPressed == true { down.insert("view") }
-        if gp.buttonMenu.isPressed { down.insert("menu") }
-        if down != pressed { pressed = down }
+
+        if connected || !pressed.isEmpty || lsX != 0 || lsY != 0 || rsX != 0 || rsY != 0 || lt != 0 || rt != 0 {
+            connected = false
+            lsX = 0
+            lsY = 0
+            rsX = 0
+            rsY = 0
+            lt = 0
+            rt = 0
+            pressed = []
+        }
     }
 }
 

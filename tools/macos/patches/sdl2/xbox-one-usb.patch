@@ -1,0 +1,38 @@
+--- a/configure
++++ b/configure
+@@ -28414,7 +28414,7 @@
+                     libusb_lib=""
+                     case "$host" in
+                         *-*-darwin* )
+-                            libusb_lib="libusb-1.0.0.dylib"
++                            libusb_lib="@loader_path/libusb-1.0.0.dylib"
+                             ;;
+                         *-*-cygwin* | *-*-mingw* )
+                             libusb_lib="libusb-1.0.dll"
+--- a/src/hidapi/SDL_hidapi.c
++++ b/src/hidapi/SDL_hidapi.c
+@@ -887,7 +887,9 @@
+     Uint16 vendor;
+     Uint16 product;
+ } SDL_libusb_whitelist[] = {
+-    { 0x057e, 0x0337 } /* Nintendo WUP-028, Wii U/Switch GameCube Adapter */
++    { 0x057e, 0x0337 }, /* Nintendo WUP-028, Wii U/Switch GameCube Adapter */
++    { 0x045e, 0x02d1 }, /* mixVI: original Xbox One controller (1537), no HID on macOS */
++    { 0x045e, 0x02dd }  /* mixVI: the same controller with 2015 firmware */
+ };
+ 
+ static SDL_bool
+--- a/src/joystick/hidapi/SDL_hidapi_xboxone.c	2025-01-01 16:47:53
++++ b/src/joystick/hidapi/SDL_hidapi_xboxone.c	2026-12-10 21:49:45
+@@ -355,8 +355,9 @@
+ static SDL_bool HIDAPI_DriverXboxOne_IsSupportedDevice(SDL_HIDAPI_Device *device, const char *name, SDL_GameControllerType type, Uint16 vendor_id, Uint16 product_id, Uint16 version, int interface_number, int interface_class, int interface_subclass, int interface_protocol)
+ {
+ #if defined(__MACOSX__) && defined(SDL_JOYSTICK_MFI)
+-    if (!SDL_IsJoystickBluetoothXboxOne(vendor_id, product_id)) {
+-        /* On macOS we get a shortened version of the real report and
++    if (!SDL_IsJoystickBluetoothXboxOne(vendor_id, product_id) && interface_class != 0xff) {
++        /* mixVI: a wired pad reached through libusb (vendor class 0xFF) is driven here.
++           On macOS we get a shortened version of the real report and
+            you can't write output reports for wired controllers, so
+            we'll just use the GCController support instead.
+         */

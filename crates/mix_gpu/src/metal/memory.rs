@@ -3084,6 +3084,11 @@ fn trim_spans_to_the_budget(
 /// No pinned span is a candidate before the cap is applied (it is dropped by
 /// the rule, not by the loop), so a long-lived `spans_buf` cannot starve the
 /// cold `spans_root` ones the way it did before macbox-gdk `553b72c`.
+///
+/// Every candidate is asked `super::pages::any_covered` and `wrap_in_use`
+/// before it goes, as `evict_idle` asks them at each of its own sites — being
+/// in the residency set is no exemption from either, since with the cold reap
+/// on (the default) the set holds nearly every span.
 fn retire_spans(frame: u64, idle: u64, max: usize) {
     static TRIM_SPANS: OnceLock<bool> = OnceLock::new();
     static TRIM_ROOT_SPANS: OnceLock<bool> = OnceLock::new();
@@ -3166,13 +3171,25 @@ fn trim_idle_spans(
     let mut roots = 0;
     let mut ids = Vec::new();
     let mut removed_wrap_ids: Vec<u64> = Vec::new();
-    for (row, root, resident) in candidates {
+    for (row, root, _) in candidates {
         let key = row.key;
         if retired >= max || bytes >= EVICT_BYTES_PER_SWEEP {
             break;
         }
         let w = &spans[&key];
-        if (!root && !resident && super::pages::any_covered(key.0 as u64, key.1 as u64))
+        // Asked for every candidate, as `evict_idle` asks it at each of its
+        // own sites: a span the residency set still holds is no exception to
+        // it. It used to be asked only of a span out of the set, which was
+        // `MIX_METAL_TRIM_RESIDENT_SPANS`'s gate — and the cold reap turns
+        // that gate on for every run, so the question went unasked on the
+        // default path, where a window naming the span's pages would have been
+        // left reading missing for good (`evict_idle`'s rule:
+        // `super::pages::name_holding`'s fast path only marks the window used,
+        // it never names such a wrap again). `wrap_in_use` answers from the
+        // descriptor heaps' uses, not from the page tables, so it is no
+        // substitute. A page-bitmap read, against a sweep already capped at
+        // `COLD_EVICTS_PER_SWEEP` spans.
+        if super::pages::any_covered(key.0 as u64, key.1 as u64)
             || crate::descriptor::metal::wrap_in_use(w.wrap_id)
         {
             continue;

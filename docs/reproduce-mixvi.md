@@ -552,3 +552,18 @@ On the base M4, two 335-second runs of `76be3c41` used the same isolated profile
 | Metal command errors | 0 | 0 |
 
 Both runs reached the prison cell with the character, clothing, furnishings and window lighting visible. The timed inputs produced different camera positions and the cutscenes advanced at different rates. Leave the trial opt-in until the gain is repeated with matching scene positions and several alternating runs.
+
+The visible repeat on `da3e6ad5` used four 335-second runs in A/B/A/B order, with 1080p spatial MetalFX, the same recorded inputs and separate copies of the same save. The capture frame numbers bound the +180 to +240 game-second window. The table uses only the timing reports wholly inside that window. Memory peaks cover the entire run.
+
+| Measurement | Default A1 | Buffer-only B1 | Default A2 | Buffer-only B2 |
+| --- | ---: | ---: | ---: | ---: |
+| Median FPS | 13.97 | 12.74 | 13.72 | 14.37 |
+| Median p95 present interval | 82.9 ms | 92.5 ms | 81.8 ms | 79.9 ms |
+| Longest present gap | 147.2 ms | 245.6 ms | 180.3 ms | 145.6 ms |
+| Median GPU busy time per frame | 71.6 ms | 77.8 ms | 71.8 ms | 69.2 ms |
+| Median CPU encode time per frame | 15.4 ms | 17.2 ms | 15.9 ms | 15.5 ms |
+| Peak Metal allocation | 8,240 MiB | 8,076 MiB | 8,205 MiB | 8,053 MiB |
+| Peak system swap | 3,592 MiB | 4,320 MiB | 3,566 MiB | 4,318 MiB |
+| Metal command errors | 0 | 0 | 0 | 0 |
+
+The buffer-only trial was slower in the first pair and faster in the second. The regular wall-clock benchmark also showed a 2.5% difference within the controls' 3.5% spread. Keep the default clamp barrier. At the +210-second close-up, B2 showed a shorter ponytail and about 103 MiB reported evicted. The controls showed a full ponytail and zero reported evictions at that checkpoint. Test the existing named-buffer residency guard in its own comparison to isolate that difference.

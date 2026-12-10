@@ -28,6 +28,7 @@ if [ -n "${FIXTURE_PREPARED_CACHE:-}" ]; then
 fi
 EOF
 cat > "$fixture/tools/macos/prewarm-metal.sh" <<'EOF'
+[ "${FIXTURE_PREPARE_FAIL:-0}" != 1 ] || exit 3
 if [ "${MIX_PREWARM_REBUILD:-0}" = 1 ]; then
     printf '%s\n' "$FIXTURE_PREPARED_CACHE"
 else
@@ -64,6 +65,12 @@ run 1 0' fixture.exe
 MIX_METAL_HUD=0 MIX_GAME_MODE=0 check 'prewarm unset 1
 run unset 1' fixture.exe
 MIX_METAL_HUD=1 check 'translate unset 1' --prebuild "$fixture/shader-pack"
+MIX_METAL_HUD=1 check 'prewarm unset 1' --prepare fixture.exe
+if FIXTURE_PREPARE_FAIL=1 MIX_GAME_MODE=0 sh "$fixture/tools/macos/play-main-mac.sh" fixture.exe > "$fixture/failed-play"; then
+    echo 'play unexpectedly succeeded after failed preparation' >&2
+    exit 1
+fi
+[ ! -s "$fixture/failed-play" ]
 unset MIX_GAME_MODE
 MIX_METAL_HUD=1 check 'prewarm unset 1
 fullscreen launch
@@ -98,16 +105,28 @@ if [ "${MIX_PREWARM_REBUILD:-0}" = 1 ]; then
     printf 'containers  1 in 0.1 s: 0 already cached, 1 translated, 0 refused\n'
 fi
 printf 'cache  %s (1 MB)\n' "$shader_cache"
-printf '%s\n' '1 of 1 pipelines to make (100%), 1 native Metal states resolved' \
+printf '%s\n' "${FIXTURE_QUEUED:-1} of ${FIXTURE_QUEUED:-1} pipelines to make (100%), 1 native Metal states resolved" \
     'pipelines  1 in the pack, fixture: 1 native Metal pipeline states resolved (complete)'
 EOF
 chmod +x "$fixture/bin/prebuild"
 warm() {
     sh "$root/tools/macos/prewarm-metal.sh" "$fixture/bin/prebuild" "$fixture/mix.exe" "$fixture/game/title.exe"
 }
-MIX_METAL_HUD=0 warm
-MIX_METAL_HUD=1 MIX_GAME_MODE=1 warm
+cd "$fixture"
+printf '# fixture config\n' > mix.toml
+MIX_METAL_HUD=0 MIX_PREWARM_LOG_FILE="$fixture/prepare.log" warm
+MIX_METAL_HUD=1 MIX_GAME_MODE=1 MIX_APP_NAME=mixVI MIX_CONFIG="Z:$fixture/mix.toml" \
+    MIX_PREWARM_LOG_FILE="$fixture/launch.log" warm
+grep -qx 'mixVI prewarm reused' "$fixture/launch.log"
 [ "$(cat "$FIXTURE_WARM_CALLS")" = warm ]
+
+printf '# change profile\n' >> mix.toml
+if FIXTURE_QUEUED=2 MIX_PREWARM_LOG_FILE="$fixture/partial.log" warm; then
+    echo 'incomplete preparation unexpectedly passed' >&2
+    exit 1
+fi
+FIXTURE_QUEUED=1 MIX_PREWARM_LOG_FILE="$fixture/retry.log" warm
+[ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 3 ]
 
 export MIX_PREWARM_REBUILD=1 MIX_PREWARM_BUILD_ROOT="$fixture/rebuilt"
 first=$(warm)
@@ -121,5 +140,5 @@ second=$(warm)
 [ "$second" != "$first" ]
 [ -s "$second/shaders/fixture/ab/entry" ]
 [ -s "$first/shaders/fixture/ab/entry" ]
-[ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 3 ]
+[ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 5 ]
 printf 'Metal launch, cache reuse, and full shader rebuild checks passed\n'

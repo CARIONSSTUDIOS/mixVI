@@ -2852,6 +2852,11 @@ fn sweep(frame: u64, m: &super::Metal) {
     let freed = super::budget::release_freed();
     let cold = reap_cold();
     if settings.is_none() && !freed && !cold {
+        // Nothing may move on this Mac: no budget, nothing to release, no cold
+        // reap asked for. The breakdown still says what the run keeps, since
+        // that is where a run reads `owned_spans_mib` (`log_memory_breakdown`
+        // limits itself to one sweep in twenty).
+        log_memory_breakdown();
         return;
     }
     let set = trace_reap(frame, "initial residency snapshot", || m.residency());
@@ -2864,18 +2869,20 @@ fn sweep(frame: u64, m: &super::Metal) {
         super::budget::pressure(s, set.refused, set.allocated, set.members)
     });
     // The span retirement is the one piece of that maintenance a Mac with room
-    // to spare never reaches, and the one whose bytes are kept for the run
-    // (`MIX_METAL_TRIM_SPANS_ALWAYS`, and the cold reap, on unless the run
-    // sets `MIX_METAL_REAP_COLD=0`). The rest of it stays behind the
-    // pressure: `evict_idle` over every wrap is what costs the 60-70 ms.
+    // to spare never reaches, and the one whose bytes are kept for the run: it
+    // asks for itself (`MIX_METAL_TRIM_SPANS_ALWAYS`, or `MIX_METAL_REAP_COLD=1`
+    // on a Mac that cannot hold the set), and no budget trims the set unless
+    // the run asks for one (`MIX_METAL_SPAN_BUDGET_MB`). The rest of it stays
+    // behind the pressure: `evict_idle` over every wrap is what costs the
+    // 60-70 ms.
     let retire_always = settings.is_some_and(|_| super::budget::trim_spans_always()) || cold;
     let cold_idle = cold_age(settings);
-    // What the span set holds against what the machine may give it
-    // (`super::budget::span_budget`: a share of the physical memory the bridge
-    // reported, not of a device budget the heaps and the copies keep the wraps
-    // away from). Over it, the coldest spans leave the residency set whatever
-    // the pressure says, which is what lets their pages go: `c8-a` ended on
-    // 1,785 MiB of them with the device 8,704 MiB under its budget.
+    // What the span set holds against what the run allows it (`span_budget`: no
+    // budget unless the run asks, since a span taken out of the residency set
+    // is one this port cannot see a draw come back for). Over an asked-for
+    // budget, the coldest spans leave the set whatever the pressure says, which
+    // is what lets their pages go: `c8-a` ended on 1,785 MiB of them with the
+    // device 8,704 MiB under its budget.
     let span_bytes = owned_span_bytes();
     let over_span_budget = super::budget::spans_over(span_bytes, super::budget::span_budget());
     if over_span_budget != 0 {
@@ -3066,19 +3073,23 @@ fn owned_span_bytes() -> u64 {
 }
 
 /// Takes the coldest span buffers out of the GPU's residency set while the span
-/// set is over the machine's share of it, then retires the ones a page window
-/// does not name (`super::budget::span_budget`).
+/// set is over the budget the run asked for, then retires the ones a page
+/// window does not name (`super::budget::span_budget`).
 ///
-/// This is the change the pressure gate hid. The retirement below only ever
-/// considered a span that had already left the set, and only `choose` took one
-/// out — under a pressure that needs three quarters of a GiB of the *device*
-/// budget, which the heaps, the copies and the wraps over the title's own pages
-/// keep this Mac 8,704 MiB away from. So the set grew with the world and stayed
-/// (`c8-a`: 174 MiB in the first second, 1,490 at its widest, 1,785 at the
-/// end). A span is another Metal buffer over pages a wrap already carries, so
-/// leaving the set costs a page-table entry, not a byte of upload: the draw
-/// that reaches it again takes it back in, and a retired one is made again the
-/// same way it was made the first time (`span`, no copy).
+/// The retirement below only ever considered a span that had already left the
+/// set, and only `choose` took one out — under a pressure that needs three
+/// quarters of a GiB of the *device* budget, which the heaps, the copies and
+/// the wraps over the title's own pages keep this Mac 8,704 MiB away from. So
+/// the set grew with the world and stayed (`c8-a`: 174 MiB in the first second,
+/// 1,490 at its widest, 1,785 at the end). A span is another Metal buffer over
+/// pages a wrap already carries, so leaving the set costs a page-table entry,
+/// not a byte of upload: the draw that reaches it again takes it back in, and a
+/// retired one is made again the same way it was made the first time (`span`,
+/// no copy). Kept for the run by default all the same: that round trip is one
+/// this port only knows to make for an address it resolved, and the draw that
+/// reads a span through the title's own buffer or a heap slot is one it cannot
+/// see coming (the walk's hair). A budget here is for the Mac that cannot hold
+/// the set, which asks for one (`MIX_METAL_SPAN_BUDGET_MB=<n>`).
 fn trim_spans_to_the_budget(
     frame: u64,
     settings: Option<super::budget::Settings>,
@@ -3119,8 +3130,8 @@ fn trim_spans_to_the_budget(
 /// under `MIX_METAL_TRIM_IDLE_SPANS` (a span over a run of wraps),
 /// `MIX_METAL_TRIM_IDLE_ROOT_SPANS` (a root view's own pair) and
 /// `MIX_METAL_TRIM_RESIDENT_SPANS` (one still in the residency set), and
-/// under all three at once while the cold reap is on
-/// (`MIX_METAL_REAP_COLD`, on unless the run sets it to `0`): that is the
+/// under all three at once while the cold reap is asked for
+/// (`MIX_METAL_REAP_COLD=1`, off by default): that is the
 /// set macbox-gdk f40cdf1's phase 10 kept freeing every 30 frames, and why the
 /// buffer heaps there stopped leaking `+720 MB` under memory pressure. The
 /// cold reap's other half is phase 20, the typed buffer views
@@ -3141,7 +3152,7 @@ fn trim_spans_to_the_budget(
 /// Every candidate is asked `super::pages::any_covered` and `wrap_in_use`
 /// before it goes, as `evict_idle` asks them at each of its own sites — being
 /// in the residency set is no exemption from either, since with the cold reap
-/// on (the default) the set holds nearly every span.
+/// asked for the set holds nearly every span.
 fn retire_spans(frame: u64, idle: u64, max: usize) {
     static TRIM_SPANS: OnceLock<bool> = OnceLock::new();
     static TRIM_ROOT_SPANS: OnceLock<bool> = OnceLock::new();
@@ -3233,9 +3244,9 @@ fn trim_idle_spans(
         // Asked for every candidate, as `evict_idle` asks it at each of its
         // own sites: a span the residency set still holds is no exception to
         // it. It used to be asked only of a span out of the set, which was
-        // `MIX_METAL_TRIM_RESIDENT_SPANS`'s gate — and the cold reap turns
-        // that gate on for every run, so the question went unasked on the
-        // default path, where a window naming the span's pages would have been
+        // `MIX_METAL_TRIM_RESIDENT_SPANS`'s gate — and the cold reap turned
+        // that gate on, so the question went unasked on the path the defaults
+        // ran, where a window naming the span's pages would have been
         // left reading missing for good (`evict_idle`'s rule:
         // `super::pages::name_holding`'s fast path only marks the window used,
         // it never names such a wrap again). `wrap_in_use` answers from the

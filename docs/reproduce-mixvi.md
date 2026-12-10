@@ -176,17 +176,17 @@ Use the base profile first. Add the overrides before warming both runs only when
 
 ### A/B: the cold reap of span buffers and typed buffer views
 
-The cold reap is on by default (`MIX_METAL_REAP_COLD`), so a pair run is the same route twice with the pass turned off in one arm only. Everything else stays identical, including `MIX_METAL_TRIM_IDLE_ROOT_SPANS`, which the pass now implies; leave it out of both arms.
+The cold reap is off by default (`MIX_METAL_REAP_COLD=1` asks for it): a retire releases a span, which takes it out of the GPU's residency set itself, and nothing puts it back, which is what lost the walk's hair on the defaults. So a pair run is the same route twice with the pass turned on in one arm only. Everything else stays identical, including `MIX_METAL_TRIM_IDLE_ROOT_SPANS`, which the pass now implies; leave it out of both arms.
 
 ```sh
-# arm A, the control: the reaping this port had before, which freed nothing cold
-MIX_METAL_REAP_COLD=0 MIX_METAL_TRACE_PRESENT_MS=155 \
-  tools/macos/bench/run.sh --seconds 540 --shots-at 60,180,360,540 --label reap0 --out runs/reap0 \
+# arm A, the control: the defaults, which keep the span set for the run
+MIX_METAL_TRACE_PRESENT_MS=155 \
+  tools/macos/bench/run.sh --seconds 540 --shots-at 60,180,360,540 --label reap-default --out runs/reap-default \
   -- "$game_dir"/game_scarlett_master.exe --console series-s
-# arm B, the trial: the same line without MIX_METAL_REAP_COLD
+# arm B, the trial: the same line plus MIX_METAL_REAP_COLD=1
 ```
 
-Read three things in each arm. `metal retired cold span buffers` (`retired`, `mib`, and `roots` for the root-view share) and `metal retired cold typed views` (`views`) say the pass ran; the control prints neither. The frame line's `own_buffers_mib`, `owned_spans_mib` and `shadows_mib`, and the system's swap, should be flat over 540 s in arm B where arm A climbs. `MIX_METAL_TRACE_REAP_MS=25` names any sweep the pass made slow (`metal slow reaping phase`, phases `idle span retirement` and `cold typed views`), which is the number to watch before recommending it beyond a trial. Compare the shots with `abdiff.py` before drawing a conclusion about the picture: a memory change that passes every test has still drawn wrong pictures in this game.
+Read three things in each arm. `metal retired cold span buffers` (`retired`, `mib`, and `roots` for the root-view share) and `metal retired cold typed views` (`views`) say the pass ran; the control prints neither. The frame line's `own_buffers_mib`, `owned_spans_mib` and `shadows_mib`, and the system's swap, should hold level over 540 s in arm A and come down in arm B. `MIX_METAL_TRACE_REAP_MS=25` names any sweep the pass made slow (`metal slow reaping phase`, phases `idle span retirement` and `cold typed views`), which is the number to watch before recommending it beyond a trial. Compare the shots with `abdiff.py` before drawing a conclusion about the picture: a memory change that passes every test has still drawn wrong pictures in this game.
 
 ### Reproduce the 16 GB memory failure
 

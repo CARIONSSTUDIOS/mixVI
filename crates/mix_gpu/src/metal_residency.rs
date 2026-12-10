@@ -170,26 +170,8 @@ const SMALL_MAC: u64 = 32 << 30;
 /// the queue runs behind.
 const SMALL_MAC_IDLE: u64 = 100;
 
-/// The share of the machine's memory the cached span buffers may take: one
-/// thirty-second of what the bridge reports at start-up, 768 MiB of a 24 GB
-/// Mac and 2 GiB of a 64 GB one ([`span_budget`]).
-///
-/// A span is a Metal buffer made for one cached view whose range crosses two
-/// of the title's wrapped buffers (`super::memory::span`), and the set of them
-/// only grows while the world streams: `c8-a` held 174 MiB in its first
-/// second, 1,490 MiB at its widest in the middle of an explore script, and
-/// 1,785 MiB at the end (460 MiB of it root views, which the same figure
-/// counts), while its device budget read 8,704 MiB unspent. Nothing bounded
-/// the set but a retirement [`pressure`] gates, and this Mac never reaches a
-/// budget of three quarters of the driver's working set. A thirty-second of
-/// the machine does not depend on that number: the span set is a copy of
-/// ranges the title already owns, so what it may hold should be a share of the
-/// machine rather than a share of a budget the heaps and the copies never let
-/// the wraps reach.
-pub(crate) const SPAN_SHARE: u64 = 32;
-
-/// The share of the span budget a sweep may leave unused before it acts at all:
-/// an eighth of it ([`spans_over`]).
+/// The span budget's slack: an eighth of it, which a sweep may leave unused
+/// before it acts at all ([`spans_over`]).
 pub(crate) const SPAN_SLACK: u64 = 8;
 
 /// The device's room the budget leaves to everything the GPU backend does not
@@ -272,50 +254,48 @@ pub(crate) fn working_set() -> u64 {
     WORKING_SET.load(Ordering::Relaxed)
 }
 
-/// The machine's physical memory in bytes, as the bridge reported it (0:
-/// unknown). What [`span_budget`] is a share of.
-pub(crate) fn physical() -> u64 {
-    PHYSICAL.load(Ordering::Relaxed)
-}
-
-/// The bytes of span buffers the port may hold (`MIX_METAL_SPAN_BUDGET_MB`,
-/// unset: [`SPAN_SHARE`] of the machine's physical memory, `0`: no budget).
+/// The bytes of span buffers the port may hold (`MIX_METAL_SPAN_BUDGET_MB`;
+/// unset: no budget, the span set is kept for the run, and `<n>`: that many
+/// MiB, `0` the same as unset).
+///
+/// No budget by default is the console model, not a Mac with room to spare.
+/// The title reaches memory through GPU addresses it stores in its own buffers
+/// and in descriptor-heap slots, and this port cannot see which of them a draw
+/// still names: a span taken out of the GPU's residency set is one nothing
+/// tells the port to put back, and a draw that reads it draws nothing. That is
+/// what the walk's hair was. A 400 s walk on the defaults with the span set
+/// kept and the cold reap off read `EV` 0 for the whole run, kept the hair, and
+/// held the device at 7,165 MiB of a 17.3 GB working set against the same
+/// walk's 7,102 MiB with the budget as a thirty-second of the machine (which
+/// read `EV` 184 MiB and lost the hair from 170 s).
 pub(crate) fn span_budget() -> u64 {
     static BUDGET: OnceLock<u64> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let asked = std::env::var("MIX_METAL_SPAN_BUDGET_MB")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok());
-        let budget = span_budget_of(physical(), asked);
-        match (budget, asked) {
-            (0, _) => tracing::info!(
-                "metal span budget: the cached span buffers are kept for the run (MIX_METAL_SPAN_BUDGET_MB=0, or \
-                 the machine's memory unknown)"
+        let budget = span_budget_of(asked);
+        match asked {
+            Some(0) | None => tracing::info!(
+                "metal span budget: the cached span buffers are kept for the run (MIX_METAL_SPAN_BUDGET_MB is \
+                 unset or `0`): a span out of the GPU's residency set is one nothing puts back"
             ),
-            (_, Some(_)) => tracing::info!(
+            Some(_) => tracing::info!(
                 budget_mib = budget >> 20,
                 "metal span budget: the cached span buffers are held to MIX_METAL_SPAN_BUDGET_MB"
-            ),
-            (_, None) => tracing::info!(
-                physical_mib = physical() >> 20,
-                share = SPAN_SHARE,
-                budget_mib = budget >> 20,
-                "metal span budget: the cached span buffers are held to a share of the machine's memory"
             ),
         }
         budget
     })
 }
 
-/// [`span_budget`]'s rule, pure so the sizes have tests: `asked` is what the
-/// switch said in MiB (None: unset), and the budget is that, else a
-/// [`SPAN_SHARE`] of `physical`. An unknown machine (0) is no budget, so
-/// nothing moves where the bridge reported nothing.
-pub(crate) fn span_budget_of(physical: u64, asked: Option<u64>) -> u64 {
-    match asked {
-        Some(mib) => mib << 20,
-        None => physical / SPAN_SHARE,
-    }
+/// [`span_budget`]'s rule, pure so the sizes have a test: `asked` is what the
+/// switch said in MiB. A run that says nothing keeps the span set for the run
+/// (`0`, which [`spans_over`] reads as no bound), and so does `0`;
+/// `MIX_METAL_SPAN_BUDGET_MB=<n>` is that many MiB, for the Mac whose memory
+/// cannot hold the set.
+pub(crate) fn span_budget_of(asked: Option<u64>) -> u64 {
+    asked.map_or(0, |mib| mib << 20)
 }
 
 /// What a span set of `bytes` has to give back to be under `budget`: nothing
@@ -377,25 +357,34 @@ pub(crate) fn small_mac() -> bool {
 /// cache hit given up, not a picture.
 pub(crate) const COLD_IDLE: u64 = 60;
 
-/// [`reap_cold`]'s rule, pure so it has a test: on unless the run says `0`.
+/// [`reap_cold`]'s rule, pure so it has a test: off unless the run asks for it.
 pub(crate) fn cold_reap_of(value: Option<&std::ffi::OsStr>) -> bool {
-    crate::switch::value_is_on_by_default(value)
+    crate::switch::value_is_on(value)
 }
 
-/// Whether the cold reap runs (`MIX_METAL_REAP_COLD`, on unless the run
-/// sets it to `0`, read once). It is the pass macbox-gdk `f40cdf1` restored:
-/// phase 10 retired the cold span buffers, phase 20 the cold typed buffer
-/// views, and without them the buffer heaps leaked `+720 MB` under memory
-/// pressure. `MIX_METAL_REAP_COLD=0` is the A/B arm: nothing frees a cold
-/// span buffer or a cold typed buffer view until the device is over its
-/// budget, which on a Mac with room to spare is never.
+/// Whether the cold reap runs (`MIX_METAL_REAP_COLD=1`, off by default, read
+/// once). It is the pass macbox-gdk `f40cdf1` restored: phase 10 retired the
+/// cold span buffers, phase 20 the cold typed buffer views, and without them
+/// the buffer heaps leaked `+720 MB` under memory pressure.
+///
+/// Off by default because it is the second way the span set loses what a draw
+/// still reads: a retire releases the span's handle, which takes it out of the
+/// GPU's residency set itself, and nothing puts a span back on its own — the
+/// title reaches memory through GPU addresses it keeps in its own buffers and
+/// slots, where this port cannot follow it. Keeping the set is what the walk's
+/// hair needs (400 s on the defaults with the set kept: `EV` 0, hair there,
+/// 7,165 MiB of a 17.3 GB working set). `=1` is the arm for a Mac that cannot
+/// hold the set, with `MIX_METAL_SPAN_BUDGET_MB=<n>` bounding it; what it
+/// takes is unchanged, since nothing cold goes while a submission in flight
+/// names it or a live descriptor-heap slot does.
 pub(crate) fn reap_cold() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = cold_reap_of(std::env::var_os("MIX_METAL_REAP_COLD").as_deref());
-        if !on {
+        if on {
             tracing::info!(
-                "MIX_METAL_REAP_COLD=0: a cold span buffer and a cold typed buffer view stay until the device is over its budget"
+                "MIX_METAL_REAP_COLD=1: a cold span buffer and a cold typed buffer view are retired again, as \
+                 they were before the defaults kept the span set for the run"
             );
         }
         on
@@ -1136,14 +1125,14 @@ mod tests {
         );
     }
 
-    /// `MIX_METAL_REAP_COLD`: on when the run says nothing, off only for
-    /// `0`. A run compares by switching it off, and a run that says nothing
-    /// about it keeps the pass.
+    /// `MIX_METAL_REAP_COLD`: off when the run says nothing, on for anything but
+    /// `0`. It is the arm for a Mac that cannot keep the span set for the run,
+    /// and a run that says nothing keeps what a draw still reads.
     #[test]
-    fn the_cold_reap_is_on_unless_the_run_sets_it_to_zero() {
-        assert!(cold_reap_of(None), "unset: on");
-        assert!(!cold_reap_of(Some(std::ffi::OsStr::new("0"))), "=0: the A/B arm");
-        for value in ["1", "", "true", "yes"] {
+    fn the_cold_reap_is_off_unless_the_run_asks_for_it() {
+        assert!(!cold_reap_of(None), "unset: off, the set is kept for the run");
+        assert!(!cold_reap_of(Some(std::ffi::OsStr::new("0"))));
+        for value in ["1", "true", "yes"] {
             assert!(cold_reap_of(Some(std::ffi::OsStr::new(value))), "{value:?}");
         }
     }
@@ -1161,13 +1150,15 @@ mod tests {
         }
     }
 
-    /// The age the cold reap insists on never falls back to the budget's own
-    /// zero: a Mac with room to spare has no settings at all, and the cold reap
-    /// is the only thing there that ages a span.
+    /// The cold age is the budget's own rule, and the cold reap is what puts a
+    /// floor under it: a Mac with room to spare has no settings at all, so
+    /// without the cold reap nothing ages a span there.
     #[test]
-    fn the_cold_age_has_a_threshold_even_with_no_budget_settings() {
-        assert_eq!(cold_age(None), COLD_IDLE);
-        assert_eq!(cold_age(Some(s(0, 0))), COLD_IDLE, "the budget's MIN_AGE at the least");
+    fn the_cold_age_is_the_budgets_rule_until_the_cold_reap_asks_for_more() {
+        // The cold reap is off in this process (the run sets nothing), and a Mac
+        // with room to spare has no budget settings either: nothing ages.
+        assert_eq!(cold_age(None), 0, "no budget and no cold reap: no age rule");
+        assert_eq!(cold_age(Some(s(0, 0))), MIN_AGE, "the budget's MIN_AGE at the least");
         assert_eq!(cold_age(Some(s(0, 600))), 600, "a longer idle rule wins");
     }
 
@@ -1264,19 +1255,17 @@ mod tests {
         Candidate { handle, bytes, last_used, span: (start, start + bytes) }
     }
 
+    /// No budget unless the run asks for one: the span set is kept for the run,
+    /// because a span taken out of the GPU's residency set is one nothing puts
+    /// back, and a draw that reads it draws nothing (the walk's hair).
     #[test]
-    fn the_span_budget_is_a_share_of_the_machine_not_a_number_from_another_one() {
-        // This Mac: hw.memsize 24 GiB, a thirty-second of it 768 MiB.
-        assert_eq!(span_budget_of(25_769_803_776, None) >> 20, 768);
-        // A 64 GB Mac gets 2 GiB for the same share, which is the point: the
-        // set is a copy of ranges the title already owns, so what it may hold
-        // scales with the machine and not with a working set measured on one.
-        assert_eq!(span_budget_of(68_719_476_736, None) >> 20, 2048);
-        // A machine the bridge said nothing about is no budget: nothing moves.
-        assert_eq!(span_budget_of(0, None), 0);
-        // The switch is a number of MiB, and 0 is no budget at all.
-        assert_eq!(span_budget_of(25_769_803_776, Some(512)) >> 20, 512);
-        assert_eq!(span_budget_of(25_769_803_776, Some(0)), 0);
+    fn the_span_set_is_kept_for_the_run_unless_the_run_asks_for_a_budget() {
+        assert_eq!(span_budget_of(None), 0, "unset: no budget, the set is kept");
+        assert_eq!(span_budget_of(Some(0)), 0, "`0` is the same as unset");
+        // The switch is a number of MiB, for the Mac whose memory cannot hold
+        // the set: a thirty-second of a 24 GB machine was 768 MiB.
+        assert_eq!(span_budget_of(Some(768)) >> 20, 768);
+        assert_eq!(span_budget_of(Some(512)) >> 20, 512);
     }
 
     #[test]
@@ -1316,11 +1305,14 @@ mod tests {
     }
 
     #[test]
-    fn sweeps_bring_the_span_set_down_to_the_machines_share_and_leave_the_hot_ones() {
+    fn sweeps_bring_the_span_set_down_to_the_budget_the_run_asks_for_and_leave_the_hot_ones() {
         // c8-a's end: 1,785 MiB in 1,199 spans over a 24 GB Mac, about 1.5 MiB
         // each, and 32 of them a frame or two old (the ones the draws running
-        // now reach).
-        let budget = span_budget_of(25_769_803_776, None);
+        // now reach). The budget is the one a run asks for by hand
+        // (`MIX_METAL_SPAN_BUDGET_MB=768`, the thirty-second of this Mac the
+        // switch used to default to): unset, nothing is asked back at all.
+        let budget = span_budget_of(Some(768));
+        assert_eq!(spans_over(1785 << 20, span_budget_of(None)), 0, "unset: nothing goes, however much is held");
         let (each, spans) = (3 << 19, 1199);
         let mut set: Vec<(Handle, u64, u64)> = (0..spans)
             .map(|i| (i as Handle + 1, each, if i < 32 { 5_000 + i } else { 100 }))

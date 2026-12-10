@@ -75,7 +75,7 @@ In one base M4 run of `e019105d`, the latest residency defaults reached the pris
 
 For a cold test, set `MIX_PREWARM_REBUILD=1` so the launcher attempts every distinct shader in the pack and resolves the queued pipelines into a fresh native Metal archive. Set `MIX_PREWARM_BUILD_ROOT` to an absolute path outside the repository to place new cache builds on a volume with room for the generated files.
 
-Set `MIX_PREWARM_SEED_EARLY=1` to give a new cache the priorities learned in a previously prepared cache of the same executable, shader pack and console profile. The launcher keeps the history alongside Metal preparation receipts. It copies only pipeline keys when the target has no early list. The shader translation and Metal archive are still prepared separately.
+The mixVI profile gives a new cache the priorities learned in a previously prepared cache of the same executable, shader pack and console profile. The launcher keeps the history alongside Metal preparation receipts. It copies pipeline keys when the target has no early list and the previous list is available. Shader translation and Metal archive preparation run as before. Set `MIX_PREWARM_SEED_EARLY=0` to skip copying the list for a comparison.
 
 The first visible launch of the rebuilt cache loaded zero early priorities and logged 1,698 distinct draw-time pipeline waits through frame 1,661. After restoring 3,414 priorities from the same title and route, the next launch logged two through that frame. That replay used the optional packed compute preparation and reached the prison cell with the character's hair and shoulders visible. The +180 to +240 game-second window still measured 12.85 rendered FPS median and 144.4 ms median p95 present time.
 
@@ -86,6 +86,22 @@ The opening visual trial used `MIX_METAL_CULL_ON_REFUSAL=1` for early texture-ca
 The game opens in macOS fullscreen through Launch Services. Check the Metal HUD for Game Mode and leave the game in the foreground for measurements. If the app stops before printing a runtime log, check for a macOS file-access dialog for mixVI. For a deliberately windowed comparison, set `MIX_GAME_MODE=0` for every run in that comparison and record it. For manual controller testing, set `MIX_KEYS=` to disable scheduled Enter presses and leave `MIX_HOST_PADS` at its profile default.
 
 The approximate opening reference is the diner dialogue and phone close-up, the prison title, then the first controllable cell view facing the window. Start from the same story state and compare the same shot when a transition loads at a different wall-clock time.
+
+### Opening character pipeline readiness
+
+Two visible opening replays on a 16 GB M4 used runtime `65b03b56`, 1080p spatial MetalFX, identical starting profiles and input scripts, and copies of the same prepared shaders and Metal archives. Both resolved 28,161 of 28,164 pack records and used `MIX_PIPELINE_FIRST_USE_ORDER=1`. The seeded replay ran first with 3,698 locally learned keys. The control started without the list. When reproducing the control, use a cache that has no `pipelines/early-pipelines.txt` and set `MIX_PREWARM_SEED_EARLY=0` so the launcher leaves it empty at startup.
+
+| Measurement | Without saved priorities | With saved priorities |
+| --- | ---: | ---: |
+| Distinct pipelines still compiling at use through +125 game seconds | 1,451 | 1 |
+| Distinct head, skin, and eye pipelines among those misses | 8 | 0 |
+| Median rendered FPS, +35 to +125 game seconds | 14.60 | 14.31 |
+| Median five-second present p95 | 83.7 ms | 91.3 ms |
+| Longest present gap | 2,890.9 ms | 359.9 ms |
+| Peak sampled Metal allocation, +35 to +125 game seconds | 7,053 MiB | 7,149 MiB |
+| Metal command errors in the measurement window | 2 | 0 |
+
+The seeded replay showed both faces in the arrest close-up and the face at the earlier car-door close-up. The control also showed both faces in the later arrest close-up after the missed draws. The control logged two discarded Metal command buffers near the later arrest sequence, so the FPS and frame-gap measurements describe these runs. A first run with no saved priorities still has to learn the list.
 
 ### Pipeline archive order after a rebuild
 

@@ -35,6 +35,10 @@ fi
 EOF
 cat > "$fixture/tools/macos/prewarm-metal.sh" <<'EOF'
 [ "${FIXTURE_PREPARE_FAIL:-0}" != 1 ] || exit 3
+if [ "${FIXTURE_CHECK_EARLY_SEED:-0}" = 1 ]; then
+    printf 'early seed %s\n' "${MIX_PREWARM_SEED_EARLY-unset}"
+    exit 0
+fi
 if [ "${MIX_PREWARM_REBUILD:-0}" = 1 ]; then
     printf '%s\n' "$FIXTURE_PREPARED_CACHE"
 else
@@ -57,6 +61,7 @@ chmod +x "$fixture/bin/cargo" "$fixture/wine/bin/wine"
 touch "$fixture/converter" "$fixture/shader-pack"
 unset MTL_HUD_ENABLED MIX_METAL_HUD MIX_METAL_FPS_OVERLAY MIX_ALPHA_LIGHT MIX_GAME_MODE
 unset MIX_PREWARM_REBUILD MIX_BVH_BUILDER
+unset MIX_PREWARM_SEED_EARLY
 unset MIX_METAL_EXTEND_ARCHIVE MIX_METAL_PREBUILD_ARCHIVE
 export PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export WINE="$fixture/wine/bin/wine" MIX_METAL_DLL=fixture
@@ -100,6 +105,8 @@ run unset 1 0' fixture.exe
 unset MIX_ALPHA_LIGHT
 MIX_METAL_HUD=1 check 'translate unset 1 1' --prebuild "$fixture/shader-pack"
 MIX_METAL_HUD=1 check 'prewarm unset 1' --prepare fixture.exe
+(FIXTURE_CHECK_EARLY_SEED=1 check 'early seed 1' --prepare fixture.exe)
+(FIXTURE_CHECK_EARLY_SEED=1 MIX_PREWARM_SEED_EARLY=0 check 'early seed 0' --prepare fixture.exe)
 if FIXTURE_PREPARE_FAIL=1 MIX_GAME_MODE=0 sh "$fixture/tools/macos/play-main-mac.sh" fixture.exe > "$fixture/failed-play"; then
     echo 'play unexpectedly succeeded after failed preparation' >&2
     exit 1
@@ -174,7 +181,7 @@ MIX_METAL_HUD=1 MIX_GAME_MODE=1 MIX_APP_NAME=mixVI MIX_CONFIG="Z:$fixture/mix.to
     MIX_DATA_DIR="Z:$fixture/launch data" MIX_INPUT_SCRIPT="Z:$fixture/route" \
     MIX_INPUT_RECORD="Z:$fixture/recording" MIX_KEYS_FILE="Z:$fixture/shared controls" MIX_SHOTS="$fixture/shots" \
     MIX_SHOT_TIMES=120 MIX_SHOT_GAME=180,210 MIX_GIT_COMMIT=fixture MIX_GIT_BRANCH=main \
-    MIX_LOG=info MIX_LOG_WINDOW=1 MIX_PREWARM_LOG_FILE="$fixture/launch.log" warm
+    MIX_LOG=info MIX_LOG_WINDOW=1 MIX_PREWARM_SEED_EARLY=1 MIX_PREWARM_LOG_FILE="$fixture/launch.log" warm
 grep -qx 'mixVI prewarm reused' "$fixture/launch.log"
 grep -qx 'mixVI prewarm coverage 1 3' "$fixture/launch.log"
 [ "$(cat "$FIXTURE_WARM_CALLS")" = warm ]

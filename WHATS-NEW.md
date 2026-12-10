@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Opening character pipelines (11 December 2026)
+
+The mixVI launcher now restores saved pipeline priorities during preparation. The base M4 replay with saved priorities logged no missed draw deadlines for head, skin, or eye pipelines, down from eight without the list. Both faces were visible in the arrest close-up. [Opening comparison](docs/reproduce-mixvi.md#opening-character-pipeline-readiness)
+
 ## Pipeline archive preparation and crash reporting (11 December 2026)
 
 The launcher prioritizes recently written Metal archive shards during preparation. A mixed-cache comparison cut pipeline preparation from 148 to 90 seconds. Gameplay uses number order after the newest-first run had a longer stall. Benchmarks now report unhandled Windows exceptions even when the launcher returns zero. [Startup measurements](docs/reproduce-mixvi.md#pipeline-archive-order-after-a-rebuild)

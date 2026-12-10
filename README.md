@@ -14,6 +14,8 @@ The Metal prebuild resolves 28,158 of 28,164 pipeline records by default and 28,
 
 Opening newer archive shards first shortened a mixed-cache prebuild from 148 to 90 seconds on the base M4. The launcher uses that order during preparation. Gameplay keeps number order after the newest-first trial hit a 3.2-second stall. [Archive ordering replay](docs/reproduce-mixvi.md#pipeline-archive-order-after-a-rebuild)
 
+The launcher restores learned pipeline priorities when preparing a new cache for the same title and console profile. In the opening replay, this eliminated eight missed draw deadlines for head, skin, and eye pipelines. Both characters' faces were visible in the arrest close-up. [Opening character replay](docs/reproduce-mixvi.md#opening-character-pipeline-readiness)
+
 The recorded bank replay reached the teller and returned to the prison office with zero Metal command errors. A matched follow-up at the teller ran at 10.4 median FPS with severe overexposure. The residency trial recorded fewer evictions and longer stalls, so it remains opt-in. [Bank residency comparison](docs/reproduce-mixvi.md#live-view-heap-residency-comparison)
 
 The default Mac profile keeps four lighting shader updates and leaves the shader-bin offset update opt-in. Two visible prison replays with that profile measured 14.35 and 14.31 median FPS, with the brighter uniform and bunk detail visible. The longer replay reached the teller with zero Metal command errors and measured 11.27 median FPS from the prison office to the bank. Dark dayroom faces and clipped bank highlights remain. [Lighting replay](docs/reproduce-mixvi.md#lighting-replay-after-the-five-shader-updates)

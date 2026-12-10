@@ -1274,7 +1274,7 @@ mod tests {
         let w = s.sealed().to_vec();
         assert_eq!(w[0], 4 | 5 << 16);
         assert_eq!(&w[1..5], &[7, 64, 128, 0xab]);
-        assert_eq!(w[5], 1 | 12 << 16);
+        assert_eq!(w[5], 1 | 12 << 16 | crate::encfence::UNNAMED_READ | crate::encfence::UNNAMED_WRITE);
         assert_eq!(&w[6..9], &[9, 3, 4]);
         assert_eq!(w[9], base);
         assert_eq!(w[10], 20);

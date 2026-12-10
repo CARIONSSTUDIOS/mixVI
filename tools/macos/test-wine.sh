@@ -60,7 +60,12 @@ unset MIX_NULL_PAGE MIX_POINTER_PAGES
 have_bridge=0
 if [ -n "${MIX_METAL_DLL:-}" ]; then
     [ -f "$MIX_METAL_DLL" ] && have_bridge=1
-    [ -f "$(printf '%s' "$MIX_METAL_DLL" | sed 's/^[A-Za-z]:[\\/]//; s,\\,/,g')" ] && have_bridge=1
+    case "$MIX_METAL_DLL" in
+        [Zz]:*)
+            bridge_path=$(printf '%s' "${MIX_METAL_DLL#??}" | tr '\\' /)
+            if [ -f "$bridge_path" ]; then have_bridge=1; fi
+            ;;
+    esac
 fi
 if [ "$have_bridge" = 1 ] && [ -z "${MIX_MSC_LIB:-}" ]; then
     for wine_root in "$ROOT/target/wine-cx" \

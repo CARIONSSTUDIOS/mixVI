@@ -4006,10 +4006,10 @@ mod tests {
     }
 
     #[test]
-    fn cold_root_only_span_retires_while_its_title_pages_stay_named() {
+    fn cold_root_only_span_retires_after_coverage_and_pins_end() {
         let _held = counting_tests();
         let Some(m) = super::super::metal() else {
-            println!("SKIPPED cold_root_only_span_retires_while_its_title_pages_stay_named: no Metal bridge");
+            println!("SKIPPED cold_root_only_span_retires_after_coverage_and_pins_end: no Metal bridge");
             return;
         };
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
@@ -4027,14 +4027,21 @@ mod tests {
         assert!(SPANS.read().unwrap()[&(base, LEN)].root_only.load(Ordering::Relaxed));
 
         let frame = crate::frame::current().saturating_add(90);
+        drop(pins);
+        trim_idle_spans(frame, 64, false, true, false, EVICTS_PER_SWEEP);
+        assert!(SPANS.read().unwrap().contains_key(&(base, LEN)), "the named pages keep the span");
+        assert!(super::super::pages::named_at(base as u64));
+        assert!(super::super::pages::named_at((base + PAGE) as u64));
+
+        let (same, pins) = collecting(|| translate_root_view(base as u64).expect("the same named span"));
+        assert_eq!(same.wrap_id, prior.wrap_id);
+        super::super::pages::buffer_released(base as u64, LEN as u64);
         trim_idle_spans(frame, 64, false, true, false, EVICTS_PER_SWEEP);
         assert!(SPANS.read().unwrap().contains_key(&(base, LEN)), "the recorded root pair is still pinned");
         drop(pins);
         trim_idle_spans(frame, 64, false, true, false, EVICTS_PER_SWEEP);
         assert!(!SPANS.read().unwrap().contains_key(&(base, LEN)));
         assert!(!super::super::pages::unmap_pair(id), "the old root pair was cleared");
-        assert!(super::super::pages::named_at(base as u64));
-        assert!(super::super::pages::named_at((base + PAGE) as u64));
 
         let (revived, pins) = collecting(|| translate_root_view(base as u64).expect("recreated root span"));
         assert_ne!(revived.wrap_id, prior.wrap_id);
@@ -4051,7 +4058,6 @@ mod tests {
         assert_eq!(direct.wrap_id, revived.wrap_id);
         trim_idle_spans(frame, 64, false, true, false, EVICTS_PER_SWEEP);
         assert!(SPANS.read().unwrap().contains_key(&(base, LEN)), "a general byte-range lookup prevents early retirement");
-        super::super::pages::buffer_released(base as u64, LEN as u64);
         unwrap(base, LEN);
         // SAFETY: the title pages belong to this test and have been unwrapped.
         unsafe { VirtualFree(memory.cast(), 0, MEM_RELEASE) };
@@ -4088,7 +4094,6 @@ mod tests {
         let base = memory as usize;
         wrap(base, PAGE);
         wrap(base + PAGE, PAGE);
-        super::super::pages::name_buffer(base as u64, LEN as u64);
         let (prior, pins) = collecting(|| translate_root_view(base as u64).expect("owned root span"));
         assert!(prior.id.is_some(), "a root view binds through a heap pair");
         let frame = crate::frame::current().saturating_add(90);
@@ -4106,7 +4111,6 @@ mod tests {
             before,
             "a root-only retirement still rebases recorded views, whose pair id may belong to another span now"
         );
-        super::super::pages::buffer_released(base as u64, LEN as u64);
         unwrap(base, LEN);
         // SAFETY: the title pages belong to this test and have been unwrapped.
         unsafe { VirtualFree(memory.cast(), 0, MEM_RELEASE) };

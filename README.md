@@ -16,6 +16,8 @@ The recorded bank replay reached the teller and returned to the prison office wi
 
 The texture streamer now releases CPU-side staging bytes when it skips a change permanently. Uploads deferred by the frame budget keep the bytes they need for the next drain. An opt-in mip allocation fix passed native Metal readback tests for both reusing and growing a texture. The gameplay comparison is pending. [Texture streaming verification](docs/reproduce-mixvi.md#check-texture-staging-memory)
 
+An opt-in ray intersection change skips unused calculations and matched every result in the native Metal test. Gameplay verification is pending. [Ray intersection verification](docs/reproduce-mixvi.md#ray-intersection-branches-on-native-metal)
+
 The target is 20–30 rendered FPS with consistent textures and frame pacing on a 16 GB M4. The 7 December opening replay reached 27.2 median FPS and 22.3 low-5% FPS after removing Rosetta's per-instruction exceptions from the hot clear loops. That replay covers the opening only. [Replay notes](WHATS-NEW.md#the-exception-load-7-december-2026)
 
 ### Streaming baseline (6 December 2026)

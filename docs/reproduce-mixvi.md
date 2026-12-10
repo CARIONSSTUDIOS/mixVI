@@ -349,6 +349,14 @@ An opt-in trial put one sparse Metal buffer behind each direct title reservation
 
 Instruments does not attach its Metal layer to the x86-64 Wine process under Rosetta 2, so `tools/macos/profile/` records no title GPU work on this host. Set `MIX_METAL_PASS_TIMING=1` and `MIX_METAL_PROFILE_LABELS=1`. Every five seconds, the bridge prints `pass time/frame` and the top pipelines by GPU time. The `metal pipeline identity` lines map compute ids to shader hashes. In the opening replay, the totals were 48 ms per frame in the diner and 63–66 ms in the prison, matching `gpu_ms`. The costliest compute shader, `6d7fe7745ab9c6d8`, took up to 6.9 ms per frame. The 15 costliest pipelines covered only about 25 ms, so GPU time is spread over many passes. The opening averaged about 1,700 dispatches and 554 compute memory barriers per frame.
 
+### Ray intersection branches on native Metal
+
+Set `MIX_BVH_BRANCH_TYPES=1` to translate a ray intersection so each lane runs only the triangle or box calculation for its node type. Instance and procedural nodes take the existing miss result. The switch is off by default and uses separate shader cache keys.
+
+With the native bridge configured, run `sh tools/macos/test-wine.sh -p mix_gpu --lib bvh_node_type_branches_match_the_cpu_reference_on_metal -- --nocapture`. Both translations matched the CPU reference bit for bit on 512 synthetic rays, covering all eight node types, both pointer widths, root descriptors and pointers read from root constants.
+
+Prepare the caches separately for each arm. Compare the same visible route with `MIX_METAL_PASS_TIMING=1`, `MIX_METAL_PROFILE_LABELS=1` and `MIX_GPU_PASS_STATS=1` in both arms. Record the time attributed to `CS_RaytracingResolve`, overall frame pacing and matching lighting captures. The gameplay comparison is pending.
+
 ### Deferred compute barrier trial
 
 A bridge-only trial emitted each compute barrier just before the next dispatch in the same encoder. It dropped barriers that an encoder closed first, because the encoder's fence already orders the following work. The Metal and list fixtures had the same results with the trial on and off. Two 250-second opening replays used the raised GPU limit and per-pass timing, starting from a fresh save:

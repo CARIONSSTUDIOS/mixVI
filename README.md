@@ -22,6 +22,8 @@ A separate texture-queue trial reached 15.67 median FPS through the prison cell 
 
 With cold reap enabled and the diagnostic span override removed, a full replay reached the teller with zero Metal command errors. It showed hair and shoulders in prison at 13.99 median rendered FPS and ran at 12.00 FPS in the teller window. The bank highlights still clipped in two captures. [Residency replay](docs/reproduce-mixvi.md#cold-reap-without-the-span-override)
 
+A draft split the Metal compute work onto a second queue. The standard queue rendered the diner at 12.57 median FPS and kept the uniforms lit in the prison corridor. The draft dropped to 8.49 FPS in the diner and darkened the characters in the corridor, so the standard queue continues to ship. Both runs reached the bank teller, where clipped highlights remain. [Compute queue comparison](docs/reproduce-mixvi.md#separate-metal-compute-queue-comparison)
+
 An opt-in staging change shares retained texture bytes with the upload. The visible diner trial eliminated copies when taking those snapshots and recorded shorter frame intervals, with slightly higher process RSS and different camera angles. [Staging replay](docs/reproduce-mixvi.md#retained-staging-at-the-diner-transition)
 
 An opt-in ray intersection change skips unused calculations and matched every result in the native Metal test. Gameplay verification is pending. [Ray intersection verification](docs/reproduce-mixvi.md#ray-intersection-branches-on-native-metal)

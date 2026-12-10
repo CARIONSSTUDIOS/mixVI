@@ -321,6 +321,26 @@ A full replay on `d864d7c6` kept `MIX_METAL_KEEP_NAMED_RESIDENT=1` and `MIX_META
 
 Peak Metal allocation was 8,753 MiB, peak process RSS was 4,914 MiB, peak CPU staging was 2,200 MiB, and machine-wide swap rose from 2,622 to a peak of 4,458 MiB. The two prison shots showed hair, shoulders and bunk detail. The prison frame-time tail improved relative to the shorter replay with the span override, while the diner transition had a longer gap. The teller image continued to show clipped highlights at two captures 40 game seconds apart. The regular launch profile still leaves cold reap opt-in while this one-run comparison is repeated.
 
+#### Separate Metal compute queue comparison
+
+Two 1,180-second visible runs used the same local build of the MIXVI PR #138 draft, a base M4 with 16 GB, spatial MetalFX from 1280×720 to 1920×1080, and Rosetta 2. Both used the same input script and copies of the same save, with `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, `MIX_METAL_KEEP_NAMED_RESIDENT=1`, `MIX_METAL_REAP_COLD=1` and `MIX_LARP_SPENT_ROOM_FAST=0`. Both left the span override unset and frame generation off. The switch `MIX_METAL_ASYNC_QUEUE` changed from `0` to `1` in the test build.
+
+Each run reused its prelaunch receipt for 28,161 of 28,164 pipeline records with `MIX_PREBUILD_PACK_COMPUTE=1`. The draft included corrections for upload ordering and retirement after a queue went idle. The native Metal test verified both cases in both modes. The visible replays captured the opening, diner, prison and teller, then stopped at the time bound with zero Metal command errors.
+
+| Game-time window | Median rendered FPS | Present p95, ms | Longest gap, ms | Median GPU busy, ms | Median CPU encode, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Opening, +60 to +95 s | 16.41 → 12.90 | 84.3 → 93.2 | 151.7 → 169.7 | 59.5 → 68.3 | 9.2 → 10.6 |
+| Diner, +350 to +415 s | 12.57 → 8.49 | 191.4 → 251.0 | 435.1 → 820.1 | 78.6 → 89.8 | 14.3 → 15.8 |
+| Prison, +475 to +605 s | 13.28 → 13.70 | 91.9 → 91.1 | 250.9 → 231.5 | 78.7 → 71.6 | 10.3 → 11.3 |
+| Bank, +860 to +1000 s | 12.67 → 11.01 | 314.5 → 286.4 | 722.5 → 704.6 | 79.3 → 85.4 | 12.6 → 15.8 |
+| Teller, +960 to +1000 s | 12.69 → 12.00 | 310.7 → 96.5 | 391.9 → 389.0 | 78.3 → 79.1 | 12.3 → 14.5 |
+
+Values show standard queue → separate compute queue. Present p95 is the median of the five-second p95 present intervals. GPU intervals overlapped by a median of 4.5–6.4 ms per frame across these windows with the draft enabled. Title memory-value waits were frequent while explicit fence waits were rare in the queue counters. Peak Metal allocation was 8,583 → 8,832 MiB, peak process RSS was 5,219 → 4,724 MiB, and peak CPU texture staging was 3,149 → 2,565 MiB. System swap went from 2,676 to 4,272 MiB in the standard run and from 2,364 to 4,507 MiB with the separate queue.
+
+At the +605 s corridor dialogue, the standard queue showed hair and uniform detail while both characters were nearly black with the separate queue. The cell capture also showed less detail in the ponytail and uniform. Camera angles varied at some timestamps. Both bank runs showed clipped teller and hood highlights. The draft stays out of the gameplay build because the visual regression and slower diner outweigh the shorter GPU time in prison. The standard queue remained below 20 rendered FPS in the measured windows.
+
+After restoring `main`, the normal launcher rebuilt the runtime and native bridge and reused a new preparation receipt for 28,161 pipelines. The restored build showed hair and cloth detail in the opening arrest with 1080p MetalFX and measured 17.04 median rendered FPS from +60 to +95 game seconds.
+
 #### Retained staging at the diner transition
 
 Two 495-second visible runs on `cb27a189` used the same 16 GB M4, route, starting profile, bridge and 1080p spatial MetalFX settings. Both used named residency and cold reap with the span override unset, and both reused their prepared cache. Only `MIX_LARP_SHARE_RETAINED_STAGING` changed. Both completed with zero Metal command errors. The native Metal loaded-texture fixture passed in both modes, and the staging fixture verified that a newer read leaves an existing upload snapshot intact.
@@ -712,6 +732,8 @@ The next preparation resolved all 28,158 queued pipelines in 106.8 seconds. Matc
 The separate fresh shader pass translated 25,709 containers and retained 195 refusals, the same refusal count as the earlier clean rebuild. The final pipeline validation used those freshly translated shaders with the existing content-keyed Metal archives. The six unresolved records comprise four compute programs without matching input containers and two graphics pipelines with vertex-fetch helpers whose vertex and pixel containers are also missing from the indexed inputs.
 
 Set `MIX_PREBUILD_PACK_COMPUTE=1` to prepare three more compute pipelines from the pack's own native instructions, register state and FSPX metadata. The Metal archive test recorded three hits and zero misses when the same programs were supplied in different DXBC containers. The switch requires no additional shader files. The fourth compute program uses a wave halt, which MIXVI leaves unresolved. The two graphics pipelines still need their vertex and pixel containers.
+
+A follow-up confirmed that the remaining compute program requests an active wave halt. The two graphics records share the same vertex and pixel code and a separate vertex-fetch helper. Matching register-packet lengths did not establish the input layout for that fetch format. Preparation still reports all three unresolved records.
 
 The validated launch rendered the opening arrest scene with faces, hair, clothes, street lighting and subtitles visible in a local capture. Ten five-second windows from +65 to +115 seconds after input initialization ran at 13.5 median FPS (10.3–22.3 FPS), with a median 0.25 ms of pipeline waits per window and 6,786 MiB peak Metal allocation. The logs reported 42 distinct unavailable keys after that sample. The runs reached the opening at different wall times.
 

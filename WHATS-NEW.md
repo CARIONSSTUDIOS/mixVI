@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Separate Metal compute queue comparison (11 December 2026)
+
+The draft compute queue overlapped GPU work by about 5–6 ms per frame. Median rendered FPS fell in the opening, diner and bank, and the prison corridor darkened. The standard queue remains the gameplay path. Both runs reused a prepared cache covering 28,161 of 28,164 pack records and completed without Metal command errors. [Comparison and remaining coverage](docs/reproduce-mixvi.md#separate-metal-compute-queue-comparison)
+
 ## Clean setup and documentation (10 December 2026)
 
 `setup.sh` builds the native Metal and thread QoS bridges, then checks Mix under the rebuilt CrossOver Wine. The [reproduction guide](docs/reproduce-mixvi.md) covers bridge-dependent fixtures, cold prewarm and the standard launch profile. See [Credits](CREDITS.md) for upstream ports.

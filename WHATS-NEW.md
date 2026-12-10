@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Pipeline archive preparation and crash reporting (11 December 2026)
+
+The launcher prioritizes recently written Metal archive shards during preparation. A mixed-cache comparison cut pipeline preparation from 148 to 90 seconds. Gameplay uses number order after the newest-first run had a longer stall. Benchmarks now report unhandled Windows exceptions even when the launcher returns zero. [Startup measurements](docs/reproduce-mixvi.md#pipeline-archive-order-after-a-rebuild)
+
 ## Separate Metal compute queue comparison (11 December 2026)
 
 The draft compute queue overlapped GPU work by about 5–6 ms per frame. Median rendered FPS fell in the opening, diner and bank, and the prison corridor darkened. The standard queue remains the gameplay path. Both runs reused a prepared cache covering 28,161 of 28,164 pack records and completed without Metal command errors. [Comparison and remaining coverage](docs/reproduce-mixvi.md#separate-metal-compute-queue-comparison)

@@ -208,7 +208,8 @@ static int archive_shards;
 static int archive_eager;
 static int archive_limited;
 /// The order shards are opened in: by number, or with
-/// `MIX_METAL_ARCHIVE_NEWEST_FIRST=1` the most recently written first. Shards
+/// `MIX_METAL_ARCHIVE_NEWEST_FIRST=1` the most recently written first. The
+/// `prepare` setting uses that order only while prebuilding. Shards
 /// stay on disk after a translator change rewrites every pipeline, and a small
 /// Mac opens one shard at init and the rest one at a time on a miss: by number,
 /// the pipelines a new prewarm wrote sit behind every older shard, so the first
@@ -402,18 +403,23 @@ static void init_cache(void)
         if (archive_present[idx]) archive_order[archive_order_count++] = idx;
     }
     const char *newest = getenv("MIX_METAL_ARCHIVE_NEWEST_FIRST");
-    if (newest && strcmp(newest, "1") == 0 && archive_order_count > 1) {
-        time_t when[EXTENDED_LAST_SHARD + 1] = {0};
+    int newest_first = newest && (strcmp(newest, "1") == 0 ||
+                                  (archive_prebuild && strcmp(newest, "prepare") == 0));
+    if (newest_first && archive_order_count > 1) {
+        struct timespec when[EXTENDED_LAST_SHARD + 1] = {0};
         for (int i = 0; i < archive_order_count; i++) {
             struct stat st;
             NSString *path = archive_shard_path(archive_order[i]);
-            if (path && stat(path.fileSystemRepresentation, &st) == 0) when[archive_order[i]] = st.st_mtime;
+            if (path && stat(path.fileSystemRepresentation, &st) == 0) when[archive_order[i]] = st.st_mtimespec;
         }
         // Newest first; the same time keeps number order (an insertion sort
         // is stable, and there are at most 100).
         for (int i = 1; i < archive_order_count; i++) {
             int idx = archive_order[i], j = i - 1;
-            while (j >= 0 && when[archive_order[j]] < when[idx]) {
+            while (j >= 0) {
+                struct timespec previous = when[archive_order[j]];
+                if (previous.tv_sec > when[idx].tv_sec ||
+                    (previous.tv_sec == when[idx].tv_sec && previous.tv_nsec >= when[idx].tv_nsec)) break;
                 archive_order[j + 1] = archive_order[j];
                 j--;
             }

@@ -87,6 +87,27 @@ The game opens in macOS fullscreen through Launch Services. Check the Metal HUD 
 
 The approximate opening reference is the diner dialogue and phone close-up, the prison title, then the first controllable cell view facing the window. Start from the same story state and compare the same shot when a transition loads at a different wall-clock time.
 
+### Pipeline archive order after a rebuild
+
+On a base M4 with 16 GB, two visible 160-second replays started from separate copies of one local cache containing 32 legacy and 68 recent archive shards. Both used the same copy of the opening save, the same input recording, 1080p spatial MetalFX, and one archive shard open at launch. Both prepared and reused receipts for 28,161 of 28,164 records. The comparison used a bridge from MIXVI PR #152 with subsecond modification times preserved, on runtime commit `f9a136e3`. To repeat it, set `MIX_METAL_ARCHIVE_NEWEST_FIRST=0` for the control and `1` for the trial.
+
+| Measurement | Number order | Newest first |
+| --- | ---: | ---: |
+| Native pipeline prebuild | 147.6 s | 89.8 s |
+| Pipelines logged as still compiling through the +125 s capture | 1,567 | 1,543 |
+| Median rendered FPS, +35 to +125 game s | 12.64 | 13.18 |
+| Median five-second present p95 | 100.6 ms | 95.0 ms |
+| Longest present gap | 663.8 ms | 3,224.3 ms |
+| Median GPU busy | 76.7 ms | 73.2 ms |
+| Median CPU encode | 18.0 ms | 18.6 ms |
+| Peak Metal allocation | 7,242 MiB | 7,145 MiB |
+| Peak process RSS | 4,360 MiB | 4,966 MiB |
+| System swap, start to peak | 3,097 to 3,097 MiB | 3,164 to 3,164 MiB |
+
+The two prebuilds recorded the same archive hits and misses, and neither dropped queued archive writes. Both runs had zero Metal command errors. The worst pause in the newest-first run occurred while over 1,000 pipeline jobs were queued at the first scene transition. The opening captures show similar scene progression from different camera positions. The normal launcher uses `prepare`, which keeps newest-first during preparation and uses number order during play. Explicit `1` remains available for comparison.
+
+A follow-up on the updated bridge verified both phases through the normal launcher. It resolved 28,161 records in 51.0 seconds, reused the receipt, and rendered the opening with 1080p MetalFX and zero Metal command errors. The +60 to +95 game-second window measured 13.50 median rendered FPS.
+
 ### Texture cache size
 
 On Macs with at least 20 GB and under 32 GB of unified memory, `tools/macos/play-main-mac.sh` uses a 6,144 MiB texture-copy cache, a 1,024 KiB low-detail floor and gives speculative full-resolution copies 75% of the cache (the 29 fps build's settings; it replaced the `MIX_METAL_LARGE_TEXTURE_CACHE` opt-in). Smaller Macs keep 25%. Explicit `MIX_METAL_TEXTURE_CACHE_MB`, `MIX_METAL_TEXTURE_LOW_KB` and `MIX_METAL_TEXTURE_FULL_PCT` values take precedence.
@@ -509,7 +530,7 @@ Set `MIX_BVH_BRANCH_TYPES=1` to translate a ray intersection so each lane runs o
 
 With the native bridge configured, run `sh tools/macos/test-wine.sh -p mix_gpu --lib bvh_node_type_branches_match_the_cpu_reference_on_metal -- --nocapture`. Both translations matched the CPU reference bit for bit on 512 synthetic rays, covering all eight node types, both pointer widths, root descriptors and pointers read from root constants.
 
-Prepare the caches separately for each arm. Compare the same visible route with `MIX_METAL_PASS_TIMING=1`, `MIX_METAL_PROFILE_LABELS=1` and `MIX_GPU_PASS_STATS=1` in both arms. Record the time attributed to `CS_RaytracingResolve`, overall frame pacing and matching lighting captures. The gameplay comparison is pending.
+Prepare the caches separately for each arm. For pass attribution, use `MIX_METAL_PASS_TIMING=1`, `MIX_METAL_PROFILE_LABELS=1` and `MIX_GPU_PASS_STATS=1` in both arms. Record `CS_RaytracingResolve` timing alongside frame pacing and matching lighting captures. On the first profiled control, an unhandled Windows exception ended the replay before the diner, so that run provides no paired gameplay result. Retry the frame-time comparison with pass profiling disabled in both arms.
 
 ### Deferred compute barrier trial
 

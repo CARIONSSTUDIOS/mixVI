@@ -916,79 +916,51 @@ fn fill(
             c.into = Some(Fit::Kept(t));
             continue;
         }
-        let (t, levels, grow) = match (&kept, in_place) {
+        let mips = crate::resource::mip_count(&c.desc);
+        if c.first >= mips {
+            tracing::debug!(handle = format_args!("{:#x}", c.handle), first = c.first, "larp mips: no Metal texture for a change");
+            continue;
+        }
+        let (from, levels, grow) = match (&kept, in_place) {
             (None, true) => {
                 // Its first change: the levels it brings, and the headroom the
                 // cap allows finer than them, so a later change fills this
                 // texture instead of making another one.
-                let mips = crate::resource::mip_count(&c.desc);
-                if c.tiled.is_none() && c.first < mips {
-                    tracing::debug!(handle = format_args!("{:#x}", c.handle), "larp mips: a change with no bytes to upload");
-                    continue;
-                }
-                // `first` past the last level has no texture (the make refuses
-                // it, as before); the floor is then moot.
-                let from = if c.first < mips {
-                    crate::larp_mips::chain_floor(c.first, mips, cap, |level| levels_bytes(&layout, level, level + 1, slices))
-                } else {
-                    c.first
-                };
-                let Some(t) = external_texture_chain(c.handle as usize, &c.desc, from, c.first) else {
-                    tracing::debug!(handle = format_args!("{:#x}", c.handle), first = c.first, "larp mips: no Metal texture for a change");
-                    continue;
-                };
-                // The texture's own levels of the levels this change brings.
+                let from = crate::larp_mips::chain_floor(c.first, mips, cap, |level| {
+                    levels_bytes(&layout, level, level + 1, slices)
+                });
                 let levels = crate::larp_mips::own_levels(c.first, mips, from);
-                (t, levels, false)
+                (from, levels, false)
             }
             _ => {
-                let mips = crate::resource::mip_count(&c.desc);
-                let needs_upload = match &kept {
-                    Some(o) if o.first_mip() > c.first => true,
-                    Some(_) => false,
-                    None => c.first < mips,
-                };
-                if c.tiled.is_none() && needs_upload {
-                    tracing::debug!(handle = format_args!("{:#x}", c.handle), "larp mips: a change with no bytes to upload");
-                    continue;
-                }
-                // Under the switch a texture grown from a finer change records
-                // the levels it holds, so a later coarser change fills it too;
-                // without the switch it is the old texture, whose levels are
-                // all of its own.
-                let loaded_from = if in_place { c.first } else { 0 };
-                let Some(t) = external_texture_chain(c.handle as usize, &c.desc, c.first, loaded_from) else {
-                    tracing::debug!(handle = format_args!("{:#x}", c.handle), first = c.first, "larp mips: no Metal texture for a change");
-                    continue;
-                };
-                // Levels below the old first are new; those from it on are kept
-                // and copied from the texture shown.
+                // Upload finer levels and copy the levels already shown.
                 let new_to = match &kept {
                     Some(o) if match_mip_extent => o.loaded_from().max(o.first_mip()).saturating_sub(c.first),
                     Some(o) if o.first_mip() > c.first => o.first_mip() - c.first,
                     Some(_) => 0,
-                    None => t.mips,
+                    None => mips - c.first,
                 };
                 // A change finer than the texture was allocated for grows it:
                 // same shape, so its slots keep their picture.
                 let grow = in_place && kept.as_ref().is_some_and(|o| same_shape(o, &c.desc, match_mip_extent));
-                (t, (0, new_to), grow)
+                (c.first, (0, new_to), grow)
             }
         };
-        // A change with levels to upload and no bytes of its own: the handle's
-        // staging went with a change before it, and a texture made from nothing
-        // is what `n-warm` showed (`275d43d`). Nothing is uploaded, so nothing
-        // is shown: the texture goes back to the copy heap and the handle keeps
-        // the picture it has.
+        // Keep the displayed texture if the update needs staging that is
+        // no longer available. A discarded update needs no Metal allocation.
         if c.tiled.is_none() && levels.1 > levels.0 {
             tracing::debug!(handle = format_args!("{:#x}", c.handle), "larp mips: a change with no bytes to upload");
-            made.retired.push((Arc::new(t), Slots::Leave));
             continue;
         }
+        let loaded_from = if in_place { c.first } else { 0 };
+        let Some(t) = external_texture_chain(c.handle as usize, &c.desc, from, loaded_from) else {
+            tracing::debug!(handle = format_args!("{:#x}", c.handle), first = c.first, "larp mips: no Metal texture for a change");
+            continue;
+        };
         // What this change detiles: the levels it brings, which is what the
         // frame's room ([`crate::larp_drain::room`]) is spent on and what
         // `drain_max_mib` prints.
-        bytes += levels_bytes(&layout, c.first, c.first + levels.1, slices);
+        bytes += levels_bytes(&layout, from + levels.0, from + levels.1, slices);
         c.levels = levels;
         c.grow = grow;
         c.from = kept;
@@ -2080,6 +2052,39 @@ mod staging_tests {
             let shown = state.handles.remove(&handle).unwrap().shown.unwrap();
             retire(shown, Slots::Leave);
         }
+    }
+
+    #[test]
+    fn a_change_without_required_staging_never_allocates_a_texture() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED a_change_without_required_staging_never_allocates_a_texture: no Metal bridge");
+            return;
+        }
+        let handle = 0x1001;
+        let desc = desc_of(&burst::words());
+        let layout = Arc::new(crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.clone());
+        let original = Arc::new(external_texture_chain(handle as usize, &desc, 1, 1).expect("coarse texture"));
+        for in_place in [false, true] {
+            for shown in [None, Some(original.clone())] {
+                let mut state = State::default();
+                state.handles.insert(handle, Handle {
+                    desc, layout: Some(layout.clone()), slices: 1, size: layout.size as usize,
+                    staging: None, cpu_read: false, shown: shown.clone(),
+                });
+                state.ready.push((handle, 0));
+                let mut taken = take(&mut state, usize::MAX);
+                let mut stream = super::super::Stream::default();
+                let options = FillOptions { in_place, ..FillOptions::default() };
+                let mut made = fill(&mut taken, options, &mut stream, None, u64::MAX);
+                assert!(made.retired.is_empty(), "a texture was allocated and then discarded");
+                install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0);
+                assert_eq!(
+                    state.handles[&handle].shown.as_ref().map(|t| t.handle), shown.as_ref().map(|t| t.handle),
+                    "the handle keeps its original visible texture",
+                );
+            }
+        }
+        retire(original, Slots::Leave);
     }
 
     #[test]

@@ -8,7 +8,7 @@ The checkout contains the runtime source, build scripts and launcher. A fresh se
 
 ## Performance on the base M4
 
-The 10 December clean rebuild passed the native Metal tests and prepared all 27,146 queued pipelines before launch. It rendered the opening arrest scene through MetalFX at 1080p. The opening sample ran at 13.5 median FPS, below the 20–30 FPS target. [Rebuild results](docs/reproduce-mixvi.md#clean-rebuild-of-10-december-2026)
+The 10 December clean rebuild passed the native Metal tests and rendered the opening arrest scene through MetalFX at 1080p. The opening sample ran at 13.5 median FPS, below the 20–30 FPS target. A subsequent prelaunch pass resolved 27,162 of 28,164 pipeline records. [Rebuild results](docs/reproduce-mixvi.md#clean-rebuild-of-10-december-2026)
 
 The target is 20–30 rendered FPS with consistent textures and frame pacing on a 16 GB M4. The 7 December opening replay reached 27.2 median FPS and 22.3 low-5% FPS after removing Rosetta's per-instruction exceptions from the hot clear loops. That replay covers the opening only. [Replay notes](WHATS-NEW.md#the-exception-load-7-december-2026)
 

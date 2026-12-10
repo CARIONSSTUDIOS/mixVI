@@ -8,6 +8,8 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 `setup.sh` builds the native Metal and thread QoS bridges, then checks Mix under the rebuilt CrossOver Wine. The [reproduction guide](docs/reproduce-mixvi.md) covers bridge-dependent fixtures, cold prewarm and the standard launch profile. See [Credits](CREDITS.md) for upstream ports.
 
+The launcher validates the shader cache and Metal archive before opening the title. The updated prebuild resolved 27,162 pipeline records. The Windows tests under Wine also passed for disk-backed shader caching and the native Metal retry of a late texture. [Rebuild results](docs/reproduce-mixvi.md#clean-rebuild-of-10-december-2026)
+
 ## The exception load (7 December 2026)
 
 A profile counted 14.0 M exceptions in 20 threads over 220 s, about 64,000 a second, and could not say what they were. `MIX_EXCEPTION_COUNT=<seconds>` now counts them by code, faulting address and thread, and the answer is one instruction: `clzero`, which the title's six cache-line clear loops run and Rosetta does not have, so each pass is an illegal-instruction exception emulated in the handler. 8.6 M in 300 s in one run, 99% of every exception the process took, in whatever threads were clearing memory. Those loops were already translated to ordinary stores at load, behind a switch; that translation is now on by default (`MIX_NATIVE_CLEAR_LOOPS=0` turns it off), and the same 300 s run takes 0.64 M exceptions instead of 8.6 M: 16.9 to 27.2 fps median, 13.0 to 22.3 low5, with the GPU time unchanged at about 31 ms a frame. [Every Mac problem and fix](docs/macos.md#switches-and-what-they-do)

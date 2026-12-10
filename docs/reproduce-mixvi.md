@@ -248,6 +248,10 @@ An independent visible replay on the 16 GB M4 used the merged fix, a fresh test 
 
 Set `MIX_LARP_KEEP_COMPLETE_TEXTURES=1` to try the upload-failure guard. When a replacement upload loses a piece, the guard keeps the previously displayed texture and retires the incomplete replacement after the GPU is finished with it. The switch is off by default. The `a_replacement_with_missing_texture_bytes_keeps_the_displayed_mip` fixture uses deliberately truncated texture data and checks that the coarse texture survives. Use `MIX_LOG=info,mix_gpu::metal::larp_textures=debug` to log when the guard acts during play.
 
+The follow-up adjusted the recorded movement timings for a fresh test profile. It reached the bank teller at the 1,160-second bound with 1080p spatial MetalFX and zero Metal command errors. Between +860 and +1,000 game seconds, median rendered FPS was 8.31, the median of five-second p95 present intervals was 226.4 ms, and the longest gap was 1,141.2 ms. Peak sampled Metal allocation in that interval was 8,784 MiB. Across the full replay, peak process RSS was 4,525 MiB and peak system swap was 4,183 MiB. Streamed staging again measured 0 MiB in all 140 samples with no queued or partial uploads.
+
+The prison cell and corridor captures still show gaps in the ponytail and uniform. The affected cell capture had 106 MiB evicted and no nearby pipeline skips. The bank counter and hood highlights still clipped. These captures establish the remaining visual failures with the upload-failure guard enabled.
+
 ### Extended prison replay
 
 Keep the internal log, the 11,100 MiB soft residency target and root trimming from the 250-second comparison. For the recorded run, enable `MIX_METAL_BUFFER_METADATA_ONCE=1` and leave section reuse off. Append `,247:W:6,262:W:6,279:W:6,298:W:6,321:W:6,347:W:6` to its `MIX_KEYS` sequence. End at +650 s or the first Metal out-of-memory error. Record the furthest scene reached.

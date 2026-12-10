@@ -111,6 +111,7 @@ for entry in ${kept_list[@]+"${kept_list[@]}"}; do export "$entry"; done
 export MIX_MIXVI_PROFILE=1
 export MIX_GPU=metal
 export MIX_HEADLESS=1
+export MIX_LOG="${MIX_LOG:-info}"
 export MIX_METAL_STATS=1
 export MIX_METAL_PIPELINE_MISS_LOG=1
 export MIX_PREWARM=0

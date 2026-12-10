@@ -957,6 +957,8 @@ struct ContentView: View {
             HStack {
                 pageHeader("Caches", subtitle: "Shared shader caches, DirectStorage SSD store and logs")
                 Spacer()
+                Button("Prepare shaders") { model.prewarmShaders() }
+                    .glassButton().controlSize(.small).disabled(model.busy || !model.ready || model.extraValidationError != nil)
                 Button(model.scanningCaches ? "Scanning…" : "Refresh sizes") { model.refreshCaches() }
                     .glassButton().controlSize(.small).disabled(model.scanningCaches)
             }

@@ -68,6 +68,13 @@ fi
 # Rosetta tells the game about AVX and AVX2, which it may check for.
 export ROSETTA_ADVERTISE_AVX=1
 exe="$target_dir/$TARGET/release/mix.exe"
+if [ "${1:-}" = prepare-metal ]; then
+    if [ "${MIX_GPU:-}" != metal ] || [ "${2:-}" != --execute ] || [ -z "${3:-}" ]; then
+        echo 'prepare-metal needs the native Metal profile and --execute <game executable>' >&2
+        exit 2
+    fi
+    exec sh tools/macos/prewarm-metal.sh "$WINE" "$exe" "$3"
+fi
 if [ "${MIX_PREWARM:-0}" = 1 ] && [ "${1:-}" = run ] && [ "${MIX_GPU:-}" = metal ]; then
     [ "${2:-}" = --execute ] && [ -n "${3:-}" ] || {
         echo "MIX_PREWARM=1 expects run --execute <game executable>" >&2

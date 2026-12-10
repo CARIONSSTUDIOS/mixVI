@@ -1356,6 +1356,7 @@ final class LauncherModel: ObservableObject {
         let env: [String: String]
         do { env = try switches() } catch let e { error = e.localizedDescription; return }
         var vars = env
+        vars["MIX_PREWARM"] = "1"
         vars["MIXVI_GAME_EXE"] = URL(fileURLWithPath: gameDir).appendingPathComponent(GameDir.exe).path
         vars["MIXVI_CONSOLE"] = console == "series-x" ? "series-x" : "series-s"
         lastRun = nil
@@ -1630,7 +1631,7 @@ final class LauncherModel: ObservableObject {
         activity == .prewarm || (activity == .playing && !prewarmStage.isEmpty)
     }
 
-    func prewarmShaders(rebuild: Bool = false) {
+    func prewarmShaders() {
         guard let gameDir else {
             error = "Choose the game folder first."
             return
@@ -1640,20 +1641,14 @@ final class LauncherModel: ObservableObject {
         do { env = try switches() } catch let e { error = e.localizedDescription; return }
         var vars = env
         vars["MIX_PREWARM"] = "1"
-        if rebuild { vars["MIX_PREWARM_REBUILD"] = "1" }
-        vars["MIXVI_GAME_DIR"] = gameDir
-        prewarmStage = rebuild ? "Rebuilding shader & pipeline cache…" : "Preparing Metal shader cache…"
+        vars["MIXVI_GAME_EXE"] = URL(fileURLWithPath: gameDir).appendingPathComponent(GameDir.exe).path
+        vars["MIXVI_CONSOLE"] = console == "series-x" ? "series-x" : "series-s"
+        prewarmStage = vars["MIX_PREWARM_REBUILD"] == "1" ? "Rebuilding shader & pipeline cache…" : "Preparing Metal shader cache…"
         prewarmDetail = "Scanning game shaders"
         prewarmProgress = nil
         page = .home
         start(.prewarm, name: "prewarm",
-              command: """
-              pack="$MIXVI_GAME_DIR"
-              for candidate in "$MIXVI_GAME_DIR/shaders" "$MIXVI_GAME_DIR/shader_pack" "$MIXVI_GAME_DIR/game_scarlett_master.exe"; do
-                if [ -e "$candidate" ]; then pack="$candidate"; break; fi
-              done
-              exec tools/macos/play-main-mac.sh --prebuild "$pack"
-              """,
+              command: "exec tools/macos/play-main-mac.sh --prepare \"$MIXVI_GAME_EXE\" --console \"$MIXVI_CONSOLE\"",
               env: vars)
     }
 

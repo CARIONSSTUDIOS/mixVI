@@ -92,11 +92,22 @@ unix_bridge="$(dirname "$(dirname "$bridge")")/x86_64-unix/mix_metal.so"
 unix_bridge_id=$(stat -f '%d:%i:%z:%m:%c' "$unix_bridge")
 host_build=$(sw_vers -buildVersion)
 wine_id=$(stat -f '%d:%i:%z:%m:%c' "$wine")
-config_path=$(posix_path "${MIX_CONFIG:-mix.toml}")
+config_path=${MIX_CONFIG:-}
+if [ -z "$config_path" ]; then
+    config_path=mix.toml
+    [ -f "$config_path" ] || config_path=victory.toml
+fi
+config_path=$(posix_path "$config_path")
 config_id=
-[ ! -f "$config_path" ] || config_id=$(shasum -a 256 "$config_path")
+[ -z "${MIX_CONFIG:-}" ] || [ -f "$config_path" ] || fail "configuration missing at $config_path"
+[ ! -f "$config_path" ] || config_id=$(shasum -a 256 "$config_path" | cut -d ' ' -f 1)
+# A progress log gets a different path on every app launch. The config is
+# hashed above, even when the app passes its absolute path to Wine.
 profile=$(
-    env | LC_ALL=C sort | sed -n '/^MIX_PREWARM_WINDOW=/d; /^MIX_PREWARM_BUILD_ROOT=/d; /^MIX_METAL_HUD=/d; /^MIX_GAME_MODE=/d; /^MIX_/p'
+    env | LC_ALL=C sort | sed -n \
+        -e '/^MIX_PREWARM_WINDOW=/d; /^MIX_PREWARM_LOG_FILE=/d; /^MIX_PREWARM_BUILD_ROOT=/d' \
+        -e '/^MIX_CONFIG=/d; /^MIX_METAL_HUD=/d; /^MIX_METAL_FPS_OVERLAY=/d; /^MIX_GAME_MODE=/d' \
+        -e '/^MIX_APP_NAME=/d; /^MIX_APP_ICON=/d; /^MIX_/p'
 )
 fingerprint=$(
     printf '%s\n' "$WINEPREFIX" "$wine_id" "$binary_id" "$config_id" "$pack_path" "$pack_version" \

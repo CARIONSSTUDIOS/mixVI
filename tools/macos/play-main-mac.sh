@@ -1,18 +1,20 @@
 #!/bin/sh
 # Starts the game with the settings main-mac is measured with (see README.md).
 # Usage: tools/macos/play-main-mac.sh <the game's executable> [more mix arguments]
+# To prepare and validate without playing: --prepare <game executable> [--console series-s]
 # To warm the same settings before a run: --prebuild <shader pack> [--jobs N]
 # Set MIX_PREWARM=1 to require a prepared native Metal cache before play.
 # Any switch you set yourself before running this wins over the defaults below.
-prebuild=0
+mode=run
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --prebuild) prebuild=1; shift ;;
+    --prepare) mode=prepare-metal; shift ;;
+    --prebuild) mode=translate; shift ;;
     --log-window) export MIX_LOG_WINDOW=1; shift ;;
     *) break ;;
   esac
 done
-[ -n "${1:-}" ] || { echo "usage: $0 <game executable> [run options] or $0 --prebuild <shader pack> [translate options]" >&2; exit 2; }
+[ -n "${1:-}" ] || { echo "usage: $0 [--prepare] <game executable> [run options] or $0 --prebuild <shader pack> [translate options]" >&2; exit 2; }
 input="$1"; shift
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 
@@ -278,7 +280,7 @@ esac
 [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -lt 51539607552 ] ||
   [ "$(sysctl -n vm.global_user_wire_limit 2>/dev/null || echo 0)" -ge 68719476736 ] ||
   echo "play-main-mac.sh: runs may slow down partway; see README \"Optional: the wire limit\" (needs sudo)" >&2
-if [ "$prebuild" = 1 ]; then
+if [ "$mode" = translate ]; then
   case "$input" in
     ?:*) pack="$input" ;;
     *) [ -f "$input" ] || [ -d "$input" ] || { echo "shader pack or directory does not exist: $input" >&2; exit 1; }
@@ -287,4 +289,4 @@ if [ "$prebuild" = 1 ]; then
   esac
   exec "$(dirname "$0")/mix.sh" translate "$pack" --cache --pipelines "$@"
 fi
-exec "$(dirname "$0")/mix.sh" run --execute "$input" "$@"
+exec "$(dirname "$0")/mix.sh" "$mode" --execute "$input" "$@"

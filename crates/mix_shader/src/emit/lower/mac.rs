@@ -264,10 +264,12 @@ pub(crate) struct Mac {
     /// ([`Lower::exchanged_first`], `emit::Options::halves_fast_first`;
     /// after notmytempo's `FAST_EXCHANGE`).
     pub fast_first: bool,
-    /// The flush of a value that is no denormal is left out: a minimum,
-    /// maximum or median, a value after the output modifier, a flushed
-    /// value clamped, a converted integer, a constant ([`super::fast_math`],
-    /// "Values known flushed"; `emit::Options::fast_flush`).
+    /// The host reads denormals as zeros, in its compares and in its
+    /// products ([`Lower::daz`]; Apple GPUs, `emit::Options::host_daz`,
+    /// `MIX_SHADER_DAZ`): the flush of an operand is then one compare on the
+    /// value instead of the exponent bits, and a minimum or maximum flushes
+    /// nothing at all. The console's own mode, so the translation is exact
+    /// on such a host and wrong on any other.
     pub fast_flush: bool,
     /// Exact shortcuts in the float lowering where an operand is known: a
     /// minimum or maximum without the signed-zero fix-up (and the flush)

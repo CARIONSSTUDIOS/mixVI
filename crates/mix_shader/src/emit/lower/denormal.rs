@@ -22,6 +22,11 @@ impl Lower<'_> {
         // and the `or` that would have combined the two, are left out
         // (`fast_math`, "Values known flushed"). With both, no test is left
         // and the answer is the product.
+        //
+        // The two answers cannot be combined bitwise: `and` of two exponent
+        // fields is clear for fields that share no bit (`1.0 × 2.0`), and
+        // `or` of them set for either, so each operand is asked and the two
+        // answers are `or`ed.
         let z = match (self.known_no_zero(a), self.known_no_zero(b)) {
             (true, true) => return m,
             (true, false) => self.exponent_zero(b),
@@ -47,11 +52,20 @@ impl Lower<'_> {
             return z;
         }
         let c = self.cur;
-        let exp = self.s.m.i32(0x7F80_0000);
-        let bits = self.as_int(v);
-        let e = self.s.m.bin(c, Bin::And, bits, exp);
-        let izero = self.s.m.i32(0);
-        let z = self.s.m.cmp(c, pred::EQ, e, izero);
+        let z = if self.daz(&[v]) {
+            // A host that reads denormals as zeros answers with one compare
+            // ([`Self::daz`], Apple GPUs): a denormal is its zero, so a zero
+            // compare is the exponent test (and NaN, which is no zero, is no
+            // flush, as the ordered compare says).
+            let zero = self.s.m.f32(0);
+            self.s.m.cmp(c, pred::OEQ, v, zero)
+        } else {
+            let exp = self.s.m.i32(0x7F80_0000);
+            let bits = self.as_int(v);
+            let e = self.s.m.bin(c, Bin::And, bits, exp);
+            let izero = self.s.m.i32(0);
+            self.s.m.cmp(c, pred::EQ, e, izero)
+        };
         self.tested.insert(key, z);
         z
     }

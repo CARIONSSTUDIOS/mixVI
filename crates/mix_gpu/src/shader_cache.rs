@@ -480,6 +480,15 @@ fn settings_key(build: &[u8; 32], options: mix_shader::emit::Options) -> [u8; 32
     } else {
         key
     };
+    // And denormals read as zeros (`MIX_SHADER_DAZ=1`); off, nothing.
+    let key = if options.host_daz {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"host daz");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the four-dword loads (`MIX_SHADER_OPT=64`); off, nothing.
     let key = if options.wide_loads {
         let mut h = blake3::Hasher::new();
@@ -901,6 +910,7 @@ pub(crate) fn runtime_options() -> mix_shader::emit::Options {
         uav_size_level0: crate::mac_switches::uav_size_level0(),
         halves_walk: crate::mac_switches::walk(),
         halves_across: crate::mac_switches::across(),
+        host_daz: crate::mac_switches::host_daz(),
         wide_loads: crate::mac_switches::wide_loads(),
         f16_host: crate::mac_switches::f16_host(),
         quad_swap: crate::mac_switches::quad_swap(),

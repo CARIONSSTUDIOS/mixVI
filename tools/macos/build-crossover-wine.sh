@@ -18,8 +18,9 @@ set -eu
 VERSION="${CROSSOVER_VERSION:-26.3.0}"
 ROOT="${0:A:h:h:h}"
 PATCHES=("${0:A:h}"/patches/*.patch(N))
-# Include SDL2 so setup.sh upgrades Wine installs built without it.
-stamp() { { cat "${PATCHES[@]}" /dev/null; print 'with SDL2'; } | shasum -a 256 | cut -c1-64; }
+# Include SDL2, its patches and libusb so setup.sh upgrades Wine installs
+# built without them.
+stamp() { { cat "${PATCHES[@]}" "${0:A:h}"/patches/sdl2/*.patch(N) /dev/null; print 'with SDL2 and libusb'; } | shasum -a 256 | cut -c1-64; }
 if [[ ${1-} == --stamp ]]; then stamp; exit 0; fi
 # The paths the patches change that the incremental rebuild installs: an
 # installed Wine can take a patch that stays inside them, and needs a fresh
@@ -46,8 +47,8 @@ ln -sfn "$ROOT/target" "$ALIAS/target"
 # The deps are copied, and each library's recorded path is pointed at the
 # copy, because a prefix built elsewhere may record a folder that is gone.
 DEPS="$ALIAS/target/deps"
-# Refresh a dependency copy made before SDL2 was added.
-if [[ ! -f $DEPS/.relinked || ! -f $DEPS/lib/libSDL2-2.0.0.dylib ]]; then
+# Refresh a dependency copy made before SDL2 or libusb was added.
+if [[ ! -f $DEPS/.relinked || ! -f $DEPS/lib/libSDL2-2.0.0.dylib || ! -f $DEPS/lib/libusb-1.0.0.dylib ]]; then
   rm -rf "$DEPS"
   ditto "$DEPS_REAL" "$DEPS"
   for lib in "$DEPS"/lib/*.dylib(.N); do
@@ -61,7 +62,7 @@ if [[ ! -f $DEPS/.relinked || ! -f $DEPS/lib/libSDL2-2.0.0.dylib ]]; then
   done
   touch "$DEPS/.relinked"
 fi
-[[ -f $DEPS/lib/libSDL2-2.0.0.dylib ]] || { echo "$DEPS_REAL has no SDL2: build it with tools/macos/build-deps.sh" >&2; exit 1; }
+[[ -f $DEPS/lib/libSDL2-2.0.0.dylib && -f $DEPS/lib/libusb-1.0.0.dylib ]] || { echo "$DEPS_REAL has no SDL2 or libusb: build them with tools/macos/build-deps.sh" >&2; exit 1; }
 WORK="$ALIAS/target/crossover"
 OBJ="$WORK/build"
 PREFIX="$ALIAS/target/wine-cx"
@@ -151,12 +152,13 @@ if (( installed )); then
   install -m 755 dlls/winebus.sys/winebus.so "$PREFIX/lib/wine/x86_64-unix/winebus.so"
   install -m 755 dlls/winebus.sys/x86_64-windows/winebus.sys "$PREFIX/lib/wine/x86_64-windows/winebus.sys"
   # Replace the inode so Rosetta cannot retain an old cached code signature.
-  install -m 755 "$DEPS/lib/libSDL2-2.0.0.dylib" "$PREFIX/lib/"
+  # SDL2 loads libusb from its own folder (@loader_path).
+  install -m 755 "$DEPS/lib/libSDL2-2.0.0.dylib" "$DEPS/lib/libusb-1.0.0.dylib" "$PREFIX/lib/"
 else
   echo "building CrossOver Wine"
   x86 make -j"$(sysctl -n hw.ncpu)" > make.log 2>&1 || { grep -E 'error:|\*\*\*' make.log | grep -v Wno-error | head -5; exit 1; }
   x86 make install > install.log 2>&1
-  for lib in gmp.10 nettle.8 hogweed.6 gnutls.30 freetype.6 SDL2-2.0.0; do
+  for lib in gmp.10 nettle.8 hogweed.6 gnutls.30 freetype.6 SDL2-2.0.0 usb-1.0.0; do
     install -m 755 "$DEPS/lib/lib$lib.dylib" "$PREFIX/lib/"
   done
 fi

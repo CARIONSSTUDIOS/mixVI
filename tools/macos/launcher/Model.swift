@@ -954,7 +954,7 @@ final class LauncherModel: ObservableObject {
     @Published var viewedMips = Stored.flag("viewedMips", false) { didSet { save() } }
     @Published var viewedMipFix = Stored.flag("viewedMipFix", true) { didSet { save() } }
 
-    // Controller & input settings (MIX_HOST_PADS, MIX_ONE_PAD, MIX_STICK_DEADZONE, MIX_PAD_RUMBLE).
+    // Controller & input settings (MIX_HOST_PADS, MIX_ONE_PAD, MIX_STICK_DEADZONE, MIX_PAD_RUMBLE, MIX_XBOX_USB).
     @Published var inputProfile: InputProfile = {
         let raw = UserDefaults.standard.string(forKey: "inputProfile") ?? ""
         if raw == "xbox" { return .xboxSeries }
@@ -965,6 +965,7 @@ final class LauncherModel: ObservableObject {
         return (0.05...0.35).contains(v) ? v : 0.15
     }() { didSet { save() } }
     @Published var padRumble = Stored.flag("padRumble", false) { didSet { save() } }
+    @Published var xboxOneUSB = Stored.flag("xboxOneUSB", false) { didSet { save() } }
     @Published var onePad = Stored.flag("onePad", true) { didSet { save() } }
     @Published var inputRefocus = Stored.flag("inputRefocus", true) { didSet { save() } }
     @Published var inputLatch = Stored.flag("inputLatch", true) { didSet { save() } }
@@ -1064,7 +1065,7 @@ final class LauncherModel: ObservableObject {
     }
 
     func refreshControllers() {
-        connectedPads = GCController.controllers().enumerated().map { idx, gc in
+        var pads = GCController.controllers().enumerated().map { idx, gc in
             let name = gc.vendorName ?? "Game Controller"
             let cat = gc.productCategory
             let battery: String? = gc.battery.map { b in
@@ -1078,6 +1079,17 @@ final class LauncherModel: ObservableObject {
             } ?? nil
             return ConnectedPad(id: "\(idx)-\(name)", name: name, category: cat, battery: battery)
         }
+        if XboxOneUSB.isConnected {
+            pads.append(
+                ConnectedPad(
+                    id: "usb-xbox-one",
+                    name: "Xbox One Controller (USB)",
+                    category: "USB · GIP (model 1537)",
+                    battery: nil
+                )
+            )
+        }
+        connectedPads = pads
     }
 
     func loadLatestRun() {
@@ -1205,6 +1217,7 @@ final class LauncherModel: ObservableObject {
         d.set(inputProfile.rawValue, forKey: "inputProfile")
         d.set(stickDeadzone, forKey: "stickDeadzone")
         d.set(padRumble, forKey: "padRumble")
+        d.set(xboxOneUSB, forKey: "xboxOneUSB")
         d.set(onePad, forKey: "onePad")
         d.set(inputRefocus, forKey: "inputRefocus")
         d.set(inputLatch, forKey: "inputLatch")
@@ -1458,6 +1471,7 @@ final class LauncherModel: ObservableObject {
             env["MIX_HOST_PADS"] = "1"
             env["MIX_ONE_PAD"] = onePad ? "1" : "0"
             env["MIX_PAD_RUMBLE"] = padRumble ? "1" : "0"
+            env["MIX_XBOX_USB"] = xboxOneUSB ? "1" : "0"
             env["MIX_STICK_DEADZONE"] = String(format: "%.2f", stickDeadzone)
         }
         if !inputRefocus { env["MIX_INPUT_REFOCUS"] = "0" }

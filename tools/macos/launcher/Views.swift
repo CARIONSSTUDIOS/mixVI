@@ -776,6 +776,8 @@ struct ContentView: View {
                         .toggleStyle(.switch).controlSize(.small)
                     Toggle("Single controller mode (MIX_ONE_PAD)", isOn: $model.onePad)
                         .toggleStyle(.switch).controlSize(.small)
+                    Toggle("Original Xbox One controller over USB (MIX_XBOX_USB)", isOn: $model.xboxOneUSB)
+                        .toggleStyle(.switch).controlSize(.small)
                 }
 
                 Toggle("Re-focus input when returning to game window (MIX_INPUT_REFOCUS)", isOn: $model.inputRefocus)

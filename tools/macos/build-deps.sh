@@ -1,7 +1,8 @@
 #!/bin/zsh
-# Builds x86_64 copies of GMP, Nettle, GnuTLS, FreeType and SDL2 into the
-# prefix given as the first argument. Wine loads GnuTLS for TLS, FreeType for
-# fonts and SDL2 for game controllers (without it Wine's HID bus drops them).
+# Builds x86_64 copies of GMP, Nettle, GnuTLS, FreeType, libusb and SDL2 into
+# the prefix given as the first argument. Wine loads GnuTLS for TLS, FreeType
+# for fonts and SDL2 for game controllers (without it Wine's HID bus drops them).
+# SDL2 loads libusb for wired pads macOS has no driver for (patches/sdl2).
 # Homebrew on Apple Silicon only ships arm64 builds, which an x86_64 Wine
 # cannot load. The prefix path must have no spaces in it.
 set -eu
@@ -13,7 +14,7 @@ JOBS="$(sysctl -n hw.ncpu)"
 . "${0:A:h}/native-build-tools.sh"
 x86() { arch -x86_64 /usr/bin/env PATH="$NATIVE_TOOLS:$BREW/opt/bison/bin:$BREW/opt/flex/bin:$BREW/bin:/usr/bin:/bin:/usr/sbin:/sbin" "$@"; }
 
-if [[ -f $PREFIX/lib/libgnutls.30.dylib && -f $PREFIX/lib/libfreetype.6.dylib && -f $PREFIX/lib/libSDL2-2.0.0.dylib ]]; then
+if [[ -f $PREFIX/lib/libgnutls.30.dylib && -f $PREFIX/lib/libfreetype.6.dylib && -f $PREFIX/lib/libSDL2-2.0.0.dylib && -f $PREFIX/lib/libusb-1.0.0.dylib ]]; then
   echo "libraries already built"
   exit 0
 fi
@@ -24,9 +25,12 @@ DEPS=(
   "nettle-3.10.tar.gz b4c518adb174e484cb4acea54118f02380c7133771e7e9beb98a0787194ee47c https://ftpmirror.gnu.org/gnu/nettle https://mirrors.kernel.org/gnu/nettle https://ftp.gnu.org/gnu/nettle"
   "gnutls-3.8.13.tar.xz ffed8ec1bf09c2426d4f14aae377de4753b53e537d685e604e99a8b16ca9c97e https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8 https://mirrors.dotsrc.org/gcrypt/gnutls/v3.8 https://ftp.heanet.ie/mirrors/ftp.gnupg.org/gcrypt/gnutls/v3.8"
   "freetype-2.14.3.tar.xz 36bc4f1cc413335368ee656c42afca65c5a3987e8768cc28cf11ba775e785a5f https://download.savannah.gnu.org/releases/freetype https://downloads.sourceforge.net/project/freetype/freetype2/2.14.3 https://mirrors.sarata.com/non-gnu/freetype"
+  "libusb-1.0.30.tar.bz2 fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf https://github.com/libusb/libusb/releases/download/v1.0.30"
   "SDL2-2.32.10.tar.gz 5f5993c530f084535c65a6879e9b26ad441169b3e25d789d83287040a9ca5165 https://github.com/libsdl-org/SDL/releases/download/release-2.32.10 https://www.libsdl.org/release"
 )
 mkdir -p "$SRC" "$WORK"
+# An SDL2 built before libusb was added is rebuilt with it.
+[[ -f $PREFIX/lib/libusb-1.0.0.dylib ]] || rm -f "$PREFIX/lib/libSDL2-2.0.0.dylib"
 # Each tarball is tried from every mirror in turn, and a broken download is
 # resumed. The checksum decides what is kept, so a mirror cannot change it.
 for entry in $DEPS; do
@@ -66,6 +70,9 @@ build libgnutls.30.dylib gnutls-3.8.13 --with-included-libtasn1 --with-included-
   --disable-guile --disable-cxx --disable-nls --disable-libdane --disable-openssl-compatibility \
   --disable-hardware-acceleration --enable-shared --enable-static=no
 build libfreetype.6.dylib freetype-2.14.3 --without-harfbuzz --without-png --without-bzip2 --without-brotli
+build libusb-1.0.0.dylib libusb-1.0.30 --disable-static
 # Wine's HID bus uses only SDL's game controller, joystick and haptic parts.
-build libSDL2-2.0.0.dylib SDL2-2.32.10 --disable-audio --disable-video --disable-render
+# The tarball was just extracted again, so the patch applies to clean sources.
+patch -d "$WORK/SDL2-2.32.10" -p1 -f -s < "${0:A:h}/patches/sdl2/xbox-one-usb.patch"
+build libSDL2-2.0.0.dylib SDL2-2.32.10 --disable-audio --disable-video --disable-render --enable-hidapi-libusb
 echo "libraries installed in $PREFIX"

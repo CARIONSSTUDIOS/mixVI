@@ -207,6 +207,15 @@ static unsigned char archive_open[EXTENDED_LAST_SHARD + 1];
 static int archive_shards;
 static int archive_eager;
 static int archive_limited;
+/// The order shards are opened in: by number, or with
+/// `MIX_METAL_ARCHIVE_NEWEST_FIRST=1` the most recently written first. Shards
+/// stay on disk after a translator change rewrites every pipeline, and a small
+/// Mac opens one shard at init and the rest one at a time on a miss: by number,
+/// the pipelines a new prewarm wrote sit behind every older shard, so the first
+/// launch after such a pull opens the dead ones first while draws wait
+/// ("still compiling after wait budget").
+static int archive_order[EXTENDED_LAST_SHARD + 1];
+static int archive_order_count;
 
 static NSString *archive_shard_path(int idx)
 {
@@ -316,8 +325,8 @@ static int grow_archives(void)
     // One worker opens the next shard; the others' misses look again after it.
     static os_unfair_lock grow_lock = OS_UNFAIR_LOCK_INIT;
     os_unfair_lock_lock(&grow_lock);
-    for (int idx = 0; idx <= EXTENDED_LAST_SHARD; idx++) {
-        if (load_archive_shard(idx)) {
+    for (int i = 0; i < archive_order_count; i++) {
+        if (load_archive_shard(archive_order[i])) {
             atomic_fetch_add(&archive_grown, 1);
             os_unfair_lock_unlock(&grow_lock);
             return 1;
@@ -388,9 +397,34 @@ static void init_cache(void)
             last_size = sz;
         }
     }
+    archive_order_count = 0;
+    for (int idx = 0; idx <= EXTENDED_LAST_SHARD; idx++) {
+        if (archive_present[idx]) archive_order[archive_order_count++] = idx;
+    }
+    const char *newest = getenv("MIX_METAL_ARCHIVE_NEWEST_FIRST");
+    if (newest && strcmp(newest, "1") == 0 && archive_order_count > 1) {
+        time_t when[EXTENDED_LAST_SHARD + 1] = {0};
+        for (int i = 0; i < archive_order_count; i++) {
+            struct stat st;
+            NSString *path = archive_shard_path(archive_order[i]);
+            if (path && stat(path.fileSystemRepresentation, &st) == 0) when[archive_order[i]] = st.st_mtime;
+        }
+        // Newest first; the same time keeps number order (an insertion sort
+        // is stable, and there are at most 100).
+        for (int i = 1; i < archive_order_count; i++) {
+            int idx = archive_order[i], j = i - 1;
+            while (j >= 0 && when[archive_order[j]] < when[idx]) {
+                archive_order[j + 1] = archive_order[j];
+                j--;
+            }
+            archive_order[j + 1] = idx;
+        }
+        fprintf(stderr, "mix_metal: binary archive shards open newest first, from pipelines-%02d "
+                        "(MIX_METAL_ARCHIVE_NEWEST_FIRST)\n", archive_order[0]);
+    }
     archive_limited = archive_eager > 0 && archive_eager < archive_shards;
-    for (int idx = 0, opened = 0; idx <= EXTENDED_LAST_SHARD && opened < (archive_limited ? archive_eager : archive_shards); idx++) {
-        if (load_archive_shard(idx)) opened++;
+    for (int i = 0, opened = 0; i < archive_order_count && opened < (archive_limited ? archive_eager : archive_shards); i++) {
+        if (load_archive_shard(archive_order[i])) opened++;
     }
     if (archive_limited) {
         fprintf(stderr, "mix_metal: %d of %d binary archive shards opened at init, the rest on demand "

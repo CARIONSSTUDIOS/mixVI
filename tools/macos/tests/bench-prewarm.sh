@@ -19,6 +19,12 @@ printf '%s %s\n' "$MIX_PREWARM" "$*" >> "$FIXTURE_CALLS"
         printf 'mix_metal: command buffer 123 failed: code 2, Caused GPU Hang Error (00000003:kIOGPUCommandBufferCallbackErrorHang)\n'
         exec sleep 8
     fi
+    if [ -n "${FIXTURE_TITLE_EVENT:-}" ]; then
+        printf 'Mix: first-chance exception 0xc0000005 at fixture\n'
+        if [ "$FIXTURE_TITLE_EVENT" = crash ]; then
+            printf 'Mix: unhandled exception 0xc0000005 at fixture\n'
+        fi
+    fi
 }
 [ "${1:-}" = --prepare ] || exit 0
 printf 'pipelines  1 in the pack, 0.1 s: 1 native Metal pipeline states resolved (complete)\n'
@@ -78,4 +84,17 @@ if bench fault > "$fixture/fault.out"; then
 fi
 unset FIXTURE_METAL_FAULT
 grep -q 'status=gpu-fault:-15 bounded=0' "$fixture/fault/status.txt"
+
+# A recovered exception is allowed. An unhandled exception fails the run
+# even when the launcher exits successfully, as Game Mode can on Wine.
+export FIXTURE_TITLE_EVENT=recovered
+bench recovered > "$fixture/recovered.out"
+grep -q 'status=exited:0 bounded=0' "$fixture/recovered/status.txt"
+export FIXTURE_TITLE_EVENT=crash
+if bench crash > "$fixture/crash.out"; then
+    echo 'an unhandled title exception unexpectedly passed' >&2
+    exit 1
+fi
+unset FIXTURE_TITLE_EVENT
+grep -q 'status=title-crash:0 bounded=0' "$fixture/crash/status.txt"
 printf 'bench preparation checks passed\n'

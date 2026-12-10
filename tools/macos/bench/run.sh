@@ -204,7 +204,7 @@ esac
 # queue. It also means the lock is held for exactly the game's life.
 command_line=("$repo/tools/macos/play-main-mac.sh" "$exe" ${extra[@]+"${extra[@]}"})
 invocation=(/usr/bin/lockf -k "$lock" python3 "$here/bounded.py" --seconds "$seconds"
-    --samples "$out/samples.tsv" --status "$out/status.txt" --metal-log "$out/game.log" -- "${command_line[@]}")
+    --samples "$out/samples.tsv" --status "$out/status.txt" --game-log "$out/game.log" -- "${command_line[@]}")
 
 {
     echo "# mixVI bench run $label"
@@ -258,5 +258,5 @@ python3 "$here/report.py" --log "$out/game.log" --results "$reports/results.tsv"
     --arm "$arm" --batch "$batch" --seconds "$seconds" --window "$window" \
     --exit "$run_exit" --samples "$out/samples.tsv" --scene "$scene" --shots "$shots_dir"
 echo "run.sh: $label started $started, $status_text, log $out/game.log" >&2
-case "$run_exit" in gpu-fault:*) exit 1 ;; esac
+case "$run_exit" in gpu-fault:*|title-crash:*) exit 1 ;; esac
 exit 0

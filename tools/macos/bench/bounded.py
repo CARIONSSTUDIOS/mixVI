@@ -2,7 +2,7 @@
 """Runs one game process under a time bound and samples the Mac meanwhile.
 
     python3 tools/macos/bench/bounded.py --seconds 600 --samples RUN/samples.tsv \\
-        [--status RUN/status.txt] -- /usr/bin/lockf -k ... play-main-mac.sh ...
+        [--status RUN/status.txt] [--game-log RUN/game.log] -- play-main-mac.sh ...
 
 The command is started in its own session, so the bound can end the whole tree
 (the launcher, Wine and the title) with one signal. At `--seconds` it is sent
@@ -11,10 +11,10 @@ SIGTERM, then SIGKILL after a grace period. Every 10 s `vm.swapusage` and
 `elapsed=… status=… bounded=…` on stderr and (with `--status`) writes the same to
 a file, which the caller puts in the run's log header.
 
-A run that ends by itself before the bound is reported as `exited:<code>`; that is
-the case worth reading closely, since the bound did not cause it.
-An optional Metal log lets the runner stop on a GPU hang, rejected submissions,
-or a Metal out-of-memory error. These runs are marked `gpu-fault:<code>`.
+A run that ends by itself before the bound is reported as `exited:<code>`.
+With a game log, the runner marks a fatal Metal error as `gpu-fault:<code>`
+and an unhandled Windows exception as `title-crash:<code>`, even if the
+launcher exits successfully.
 """
 
 import argparse
@@ -27,10 +27,12 @@ import threading
 import time
 
 
-METAL_FAULT = re.compile(
-    rb"^mix_metal:[^\n]*command buffer[^\n]*failed:(?: code 8,|[^\n]*(?:"
+RUN_FAULT = re.compile(
+    rb"^(?:(?P<gpu>mix_metal:[^\n]*command buffer[^\n]*failed:(?: code 8,|[^\n]*(?:"
     rb"kIOGPUCommandBufferCallbackError(?:Hang|SubmissionsIgnored|OutOfMemory)"
-    rb"|MTLCommandBufferErrorOutOfMemory))",
+    rb"|MTLCommandBufferErrorOutOfMemory)))"
+    rb"|(?P<title>Mix: unhandled exception 0x[0-9a-fA-F]{8}\b"
+    rb"|wine: Unhandled (?:page fault|exception)\b))",
     re.MULTILINE,
 )
 
@@ -43,18 +45,30 @@ def wait_for_run(child, deadline, log):
         except subprocess.TimeoutExpired:
             return None, "bounded"
 
-    tail = b""
+    pending = b""
     while True:
         code = child.poll()
-        data = tail + log.read()
-        if METAL_FAULT.search(data):
-            return code, "gpu-fault"
+        data = pending + log.read()
+        # Wait for a whole line before testing its prefix. At exit, inspect
+        # the final line even if the process omitted its newline.
+        end = len(data) if code is not None else data.rfind(b"\n") + 1
+        match = RUN_FAULT.search(data, 0, end)
+        if match is not None:
+            if match.lastgroup == "gpu":
+                return code, "gpu-fault"
+            if code is None:
+                # Give the unhandled exception handler time to write its stack.
+                try:
+                    code = child.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            return code, "title-crash"
         if code is not None:
             return code, "exited"
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None, "bounded"
-        tail = data[-512:]
+        pending = data[end:]
         time.sleep(min(0.25, remaining))
 
 
@@ -105,7 +119,7 @@ def main(argv):
     parser.add_argument("--grace", type=float, default=20.0)
     parser.add_argument("--samples", required=True)
     parser.add_argument("--status", default=None)
-    parser.add_argument("--metal-log", default=None, help="stop when this log reports a Metal fault")
+    parser.add_argument("--game-log", "--metal-log", help="stop when this log reports a fatal error")
     parser.add_argument("--match", default="game_scarlett_master", help="command line of the game, for its RSS")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
@@ -122,7 +136,7 @@ def main(argv):
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, stopped)
 
-    log = open(args.metal_log, "rb") if args.metal_log else None
+    log = open(args.game_log, "rb") if args.game_log else None
     if log is not None:
         log.seek(0, os.SEEK_END)
     started = time.monotonic()

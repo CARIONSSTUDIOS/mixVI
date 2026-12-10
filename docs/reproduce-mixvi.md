@@ -67,6 +67,10 @@ In the launcher's Caches page, **Prepare shaders** runs the same validation as *
 
 For a cold test, set `MIX_PREWARM_REBUILD=1` so the launcher attempts every distinct shader in the pack and resolves the queued pipelines into a fresh native Metal archive. Set `MIX_PREWARM_BUILD_ROOT` to an absolute path outside the repository to place new cache builds on a volume with room for the generated files.
 
+Set `MIX_PREWARM_SEED_EARLY=1` to give a new cache the priorities learned in a previously prepared cache of the same executable, shader pack and console profile. The launcher keeps the history alongside Metal preparation receipts. It copies only pipeline keys when the target has no early list. The shader translation and Metal archive are still prepared separately.
+
+The first visible launch of the rebuilt cache loaded zero early priorities and logged 1,698 distinct draw-time pipeline waits through frame 1,661. After restoring 3,414 priorities from the same title and route, the next launch logged two through that frame. That replay used the optional packed compute preparation and reached the prison cell with the character's hair and shoulders visible. The +180 to +240 game-second window still measured 12.85 rendered FPS median and 144.4 ms median p95 present time.
+
 If preparation stops with fewer resolved pipelines than it queued, retain the first `unresolved native Metal record` lines and the final counts. To test whether the refusals recur, set `MIX_METAL_PREBUILD_RETRY=1` and relaunch with the same graphics settings. Failed records get one serial retry after the parallel pass. The launcher still requires every queued record to resolve before starting the game. A warm M4 prebuild with the switch enabled resolved all 27,146 queued records on the first pass. The M5 Pro report in issue #38 needs a repeat with this setting.
 
 The opening visual trial used `MIX_METAL_CULL_ON_REFUSAL=1` for early texture-cache cleanup and `MIX_METAL_PPPC_SCALAR_ORIGINS=1` for four tiled sun-shadow shaders. Both are opt-in. Record the settings and compare them against the normal renderer on the same scene.

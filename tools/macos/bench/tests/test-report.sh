@@ -61,6 +61,16 @@ expect stalled_mean_fps 10.0 "$(field mean_fps)"
 expect stalled_windows 2 "$(field windows)"
 expect stalled_drawable 1920x1080 "$(field drawable)"
 
+# A Wine-visible route path still gets the content hash in the Mac-side header.
+route="$work/route with spaces.txt"
+printf 'clock game\n1 A press\n' > "$route"
+touch "$work/title.exe"
+hash="$(shasum -a 256 "$route" | cut -c1-16)"
+wine_route="Z:$(printf '%s' "$route" | tr '/' '\\')"
+header="$(MIX_INPUT_SCRIPT="$wine_route" MIX_METAL_CACHE="$work/no-cache" WINE=/usr/bin/false \
+    bash "$bench/run.sh" --print --out "$work/header" -- "$work/title.exe")"
+expect route_hash "$wine_route ($hash)" "$(printf '%s\n' "$header" | sed -n 's/^input_script     //p')"
+
 # A window with no summaries is a run that never got there: no numbers, no crash.
 empty="$(python3 "$bench/logparse.py" "$log" --window 900:1000)"
 printf '%s\n' "$empty" | grep -q '^frames=-$' || { echo "FAIL empty window should report -"; fail=1; }

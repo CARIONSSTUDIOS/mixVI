@@ -180,7 +180,12 @@ bridge_state="$bridge"
 [ -f "$bridge" ] && bridge_state="$bridge ($(shasum -a 256 "$bridge" | cut -c1-16), $(stat -f '%Sm' -t '%Y-%m-%dT%H:%M' "$bridge"))"
 # The route a run plays, with its hash: the same path can hold a different route.
 input_script="${MIX_INPUT_SCRIPT:--}"
-[ -f "${MIX_INPUT_SCRIPT:-}" ] && input_script="$MIX_INPUT_SCRIPT ($(shasum -a 256 "$MIX_INPUT_SCRIPT" | cut -c1-16))"
+route_file="${MIX_INPUT_SCRIPT:-}"
+# The Windows runtime reads Z: paths. Hash the same file on the Mac side.
+case "$route_file" in
+    [Zz]:*) route_file="$(printf '%s' "${route_file#??}" | tr '\\' '/')" ;;
+esac
+[ -f "$route_file" ] && input_script="$input_script ($(shasum -a 256 "$route_file" | cut -c1-16))"
 # The lock is taken outside the bound, so a queued run waits for the game lock
 # without spending the bound it was given: `--seconds` counts the run, never the
 # queue. It also means the lock is held for exactly the game's life.

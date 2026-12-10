@@ -1865,6 +1865,20 @@ static int framegen_enabled(void)
     return cur;
 }
 
+// Frame generation commits two drawables per real frame. The second one is taken on the
+// pace queue, at a moment when the game is very likely already blocked in its own
+// `nextDrawable`; with display sync on, both wait for the display link and the pair
+// presents as a stall rather than as an extra frame. The ring cannot be widened --
+// CAMetalLayer clamps maximumDrawableCount to [2, 3] and raises
+// CAMetalLayerInvalidMaximumDrawableCount above that -- so the fix is display sync alone.
+// MIX_METAL_FRAMEGEN_PRESENT=1 turns it off while generating. Off by default: it changes
+// how frames reach the screen, so a game run has to show it helps first.
+static int fg_present_tuned(void)
+{
+    const char *e = getenv("MIX_METAL_FRAMEGEN_PRESENT");
+    return e && strcmp(e, "1") == 0;
+}
+
 @interface MixVIMenuTarget : NSObject
 @property (nonatomic, weak) NSWindow *gameWindow;
 @end
@@ -2020,6 +2034,13 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                if (framegen_enabled() && fg_present_tuned()) {
+                    // maximumDrawableCount is clamped to [2, 3] and setting 4 raises
+                    // CAMetalLayerInvalidMaximumDrawableCount, so the ring cannot be
+                    // widened; 3 is what the layer already uses.
+                    if (layer.maximumDrawableCount < 3) layer.maximumDrawableCount = 3;
+                    layer.displaySyncEnabled = NO;
+                }
                 // A window to present to: the frames are worth keeping the
                 // process awake for.
                 app_nap_suppress(0);

@@ -48,16 +48,19 @@ pub fn use_shader_cache(dir: PathBuf) -> Option<PathBuf> {
             // use comes from go, behind this one's open. A rebuilt translator
             // starts a folder of its own and translates every shader into it
             // again, so a few rebuilds hold gigabytes of entries nothing reads.
+            // Off unless `MIX_SHADER_CACHE_PRUNE=1`: another build may still be
+            // running from one of those folders, or `MIX_SHADER_CACHE_REUSE`
+            // may read them in a later run.
             let mut keep = vec![name];
             keep.extend(reuse::looked_in());
-            let _ = std::thread::Builder::new()
+            let _ = crate::switch::on("MIX_SHADER_CACHE_PRUNE").then(|| std::thread::Builder::new()
                 .name("mix cache prune".into())
                 .spawn(move || {
                     let gone = crate::cache_folder::prune_folders(&root, &keep);
                     if gone != 0 {
                         tracing::info!(gone, "shader cache: earlier translators' folders pruned");
                     }
-                });
+                }));
             let _ = CACHE.set(cache);
             Some(dir)
         }

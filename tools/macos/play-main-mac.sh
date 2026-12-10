@@ -257,7 +257,15 @@ if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -lt 34359738368 ]; then
     d MIX_RENDER_SCALE 0.5
   fi
 fi
-d MIX_ALPHA_LIGHT 0;          d MIX_RAY_SKIP activate,shadow
+# The alpha light volume is cleared only when no ray can hit (no BVH
+# builder), which is what it stands in for (crates/mix_gpu/src/alpha_light.rs).
+# With the builder on, the volume holds the traced light that glass, hair and
+# fog are lit from; clearing it leaves car windows dark and solid.
+case "${MIX_BVH_BUILDER:-}" in
+  1|keep) d MIX_ALPHA_LIGHT 1 ;;
+  *) d MIX_ALPHA_LIGHT 0 ;;
+esac
+d MIX_RAY_SKIP activate,shadow
 d MIX_HALVES_WHOLE_WAVE_LDS 03e3e26783a5799b,fd8393c7f4e0e3da,7168dd781ca7efb9,d2b169b82f67ec5b,edb8e66237fc38e6,049459e0c78e0d50,11276d0c8bbe180a
 d MIX_NULL_PAGE 1
 d MIX_METAL_BC_CASTS 1

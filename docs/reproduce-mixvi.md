@@ -321,6 +321,26 @@ A full replay on `d864d7c6` kept `MIX_METAL_KEEP_NAMED_RESIDENT=1` and `MIX_META
 
 Peak Metal allocation was 8,753 MiB, peak process RSS was 4,914 MiB, peak CPU staging was 2,200 MiB, and machine-wide swap rose from 2,622 to a peak of 4,458 MiB. The two prison shots showed hair, shoulders and bunk detail. The prison frame-time tail improved relative to the shorter replay with the span override, while the diner transition had a longer gap. The teller image continued to show clipped highlights at two captures 40 game seconds apart. The regular launch profile still leaves cold reap opt-in while this one-run comparison is repeated.
 
+#### Retained staging at the diner transition
+
+Two 495-second visible runs on `cb27a189` used the same 16 GB M4, route, starting profile, bridge and 1080p spatial MetalFX settings. Both used named residency and cold reap with the span override unset, and both reused their prepared cache. Only `MIX_LARP_SHARE_RETAINED_STAGING` changed. Both completed with zero Metal command errors. The native Metal loaded-texture fixture passed in both modes, and the staging fixture verified that a newer read leaves an existing upload snapshot intact.
+
+| Diner transition, +350 to +415 game s unless noted | Copy | Share |
+| --- | ---: | ---: |
+| Median rendered FPS | 11.76 | 12.91 |
+| Median five-second present p95 | 219.3 ms | 156.2 ms |
+| Longest frame gap | 542.2 ms | 450.1 ms |
+| Median GPU busy | 87.2 ms | 74.7 ms |
+| Median CPU encode | 15.9 ms | 14.3 ms |
+| Retained snapshot volume across 12 complete staging reports | 16,731 MiB | 2,863 MiB |
+| Copies made when taking those snapshots | 16,731 MiB | 0 MiB |
+| Highest queue take within each report's longest drain | 35.30 ms | 24.48 ms |
+| Peak process RSS, whole run | 5,028 MiB | 5,183 MiB |
+| Peak Metal allocation, whole run | 8,549 MiB | 8,491 MiB |
+| System swap, start to peak | 2,506 to 4,205 MiB | 2,690 to 4,133 MiB |
+
+The trial confirms that taking a shared snapshot avoids an immediate copy. The captures show the same scene at different camera angles, and the total volume of requested snapshots differed. The frame-time comparison is provisional and the switch remains opt-in. The shorter route ended before the bank.
+
 #### Streamed mip extent comparison
 
 Both visible runs used `92b27727` on the base M4 with 16 GB, 1080p spatial MetalFX, `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, and the same script and isolated starting profile. Set `MIX_LARP_MATCH_MIP_EXTENT=0` for the control and `1` for the trial. Each arm ended at the 780-second bound. Pass `--set MIX_PREWARM=1` to the benchmark to prepare each arm with the full environment before timing it, then verify that the timed launch reused the receipt. With `MIX_PREBUILD_PACK_COMPUTE=1`, both preparation passes resolved 28,161 of 28,164 pack records with zero archive queue skips and zero rescue drops.

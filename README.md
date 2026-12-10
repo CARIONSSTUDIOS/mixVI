@@ -22,6 +22,8 @@ A separate texture-queue trial reached 15.67 median FPS through the prison cell 
 
 With cold reap enabled and the diagnostic span override removed, a full replay reached the teller with zero Metal command errors. It showed hair and shoulders in prison at 13.99 median rendered FPS and ran at 12.00 FPS in the teller window. The bank highlights still clipped in two captures. [Residency replay](docs/reproduce-mixvi.md#cold-reap-without-the-span-override)
 
+An opt-in staging change shares retained texture bytes with the upload. The visible diner trial eliminated copies when taking those snapshots and recorded shorter frame intervals, with slightly higher process RSS and different camera angles. [Staging replay](docs/reproduce-mixvi.md#retained-staging-at-the-diner-transition)
+
 An opt-in ray intersection change skips unused calculations and matched every result in the native Metal test. Gameplay verification is pending. [Ray intersection verification](docs/reproduce-mixvi.md#ray-intersection-branches-on-native-metal)
 
 The target is 20–30 rendered FPS with consistent textures and frame pacing on a 16 GB M4. The 7 December opening replay reached 27.2 median FPS and 22.3 low-5% FPS after removing Rosetta's per-instruction exceptions from the hot clear loops. That replay covers the opening only. [Replay notes](WHATS-NEW.md#the-exception-load-7-december-2026)

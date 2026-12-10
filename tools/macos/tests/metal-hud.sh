@@ -44,6 +44,7 @@ EOF
 chmod +x "$fixture/bin/cargo" "$fixture/wine/bin/wine"
 touch "$fixture/converter" "$fixture/shader-pack"
 unset MTL_HUD_ENABLED MIX_METAL_HUD MIX_METAL_FPS_OVERLAY MIX_GAME_MODE MIX_PREWARM_REBUILD
+unset MIX_METAL_EXTEND_ARCHIVE MIX_METAL_PREBUILD_ARCHIVE
 export PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export WINE="$fixture/wine/bin/wine" MIX_METAL_DLL=fixture
 export MIX_MSC_LIB="$fixture/converter" MIX_MIXVI_PROFILE=1
@@ -97,6 +98,8 @@ set -eu
 [ "$3" = "Z:$FIXTURE_PACK" ]
 [ "$4" = "Z:$FIXTURE_TITLE" ]
 [ "$5" = --cache ] && [ "$6" = --pipelines ]
+[ "$MIX_METAL_PREBUILD_ARCHIVE" = "${FIXTURE_ARCHIVE_WAIT:-$MIX_PREWARM_REBUILD}" ]
+[ "$MIX_METAL_EXTEND_ARCHIVE" = "${FIXTURE_ARCHIVE_EXTEND:-1}" ]
 printf 'warm\n' >> "$FIXTURE_WARM_CALLS"
 shader_cache="$FIXTURE_SHADER_CACHE"
 if [ "${MIX_PREWARM_REBUILD:-0}" = 1 ]; then
@@ -137,6 +140,9 @@ FIXTURE_QUEUED=1 MIX_PREWARM_LOG_FILE="$fixture/retry.log" warm
 printf 'updated title\n' > "$FIXTURE_TITLE"
 MIX_PREWARM_LOG_FILE="$fixture/title-changed.log" warm
 [ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 4 ]
+FIXTURE_ARCHIVE_EXTEND=0 MIX_METAL_EXTEND_ARCHIVE=0 FIXTURE_ARCHIVE_WAIT=1 MIX_METAL_PREBUILD_ARCHIVE=1 \
+    MIX_PREWARM_LOG_FILE="$fixture/legacy-archive.log" warm
+[ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 5 ]
 
 export MIX_PREWARM_REBUILD=1 MIX_PREWARM_BUILD_ROOT="$fixture/rebuilt"
 first=$(warm)
@@ -150,5 +156,5 @@ second=$(warm)
 [ "$second" != "$first" ]
 [ -s "$second/shaders/fixture/ab/entry" ]
 [ -s "$first/shaders/fixture/ab/entry" ]
-[ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 6 ]
+[ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 7 ]
 printf 'Metal launch, cache reuse, and full shader rebuild checks passed\n'

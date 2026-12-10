@@ -177,7 +177,12 @@ fi
 printf 'Metal prewarm: log at %s\n' "$log" >&2
 start_loading
 status=0
-"$wine" "$exe" translate "Z:$pack_path" "Z:$title_path" --cache --pipelines >"$log" 2>&1 || status=$?
+# Keep offline archive writes in their own set of shards by default. A full
+# rebuild also waits for each addition when the archive write queue fills.
+MIX_METAL_PREBUILD_ARCHIVE="${MIX_METAL_PREBUILD_ARCHIVE:-$rebuild}" \
+    MIX_METAL_EXTEND_ARCHIVE="${MIX_METAL_EXTEND_ARCHIVE:-1}" \
+    "$wine" "$exe" translate "Z:$pack_path" "Z:$title_path" \
+    --cache --pipelines >"$log" 2>&1 || status=$?
 summary=$(sed -n '/^pipelines  *[0-9][0-9]* in the pack, .*: [1-9][0-9]* native Metal pipeline states resolved (complete)$/p' "$log")
 if [ "$status" -ne 0 ]; then
     tail -12 "$log" >&2

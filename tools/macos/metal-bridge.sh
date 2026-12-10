@@ -160,12 +160,16 @@ static int write_first_shard;
 static dispatch_queue_t archive_save_queue;
 static _Atomic u64 archive_dirty_count, archive_save_scheduled, archive_pending;
 static _Atomic u64 archive_hits, archive_misses, archive_grown;
+static int archive_prebuild_report;
+static int archive_prebuild;
+static _Atomic u64 archive_prebuild_waits, archive_prebuild_skips;
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
 
 static const u64 ARCHIVE_SHARD_MAX_BYTES = 32ull << 20;
 /// A constant expression, so the shard tables below are plain arrays.
 enum { LEGACY_LAST_SHARD = 31, EXTENDED_LAST_SHARD = 99 };
+/// Upper bound for writes. Readers can use every shard preparation produced.
 static int archive_last_shard = LEGACY_LAST_SHARD;
 static int extended_writer_lock = -1;
 /// Shards found on disk at init, whether each was opened, and how many to open
@@ -284,7 +288,7 @@ static int grow_archives(void)
     // One worker opens the next shard; the others' misses look again after it.
     static os_unfair_lock grow_lock = OS_UNFAIR_LOCK_INIT;
     os_unfair_lock_lock(&grow_lock);
-    for (int idx = 0; idx <= archive_last_shard; idx++) {
+    for (int idx = 0; idx <= EXTENDED_LAST_SHARD; idx++) {
         if (load_archive_shard(idx)) {
             atomic_fetch_add(&archive_grown, 1);
             os_unfair_lock_unlock(&grow_lock);
@@ -340,20 +344,24 @@ static void init_cache(void)
     dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
     archive_save_queue = dispatch_queue_create("mix.metal.archive_save", qa);
     read_archives = @[];
+    archive_prebuild_report = getenv("MIX_METAL_PREBUILD_ARCHIVE") != NULL;
+    archive_prebuild = env_u64("MIX_METAL_PREBUILD_ARCHIVE", 0) == 1;
     const char *extend = getenv("MIX_METAL_EXTEND_ARCHIVE");
     if (extend && strcmp(extend, "1") == 0) archive_last_shard = EXTENDED_LAST_SHARD;
     int last_existing = -1;
     u64 last_size = 0;
-    for (int idx = 0; idx <= archive_last_shard; idx++) {
+    for (int idx = 0; idx <= EXTENDED_LAST_SHARD; idx++) {
         u64 sz = file_size_bytes(archive_shard_path(idx));
         if (!sz) continue;
         archive_present[idx] = 1;
         archive_shards++;
-        last_existing = idx;
-        last_size = sz;
+        if (idx <= archive_last_shard) {
+            last_existing = idx;
+            last_size = sz;
+        }
     }
     archive_limited = archive_eager > 0 && archive_eager < archive_shards;
-    for (int idx = 0, opened = 0; idx <= archive_last_shard && opened < (archive_limited ? archive_eager : archive_shards); idx++) {
+    for (int idx = 0, opened = 0; idx <= EXTENDED_LAST_SHARD && opened < (archive_limited ? archive_eager : archive_shards); idx++) {
         if (load_archive_shard(idx)) opened++;
     }
     if (archive_limited) {
@@ -566,23 +574,35 @@ static int archive_write_enabled(void)
     return on && archive_save_queue != nil;
 }
 
+static void add_archive_on_queue(void (^add_fn)(id<MTLBinaryArchive>))
+{
+    @autoreleasepool {
+        ensure_write_archive_on_queue();
+        if (!write_archive) return;
+        add_fn(write_archive);
+        if (!archive_unsaved) archive_unsaved = [NSMutableArray new];
+        [archive_unsaved addObject:[add_fn copy]];
+        mark_archive_dirty_on_queue();
+    }
+}
+
 static void enqueue_archive_add(void (^add_fn)(id<MTLBinaryArchive>))
 {
     if (!archive_write_enabled()) return;
     if (atomic_fetch_add(&archive_pending, 1) >= 128) {
         atomic_fetch_sub(&archive_pending, 1);
+        // Preparation must keep each compiled addition. Wait behind pending
+        // saves rather than adding to the asynchronous backlog.
+        if (archive_prebuild) {
+            atomic_fetch_add(&archive_prebuild_waits, 1);
+            dispatch_sync(archive_save_queue, ^{ add_archive_on_queue(add_fn); });
+        } else if (archive_prebuild_report) {
+            atomic_fetch_add(&archive_prebuild_skips, 1);
+        }
         return;
     }
     dispatch_async(archive_save_queue, ^{
-        @autoreleasepool {
-            ensure_write_archive_on_queue();
-            if (write_archive) {
-                add_fn(write_archive);
-                if (!archive_unsaved) archive_unsaved = [NSMutableArray new];
-                [archive_unsaved addObject:[add_fn copy]];
-                mark_archive_dirty_on_queue();
-            }
-        }
+        add_archive_on_queue(add_fn);
         atomic_fetch_sub(&archive_pending, 1);
     });
 }
@@ -598,6 +618,14 @@ static NTSTATUS flush_archives(void *p)
             save_archive_on_queue();
         }
     });
+    if (archive_prebuild_report) {
+        fprintf(stderr, "mix_metal: prebuild archive queue waits=%llu saturated_skips=%llu rescue_dropped=%llu hits=%llu misses=%llu\n",
+                (unsigned long long)atomic_exchange(&archive_prebuild_waits, 0),
+                (unsigned long long)atomic_exchange(&archive_prebuild_skips, 0),
+                (unsigned long long)atomic_load(&archive_dropped),
+                (unsigned long long)atomic_load(&archive_hits),
+                (unsigned long long)atomic_load(&archive_misses));
+    }
     return 0;
 }
 // Serials are taken and committed under this lock, so they rise in the

@@ -55,6 +55,8 @@ tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" \
 
 The first launch of each mixVI build and profile opens a preparation window and uses available shader and native Metal archive entries. The terminal prints the preparation log path and totals. Use the same executable, bridge, converter, profile and Wine prefix to reuse the completed preparation on later launches. The normal launcher uses `target/wineprefix-play` and keeps preparation receipts under `~/Library/Caches/mixVI/Radicle/prewarm` by default.
 
+Offline preparation writes into archive shards 32–99 by default. Gameplay reads both sets of shards and writes its new pipelines into 0–31 by default. A full rebuild waits for archive writes when its queue fills. Ordinary preparation uses the non-blocking queue. Set `MIX_METAL_PREBUILD_ARCHIVE=1` to wait for archive writes while reusing existing translations. The `prebuild archive queue` line reports hits, misses, waits, and additions skipped when the queue was saturated.
+
 In the launcher's Caches page, **Prepare shaders** runs the same validation as **Play** and leaves the title closed. On the command line, pass `--prepare` before the title executable to do the same thing. A failed preparation leaves the title closed and reports the count of pipelines that resolved.
 
 For a cold test, set `MIX_PREWARM_REBUILD=1` so the launcher attempts every distinct shader in the pack and resolves the queued pipelines into a fresh native Metal archive. Set `MIX_PREWARM_BUILD_ROOT` to an absolute path outside the repository to place new cache builds on a volume with room for the generated files.

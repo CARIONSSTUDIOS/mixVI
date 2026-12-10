@@ -10,10 +10,8 @@
 //! those hashes from the user's files: the shader databases' state blocks,
 //! the states the pack's register images encode, and for rasterisers and
 //! depth-stencil an enumeration of each field's usual values. A description
-//! counts only if its hash is the record's. (Of 25,471 records these name
-//! all three states of 21,036; one-byte changes of the named descriptions
-//! and a blend enumeration named states of 17 and 32 more records, none
-//! drawn with in the runs measured, and were left out.)
+//! counts only if its hash is the record's. For states that remain unnamed,
+//! the search also varies compact depth flags and individual blend enables.
 //!
 //! Compact layouts (D3D12 enum values throughout):
 //!
@@ -49,7 +47,7 @@ pub struct Named {
     pub depth: HashMap<u64, [u8; DEPTH]>,
     pub raster: HashMap<u64, [u8; RASTER]>,
     pub blend: HashMap<u64, [u8; BLEND]>,
-    /// Where each was found: "database", "registers", "enumeration".
+    /// Where each was found: "database", "registers", "enumeration", or "variant".
     pub source: HashMap<u64, &'static str>,
     finding: &'static str,
 }
@@ -90,6 +88,15 @@ impl Named {
         named.finding = "enumeration";
         depth_space(|b| named.try_depth(&mut want, &b));
         raster_space(|b| named.try_raster(&mut want, &b));
+        named.finding = "variant";
+        for b in named.depth.values().copied().collect::<Vec<_>>() {
+            name_variants(b, &[14, 15], |candidate| named.try_depth(&mut want, &candidate));
+        }
+        for b in named.blend.values().copied().collect::<Vec<_>>() {
+            name_variants(b, &[4, 12, 20, 28, 36, 44, 52, 60], |candidate| {
+                named.try_blend(&mut want, &candidate);
+            });
+        }
         named
     }
 
@@ -123,6 +130,17 @@ impl Named {
             if want.blend.contains(&g.blend_hash) {
                 blend_from_registers(&regs, &formats, |b| self.try_blend(want, &b));
             }
+        }
+    }
+}
+
+/// Tries changing one Boolean field at a time in an otherwise known state.
+fn name_variants<const N: usize>(base: [u8; N], fields: &[usize], mut f: impl FnMut([u8; N])) {
+    for &field in fields {
+        if base[field] <= 1 {
+            let mut variant = base;
+            variant[field] ^= 1;
+            f(variant);
         }
     }
 }
@@ -738,6 +756,22 @@ mod tests {
         let mut found = false;
         depth_space(|b| found |= b[..6] == [1, 1, 2, 0, 0xFF, 0xFF] && b[22..] == [1, 1]);
         assert!(found);
+    }
+
+    #[test]
+    fn a_state_variant_must_match_the_requested_hash() {
+        let mut base = [0; DEPTH];
+        base[..6].copy_from_slice(&[1, 1, 4, 0, 0xFF, 0xFF]);
+        let mut bounded = base;
+        bounded[15] = 1;
+        let key = city64(&bounded);
+        let mut want = HashSet::from([key]);
+        let mut named = HashMap::new();
+        name_variants(base, &[14, 15], |candidate| {
+            try_one(&mut named, &mut want, &candidate);
+        });
+        assert_eq!(named, HashMap::from([(key, bounded)]));
+        assert!(want.is_empty());
     }
 
     /// A record's metadata: targets 28 and 10, depth format 40, topology

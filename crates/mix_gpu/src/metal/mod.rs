@@ -950,6 +950,12 @@ impl Metal {
             let (bytes, wraps, wraps_refused, past_wrap, no_wrap, no_wrap_at_zero, on_demand) = memory::counts();
             let (managed, taken, taken_mib, back_in) = budget::counts();
             let named_kept = budget::slot_kept();
+            // mac: the geometry probe's totals (`MIX_METAL_GEOMETRY_PROBE=1`),
+            // 0 in a run that is not asking.
+            let (geometry_unnamed, geometry_no_wrap) = {
+                let (unnamed, no_wrap, _named) = crate::geometry_probe::counts();
+                (unnamed, no_wrap)
+            };
             let (textures_live, textures_unused, textures_out) = texture::cache_bytes();
             let textures_all = textures_live + textures_unused + textures_out;
             let (refused, refused_spare, refused_needed) = texture::refused_copies();
@@ -1156,6 +1162,13 @@ impl Metal {
                 // (`MIX_METAL_KEEP_NAMED_RESIDENT`): the proof line that the
                 // rule is what kept the geometry this run.
                 named_kept,
+                // mac: the geometry probe's two totals, since the run began
+                // (`MIX_METAL_GEOMETRY_PROBE=1`, off): the ranges a draw bound
+                // whose pages no page table names, and those no wrap holds.
+                // Named, with their program, at most a few a window
+                // (`crate::geometry_probe`).
+                geometry_unnamed,
+                geometry_no_wrap,
                 textures_mib = (textures_live + textures_unused + textures_out) >> 20,
                 textures_unused_mib = textures_unused >> 20,
                 textures_out_mib = textures_out >> 20,

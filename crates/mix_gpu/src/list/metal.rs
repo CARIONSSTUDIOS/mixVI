@@ -3104,13 +3104,26 @@ extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
 extern "system" fn index_buffer(this: This, view: *const IndexView) {
     // SAFETY: an index view or null.
     let v = (!view.is_null()).then(|| unsafe { view.read_unaligned() });
-    with_state(this, |r| r.index = v.map(|v| (v.address, v.size, v.format)));
+    with_state(this, |r| {
+        r.index = v.map(|v| (v.address, v.size, v.format));
+        // mac: what this draw's index range is missing, named with the
+        // pipeline the recording has set (`MIX_METAL_GEOMETRY_PROBE=1`, off
+        // by default: `crate::geometry_probe`).
+        if crate::geometry_probe::on()
+            && let Some(v) = v.filter(|v| v.address != 0 && v.size != 0)
+        {
+            let program = crate::pipeline::key_of(r.pipeline as This);
+            crate::geometry_probe::probe(v.address, u64::from(v.size), program);
+        }
+    });
 }
 
 extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *const VertexView) {
     // Translated vertex programs fetch from memory themselves; pipelines
     // with input layouts read these.
     with_state(this, |r| {
+        let probing = crate::geometry_probe::on();
+        let mut program = None;
         for i in 0..count {
             let slot = (start + i) as usize;
             if slot < r.vertex.len() {
@@ -3118,6 +3131,14 @@ extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *co
                 let next = (!views.is_null()).then(|| unsafe { views.add(i as usize).read_unaligned() });
                 r.vertex[slot] = next;
                 r.pass_vb_valid &= !(1u32 << slot);
+                // mac: what this draw's vertex range is missing, the same
+                // question `index_buffer` asks (`MIX_METAL_GEOMETRY_PROBE`).
+                if probing
+                    && let Some(v) = next.filter(|v| v.address != 0 && v.size != 0)
+                {
+                    let key = program.get_or_insert_with(|| crate::pipeline::key_of(r.pipeline as This));
+                    crate::geometry_probe::probe(v.address, u64::from(v.size), key.clone());
+                }
             }
         }
     });

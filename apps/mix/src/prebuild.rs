@@ -42,11 +42,10 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     let native_metal = std::env::var("MIX_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
     let use_pack_compute = native_metal && std::env::var("MIX_PREBUILD_PACK_COMPUTE").as_deref() == Ok("1");
     let threads = if native_metal {
-        std::env::var("MIX_METAL_PREBUILD_WORKERS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(threads.min(3))
+        crate::workers::native_threads(
+            std::env::var("MIX_METAL_PREBUILD_WORKERS").ok().as_deref(),
+            threads,
+        )
     } else {
         threads
     };

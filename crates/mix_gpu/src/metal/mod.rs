@@ -1263,15 +1263,6 @@ impl Metal {
                 "" => {}
                 drops => tracing::info!("metal frame summary{drops}"),
             }
-            // mac: which of the window's wrap lookups found nothing, by the
-            // path that asked and by the title page they hit
-            // (`MIX_METAL_WRAP_MISS_LOG=1`): the line above's misses are
-            // since the run began and cannot say whether a draw's own buffer
-            // was among them (`crate::wrap_miss`).
-            match crate::wrap_miss::report(frames).as_str() {
-                "" => {}
-                misses => tracing::info!("metal frame summary{misses}"),
-            }
             // mac: which shader programs the window's GPU time went to
             // (`MIX_GPU_PASS_STATS`); one pull of the library's samples.
             if crate::pass_stats::on() {
@@ -1324,13 +1315,6 @@ impl Metal {
                     programs = ?kept_stale_by_program,
                     "metal kept stale by program"
                 );
-            }
-            // mac: whether the character's strand hair was drawn this window and
-            // what its strand buffers held (`MIX_HAIR_PROBE`): one run then
-            // says whether buzzed hair is a draw that did not happen, strand
-            // bytes that were not there, or neither.
-            if crate::hair_probe::on() {
-                crate::hair_probe::report(frame);
             }
             // mac: the lock words of the emulated 64-bit image atomics as the
             // Metal path's own buffer holds them, and the passes `MIX_VISHAIR_FIX`

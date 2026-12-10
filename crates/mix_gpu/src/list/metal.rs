@@ -1145,7 +1145,6 @@ impl Recording {
             depth_write: p.depth_args.write,
             depth_attachment,
             depth_writer,
-            depth_always: p.depth_always,
             attached,
             size,
             sample_mask: self.sample_mask,
@@ -1679,12 +1678,8 @@ impl Recording {
         // picture through (`MIX_STANDIN_BY_PROGRAM`'s kept-stale line).
         let kept_stale_counted = crate::keep_stale::count_on();
         // mac: whether this draw's stages include the hair's, whose strand
-        // buffers the line fingerprints (`crate::hair_probe`). The strand
-        // draws are the same for both probes: the vis-hair probe reads the
-        // records these draws read (`crate::vishair`), so the stage scan is
-        // kept and each switch decides separately.
-        let hair_program = p.stages.iter().any(|(shader, _)| crate::hair_probe::draws_hair(&shader.hash));
-        let hair = crate::hair_probe::on() && hair_program;
+        // records the line reads (`crate::vishair`).
+        let hair_program = p.stages.iter().any(|(shader, _)| crate::vishair::draws_hair(&shader.hash));
         // mac (`MIX_VISHAIR_CLEAR`, `MIX_VISHAIR_PROBE`): whether this
         // stage is the hair's visibility pass, whose output slot is `u10`.
         let vis = crate::vishair::counting() && crate::vishair::is_vis(&shader.hash);
@@ -1802,15 +1797,6 @@ impl Recording {
                     if kept_stale_counted && let Some(other) = twin.kept_stale(index) {
                         crate::keep_stale::note(&named.hash, other);
                     }
-                    // mac: a strand buffer a hair draw reads, fingerprinted at
-                    // encode time (`crate::hair_probe`): what the draw is
-                    // about to draw from, since a title buffer is wrapped in
-                    // place and these are the title's own bytes.
-                    if hair && u.kind == mix_shader::native::ResourceType::Srv
-                        && let Some((bytes, len)) = strand_bytes(at)
-                    {
-                        crate::hair_probe::note_strand(u.lower_bound, bytes, len);
-                    }
                     // mac (`MIX_VISHAIR_PROBE`): the strand records a hair
                     // draw reads (`t73`), the bytes the vertex program takes
                     // its two half floats out of - the strand's own width and
@@ -1834,7 +1820,7 @@ impl Recording {
                     // raster path kills with before it exports anything.
                     if u.kind == mix_shader::native::ResourceType::Srv
                         && u.lower_bound == 71
-                        && crate::hair_probe::draws_hair(&shader.hash)
+                        && crate::vishair::draws_hair(&shader.hash)
                         && crate::vishair::wants_object()
                         && let Some((bytes, len)) = strand_bytes(at)
                     {
@@ -1856,8 +1842,8 @@ impl Recording {
                         && let Some((bytes, len)) = strand_bytes(at)
                     {
                         // SAFETY: a title buffer is wrapped in place and the
-                        // bytes are readable at encode time, as the hair probe
-                        // reads them (`hair_probe::note_strand`).
+                        // bytes are readable at encode time, as `vishair`'s
+                        // other reads are.
                         let bytes = unsafe { std::slice::from_raw_parts(bytes, len as usize) };
                         crate::vishair::note_read(u.lower_bound, bytes);
                     }
@@ -2493,7 +2479,7 @@ impl Recording {
         if crate::vishair::on()
             && p.stages
                 .iter()
-                .any(|(shader, v)| *v == Visibility::Pixel && crate::hair_probe::draws_hair(&shader.hash))
+                .any(|(shader, v)| *v == Visibility::Pixel && crate::vishair::draws_hair(&shader.hash))
         {
             self.note_strand_draw(p);
         }
@@ -3370,15 +3356,11 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             dropped(r.pipeline as This, crate::dropstat::Why::Pipeline);
             return;
         };
-        // mac: the hair probe counts the hair's own compute and the strand
-        // solver by program (`MIX_HAIR_PROBE`), by the pipeline the title
-        // dispatched; and the dispatch is counted by its program, so a run says
-        // whether a pass ran at all (`MIX_DISPATCHES_BY_PROGRAM`). Both are
-        // past the returns above, so a dispatch held back with the builder, left
-        // out by `MIX_RAY_SKIP` or dropped for a missing pipeline is not
-        // counted.
+        // mac: the dispatch is counted by its program, so a run says whether a
+        // pass ran at all (`MIX_DISPATCHES_BY_PROGRAM`). Past the returns
+        // above, so a dispatch held back with the builder, left out by
+        // `MIX_RAY_SKIP` or dropped for a missing pipeline is not counted.
         if let Some((shader, _)) = p.stages.first() {
-            crate::hair_probe::note_dispatch(&shader.hash);
             crate::standin_by_program::note_dispatch(&shader.hash);
         }
         let alternate = p.shadow_comparison().filter(|_| probe::compare_checkerboard_this_frame());
@@ -4017,9 +3999,6 @@ impl Recording {
             let Some(p) = crate::pipeline::metal_pipeline(self.pipeline as This).filter(|p| p.compute) else {
                 return true;
             };
-            if let Some((shader, _)) = p.stages.first() {
-                crate::hair_probe::note_dispatch(&shader.hash);
-            }
             let trace_capture = if max == 1 {
                 probe::gather_store_capture(p).or_else(|| p.pppc_trace_pipeline()
                     .and_then(|pipeline| probe::pppc_trace_capture().map(|dump| (pipeline, dump))))
@@ -4145,7 +4124,7 @@ impl Recording {
                 None
             };
             let Some(p) = self.bind_draw() else { return true };
-            hair_indirect(p, records_va, stride, max, count_va);
+            hair_indirect(p);
             let mut expands = Vec::new();
             for slot in 0..16u32 {
                 if p.vertex_slots & (1 << slot) == 0 {
@@ -4238,7 +4217,7 @@ impl Recording {
             None
         };
         let Some(p) = self.bind_draw_rects(None, direct_groups.map(|(_, word)| word)) else { return true };
-        hair_indirect(p, records_va, stride, max, count_va);
+        hair_indirect(p);
         if let Some((groups, _)) = direct_groups {
             self.current.stream.draw_mesh([groups, 1, 1], p.threads);
             tracing::info!(frame = crate::frame::current(), groups,
@@ -5271,39 +5250,23 @@ fn table_reach() -> u32 {
     })
 }
 
-/// mac: one graphics draw's counts for the two strand-hair probes: whether any
-/// of its stages is one of the hair's (`crate::hair_probe`, and the same test
-/// the vis-hair line's `strand_counts` needs), and what it asked for.
+/// mac: one graphics draw's counts for the vis-hair probe, when any of its
+/// stages is one of the hair's (`crate::vishair::draws_hair`): the frame
+/// line's `strand_counts` compares what a draw launches with the strands its
+/// object record says exist.
 fn hair_draw(p: &crate::pipeline::metal::MetalPipeline, vertices: u32, instances: u32) {
-    let hair = p.stages.iter().any(|(shader, _)| crate::hair_probe::draws_hair(&shader.hash));
-    // mac (`MIX_VISHAIR_PROBE`): the same draws' counts for the frame
-    // line's `strand_counts`, which compares what a draw launches with the
-    // strands its object record says exist (`crate::vishair`).
-    if hair {
+    if p.stages.iter().any(|(shader, _)| crate::vishair::draws_hair(&shader.hash)) {
         crate::vishair::note_counts(vertices, instances, false);
     }
-    crate::hair_probe::note_draw_hair(hair, u64::from(vertices), u64::from(instances));
 }
 
-/// mac: one hair draw issued from a record table (`crate::hair_probe`): the
+/// mac: one hair draw issued from a record table (`crate::vishair`): the
 /// records are title memory, so what they ask for is read without a readback.
-fn hair_indirect(
-    p: &crate::pipeline::metal::MetalPipeline,
-    records: u64,
-    stride: u32,
-    max: u32,
-    count: Option<u64>,
-) {
-    if p.stages.iter().any(|(shader, _)| crate::hair_probe::draws_hair(&shader.hash)) {
+fn hair_indirect(p: &crate::pipeline::metal::MetalPipeline) {
+    if p.stages.iter().any(|(shader, _)| crate::vishair::draws_hair(&shader.hash)) {
         // mac (`MIX_VISHAIR_PROBE`): counted apart, since these draws'
         // counts are read on the GPU (`crate::vishair::DrawCounts`).
         crate::vishair::note_counts(0, 0, true);
-        crate::hair_probe::note_records(
-            records as *const u8,
-            stride,
-            max,
-            count.map(|va| va as *const u8),
-        );
     }
 }
 
@@ -5332,7 +5295,7 @@ fn vis_constants(roots: &[Root]) -> Option<(u32, u32)> {
 /// own memory (`buffer_bytes`), or the memory a placed buffer's view points
 /// at with its size (`descriptor::metal`'s `entry`, which lays a placed
 /// buffer out this way). The bytes the GPU reads are these, since a title
-/// buffer is wrapped in place with no copy (`crate::hair_probe`).
+/// buffer is wrapped in place with no copy (`crate::metal::memory`).
 fn strand_bytes(at: u64) -> Option<(*const u8, u64)> {
     match &*crate::descriptor::view(at)? {
         crate::descriptor::View::Shader(resource, _) => {

@@ -295,11 +295,6 @@ mod slot_steps;
 // tests run everywhere.
 #[cfg(any(windows, test))]
 mod slot_miss;
-// mac: which wrap lookups found nothing, by the path that asked and by the
-// title page they hit (`MIX_METAL_WRAP_MISS_LOG=1`, show-ow2's 940,093);
-// plain std, so its tests run everywhere.
-#[cfg(any(windows, test))]
-mod wrap_miss;
 // from notmytempo: the copies into host copies, counted, and
 // `MIX_NMT_COPIES` (`notes/prep-nmt-copies.md`); plain std, so its tests
 // run everywhere.
@@ -364,21 +359,11 @@ mod standin_why;
 // mac: which programs' draws named a slot still standing in after the draw's
 // make (`MIX_STANDIN_BY_PROGRAM`); plain std, so its tests run everywhere.
 mod standin_by_program;
-// mac: the bytes of title memory a copy claims when a range changes hands are
-// the ones it holds, not its whole layout, so a packed neighbour does not drop
-// it (`MIX_STALE_PACKED`, off by default); plain std, so its tests run
-// everywhere.
-#[cfg(any(windows, test))]
-mod stale_packed;
 // mac: a dispatch that writes through a slot holding the port's stand-in
 // writes into a dummy nothing reads (`MIX_UAV_STANDIN_FIX`, and the frame
 // line's `uav_standins`); plain std, so its tests run everywhere.
 #[cfg(any(windows, test))]
 mod uav_standin;
-// mac: whether a character's strand hair was drawn, and whether the strand
-// buffers it draws from held its data (`MIX_HAIR_PROBE`); plain std, so its
-// tests run everywhere.
-mod hair_probe;
 // mac: the conservative rasterization the title's rasterizer state asks for and
 // Metal has not - the field, the line naming each pipeline that asks, and the
 // switch that draws those triangles as their edges too

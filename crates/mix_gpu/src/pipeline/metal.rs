@@ -77,10 +77,6 @@ pub(crate) struct MetalPipeline {
     /// the probe's `last=` for a depth texture names it per draw
     /// (`crate::vishair::note_depth_writer`). 0 when the title names none.
     pub(crate) pixel_program: u64,
-    /// Whether that program's depth compare was made Always by
-    /// `MIX_HAIR_DEPTH_ALWAYS` (`crate::hair_probe`), so a window counts
-    /// the draws the switch ran.
-    pub(crate) depth_always: bool,
     /// Where each stage's bindings are (the stages in `stages`' order).
     pub(crate) layout: Layout,
     pub(crate) stages: Vec<(Arc<Shader>, Visibility)>,
@@ -760,7 +756,6 @@ impl MetalPipeline {
                     targets: RenderTargets::default(),
                     depth_args: DepthArgs::default(),
                     pixel_program: 0,
-                    depth_always: false,
                     layout,
                     stages,
                     geometry: None,
@@ -815,7 +810,7 @@ impl MetalPipeline {
         } else {
             None
         };
-        let (targets, mut depth_args, depth_used, raster) = match graphics(g) {
+        let (targets, depth_args, depth_used, raster) = match graphics(g) {
             Ok(t) => t,
             Err(why) => return refuse(2, why, shaders),
         };
@@ -825,19 +820,9 @@ impl MetalPipeline {
             .iter()
             .find(|(_, v)| *v == Visibility::Pixel)
             .map(|(s, _)| s.hash.as_str());
-        let pixel_program = pixel.and_then(crate::hair_probe::program).unwrap_or(0);
-        // mac (`MIX_HAIR_DEPTH_ALWAYS`, off by default): the strand hair's
-        // pixel program tests depth Always in place of the title's compare, so
-        // a depth reject shows up as hair that comes back. The write stays as
-        // the title set it, and no other pipeline's compare is touched.
-        let depth_always = crate::hair_probe::depth_always_compare(
-            pixel,
-            depth_args.compare,
-            crate::hair_probe::depth_always(),
-        );
-        if let Some(compare) = depth_always {
-            depth_args.compare = compare;
-        }
+        let pixel_program = pixel
+            .and_then(|hash| u64::from_str_radix(hash.trim(), 16).ok())
+            .unwrap_or(0);
         let containers: Option<Vec<Vec<u8>>> = host.iter().map(|&(s, v)| container(s, v).ok()).collect();
         let Some(containers) = containers else {
             return refuse(2, "container", shaders);
@@ -898,7 +883,6 @@ impl MetalPipeline {
             targets,
             depth_args,
             pixel_program,
-            depth_always: depth_always.is_some(),
             layout,
             stages,
             geometry: geometry.map(|_| pipeline.threads),

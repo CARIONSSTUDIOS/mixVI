@@ -132,6 +132,15 @@ struct Folder {
 /// switch).
 static EARLIER: OnceLock<Vec<Folder>> = OnceLock::new();
 
+/// The names of the earlier folders this run looks in (none without the
+/// switch): what `super`'s pruning keeps when it deletes the rest.
+pub(super) fn looked_in() -> Vec<String> {
+    EARLIER
+        .get()
+        .map(|folders| folders.iter().map(|f| f.name.clone()).collect())
+        .unwrap_or_default()
+}
+
 /// The cache is open in `dir`, the folder of the translator build `build`
 /// under `root`: with the switch, leaves this build's [`MARK`] there for the
 /// builds after it and finds the earlier ones'.

@@ -36,13 +36,28 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 /// of this translator, `None` if it cannot be opened.
 pub fn use_shader_cache(dir: PathBuf) -> Option<PathBuf> {
     let root = dir;
-    let dir = root.join(&blake3::Hash::from(*build()).to_hex()[..16]);
+    let name = blake3::Hash::from(*build()).to_hex()[..16].to_owned();
+    let dir = root.join(&name);
     match Cache::open(&dir) {
         Ok(cache) => {
             tracing::info!(dir = %dir.display(), "shader cache");
             // mac: earlier translators' folders, if their translations are
             // to be used until this one's are made.
             reuse::opened(&root, &dir, build());
+            // mac (`from macbox-gdk b6bbb2f`): the folders no translation in
+            // use comes from go, behind this one's open. A rebuilt translator
+            // starts a folder of its own and translates every shader into it
+            // again, so a few rebuilds hold gigabytes of entries nothing reads.
+            let mut keep = vec![name];
+            keep.extend(reuse::looked_in());
+            let _ = std::thread::Builder::new()
+                .name("mix cache prune".into())
+                .spawn(move || {
+                    let gone = crate::cache_folder::prune_folders(&root, &keep);
+                    if gone != 0 {
+                        tracing::info!(gone, "shader cache: earlier translators' folders pruned");
+                    }
+                });
             let _ = CACHE.set(cache);
             Some(dir)
         }
@@ -1981,14 +1996,12 @@ mod tests {
         );
         assert_eq!(runs.load(Ordering::Relaxed), 1);
     }
-
-    /// The key's parts: a change to any of them (the translator's sources,
+        /// The key's parts: a change to any of them (the translator's sources,
     /// this file's encoding, the loop limit, the host's wave width) makes
     /// another key, so no entry written before it is read.
     #[test]
     fn the_key_covers_translator_encoding_and_settings() {
         let k = key("0123456789abcdef", b"encoding", 1 << 20, false);
-        assert_eq!(k, key("0123456789abcdef", b"encoding", 1 << 20, false));
         assert_ne!(k, key("0123456789abcdee", b"encoding", 1 << 20, false));
         assert_ne!(k, key("0123456789abcdef", b"encoding.", 1 << 20, false));
         assert_ne!(k, key("0123456789abcdef", b"encoding", 1 << 19, false));

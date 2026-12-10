@@ -61,6 +61,16 @@ static NTSTATUS abi_call(void *p)
     return 0;
 }
 
+static int set_precedence(integer_t importance)
+{
+    thread_t thread = mach_thread_self();
+    thread_precedence_policy_data_t policy = { .importance = importance };
+    kern_return_t result = thread_policy_set(thread, THREAD_PRECEDENCE_POLICY,
+                                          (thread_policy_t)&policy, THREAD_PRECEDENCE_POLICY_COUNT);
+    mach_port_deallocate(mach_task_self(), thread);
+    return result == KERN_SUCCESS;
+}
+
 static NTSTATUS qos_call(void *p)
 {
     struct qos_args *a = p;
@@ -82,24 +92,18 @@ static NTSTATUS qos_call(void *p)
                 qos_ov = pthread_override_qos_class_start_np(pthread_self(), target, 0);
             }
             if (boost) {
-                thread_precedence_policy_data_t tp = { .importance = 15 };
-                int pr = (thread_policy_set(mach_thread_self(), THREAD_PRECEDENCE_POLICY,
-                                            (thread_policy_t)&tp, THREAD_PRECEDENCE_POLICY_COUNT) == KERN_SUCCESS);
+                int pr = set_precedence(15);
                 if (qos_ov || pr) rc = 0;
             } else if (qos_ov) {
                 rc = 0;
             }
         } else if (cls == QOS_CLASS_UTILITY || cls == QOS_CLASS_BACKGROUND) {
-            thread_precedence_policy_data_t tp = { .importance = (cls == QOS_CLASS_BACKGROUND) ? -20 : -10 };
-            if (thread_policy_set(mach_thread_self(), THREAD_PRECEDENCE_POLICY,
-                                  (thread_policy_t)&tp, THREAD_PRECEDENCE_POLICY_COUNT) == KERN_SUCCESS) {
+            if (set_precedence(cls == QOS_CLASS_BACKGROUND ? -20 : -10)) {
                 rc = 0;
             }
         }
     } else if (cls == QOS_CLASS_USER_INTERACTIVE && boost) {
-        thread_precedence_policy_data_t tp = { .importance = 15 };
-        (void)thread_policy_set(mach_thread_self(), THREAD_PRECEDENCE_POLICY,
-                                (thread_policy_t)&tp, THREAD_PRECEDENCE_POLICY_COUNT);
+        (void)set_precedence(15);
     }
     a->class = (uint64_t)(int64_t)rc;
     return 0;

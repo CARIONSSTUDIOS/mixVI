@@ -272,6 +272,8 @@ For the mip allocation comparison, use `MIX_LARP_MATCH_MIP_EXTENT=1` in the tria
 
 With the native bridge configured, run `sh tools/macos/test-wine.sh -p mix_gpu --lib a_reduced_mip_allocation_keeps_its_texels_when_reused_or_grown -- --nocapture`. The fixture reads back all visible mips after filling an existing allocation and after making a larger one. It checks that the fresh levels carry their new texels and that the coarser levels keep theirs.
 
+Set `MIX_LARP_SPENT_ROOM_FAST=1` to leave later ready textures queued once the frame has spent its existing upload byte budget. The oldest pending work can still make progress, and subsequent changes keep their staging bytes and order. Compare visible replays with identical caches and controls. Use `spent_room_fast_drains` to confirm the path ran, and compare `drain_parts_ms`, peak staging memory and present intervals at each scene transition. The switch is off by default.
+
 #### Streamed mip extent comparison
 
 Both visible runs used `92b27727` on the base M4 with 16 GB, 1080p spatial MetalFX, `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, and the same script and isolated starting profile. Set `MIX_LARP_MATCH_MIP_EXTENT=0` for the control and `1` for the trial. Each arm ended at the 780-second bound. Pass `--set MIX_PREWARM=1` to the benchmark to prepare each arm with the full environment before timing it, then verify that the timed launch reused the receipt. With `MIX_PREBUILD_PACK_COMPUTE=1`, both preparation passes resolved 28,161 of 28,164 pack records with zero archive queue skips and zero rescue drops.

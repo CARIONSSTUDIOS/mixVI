@@ -423,6 +423,7 @@ static WAITS: Mutex<crate::larp_drain::Wait> = Mutex::new(crate::larp_drain::Wai
 /// `upload_parts_ms`.
 static AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static AHEAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SPENT_ROOM_DRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Textures made for a handle that already had one: a change grew it because
 /// it brought a level finer than the texture was allocated for.
 static REMAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -641,14 +642,26 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
         match_mip_extent: *MATCH_MIP_EXTENT.get_or_init(|| crate::switch::on("MIX_LARP_MATCH_MIP_EXTENT")),
         cap: chain_cap().unwrap_or(u64::MAX),
     };
-    // The most changes this drain takes: all of them unless the burst fix is on.
-    let most = if burst_fix() { crate::larp_mips::BURST_CHANGES } else { usize::MAX };
     let started = std::time::Instant::now();
     // The bytes this frame may detile and upload: the same budget in bytes
     // ([`crate::larp_drain::room`]), less what the frame's drains before this
     // one spent ([`ROOM`]). A change bigger than this is uploaded over the
     // frames after it, a piece a frame, and is shown only when whole.
     let room = frame_room(frame, per_frame);
+    static TAKE_WITH_SPENT_ROOM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let most = if room == 0
+        && *TAKE_WITH_SPENT_ROOM.get_or_init(|| crate::switch::on("MIX_LARP_SPENT_ROOM_FAST"))
+    {
+        // `fill` always lets the first change make progress. Once it handles
+        // a fresh change or a partial one, zero room defers every other fresh
+        // change. Keep those entries and staging bytes in the ready queue.
+        SPENT_ROOM_DRAINS.fetch_add(1, Ordering::Relaxed);
+        1
+    } else if burst_fix() {
+        crate::larp_mips::BURST_CHANGES
+    } else {
+        usize::MAX
+    };
     // The take's own time, read by the fill's last step: it runs inside
     // `larp_fill::fill`, under the handle state, so the closure keeps it.
     let take_us = std::cell::Cell::new(0u64);
@@ -1238,6 +1251,7 @@ fn emit_report(n: ReportSnapshot) {
         drain_budget_ms = format_args!("{:.2}", drain_ms().as_secs_f64() * 1e3),
         drain_room_mib = format_args!("{:.2}", crate::larp_drain::room(drain_ms()) as f64 / 1048576.0),
         drain_partial = partial,
+        spent_room_fast_drains = SPENT_ROOM_DRAINS.swap(0, Ordering::Relaxed),
         ready_waits = waits.taken,
         ready_wait_med = waits.med(),
         ready_wait_max = waits.max,
@@ -2121,6 +2135,32 @@ mod staging_tests {
         }
         drop(state);
         retire(original, Slots::Leave);
+    }
+
+    #[test]
+    fn spent_room_keeps_later_staging_and_newer_completions() {
+        let mut state = State::default();
+        for handle in 1..=3 {
+            state.handles.insert(handle, test_handle(None, vec![handle as u8; 16]));
+        }
+        state.ready.extend([(1, 0), (2, 1), (3, 2)]);
+        let mut taken = take(&mut state, 1);
+        let mut stream = super::super::Stream::default();
+        let mut made = fill(&mut taken, FillOptions::default(), &mut stream, None, 0);
+        assert_eq!(made.handled, 1);
+        assert_eq!(state.ready, [(2, 1), (3, 2)]);
+        assert_eq!(state.handles[&2].staging.as_deref(), Some(&[2; 16][..]));
+        assert_eq!(state.handles[&3].staging.as_deref(), Some(&[3; 16][..]));
+
+        // A completion can arrive while the drain works outside the lock.
+        apply(&mut state, vec![Event::Complete { handle: 2, change: 1, first: 0 }]);
+        install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0);
+        let next = take(&mut state, usize::MAX);
+        assert_eq!(
+            next.iter().map(|change| (change.handle, change.first)).collect::<Vec<_>>(),
+            [(3, 2), (2, 0)]
+        );
+        assert_eq!(next[1].tiled.as_deref(), Some(&[2; 16][..]));
     }
 
     #[test]

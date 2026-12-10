@@ -2653,6 +2653,52 @@ pub(crate) fn wrap_in_use(wrap_id: u64) -> bool {
     false
 }
 
+/// Every wrap instance id a live view heap's slot currently names (SRV, CBV or
+/// UAV): [`wrap_in_use`] for all of them at once, one pass over [`USES`] and
+/// one heap lookup, which is what a residency sweep can afford and a per-wrap
+/// question is not.
+///
+/// The sweep keeps what this answers out of the residency set
+/// (`crate::metal_residency::without_slot_named`): a slot holds the range's GPU
+/// address from the record that made it and no draw resolves it again, so a
+/// wrap taken out from under a live slot leaves those draws reading memory the
+/// GPU cannot reach.
+pub(crate) fn wraps_in_use() -> std::collections::HashSet<u64> {
+    let mut out = std::collections::HashSet::new();
+    let heaps: HashMap<usize, Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
+    };
+    if heaps.is_empty() {
+        return out;
+    }
+    for shard in &USES {
+        let uses = shard.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = uses.as_ref() else { continue };
+        for (&wrap_id, list) in map {
+            if wrap_id == 0 || out.contains(&wrap_id) {
+                continue;
+            }
+            for &(heap, chunk) in list {
+                let Some(h) = heaps.get(&heap) else { continue };
+                let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
+                if first >= h.slot_wraps.len() {
+                    continue;
+                }
+                let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.slot_wraps.len());
+                if h.slot_wraps[first..last]
+                    .iter()
+                    .any(|word| (word.load(Ordering::Relaxed) & WRAP_MASK) == wrap_id)
+                {
+                    out.insert(wrap_id);
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Whether a live heap has an unordered view of a wrap. GPU writes still
 /// need the named pages even when the wrap has otherwise gone idle.
 pub(crate) fn wrap_uav_viewed(wrap_id: u64) -> bool {

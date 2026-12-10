@@ -295,6 +295,11 @@ mod slot_steps;
 // tests run everywhere.
 #[cfg(any(windows, test))]
 mod slot_miss;
+// mac: what a draw's index or vertex range is missing, counted and named so a
+// frame that draws a hole says which range went unbound
+// (`MIX_METAL_GEOMETRY_PROBE=1`); plain std, so its tests run everywhere.
+#[cfg(any(windows, test))]
+mod geometry_probe;
 // from notmytempo: the copies into host copies, counted, and
 // `MIX_NMT_COPIES` (`notes/prep-nmt-copies.md`); plain std, so its tests
 // run everywhere.

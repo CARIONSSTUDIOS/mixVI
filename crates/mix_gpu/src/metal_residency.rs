@@ -56,7 +56,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -99,6 +99,9 @@ static RESIDENT_BYTES: AtomicU64 = AtomicU64::new(0);
 static OUT: AtomicU64 = AtomicU64::new(0);
 static OUT_BYTES: AtomicU64 = AtomicU64::new(0);
 static BACK_IN: AtomicU64 = AtomicU64::new(0);
+/// Allocations [`without_slot_named`] kept resident because a live view heap's
+/// slot names them.
+static SLOT_KEPT: AtomicU64 = AtomicU64::new(0);
 
 /// A backing that may be taken out now, as the sweep found it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -638,6 +641,43 @@ pub(crate) fn dedup() -> bool {
     })
 }
 
+/// Whether a backing a live view heap's slot names stays in the residency set
+/// (`MIX_METAL_KEEP_NAMED_RESIDENT`, off by default).
+///
+/// A sweep may take out only a backing nothing can reach. Two of the three
+/// ways to be reached are put back by whatever names the backing again
+/// ([`touch`] from `crate::metal::memory::translate` and
+/// `crate::metal::memory::reachable`): one a submission in flight pins
+/// (`crate::metal::memory::Pins`), and one whose pages a page table names, so
+/// taking one out costs a round trip and nothing else.
+///
+/// A slot of a live view heap is the third way, and no draw re-resolves it:
+/// the heap's twin holds the range's GPU address from the record that made it
+/// (`crate::descriptor::metal`), and every draw that names that slot reads it
+/// straight. Taking the backing out from under a live slot leaves those draws
+/// reading memory the GPU cannot reach — the hair's strand buffers in run
+/// n27's walk, silently, for the life of the slot
+/// (`crate::descriptor::metal::wrap_in_use` is the same question, asked before
+/// a span is freed). On, such a backing is never taken out and its pages are
+/// never unnamed; every slot the title stops naming frees its wrap, so this is
+/// a cap on what is resident, not a leak.
+pub(crate) fn keep_named_resident() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("MIX_METAL_KEEP_NAMED_RESIDENT").ok().as_deref() {
+            Some(value) => value.trim() != "0",
+            None => false,
+        };
+        if on {
+            tracing::info!(
+                "MIX_METAL_KEEP_NAMED_RESIDENT: an allocation a live view heap's slot names never leaves the \
+                 GPU's residency set, nor do its pages leave the page tables"
+            );
+        }
+        on
+    })
+}
+
 /// A new backing allocation, resident from the start.
 pub(crate) fn register(handle: Handle, bytes: u64) {
     register_kind(handle, bytes, false);
@@ -819,6 +859,27 @@ pub(crate) fn is_managed(handle: Handle) -> bool {
     map.as_ref().is_some_and(|m| m.contains_key(&handle))
 }
 
+/// `candidates` less the backings a live view heap's slot names, while `keep`
+/// says so ([`keep_named_resident`]): what a sweep may take out now, and how
+/// many it kept.
+///
+/// Pure, so the rule has a test: `in_slot` is the one answer
+/// `crate::descriptor::metal::wrap_in_use` gives for every wrap, taken once a
+/// sweep rather than once a backing.
+pub(crate) fn without_slot_named(
+    candidates: Vec<Candidate>,
+    in_slot: &HashSet<Handle>,
+    keep: bool,
+) -> (Vec<Candidate>, u64) {
+    if !keep || in_slot.is_empty() {
+        return (candidates, 0);
+    }
+    let before = candidates.len();
+    let kept: Vec<Candidate> = candidates.into_iter().filter(|c| !in_slot.contains(&c.handle)).collect();
+    let how_many = (before - kept.len()) as u64;
+    (kept, how_many)
+}
+
 /// Cached views over multiple title wraps that already left GPU residency.
 #[cfg(windows)]
 pub(crate) fn nonresident_spans() -> std::collections::HashSet<Handle> {
@@ -865,6 +926,19 @@ pub(crate) fn counts() -> (u64, u64, u64, u64) {
         OUT_BYTES.load(Ordering::Relaxed),
         BACK_IN.load(Ordering::Relaxed),
     )
+}
+
+/// How many backings [`without_slot_named`] kept resident because a live view
+/// heap's slot names them, since the run began.
+pub(crate) fn slot_kept() -> u64 {
+    SLOT_KEPT.load(Ordering::Relaxed)
+}
+
+/// [`without_slot_named`] kept `how_many` backings resident this sweep.
+pub(crate) fn note_slot_kept(how_many: u64) {
+    if how_many != 0 {
+        SLOT_KEPT.fetch_add(how_many, Ordering::Relaxed);
+    }
 }
 
 /// Which of `candidates` to take out now, in the order to take them: those
@@ -973,6 +1047,28 @@ mod tests {
         let off = s(0, 0);
         let all = [c(1, 1 << 20, 0), c(2, 1 << 20, 0)];
         assert!(choose(1000, off, 2 << 20, 2, &all).is_empty());
+    }
+
+    /// The three ways a backing the GPU can still reach is kept: a pin, a page
+    /// a page table names, and a slot of a live view heap. The first two are
+    /// the caller's filter (`super::memory::sweep`); this is the third, and
+    /// without it a wrap the title keeps bound is evicted and its draws read
+    /// memory the GPU cannot reach, since a slot is never resolved again
+    /// (`crate::descriptor::metal`). Run n27's walk lost the hair this way.
+    #[test]
+    fn a_backing_a_live_view_heap_slot_names_is_kept_when_asked() {
+        let all = vec![c(1, 1 << 20, 0), c(2, 1 << 20, 0), c(3, 1 << 20, 0)];
+        let in_slot: HashSet<Handle> = [2].into_iter().collect();
+        // Off (the default): the sweep may take it out like any other.
+        let (kept, how_many) = without_slot_named(all.clone(), &in_slot, false);
+        assert_eq!(kept.len(), 3);
+        assert_eq!(how_many, 0);
+        // On: only the ones no slot names are left for the sweep's own rules.
+        let (kept, how_many) = without_slot_named(all, &in_slot, true);
+        assert_eq!(kept.iter().map(|c| c.handle).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(how_many, 1, "the counter says what the rule kept");
+        // Nothing in use, or nothing asked: the list is the list.
+        assert_eq!(without_slot_named(vec![c(1, 8, 0)], &HashSet::new(), true), (vec![c(1, 8, 0)], 0));
     }
 
     /// A span of `at` with the facts `super::memory::trim_idle_spans` reads off

@@ -117,7 +117,7 @@ set -eu
 [ "$3" = "Z:$FIXTURE_PACK" ]
 [ "$4" = "Z:$FIXTURE_TITLE" ]
 [ "$5" = --cache ] && [ "$6" = --pipelines ]
-[ "$MIX_METAL_PREBUILD_ARCHIVE" = "${FIXTURE_ARCHIVE_WAIT:-$MIX_PREWARM_REBUILD}" ]
+[ "$MIX_METAL_PREBUILD_ARCHIVE" = "${FIXTURE_ARCHIVE_WAIT:-1}" ]
 [ "$MIX_METAL_EXTEND_ARCHIVE" = "${FIXTURE_ARCHIVE_EXTEND:-1}" ]
 printf 'warm\n' >> "$FIXTURE_WARM_CALLS"
 shader_cache="$FIXTURE_SHADER_CACHE"
@@ -133,6 +133,8 @@ if [ "${MIX_PREWARM_REBUILD:-0}" = 1 ]; then
     printf 'containers  1 in 0.1 s: 0 already cached, 1 translated, 0 refused\n'
 fi
 printf 'cache  %s (1 MB)\n' "$shader_cache"
+printf 'mix_metal: prebuild archive queue waits=0 saturated_skips=%s rescue_dropped=%s hits=0 misses=1\n' \
+    "${FIXTURE_ARCHIVE_SKIPS:-0}" "${FIXTURE_ARCHIVE_DROPS:-0}"
 printf '%s\n' "${FIXTURE_QUEUED:-1} of ${FIXTURE_QUEUED:-1} pipelines to make (100%), 1 native Metal states resolved" \
     'pipelines  1 in the pack, fixture: 1 native Metal pipeline states resolved (complete)'
 EOF
@@ -156,6 +158,16 @@ if FIXTURE_QUEUED=2 MIX_PREWARM_LOG_FILE="$fixture/partial.log" warm; then
     echo 'incomplete preparation unexpectedly passed' >&2
     exit 1
 fi
+for failure in FIXTURE_ARCHIVE_SKIPS FIXTURE_ARCHIVE_DROPS; do
+    if env "$failure=1" FIXTURE_QUEUED=1 FIXTURE_WARM_CALLS="$fixture/archive-failures" \
+        MIX_PREWARM_LOG_FILE="$fixture/archive-failure.log" \
+        sh "$root/tools/macos/prewarm-metal.sh" "$fixture/bin/prebuild" "$fixture/mix.exe" "$FIXTURE_TITLE" \
+            >"$fixture/archive-failure.out" 2>&1; then
+        echo 'preparation with an incomplete archive unexpectedly passed' >&2
+        exit 1
+    fi
+    grep -q 'prebuild could not save every queued Metal pipeline' "$fixture/archive-failure.out"
+done
 FIXTURE_QUEUED=1 MIX_PREWARM_LOG_FILE="$fixture/retry.log" warm
 [ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 3 ]
 

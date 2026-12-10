@@ -354,6 +354,13 @@ fn depth_from_registers(regs: &[u32; 14], mut f: impl FnMut([u8; DEPTH])) {
 /// The hardware can clear a write mask and ignore both faces when stencil is
 /// disabled. The stored compact description still hashes those fields.
 fn ignored_stencil_variants(mut state: [u8; DEPTH], mut f: impl FnMut([u8; DEPTH])) {
+    if state[3] != 0 && state[4] != 0 {
+        // The compact state can carry a second copy of the read mask.
+        // D3D12 receives only the mask in byte 4.
+        let mut repeated_read_mask = state;
+        repeated_read_mask[18] = state[4];
+        f(repeated_read_mask);
+    }
     let reg_mask = state[5];
     if reg_mask == 0 {
         state[5] = u8::MAX;
@@ -824,6 +831,23 @@ mod tests {
         });
         assert_eq!(named, HashMap::from([(key, bounded)]));
         assert!(want.is_empty());
+    }
+
+    #[test]
+    fn a_repeated_stencil_read_mask_only_changes_the_compact_hash() {
+        let mut base = [0; DEPTH];
+        base[..6].copy_from_slice(&[1, 0, 2, 1, 0x3F, 0]);
+        base[6..14].copy_from_slice(&[1, 1, 1, 8, 1, 1, 1, 8]);
+        let mut expected = base;
+        expected[18] = base[4];
+        let key = city64(&expected);
+        let mut wanted = HashSet::from([key]);
+        let mut named = HashMap::new();
+        ignored_stencil_variants(base, |candidate| {
+            try_one(&mut named, &mut wanted, &candidate);
+        });
+        assert_eq!(named, HashMap::from([(key, expected)]));
+        assert_eq!(depth_stencil_desc(&expected), depth_stencil_desc(&base));
     }
 
     /// A record's metadata: targets 28 and 10, depth format 40, topology

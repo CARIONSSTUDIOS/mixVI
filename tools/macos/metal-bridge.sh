@@ -3424,8 +3424,13 @@ static NTSTATUS present(void *p)
         }
         // `a` is the caller's stack struct: copy what the handler needs.
         u64 shot_frame = a->frame;
+        // The generated frame is the midpoint of the interval that ends at this present, so
+        // the two frames it produces have to be half an interval apart. A floor of 24 ms
+        // broke that everywhere the latch generates: at 25 FPS the pair came out 24 ms and
+        // then 16 ms apart, which is the uneven cadence this is meant to remove. The floor
+        // only has to keep the pair off a single refresh, so it is 8 ms (a 120 Hz refresh).
         double fg_half_dur = fg_ema_dt * 0.5;
-        if (fg_half_dur < 0.024) fg_half_dur = 0.024;
+        if (fg_half_dur < 0.008) fg_half_dur = 0.008;
         if (fg_half_dur > 0.045) fg_half_dur = 0.045;
         id<MTLRenderPipelineState> fg_pipe_ref = pipeline;
         float fg_cover0 = cover[0], fg_cover1 = cover[1];

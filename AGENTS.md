@@ -1,6 +1,6 @@
 # Notes for AI coding agents
 
-- **What this is:** MIXVI uses the Mix runtime, derived from VIctory, for the Xbox Series build of GTA VI. The Windows x86-64 executable runs on Apple Silicon under CrossOver Wine and Rosetta 2. The MIXVI profile uses the native Metal backend. Rust workspace. The MIXVI working branch is `main`.
+- **What this is:** MIXVI uses the Mix runtime, derived from VIctory, for the Xbox Series build of the title. The Windows x86-64 executable runs on Apple Silicon under CrossOver Wine and Rosetta 2. The MIXVI profile uses the native Metal backend. Rust workspace. The MIXVI working branch is `main`.
 - **Start with:** `README.md` (status, how to run), `DEVELOPING.md` (rules, measuring), `WHATS-NEW.md` (latest changes), `docs/macos.md` (every Mac problem and fix), `docs/architecture.md` (Mix's design).
 - **Code map:**
   - `crates/mix_loader`: maps and patches the game image.

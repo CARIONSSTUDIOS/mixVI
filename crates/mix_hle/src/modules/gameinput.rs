@@ -1245,7 +1245,7 @@ fn token(out: *mut u64) -> HRESULT {
     S_OK
 }
 
-// shortcut: reading callbacks never run; Grand Theft Auto VI registers none
+// shortcut: reading callbacks never run; the title registers none
 // (it polls).
 extern "system" fn register_reading(
     _: This,
@@ -1447,7 +1447,7 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 // shortcut: trigger motors are dropped (XInput has none). The host API that
 // drives them without a redistributable is Windows.Gaming.Input (WinRT
 // `Gamepad.Vibration`), which needs WinRT bindings this crate lacks outside
-// diagnostics builds; Grand Theft Auto VI sends trigger levels in slot 0x50.
+// diagnostics builds; the title sends trigger levels in slot 0x50.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -2678,7 +2678,7 @@ mod tests {
     /// text, so a wrong layer is visible at once.
     #[test]
     fn the_window_title_carries_the_input_layer() {
-        let base: Vec<u16> = "Grand Theft Auto VI".encode_utf16().collect();
+        let base: Vec<u16> = "Example title".encode_utf16().collect();
         let mut title = Title {
             base: base.clone(),
             layer: None,

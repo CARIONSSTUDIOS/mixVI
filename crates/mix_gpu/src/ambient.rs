@@ -2,7 +2,7 @@
 //! one, from Belobug's fork (`mix_gpu/src/ambient.rs` at 4f62c2a). Off
 //! unless `MIX_AMBIENT=1`.
 //!
-//! Grand Theft Auto VI's indirect diffuse light comes from probes it fills
+//! The title's indirect diffuse light comes from probes it fills
 //! by tracing rays. Where those do not run, or run on nothing, its program
 //! that resolves them (`CS_ScreenProbes_TemporalResolve_*`) leaves next to
 //! nothing, and whatever the sun does not reach directly is black. Right

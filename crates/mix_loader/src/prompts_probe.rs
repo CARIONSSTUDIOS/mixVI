@@ -1,7 +1,7 @@
 //! macOS port: a probe that logs every Scaleform movie the title's UI store
 //! hands over, and dumps it (`MIX_PROMPTS_PROBE=<folder>`).
 //!
-//! Grand Theft Auto VI 1.0.2.1 (b99f876b...) asks one title function,
+//! The title 1.0.2.1 (b99f876b...) asks one title function,
 //! through the pointer at +0x62f3388, for the address of every movie its UI
 //! runtime loads, and its streaming store answers with the movie it has just
 //! read: `memory:$<address, hex>,<length>,<number>:<tag>`. The prompt

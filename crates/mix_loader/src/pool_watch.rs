@@ -1,6 +1,6 @@
 //! macOS port: the title's pools of buildings and objects, watched.
 //!
-//! Grand Theft Auto VI 1.0.2.1 (b99f876b...) stops on its own `int3` at
+//! The title 1.0.2.1 (b99f876b...) stops on its own `int3` at
 //! +0x5149aec about five minutes into the opening sequence: its pool of
 //! buildings (22,500 entries) has no free entry when the entities of a piece
 //! of map are made (notes/pool-crash.md).

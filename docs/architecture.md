@@ -42,7 +42,7 @@ title's), so a run finds them under the names it gives them itself.
 | `mix_shader` | Xbox shader containers → host shaders |
 | `mix_formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
 | `mix_pipeline` | converter trait, content-addressed cache |
-| `mix_game` | Grand Theft Auto VI-specific formats, build identities, hooks |
+| `mix_game` | Title-specific formats, build identities and hooks |
 | `apps/mix` | command-line front end |
 | `xtask` | asset-policy check, git hooks |
 | `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |

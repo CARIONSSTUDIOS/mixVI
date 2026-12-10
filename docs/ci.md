@@ -37,8 +37,7 @@ cd ~/actions-runner-mixvi
 ./svc.sh stop
 ```
 
-Logs are under
-`~/Library/Logs/actions.runner.XIIYAZ-MIXVI.yaz-macbook-pro-mixvi/`.
+Find the runner logs under `~/Library/Logs/` in the folder named for your runner and repository. Redact those identifiers when sharing logs.
 
 The runner needs:
 
@@ -60,14 +59,17 @@ not use `~/.cargo` shims.
    against the release notes.
 3. Extract the tarball in `~/actions-runner-mixvi`; the existing `.runner`,
    `.credentials`, and `_work` files are kept.
-4. Start the service with `./svc.sh start` and confirm with
-   `./svc.sh status` and `gh api repos/XIIYAZ/MIXVI/actions/runners`.
+4. Start the service with `./svc.sh start` and confirm with `./svc.sh status` and `gh api "repos/$repo_slug/actions/runners"`, where `repo_slug` is the repository's `OWNER/REPO`.
 
-If the runner must be registered again (new machine, removed runner), create
-a fresh registration token with
-`gh api -X POST repos/XIIYAZ/MIXVI/actions/runners/registration-token --jq .token`
-and run `./config.sh --url https://github.com/XIIYAZ/MIXVI --token <token>
---name yaz-macbook-pro-mixvi --labels mixvi --unattended --replace`.
+If the runner must be registered again, choose a runner name that does not identify your machine. Run the configuration from a local shell and keep the registration token out of reports.
+
+```sh
+repo_slug="OWNER/REPO"
+runner_token=$(gh api -X POST "repos/$repo_slug/actions/runners/registration-token" --jq .token)
+./config.sh --url "https://github.com/$repo_slug" --token "$runner_token" \
+  --name mixvi-macos-runner --labels mixvi --unattended --replace
+unset runner_token
+```
 
 ## Security
 

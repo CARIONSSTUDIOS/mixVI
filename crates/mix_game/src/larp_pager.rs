@@ -78,7 +78,7 @@ pub struct ReadbackCalls {
     pub plain_size: usize,
 }
 
-/// larp's table is for one build: Grand Theft Auto VI 1.0.2.1.
+/// larp's table is for one build: the title 1.0.2.1.
 const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 #[cfg(mix_larp_pager_table)]

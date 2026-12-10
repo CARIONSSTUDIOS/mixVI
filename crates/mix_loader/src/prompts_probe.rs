@@ -33,12 +33,15 @@
 //! Only offsets and short byte patterns of the build are stored here
 //! (docs/asset-policy.md).
 
+#[cfg(any(windows, test))]
 use std::ops::Range;
+#[cfg(any(windows, test))]
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 #[cfg(windows)]
 use std::sync::OnceLock;
 
+#[cfg(any(windows, test))]
 use mix_pe::SectionInfo;
 
 /// The switch: the folder to dump to. Unset, empty or `0`: the probe is off.

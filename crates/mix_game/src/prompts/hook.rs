@@ -113,7 +113,7 @@ static SIGNAL: Mutex<SignalProbe> = Mutex::new(SignalProbe::new());
 /// pause menu makes the title ask again is the question one run has to answer.
 #[must_use]
 #[cfg_attr(
-    not(windows),
+    all(not(windows), not(test)),
     expect(dead_code, reason = "only the Windows hook reports a request")
 )]
 fn request_line(kind: u32, name: &str, tag: &str, layer: Layer) -> String {

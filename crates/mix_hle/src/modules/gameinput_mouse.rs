@@ -8,6 +8,9 @@
 //! motion. At 2 to 4 fps a frame loses nothing, and a still mouse hands 0, so
 //! nothing drifts.
 
+// The host half and its maths are used by the Windows port and its tests.
+#![cfg_attr(not(windows), allow(dead_code))]
+
 /// Pixels of motion that are full stick deflection at sensitivity 1.0.
 pub(super) const FULL: f32 = 60.0;
 /// What `[input]`'s numbers fall back to when the file holds one the maths

@@ -135,12 +135,14 @@ struct PadState {
 /// The stand-in window's title: the title's own text, then the input layer
 /// (`docs/plans/keyboard-mouse.md`: a wrong layer is visible at once).
 #[derive(Default)]
+#[cfg_attr(not(windows), allow(dead_code))]
 struct Title {
     /// The title's own window text, without the layer.
     base: Vec<u16>,
     layer: Option<Layer>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl Title {
     /// The text the stand-in shows, NUL-terminated.
     fn shown(&self) -> Vec<u16> {

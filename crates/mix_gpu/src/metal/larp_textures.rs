@@ -571,28 +571,32 @@ fn spend_room(bytes: u64) {
 /// Whether `t` is a texture of `desc`'s shape, declared to the end of its
 /// chain: one a change of `desc` may upload into, once it holds that change's
 /// levels (else the change's texture replaces it).
-fn same_shape(t: &MetalTexture, desc: &ResourceDesc) -> bool {
+fn same_shape(t: &MetalTexture, desc: &ResourceDesc, match_mip_extent: bool) -> bool {
+    let from = t.first_mip();
+    let shift = if match_mip_extent { from } else { 0 };
+    let extent = |n: u32| n.checked_shr(shift).unwrap_or(0).max(1);
     // A volume's `depth_or_layers` is its depth, everything else's is its
     // array size (as `external` makes them).
     let depth_or_layers = match desc.dimension {
-        TEXTURE_3D => u32::from(desc.depth_or_array_size),
+        TEXTURE_3D => extent(u32::from(desc.depth_or_array_size)),
         _ => u32::from(desc.depth_or_array_size).max(1),
     };
     let mips = crate::resource::mip_count(desc);
-    let levels = if t.first_mip() < mips { mips - t.first_mip() } else { return false };
+    let levels = if from < mips { mips - from } else { return false };
     t.mips == levels
         && t.console_format == desc.format
-        && t.width == desc.width as u32
-        && t.height == desc.height.max(1)
+        && t.width == extent(desc.width as u32)
+        && t.height == extent(desc.height)
         && t.depth_or_layers == depth_or_layers
         && t.target == super::texture::gpu_target(desc)
+        && (!match_mip_extent || (t.kind == super::texture::kind::THREE) == (desc.dimension == TEXTURE_3D))
 }
 
 /// Whether a change of `desc` bringing the levels from `first` on fills `t` as
 /// it is: its shape, and it holds every level the change brings (the levels
 /// from `first` coarser are the ones a change can add).
-fn takes_in_place(t: &MetalTexture, desc: &ResourceDesc, first: u32) -> bool {
-    t.first_mip() <= first && same_shape(t, desc)
+fn takes_in_place(t: &MetalTexture, desc: &ResourceDesc, first: u32, match_mip_extent: bool) -> bool {
+    t.first_mip() <= first && same_shape(t, desc, match_mip_extent)
 }
 
 /// The bytes of title levels `[from, to)` of `layout`, every slice.
@@ -629,9 +633,14 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
     if !on() {
         return Vec::new();
     }
-    let in_place = in_place();
-    // The most a handle's texture may hold; None is the whole chain (v1).
-    let cap = chain_cap().unwrap_or(u64::MAX);
+    static KEEP_COMPLETE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static MATCH_MIP_EXTENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let options = FillOptions {
+        in_place: in_place(),
+        keep_complete: *KEEP_COMPLETE.get_or_init(|| crate::switch::on("MIX_LARP_KEEP_COMPLETE_TEXTURES")),
+        match_mip_extent: *MATCH_MIP_EXTENT.get_or_init(|| crate::switch::on("MIX_LARP_MATCH_MIP_EXTENT")),
+        cap: chain_cap().unwrap_or(u64::MAX),
+    };
     // The most changes this drain takes: all of them unless the burst fix is on.
     let most = if burst_fix() { crate::larp_mips::BURST_CHANGES } else { usize::MAX };
     let started = std::time::Instant::now();
@@ -665,7 +674,7 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
         // frame whose budget the take ate would make no texture at all and the
         // backlog would never move. Opened here it is the making's own time, and
         // a frame that has a backlog always makes its first change.
-        |taken| fill(taken, in_place, cap, stream, frame_allowance(frame, per_frame), room),
+        |taken| fill(taken, options, stream, frame_allowance(frame, per_frame), room),
         |s, taken, made| install(s.get_or_insert_with(State::default), taken, made, started, take_us.get()),
         |made| {
             count(made);
@@ -728,6 +737,10 @@ struct Change {
     /// A piece of it is still to upload: its texture is made and not shown, and
     /// the drain after this one goes on from `at`.
     incomplete: bool,
+    /// Whether `fill` left this change for a later drain (`made.left`) because
+    /// the frame budget stopped it: only then should `install` put `tiled`
+    /// back into `h.staging`.
+    deferred: bool,
     grow: bool,
     /// The texture a made one copies its kept levels from.
     from: Option<Arc<MetalTexture>>,
@@ -811,12 +824,23 @@ fn take(s: &mut State, most: usize) -> Vec<Change> {
             levels: (0, 0),
             at: crate::larp_drain::At::default(),
             incomplete: false,
+            deferred: false,
             grow: false,
             from: None,
             waited,
         });
     }
     changes
+}
+
+#[derive(Clone, Copy, Default)]
+struct FillOptions {
+    in_place: bool,
+    keep_complete: bool,
+    match_mip_extent: bool,
+    /// The most a handle's texture may hold including headroom. An unbounded
+    /// allocation uses `u64::MAX`.
+    cap: u64,
 }
 
 /// Makes and uploads the textures the taken changes need, with the handle
@@ -829,12 +853,12 @@ fn take(s: &mut State, most: usize) -> Vec<Change> {
 /// only when the last piece is in, so no picture is ever part of a change.
 fn fill(
     taken: &mut [Change],
-    in_place: bool,
-    cap: u64,
+    options: FillOptions,
     stream: &mut super::Stream,
     allowance: Option<crate::larp_drain::Slot>,
     room: u64,
 ) -> Made {
+    let FillOptions { in_place, keep_complete, match_mip_extent, cap } = options;
     let mut made = Made::default();
     let mut bytes = 0u64;
     let making = std::time::Instant::now();
@@ -863,6 +887,7 @@ fn fill(
         if made.handled > 0
             && (bytes >= room || crate::larp_drain::stops(bytes, DRAIN_BYTES, allowance, std::time::Instant::now()))
         {
+            c.deferred = true;
             made.left.push((c.handle, c.first));
             continue;
         }
@@ -872,76 +897,70 @@ fn fill(
         let kept = c.kept.clone();
         // A handle's texture, made once, takes the new levels as they come;
         // one of another shape is replaced as before.
-        let reuse = if in_place { kept.clone().filter(|t| takes_in_place(t, &c.desc, c.first)) } else { None };
+        let reuse = if in_place {
+            kept.clone().filter(|t| takes_in_place(t, &c.desc, c.first, match_mip_extent))
+        } else {
+            None
+        };
         if let Some(t) = reuse {
             // Title levels this change adds; the texture's own are those less
             // its first, which is the title level its level 0 is.
             let Some((from, to)) = crate::larp_mips::levels_to_upload(c.first, t.loaded_from()) else {
                 continue;
             };
+            if keep_complete && c.tiled.is_none() {
+                continue;
+            }
             bytes += levels_bytes(&layout, from, to, slices);
             c.levels = crate::larp_mips::own_levels(from, to, t.first_mip());
             c.into = Some(Fit::Kept(t));
             continue;
         }
-        let (t, levels, grow) = match (&kept, in_place) {
+        let mips = crate::resource::mip_count(&c.desc);
+        if c.first >= mips {
+            tracing::debug!(handle = format_args!("{:#x}", c.handle), first = c.first, "larp mips: no Metal texture for a change");
+            continue;
+        }
+        let (from, levels, grow) = match (&kept, in_place) {
             (None, true) => {
                 // Its first change: the levels it brings, and the headroom the
                 // cap allows finer than them, so a later change fills this
                 // texture instead of making another one.
-                let mips = crate::resource::mip_count(&c.desc);
-                // `first` past the last level has no texture (the make refuses
-                // it, as before); the floor is then moot.
-                let from = if c.first < mips {
-                    crate::larp_mips::chain_floor(c.first, mips, cap, |level| levels_bytes(&layout, level, level + 1, slices))
-                } else {
-                    c.first
-                };
-                let Some(t) = external_texture_chain(c.handle as usize, &c.desc, from, c.first) else {
-                    tracing::debug!(handle = format_args!("{:#x}", c.handle), first = c.first, "larp mips: no Metal texture for a change");
-                    continue;
-                };
-                // The texture's own levels of the levels this change brings.
+                let from = crate::larp_mips::chain_floor(c.first, mips, cap, |level| {
+                    levels_bytes(&layout, level, level + 1, slices)
+                });
                 let levels = crate::larp_mips::own_levels(c.first, mips, from);
-                (t, levels, false)
+                (from, levels, false)
             }
             _ => {
-                // Under the switch a texture grown from a finer change records
-                // the levels it holds, so a later coarser change fills it too;
-                // without the switch it is the old texture, whose levels are
-                // all of its own.
-                let loaded_from = if in_place { c.first } else { 0 };
-                let Some(t) = external_texture_chain(c.handle as usize, &c.desc, c.first, loaded_from) else {
-                    tracing::debug!(handle = format_args!("{:#x}", c.handle), first = c.first, "larp mips: no Metal texture for a change");
-                    continue;
-                };
-                // Levels below the old first are new; those from it on are kept
-                // and copied from the texture shown.
+                // Upload finer levels and copy the levels already shown.
                 let new_to = match &kept {
+                    Some(o) if match_mip_extent => o.loaded_from().max(o.first_mip()).saturating_sub(c.first),
                     Some(o) if o.first_mip() > c.first => o.first_mip() - c.first,
                     Some(_) => 0,
-                    None => t.mips,
+                    None => mips - c.first,
                 };
                 // A change finer than the texture was allocated for grows it:
                 // same shape, so its slots keep their picture.
-                let grow = in_place && kept.as_ref().is_some_and(|o| same_shape(o, &c.desc));
-                (t, (0, new_to), grow)
+                let grow = in_place && kept.as_ref().is_some_and(|o| same_shape(o, &c.desc, match_mip_extent));
+                (c.first, (0, new_to), grow)
             }
         };
-        // A change with levels to upload and no bytes of its own: the handle's
-        // staging went with a change before it, and a texture made from nothing
-        // is what `n-warm` showed (`275d43d`). Nothing is uploaded, so nothing
-        // is shown: the texture goes back to the copy heap and the handle keeps
-        // the picture it has.
+        // Keep the displayed texture if the update needs staging that is
+        // no longer available. A discarded update needs no Metal allocation.
         if c.tiled.is_none() && levels.1 > levels.0 {
             tracing::debug!(handle = format_args!("{:#x}", c.handle), "larp mips: a change with no bytes to upload");
-            made.retired.push((Arc::new(t), Slots::Leave));
             continue;
         }
+        let loaded_from = if in_place { c.first } else { 0 };
+        let Some(t) = external_texture_chain(c.handle as usize, &c.desc, from, loaded_from) else {
+            tracing::debug!(handle = format_args!("{:#x}", c.handle), first = c.first, "larp mips: no Metal texture for a change");
+            continue;
+        };
         // What this change detiles: the levels it brings, which is what the
         // frame's room ([`crate::larp_drain::room`]) is spent on and what
         // `drain_max_mib` prints.
-        bytes += levels_bytes(&layout, c.first, c.first + levels.1, slices);
+        bytes += levels_bytes(&layout, from + levels.0, from + levels.1, slices);
         c.levels = levels;
         c.grow = grow;
         c.from = kept;
@@ -971,6 +990,17 @@ fn fill(
     // is not installed, and is the frames after's work.
     for (k, ran) in progress.into_iter().enumerate() {
         let c = &mut taken[item_of[k]];
+        if keep_complete && ran.failed {
+            // A replacement with missing rows must never become the visible
+            // texture. The current stream may still reference it until its
+            // submission finishes.
+            if let Some(Fit::Made(t)) = c.into.take() {
+                made.retired.push((Arc::new(*t), Slots::Leave));
+            }
+            c.incomplete = false;
+            tracing::debug!(handle = c.handle, "larp mips: preserving the texture after an incomplete upload");
+            continue;
+        }
         c.at = ran.at;
         c.incomplete = !ran.complete;
     }
@@ -992,7 +1022,10 @@ fn fill(
             }
             Some(Fit::Made(t)) => {
                 if let Some(old) = &c.from {
-                    copy_external_levels(old, t, c.first, c.slices, stream);
+                    // Allocated headroom has no pixels to preserve. This also
+                    // keeps the copy from overwriting fresh uploads to those levels.
+                    let from = if match_mip_extent { c.first.max(old.loaded_from()) } else { c.first };
+                    copy_external_levels(old, t, from, c.slices, stream);
                     REMAKES.fetch_add(1, Ordering::Relaxed);
                 }
                 MADE.fetch_add(1, Ordering::Relaxed);
@@ -1035,13 +1068,12 @@ fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std
         // them.
         let held = h.cpu_read || s.loaded.contains(&c.handle);
         if c.into.is_none() {
-            // The fill made nothing of this change: the bound left it for the
-            // next drain, or it had no texture to go into. Its bytes were not
-            // uploaded, so they are still the handle's. A change that landed
-            // while the fill ran put its own bytes there, and those are the ones
-            // the next drain makes: it is the handle's last change, so
-            // `latest_changes` keeps it and this one goes.
-            if !held && h.staging.is_none() {
+            // Restore `c.tiled` ONLY when the budget bound deferred this change
+            // to `made.left` for the next drain. Changes skipped permanently
+            // (`layout == None`, `levels_to_upload == None`, or failed texture
+            // creation) are not re-queued, so putting their bytes back into
+            // `h.staging` orphans the `Vec<u8>` until handle release.
+            if c.deferred && !held && h.staging.is_none() {
                 h.staging = c.tiled;
             }
             continue;
@@ -1097,6 +1129,8 @@ struct ReportSnapshot {
     loaded: usize,
     waiting: usize,
     staging_mib: usize,
+    staging_loaded_mib: usize,
+    staging_streamed_mib: usize,
     /// Changes a drain stopped at a piece of: their texture is made and the
     /// frames after upload the rest of their levels.
     partial: usize,
@@ -1117,7 +1151,19 @@ fn snapshot_report(s: &State) -> Option<ReportSnapshot> {
     }
     let frames = last.map_or(150.0, |t| (t.elapsed().as_secs_f64() * 30.0).max(1.0));
     *last = Some(std::time::Instant::now());
-    let staging_mib: usize = s.handles.values().filter_map(|h| h.staging.as_ref().map(Vec::len)).sum::<usize>() >> 20;
+    let mut staging_loaded_bytes = 0usize;
+    let mut staging_streamed_bytes = 0usize;
+    for (handle, h) in &s.handles {
+        let len = h.staging.as_ref().map_or(0, Vec::len);
+        if s.loaded.contains(handle) {
+            staging_loaded_bytes += len;
+        } else {
+            staging_streamed_bytes += len;
+        }
+    }
+    let staging_mib = (staging_loaded_bytes + staging_streamed_bytes) >> 20;
+    let staging_loaded_mib = staging_loaded_bytes >> 20;
+    let staging_streamed_mib = staging_streamed_bytes >> 20;
     // The loaded handles' textures: a resource placed whole in title memory has
     // one of ours as well, and the title's release of that resource is what may
     // take it away (`loaded_texture_released`).
@@ -1144,6 +1190,8 @@ fn snapshot_report(s: &State) -> Option<ReportSnapshot> {
         waiting: s.ready.len(),
         partial: s.partial.len(),
         staging_mib,
+        staging_loaded_mib,
+        staging_streamed_mib,
         loaded_texture_mib,
         coarse_handles,
         read_buffers: s.mips.open_buffers(),
@@ -1152,7 +1200,19 @@ fn snapshot_report(s: &State) -> Option<ReportSnapshot> {
 
 /// A line every 5 s while the port runs, with no lock of ours held.
 fn emit_report(n: ReportSnapshot) {
-    let ReportSnapshot { frames, handles, loaded, waiting, partial, staging_mib, loaded_texture_mib, coarse_handles, read_buffers } = n;
+    let ReportSnapshot {
+        frames,
+        handles,
+        loaded,
+        waiting,
+        partial,
+        staging_mib,
+        staging_loaded_mib,
+        staging_streamed_mib,
+        loaded_texture_mib,
+        coarse_handles,
+        read_buffers,
+    } = n;
     // The allocator of streamed memory's line beside it (larp's pager):
     // hand-outs, refusals for the budget or the arena, the title's counter.
     // It takes the pager's state, and the pager takes the memory table's build
@@ -1207,6 +1267,8 @@ fn emit_report(n: ReportSnapshot) {
         loaded_release = u8::from(loaded_release()),
         chain_cap_kib = chain_cap().map_or(-1, |bytes| (bytes >> 10) as i64),
         staging_mib,
+        staging_loaded_mib,
+        staging_streamed_mib,
         views_shown = VIEWS_SHOWN.swap(0, Ordering::Relaxed),
         views_coarse = VIEWS_COARSE.swap(0, Ordering::Relaxed),
         views_not_yet = VIEWS_NONE.swap(0, Ordering::Relaxed),
@@ -1900,5 +1962,213 @@ mod loaded {
         // ... and its staging with it, so a CPU read of it finds nothing.
         assert!(memory_start(handle, 8).is_none());
         drop(staging);
+    }
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+
+    fn test_handle(layout: Option<Arc<mix_formats::texture::Layout>>, staging: Vec<u8>) -> Handle {
+        Handle {
+            desc: desc_of(&[0; 14]),
+            layout,
+            slices: 1,
+            size: staging.len(),
+            staging: Some(staging),
+            cpu_read: false,
+            shown: None,
+        }
+    }
+
+    #[test]
+    fn a_reduced_mip_allocation_keeps_its_texels_when_reused_or_grown() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED a_reduced_mip_allocation_keeps_its_texels_when_reused_or_grown: no Metal bridge");
+            return;
+        };
+        let mut words = burst::words();
+        words[7] = 1 | (3 << 16);
+        let desc = desc_of(&words);
+        let layout = Arc::new(crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.clone());
+        let options = FillOptions {
+            in_place: true,
+            keep_complete: true,
+            match_mip_extent: true,
+            cap: levels_bytes(&layout, 1, 3, 1),
+        };
+        let size = layout.size as usize;
+        for first in [1, 0] {
+            let handle = 0x1001;
+            let mut state = State::default();
+            state.handles.insert(handle, Handle {
+                desc, layout: Some(layout.clone()), slices: 1, size, staging: Some(vec![0x2e; size]),
+                cpu_read: false, shown: None,
+            });
+            state.ready.push((handle, 2));
+            let mut stream = super::super::Stream::default();
+            let mut taken = take(&mut state, usize::MAX);
+            let mut initial = fill(&mut taken, options, &mut stream, None, u64::MAX);
+            install(&mut state, &mut taken, &mut initial, std::time::Instant::now(), 0);
+            let old = state.handles[&handle].shown.clone().expect("coarse texture");
+            assert_eq!((old.first_mip(), old.loaded_from()), (1, 2), "level one is allocated headroom");
+
+            state.handles.get_mut(&handle).unwrap().staging = Some(vec![0x6d; size]);
+            state.ready.push((handle, first));
+            let mut taken = take(&mut state, usize::MAX);
+            let mut update = fill(&mut taken, options, &mut stream, None, u64::MAX);
+            install(&mut state, &mut taken, &mut update, std::time::Instant::now(), 0);
+            let shown = state.handles[&handle].shown.as_ref().expect("updated texture");
+            assert_eq!(shown.first_mip(), first);
+            assert_eq!(shown.loaded_from(), first);
+            assert_eq!(Arc::ptr_eq(shown, &old), first == 1, "reuse only when the level is allocated");
+            assert_eq!(update.retired.len(), usize::from(first == 0));
+            if first == 0 {
+                assert!(matches!(update.retired[0].1, Slots::Keep), "reuse the old slots until they switch");
+            }
+
+            let mut readbacks = Vec::new();
+            for title_level in first..3 {
+                let mip = &layout.mips[title_level as usize];
+                let row = u64::from(mip.width) * 4;
+                let bytes = row * u64::from(mip.height);
+                let buffer = m.new_buffer(bytes as usize).expect("readback buffer");
+                stream.download(shown.handle, title_level - first, 0, [0; 3], [mip.width, mip.height, 1],
+                    buffer.handle, 0, row, bytes);
+                readbacks.push((buffer, bytes as usize, if title_level == 2 { 0x2e } else { 0x6d }));
+            }
+            let serial = m.submit(&mut stream).expect("submitted");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            for (buffer, bytes, expected) in readbacks {
+                // SAFETY: the GPU has finished writing the shared buffer.
+                let got = unsafe { std::slice::from_raw_parts(buffer.cpu as *const u8, bytes) };
+                assert!(got.iter().all(|&byte| byte == expected), "transition to level {first}, expected {expected:#x}");
+                m.release(buffer.handle);
+            }
+            for (texture, slots) in update.retired {
+                retire(texture, slots);
+            }
+            drop(old);
+            let shown = state.handles.remove(&handle).unwrap().shown.unwrap();
+            retire(shown, Slots::Leave);
+        }
+    }
+
+    #[test]
+    fn a_change_without_required_staging_never_allocates_a_texture() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED a_change_without_required_staging_never_allocates_a_texture: no Metal bridge");
+            return;
+        }
+        let handle = 0x1001;
+        let desc = desc_of(&burst::words());
+        let layout = Arc::new(crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.clone());
+        let original = Arc::new(external_texture_chain(handle as usize, &desc, 1, 1).expect("coarse texture"));
+        for in_place in [false, true] {
+            for shown in [None, Some(original.clone())] {
+                let mut state = State::default();
+                state.handles.insert(handle, Handle {
+                    desc, layout: Some(layout.clone()), slices: 1, size: layout.size as usize,
+                    staging: None, cpu_read: false, shown: shown.clone(),
+                });
+                state.ready.push((handle, 0));
+                let mut taken = take(&mut state, usize::MAX);
+                let mut stream = super::super::Stream::default();
+                let options = FillOptions { in_place, ..FillOptions::default() };
+                let mut made = fill(&mut taken, options, &mut stream, None, u64::MAX);
+                assert!(made.retired.is_empty(), "a texture was allocated and then discarded");
+                install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0);
+                assert_eq!(
+                    state.handles[&handle].shown.as_ref().map(|t| t.handle), shown.as_ref().map(|t| t.handle),
+                    "the handle keeps its original visible texture",
+                );
+            }
+        }
+        retire(original, Slots::Leave);
+    }
+
+    #[test]
+    fn a_replacement_with_missing_texture_bytes_keeps_the_displayed_mip() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED a_replacement_with_missing_texture_bytes_keeps_the_displayed_mip: no Metal bridge");
+            return;
+        }
+        let handle = 0x1001;
+        let desc = desc_of(&burst::words());
+        let layout = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.clone();
+        let original = Arc::new(external_texture_chain(handle as usize, &desc, 1, 1).expect("coarse texture"));
+        let mut state = State::default();
+        state.handles.insert(handle, Handle {
+            desc,
+            layout: Some(Arc::new(layout)),
+            slices: 1,
+            size: 1,
+            staging: Some(vec![0; 1]),
+            cpu_read: false,
+            shown: Some(original.clone()),
+        });
+        state.ready.push((handle, 0));
+        let mut taken = take(&mut state, usize::MAX);
+        let mut stream = super::super::Stream::default();
+        let options = FillOptions { keep_complete: true, ..FillOptions::default() };
+        let mut made = fill(&mut taken, options, &mut stream, None, u64::MAX);
+        install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0);
+        let shown = state.handles[&handle].shown.as_ref().expect("previous texture");
+        assert!(Arc::ptr_eq(shown, &original), "the truncated replacement never became visible");
+        assert_eq!(made.retired.len(), 1, "the failed replacement was retired");
+        for (texture, slots) in made.retired {
+            retire(texture, slots);
+        }
+        drop(state);
+        retire(original, Slots::Leave);
+    }
+
+    #[test]
+    fn permanent_skip_drops_staging_while_budget_deferral_restores_it() {
+        let mut s = State::default();
+        let h_perm = 0x1001u64;
+        let h_first = 0x1002u64;
+        let h_deferred = 0x1003u64;
+
+        // Handle 1 has `layout: None` and no `handled` work needed: `fill` will
+        // permanently skip it (`into == None`, `deferred == false`).
+        s.handles.insert(h_perm, test_handle(None, vec![0xAA; 4096]));
+        // Handle 2 has `layout: None` too so `fill` increments `handled` on it
+        // (`handled == 1`) without calling Metal, then handle 3 hits a 0-byte room
+        // budget and is marked `deferred = true` into `made.left`.
+        s.handles.insert(h_first, test_handle(None, vec![0xBB; 4096]));
+        s.handles.insert(h_deferred, test_handle(None, vec![0xCC; 8192]));
+
+        s.ready.push((h_perm, 0));
+        s.ready.push((h_first, 0));
+        s.ready.push((h_deferred, 0));
+
+        // Take only h_perm on first drain so it is guaranteed permanently skipped with room=1.
+        let mut s_single = State::default();
+        s_single.handles.insert(h_perm, test_handle(None, vec![0xAA; 4096]));
+        s_single.ready.push((h_perm, 0));
+        let mut stream = super::super::Stream::default();
+        let mut taken = take(&mut s_single, usize::MAX);
+        let mut made = fill(&mut taken, FillOptions::default(), &mut stream, None, 1);
+        assert!(made.left.is_empty());
+        assert!(!taken[0].deferred);
+        install(&mut s_single, &mut taken, &mut made, std::time::Instant::now(), 0);
+        assert!(
+            s_single.handles[&h_perm].staging.is_none(),
+            "non-deferred skipped change must not orphan bytes in h.staging"
+        );
+
+        // Now verify that when `handled > 0` and room == 0, `c` is marked `deferred = true`
+        // and its staging bytes are preserved for the next drain.
+        let mut taken2 = take(&mut s, usize::MAX);
+        let mut made2 = fill(&mut taken2, FillOptions::default(), &mut stream, None, 0);
+        assert_eq!(made2.left, vec![(h_first, 0), (h_deferred, 0)]);
+        assert!(!taken2[0].deferred);
+        assert!(taken2[1].deferred);
+        assert!(taken2[2].deferred);
+        install(&mut s, &mut taken2, &mut made2, std::time::Instant::now(), 0);
+        assert!(s.handles[&h_perm].staging.is_none());
+        assert_eq!(s.handles[&h_first].staging.as_deref(), Some(&vec![0xBB; 4096][..]));
+        assert_eq!(s.handles[&h_deferred].staging.as_deref(), Some(&vec![0xCC; 8192][..]));
     }
 }

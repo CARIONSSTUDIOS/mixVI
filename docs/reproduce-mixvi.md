@@ -18,7 +18,7 @@ Use mixVI's `main` branch and record `git rev-parse HEAD` with each measurement.
      target/metal/x86_64-unix/mix_thread.so target/metal/x86_64-windows/mix_thread.dll
    ```
 
-   Expect x86-64 binaries for Wine and both libraries. Rerun setup after pulling changes to refresh the libraries for the current checkout. Use this build and bridge for both preparation and play.
+   Expect x86-64 binaries for Wine and both libraries. The standard launcher builds the runtime and validates both files of its Metal bridge before shader preparation. It rebuilds a missing or out-of-date bridge under the same lock used by setup. Run setup again when a change requires rebuilding Wine or the thread QoS library.
 4. Use your own matching Series S title files. Keep the original archive layout. The commands below expect `game_scarlett_master.exe` and `shaders.rpf` in that directory. Substitute your actual absolute path.
 
 ## Verify the native Metal build
@@ -66,6 +66,9 @@ When `MIX_SHADER_CACHE_DIR` selects a custom shader cache, preparation and gamep
 In the launcher's Caches page, **Prepare shaders** runs the same validation as **Play** and leaves the title closed. On the command line, pass `--prepare` before the title executable to do the same thing. A failed preparation leaves the title closed and reports the count of pipelines that resolved.
 
 A measured run prepares too. `tools/macos/bench/run.sh` (and `tools/macos/profile/profile.sh`) run `--prepare` before the bound starts, so the timed process only plays: it is outside the bound and the game lock, and the timed launch keeps `MIX_PREWARM=0` so it never redoes the gate. The difference is large. On one walk route, the same build saw 2,200 draws and dispatches with no Metal pipeline in a run that skipped the preparation (`n31-walk-cold-ctl-a`) and 1 to 7 in runs that did it (`n30-walk-ctl`, `n30-walk-best-a`, `n30-prison-best2`, `n30-walk-rtn`), with 3,741 archive hits against 1,678 misses. Set `MIX_BENCH_PREWARM=0` to measure a cold cache on purpose. A cold preparation compiles on `MIX_METAL_PREBUILD_WORKERS` threads, by default every core bar two (2 to 12): a pipeline macOS has not compiled before costs 0.3 to 1.2 s of compiler-service CPU, and the pack holds 28,164 records.
+
+Preparation waits for archive writes when the queue fills. If the bridge reports any skipped or dropped archive entries, the launcher leaves the title closed and reports the archive counters.
+
 For a cold test, set `MIX_PREWARM_REBUILD=1` so the launcher attempts every distinct shader in the pack and resolves the queued pipelines into a fresh native Metal archive. Set `MIX_PREWARM_BUILD_ROOT` to an absolute path outside the repository to place new cache builds on a volume with room for the generated files.
 
 Set `MIX_PREWARM_SEED_EARLY=1` to give a new cache the priorities learned in a previously prepared cache of the same executable, shader pack and console profile. The launcher keeps the history alongside Metal preparation receipts. It copies only pipeline keys when the target has no early list. The shader translation and Metal archive are still prepared separately.
@@ -118,6 +121,14 @@ missing, faces get black masks and some scenes smear (both from the ray-traced l
 shadow rays and the screen probes' ray activation), and some rooms overexpose.
 `MIX_BVH_BUILDER=0 MIX_RAY_SKIP=resolve,activate,shadow` removes the masks and smears and holds
 30 fps, but rooms lose their bounce light and reflections.
+
+The hair indoors also went silver, which was not the masks: the title lights the hair, the fog, the
+glass and the particles from a ray-traced alpha light volume, and the launcher clears that volume
+(`MIX_ALPHA_LIGHT=0`, [the macOS switch table](macos.md)) only when the BVH builder is off, because
+only then does every ray of it miss and take the sky probe. The profile runs the builder, so it keeps
+the volume, and the hair came out silver in a game run on the opening route; setting
+`MIX_ALPHA_LIGHT=0` by hand instead took the silver off, with the frame rate difference between the
+two arms inside that route's run-to-run spread.
 
 ## Headless runs, screenshots and the benchmark
 
@@ -237,6 +248,69 @@ For an isolated descriptor comparison, keep section reuse off in both runs and s
 
 The Metal regression `oversized_single_mip_refusals_do_not_starve_later_deferred_slots` fills most of a small test cache, refuses 40 large single-mip speculative copies, and checks that the smaller textures later in the descriptor heap still load. Run it under Wine with the native Metal bridge enabled. It also checks that later passes cool down repeated refusals of the same large textures.
 
+### Check texture staging memory
+
+Export the settings under [Verify the native Metal build](#verify-the-native-metal-build), then run `sh tools/macos/test-wine.sh -p mix_gpu --lib larp_textures -- --nocapture`. Check that the output has no `SKIPPED` lines. The staging regression covers both a skipped change and a change deferred by the upload budget. The skipped change releases its bytes. The deferred change returns to the queue with its bytes available for upload.
+
+For a visible replay, compare the `larp mips (5 s)` lines after the same scene loads. When `waiting=0` and `drain_partial=0`, check `staging_mib`, `staging_loaded_mib` and `staging_streamed_mib`. The loaded field counts CPU copies retained for those texture handles. The streamed field counts CPU staging on other handles and can rise while uploads arrive. Before the fix, one bank replay reached 603 MiB of staging with the queue empty. The contributor's 16 GB M4 verification reported 133–138 MiB total staging and no measured streamed staging across 72 five-second samples.
+
+An update with missing staging now exits before allocating a replacement texture. The streamer keeps the current texture in that case. The native Metal regression fixture checks first uploads and replacements in both streaming modes.
+
+Use game captures to confirm the scene before comparing frame rates or memory. A saved-game prompt that sits at 30 FPS can look like a successful run in frame timing alone. If the test save cannot load, start a new game using a separate test profile and match that profile and route across both arms.
+
+An independent visible replay on the 16 GB M4 used the merged fix, a fresh test save, and 1080p spatial MetalFX. It reached the prison dayroom and recorded zero Metal command errors. Across 86 samples with neither queued nor partial uploads, CPU staging peaked at 173 MiB and streamed staging stayed at 0 MiB. From the cell to the dayroom, median FPS was 11.48, the median of the five-second p95 frame intervals was 131.0 ms, and the longest gap was 480.2 ms. Peak sampled Metal allocation in that interval was 8,344 MiB. Over the replay, process RSS peaked at 3,900 MiB and system swap rose from 2,184 MiB to a peak of 4,318 MiB. The fresh save changed the opening timing, so the replay ended in the dayroom and supplies no matched bank result.
+
+Set `MIX_LARP_KEEP_COMPLETE_TEXTURES=1` to try the upload-failure guard. When a replacement upload loses a piece, the guard keeps the previously displayed texture and retires the incomplete replacement after the GPU is finished with it. The switch is off by default. The `a_replacement_with_missing_texture_bytes_keeps_the_displayed_mip` fixture uses deliberately truncated texture data and checks that the coarse texture survives. Use `MIX_LOG=info,mix_gpu::metal::larp_textures=debug` to log when the guard acts during play.
+
+The follow-up adjusted the recorded movement timings for a fresh test profile. It reached the bank teller at the 1,160-second bound with 1080p spatial MetalFX and zero Metal command errors. Between +860 and +1,000 game seconds, median rendered FPS was 8.31, the median of five-second p95 present intervals was 226.4 ms, and the longest gap was 1,141.2 ms. Peak sampled Metal allocation in that interval was 8,784 MiB. Across the full replay, peak process RSS was 4,525 MiB and peak system swap was 4,183 MiB. Streamed staging again measured 0 MiB in all 140 samples with no queued or partial uploads.
+
+The prison cell and corridor captures still show gaps in the ponytail and uniform. The affected cell capture had 106 MiB evicted and no nearby pipeline skips. The bank counter and hood highlights still clipped. These captures establish the remaining visual failures with the upload-failure guard enabled.
+
+With `MIX_METAL_KEEP_NAMED_RESIDENT=1`, each residency scan now reads a descriptor chunk once and the span budget looks up protected buffers in that snapshot. The native Metal descriptor fixture verifies that an active slot protects its backing and that clearing the slot removes this protection. Set `MIX_METAL_TRACE_REAP_MS=3` to time the `named descriptor spans` and `named descriptor buffers` scans in a visible comparison.
+
+For the mip allocation comparison, use `MIX_LARP_MATCH_MIP_EXTENT=1` in the trial and keep the native launcher's in-place streaming and mip allocation settings in both arms. Compare matching cell and corridor captures, along with `textures_made`, `remakes`, `levels_in_place`, Metal allocation and the longest present intervals. Use the same settings for texture uploads and residency in both arms.
+
+With the native bridge configured, run `sh tools/macos/test-wine.sh -p mix_gpu --lib a_reduced_mip_allocation_keeps_its_texels_when_reused_or_grown -- --nocapture`. The fixture reads back all visible mips after filling an existing allocation and after making a larger one. It checks that the fresh levels carry their new texels and that the coarser levels keep theirs.
+
+#### Streamed mip extent comparison
+
+Both visible runs used `92b27727` on the base M4 with 16 GB, 1080p spatial MetalFX, `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, and the same script and isolated starting profile. Set `MIX_LARP_MATCH_MIP_EXTENT=0` for the control and `1` for the trial. Each arm ended at the 780-second bound. Pass `--set MIX_PREWARM=1` to the benchmark to prepare each arm with the full environment before timing it, then verify that the timed launch reused the receipt. With `MIX_PREBUILD_PACK_COMPUTE=1`, both preparation passes resolved 28,161 of 28,164 pack records with zero archive queue skips and zero rescue drops.
+
+The frame timings cover +475 to +605 game seconds from the cell to the corridor. Memory peaks and texture counts cover each full run. The p95 row is the median of the five-second windows' p95 present intervals.
+
+| Measurement | Control | Match mip extent |
+| --- | ---: | ---: |
+| Median rendered FPS | 14.18 | 13.68 |
+| Present interval p95 | 83.1 ms | 91.4 ms |
+| Longest present gap | 168.8 ms | 285.8 ms |
+| Median GPU busy time | 70.2 ms | 72.5 ms |
+| Median CPU encode time | 11.1 ms | 11.8 ms |
+| Peak Metal allocation | 8,328 MiB | 8,652 MiB |
+| Peak process RSS | 4,556 MiB | 5,215 MiB |
+| System swap, start to peak | 1,967 to 3,829 MiB | 2,280 to 4,022 MiB |
+| Peak CPU texture staging | 2,858 MiB | 2,063 MiB |
+| Texture replacements | 12,235 | 4,150 |
+| Metal command errors | 0 | 0 |
+
+Both runs showed the prison character's face, uniform and hair and reached the dayroom. The diner was overexposed in both captures. The dayroom views differed in character position and brightness, so the captures cannot establish a lighting improvement. The trial reduced staging and replacements in this pair. The longer present gaps and higher Metal and RSS peaks keep it opt-in. The comparison ended before the bank flashback.
+
+#### Lighting replay after the five shader updates
+
+Build `768ad3fd` reused 25,899 translations and translated the five updated shaders. It resolved all 28,161 queued pipelines in 81.9 seconds, with zero archive queue skips or rescue drops. The visible run reused that preparation receipt and rendered at 1080p with spatial MetalFX. The title reached the bank teller and finished at the 1,180-second bound with zero Metal command errors.
+
+| Route by game clock | Median FPS | Present interval p95 | Longest gap | Median GPU busy time |
+| --- | ---: | ---: | ---: | ---: |
+| Prison cell to corridor, +475 to +605 s | 7.39 | 219.2 ms | 869.4 ms | 137.1 ms |
+| Prison office to bank, +860 to +1,000 s | 11.04 | 135.6 ms | 536.4 ms | 90.8 ms |
+
+Whole-run peaks were 8,665 MiB of sampled Metal allocation, 4,657 MiB of process RSS and 4,414 MiB of system swap. Swap started at 2,186 MiB. Sampled peak CPU texture staging was 3,369 MiB. This build includes other runtime and bridge changes, and the replay enabled targeted readbacks. Compare these numbers with a repeat on the same build before assigning the FPS change to an individual fix.
+
+Use `MIX_METAL_PROBE_FRAME=request:2`, `MIX_METAL_TRACE_LIGHTING_SURFACES=1`, `MIX_METAL_TRACE_LIGHT_RESOLVE=1` and local probe directories to capture lighting inputs. Request one frame near +655 game seconds in the dayroom and another near +960 seconds at the bank. Keep readbacks outside Git.
+
+In the dayroom capture, a dark face had nonzero base color in the material input. Its corresponding lighting output had near-zero RGB before compositing or MetalFX. At the bank, bright areas were already high in the HDR lighting output. In the subsequent composite, 2.5% of sampled pixels had at least one RGB channel at its maximum. These captures locate both symptoms before upscaling. They leave the contributing light inputs and shaders to be isolated.
+
+A follow-up used the same runtime and bridge, the same controls and profile, and the original seven hashes in `MIX_HALVES_WHOLE_WAVE_LDS`. Both arms began with the same archive and shader seeds and reused validated receipts. The follow-up ended at the 720-second bound with zero Metal command errors. The original list reached 13.22 median FPS from +475 to +605 game seconds, with a 90.2 ms present interval p95, a 286.2 ms longest gap and 75.4 ms median GPU busy time. The capture at +475 shows darker shadowed bunk and uniform details than the updated list. Dayroom faces still go dark with both lists. The normal profile retains the updated shaders while the individual changes are measured.
+
 ### Extended prison replay
 
 Keep the internal log, the 11,100 MiB soft residency target and root trimming from the 250-second comparison. For the recorded run, enable `MIX_METAL_BUFFER_METADATA_ONCE=1` and leave section reuse off. Append `,247:W:6,262:W:6,279:W:6,298:W:6,321:W:6,347:W:6` to its `MIX_KEYS` sequence. End at +650 s or the first Metal out-of-memory error. Record the furthest scene reached.
@@ -246,6 +320,8 @@ This run reached prison gate A106 with zero Metal command errors, 11,941 MiB pea
 ### Reproduce the flashback failure
 
 Use the extended profile and route above. For turns and short movement holds during the replay, set `MIX_KEYS_FILE` to a dedicated Wine-visible local text file before launching. For example, set `keys_file="$HOME/Library/Logs/mixVI/replay.keys"` and export `MIX_KEYS_FILE="Z:$keys_file"`. From a second terminal, write space-separated keys to that file. `W A S D` move, `I J K L` turn the camera, and `Enter` is the stand-in pad's A button. Each write lasts up to two seconds. Write again to extend a hold, or clear the file to release the keys.
+
+For shared manual play, launch with `MIX_HOST_PADS=1`, `MIX_ONE_PAD=1`, and empty `MIX_KEYS` and `MIX_INPUT_SCRIPT` values. The keyboard, connected controllers, and input file feed the same in-game pad. The input file can start empty. Changing its path reuses the prepared shader and pipeline caches.
 
 Follow the guard from the cell through the dayroom. Give the guard room to pass at A106 and follow through the open gate. At A107, turn into the open side door on the left and let the prison office conversation run. Confirm the outdoor flashback on screen. Continue toward the teller only while the Metal log is free of out-of-memory errors.
 
@@ -325,6 +401,14 @@ An opt-in trial put one sparse Metal buffer behind each direct title reservation
 ### GPU time per pipeline
 
 Instruments does not attach its Metal layer to the x86-64 Wine process under Rosetta 2, so `tools/macos/profile/` records no title GPU work on this host. Set `MIX_METAL_PASS_TIMING=1` and `MIX_METAL_PROFILE_LABELS=1`. Every five seconds, the bridge prints `pass time/frame` and the top pipelines by GPU time. The `metal pipeline identity` lines map compute ids to shader hashes. In the opening replay, the totals were 48 ms per frame in the diner and 63–66 ms in the prison, matching `gpu_ms`. The costliest compute shader, `6d7fe7745ab9c6d8`, took up to 6.9 ms per frame. The 15 costliest pipelines covered only about 25 ms, so GPU time is spread over many passes. The opening averaged about 1,700 dispatches and 554 compute memory barriers per frame.
+
+### Ray intersection branches on native Metal
+
+Set `MIX_BVH_BRANCH_TYPES=1` to translate a ray intersection so each lane runs only the triangle or box calculation for its node type. Instance and procedural nodes take the existing miss result. The switch is off by default and uses separate shader cache keys.
+
+With the native bridge configured, run `sh tools/macos/test-wine.sh -p mix_gpu --lib bvh_node_type_branches_match_the_cpu_reference_on_metal -- --nocapture`. Both translations matched the CPU reference bit for bit on 512 synthetic rays, covering all eight node types, both pointer widths, root descriptors and pointers read from root constants.
+
+Prepare the caches separately for each arm. Compare the same visible route with `MIX_METAL_PASS_TIMING=1`, `MIX_METAL_PROFILE_LABELS=1` and `MIX_GPU_PASS_STATS=1` in both arms. Record the time attributed to `CS_RaytracingResolve`, overall frame pacing and matching lighting captures. The gameplay comparison is pending.
 
 ### Deferred compute barrier trial
 

@@ -262,6 +262,28 @@ For the mip allocation comparison, use `MIX_LARP_MATCH_MIP_EXTENT=1` in the tria
 
 With the native bridge configured, run `sh tools/macos/test-wine.sh -p mix_gpu --lib a_reduced_mip_allocation_keeps_its_texels_when_reused_or_grown -- --nocapture`. The fixture reads back all visible mips after filling an existing allocation and after making a larger one. It checks that the fresh levels carry their new texels and that the coarser levels keep theirs.
 
+#### Streamed mip extent comparison
+
+Both visible runs used `92b27727` on the base M4 with 16 GB, 1080p spatial MetalFX, `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, and the same script and isolated starting profile. Set `MIX_LARP_MATCH_MIP_EXTENT=0` for the control and `1` for the trial. Each arm ended at the 780-second bound. Pass `--set MIX_PREWARM=1` to the benchmark to prepare each arm with the full environment before timing it, then verify that the timed launch reused the receipt. With `MIX_PREBUILD_PACK_COMPUTE=1`, both preparation passes resolved 28,161 of 28,164 pack records with zero archive queue skips and zero rescue drops.
+
+The frame timings cover +475 to +605 game seconds from the cell to the corridor. Memory peaks and texture counts cover each full run. The p95 row is the median of the five-second windows' p95 present intervals.
+
+| Measurement | Control | Match mip extent |
+| --- | ---: | ---: |
+| Median rendered FPS | 14.18 | 13.68 |
+| Present interval p95 | 83.1 ms | 91.4 ms |
+| Longest present gap | 168.8 ms | 285.8 ms |
+| Median GPU busy time | 70.2 ms | 72.5 ms |
+| Median CPU encode time | 11.1 ms | 11.8 ms |
+| Peak Metal allocation | 8,328 MiB | 8,652 MiB |
+| Peak process RSS | 4,556 MiB | 5,215 MiB |
+| System swap, start to peak | 1,967 to 3,829 MiB | 2,280 to 4,022 MiB |
+| Peak CPU texture staging | 2,858 MiB | 2,063 MiB |
+| Texture replacements | 12,235 | 4,150 |
+| Metal command errors | 0 | 0 |
+
+Both runs showed the prison character's face, uniform and hair and reached the dayroom. The diner was overexposed in both captures. The dayroom views differed in character position and brightness, so the captures cannot establish a lighting improvement. The trial reduced staging and replacements in this pair. The longer present gaps and higher Metal and RSS peaks keep it opt-in. The comparison ended before the bank flashback.
+
 ### Extended prison replay
 
 Keep the internal log, the 11,100 MiB soft residency target and root trimming from the 250-second comparison. For the recorded run, enable `MIX_METAL_BUFFER_METADATA_ONCE=1` and leave section reuse off. Append `,247:W:6,262:W:6,279:W:6,298:W:6,321:W:6,347:W:6` to its `MIX_KEYS` sequence. End at +650 s or the first Metal out-of-memory error. Record the furthest scene reached.

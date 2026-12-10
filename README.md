@@ -14,7 +14,7 @@ The Metal prebuild resolves 28,158 of 28,164 pipeline records by default and 28,
 
 The recorded bank replay reached the teller and returned to the prison office with zero Metal command errors. A matched follow-up at the teller ran at 10.4 median FPS with severe overexposure. The residency trial recorded fewer evictions and longer stalls, so it remains opt-in. [Bank residency comparison](docs/reproduce-mixvi.md#live-view-heap-residency-comparison)
 
-The texture streamer now releases CPU-side staging bytes when it skips a change permanently. Uploads deferred by the frame budget keep the bytes they need for the next drain. An opt-in mip allocation fix passed native Metal readback tests for both reusing and growing a texture. The gameplay comparison is pending. [Texture streaming verification](docs/reproduce-mixvi.md#check-texture-staging-memory)
+The texture streamer releases CPU-side staging bytes when it skips a change permanently. Uploads deferred by the frame budget keep their bytes for the next drain. The mip extent trial reduced replacement textures and peak CPU staging. Median FPS fell from 14.18 to 13.68 from the prison cell to the corridor, and the longest gap grew from 169 to 286 ms. The switch remains opt-in. [Texture streaming verification](docs/reproduce-mixvi.md#check-texture-staging-memory) · [Visible comparison](docs/reproduce-mixvi.md#streamed-mip-extent-comparison)
 
 An opt-in ray intersection change skips unused calculations and matched every result in the native Metal test. Gameplay verification is pending. [Ray intersection verification](docs/reproduce-mixvi.md#ray-intersection-branches-on-native-metal)
 

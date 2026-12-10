@@ -179,6 +179,10 @@ mod clear_merge;
 // the loads of a plane a pass never writes left out; plain std, so its tests
 // run everywhere.
 mod dead_store;
+// mac: `MIX_METAL_STATS=1`, the frame's render encoders and the ones that end
+// where the next binds exactly the attachments they stored; plain std, so its
+// tests run everywhere.
+mod tile_pass;
 mod hold;
 #[cfg(windows)]
 mod host;

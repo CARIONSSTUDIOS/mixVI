@@ -1243,6 +1243,11 @@ impl Recording {
         segment.twin_uses = self.twin_uses.drain().map(|(_, u)| u).collect();
         segment.uploads = uploads;
         segment.stream.sealed();
+        // mac (`MIX_METAL_STATS`): the segment is sealed and its attachment
+        // actions are final, so its render encoders can be counted — and the
+        // ones that end where the next binds exactly what they stored
+        // (`crate::tile_pass`).
+        crate::tile_pass::note(segment.stream.words());
         self.done.push(Arc::new(segment));
     }
 

@@ -2059,7 +2059,9 @@ impl MetalHeap {
         for &(index, resource) in &woken {
             let at = start + u64::from(index) * step;
             if crate::host::source_region(at as usize).1 {
-                slots.push((index, at));
+                if self.forget_failed_make(index) {
+                    slots.push((index, at));
+                }
             } else {
                 unmapped.push((index, resource));
             }
@@ -2095,6 +2097,22 @@ impl MetalHeap {
         }
         RETRIES_LANDED.fetch_add(landed, Ordering::Relaxed);
         RETRIES_UNREPAIRED.fetch_add(unrepaired, Ordering::Relaxed);
+    }
+
+    /// Allow one retry of the record already mirrored into this slot.
+    fn forget_failed_make(&self, index: u32) -> bool {
+        let idx = index as usize;
+        let _held = StripeHeld::enter();
+        let _stripe = self.slot_locks[(idx >> 8) & (SLOT_LOCKS - 1)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.stand_in_reason(index) != Some(StandIn::MakeFailed) {
+            return false;
+        }
+        // The ordinary sync skips a record whose key already matches. Only
+        // clear a failed make under the same lock that publishes a new view.
+        self.set_key(idx, FORGOTTEN_KEY);
+        true
     }
 
     /// Makes slot `index`'s entry from the title's record at `handle`.
@@ -5112,6 +5130,39 @@ mod tests {
         crate::metal::memory::unwrap(at as usize, 0);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_failed_make_retries_the_same_descriptor_when_its_texture_arrives() {
+        let Some(heap) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED a_failed_make_retries_the_same_descriptor_when_its_texture_arrives: no Metal bridge");
+            return;
+        };
+        // SAFETY: a fresh page for the title heap record.
+        let address = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(address, 0);
+        let texture = crate::resource::test_texture_mips(64, 64, 71, 0, 4);
+        let (memory, _) = crate::resource::texture_memory(texture).unwrap();
+        super::super::record(address, super::super::View::Shader(texture as usize, None));
+        // SAFETY: record wrote the first three words of the page.
+        let [_, index, generation] = unsafe { (address as *const [u32; 3]).read() };
+        let key = u64::from(generation) << 32 | u64::from(index);
+        heap.set_key(0, key);
+        heap.note_stand(0, Some(StandIn::MakeFailed));
+
+        let slots = [(0, address)];
+        heap.sync_changed(&slots, true);
+        assert!(heap.tex_at(0).is_none(), "an ordinary sync skips the unchanged record");
+        assert!(heap.forget_failed_make(0));
+        heap.sync_changed(&slots, true);
+        assert_eq!(heap.tex_at(0).map(|texture| texture.memory), Some(memory as usize));
+        assert!(!heap.forget_failed_make(0), "a successful make keeps its key");
+        assert_eq!(heap.keys[0].load(Ordering::Acquire), key);
+
+        drop(heap);
+        crate::metal::texture::forget_at(memory as u64);
+        // SAFETY: the heap is dropped and the record is no longer used.
+        unsafe { VirtualFree(address as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

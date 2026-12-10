@@ -179,6 +179,10 @@ mod clear_merge;
 // the loads of a plane a pass never writes left out; plain std, so its tests
 // run everywhere.
 mod dead_store;
+// mac: `MIX_METAL_ENCODER_FENCES=deps`, an encoder starting without waiting
+// for the one before it where the two share no resource; plain std, so its
+// tests run everywhere.
+mod encfence;
 mod hold;
 #[cfg(windows)]
 mod host;

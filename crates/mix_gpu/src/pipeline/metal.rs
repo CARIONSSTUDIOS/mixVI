@@ -372,6 +372,29 @@ impl Drop for MetalPipeline {
 }
 
 impl MetalPipeline {
+    /// What a heap this pipeline's stages bind is to them
+    /// (`MIX_METAL_ENCODER_FENCES=deps`, `crate::encfence`): whether they take
+    /// views from it at indices they compute (`mix_shader`'s
+    /// `HostShader::heap`), and whether any of them writes through them
+    /// (`heap_writes`). `Unknown` when a stage has no program yet, so the
+    /// command keeps its conservative mark. Only called while the rule is on,
+    /// so a run that does not use it translates nothing it did not already.
+    pub(crate) fn heap_reach(&self) -> crate::encfence::Heap {
+        let mut reached = false;
+        for (shader, _) in &self.stages {
+            let Some(translated) = shader.translated() else {
+                return crate::encfence::Heap::Unknown;
+            };
+            if translated.host.heap {
+                reached = true;
+                if translated.host.heap_writes {
+                    return crate::encfence::Heap::Shared;
+                }
+            }
+        }
+        if reached { crate::encfence::Heap::Reads } else { crate::encfence::Heap::Unused }
+    }
+
     /// Releases a pipeline that was built only to populate the binary archive.
     /// It has never been submitted, so no frame retirement is needed.
     pub(crate) fn release_unsubmitted(self) {

@@ -905,6 +905,9 @@ extern "system" fn present(
         // mac (`MIX_METAL_DEAD_STORES`): what the attachment-liveness rule
         // left out since the last line, on the same cadence.
         crate::dead_store::report(frame);
+        // mac (`MIX_METAL_ENCODER_FENCES=deps`): the encoder waits kept and
+        // left out since the last line, and why, on the same cadence.
+        crate::encfence::report(frame);
         #[cfg(windows)]
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();

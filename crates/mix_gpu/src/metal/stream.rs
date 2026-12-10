@@ -157,7 +157,10 @@ pub(crate) enum Fix {
 /// One argument-buffer fixup collected while building a stage's arguments.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ArgFix {
-    Gpu { byte: usize, va: u64, len: u64 },
+    /// A root view's raw GPU address: `uav` says whether the view it names is
+    /// writable (`ParamKind::Uav`), which is the only direction the port
+    /// records for one.
+    Gpu { byte: usize, va: u64, len: u64, uav: bool },
     PairIndex { byte: usize, va: u64, first: u32, uav: bool },
     WrapOffset { byte: usize, va: u64 },
 }
@@ -298,6 +301,10 @@ impl Stream {
                 threads[2],
             ],
         );
+        // A bound heap is reached through its contents, not through the
+        // handle, so what this dispatch touches is not in the stream until the
+        // caller says what the program does with it (`Stream::heap_reach`).
+        self.heap_bound(heaps);
     }
 
     pub(crate) fn barrier(&mut self) {
@@ -568,6 +575,10 @@ impl Stream {
         let at = self.keep(arguments);
         self.patches.push((self.words.len() + 2, at));
         self.push(Kind::Args, &[stage as u64, 0, arguments.len() as u64, heaps.0, heaps.1]);
+        // As a dispatch: the stage's views come out of the heaps, so what it
+        // touches is unnamed until the caller says what the program does
+        // (`Stream::heap_reach`).
+        self.heap_bound(heaps);
     }
 
     /// Non-indexed draw: `MTLPrimitiveType`, first vertex, vertices,
@@ -813,9 +824,63 @@ impl Stream {
     }
 
     /// The last command's operand `operand` holds title address `va`'s GPU
-    /// address.
-    pub(crate) fn fix_gpu(&mut self, operand: usize, va: u64, len: u64) {
+    /// address, read (`read_only`) or of a direction the caller does not say.
+    pub(crate) fn fix_gpu(&mut self, operand: usize, va: u64, len: u64, read_only: bool) {
         self.fixups.push(Fixup { va, len, fix: Fix::Gpu { word: self.last_op + operand } });
+        // An address is not a handle the stream names, so a later encoder
+        // cannot be told *what* this command reaches; the argument says which
+        // way (`crate::encfence`).
+        if read_only {
+            self.unnamed_reach(true, false);
+        } else {
+            self.unnamed_both();
+        }
+    }
+
+    /// The last command may read *and/or* write resources its operands do not
+    /// name, so no encoder after it may be told what it reaches
+    /// (`crate::encfence`).
+    fn unnamed_reach(&mut self, read: bool, write: bool) {
+        if let Some(header) = self.words.get_mut(self.last_op - 1) {
+            if read {
+                *header |= crate::encfence::UNNAMED_READ;
+            }
+            if write {
+                *header |= crate::encfence::UNNAMED_WRITE;
+            }
+        }
+    }
+
+    /// As [`Stream::unnamed_reach`], both ways.
+    fn unnamed_both(&mut self) {
+        self.unnamed_reach(true, true);
+    }
+
+    /// The last command binds `heaps` (a resource heap and a sampler heap):
+    /// what it reaches is reached through their contents, so until a caller
+    /// says otherwise ([`Stream::heap_reach`]) it is marked as touching
+    /// anything, both ways.
+    fn heap_bound(&mut self, heaps: (Handle, Handle)) {
+        if heaps.0 != 0 || heaps.1 != 0 {
+            self.unnamed_both();
+        }
+    }
+
+    /// What the last command reaches through the heap it binds, which its
+    /// operands do not name (`crate::encfence`, from `mix_shader`'s
+    /// `HostShader::heap`/`heap_writes`). A command that binds a heap is marked
+    /// both ways as it is recorded, so a caller that says nothing — a stage the
+    /// port has no program for, a path added later — keeps the encoder after it
+    /// waiting; this narrows the mark, it never widens it.
+    pub(crate) fn heap_reach(&mut self, reach: crate::encfence::Heap) {
+        use crate::encfence::{Heap, UNNAMED_READ, UNNAMED_WRITE};
+        if let Some(header) = self.words.get_mut(self.last_op - 1) {
+            match reach {
+                Heap::Unused => *header &= !(UNNAMED_READ | UNNAMED_WRITE),
+                Heap::Reads => *header = (*header | UNNAMED_READ) & !UNNAMED_WRITE,
+                Heap::Shared | Heap::Unknown => *header |= UNNAMED_READ | UNNAMED_WRITE,
+            }
+        }
     }
 
     /// The last command's argument bytes hold these title-address fixups.
@@ -829,13 +894,39 @@ impl Stream {
             self.fixups.reserve(fixes.len());
         }
         let unit = self.last_kept;
+        // Whether these bytes are read or written is a property of the fixup:
+        // a root view's pair index carries the view's own direction, and a raw
+        // address carries none (`crate::encfence`).
+        let (mut read, mut write) = (false, false);
         for &f in fixes {
             let (va, len, fix) = match f {
-                ArgFix::Gpu { byte, va, len } => (va, len, Fix::Bytes { unit, byte }),
-                ArgFix::PairIndex { byte, va, first, uav } => (va, 1, Fix::PairIndex { unit, byte, first, uav }),
-                ArgFix::WrapOffset { byte, va } => (va, 1, Fix::WrapOffset { unit, byte }),
+                ArgFix::Gpu { byte, va, len, uav } => {
+                    if uav {
+                        write = true;
+                    } else {
+                        read = true;
+                    }
+                    (va, len, Fix::Bytes { unit, byte })
+                }
+                ArgFix::PairIndex { byte, va, first, uav } => {
+                    if uav {
+                        write = true;
+                    } else {
+                        read = true;
+                    }
+                    (va, 1, Fix::PairIndex { unit, byte, first, uav })
+                }
+                ArgFix::WrapOffset { byte, va } => {
+                    read = true;
+                    (va, 1, Fix::WrapOffset { unit, byte })
+                }
             };
             self.fixups.push(Fixup { va, len, fix });
+        }
+        // A title address in the arguments is not a handle the stream names:
+        // whatever it is, a later encoder may not be told what this reaches.
+        if read || write {
+            self.unnamed_reach(read, write);
         }
     }
 
@@ -925,12 +1016,12 @@ impl Stream {
 
     /// The words, with the argument addresses written in: valid while
     /// `self` lives unchanged (its buffers do not move when it does).
-    pub(crate) fn sealed(&mut self) -> &[u64] {
+    pub(crate) fn sealed(&mut self) -> &mut [u64] {
         let base = self.bytes.as_ptr() as u64;
         for &(word, at) in &self.patches {
             self.words[word] = base + at as u64 * 16;
         }
-        &self.words
+        &mut self.words
     }
 }
 
@@ -1126,7 +1217,7 @@ mod tests {
         let mut args = [0u8; 24];
         args[8..16].copy_from_slice(&0xaaaa_0000u64.to_le_bytes());
         s.dispatch(9, [64, 1, 1], (3, 4), &args, [1, 1, 1]);
-        s.fix_bytes(&[ArgFix::Gpu { byte: 8, va: 0x3000, len: 4 }]);
+        s.fix_bytes(&[ArgFix::Gpu { byte: 8, va: 0x3000, len: 4, uav: false }]);
         // Where they were recorded: nothing to patch.
         let same = |va: u64, _len: u64, _root: bool| match va {
             0x1000 => (7, 0x10, 0x10, 0, None),

@@ -499,6 +499,9 @@ impl Metal {
     /// word where decoding stopped.
     pub(crate) fn submit(&self, stream: &mut Stream) -> Result<u64, u64> {
         let words = stream.sealed();
+        // Which encoders this buffer may start without waiting for the one
+        // before them (`MIX_METAL_ENCODER_FENCES=deps`, `crate::encfence`).
+        crate::encfence::annotate(words);
         let mut a = SubmitArgs { stream: words.as_ptr() as u64, words: words.len() as u64, ..Default::default() };
         // SAFETY: the entry's struct; the stream and its argument bytes
         // outlive the call (the library copies arguments as it encodes).

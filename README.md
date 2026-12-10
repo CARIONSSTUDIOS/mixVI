@@ -10,7 +10,7 @@ The checkout contains the runtime source, build scripts and launcher. A fresh se
 
 The 10 December clean rebuild passed the native Metal tests and rendered the opening arrest scene through MetalFX at 1080p. The opening sample ran at 13.5 median FPS, below the 20–30 FPS target. The prelaunch pass using the shader archive and the title executable resolved 27,177 of 28,164 pipeline records. [Rebuild results](docs/reproduce-mixvi.md#clean-rebuild-of-10-december-2026)
 
-The follow-up prebuild resolved 28,146 of 28,164 records after matching the missing shadow rasterizer states and additional depth-stencil states. The prison replay with the original composite and the prepared cache restored the character's hair and shoulders at the checkpoint. [Preparation results](docs/reproduce-mixvi.md#shadow-rasterizer-coverage) · [Prison replay](docs/reproduce-mixvi.md#prison-character-check-after-shader-preparation)
+The follow-up prebuild resolved 28,151 of 28,164 records after matching the missing shadow rasterizer states and additional depth-stencil states. The prison replay with the original composite and the prepared cache restored the character's hair and shoulders at the checkpoint. [Preparation results](docs/reproduce-mixvi.md#shadow-rasterizer-coverage) · [Prison replay](docs/reproduce-mixvi.md#prison-character-check-after-shader-preparation)
 
 The recorded bank replay reached the teller and returned to the prison office with zero Metal command errors. The bank segment ran at 10.27 median FPS and still showed severe overexposure. [Recorded bank route](docs/reproduce-mixvi.md#recorded-16-gb-m4-route)
 

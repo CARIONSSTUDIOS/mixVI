@@ -126,6 +126,11 @@ impl Named {
             }
             if want.depth.contains(&g.depth_stencil_hash) {
                 depth_from_registers(&regs, |b| self.try_depth(want, &b));
+                if want.depth.contains(&g.depth_stencil_hash) {
+                    depth_from_registers(&regs, |base| {
+                        ignored_stencil_variants(base, |state| self.try_depth(want, &state));
+                    });
+                }
             }
             if want.blend.contains(&g.blend_hash) {
                 blend_from_registers(&regs, &formats, |b| self.try_blend(want, &b));
@@ -340,6 +345,29 @@ fn depth_from_registers(regs: &[u32; 14], mut f: impl FnMut([u8; DEPTH])) {
                         b[5] = (mask >> 16) as u8;
                         emit(b);
                     }
+                }
+            }
+        }
+    }
+}
+
+/// The hardware can clear a write mask and ignore both faces when stencil is
+/// disabled. The stored compact description still hashes those fields.
+fn ignored_stencil_variants(mut state: [u8; DEPTH], mut f: impl FnMut([u8; DEPTH])) {
+    let reg_mask = state[5];
+    if reg_mask == 0 {
+        state[5] = u8::MAX;
+        f(state);
+    }
+    if state[3] == 0 {
+        for mask in [reg_mask, state[4], state[5]] {
+            state[5] = mask;
+            for pass in [1, 3] {
+                for compare in 1..=8 {
+                    let face = [1, 1, pass, compare];
+                    state[6..10].copy_from_slice(&face);
+                    state[10..14].copy_from_slice(&face);
+                    f(state);
                 }
             }
         }

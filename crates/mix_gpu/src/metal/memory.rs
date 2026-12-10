@@ -106,6 +106,12 @@ static RENAMED: AtomicU64 = AtomicU64::new(0);
 static EVICT_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// The candidates the last sweep found, for the frame line.
 static LAST_CANDIDATES: AtomicU64 = AtomicU64::new(0);
+/// Idle-wrap candidates kept by the batched descriptor lookup, for the frame line.
+static NAMED_SNAPSHOT_KEPT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn named_snapshot_kept() -> u64 {
+    NAMED_SNAPSHOT_KEPT.load(Ordering::Relaxed)
+}
 
 /// Wraps one sweep may unname and take out of the GPU's reach, and the bytes
 /// they may hold: every change to the set is a kernel operation on it and a
@@ -2504,6 +2510,9 @@ fn evict_idle_with_pool_guard(
         return (0, 0);
     }
     let keep_named = super::budget::keep_named_resident();
+    static USE_NAMED_SNAPSHOT: OnceLock<bool> = OnceLock::new();
+    let use_named_snapshot =
+        *USE_NAMED_SNAPSHOT.get_or_init(|| crate::switch::on("MIX_METAL_EVICT_NAMED_SNAPSHOT"));
     let mut gone: Vec<(super::Handle, usize, usize)> = Vec::new();
     let mut ids: Vec<u32> = Vec::new();
     let mut bytes = 0u64;
@@ -2531,6 +2540,18 @@ fn evict_idle_with_pool_guard(
                 Some(start)
             })
             .collect();
+        // Many candidates in a large sweep are still named by a view. Read
+        // each of their descriptor chunks once to find those wraps. A snapshot
+        // may conservatively keep an unbound wrap for one more sweep. Absence
+        // from the snapshot never authorizes eviction; the live checks below
+        // still guard that decision.
+        let named = (keep_named && use_named_snapshot && starts.len() >= EVICTS_PER_SWEEP).then(|| {
+            trace_reap(frame, "idle wrap named descriptor snapshot", || {
+                let wanted = starts.iter().filter_map(|start| map.get(start).map(|w| w.wrap_id)).collect();
+                crate::descriptor::metal::wraps_in_use_among(&wanted)
+            })
+        });
+        let mut snapshot_kept = 0;
         for start in starts {
             if gone.len() >= EVICTS_PER_SWEEP || bytes >= EVICT_BYTES_PER_SWEEP {
                 break;
@@ -2540,6 +2561,11 @@ fn evict_idle_with_pool_guard(
             else {
                 continue;
             };
+            if named.as_ref().is_some_and(|slots| slots.contains(&wrap_id)) {
+                snapshot_kept += 1;
+                protected += 1;
+                continue;
+            }
             if crate::descriptor::metal::wrap_uav_viewed(wrap_id) {
                 continue;
             }
@@ -2566,6 +2592,10 @@ fn evict_idle_with_pool_guard(
             }
             bytes += len as u64;
             gone.push((handle, start, len));
+        }
+        if snapshot_kept != 0 {
+            NAMED_SNAPSHOT_KEPT.fetch_add(snapshot_kept, Ordering::Relaxed);
+            super::budget::note_slot_kept(snapshot_kept);
         }
     }
     if gone.is_empty() {

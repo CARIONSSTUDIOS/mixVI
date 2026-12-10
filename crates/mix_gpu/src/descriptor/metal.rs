@@ -2701,6 +2701,15 @@ pub(crate) fn wrap_in_use(wrap_id: u64) -> bool {
 /// wrap taken out from under a live slot leaves those draws reading memory the
 /// GPU cannot reach.
 pub(crate) fn wraps_in_use() -> std::collections::HashSet<u64> {
+    live_slot_wraps(|_| true)
+}
+
+/// Names from the descriptor chunks reached by the wraps in this sweep.
+pub(crate) fn wraps_in_use_among(wanted: &std::collections::HashSet<u64>) -> std::collections::HashSet<u64> {
+    live_slot_wraps(|id| wanted.contains(&id))
+}
+
+fn live_slot_wraps(include: impl Fn(u64) -> bool) -> std::collections::HashSet<u64> {
     let mut out = std::collections::HashSet::new();
     let heaps: HashMap<usize, Arc<MetalHeap>> = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2713,7 +2722,11 @@ pub(crate) fn wraps_in_use() -> std::collections::HashSet<u64> {
     for shard in &USES {
         let uses = shard.lock().unwrap_or_else(|e| e.into_inner());
         let Some(map) = uses.as_ref() else { continue };
-        chunks.extend(map.values().flat_map(|uses| uses.iter().copied()));
+        for (&id, uses) in map {
+            if include(id) {
+                chunks.extend(uses.iter().copied());
+            }
+        }
     }
     for (heap, chunk) in chunks {
         let Some(h) = heaps.get(&heap) else { continue };
@@ -2722,7 +2735,7 @@ pub(crate) fn wraps_in_use() -> std::collections::HashSet<u64> {
         let Some(slots) = h.slot_wraps.get(first..last) else { continue };
         // The reverse index also contains old bindings. The live slot words
         // decide which addresses the GPU can still read.
-        out.extend(slots.iter().map(|word| word.load(Ordering::Relaxed) & WRAP_MASK).filter(|&id| id != 0));
+        out.extend(slots.iter().map(|word| word.load(Ordering::Relaxed) & WRAP_MASK).filter(|&id| id != 0 && include(id)));
     }
     out
 }
@@ -5515,6 +5528,56 @@ mod tests {
     }
 
     #[test]
+    fn large_idle_sweep_keeps_a_live_descriptor_backing() {
+        let name = "large_idle_sweep_keeps_a_live_descriptor_backing";
+        if !crate::switch::on("MIX_METAL_EVICT_NAMED_SNAPSHOT") || !crate::metal_residency::keep_named_resident() {
+            println!("SKIPPED {name}: needs the named snapshot and named residency protection");
+            return;
+        }
+        let (Some(m), Some(heap)) = (crate::metal::metal(), MetalHeap::new(false, 8)) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let _held = crate::metal::memory::counting_tests();
+        const PAGE: usize = 1 << 16;
+        const WRAPS: usize = 300;
+        // SAFETY: a fresh allocation large enough to exceed the idle sweep's batch threshold.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), WRAPS * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let handles: std::collections::HashSet<_> = (0..WRAPS)
+            .map(|index| {
+                let start = base + index * PAGE;
+                crate::metal::memory::wrap(start, PAGE);
+                crate::metal::memory::translate(start as u64, PAGE as u64).expect("test wrap").handle
+            })
+            .collect();
+        let mut meta = SlotMeta::default();
+        let entry = buffer(base as u64, PAGE as u64, &mut meta);
+        assert_ne!(entry.gpu, 0);
+        assert_ne!(meta.wrap_id, 0);
+        assert!(!crate::metal::pages::any_covered(base as u64, PAGE as u64), "only the descriptor protects the wrap");
+        // SAFETY: slot 1 is inside this fixture's heap and the fixture owns the slot.
+        unsafe { heap.entries.add(1).write(entry) };
+        heap.slot_wraps[1].store(meta.wrap_id, Ordering::Relaxed);
+        heap.note_use_chunk(meta.wrap_id, 0);
+        let pinned = crate::metal_residency::candidates(&|_| false).into_iter()
+            .map(|c| c.handle).filter(|h| !handles.contains(h)).collect();
+        let frame = crate::frame::current().saturating_add(1_000);
+        let before = crate::metal::memory::named_snapshot_kept();
+        crate::metal::memory::evict_idle(frame, m, 100, &pinned);
+        assert!(crate::metal::memory::named_snapshot_kept() > before, "the batched path ran");
+        assert!(crate::metal::pages::named_at(base as u64), "the live descriptor's pages remain named");
+        assert!(!crate::metal::pages::named_at((base + PAGE) as u64), "an unbound wrap is still reclaimed");
+        heap.slot_wraps[1].store(0, Ordering::Relaxed);
+        crate::metal::memory::evict_idle(frame, m, 100, &pinned);
+        assert!(!crate::metal::pages::named_at(base as u64), "clearing the slot lets the next sweep reclaim the wrap");
+        crate::metal::memory::unwrap(base, WRAPS * PAGE);
+        drop(heap);
+        // SAFETY: the heap no longer references the range, and it has been unwrapped.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
     fn slots_made_from_a_wrap_are_null_once_it_goes() {
         let Some(h) = MetalHeap::new(false, 8) else {
             println!("SKIPPED slots_made_from_a_wrap_are_null_once_it_goes: no Metal bridge");
@@ -5534,8 +5597,13 @@ mod tests {
         h.slot_wraps[3].store(meta.wrap_id, Ordering::Relaxed);
         h.note_use_chunk(meta.wrap_id, 3 >> WRAP_CHUNK_SHIFT);
         assert!(wraps_in_use().contains(&meta.wrap_id), "the residency snapshot keeps a live descriptor backing");
+        let wanted = std::collections::HashSet::from([meta.wrap_id]);
+        assert_eq!(wraps_in_use_among(&wanted), wanted);
+        let unrelated = std::collections::HashSet::from([meta.wrap_id + 1]);
+        assert!(!wraps_in_use_among(&unrelated).contains(&meta.wrap_id), "a snapshot is limited to its candidates");
         h.slot_wraps[3].store(0, Ordering::Relaxed);
         assert!(!wraps_in_use().contains(&meta.wrap_id), "an old reverse-index entry alone keeps no backing resident");
+        assert!(wraps_in_use_among(&wanted).is_empty(), "a candidate's stale chunk never keeps the backing by itself");
         h.slot_wraps[3].store(meta.wrap_id, Ordering::Relaxed);
         let before = forgotten();
         crate::metal::memory::unwrap(at as usize, 0);

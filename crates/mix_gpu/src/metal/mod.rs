@@ -1167,6 +1167,7 @@ impl Metal {
                 // (`MIX_METAL_KEEP_NAMED_RESIDENT`): the proof line that the
                 // rule is what kept the geometry this run.
                 named_kept,
+                named_snapshot_kept = memory::named_snapshot_kept(),
                 // mac: the geometry probe's two totals, since the run began
                 // (`MIX_METAL_GEOMETRY_PROBE=1`, off): the ranges a draw bound
                 // whose pages no page table names, and those no wrap holds.

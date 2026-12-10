@@ -57,6 +57,8 @@ The first launch of each mixVI build and profile opens a preparation window and 
 
 Offline preparation writes into archive shards 32–99 by default. Gameplay reads both sets of shards and writes its new pipelines into 0–31 by default. A full rebuild waits for archive writes when its queue fills. Ordinary preparation uses the non-blocking queue. Set `MIX_METAL_PREBUILD_ARCHIVE=1` to wait for archive writes while reusing existing translations. The `prebuild archive queue` line reports hits, misses, waits, and additions skipped when the queue was saturated.
 
+A warm M4 test with the gameplay write range found 100 readable shards. It resolved all 27,177 queued records in 30.8 seconds, with 15,749 archive hits and 11,428 misses. The write queue skipped 11,045 additions when saturated. The resolved count includes pipelines compiled during preparation. Use the archive counters to measure reuse across launches.
+
 In the launcher's Caches page, **Prepare shaders** runs the same validation as **Play** and leaves the title closed. On the command line, pass `--prepare` before the title executable to do the same thing. A failed preparation leaves the title closed and reports the count of pipelines that resolved.
 
 For a cold test, set `MIX_PREWARM_REBUILD=1` so the launcher attempts every distinct shader in the pack and resolves the queued pipelines into a fresh native Metal archive. Set `MIX_PREWARM_BUILD_ROOT` to an absolute path outside the repository to place new cache builds on a volume with room for the generated files.
@@ -243,6 +245,14 @@ From +600 to +755 seconds after input initialization, the bank segment averaged 
 Keep the input recording local and replay it with `MIX_INPUT_SCRIPT="Z:$route"` from another copy of the same starting profile. The benchmark header records the route's content hash. Compare the teller and exposure at matching captured positions before promoting any performance switch.
 
 The visible `56cae13d` replay reproduced the bank overexposure and stayed at the teller through the 850-second capture. In the +600 to +755 second input window it measured 11.72 FPS median, 148.1 ms p95 frame time, and a 603.9 ms longest present gap. Peak Metal allocation was 8,222 MiB and peak system swap was 4,055 MiB. The benchmark recorded zero Metal command errors. Compare the lighting at the bank entrance and teller separately from completion of the interaction.
+
+A later visible replay disabled title sharpening in a copied profile. In the bank entrance capture, the left wall sample rose from 11 to 149 on the 8-bit luma scale, and the central ceiling tube's sampled edge widened from 2.5 to 3.2 pixels. Lighting and animation differed between the replays. A flat ceiling patch measured 1.57 and 1.59 of 255 high-frequency luma RMS. The bank probe measured that patch at 0.00020 RMS after temporal AA and 0.00284 after the color composite, in their respective stored luma scales.
+
+#### Prison character check after shader preparation
+
+Use `tools/macos/play-main-mac.sh` with the standard prepared cache, the recorded route and a copy of the starting profile. Keep the title's sharpening enabled and the native MetalFX output at 1080p. Compare the character's hair, neck and shoulder in the prison cell around +210 seconds after input initialization. For pipeline readiness, compare the log's `title pipelines to start early` and `still compiling after wait budget` lines over the same section of both runs.
+
+A trial that omitted the composite's final color dither started with zero keys from earlier play and showed distorted hair and shoulder geometry at 2.3 FPS in the +210-second capture. The repeat restored the original composite and started with 2,332 keys from the trial. The hair and shoulder rendered at the same checkpoint, and the capture showed 12.1 FPS. They remained visible at the cell doorway in the +275-second capture at 14.2 FPS. The shader and cache history both changed, so the comparison leaves the cause of the bad draw open. The normal launch uses the original composite and the standard prepared cache.
 
 ### Compact read-only buffer views
 

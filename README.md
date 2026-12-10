@@ -1,10 +1,10 @@
 # mixVI
 
-mixVI runs the Xbox Series build of Grand Theft Auto VI on Apple Silicon Macs. Its Mix runtime is based on [VIctory](https://github.com/Marvisak/VIctory). The game's x86-64 executable runs under CrossOver Wine and Rosetta 2, and its graphics go straight to Metal through mixVI's bridge, with MetalFX upscaling.
+mixVI runs the Xbox Series build of the title on Apple Silicon Macs. Its Mix runtime is based on [VIctory](https://github.com/Marvisak/VIctory). The game's x86-64 executable runs under CrossOver Wine and Rosetta 2, and its graphics go straight to Metal through mixVI's bridge, with MetalFX upscaling.
 
 This build replaces large parts of mixVI's own streaming, memory and shader code with code ported from **larp**, a Windows fork of VIctory, in the GIMZZY build of 5 December 2026. larp fixes texture streaming, lighting and shadows on PC. mixVI brings those fixes to the Mac's unified memory.
 
-**This repository contains no game files, code or assets.** Bring your own copy of the game.
+The checkout contains the runtime source, build scripts and launcher. A fresh setup installs the build dependencies and builds Wine from source. You supply the title files and Apple's Game Porting Toolkit locally.
 
 ## Status (6 December 2026)
 
@@ -47,10 +47,9 @@ mixVI's own fixes to the texture system keep a handle's texture in place until a
 
 - An Apple Silicon Mac with 16 GB of memory or more, on macOS 15 or newer.
 - [Homebrew](https://brew.sh), the Xcode command-line tools and Rosetta 2.
-- Apple's [Game Porting Toolkit](https://developer.apple.com/download/all/?q=game%20porting%20toolkit) DMG, left in Downloads. It supplies Apple's Metal shader converter.
+- Apple's [Game Porting Toolkit](https://developer.apple.com/download/all/?q=game%20porting%20toolkit). Leave the DMG in Downloads or set `GPTK_REDIST_LIB` to the `redist/lib` directory from a local copy of the toolkit. Setup uses its Metal shader converter and build helper.
 - About 15 GB for the build, plus room for the shader caches. The game itself is separate.
 - Your own copy of the Xbox Series build, version 1.0.2.1, with its archive layout kept as it is.
-- The larp source folder (the GIMZZY build), for the tables below.
 
 ## Set up
 
@@ -58,10 +57,9 @@ mixVI's own fixes to the texture system keep a handle's texture in place until a
 
    ```sh
    ./setup.sh
-   sh tools/macos/metal-bridge.sh target/metal tools/macos/gnullvm-cc.sh
    ```
 
-2. Write larp's tables. They hold the game's own code, so they are kept outside the repository, in `~/Library/Caches/mixVI/larp/`:
+2. To match a measurement that used larp's local tables, generate them from a compatible source tree you have locally. The launcher can also run with its built-in paths when these tables are absent. Keep generated tables at `~/Library/Caches/mixVI/larp/`.
 
    ```sh
    larp_src="/path/to/gimzzy-larp-src"
@@ -103,9 +101,4 @@ If the frame rate drops when the game window is hidden or covered, check that th
 
 ## Credits and licence
 
-- [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its contributors, the base of everything here.
-- larp, a fork of VIctory, in the GIMZZY build of 5 December 2026, licensed GPL-3.0-or-later. Its streamed textures, stream pager, code patches, lane pairs, rain fix and DirectStorage store are ported here.
-- [Halfwave](https://github.com/halfwave50/VIctory-macOS-halfwave50), [0xjohnnydev's fork](https://github.com/0xjohnnydev/VIctory-macOS-halfwave50) and ViMac, whose macOS work and native Metal backend mixVI starts from.
-- [VIctory for macOS](https://github.com/pragyaangaur/VIctory-macOS) by pragyaangaur, and the forks by hyphennn, Belobug, DexNom, myokex, avatarmanz, 64bitMango, darkworldhm, trustno1-coder and paveledits (ScarlettMac).
-
-The licence is GPL-3.0 ([LICENSE](LICENSE)).
+See the [project credits](CREDITS.md) and the [GPL-3.0 licence](LICENSE).

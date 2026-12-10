@@ -1,24 +1,24 @@
 # Reproduce mixVI on Apple Silicon
 
-Use the private mixVI repository's `main` branch and the launcher in that checkout. This is the profile used for the M4 Series S tests. It runs the x86-64 game and CrossOver Wine under Rosetta 2 and submits graphics through mixVI's Metal bridge. The title uses a 1280×720 output and UI setting, a 1066×600 internal scene, and 1920×1080 spatial MetalFX. The profile keeps the original ray settings.
+Use mixVI's `main` branch and record `git rev-parse HEAD` with each measurement. This profile runs the x86-64 title and CrossOver Wine under Rosetta 2 and submits graphics through mixVI's Metal bridge. The title uses a 1280×720 output and UI setting, a 1066×600 internal scene, and 1920×1080 spatial MetalFX. The profile keeps the original ray settings.
 
 ## Set up once
 
 1. Use Apple Silicon with macOS 15 or newer, [Homebrew](https://brew.sh), Xcode command-line tools and Rosetta 2. Allow at least 15 GiB for the first build, plus space for local shader caches and swap. The game takes separate space outside the checkout.
-2. Download Apple's Game Porting Toolkit DMG from [Apple Developer](https://developer.apple.com/download/all/?q=game%20porting%20toolkit). Leave it in Downloads, or set `GPTK_DMG` to its absolute path. Record the version for your report. Setup installs the toolkit files that supply the Metal IR Converter and build helper.
-3. Copy the clone URL from the private repository's Code menu. In a native Terminal session, build Wine, the Windows runtime and both halves of the native Metal bridge.
+2. Download Apple's Game Porting Toolkit from [Apple Developer](https://developer.apple.com/download/all/?q=game%20porting%20toolkit). Leave the DMG in Downloads or set `GPTK_DMG` to its path. If you already extracted the toolkit, set `GPTK_REDIST_LIB` to its `redist/lib` directory. Record the toolkit version in your report.
+3. Copy the clone URL from the repository's Code menu. In a native Terminal session, build Wine, the Windows runtime and both halves of the native Metal bridge and thread QoS library.
 
    ```sh
-   repo_url="PASTE_PRIVATE_REPO_CLONE_URL_HERE"
+   repo_url="PASTE_REPO_CLONE_URL_HERE"
    git clone --branch main "$repo_url" mixVI
    cd mixVI
    ./setup.sh
-   sh tools/macos/metal-bridge.sh target/metal tools/macos/gnullvm-cc.sh
    file target/wine-cx/bin/wine target/metal/x86_64-unix/mix_metal.so \
-     target/metal/x86_64-windows/mix_metal.dll
+     target/metal/x86_64-windows/mix_metal.dll \
+     target/metal/x86_64-unix/mix_thread.so target/metal/x86_64-windows/mix_thread.dll
    ```
 
-   Expect an x86-64 Wine host, an x86-64 Mach-O Metal library and an x86-64 Windows DLL. Rebuild the bridge after pulling changes to its source. Use the Wine build and bridge from the same checkout for both preparation and play.
+   Expect x86-64 binaries for Wine and both libraries. Rerun setup after pulling changes to refresh the libraries for the current checkout. Use this build and bridge for both preparation and play.
 4. Use your own matching Series S title files. Keep the original archive layout. The commands below expect `game_scarlett_master.exe` and `shaders.rpf` in that directory. Substitute your actual absolute path.
 
 ## Run the standard profile
@@ -26,7 +26,7 @@ Use the private mixVI repository's `main` branch and the launcher in that checko
 Run these commands from the repo root in a fresh shell. Older exported `MIX_*` values take precedence over launcher defaults.
 
 ```sh
-game_dir="/Volumes/YourDrive/YourGameFolder"
+game_dir="/path/to/your/title"
 export MIX_GAME_DIR="Z:$game_dir"
 export MIX_MIXVI_PROFILE=1
 export MIX_DIAGNOSTICS=1
@@ -103,7 +103,7 @@ The window still exists, and it must stay *shown*: the title ends its own proces
 
 ```sh
 tools/macos/bench/run.sh --seconds 600 --window 60:590 --shots 30 \
-  -- ~/Development/gta6-game/game_scarlett_master.exe --console series-s
+  -- "$game_dir"/game_scarlett_master.exe --console series-s
 ```
 
 One bounded run, one row. The runner holds `~/Library/Caches/mix-macos/game.lock` with `/usr/bin/lockf`, so only one game runs on the Mac and a queued run waits instead of failing. It drops every inherited `MIX_*` except `MIX_GAME_DIR`, `MIX_CONFIG`, `MIX_METAL_BRIDGE_DIR`, `MIX_MSC_LIB`, `WINEPREFIX`, `WINE` (add more with `--keep`), sets the measured profile, and writes the commit, the dirty flag, every live switch, the chip, macOS, Wine, the Toolkit version and the cache sizes into the head of the run's log. Swap and memory pressure are sampled every 10 s. The row goes to `~/mixVI-reports/results.tsv` and the log, samples and screenshots to `~/mixVI-runs/<run>/`: nothing lands in the checkout.
@@ -114,7 +114,7 @@ For a comparison, let the batch define the floor:
 
 ```sh
 tools/macos/bench/batch.sh --runs 3 --seconds 600 --shots 30 --trial "MIX_METAL_WRAP_BUDGET_MB=12288" \
-  -- ~/Development/gta6-game/game_scarlett_master.exe --console series-s
+  -- "$game_dir"/game_scarlett_master.exe --console series-s
 ```
 
 It runs control, trial, control, trial ... and prints each arm's median together with the spread of the control runs, which changes nothing and therefore measures the noise of that batch on that Mac. A difference smaller than that spread is reported as `no proven difference`. Reprint a batch with `python3 tools/macos/bench/summary.py --batch <run id prefix>`, and check the parser and the row with `tools/macos/bench/tests/test-report.sh`.
@@ -126,7 +126,7 @@ Run the same scripted route twice with `MIX_INPUT_SCRIPT` and `--shots-at`, then
 ```sh
 MIX_INPUT_SCRIPT=<route script> \
   tools/macos/bench/run.sh --seconds 600 --shots-at 60,120,300,600 --label ab-a --out runs/ab-a \
-  -- ~/Development/gta6-game/game_scarlett_master.exe --console series-s
+  -- "$game_dir"/game_scarlett_master.exe --console series-s
 # ... the same for arm B with --label ab-b --out runs/ab-b ...
 python3 tools/macos/bench/abdiff.py runs/ab-a/shots runs/ab-b/shots --out runs/ab-a-vs-b
 ```
@@ -162,7 +162,7 @@ The cold reap is on by default (`MIX_METAL_REAP_COLD`), so a pair run is the sam
 # arm A, the control: the reaping this port had before, which freed nothing cold
 MIX_METAL_REAP_COLD=0 MIX_METAL_TRACE_PRESENT_MS=155 \
   tools/macos/bench/run.sh --seconds 540 --shots-at 60,180,360,540 --label reap0 --out runs/reap0 \
-  -- ~/Development/gta6-game/game_scarlett_master.exe --console series-s
+  -- "$game_dir"/game_scarlett_master.exe --console series-s
 # arm B, the trial: the same line without MIX_METAL_REAP_COLD
 ```
 

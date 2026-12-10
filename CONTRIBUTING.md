@@ -1,6 +1,6 @@
 # Contributing to Mix for macOS
 
-Thank you for wanting to help. The goal is simple to state: GTA VI on an Apple Silicon Mac, from a copy that the player owns. There is work here for people who know Rust, graphics, Wine, macOS or none of these yet.
+mixVI runs the Xbox Series title on Apple Silicon using a local copy supplied by the player. Contributions to performance, rendering, compatibility, documentation and reproducible testing are welcome.
 
 ## The one rule
 
@@ -10,7 +10,7 @@ D3DMetal and anything else from Apple's Game Porting Toolkit stays out of the re
 
 ## Getting started
 
-Follow the three steps in the [README](README.md) to set up your Mac. Then check that both test runs pass before you change anything.
+Follow [Setup](README.md#set-up) to build the project from source. Use the [reproduction guide](docs/reproduce-mixvi.md) to compare gameplay changes under the same profile.
 
 ```bash
 cargo test --workspace
@@ -18,6 +18,7 @@ cargo test --workspace
 
 ```bash
 WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" tools/macos/test-wine.sh --workspace --no-fail-fast
+cargo xtask policy
 ```
 
 Read [docs/macos.md](docs/macos.md) for how the port works and what was already found, and [docs/architecture.md](docs/architecture.md) for Mix itself.
@@ -26,9 +27,9 @@ Read [docs/macos.md](docs/macos.md) for how the port works and what was already 
 
 These are the open areas, roughly from most to least useful.
 
-- **World rendering.** The game reaches its world but draws little of it, on Windows too. Shader translation gaps and missing GPU features are listed in Mix's own status table. Work on the shared crates helps every platform.
+- **World rendering.** Track late textures, missing geometry, and lighting or shadow errors with matched captures of the same scene. A fix should preserve the other passes and survive a fresh shader and pipeline build.
 - **D3DMetal differences.** Metal and the console GPU disagree in small ways, as `sin(NaN)` showed. A test that passes on Windows and fails under D3DMetal usually points at one of these. Find it, fix it in the translator or the GPU layer, and add a test.
-- **Speed.** Rosetta, Wine and D3DMetal each cost time. Profiling the frame loop on a Mac and finding where it goes is very valuable.
+- **Speed.** Measure frame pacing and unified memory as well as FPS. The priority is the native Metal path on the base M4 with 16 GB, including the opening and the flashback transition.
 - **A native Mac host.** The long-term route replaces Wine with a native macOS host and a Metal backend. It is described at the end of `docs/macos.md`, and design discussion in an issue is welcome before any code.
 - **Setup and packaging.** Making `setup.sh` faster or more robust, or turning it into a Mac app, helps everyone who is not a developer.
 - **Testing on other Macs.** Results from M1, M2 and M3 machines, and from different macOS versions, help a lot. Open an issue with your Mac model, your macOS version and the output of both test runs. The [Mac test fleet](docs/fleet.md) does this for you: it takes a task from the issues, runs both suites and posts the counts.
@@ -43,7 +44,9 @@ These are the open areas, roughly from most to least useful.
 
 ## Reporting a problem
 
-Open an issue and include your Mac model, your macOS version, the version of the Game Porting Toolkit you used, and the full output of the command that failed, inside a code block. If `./setup.sh` failed, the log files it names are the most useful thing to attach.
+Include the commit, Mac model, unified memory, macOS version, toolkit version, and the relevant settings. Share the smallest log excerpt that shows the failure, with usernames, machine names, local paths, credentials, identifiers and title data redacted. Report the scene and elapsed time for visual or frame-pacing fixes. Keep screenshots and complete runtime logs local.
+
+For upstream ports, name the project, author, commit and licence in the pull request. Retain the source notices and update [Credits](CREDITS.md) when incorporating work from a new source.
 
 ## Licence
 

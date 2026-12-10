@@ -86,8 +86,14 @@ else
 fi
 
 # 6. D3DMetal from Apple's Game Porting Toolkit.
-if [[ -d $WINE_DIR/lib/external/D3DMetal.framework ]]; then
+toolkit_resources=external/D3DMetal.framework/Versions/A/Resources
+if [[ -f $WINE_DIR/lib/$toolkit_resources/libmetalirconverter.dylib ]]; then
   say "D3DMetal already added"
+elif [[ -n ${GPTK_REDIST_LIB:-} ]]; then
+  [[ -f $GPTK_REDIST_LIB/$toolkit_resources/libmetalirconverter.dylib ]] \
+    || die "GPTK_REDIST_LIB must point to the local toolkit's redist/lib directory"
+  say "adding D3DMetal from the local toolkit"
+  ditto "$GPTK_REDIST_LIB/" "$WINE_DIR/lib/"
 else
   # (N) keeps zsh quiet when nothing matches, (om) puts the newest first.
   downloads=("$HOME"/Downloads/Game_Porting_Toolkit*.dmg(Nom))
@@ -128,7 +134,21 @@ else
   trap - EXIT
 fi
 
-# 7. Mix itself.
+# 7. Build the Metal and thread QoS bridges before the Windows runtime.
+build_bridge() {
+  local script=$1 stem=$2
+  local so="target/metal/x86_64-unix/mix_$stem.so"
+  local dll="target/metal/x86_64-windows/mix_$stem.dll"
+  local cc="tools/macos/gnullvm-cc.sh"
+  if [[ ! -f $so || ! -f $dll || $script -nt $so || $script -nt $dll ||
+        $cc -nt $so || $cc -nt $dll ]]; then
+    say "building the $stem bridge"
+    sh "$script" target/metal "$cc"
+  fi
+}
+build_bridge tools/macos/metal-bridge.sh metal
+build_bridge tools/macos/thread-qos.sh thread
+
 say "building Mix"
 cargo build --quiet --release -p mix --target x86_64-pc-windows-gnullvm
 [[ -f mix.toml || -f victory.toml ]] || cp mix.example.toml mix.toml

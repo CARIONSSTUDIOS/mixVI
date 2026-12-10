@@ -56,7 +56,6 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         .map(std::time::Duration::from_secs);
     let retry_metal = native_metal
         && std::env::var("MIX_METAL_PREBUILD_RETRY").as_deref() == Ok("1");
-    pipeline::use_pipeline_cache(mix_core::Config::load()?.cache_subdir("pipelines")?);
     // The files that hold shaders (or the pack itself).
     let files: Vec<(PathBuf, Vec<u8>)> = paths
         .iter()

@@ -59,6 +59,8 @@ Offline preparation writes into archive shards 32–99 by default. Gameplay read
 
 A warm M4 test with the gameplay write range found 100 readable shards. It resolved all 27,177 queued records in 30.8 seconds, with 15,749 archive hits and 11,428 misses. The write queue skipped 11,045 additions when saturated. The resolved count includes pipelines compiled during preparation. Use the archive counters to measure reuse across launches.
 
+When `MIX_SHADER_CACHE_DIR` selects a custom shader cache, preparation and gameplay share the sibling `pipelines` directory. Preparation reads its `early-pipelines.txt` and takes matching pack records first. A base M4 preparation check loaded 3,280 prior keys from the selected cache. The preceding build had loaded zero during preparation, then found 3,279 from the same cache in gameplay. The 27,177 reconstructable pack records contained 26,935 distinct keys. In the prison recovery replay, 154 of 164 keys that were still compiling after the draw's wait budget had no exact match in the pack listing. Of those, 134 used a shader combination the pack listed with a different pipeline key.
+
 In the launcher's Caches page, **Prepare shaders** runs the same validation as **Play** and leaves the title closed. On the command line, pass `--prepare` before the title executable to do the same thing. A failed preparation leaves the title closed and reports the count of pipelines that resolved.
 
 For a cold test, set `MIX_PREWARM_REBUILD=1` so the launcher attempts every distinct shader in the pack and resolves the queued pipelines into a fresh native Metal archive. Set `MIX_PREWARM_BUILD_ROOT` to an absolute path outside the repository to place new cache builds on a volume with room for the generated files.

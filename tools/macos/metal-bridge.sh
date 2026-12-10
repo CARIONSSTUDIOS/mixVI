@@ -5776,6 +5776,25 @@ static double integer_clear_value(float v, int is_signed, int bits)
 // The stages a fence or barrier waits for or covers in a render pass.
 static const MTLRenderStages ALL_RENDER = MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh;
 
+// Request encoder status for title submissions only in a diagnostic run. Keep
+// the same resource ownership as commandBufferWithUnretainedReferences.
+static id<MTLCommandBuffer> new_submit_buffer(void)
+{
+    static _Atomic int encoder_errors = -1;
+    int enabled = atomic_load_explicit(&encoder_errors, memory_order_relaxed);
+    if (enabled < 0) {
+        const char *value = getenv("MIX_METAL_ENCODER_ERRORS");
+        enabled = value && strcmp(value, "1") == 0;
+        atomic_store_explicit(&encoder_errors, enabled, memory_order_relaxed);
+    }
+    if (!enabled) return [queue commandBufferWithUnretainedReferences];
+
+    MTLCommandBufferDescriptor *descriptor = [MTLCommandBufferDescriptor new];
+    descriptor.retainedReferences = NO;
+    descriptor.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+    return [queue commandBufferWithDescriptor:descriptor];
+}
+
 // Report the first few command buffers that caused GPU errors (not the victims
 // of an earlier fault, code 1).
 static void report_error(id<MTLCommandBuffer> done, u64 serial)
@@ -5790,6 +5809,20 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
     say_memory("a GPU error");
     fprintf(stderr, "mix_metal: command buffer %llu failed: code %ld, %s\n", serial, (long)e.code,
             e.localizedDescription.UTF8String ?: "?");
+    NSUInteger affected = 0;
+    for (id<MTLCommandBufferEncoderInfo> encoder in e.userInfo[MTLCommandBufferEncoderInfoErrorKey]) {
+        const char *state;
+        switch (encoder.errorState) {
+            case MTLCommandEncoderErrorStateFaulted: state = "faulted"; break;
+            case MTLCommandEncoderErrorStateAffected:
+                if (affected++ >= 8) continue;
+                state = "affected";
+                break;
+            default: continue;
+        }
+        fprintf(stderr, "mix_metal: command buffer %llu encoder %s: %s\n", serial, state,
+                encoder.label.UTF8String ?: "(unlabelled)");
+    }
 }
 
 // 7: encodes one stream into one command buffer and commits it. `serial`
@@ -5805,7 +5838,7 @@ static NTSTATUS begin_submit(void *p)
         if (!queue) return 0;
         pthread_mutex_lock(&submit_lock);
         u64 serial = ++last_serial;
-        id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+        id<MTLCommandBuffer> cb = new_submit_buffer();
         if (!cb) {
             --last_serial;
             pthread_mutex_unlock(&submit_lock);
@@ -5932,7 +5965,7 @@ static NTSTATUS submit(void *p)
             serial = a->serial;
         } else {
             serial = ++last_serial;
-            commands = [queue commandBufferWithUnretainedReferences];
+            commands = new_submit_buffer();
             [commands enqueue];
             if (serial > 1) [commands encodeWaitForEvent:chain_event value:serial - 1];
         }

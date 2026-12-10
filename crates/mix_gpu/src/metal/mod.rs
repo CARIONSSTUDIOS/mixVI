@@ -1094,6 +1094,14 @@ impl Metal {
             // mac: the indirect light stand-in's passes, when they run here
             // (`MIX_AMBIENT=estimate`, or a plain on value under metal).
             crate::ambient_estimate::log(frames);
+            // mac: how much of the window's wall clock a frame spent inside
+            // `pipeline::make::wait`, and how many pipelines were still queued
+            // (`pipeline_queue`, `pipeline_wait_ms`, `pipeline_wait_frame_ms`):
+            // the numbers that say whether a cold cache is waiting for
+            // pipelines or for something else.
+            let (waited_us, waited_frame_us) = crate::pipeline::wait_times();
+            let waited_ms = waited_us as f64 / 1e3 / frames;
+            let waited_frame_ms = waited_frame_us as f64 / 1e3;
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -1243,6 +1251,9 @@ impl Metal {
                 shadows_mib = shadows_bytes >> 20,
                 shadow_blocks_mib = shadow_blocks_bytes >> 20,
                 pipelines = ?crate::pipeline::metal::made(),
+                pipeline_queue = crate::pipeline::waiting(),
+                pipeline_wait_ms = format_args!("{waited_ms:.1}"),
+                pipeline_wait_frame_ms = format_args!("{waited_frame_ms:.1}"),
                 gpu_errors = self.errors(),
                 completed = self.completed(),
                 "metal frame summary"

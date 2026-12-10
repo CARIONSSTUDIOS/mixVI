@@ -154,6 +154,9 @@ static os_unfair_lock archive_read_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLBinaryArchive> write_archive;
 static int write_archive_loaded;
 static int write_shard_idx;
+/// The first shard the writer owns: 0, or 32 when the extension is in use and
+/// the first 32 belong to launchers that do not know about it.
+static int write_first_shard;
 static dispatch_queue_t archive_save_queue;
 static _Atomic u64 archive_dirty_count, archive_save_scheduled, archive_pending;
 static _Atomic u64 archive_hits, archive_misses, archive_grown;
@@ -185,6 +188,29 @@ static u64 file_size_bytes(NSString *path)
     if (!path) return 0;
     struct stat st;
     return (stat(path.UTF8String, &st) == 0 && st.st_size > 0) ? (u64)st.st_size : 0;
+}
+
+/// The shard the writer owns that was written longest ago (`except`: skip one,
+/// the current write shard), or -1 when it owns none with a file. With every
+/// shard at the cap this is the slot the writer retires, so the archive cycles
+/// through its shards instead of rewriting the newest one from empty every run.
+static int coldest_shard(int except)
+{
+    int best = -1;
+    struct timespec best_t = {0};
+    for (int idx = write_first_shard; idx <= archive_last_shard; idx++) {
+        if (idx == except) continue;
+        NSString *p = archive_shard_path(idx);
+        if (!p) continue;
+        struct stat st;
+        if (stat(p.UTF8String, &st) != 0) continue;
+        if (best < 0 || st.st_mtimespec.tv_sec < best_t.tv_sec
+            || (st.st_mtimespec.tv_sec == best_t.tv_sec && st.st_mtimespec.tv_nsec < best_t.tv_nsec)) {
+            best = idx;
+            best_t = st.st_mtimespec;
+        }
+    }
+    return best;
 }
 
 /// The Mac's memory. The driver's working set on this M3 Pro (18 GB) is 13.3 GiB
@@ -347,11 +373,11 @@ static void init_cache(void)
         // Rescan while holding the lock: a preceding writer may have just exited.
         last_existing = LEGACY_LAST_SHARD;
         last_size = ARCHIVE_SHARD_MAX_BYTES;
+        write_first_shard = LEGACY_LAST_SHARD + 1;
         for (int i = LEGACY_LAST_SHARD + 1; i <= archive_last_shard; i++) {
             u64 size = file_size_bytes(archive_shard_path(i));
             if (size) { last_existing = i; last_size = size; }
         }
-        if (last_existing == archive_last_shard && last_size >= ARCHIVE_SHARD_MAX_BYTES) return;
     }
     if (last_existing < 0) {
         write_shard_idx = 0;
@@ -360,7 +386,11 @@ static void init_cache(void)
     } else if (last_existing < archive_last_shard) {
         write_shard_idx = last_existing + 1;
     } else {
-        write_shard_idx = archive_last_shard;
+        // Every shard the writer owns is at the cap. Write into the one written
+        // longest ago rather than the newest: rewriting the newest from empty
+        // each run keeps only the run before this one and freezes the rest.
+        int slot = coldest_shard(-1);
+        write_shard_idx = slot >= 0 ? slot : archive_last_shard;
     }
     write_archive_path = archive_shard_path(write_shard_idx);
 }
@@ -465,18 +495,17 @@ static int archive_rescue_on_queue(NSString *tmp)
 
 static void archive_roll_on_queue(void)
 {
-    if (archive_last_shard == EXTENDED_LAST_SHARD && write_shard_idx == archive_last_shard
-        && file_size_bytes(write_archive_path) >= ARCHIVE_SHARD_MAX_BYTES) {
-        write_archive = nil;
-        write_archive_path = nil;
-        return;
-    }
-    if (file_size_bytes(write_archive_path) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx < archive_last_shard) {
-        write_shard_idx++;
-        write_archive_path = archive_shard_path(write_shard_idx);
-        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-        write_archive = [device newBinaryArchiveWithDescriptor:bd error:nil];
-    }
+    if (file_size_bytes(write_archive_path) < ARCHIVE_SHARD_MAX_BYTES) return;
+    // The next shard, or with the last one full the coldest of the others: the
+    // shard just written keeps its file, so a run's pipelines survive the runs
+    // after it instead of being rewritten from empty again and again.
+    int next = write_shard_idx < archive_last_shard ? write_shard_idx + 1
+                                                    : coldest_shard(write_shard_idx);
+    if (next < 0 || next == write_shard_idx) return;
+    write_shard_idx = next;
+    write_archive_path = archive_shard_path(write_shard_idx);
+    MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+    write_archive = [device newBinaryArchiveWithDescriptor:bd error:nil];
 }
 
 static void save_archive_on_queue(void)

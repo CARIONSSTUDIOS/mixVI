@@ -1015,6 +1015,14 @@ pub fn waiting() -> u64 {
     making()
 }
 
+/// mac: how long frames waited for pipelines since the last call, all of them
+/// and the most one frame took, in microseconds (the frame line's
+/// `pipeline_wait_ms` and `pipeline_wait_frame_ms`).
+#[cfg(windows)]
+pub(crate) fn wait_times() -> (u64, u64) {
+    make::wait_times()
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -1450,6 +1458,9 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(windows)]
 mod builder;
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod depth;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(any(windows, test))]

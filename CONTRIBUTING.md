@@ -21,6 +21,8 @@ WINEDLLOVERRIDES="d3d12,d3d12core,dxgi=b" tools/macos/test-wine.sh --workspace -
 cargo xtask policy
 ```
 
+Run the [native Metal tests](docs/reproduce-mixvi.md#verify-the-native-metal-build) for changes to the Metal backend. The Wine suite skips bridge-dependent tests when it cannot load the bridge.
+
 Read [docs/macos.md](docs/macos.md) for how the port works and what was already found, and [docs/architecture.md](docs/architecture.md) for Mix itself.
 
 ## Where help is needed

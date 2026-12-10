@@ -6,7 +6,11 @@ This build replaces large parts of mixVI's own streaming, memory and shader code
 
 The checkout contains the runtime source, build scripts and launcher. A fresh setup installs the build dependencies and builds Wine from source. You supply the title files and Apple's Game Porting Toolkit locally.
 
-## Status (6 December 2026)
+## Performance on the base M4
+
+The target is 20–30 rendered FPS with consistent textures and frame pacing on a 16 GB M4. The 7 December opening replay reached 27.2 median FPS and 22.3 low-5% FPS after removing Rosetta's per-instruction exceptions from the hot clear loops. That replay covers the opening only. [Replay notes](WHATS-NEW.md#the-exception-load-7-december-2026)
+
+### Streaming baseline (6 December 2026)
 
 Measured on a 16 GB M4 with a build made from scratch (every shader, pipeline and texture cache rebuilt), over the 250-second opening route from the arrest, against the same route before the larp port:
 
@@ -24,7 +28,7 @@ Open problems:
 
 - **The game can hang with larp's stream pager.** One bank-route run stopped making progress at about +175 s, and the game's own watchdog ended it.
 - **The phone screen is not confirmed yet.** Neither test route reached the phone scene with this build.
-- **Frame rate is GPU-bound** at about 11 to 15 FPS on an M4.
+- **The render limit varies by scene.** This older opening replay reached about 11 to 15 FPS. The later exception fix improved its measured opening route.
 - **larp's hardware ray tracing is not ported.** mixVI keeps its own BVH path.
 - **larp's 13 lighting programs are off by default.** An earlier build with them lit dark rooms but lost hair and the phone screen. See [the notes](docs/reproduce-mixvi.md#larps-lights-and-shadows).
 
@@ -84,7 +88,7 @@ export MIX_MIXVI_PROFILE=1
 tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console series-s
 ```
 
-The first launch translates every shader and builds every Metal pipeline. That takes about 11 minutes on an M4, and later launches reuse the result. At the start the game log prints `larp mips on`, `larp rain on` and the code patches applied.
+The first launch shows shader translation and pipeline build progress. An earlier cold build took about 11 minutes on an M4. Later launches can reuse the prepared caches. When the optional local larp tables are available, the log reports the texture and rain hooks and the applied code patches.
 
 To rebuild every shader and pipeline from scratch, set `MIX_PREWARM_REBUILD=1`. Each larp piece can be turned off for a comparison: `MIX_LARP_MIPS=0`, `MIX_LARP_LANE_PAIRS=0`, `MIX_LARP_RAIN=0`. [docs/macos.md](docs/macos.md) lists every switch.
 

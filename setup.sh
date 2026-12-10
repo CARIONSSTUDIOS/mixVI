@@ -93,7 +93,10 @@ elif [[ -n ${GPTK_REDIST_LIB:-} ]]; then
   [[ -f $GPTK_REDIST_LIB/$toolkit_resources/libmetalirconverter.dylib ]] \
     || die "GPTK_REDIST_LIB must point to the local toolkit's redist/lib directory"
   say "adding D3DMetal from the local toolkit"
-  ditto "$GPTK_REDIST_LIB/" "$WINE_DIR/lib/"
+  ditto "$GPTK_REDIST_LIB/" "$WINE_DIR/lib/" || {
+    rm -rf "$WINE_DIR/lib/external/D3DMetal.framework"
+    die "copying D3DMetal into Wine failed. Check the free space on this disk and run ./setup.sh again"
+  }
 else
   # (N) keeps zsh quiet when nothing matches, (om) puts the newest first.
   downloads=("$HOME"/Downloads/Game_Porting_Toolkit*.dmg(Nom))
@@ -149,12 +152,11 @@ build_bridge() {
 build_bridge tools/macos/metal-bridge.sh metal
 build_bridge tools/macos/thread-qos.sh thread
 
-say "building Mix"
-cargo build --quiet --release -p mix --target x86_64-pc-windows-gnullvm
 [[ -f mix.toml || -f victory.toml ]] || cp mix.example.toml mix.toml
-# --version starts Mix under Wine without reading mix.toml, whose
-# example game_dir does not exist yet, so a fresh setup does not fail here.
-tools/macos/mix.sh --version > /dev/null 2>&1 || die "Mix did not start under Wine. Run tools/macos/mix.sh --version to see why"
+# The normal launcher builds with the Toolkit's DXC helper. --version then
+# checks that Wine can start Mix before a title directory has been configured.
+say "building and checking Mix under Wine"
+tools/macos/mix.sh --version || die "Mix did not build or start under Wine"
 
 print
 print -P "%F{green}Setup finished.%f"

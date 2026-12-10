@@ -21,6 +21,19 @@ Use mixVI's `main` branch and record `git rev-parse HEAD` with each measurement.
    Expect x86-64 binaries for Wine and both libraries. Rerun setup after pulling changes to refresh the libraries for the current checkout. Use this build and bridge for both preparation and play.
 4. Use your own matching Series S title files. Keep the original archive layout. The commands below expect `game_scarlett_master.exe` and `shaders.rpf` in that directory. Substitute your actual absolute path.
 
+## Verify the native Metal build
+
+From the checkout used for setup, run the Metal GPU fixtures with the built bridge and converter. These fixtures use synthetic inputs and can run without title files.
+
+```sh
+export WINEDLLPATH="$PWD/target/metal"
+export MIX_METAL_DLL="Z:$(printf '%s' "$PWD/target/metal/x86_64-windows/mix_metal.dll" | tr / '\\')"
+export MIX_GPU=metal
+tools/macos/test-wine.sh -p mix_gpu --lib metal:: -- --test-threads=1 --nocapture
+```
+
+Check the output for `SKIPPED` lines. A fixture that reports `no Metal bridge` did not exercise the GPU. The Wine runner locates the converter in the local toolkit installed by setup.
+
 ## Run the standard profile
 
 Run these commands from the repo root in a fresh shell. Older exported `MIX_*` values take precedence over launcher defaults.

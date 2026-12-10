@@ -1,8 +1,12 @@
 # What's new in mixVI
 
-mixVI starts fresh with this build: the larp port made from scratch and measured on a 16 GB M4. Earlier notes are in the repository's history.
+These notes describe measured changes to mixVI. See the [reproduction guide](docs/reproduce-mixvi.md) for the current setup and how to repeat a measurement.
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
+
+## Clean setup and documentation (10 December 2026)
+
+`setup.sh` builds the native Metal and thread QoS bridges, then checks Mix under the rebuilt CrossOver Wine. The [reproduction guide](docs/reproduce-mixvi.md) covers bridge-dependent fixtures, cold prewarm and the standard launch profile. See [Credits](CREDITS.md) for upstream ports.
 
 ## The exception load (7 December 2026)
 

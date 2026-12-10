@@ -14,6 +14,12 @@ cat > "$fixture/tools/macos/play-main-mac.sh" <<'EOF'
 #!/bin/sh
 printf '%s %s\n' "$MIX_PREWARM" "$*" >> "$FIXTURE_CALLS"
 [ "${FIXTURE_PREPARE_FAIL:-0}" != 1 ] || { echo 'no shader pack'; exit 1; }
+[ "${1:-}" = --prepare ] || {
+    if [ "${FIXTURE_METAL_FAULT:-0}" = 1 ]; then
+        printf 'mix_metal: command buffer 123 failed: code 2, Caused GPU Hang Error (00000003:kIOGPUCommandBufferCallbackErrorHang)\n'
+        exec sleep 8
+    fi
+}
 [ "${1:-}" = --prepare ] || exit 0
 printf 'pipelines  1 in the pack, 0.1 s: 1 native Metal pipeline states resolved (complete)\n'
 EOF
@@ -63,4 +69,13 @@ unset FIXTURE_PREPARE_FAIL
 grep -q 'no shader pack' "$fixture/failed.out"
 [ "$(cat "$FIXTURE_CALLS")" = "1 --prepare $fixture/mix.exe --console series-s" ]
 [ ! -e "$fixture/failed/game.log" ] || [ ! -s "$fixture/failed/game.log" ]
+
+# A GPU hang stops the timed launch before its normal exit and marks the run.
+export FIXTURE_METAL_FAULT=1
+if bench fault > "$fixture/fault.out"; then
+    echo 'a Metal fault unexpectedly passed' >&2
+    exit 1
+fi
+unset FIXTURE_METAL_FAULT
+grep -q 'status=gpu-fault:-15 bounded=0' "$fixture/fault/status.txt"
 printf 'bench preparation checks passed\n'

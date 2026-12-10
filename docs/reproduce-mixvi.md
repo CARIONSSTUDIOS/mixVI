@@ -69,6 +69,10 @@ A measured run prepares too. `tools/macos/bench/run.sh` runs `--prepare` under t
 
 Preparation waits for archive writes when the queue fills. If the bridge reports any skipped or dropped archive entries, the launcher leaves the title closed and reports the archive counters.
 
+The benchmark stops the timed run when Metal reports a GPU hang, rejected submissions, or an out-of-memory error. It records a `gpu-fault` result so the invalid run can be investigated separately from the comparison.
+
+In one base M4 run of `e019105d`, the latest residency defaults reached the prison cell and then hit an AGX hang near wall time +495 s, with 7.5 GiB of Metal allocation. The title continued announcing frames after the driver rejected all submissions. The texture queue experiment was off for that run. The incomplete replay gives no usable prison-to-bank performance comparison.
+
 For a cold test, set `MIX_PREWARM_REBUILD=1` so the launcher attempts every distinct shader in the pack and resolves the queued pipelines into a fresh native Metal archive. Set `MIX_PREWARM_BUILD_ROOT` to an absolute path outside the repository to place new cache builds on a volume with room for the generated files.
 
 Set `MIX_PREWARM_SEED_EARLY=1` to give a new cache the priorities learned in a previously prepared cache of the same executable, shader pack and console profile. The launcher keeps the history alongside Metal preparation receipts. It copies only pipeline keys when the target has no early list. The shader translation and Metal archive are still prepared separately.

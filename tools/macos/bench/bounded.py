@@ -13,15 +13,49 @@ a file, which the caller puts in the run's log header.
 
 A run that ends by itself before the bound is reported as `exited:<code>`; that is
 the case worth reading closely, since the bound did not cause it.
+An optional Metal log lets the runner stop on a GPU hang, rejected submissions,
+or a Metal out-of-memory error. These runs are marked `gpu-fault:<code>`.
 """
 
 import argparse
 import os
+import re
 import signal
 import subprocess
 import sys
 import threading
 import time
+
+
+METAL_FAULT = re.compile(
+    rb"^mix_metal:[^\n]*command buffer[^\n]*failed:(?: code 8,|[^\n]*(?:"
+    rb"kIOGPUCommandBufferCallbackError(?:Hang|SubmissionsIgnored|OutOfMemory)"
+    rb"|MTLCommandBufferErrorOutOfMemory))",
+    re.MULTILINE,
+)
+
+
+def wait_for_run(child, deadline, log):
+    """Return the exit code or the reason the runner needs to stop the game."""
+    if log is None:
+        try:
+            return child.wait(timeout=max(0, deadline - time.monotonic())), "exited"
+        except subprocess.TimeoutExpired:
+            return None, "bounded"
+
+    tail = b""
+    while True:
+        code = child.poll()
+        data = tail + log.read()
+        if METAL_FAULT.search(data):
+            return code, "gpu-fault"
+        if code is not None:
+            return code, "exited"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, "bounded"
+        tail = data[-512:]
+        time.sleep(min(0.25, remaining))
 
 
 def sample():
@@ -71,6 +105,7 @@ def main(argv):
     parser.add_argument("--grace", type=float, default=20.0)
     parser.add_argument("--samples", required=True)
     parser.add_argument("--status", default=None)
+    parser.add_argument("--metal-log", default=None, help="stop when this log reports a Metal fault")
     parser.add_argument("--match", default="game_scarlett_master", help="command line of the game, for its RSS")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
@@ -87,6 +122,9 @@ def main(argv):
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, stopped)
 
+    log = open(args.metal_log, "rb") if args.metal_log else None
+    if log is not None:
+        log.seek(0, os.SEEK_END)
     started = time.monotonic()
     child = subprocess.Popen(
         command,
@@ -112,24 +150,20 @@ def main(argv):
     thread = threading.Thread(target=sampling, daemon=True)
     thread.start()
 
-    bounded = False
     try:
-        status = child.wait(timeout=args.seconds)
-        status_text = f"exited:{status}"
-    except subprocess.TimeoutExpired:
-        bounded = True
-        status = None
-        for sig, grace in ((signal.SIGTERM, args.grace), (signal.SIGKILL, 10.0)):
-            try:
-                os.killpg(child.pid, sig)
-            except ProcessLookupError:
-                pass
-            try:
-                status = child.wait(timeout=grace)
-                break
-            except subprocess.TimeoutExpired:
-                status = None
-        status_text = "killed" if status is None else f"bounded:{status}"
+        status, reason = wait_for_run(child, started + args.seconds, log)
+        if status is None:
+            for sig, grace in ((signal.SIGTERM, args.grace), (signal.SIGKILL, 10.0)):
+                try:
+                    os.killpg(child.pid, sig)
+                except ProcessLookupError:
+                    pass
+                try:
+                    status = child.wait(timeout=grace)
+                    break
+                except subprocess.TimeoutExpired:
+                    pass
+        status_text = f"{reason}:{status if status is not None else 'killed'}"
     finally:
         if child.poll() is None:
             try:
@@ -137,9 +171,11 @@ def main(argv):
             except ProcessLookupError:
                 pass
             child.wait()
+        if log is not None:
+            log.close()
     stop.set()
     elapsed = time.monotonic() - started
-    summary = f"elapsed={elapsed:.1f} status={status_text} bounded={int(bounded)}"
+    summary = f"elapsed={elapsed:.1f} status={status_text} bounded={int(reason == 'bounded')}"
     print(summary, file=sys.stderr)
     if args.status:
         with open(args.status, "w") as out:

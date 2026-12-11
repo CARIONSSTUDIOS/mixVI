@@ -95,6 +95,38 @@ parsed="$(python3 "$bench/logparse.py" "$work/missing-batch.txt")"
 expect incomplete_sample_fallback 75.0 "$(field frame_median_ms)"
 expect incomplete_sample_worst 5.0 "$(field low1_fps)"
 
+# GPU program costs use the complete selected reports, weighted by their
+# present counts. A program only contributes where it appeared in the list.
+cat > "$work/pass-profile.txt" <<'LOG'
+2026-12-05T12:00:00.000000Z INFO mix_hle::modules::gameinput: GameInputCreate
+2026-12-05T12:00:05.000000Z INFO mix_gpu::metal: metal frame summary frame=10 fps=2.0
+2026-12-05T12:00:05.000100Z INFO mix_gpu::pass_stats: MIX_GPU_PASS_STATS: GPU time per program, per frame, top 15 programs=1 gpu_ms=60.0 top_ms=12.0 lost_samples=1
+2026-12-05T12:00:05.000200Z INFO mix_gpu::pass_stats: MIX_GPU_PASS_STATS: program rank=1 program=CS_Alpha pipelines=1 gpu_ms=12.0
+2026-12-05T12:00:05.000300Z INFO mix_gpu::metal: metal present intervals frame=10 samples=10 p50_ms=500.0 p95_ms=500.0 max_ms=500.0
+2026-12-05T12:00:10.000000Z INFO mix_gpu::metal: metal frame summary frame=110 fps=20.0
+2026-12-05T12:00:10.000100Z INFO mix_gpu::pass_stats: MIX_GPU_PASS_STATS: GPU time per program, per frame, top 15 programs=2 gpu_ms=100.0 top_ms=28.0 lost_samples=0
+2026-12-05T12:00:10.000200Z INFO mix_gpu::pass_stats: MIX_GPU_PASS_STATS: program rank=1 program=handle 123 pipelines=1 gpu_ms=20.0
+2026-12-05T12:00:10.000300Z INFO mix_gpu::pass_stats: MIX_GPU_PASS_STATS: program rank=2 program=CS_Alpha pipelines=3 gpu_ms=8.0
+2026-12-05T12:00:10.000400Z INFO mix_gpu::metal: metal present intervals frame=110 samples=100 p50_ms=50.0 p95_ms=50.0 max_ms=50.0
+2026-12-05T12:00:15.000000Z INFO mix_gpu::metal: metal frame summary frame=210 fps=20.0
+2026-12-05T12:00:15.000100Z INFO mix_gpu::pass_stats: MIX_GPU_PASS_STATS: GPU time per program, per frame, top 15 programs=2 gpu_ms=40.0 top_ms=10.0 lost_samples=0
+2026-12-05T12:00:15.000200Z INFO mix_gpu::pass_stats: MIX_GPU_PASS_STATS: program rank=1 program=CS_Incomplete pipelines=1 gpu_ms=6.0
+2026-12-05T12:00:15.000300Z INFO mix_gpu::metal: metal present intervals frame=210 samples=100 p50_ms=50.0 p95_ms=50.0 max_ms=50.0
+mix_metal: shot saved /tmp/fake/game-0105-frame-000010.png (1920x1080, 2000 bytes)
+mix_metal: shot saved /tmp/fake/game-0165-frame-000110.png (1920x1080, 2000 bytes)
+LOG
+profile=$(python3 "$bench/logparse.py" "$work/pass-profile.txt" --json)
+expect gpu_program_profile '2 110 96.36 1 handle 123 18.18 1 CS_Alpha 8.36 2' "$(printf '%s\n' "$profile" | python3 -c '
+import json, sys
+p = json.load(sys.stdin)["gpu_programs"]
+print(p["windows"], p["present_intervals"], p["gpu_ms_per_frame"], p["lost_samples"],
+      *(x[k] for x in p["programs"] for k in ("program", "listed_ms_per_frame", "listed_windows")))')"
+profile=$(python3 "$bench/logparse.py" "$work/pass-profile.txt" --game-window 105:165 --json)
+expect gpu_program_game_window '1 100 100.0 20.0' "$(printf '%s\n' "$profile" | python3 -c '
+import json, sys
+p = json.load(sys.stdin)["gpu_programs"]
+print(p["windows"], p["present_intervals"], p["gpu_ms_per_frame"], p["programs"][0]["listed_ms_per_frame"])')"
+
 # Diagnostic lines share the summary prefix. A stall can also delay the next sample.
 cat > "$work/stalled.txt" <<'LOG'
 2026-12-05T12:00:00.000000Z INFO mix_hle::modules::gameinput: GameInputCreate

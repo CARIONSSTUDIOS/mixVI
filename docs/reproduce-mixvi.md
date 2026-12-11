@@ -798,6 +798,8 @@ An opt-in trial put one sparse Metal buffer behind each direct title reservation
 
 Instruments does not attach its Metal layer to the x86-64 Wine process under Rosetta 2, so `tools/macos/profile/` records no title GPU work on this host. Set `MIX_METAL_PASS_TIMING=1` and `MIX_METAL_PROFILE_LABELS=1`. Every five seconds, the bridge prints `pass time/frame` and the top pipelines by GPU time. The `metal pipeline identity` lines map compute ids to shader hashes. In the opening replay, the totals were 48 ms per frame in the diner and 63–66 ms in the prison, matching `gpu_ms`. The costliest compute shader, `6d7fe7745ab9c6d8`, took up to 6.9 ms per frame. The 15 costliest pipelines covered only about 25 ms, so GPU time is spread over many passes. The opening averaged about 1,700 dispatches and 554 compute memory barriers per frame.
 
+Use `MIX_GPU_PASS_STATS=1` for named program estimates. Run `python3 tools/macos/bench/logparse.py <log> --game-window A:B --json` and read `gpu_programs` to summarize the sampled windows between matching captures. Each report lists its busiest programs, and each program's `listed_windows` shows how often it appeared. The bridge apportions time from shared encoders by invocation count. Compare `lost_samples` and the sampled time with the ordinary frame summaries before interpreting the program rankings.
+
 ### Ray intersection branches on native Metal
 
 Set `MIX_BVH_BRANCH_TYPES=1` to translate a ray intersection so each lane runs only the triangle or box calculation for its node type. Instance and procedural nodes take the existing miss result. The switch is off by default and uses separate shader cache keys.

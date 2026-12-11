@@ -22,6 +22,9 @@ log never printed is `None` and reports as `-`.
 
 A game-clock window requires a capture at each endpoint. It uses only reports
 whose present intervals lie wholly between those capture frames.
+
+With `MIX_GPU_PASS_STATS=1`, the selected reports also summarize the GPU time
+attributed to each program while it appeared in a report's top list.
 """
 
 import argparse
@@ -35,6 +38,8 @@ STAMP = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+Z)\s")
 PAIR = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s\"]+)")
 ANCHOR = "gameinput: GameInputCreate"
 GAME_SHOT = re.compile(r"\bgame-(\d+)-frame-(\d+)\.png(?=\s|$)")
+PASS_HEADER = re.compile(r"MIX_GPU_PASS_STATS: GPU time per program, per frame, top (\d+)")
+PASS_PROGRAM = re.compile(r"MIX_GPU_PASS_STATS: program\s+.*?\bprogram=(.+?)\s+pipelines=")
 
 
 def stamp(line):
@@ -93,6 +98,41 @@ def exact_present_samples(spans, by_frame):
     return values
 
 
+def gpu_program_summary(spans, reports):
+    frames = 0
+    windows = 0
+    total_ms = 0.0
+    listed_ms = 0.0
+    lost_samples = 0
+    programs = {}
+    for span in spans:
+        report = reports.get(span["frame"])
+        count = span["samples"]
+        if not report or not count or len(report["programs"]) != report["expected"]:
+            continue
+        frames += count
+        windows += 1
+        total_ms += count * report["gpu_ms"]
+        listed_ms += count * report["top_ms"]
+        lost_samples += report["lost_samples"]
+        for name, ms in report["programs"].items():
+            elapsed, seen = programs.get(name, (0.0, 0))
+            programs[name] = (elapsed + count * ms, seen + 1)
+    if not frames:
+        return None
+    return {
+        "windows": windows,
+        "present_intervals": int(frames),
+        "gpu_ms_per_frame": round(total_ms / frames, 2),
+        "listed_ms_per_frame": round(listed_ms / frames, 2),
+        "lost_samples": int(lost_samples),
+        "programs": [
+            {"program": name, "listed_ms_per_frame": round(ms / frames, 2), "listed_windows": seen}
+            for name, (ms, seen) in sorted(programs.items(), key=lambda row: (-row[1][0], row[0]))
+        ],
+    }
+
+
 def parse(path, window=None, *, game_window=None):
     start_s, end_s = window_of(window)
     anchor = None
@@ -100,6 +140,8 @@ def parse(path, window=None, *, game_window=None):
     summaries = []
     intervals = []
     present_samples = {}
+    pass_reports = {}
+    summary_frame = None
     shots = []
     game_frames = {}
     errors = 0
@@ -122,6 +164,7 @@ def parse(path, window=None, *, game_window=None):
                 frame = number(fields.get("frame"))
                 if frame is None:
                     continue
+                summary_frame = frame
                 summaries.append(
                     {
                         "at": at,
@@ -153,6 +196,20 @@ def parse(path, window=None, *, game_window=None):
                 value = fields.get("present_samples_us", "")
                 if frame is not None and re.fullmatch(r"[1-9][0-9]*(?:,[1-9][0-9]*)*", value):
                     present_samples[frame] = [int(sample) for sample in value.split(",")]
+            elif summary_frame is not None and (match := PASS_HEADER.search(line)):
+                fields = pairs(line)
+                count, gpu_ms, top_ms, lost = (
+                    number(fields.get(key)) for key in ("programs", "gpu_ms", "top_ms", "lost_samples")
+                )
+                if all(value is not None for value in (count, gpu_ms, top_ms, lost)):
+                    pass_reports[summary_frame] = {
+                        "expected": min(int(match[1]), int(count)), "gpu_ms": gpu_ms,
+                        "top_ms": top_ms, "lost_samples": lost, "programs": {},
+                    }
+            elif summary_frame in pass_reports and (match := PASS_PROGRAM.search(line)):
+                ms = number(pairs(line).get("gpu_ms"))
+                if ms is not None:
+                    pass_reports[summary_frame]["programs"][match[1]] = ms
             elif "shot saved" in line:
                 if game_window and (match := GAME_SHOT.search(line)):
                     second, frame = map(int, match.groups())
@@ -232,6 +289,8 @@ def parse(path, window=None, *, game_window=None):
         kept = [s for s in summaries if inside(s)]
         spans = [i for i in intervals if inside(i)]
     result["windows"] = len(kept)
+    if pass_reports and (profile := gpu_program_summary(spans, pass_reports)):
+        result["gpu_programs"] = profile
     if kept:
         last = kept[-1]
         if len(kept) > 1:

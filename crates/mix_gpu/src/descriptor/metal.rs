@@ -2701,7 +2701,45 @@ pub(crate) fn wrap_in_use(wrap_id: u64) -> bool {
 /// wrap taken out from under a live slot leaves those draws reading memory the
 /// GPU cannot reach.
 pub(crate) fn wraps_in_use() -> std::collections::HashSet<u64> {
-    live_slot_wraps(|_| true)
+    static SCAN_SLOTS: OnceLock<bool> = OnceLock::new();
+    if !*SCAN_SLOTS.get_or_init(|| crate::switch::on("MIX_METAL_SCAN_RESIDENT_SLOTS")) {
+        return live_slot_wraps(|_| true);
+    }
+    let heaps: Vec<_> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().flatten().filter_map(|(_, heap)| heap.upgrade()).collect()
+    };
+    // Use the historical index when most chunks have never held a wrap.
+    // These markers only choose the algorithm. The direct scan reads all slots.
+    let chunks = heaps.iter().map(|heap| heap.chunk_seen.len()).sum::<usize>();
+    let used_chunks = heaps.iter().flat_map(|heap| heap.chunk_seen.iter())
+        .filter(|row| row.iter().any(|seen| seen.load(Ordering::Relaxed) != 0)).count();
+    let direct = used_chunks >= chunks.div_ceil(4);
+    static REPORT: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+    REPORT[usize::from(direct)].call_once(|| {
+        tracing::info!(used_chunks, chunks, direct, "metal resident descriptor scan selection");
+    });
+    if !direct {
+        return live_slot_wraps(|_| true);
+    }
+    let mut wraps = FastSet::default();
+    for heap in heaps {
+        collect_slot_wrap_ids(&heap.slot_wraps, &mut wraps);
+    }
+    wraps.into_iter().collect()
+}
+
+/// Scan the current slot words without enumerating the historical use index.
+/// Adjacent slots commonly carry the same wrap or are all unbound.
+fn collect_slot_wrap_ids(slots: &[AtomicU64], wraps: &mut FastSet<u64>) {
+    let mut previous = 0;
+    for slot in slots {
+        let id = slot.load(Ordering::Relaxed) & WRAP_MASK;
+        if id != 0 && id != previous {
+            wraps.insert(id);
+        }
+        previous = id;
+    }
 }
 
 /// Names from the descriptor chunks reached by the wraps in this sweep.
@@ -5525,6 +5563,20 @@ mod tests {
         drop(h);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn residency_slot_scan_preserves_live_wraps_across_chunks() {
+        let slots: Vec<_> = (0..(2 << WRAP_CHUNK_SHIFT)).map(|_| AtomicU64::new(0)).collect();
+        slots[1].store(12 | UAV_BIT, Ordering::Relaxed);
+        slots[2].store(12, Ordering::Relaxed);
+        slots[7].store(7, Ordering::Relaxed);
+        slots[1 << WRAP_CHUNK_SHIFT].store(12, Ordering::Relaxed);
+        slots[(1 << WRAP_CHUNK_SHIFT) + 8].store(19, Ordering::Relaxed);
+        slots[7].store(0, Ordering::Relaxed);
+        let mut wraps = FastSet::default();
+        collect_slot_wrap_ids(&slots, &mut wraps);
+        assert_eq!(wraps, [12, 19].into_iter().collect());
     }
 
     #[test]

@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Texture detiling worker scheduling (11 December 2026)
+
+The scheduling trial shortened the longest present gap from 293 to 236 ms during the arrest. Later in the opening it increased the longest gap from 161 to 596 ms. The draft was dropped after the comparison. [Replay and measurements](docs/reproduce-mixvi.md#texture-detiling-worker-scheduling)
+
 ## Decoded cache verification (11 December 2026)
 
 The opt-in DirectStorage checksum checks the same cached bytes faster and adds separate read and verification timings. In a visible Wine 11 opening comparison, verification averaged 301 → 79 µs per hit. Both runs logged zero cache validation and Metal command errors. [Results](docs/reproduce-mixvi.md#decoded-cache-checksum)

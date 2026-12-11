@@ -518,6 +518,8 @@ The +475 s window shots show the hair, prison clothing and furnishings in both r
 
 Set `MIX_LARP_UPLOAD_TIMING=1` to split the slowest drain's upload time in each five-second report. `upload_stage_ms` covers planning and acquiring the Metal staging buffers. `upload_detile_ms` covers the CPU detile work, including time waiting for its workers. Compare both against the total upload time in `drain_parts_ms`. The switch is off by default and uses the same prewarm receipt.
 
+In the interrupted 4 ms upload-budget replay, five of 67 reports showed a staging phase above 10 ms. Every one involved a single upload, including the 28.86 ms staging sample with 0.01 ms of detiling. The longest sampled detiling phase was 40.59 ms across a 7.24 MiB drain. The title stopped before the 6 ms arm could run, so the logs establish two sources of delay and provide no comparison of the budgets.
+
 The 16 native-Metal texture fixtures passed under Wine 11 and Rosetta 2. The buffer-ownership fixture checks that the successful whole read becomes the handle's staging, the earlier upload still sees its previous bytes, and the completion still enters the upload queue. The launcher receipt fixture confirms that toggling the staging option reuses validated preparation.
 
 A 240-second visible run with shared staging and whole-read reuse moved 3,290 MiB of completed reads directly into staging. It ended at the time bound with zero logged Metal command errors. The normal launch validated 28,163 of 28,164 pipeline records with zero archive write failures. The arrest capture kept the face and clothes visible. From +105 to +165 game seconds, the shared-only run measured 11.29 median FPS with a 141.0 ms p95. Adding whole-read reuse measured 11.02 FPS with a 140.6 ms p95. Keep the option off by default while checking memory and frame pacing in longer matched runs.
@@ -533,6 +535,20 @@ For the mip allocation comparison, use `MIX_LARP_MATCH_MIP_EXTENT=1` in the tria
 With the native bridge configured, run `sh tools/macos/test-wine.sh -p mix_gpu --lib a_reduced_mip_allocation_keeps_its_texels_when_reused_or_grown -- --nocapture`. The fixture reads back all visible mips after filling an existing allocation and after making a larger one. It checks that the fresh levels carry their new texels and that the coarser levels keep theirs.
 
 Set `MIX_LARP_SPENT_ROOM_FAST=1` to leave later ready textures queued once the frame has spent its existing upload byte budget. The oldest pending work can still make progress, and subsequent changes keep their staging bytes and order. Compare visible replays with identical caches and controls. Use `spent_room_fast_drains` to confirm the path ran, and compare `drain_parts_ms`, peak staging memory and present intervals at each scene transition. The switch is off by default.
+
+#### Texture detiling worker scheduling
+
+The draft requested the host's interactive class for the three parallel detiling workers, using the existing thread library and its Wine fallback. The comparison kept `MIX_THREAD_QOS=1`, `MIX_LARP_UPLOAD_TIMING=1`, a 4 ms upload budget and `MIX_METAL_FRAMEGEN=0` in both arms. Worker count, image settings and the prewarm receipt were shared.
+
+Both 295-second visible Wine 11 replays at 720p spatial MetalFX to 1080p validated the same 28,163 of 28,164 pipeline records. The host accepted all three worker requests in the trial. The seven QoS tests, the shared launch-receipt fixture and the asset policy passed. All 16 native Metal texture tests passed under Wine 11 and Rosetta 2.
+
+| Game-clock window | Median rendered FPS | P95 present time | Longest gap | Peak streamed staging | Peak timed detile phase |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Early opening, +60–95 s | 17.27 → 17.37 | 91.0 → 93.6 ms | 228.1 → 167.3 ms | 65 → 0 MiB | 14.07 → 10.19 ms |
+| Opening arrest, +105–165 s | 10.55 → 11.39 | 160.7 → 127.6 ms | 293.2 → 235.7 ms | 304 → 188 MiB | 14.36 → 18.60 ms |
+| Later opening, +225–275 s | 19.19 → 17.83 | 70.7 → 104.8 ms | 160.5 → 595.5 ms | 9 → 0 MiB | 2.14 → 37.79 ms |
+
+Both runs completed with zero Metal command errors. The arrest captures showed faces, hair and clothing with small differences in animation timing. Peak runtime RSS was 3,926 → 3,770 MiB, peak driver allocation was 9,808 → 9,546 MiB, and peak swap was 6,707 → 6,928 MiB. In the arrest window, median GPU busy time was 97.3 → 91.1 ms and median CPU encode time was 12.0 → 11.9 ms. The trial shortened the arrest gaps and worsened the later frame-time tail. The worker scheduling draft was dropped after the comparison. A control sample around the credits separately spent 45.97 ms staging a single upload and 0.01 ms detiling it.
 
 #### Texture queue comparison through the bank
 

@@ -14,6 +14,8 @@ In a longer Wine 11 comparison, moving completed whole texture reads directly in
 
 An opt-in DirectStorage checksum reduced decoded-cache verification from 301 to 79 µs per hit in the visible opening. Both runs reached the arrest close-up with zero Metal command errors. The measured frame rates were 10.68 and 11.13 rendered FPS in this pair. [Checksum replay](docs/reproduce-mixvi.md#decoded-cache-checksum)
 
+The texture detiling scheduling trial shortened the arrest scene's frame gaps, then nearly quadrupled the longest gap later in the opening. MIXVI retains the existing worker scheduling. [Texture worker comparison](docs/reproduce-mixvi.md#texture-detiling-worker-scheduling)
+
 The 10 December clean rebuild passed the native Metal tests and rendered the opening arrest scene through MetalFX at 1080p. The opening sample ran at 13.5 median FPS, below the 20–30 FPS target. The prelaunch pass using the shader archive and the title executable resolved 27,177 of 28,164 pipeline records. [Rebuild results](docs/reproduce-mixvi.md#clean-rebuild-of-10-december-2026)
 
 The standard mixVI Metal prebuild resolves 28,161 of 28,164 pipeline records with the documented title files. This includes three compute pipelines reconstructed from the pack's own code and metadata. All render-state descriptions now resolve, and support for uncompressed native shader metadata recovered four graphics records. The prison replay with the prepared cache restored the character's hair and shoulders at the checkpoint. [Preparation results](docs/reproduce-mixvi.md#shadow-rasterizer-coverage) · [Prison replay](docs/reproduce-mixvi.md#prison-character-check-after-shader-preparation)

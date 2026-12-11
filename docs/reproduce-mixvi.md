@@ -567,6 +567,8 @@ With the native bridge configured, run `sh tools/macos/test-wine.sh -p mix_gpu -
 
 Prepare the caches separately for each arm. For pass attribution, use `MIX_METAL_PASS_TIMING=1`, `MIX_METAL_PROFILE_LABELS=1` and `MIX_GPU_PASS_STATS=1` in both arms. Record `CS_RaytracingResolve` timing alongside frame pacing and matching lighting captures. On the first profiled control, an unhandled Windows exception ended the replay before the diner, so that run provides no paired gameplay result. Retry the frame-time comparison with pass profiling disabled in both arms.
 
+Set `MIX_BVH_ORDER_BOX_SLABS=1` to choose each box plane's near and far distance before multiplication. The Metal fixture checks the returned words with both pointer widths and both branch settings. Leave the switch off for the regular profile until it has a matched visible replay.
+
 ### Deferred compute barrier trial
 
 A bridge-only trial emitted each compute barrier just before the next dispatch in the same encoder. It dropped barriers that an encoder closed first, because the encoder's fence already orders the following work. The Metal and list fixtures had the same results with the trial on and off. Two 250-second opening replays used the raised GPU limit and per-pass timing, starting from a fresh save:

@@ -187,13 +187,13 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
         }
         assert!(types.into_iter().all(|seen| seen), "the dispatch covers every node type");
         let mut baseline_dxil = Vec::new();
-        for bvh_branch_types in [false, true] {
+        for (bvh_branch_types, bvh_order_box_slabs) in [(false, false), (true, false), (false, true), (true, true)] {
             let shader = emit::emit_with(
                 &Container { parts: Vec::new() }, &native, &program, &structured, &io, &resources,
-                Options { host_wave32: true, bvh_branch_types, ..Options::default() },
+                Options { host_wave32: true, bvh_branch_types, bvh_order_box_slabs, ..Options::default() },
             ).expect("translate BVH ray program");
-            if bvh_branch_types {
-                assert_ne!(shader.dxil, baseline_dxil, "the branch option must change the translated shader");
+            if bvh_branch_types || bvh_order_box_slabs {
+                assert_ne!(shader.dxil, baseline_dxil, "the variant must change the translated shader");
             } else {
                 baseline_dxil.clone_from(&shader.dxil);
             }
@@ -246,7 +246,7 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
             assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
             assert_eq!(m.errors(), 0);
             for (lane, (got, want)) in words.chunks_exact(4).zip(&expected).enumerate() {
-                assert_eq!(got, want, "wide={wide} branches={bvh_branch_types} lane={lane}");
+                assert_eq!(got, want, "wide={wide} branches={bvh_branch_types} ordered_slabs={bvh_order_box_slabs} lane={lane}");
             }
             m.release(pipeline.handle);
         }

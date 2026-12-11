@@ -564,6 +564,14 @@ fn settings_key(build: &[u8; 32], options: mix_shader::emit::Options) -> [u8; 32
     } else {
         key
     };
+    let key = if options.bvh_order_box_slabs {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"bvh order box slabs");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the LDS order across loop rounds (`MIX_HALVES_LDS_ROUNDS=1`);
     // off, it adds nothing.
     let key = if options.lds_rounds {
@@ -943,6 +951,7 @@ pub(crate) fn runtime_options() -> mix_shader::emit::Options {
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
         bvh_branch_types: crate::switch::on("MIX_BVH_BRANCH_TYPES"),
+        bvh_order_box_slabs: crate::switch::on("MIX_BVH_ORDER_BOX_SLABS"),
         lds_rounds: crate::mac_switches::lds_rounds(),
         // A first-lane read under a narrowed EXEC answers that EXEC's first
         // lane (`MIX_FIRST_LANE_EXACT=0` keeps the host wave's).
@@ -1648,6 +1657,13 @@ mod tests {
         let baseline = mix_shader::emit::Options::default();
         let branching = mix_shader::emit::Options { bvh_branch_types: true, ..baseline };
         assert_ne!(translation_build(baseline), translation_build(branching));
+    }
+
+    #[test]
+    fn the_cache_separates_the_ordered_bvh_box_slabs() {
+        let baseline = mix_shader::emit::Options::default();
+        let ordered = mix_shader::emit::Options { bvh_order_box_slabs: true, ..baseline };
+        assert_ne!(translation_build(baseline), translation_build(ordered));
     }
 
     /// `MIX_DESCRIPTOR_AS_DATA` changes the translation, so the cache

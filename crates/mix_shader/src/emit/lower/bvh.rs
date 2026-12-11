@@ -477,14 +477,26 @@ impl Lower<'_> {
             for a in 0..3 {
                 let dlo = self.s.m.bin(c, Bin::Sub, b[a], ray.origin[a]);
                 let dhi = self.s.m.bin(c, Bin::Sub, b[3 + a], ray.origin[a]);
-                let tlo = self.s.m.bin(c, Bin::Mul, dlo, ray.inv[a]);
-                let thi = self.s.m.bin(c, Bin::Mul, dhi, ray.inv[a]);
-                let pos = self.s.m.cmp(c, pred::OGE, ray.inv[a], zero);
-                let mut n = self.s.m.select(c, pos, tlo, thi);
-                let mut x = self.s.m.select(c, pos, thi, tlo);
+                let inv = ray.inv[a];
+                let (mut n, mut x, pos, ordered) = if self.x.mac.bvh_order_box_slabs {
+                    let pos = self.s.m.cmp(c, pred::OGE, inv, zero);
+                    let dn = self.s.m.select(c, pos, dlo, dhi);
+                    let dx = self.s.m.select(c, pos, dhi, dlo);
+                    let n = self.s.m.bin(c, Bin::Mul, dn, inv);
+                    let x = self.s.m.bin(c, Bin::Mul, dx, inv);
+                    (n, x, pos, Some([dn, dx]))
+                } else {
+                    let tlo = self.s.m.bin(c, Bin::Mul, dlo, inv);
+                    let thi = self.s.m.bin(c, Bin::Mul, dhi, inv);
+                    let pos = self.s.m.cmp(c, pred::OGE, inv, zero);
+                    let n = self.s.m.select(c, pos, tlo, thi);
+                    let x = self.s.m.select(c, pos, thi, tlo);
+                    (n, x, pos, None)
+                };
                 // A ray in the plane (0 * inf) is not bounded by it.
-                for (t, d, open) in [(&mut n, [dlo, dhi], ninf), (&mut x, [dhi, dlo], inf)] {
-                    let d = self.s.m.select(c, pos, d[0], d[1]);
+                let slabs = [(&mut n, [dlo, dhi], ninf), (&mut x, [dhi, dlo], inf)];
+                for (i, (t, d, open)) in slabs.into_iter().enumerate() {
+                    let d = ordered.map_or_else(|| self.s.m.select(c, pos, d[0], d[1]), |values| values[i]);
                     let on = self.s.m.cmp(c, pred::OEQ, d, zero);
                     let undefined = self.s.m.cmp(c, pred::UNO, *t, *t);
                     let both = self.s.m.bin(c, Bin::And, on, undefined);

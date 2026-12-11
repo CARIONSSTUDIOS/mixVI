@@ -219,6 +219,8 @@ pub(crate) struct Mac {
     pub bvh_miss: bool,
     /// Skip the unused intersection calculation for each BVH node type.
     pub bvh_branch_types: bool,
+    /// Select the near and far box distances before multiplying by the inverse ray.
+    pub bvh_order_box_slabs: bool,
     /// A descriptor's dwords that the program only reads as numbers come
     /// from the descriptor's own source rather than stopping the program
     /// (`emit::Options::descriptor_as_data`, [`Lower::view_addresses`],

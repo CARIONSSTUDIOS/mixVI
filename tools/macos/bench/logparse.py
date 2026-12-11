@@ -15,10 +15,10 @@ line, which `docs/reproduce-mixvi.md` uses as the run's anchor:
 `mean_fps` divides the change in frame count by the elapsed time between the
 first and last frame summaries inside the requested window.
 
-So `median_fps` is the median of the windows' median interval, `low5_fps` the median
-of their 95th percentiles, and `low1_fps` the worst interval of the whole window -
-not per-frame percentiles, which mixVI does not print yet. A field the log never
-printed is `None` and reports as `-`.
+With `MIX_METAL_PRESENT_SAMPLES=1`, percentiles combine the individual
+rendered-frame intervals from the selected reports. Older logs use the median
+of each report's p50 and p95 and the worst interval for `low1_fps`. A field the
+log never printed is `None` and reports as `-`.
 
 A game-clock window requires a capture at each endpoint. It uses only reports
 whose present intervals lie wholly between those capture frames.
@@ -81,12 +81,25 @@ def game_window_of(spec):
     return start, end
 
 
+def exact_present_samples(spans, by_frame):
+    """Use the full selected window or fall back to its aggregate reports."""
+    values = []
+    for interval in spans:
+        samples = by_frame.get(interval["frame"])
+        if not samples or len(samples) != interval["samples"]:
+            return []
+        values.extend(samples)
+    values.sort()
+    return values
+
+
 def parse(path, window=None, *, game_window=None):
     start_s, end_s = window_of(window)
     anchor = None
     first = None
     summaries = []
     intervals = []
+    present_samples = {}
     shots = []
     game_frames = {}
     errors = 0
@@ -134,6 +147,12 @@ def parse(path, window=None, *, game_window=None):
                         "max_ms": number(fields.get("max_ms")),
                     }
                 )
+            elif "metal present samples" in line:
+                fields = pairs(line)
+                frame = number(fields.get("frame"))
+                value = fields.get("present_samples_us", "")
+                if frame is not None and re.fullmatch(r"[1-9][0-9]*(?:,[1-9][0-9]*)*", value):
+                    present_samples[frame] = [int(sample) for sample in value.split(",")]
             elif "shot saved" in line:
                 if game_window and (match := GAME_SHOT.search(line)):
                     second, frame = map(int, match.groups())
@@ -234,19 +253,34 @@ def parse(path, window=None, *, game_window=None):
         if guesses:
             result["gpu_errors"] = int(max(guesses))
         if intervals:
-            p50 = [i["p50_ms"] for i in spans if i["p50_ms"] is not None]
-            p95 = [i["p95_ms"] for i in spans if i["p95_ms"] is not None]
-            worst = [i["max_ms"] for i in spans if i["max_ms"] is not None]
-            if p50:
-                result["frame_median_ms"] = round(median(p50), 1)
-                result["median_fps"] = round(1000.0 / median(p50), 2)
-            if p95:
-                result["frame_p95_ms"] = round(median(p95), 1)
-                result["low5_fps"] = round(1000.0 / median(p95), 2)
-            if worst:
-                result["frame_max_ms"] = round(max(worst), 1)
-                result["low1_fps"] = round(1000.0 / max(worst), 2)
-                result["longest_gap_ms"] = round(max(worst), 1)
+            exact = exact_present_samples(spans, present_samples)
+            if exact:
+                def percentile(rank):
+                    return exact[(len(exact) * rank + 99) // 100 - 1] / 1000.0
+
+                p50, p95, p99 = (percentile(rank) for rank in (50, 95, 99))
+                worst = exact[-1] / 1000.0
+                result.update(
+                    frame_median_ms=round(p50, 1), median_fps=round(1000.0 / p50, 2),
+                    frame_p95_ms=round(p95, 1), low5_fps=round(1000.0 / p95, 2),
+                    frame_p99_ms=round(p99, 1), low1_fps=round(1000.0 / p99, 2),
+                    frame_max_ms=round(worst, 1), longest_gap_ms=round(worst, 1),
+                    present_samples=len(exact), frames_within_50_ms=sum(sample <= 50_000 for sample in exact),
+                )
+            else:
+                p50 = [i["p50_ms"] for i in spans if i["p50_ms"] is not None]
+                p95 = [i["p95_ms"] for i in spans if i["p95_ms"] is not None]
+                worst = [i["max_ms"] for i in spans if i["max_ms"] is not None]
+                if p50:
+                    result["frame_median_ms"] = round(median(p50), 1)
+                    result["median_fps"] = round(1000.0 / median(p50), 2)
+                if p95:
+                    result["frame_p95_ms"] = round(median(p95), 1)
+                    result["low5_fps"] = round(1000.0 / median(p95), 2)
+                if worst:
+                    result["frame_max_ms"] = round(max(worst), 1)
+                    result["low1_fps"] = round(1000.0 / max(worst), 2)
+                    result["longest_gap_ms"] = round(max(worst), 1)
         elif result["frames"] is not None:
             # No present intervals: the windows' own mean is all there is.
             rates = [s["fps"] for s in kept if s["fps"] is not None]

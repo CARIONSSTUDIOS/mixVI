@@ -714,6 +714,19 @@ struct Presenting {
     last_report_ns: u64,
 }
 
+struct PresentMicros<'a>(&'a [Duration]);
+
+impl std::fmt::Display for PresentMicros<'_> {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut separator = "";
+        for gap in self.0 {
+            write!(out, "{separator}{}", gap.as_micros().max(1))?;
+            separator = ",";
+        }
+        Ok(())
+    }
+}
+
 impl Presenting {
     fn trace_gap(
         &mut self, gap: Duration, threshold: Duration, now: Instant, args: &PresentArgs,
@@ -771,6 +784,11 @@ impl Presenting {
             p95_ms = format_args!("{:.1}", percentile_ms(95)),
             max_ms = format_args!("{:.1}", percentile_ms(100)),
             "metal present intervals");
+        static RECORD_SAMPLES: OnceLock<bool> = OnceLock::new();
+        if *RECORD_SAMPLES.get_or_init(|| crate::switch::on("MIX_METAL_PRESENT_SAMPLES")) {
+            tracing::info!(frame, present_samples_us = %PresentMicros(&self.present_gaps),
+                "metal present samples");
+        }
         self.present_gaps.clear();
     }
 }

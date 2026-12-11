@@ -2190,7 +2190,7 @@ static int shot_due(u64 now, int *cell)
 // is of ("shot" for a wall second, "game" for a game second) and the title's
 // frame number goes after it.
 static void save_shot(const char *kind, double at, u64 frame, NSUInteger width, NSUInteger height,
-                      const void *bytes, size_t pitch)
+                      const void *bytes, size_t pitch, bool native)
 {
     @autoreleasepool {
         NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
@@ -2205,8 +2205,8 @@ static void save_shot(const char *kind, double at, u64 frame, NSUInteger width, 
                          bytesPerRow:(NSInteger)width * 4
                         bitsPerPixel:32];
         char path[PATH_MAX];
-        snprintf(path, sizeof(path), "%s/%s-%04d-frame-%06llu.png",
-                 shots_dir, kind, (int)at, (unsigned long long)frame);
+        snprintf(path, sizeof(path), "%s/%s-%04d-frame-%06llu%s.png",
+                 shots_dir, kind, (int)at, (unsigned long long)frame, native ? "-native" : "");
         if (!rep) {
             fprintf(stderr, "mix_metal: shot not saved: no bitmap for %s\n", path);
             return;
@@ -2233,6 +2233,44 @@ static void save_shot(const char *kind, double at, u64 frame, NSUInteger width, 
                 (unsigned long long)frame, (double)(now_ns() - first_present_ns) / 1e9,
                 on_game ? ", " : "", at, on_game ? " game s" : "");
     }
+}
+
+// Capture only scheduled shots. In frame generation the primary drawable can
+// show an interpolated frame, while the follow-up shows the real source.
+static id<MTLBuffer> read_shot(id<MTLCommandBuffer> commands, id<MTLTexture> target, size_t *pitch)
+{
+    *pitch = ((size_t)target.width * 4 + 255) & ~(size_t)255;
+    id<MTLBuffer> buffer = [device newBufferWithLength:*pitch * target.height
+                                              options:MTLResourceStorageModeShared];
+    if (!buffer) {
+        fprintf(stderr, "mix_metal: shot not saved: no buffer for the %lux%lu frame\n",
+                (unsigned long)target.width, (unsigned long)target.height);
+        return nil;
+    }
+    id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
+    if (!blit) return nil;
+    [blit copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+               sourceSize:MTLSizeMake(target.width, target.height, 1)
+                 toBuffer:buffer destinationOffset:0 destinationBytesPerRow:*pitch
+     destinationBytesPerImage:*pitch * target.height];
+    [blit endEncoding];
+    return buffer;
+}
+
+// PNG encoding can take longer than the interval between the two presents.
+// Keep it off their completion queues when recording frame-generation pairs.
+static void save_pair_shot(const char *kind, double at, u64 frame, NSUInteger width, NSUInteger height,
+                           id<MTLBuffer> buffer, size_t pitch, bool native)
+{
+    static dispatch_queue_t io;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        io = dispatch_queue_create("mix.metal.shots", attr);
+    });
+    dispatch_async(io, ^{
+        save_shot(kind, at, frame, width, height, buffer.contents, pitch, native);
+    });
 }
 
 // AppKit owns these dimensions. The present thread keeps the same drawable
@@ -4214,28 +4252,8 @@ static NTSTATUS present(void *p)
             shot_kind = "game";
             shot_at = games_at[shot_cell];
         }
-        if (shot != SHOT_NONE) {
-            shot_pitch = ((size_t)target.width * 4 + 255) & ~(size_t)255;
-            shot_buffer = [device newBufferWithLength:shot_pitch * target.height
-                                              options:MTLResourceStorageModeShared];
-            if (!shot_buffer) {
-                fprintf(stderr, "mix_metal: shot not saved: no %lu MiB buffer for the %lux%lu frame\n",
-                        (unsigned long)(shot_pitch * target.height / (1024 * 1024)),
-                        (unsigned long)target.width, (unsigned long)target.height);
-            } else {
-                id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
-                [blit copyFromTexture:target
-                          sourceSlice:0
-                          sourceLevel:0
-                         sourceOrigin:MTLOriginMake(0, 0, 0)
-                           sourceSize:MTLSizeMake(target.width, target.height, 1)
-                             toBuffer:shot_buffer
-                    destinationOffset:0
-               destinationBytesPerRow:shot_pitch
-             destinationBytesPerImage:shot_pitch * target.height];
-                [blit endEncoding];
-            }
-        }
+        if (shot != SHOT_NONE) shot_buffer = read_shot(commands, target, &shot_pitch);
+        bool pair_shot = shot_buffer && env_u64("MIX_METAL_CAPTURE_FRAMEGEN_PAIR", 0) == 1;
         // `a` is the caller's stack struct: copy what the handler needs.
         u64 shot_frame = a->frame;
         // The generated frame is the midpoint of the interval that ends at this present, so
@@ -4254,8 +4272,10 @@ static NTSTATUS present(void *p)
             if (done.status == MTLCommandBufferStatusError) {
                 report_presentation_error(done, PRESENT_PRIMARY, shot_frame);
             } else if (shot_buffer && done.status == MTLCommandBufferStatusCompleted) {
-                save_shot(shot_kind, shot_at, shot_frame, target.width, target.height,
-                          shot_buffer.contents, shot_pitch);
+                if (pair_shot)
+                    save_pair_shot(shot_kind, shot_at, shot_frame, target.width, target.height, shot_buffer, shot_pitch, false);
+                else
+                    save_shot(shot_kind, shot_at, shot_frame, target.width, target.height, shot_buffer.contents, shot_pitch, false);
             }
             if (headless()) dispatch_semaphore_signal(in_flight);
             int repeated = 0;
@@ -4309,11 +4329,24 @@ static NTSTATUS present(void *p)
                             [enc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                         }
                         [enc2 endEncoding];
+                        size_t native_pitch = 0;
+                        NSUInteger native_width = 0, native_height = 0;
+                        id<MTLBuffer> native_shot = nil;
+                        if (pair_shot) {
+                            id<MTLTexture> native_target = d2.texture;
+                            native_width = native_target.width;
+                            native_height = native_target.height;
+                            native_shot = read_shot(cb2, native_target, &native_pitch);
+                        }
                         [cb2 addCompletedHandler:^(id<MTLCommandBuffer> followup) {
-                            if (followup.status == MTLCommandBufferStatusCompleted)
+                            if (followup.status == MTLCommandBufferStatusCompleted) {
                                 atomic_fetch_add_explicit(&fg_2nd_shown, 1, memory_order_relaxed);
-                            else if (followup.status == MTLCommandBufferStatusError)
+                                if (native_shot)
+                                    save_pair_shot(shot_kind, shot_at, shot_frame, native_width, native_height,
+                                                   native_shot, native_pitch, true);
+                            } else if (followup.status == MTLCommandBufferStatusError) {
                                 report_presentation_error(followup, PRESENT_FOLLOWUP, shot_frame);
+                            }
                         }];
                         [cb2 presentDrawable:d2];
                         [cb2 commit];

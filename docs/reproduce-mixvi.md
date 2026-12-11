@@ -1093,6 +1093,14 @@ The earlier 155-second guarded repeat restored the arrest shot at the same +110 
 
 Two later visible 195-second M4 runs both evaluated frame pairs throughout the FPS range. The second added the guard's full-color check and protection for pixels that already match in both real frames. Preparation resolved 28,163 of 28,164 pipelines with zero archive write failures in both runs. They logged 2,969 and 2,779 extra presents, with zero timing skips or logged Metal command errors in either run. The later capture of the same arrest dialogue showed less tearing across the hat and arm, with some artifacts at their edges and dark skin still visible on the other character. From +105 to +165 game seconds the native median was 11.87 and 10.91 FPS, with p95 at 130.5 and 171.7 ms. The first and second runs had peaks of 7,497 and 7,508 MiB of system swap. The guard passed the added native pixel fixture for a false translation while keeping valid translation interpolated. The run did not cover prison or bank motion.
 
+#### Compare native and interpolated frames
+
+Keep frame generation enabled and set `MIX_METAL_CAPTURE_FRAMEGEN_PAIR=1` alongside `MIX_SHOTS` and `MIX_SHOT_GAME`, or pass it via `--set` on the visible benchmark. When a capture has a generated primary and a native follow-up, both PNGs use the same game time and title frame number. The native file ends in `-native.png`. A compare pair needs both files. The pacer can skip a follow-up when the next present takes precedence, and a whole-frame confidence rejection already displays the native pixels in the primary. Keep both PNGs local.
+
+On the 200-second open-world replay from the imported save, the +93-second interpolated image broke up a pedestrian's shadow and the curb. Those edges were intact in the same title frame's native follow-up. Over +55–110 and +110–167 game seconds, median rendered FPS was 7.92 and 9.94, and p95 was 325.8 and 251.1 ms. Peak title Metal allocation was 7,788 MiB and system swap peaked at 7,733 MiB. The replay logged one discarded Metal command buffer and completed with 2,324 extra frames and zero timing skips. This capture locates one movement artifact in interpolation. Continue checking surface visibility and upload latency in the native captures.
+
+The follow-up moved PNG encoding to a separate queue in pair-capture mode. The 200-second replay saved 12 pairs and completed with 2,013 extra presents, zero timing skips and zero Metal command errors. It reached fewer capture times than the first run, so use the result to verify the capture path.
+
 ### Ray intersection branches on native Metal
 
 Set `MIX_BVH_BRANCH_TYPES=1` to translate a ray intersection so each lane runs only the triangle or box calculation for its node type. Instance and procedural nodes take the existing miss result. The switch is off by default and uses separate shader cache keys.

@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## macbox-gdk comparison and combined replay (11 December 2026)
+
+The native Metal clock now initializes once, and dirty-row tracking computes the same column range without a per-column scan. Three further changes remain opt-in after a combined opening-to-bank replay showed black faces in one opening capture, long frame gaps and persistent teller overexposure. [Source comparison and verification](docs/reproduce-mixvi.md#srt54558-macbox-gdk-combined-replay)
+
 ## Texture detiling worker scheduling (11 December 2026)
 
 The scheduling trial shortened the longest present gap from 293 to 236 ms during the arrest. Later in the opening it increased the longest gap from 161 to 596 ms. The draft was dropped after the comparison. [Replay and measurements](docs/reproduce-mixvi.md#texture-detiling-worker-scheduling)

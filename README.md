@@ -8,6 +8,8 @@ The checkout contains the runtime source, build scripts and launcher. A fresh se
 
 ## Performance on the base M4
 
+The macbox-gdk comparison added thread-safe Metal clock initialization and faster dirty-row bounds. A combined replay also exercised three opt-in changes for rectangle retries, idle DirectStorage scratch and periodic cleanup. The replay reached the teller, where lighting still clipped and the measured window ran at 9.86 median rendered FPS. [Upstream comparison and replay](docs/reproduce-mixvi.md#srt54558-macbox-gdk-combined-replay)
+
 On Wine 11 under Rosetta 2, opt-in texture upload priority restored the affected skin in three opening replays at 1080p spatial MetalFX. A separate opt-in shared-staging run reached the teller with zero logged Metal command errors through that checkpoint. It measured 12.63 median rendered FPS in the prison cell and 9.70 across the bank sequence. Long transition stalls, high swap and clipped bank highlights remain. [Opening replay](docs/reproduce-mixvi.md#opening-character-pipeline-readiness) · [Shared-staging replay](docs/reproduce-mixvi.md#wine-11-repeat-through-the-prison)
 
 In a longer Wine 11 comparison, moving completed whole texture reads directly into upload staging improved prison-cell throughput from 10.69 to 13.02 rendered FPS. The same trial had worse frame pacing at the teller and used more CPU staging at the prison checkpoint. Both runs reproduced the clipped bank highlights. The switch stays opt-in. [Whole-read replay](docs/reproduce-mixvi.md#whole-texture-reads-through-the-bank)

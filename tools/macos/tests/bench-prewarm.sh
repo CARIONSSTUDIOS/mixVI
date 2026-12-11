@@ -17,7 +17,15 @@ printf '%s %s\n' "$MIX_PREWARM" "$*" >> "$FIXTURE_CALLS"
 [ "${1:-}" = --prepare ] || {
     if [ -n "${FIXTURE_APP_PREWARM:-}" ]; then
         printf 'mixVI launcher: starting prewarm\n'
-        if [ "$FIXTURE_APP_PREWARM" = passed ]; then
+        if [ "$FIXTURE_APP_PREWARM" != stalled ]; then
+            log_dir="$(dirname "$FIXTURE_CALLS")/native logs"
+            mkdir -p "$log_dir"
+            : > "$log_dir/game.log"
+            : > "$log_dir/stdout.log"
+            if [ "$FIXTURE_APP_PREWARM" = passed ]; then
+                printf 'fixture started\n' > "$log_dir/stdout.log"
+            fi
+            printf 'mixVI logs at %s\n' "$log_dir"
             printf 'mixVI launcher: prewarm passed\nmixVI launcher: Wine started\n'
         fi
         exec sleep 8
@@ -112,6 +120,12 @@ if bench prewarm-timeout --seconds 1 > "$fixture/prewarm-timeout.out"; then
     exit 1
 fi
 grep -q 'status=prewarm-timeout:-15 bounded=1' "$fixture/prewarm-timeout/status.txt"
+export FIXTURE_APP_PREWARM=wine-blocked
+if bench startup-timeout --seconds 1 > "$fixture/startup-timeout.out"; then
+    echo 'Wine without output unexpectedly passed' >&2
+    exit 1
+fi
+grep -q 'status=startup-timeout:-15 bounded=1' "$fixture/startup-timeout/status.txt"
 export FIXTURE_APP_PREWARM=passed
 bench game-bound --seconds 1 > "$fixture/game-bound.out"
 unset FIXTURE_APP_PREWARM

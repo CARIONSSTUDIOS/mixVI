@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Game Mode startup measurements (11 December 2026)
+
+The launcher can opt in to validating shaders and pipelines before opening the Game Mode app. The benchmark distinguishes a preparation timeout from a Wine startup timeout. In the M4 trial, Game Mode spawned Wine after reusing the prepared cache, and the macOS loader stalled opening the Wine executable in Documents. [Bounded opening test](docs/reproduce-mixvi.md#repeat-a-bounded-opening-test)
+
 ## DirectStorage file lifetime (11 December 2026)
 
 The opt-in worker handles now close when the title releases the archive. Each worker still opens its own handle and falls back to the shared handle if the private open fails. [DirectStorage comparison](docs/reproduce-mixvi.md#directstorage-worker-handles)

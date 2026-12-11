@@ -16,6 +16,8 @@ With a game log, the runner marks a fatal Metal error as `gpu-fault:<code>`
 and an unhandled Windows exception as `title-crash:<code>`, even if the
 launcher exits successfully. The time bound reports `prewarm-timeout:<code>`
 when the Game Mode launcher began preparation and still has not finished it.
+It reports `startup-timeout:<code>` when the app spawned Wine and both Wine
+output logs are still empty.
 """
 
 import argparse
@@ -36,7 +38,21 @@ RUN_FAULT = re.compile(
     rb"|wine: Unhandled (?:page fault|exception)\b))",
     re.MULTILINE,
 )
-PREWARM_EVENT = re.compile(rb"^mixVI launcher: (starting prewarm|prewarm passed)$", re.MULTILINE)
+LAUNCH_EVENT = re.compile(
+    rb"^(?:mixVI logs at (?P<log_dir>/[^\n]+)"
+    rb"|mixVI launcher: (?P<stage>starting prewarm|prewarm passed|Wine started))$",
+    re.MULTILINE,
+)
+
+
+def wine_output_empty(log_dir):
+    try:
+        return all(
+            os.path.getsize(os.path.join(log_dir, name)) == 0
+            for name in ("game.log", "stdout.log")
+        )
+    except OSError:
+        return False
 
 
 def wait_for_run(child, deadline, log):
@@ -48,7 +64,9 @@ def wait_for_run(child, deadline, log):
             return None, "bounded"
 
     pending = b""
+    log_dir = None
     prewarming = False
+    wine_started = False
     while True:
         code = child.poll()
         data = pending + log.read()
@@ -68,11 +86,19 @@ def wait_for_run(child, deadline, log):
             return code, "title-crash"
         if code is not None:
             return code, "exited"
-        for event in PREWARM_EVENT.finditer(data, 0, end):
-            prewarming = event[1] == b"starting prewarm"
+        for event in LAUNCH_EVENT.finditer(data, 0, end):
+            if event["log_dir"] is not None:
+                log_dir = os.fsdecode(event["log_dir"])
+            else:
+                prewarming = event["stage"] == b"starting prewarm"
+                wine_started = event["stage"] == b"Wine started"
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return None, "prewarm-timeout" if prewarming else "bounded"
+            if prewarming:
+                return None, "prewarm-timeout"
+            if wine_started and log_dir is not None and wine_output_empty(log_dir):
+                return None, "startup-timeout"
+            return None, "bounded"
         pending = data[end:]
         time.sleep(min(0.25, remaining))
 
@@ -194,7 +220,7 @@ def main(argv):
             log.close()
     stop.set()
     elapsed = time.monotonic() - started
-    bounded = reason in {"bounded", "prewarm-timeout"}
+    bounded = reason in {"bounded", "prewarm-timeout", "startup-timeout"}
     summary = f"elapsed={elapsed:.1f} status={status_text} bounded={int(bounded)}"
     print(summary, file=sys.stderr)
     if args.status:

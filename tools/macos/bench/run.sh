@@ -258,5 +258,5 @@ python3 "$here/report.py" --log "$out/game.log" --results "$reports/results.tsv"
     --arm "$arm" --batch "$batch" --seconds "$seconds" --window "$window" \
     --exit "$run_exit" --samples "$out/samples.tsv" --scene "$scene" --shots "$shots_dir"
 echo "run.sh: $label started $started, $status_text, log $out/game.log" >&2
-case "$run_exit" in gpu-fault:*|title-crash:*|prewarm-timeout:*) exit 1 ;; esac
+case "$run_exit" in gpu-fault:*|title-crash:*|prewarm-timeout:*|startup-timeout:*) exit 1 ;; esac
 exit 0

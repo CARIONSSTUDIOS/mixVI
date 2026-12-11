@@ -7,6 +7,7 @@
 - Horia73 and the [macbox-gdk contributors](https://github.com/srt54558/macbox-gdk) contributed Metal fixes including deferred creation of writable depth copies. [Upstream change](https://github.com/srt54558/macbox-gdk/commit/2df13f8b1e9e3b2cfdd60f51da5678ef0ed98907)
 - DaMa02 contributed the once-only Metal clock and dirty-row bounds. dankotatml contributed the lazy rectangle-pipeline retry. The srt54558 fork contributed the idle DirectStorage scratch policy and the periodic sweep staggering. [Clock](https://github.com/srt54558/macbox-gdk/pull/169) · [Dirty rows](https://github.com/srt54558/macbox-gdk/pull/150) · [Rectangle retry](https://github.com/srt54558/macbox-gdk/pull/105) · [Scratch](https://github.com/srt54558/macbox-gdk/commit/f0118a94) · [Sweeps](https://github.com/srt54558/macbox-gdk/commit/93de3b79)
 - Ahmet Dedeler contributed the progress-based GPU wait after an error that MIXVI adapts for its shared event and completion callbacks. [Upstream recovery fix](https://github.com/srt54558/macbox-gdk/pull/113)
+- DaMa02 fixed the physical-page read path so that a request with an unknown page keeps the GPU waits for the valid pages. [Upstream fix](https://github.com/srt54558/macbox-gdk/pull/195)
 - Stefa008 fixed retained CPU staging memory in the texture streamer and added separate reporting for loaded and streamed handles (PR #132).
 - potatobeyonddefeat contributed newest-first Metal archive loading (PR #152).
 - lilshit123 contributed the opt-in shader NaN handling for native Metal (PR #134).

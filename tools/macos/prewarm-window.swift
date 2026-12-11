@@ -99,6 +99,10 @@ final class PrewarmWindow: NSObject {
         } else if line.hasPrefix("mixVI archive write failures "),
                   let count = Int(line.dropFirst("mixVI archive write failures ".count)), count > 0 {
             library.stringValue = "\(count) pipeline archive writes failed"
+        } else if line == "mixVI prewarm retrying archives" {
+            library.stringValue = "Retrying Metal archive validation"
+            pipelines.stringValue = "Checking rebuilt pipelines"
+            progress.doubleValue = 0
         } else if let statistics = line.range(of: "; all files so far: ") {
             cache.stringValue = String(line[statistics.upperBound...])
             if let (count, percent) = phaseProgress(line, kind: "containers") {

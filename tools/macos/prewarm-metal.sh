@@ -151,6 +151,7 @@ profile=$(
     env | LC_ALL=C sort | sed -n \
         -e '/^MIX_PREWARM_WINDOW=/d; /^MIX_PREWARM_LOG_FILE=/d; /^MIX_PREWARM_BUILD_ROOT=/d' \
         -e '/^MIX_PREWARM_SEED_EARLY=/d; /^MIX_PREWARM_IN_APP=/d' \
+        -e '/^MIX_PREWARM_RETRY_ARCHIVE=/d' \
         -e '/^MIX_METAL_SPARSE_SLOT_LOOKUPS=/d' \
         -e '/^MIX_METAL_PRESENT_SAMPLES=/d' \
         -e '/^MIX_LARP_REUSE_WHOLE_READ=/d' \
@@ -257,49 +258,87 @@ else
     printf 'Metal prewarm: preparing shaders and pipelines for this build and profile\n' >&2
 fi
 printf 'Metal prewarm: log at %s\n' "$log" >&2
+: >"$log"
 start_loading
-status=0
-# Offline preparation waits for every archive addition when the write queue
-# fills. Gameplay can continue to use its asynchronous queue.
-MIX_METAL_PREBUILD_ARCHIVE="$archive_prebuild" \
-    MIX_METAL_EXTEND_ARCHIVE="$archive_extension" \
-    "$wine" "$exe" translate "Z:$pack_path" "Z:$title_path" \
-    --cache --pipelines >"$log" 2>&1 || status=$?
-summary=$(sed -n '/^pipelines  *[0-9][0-9]* in the pack, .*: [1-9][0-9]* native Metal pipeline states resolved (complete)$/p' "$log")
-if [ "$status" -ne 0 ]; then
-    tail -12 "$log" >&2
-    fail "prebuild exited with status $status"
-fi
-if [ "$rebuild" = 1 ]; then
-    translated=$(sed -n '/^containers .*: 0 already cached, [1-9][0-9]* translated, [0-9][0-9]* refused$/p' "$log")
-    [ -n "$translated" ] || fail 'the shader rebuild did not report a fresh translation pass'
-    printf '%s\n' "$translated" >&2
-fi
-[ -n "$summary" ] || fail 'prebuild did not finish resolving native Metal pipelines'
-queued=$(sed -n 's/.* of \([0-9][0-9]*\) pipelines to make (100%), .* native Metal states resolved$/\1/p' "$log" | tail -1)
-resolved=$(printf '%s\n' "$summary" | sed -n 's/.*: \([0-9][0-9]*\) native Metal pipeline states resolved (complete)$/\1/p')
-[ "$queued" = "$resolved" ] || fail "prebuild resolved ${resolved:-0} of ${queued:-unknown} queued pipelines"
-total=$(printf '%s\n' "$summary" | sed -n 's/^pipelines  *\([0-9][0-9]*\) in the pack,.*/\1/p')
-[ "$total" -ge "$resolved" ] || fail 'prebuild returned inconsistent pipeline coverage'
-coverage="mixVI prewarm coverage $resolved $total"
-shader_coverage=$(sed -n '/^mixVI shader coverage [0-9][0-9]* [0-9][0-9]*$/p' "$log" | tail -1)
-lost_entries=$(sed -nE '/^mix_metal: prebuild archive queue .*[[:space:]](saturated_skips|rescue_dropped)=[1-9][0-9]*/p' "$log")
-write_failures=$(sed -nE 's/^mix_metal: prebuild archive queue .* write_failures=([1-9][0-9]*) .*/\1/p' "$log" | tail -1)
+
+read_pass() {
+    tail -n "+$pass_start" "$log"
+}
+
+pass_start=1
+pass_rebuild=$rebuild
 archive_warning=
-if [ -n "$write_failures" ]; then
-    sed -nE '/^mix_metal: binary archive (addition|replacement|serialization|Metal 4 serialization) failed/p' "$log" >&2
+while :; do
+    status=0
+    # Keep the same cache paths for a retry. Offline preparation waits for
+    # archive additions when the write queue fills.
+    MIX_PREWARM_REBUILD="$pass_rebuild" MIX_METAL_PREBUILD_ARCHIVE="$archive_prebuild" \
+        MIX_METAL_EXTEND_ARCHIVE="$archive_extension" \
+        "$wine" "$exe" translate "Z:$pack_path" "Z:$title_path" \
+        --cache --pipelines >>"$log" 2>&1 || status=$?
+    if [ "$status" -ne 0 ]; then
+        tail -12 "$log" >&2
+        fail "prebuild exited with status $status"
+    fi
+    if [ "$pass_rebuild" = 1 ]; then
+        translated=$(read_pass | sed -n '/^containers .*: 0 already cached, [1-9][0-9]* translated, [0-9][0-9]* refused$/p')
+        [ -n "$translated" ] || fail 'the shader rebuild did not report a fresh translation pass'
+        printf '%s\n' "$translated" >&2
+    fi
+    summary=$(read_pass | sed -n '/^pipelines  *[0-9][0-9]* in the pack, .*: [1-9][0-9]* native Metal pipeline states resolved (complete)$/p')
+    [ -n "$summary" ] || fail 'prebuild did not finish resolving native Metal pipelines'
+    queued=$(read_pass | sed -n 's/.* of \([0-9][0-9]*\) pipelines to make (100%), .* native Metal states resolved$/\1/p' | tail -1)
+    resolved=$(printf '%s\n' "$summary" | sed -n 's/.*: \([0-9][0-9]*\) native Metal pipeline states resolved (complete)$/\1/p')
+    [ "$queued" = "$resolved" ] || fail "prebuild resolved ${resolved:-0} of ${queued:-unknown} queued pipelines"
+    total=$(printf '%s\n' "$summary" | sed -n 's/^pipelines  *\([0-9][0-9]*\) in the pack,.*/\1/p')
+    [ "$total" -ge "$resolved" ] || fail 'prebuild returned inconsistent pipeline coverage'
+    coverage="mixVI prewarm coverage $resolved $total"
+    shader_coverage=$(read_pass | sed -n '/^mixVI shader coverage [0-9][0-9]* [0-9][0-9]*$/p' | tail -1)
+    lost_entries=$(read_pass | sed -nE '/^mix_metal: prebuild archive queue .*[[:space:]](saturated_skips|rescue_dropped)=[1-9][0-9]*/p')
+    if [ -n "$lost_entries" ]; then
+        printf '%s\n' "$lost_entries" >&2
+        fail 'prebuild could not save every queued Metal pipeline'
+    fi
+    write_failures=$(read_pass | sed -nE 's/^mix_metal: prebuild archive queue .* write_failures=([0-9]+) .*/\1/p' | tail -1)
+    if [ "$pass_start" -gt 1 ]; then
+        unresolved=$(read_pass | sed -n '/^  unresolved shader-pack record /p' | LC_ALL=C sort)
+        [ "$coverage" = "$first_coverage" ] && [ "$shader_coverage" = "$first_shader_coverage" ] &&
+            [ "$unresolved" = "$first_unresolved" ] ||
+            fail 'archive retry changed shader or pipeline coverage'
+        [ -n "$write_failures" ] || fail 'archive retry did not report archive writes'
+    fi
+    [ -n "$write_failures" ] && [ "$write_failures" != 0 ] || break
+    archive_errors=$(read_pass | sed -nE '/^mix_metal: binary archive (addition|replacement|serialization|Metal 4 serialization) failed/p')
+    printf '%s\n' "$archive_errors" >&2
     printf 'Metal prewarm: %s pipeline archive writes failed during preparation\n' "$write_failures" >&2
-    [ "$strict_archive_writes" != 1 ] || fail 'prebuild could not save every queued Metal pipeline'
-    archive_warning="mixVI archive write failures $write_failures"
-    printf '\n%s\n' "$archive_warning" >>"$log"
-fi
-if [ -n "$lost_entries" ]; then
-    printf '%s\n' "$lost_entries" >&2
-    fail 'prebuild could not save every queued Metal pipeline'
-fi
-shader_dir=$(sed -n 's/^cache  *\(.*\) ([0-9][0-9]* MB)$/\1/p' "$log")
+    if [ "$strict_archive_writes" != 1 ]; then
+        archive_warning="mixVI archive write failures $write_failures"
+        printf '\n%s\n' "$archive_warning" >>"$log"
+        break
+    fi
+    # The Metal serializer can reject a mixed archive on the cold pass. Keep
+    # the first pass's shaders, and allow one check in a fresh Wine process.
+    if [ "${MIX_PREWARM_RETRY_ARCHIVE:-0}" != 1 ] || [ "$pass_rebuild" != 1 ] ||
+        ! printf '%s\n' "$archive_errors" | grep -q "^mix_metal: binary archive serialization failed .*expecting 'mesh' stage in pipeline"; then
+        fail 'prebuild could not save every queued Metal pipeline'
+    fi
+    first_coverage=$coverage
+    first_shader_coverage=$shader_coverage
+    first_unresolved=$(read_pass | sed -n '/^  unresolved shader-pack record /p' | LC_ALL=C sort)
+    printf 'Metal prewarm: retrying archive serialization with the rebuilt shaders\n' >&2
+    printf '\nmixVI prewarm retrying archives\n' >>"$log"
+    pass_start=$(( $(wc -l <"$log") + 1 ))
+    pass_rebuild=0
+done
+shader_dir=$(read_pass | sed -n 's/^cache  *\(.*\) ([0-9][0-9]* MB)$/\1/p')
 [ -n "$shader_dir" ] || fail 'prebuild did not report its shader-cache directory'
 shader_dir=$(posix_path "$shader_dir")
+if [ "$rebuild" = 1 ]; then
+    case "$shader_dir" in
+        "$build_dir"/shaders/*) ;;
+        *) fail 'prebuild reported shaders outside the rebuild directory' ;;
+    esac
+fi
 archives=$(list_metal_archives)
 has_shader_entries "$shader_dir" && [ -n "$archives" ] || fail 'prepared shaders or Metal archives are missing'
 remember_early_pipelines "$shader_dir"

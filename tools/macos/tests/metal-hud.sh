@@ -216,6 +216,9 @@ set -eu
 [ "$MIX_METAL_EXTEND_ARCHIVE" = "${FIXTURE_ARCHIVE_EXTEND:-1}" ]
 printf 'warm\n' >> "$FIXTURE_WARM_CALLS"
 shader_cache="$FIXTURE_SHADER_CACHE"
+archive_failures=${FIXTURE_ARCHIVE_WRITE_FAILURES:-0}
+pack_total=3
+unresolved='Compute(2646)'
 if [ "${MIX_PREWARM_REBUILD:-0}" = 1 ]; then
     shader_cache="${MIX_SHADER_CACHE_DIR#Z:}/fixture"
     archive="$MIX_METAL_CACHE/metal-cache-v1-fixture/pipelines.metallib"
@@ -231,12 +234,27 @@ if [ "${MIX_PREWARM_REBUILD:-0}" = 1 ]; then
         printf 'containers  2 in 0.1 s: 0 already cached, 1 translated, 1 refused\n'
     fi
 fi
+if [ -n "${FIXTURE_MESH_ARCHIVE_FAILURE:-}" ]; then
+    if [ "${MIX_PREWARM_REBUILD:-0}" = 0 ]; then
+        shader_cache="${MIX_SHADER_CACHE_DIR#Z:}/fixture"
+        [ -s "$shader_cache/ab/entry" ]
+        [ -s "$MIX_METAL_CACHE/metal-cache-v1-fixture/pipelines.metallib" ]
+        printf 'containers  2 in 0.1 s: 1 already cached, 0 translated, 1 refused, 1 cached refusals\n'
+        [ "$FIXTURE_MESH_ARCHIVE_FAILURE" != degraded ] || pack_total=4
+        [ "$FIXTURE_MESH_ARCHIVE_FAILURE" != different ] || unresolved='Compute(2647)'
+    fi
+    if [ "${MIX_PREWARM_REBUILD:-0}" = 1 ] || [ "$FIXTURE_MESH_ARCHIVE_FAILURE" = always ]; then
+        archive_failures=2
+        printf "mix_metal: binary archive serialization failed (expecting 'mesh' stage in pipeline no. '12')\n"
+    fi
+fi
 printf 'cache  %s (1 MB)\n' "$shader_cache"
 printf 'mixVI shader coverage 1 2\n'
 printf 'mix_metal: prebuild archive queue waits=0 saturated_skips=%s rescue_dropped=%s write_failures=%s hits=0 misses=1\n' \
-    "${FIXTURE_ARCHIVE_SKIPS:-0}" "${FIXTURE_ARCHIVE_DROPS:-0}" "${FIXTURE_ARCHIVE_WRITE_FAILURES:-0}"
+    "${FIXTURE_ARCHIVE_SKIPS:-0}" "${FIXTURE_ARCHIVE_DROPS:-0}" "$archive_failures"
 printf '%s\n' "${FIXTURE_QUEUED:-1} of ${FIXTURE_QUEUED:-1} pipelines to make (100%), 1 native Metal states resolved" \
-    'pipelines  3 in the pack, fixture: 1 native Metal pipeline states resolved (complete)'
+    "pipelines  $pack_total in the pack, fixture: 1 native Metal pipeline states resolved (complete)" \
+    "  unresolved shader-pack record $unresolved: pack compute program uses a wave halt"
 EOF
 chmod +x "$fixture/bin/prebuild"
 warm() {
@@ -344,6 +362,31 @@ third=$(warm)
 [ "$third" != "$second" ]
 [ ! -e "$third/pipelines/early-pipelines.txt" ]
 [ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 8 ]
+
+printf '# verify cold mesh archive recovery\n' >> mix.toml
+archive_retry_build=$(MIX_METAL_STRICT_ARCHIVE_WRITES=1 MIX_PREWARM_RETRY_ARCHIVE=1 \
+    FIXTURE_MESH_ARCHIVE_FAILURE=once FIXTURE_WARM_CALLS="$fixture/archive-retry-calls" \
+    MIX_PREWARM_LOG_FILE="$fixture/archive-retry.log" warm)
+[ -s "$archive_retry_build/shaders/fixture/ab/entry" ]
+grep -qx 'mixVI prewarm retrying archives' "$fixture/archive-retry.log"
+grep -qx 'mixVI prewarm coverage 1 3' "$fixture/archive-retry.log"
+[ "$(MIX_METAL_STRICT_ARCHIVE_WRITES=1 FIXTURE_WARM_CALLS="$fixture/archive-retry-calls" warm)" = "$archive_retry_build" ]
+[ "$(wc -l < "$fixture/archive-retry-calls")" -eq 2 ]
+
+for outcome in always degraded different; do
+    printf '# %s archive retry\n' "$outcome" >> mix.toml
+    if (MIX_METAL_STRICT_ARCHIVE_WRITES=1 MIX_PREWARM_RETRY_ARCHIVE=1 \
+        FIXTURE_MESH_ARCHIVE_FAILURE="$outcome" FIXTURE_WARM_CALLS="$fixture/failed-$outcome-calls" \
+        MIX_PREWARM_LOG_FILE="$fixture/failed-$outcome.log" warm) >"$fixture/failed-$outcome.out" 2>&1; then
+        echo 'strict preparation accepted a failed archive retry' >&2
+        exit 1
+    fi
+    [ "$(wc -l < "$fixture/failed-$outcome-calls")" -eq 2 ]
+    if grep -q '^mixVI prewarm coverage ' "$fixture/failed-$outcome.log"; then exit 1; fi
+done
+grep -q 'prebuild could not save every queued Metal pipeline' "$fixture/failed-always.out"
+grep -q 'archive retry changed shader or pipeline coverage' "$fixture/failed-degraded.out"
+grep -q 'archive retry changed shader or pipeline coverage' "$fixture/failed-different.out"
 
 unset MIX_PREWARM_REBUILD
 printf '# unique archive warning profile\n' >> mix.toml

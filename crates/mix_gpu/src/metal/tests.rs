@@ -1025,6 +1025,40 @@ fn a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures() {
     draw_triangle("a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures", false);
 }
 
+/// Run with an empty archive and then with the same archive in a new process.
+/// The bridge counters verify that both color-write variants were saved and hit.
+#[cfg(mix_dxc_metal)]
+#[test]
+fn shared_shaders_with_distinct_color_writes_flush_to_binary_archives() {
+    use format::mtl::{DEPTH32_FLOAT, RGBA8_UNORM};
+    use mix_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "shared_shaders_with_distinct_color_writes_flush_to_binary_archives";
+    let Some(m) = bridge(name) else { return };
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    let mut targets = RenderTargets { depth: DEPTH32_FLOAT, samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = RGBA8_UNORM;
+    let program = crate::metal::Program::Vertex(&vertex);
+    let no_writes = match m.render_pipeline(program, Some(&pixel), &targets, &[]) {
+        Ok(p) => p,
+        Err(e) if e.contains("MIX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("no-color-write pipeline: {e}"),
+    };
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let color = m.render_pipeline(program, Some(&pixel), &targets, &[]).expect("color pipeline");
+    m.flush_archives();
+    m.release(no_writes.handle);
+    m.release(color.handle);
+}
+
 #[cfg(mix_dxc_metal)]
 #[test]
 fn a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures() {

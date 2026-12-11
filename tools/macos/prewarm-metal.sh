@@ -54,8 +54,12 @@ posix_path() {
 
 list_metal_archives() {
     for archive in "$cache_dir"/metal-cache-v1-f*/pipelines*.metallib; do
+        case "$archive" in
+            */pipelines-metal4-*) [ "${MIX_METAL4_PREBUILD_ARCHIVE:-0}" = 1 ] || continue ;;
+        esac
         [ ! -s "$archive" ] || printf '%s\n' "$archive"
     done
+    return 0
 }
 
 has_shader_entries() {
@@ -277,7 +281,7 @@ lost_entries=$(sed -nE '/^mix_metal: prebuild archive queue .*[[:space:]](satura
 write_failures=$(sed -nE 's/^mix_metal: prebuild archive queue .* write_failures=([1-9][0-9]*) .*/\1/p' "$log" | tail -1)
 archive_warning=
 if [ -n "$write_failures" ]; then
-    sed -nE '/^mix_metal: binary archive (addition|replacement|serialization) failed/p' "$log" >&2
+    sed -nE '/^mix_metal: binary archive (addition|replacement|serialization|Metal 4 serialization) failed/p' "$log" >&2
     printf 'Metal prewarm: %s pipeline archive writes failed during preparation\n' "$write_failures" >&2
     [ "$strict_archive_writes" != 1 ] || fail 'prebuild could not save every queued Metal pipeline'
     archive_warning="mixVI archive write failures $write_failures"

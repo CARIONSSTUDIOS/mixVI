@@ -63,6 +63,7 @@ unset MTL_HUD_ENABLED MIX_METAL_HUD MIX_METAL_FPS_OVERLAY MIX_ALPHA_LIGHT MIX_GA
 unset MIX_PREWARM_REBUILD MIX_BVH_BUILDER
 unset MIX_PREWARM_SEED_EARLY MIX_PREBUILD_PACK_COMPUTE
 unset MIX_METAL_EXTEND_ARCHIVE MIX_METAL_PREBUILD_ARCHIVE
+unset MIX_METAL4_PREBUILD_ARCHIVE MIX_METAL_STRICT_ARCHIVE_WRITES
 export PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export WINE="$fixture/wine/bin/wine" MIX_METAL_DLL=fixture
 export MIX_MSC_LIB="$fixture/converter" MIX_MIXVI_PROFILE=1
@@ -288,4 +289,18 @@ if MIX_METAL_STRICT_ARCHIVE_WRITES=1 FIXTURE_ARCHIVE_WRITE_FAILURES=2 FIXTURE_WA
 fi
 grep -q 'prebuild could not save every queued Metal pipeline' "$fixture/archive-strict.out"
 [ "$(wc -l < "$fixture/archive-warning-calls")" -eq 2 ]
+unset FIXTURE_ARCHIVE_WRITE_FAILURES MIX_METAL_STRICT_ARCHIVE_WRITES
+
+printf '# use only the Metal 4 archive\n' >> mix.toml
+mv "$MIX_METAL_CACHE/metal-cache-v1-fixture/pipelines.metallib" \
+   "$MIX_METAL_CACHE/metal-cache-v1-fixture/pipelines-metal4-100.metallib"
+if FIXTURE_WARM_CALLS="$fixture/metal4-calls" MIX_PREWARM_LOG_FILE="$fixture/metal4.log" warm 2>"$fixture/metal4.out"; then
+    echo 'standard preparation accepted an opt-in Metal 4 archive' >&2
+    exit 1
+fi
+grep -q 'prepared shaders or Metal archives are missing' "$fixture/metal4.out"
+MIX_METAL4_PREBUILD_ARCHIVE=1 FIXTURE_WARM_CALLS="$fixture/metal4-calls" MIX_PREWARM_LOG_FILE="$fixture/metal4.log" warm
+MIX_METAL4_PREBUILD_ARCHIVE=1 MIX_PREWARM_LOG_FILE="$fixture/metal4-reuse.log" warm
+grep -qx 'mixVI prewarm reused' "$fixture/metal4-reuse.log"
+[ "$(wc -l < "$fixture/metal4-calls")" -eq 2 ]
 printf 'Metal launch, cache reuse, full shader rebuild, and early pipeline checks passed\n'

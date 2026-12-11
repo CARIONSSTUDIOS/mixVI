@@ -8,6 +8,14 @@ The checkout contains the runtime source, build scripts and launcher. A fresh se
 
 ## Performance on the base M4
 
+The first target is a stable 15 rendered FPS with timely texture loading and no motion ghosting. Once the same visible replays meet those conditions, the next target is 20 rendered FPS. [Benchmark setup](docs/reproduce-mixvi.md)
+
+The local NeonFrames page-table trial reached 13.33 median rendered FPS during one prison camera pan. It crashed in the opening during the repeat with the same read-only disk cache in both arms. The trial was removed from the active build. [NeonFrames comparison](docs/reproduce-mixvi.md#neonframes-comparison)
+
+The Metal command-stream cleanup raised the prison cell replay from 12.12 to 13.00 median rendered FPS with the same executable. The p95 frame interval rose from 104.2 to 140.7 ms. The opening arrest scene remained near 11 FPS and still showed a dark face. The switch stays off by default. [Command-stream comparison](docs/reproduce-mixvi.md#state-only-barrier-trial)
+
+Bounding each texture drain to 1,024 ready changes shortened the first prison transition's p95 frame interval from 291.4 to 243.5 ms. The cell ran slower, and the arrest capture showed black skin. The frame trace identified repeated CPU staging copies during the transition even with the bound enabled. [Texture-drain comparison](docs/reproduce-mixvi.md#bounded-texture-drains-at-the-prison-transition)
+
 Texture-streaming diagnostics traced 17 of 19 staging peaks of at least 10 ms to a single fresh Metal buffer. The worst acquisition took 26.53 ms in the opening-to-prison replay. The dirty-row fix is active, and late appearance and long frame gaps still occur. [Texture replay](docs/reproduce-mixvi.md#metal-staging-acquisitions-in-the-opening-and-prison)
 
 The macbox-gdk comparison added thread-safe Metal clock initialization and faster dirty-row bounds. A combined replay also exercised three opt-in changes for rectangle retries, idle DirectStorage scratch and periodic cleanup. The replay reached the teller, where lighting still clipped and the measured window ran at 9.86 median rendered FPS. [Upstream comparison and replay](docs/reproduce-mixvi.md#srt54558-macbox-gdk-combined-replay)
@@ -20,7 +28,7 @@ An opt-in DirectStorage checksum reduced decoded-cache verification from 301 to 
 
 The texture detiling scheduling trial shortened the arrest scene's frame gaps, then nearly quadrupled the longest gap later in the opening. MIXVI retains the existing worker scheduling. [Texture worker comparison](docs/reproduce-mixvi.md#texture-detiling-worker-scheduling)
 
-The 10 December clean rebuild passed the native Metal tests and rendered the opening arrest scene through MetalFX at 1080p. The opening sample ran at 13.5 median FPS, below the 20–30 FPS target. The prelaunch pass using the shader archive and the title executable resolved 27,177 of 28,164 pipeline records. [Rebuild results](docs/reproduce-mixvi.md#clean-rebuild-of-10-december-2026)
+The 10 December clean rebuild passed the native Metal tests and rendered the opening arrest scene through MetalFX at 1080p. The opening sample ran at 13.5 median FPS. The prelaunch pass using the shader archive and the title executable resolved 27,177 of 28,164 pipeline records. [Rebuild results](docs/reproduce-mixvi.md#clean-rebuild-of-10-december-2026)
 
 The standard mixVI Metal prebuild resolves 28,161 of 28,164 pipeline records with the documented title files. This includes three compute pipelines reconstructed from the pack's own code and metadata. All render-state descriptions now resolve, and support for uncompressed native shader metadata recovered four graphics records. The prison replay with the prepared cache restored the character's hair and shoulders at the checkpoint. [Preparation results](docs/reproduce-mixvi.md#shadow-rasterizer-coverage) · [Prison replay](docs/reproduce-mixvi.md#prison-character-check-after-shader-preparation)
 

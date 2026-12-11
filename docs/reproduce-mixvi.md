@@ -2,6 +2,8 @@
 
 Use mixVI's `main` branch and record `git rev-parse HEAD` with each measurement. This profile runs the x86-64 title and CrossOver Wine under Rosetta 2 and submits graphics through mixVI's Metal bridge. The title uses a 1280×720 output and UI setting, a 1066×600 internal scene, and 1920×1080 spatial MetalFX. The profile keeps the original ray settings.
 
+The first gameplay target is a steady 15 rendered FPS with timely texture loading and no visible ghost trails around moving objects or after camera cuts. Then measure the same scenes against 20 FPS. Keep frame generation off for both targets and use matching visible replays through the opening, prison, and bank. Compare frame-time percentiles and the longest gaps alongside texture-ready waits and consecutive captures of movement. Set `MIX_METAL_PRESENT_SAMPLES=1` to get `frames_within_66_7_ms` and `frames_within_50_ms` in the benchmark report when the selected window has complete per-present samples. Compare each count with `present_samples` to see how often the frame met the target interval.
+
 ## Set up once
 
 1. Use Apple Silicon with macOS 15 or newer, [Homebrew](https://brew.sh), Xcode command-line tools and Rosetta 2. Allow at least 15 GiB for the first build, plus space for local shader caches and swap. The game takes separate space outside the checkout.
@@ -215,6 +217,8 @@ In a separate earlier replay, the frame 1587 and 2057 probes showed head draws w
 A later Wine 11 replay used two requested readbacks for the black-skinned arrest shot and the lit close-up that followed. The affected skin was already black in the base-color surface read by tiled lighting at the 1066×600 scene resolution. The head draw changed pixels in that face, and its primary texture and one detail texture had title descriptors naming streamed handles with no native texture bound. The log recorded zero pipeline deadline misses at the captured frame. The nearby stream report showed 1,328 completed changes waiting to upload.
 
 Set `MIX_LARP_PRIORITY_MATERIAL=1` to move completed uploads for missing head and skin textures ahead of fresh background work. Keep the same recorded input, opening save, warmed archive, frame generation off and the default per-frame upload budget. Compare the arrest shot by camera angle and dialogue because its game-clock offset can move between runs. The ordering fixture and the Metal streamed-texture readback fixture passed under Wine 11.
+
+A local trial kept recent head and skin requests across drains that ran before their reads completed. With frame generation off, the +105 to +165 game-second window ran at 10.90 FPS with the existing priority and 11.58 FPS in the trial. The p95 present interval was 154.3 and 154.0 ms. The maximum texture-ready wait was 16 frames in both runs. In the matched arrest dialogue, the trial showed black skin on the arms and chest where the earlier capture showed their textures. Both runs logged zero Metal command errors, and the longer control crashed before reaching prison. The trial stayed out of the published runtime.
 
 Both 175-second priority runs rendered the face, arms and skin in the arrest shot. The control capture from the same dialogue showed black skin. The first priority run moved up 81 uploads. The repeat reused its preparation receipt. Each run reported zero Metal command errors, and preparation covered 28,163 of 28,164 pipeline records with zero archive write failures.
 
@@ -552,6 +556,21 @@ For the mip allocation comparison, use `MIX_LARP_MATCH_MIP_EXTENT=1` in the tria
 With the native bridge configured, run `sh tools/macos/test-wine.sh -p mix_gpu --lib a_reduced_mip_allocation_keeps_its_texels_when_reused_or_grown -- --nocapture`. The fixture reads back all visible mips after filling an existing allocation and after making a larger one. It checks that the fresh levels carry their new texels and that the coarser levels keep theirs.
 
 Set `MIX_LARP_SPENT_ROOM_FAST=1` to leave later ready textures queued once the frame has spent its existing upload byte budget. The oldest pending work can still make progress, and subsequent changes keep their staging bytes and order. Compare visible replays with identical caches and controls. Use `spent_room_fast_drains` to confirm the path ran, and compare `drain_parts_ms`, peak staging memory and present intervals at each scene transition. The switch is off by default.
+
+#### Bounded texture drains at the prison transition
+
+Two visible 515-second runs used the same runtime, Wine 11 under Rosetta 2, input route, starting save, read-only decoded SSD store and 1080p spatial MetalFX. They validated 28,163 of 28,164 pipeline records with zero archive write failures. Frame generation was off. Set `MIX_LARP_BURST_FIX=1` for the second arm to limit each drain to 1,024 ready changes. Check `burst_fix=1` in the five-second texture report.
+
+| Game-clock window | Median rendered FPS, off → on | P95 present interval, off → on | Longest gap, off → on |
+| --- | ---: | ---: | ---: |
+| Arrest, +105 to +165 s | 11.03 → 11.42 | 134.7 → 133.1 ms | 236.0 → 262.4 ms |
+| Transition, +335 to +355 s | 14.60 → 14.21 | 204.3 → 164.1 ms | 953.1 → 342.2 ms |
+| Transition, +355 to +370 s | 11.39 → 12.61 | 291.4 → 243.5 ms | 308.7 → 309.8 ms |
+| Cell, +440 to +475 s | 12.12 → 10.24 | 104.2 → 159.6 ms | 215.8 → 233.8 ms |
+
+At +355 to +370 s, 20 control frames and 15 trial frames logged at least 100 ms of CPU upload work. The highest five-second retained staging copy volume was 11,500 MiB in the control and 11,889 MiB in the trial. This is cumulative copying of snapshots, including repeated copies, and the actual peak process RSS was 4,084 and 3,867 MiB, respectively. Peak title Metal allocation increased from 8,486 to 8,719 MiB and peak system swap stayed near 8,470 MiB.
+
+Both runs finished with zero logged Metal command errors. The cell captures showed hair, clothing and bunk detail with an empty ready queue. At the matching arrest dialogue, the trial showed black skin on the arms and chest where the control showed their textures. The switch remains off by default. The repeated CPU staging copies warrant a separate comparison that leaves ready work queued once the frame's time budget expires.
 
 #### Texture detiling worker scheduling
 
@@ -1016,6 +1035,21 @@ A bridge-only trial emitted each compute barrier just before the next dispatch i
 
 Both runs recorded zero GPU errors and no out-of-memory error. The trial removed about 7% of barriers without a measurable change in FPS or GPU time, so it was not kept. Frame time is set by 50–75 ms of GPU shader work spread across many passes.
 
+### State-only barrier trial
+
+Set `MIX_TINY_DISPATCH_OPT=1` to skip a barrier when only state changes follow the previous barrier, along with zero-group dispatches and consecutive identical fills from the recognized zeroing shader. The visible trial ran for 655 seconds and the follow-up control ran for 515 seconds. Both used the same runtime, Wine 11 under Rosetta 2, 1080p spatial MetalFX, frame generation off, the same starting save and input script, and a read-only 20.73 GB decoded disk store. Before gameplay, both resolved 28,163 of 28,164 pipeline records with zero archive write failures. Both reached the prison cell with zero logged Metal command errors.
+
+| Game-clock window | Median rendered FPS, off → on | P95 present interval, off → on | Share of present time in gaps ≥100 ms, off → on |
+| --- | ---: | ---: | ---: |
+| Opening, +60 to +95 s | 15.13 → 17.73 | 93.1 → 92.7 ms | 6.79% → 6.04% |
+| Arrest, +105 to +165 s | 11.03 → 10.85 | 134.7 → 150.2 ms | 40.31% → 43.95% |
+| Transition, +370 to +400 s | 10.81 → 11.41 | 231.8 → 275.0 ms | 65.37% → 61.78% |
+| Prison cell, +440 to +475 s | 12.12 → 13.00 | 104.2 → 140.7 ms | 9.46% → 21.94% |
+
+The switch dropped 864,889 barrier records through frame 8,192. Neither dispatch shortcut fired. During the cell pan, the median count of command buffers per frame fell from 28.5 to 13.2 while encoded compute barriers stayed close at 1,327.2 and 1,326.1. Both pan captures showed hair, a uniform and nearby props with an empty ready-upload queue. At the matching arrest dialogue, both arms showed lit skin on the arms and chest and a dark face. An earlier control measured 7.42 FPS in the cell, so its larger difference overstated the gain seen with the same executable.
+
+Only 16 of 360 trial intervals met the 15 FPS frame interval in the cell. Peak sampled title Metal allocation within that window was 7,340 MiB with the switch off and 7,407 MiB with it on. Peak system swap was 8,471 MiB for the 515-second control and 8,269 MiB for the 655-second trial. The switch stays off by default because p95 was worse in the prison and arrest scenes. The bank and motion continuity still need validation.
+
 ### DirectStorage worker handles
 
 Use `MIX_DSTORAGE_HANDLE_PER_WORKER=1` to give each DirectStorage worker a private handle to each file it reads. The title's file object owns these handles and releases them when it closes. Workers keep using the shared handle for any archive they cannot reopen. The normal profile leaves the option off.
@@ -1280,6 +1314,24 @@ The wait fixtures cover an advancing queue that takes 750 ms to reach the target
 - macbox-gdk's lazy-wrap release fix addresses stale allocations after a whole reservation is freed. MIXVI already walks the whole reservation in its default split-wrap configuration. Reproduce a leftover wrap or rising Metal allocation before changing the residency layout. [Upstream release fix](https://github.com/srt54558/macbox-gdk/commit/87f470d834cde4136cdea0a246186107c0f4c4e6)
 - WinMac's batched shadow refresh is a candidate when profiling shows repeated CPU reads of typed-view shadows. MIXVI already excludes the Apple 9 converter flag associated with flat colours. Its ambient estimate checks for invalid lighting history and compiles with fast math disabled. [Typed shadow batching](https://github.com/sahib453/WinMac/commit/03ecabaf0751d4d46c307fa0b0192bfb870473a0) · [Apple 9 lighting fix](https://github.com/sahib453/WinMac/commit/e9291b1e23a7e026e31721eb0598d41475c24aac)
 - WinMac and macbox-gdk clear padding from the keys for inline placed views to stop duplicate shapes from growing the process heap. MIXVI carries the same code behind `MIX_VIEW_SHAPE_PADDING`. Compare `0` and `1` with `MIX_VIEW_INLINE=all`, identical saves and inputs, and validated caches before both launches. Record `placed_shapes` from `metal frame summary` alongside process RSS, system swap, frame time, present gaps and matching scene captures. [WinMac shape fix](https://github.com/sahib453/WinMac/commit/e405bf250e) · [macbox-gdk memory changes](https://github.com/srt54558/macbox-gdk/commit/8747af9d8a)
+
+### NeonFrames comparison
+
+The local `MIX_METAL_ATOMIC_PAGE_NAME=1` trial published each Metal memory page's descriptor index and owner base in one aligned 64-bit store while retaining the read-only flag. The existing shader reads both words together. Both arms used the same translated shaders and Metal pipeline caches. [NeonFrames page-table change](https://github.com/Stefan2142/macbox-gdk-neonframes/commit/7fe9fa2e552cc9eba3a19543cbd54499f7528fda)
+
+NeonFrames also tested submitting a command buffer before a selected indirect vegetation pass. Its fixture read stale arguments with a texture-only barrier, while a full barrier already produced the correct result. MIXVI records a buffer-ordering barrier in its native indirect path. Verify that MIXVI reproduces stale arguments at the affected pass before adding another submission boundary. [Vegetation workaround](https://github.com/Stefan2142/macbox-gdk-neonframes/commit/1b78ce74) · [GPU fixture](https://github.com/Stefan2142/macbox-gdk-neonframes/commit/b69dcbd7)
+
+MIXVI already uses multiple Metal residency sets and has an opt-in implementation that follows the mip levels requested by active views. Its live page table publishes some new GPU addresses while earlier submissions are active, so those allocations need to become resident before publication. NeonFrames' deferred residency queue commits at the next submission boundary. Verify resource visibility before adapting that queue. [Deferred residency](https://github.com/Stefan2142/macbox-gdk-neonframes/commit/b4ff180b) · [Mip following](https://github.com/Stefan2142/macbox-gdk-neonframes/commit/0dc8a788)
+
+The open NeonFrames change to recheck tracked hot pages after 360 samples applies to guard-based write tracking. The macOS 26 launcher disables that path by default because of Rosetta's cross-page store behavior. [Hot-page PR](https://github.com/Stefan2142/macbox-gdk-neonframes/pull/1)
+
+NeonFrames measured fewer hitches at similar rendered FPS on a 48 GB M5 Pro. For the same hitch threshold on this M4, compare `frames_at_least_100_ms` and `present_time_at_least_100_ms_pct` from the exact present samples. Keep the multi-GiB decoded RAM cache out of the 16 GB comparison. [Reported comparison](https://github.com/Stefan2142/macbox-gdk-neonframes#2-comparison-with-upstream-and-with-another-fork)
+
+The 655-second M4 reference replay used Wine 11, spatial MetalFX at 1080p, frame generation off, and `MIX_METAL_STALL_DIAGNOSTICS=1`. It completed at the time bound with zero logged Metal command errors and reached the prison exit. Preparation resolved 28,163 of 28,164 pipeline records with zero archive write failures. The arrest window at +105 to +165 game seconds rendered at 10.79 median FPS and spent 52.4% of measured present time in intervals of 100 ms or longer. The cell camera pan at +440 to +475 seconds rendered at 10.63 median FPS and spent 39.71% of present time in those intervals. The cell showed the uniform, hair and nearby props while the ready-upload queue stayed empty in the sampled reports. Its median GPU busy time was 98.9 ms per frame. System swap peaked at 9,283 MiB. The page-entry trial was off for this run, and sampled captures cannot establish ghost-free motion through the corridor or bank.
+
+The initial opt-in replay also reached the prison exit at the 655-second bound with zero Metal command errors. During the cell pan, median rendered FPS was 13.33, p95 fell from 137.1 to 93.9 ms, and the share of present time in intervals of at least 100 ms fell to 5.57%. Both cell captures showed the uniform, hair, and props. At the earlier transition from +370 to +400 seconds, median FPS fell from 12.55 to 9.07 and p95 rose from 201.8 to 301.9 ms. Peak system swap rose to 9,923 MiB. The decoded SSD store was 10.79 GB at the reference's first report and 18.90 GB at the trial's first report, so cache warming makes the performance difference uncertain. Ten native page-table and BVH fixtures passed with the switch off and ten passed with it on.
+
+The matched repeat kept the same runtime and route, disabled writes to the 20.73 GB decoded SSD store in both arms, and validated 28,163 of 28,164 pipelines. The reference completed the 655-second run and reached the prison exit. The trial exited after 166.9 seconds during the opening with unhandled title access violations and zero logged Metal command errors. In the shared +60 to +95 game-second window, median rendered FPS was 16.69 in the reference and 15.83 in the trial. P95 was 100.1 and 103.0 ms, respectively. The trial supplied no matching prison samples, so the initial prison improvement remains unconfirmed. The trial was removed from the active build and kept locally with the test records. The repeat does not establish what caused the crash.
 
 ## Clean rebuild of 10 December 2026
 

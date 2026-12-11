@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Packed FP16 color exports (11 December 2026)
+
+The Metal translator can opt in to unpacking FP16 color for known targets. A native Metal draw verified channel order and rounding under Rosetta 2. The option covers the pixel export used by the two unresolved graphics pipelines. Those records still need vertex-fetch and stage metadata. [Pipeline coverage](docs/reproduce-mixvi.md#shadow-rasterizer-coverage)
+
 ## Metal buffer residency checks (11 December 2026)
 
 The freed-memory sweep checks the original wrap identity before releasing a buffer. Idle eviction also checks each candidate's read and write bindings together when named residency protection is enabled. Native Metal tests protected the same live bindings with less CPU work. [Residency comparison](docs/reproduce-mixvi.md#batched-idle-wrap-descriptor-checks)

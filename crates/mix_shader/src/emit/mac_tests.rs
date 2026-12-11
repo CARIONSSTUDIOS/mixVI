@@ -165,6 +165,7 @@ const EARLY: Mac = Mac {
     read_marks_verify: false,
     face_barriers: false,
     nan_safe_minmax: false,
+    packed_fp16_export_mask: 0,
 };
 
 /// The rule by itself: bit 12, and nothing that D3D's flag would change.
@@ -352,6 +353,7 @@ const WRITERS: Mac = Mac {
     read_marks_verify: false,
     face_barriers: false,
     nan_safe_minmax: false,
+    packed_fp16_export_mask: 0,
 };
 
 /// `image_atomic_<op> v[vdata..], v[vaddr:vaddr+1], s[srsrc:srsrc+7]` on a

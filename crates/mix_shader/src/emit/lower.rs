@@ -10867,7 +10867,7 @@ impl<'a> Lower<'a> {
             .exports
             .get(&(b, i))
             .ok_or("an export I/O raising did not see")?;
-        if e.compressed {
+        if e.compressed && !self.is_packed_fp16_color(e, b, i) {
             return Err("a compressed export");
         }
         let guard = self.guard(b, i)?;
@@ -11007,7 +11007,7 @@ impl<'a> Lower<'a> {
                 Target::Primitive => return Err("a primitive export"),
             };
             if let Some((id, col)) = found {
-                stores.push((id, col, value, None));
+                stores.push((id, col, value, e.compressed.then_some(ch % 2 != 0)));
             }
         }
         fn elements<'l>(l: &'l mut Lower, primitive: bool) -> &'l mut Vec<SigElement> {
@@ -11098,6 +11098,31 @@ impl<'a> Lower<'a> {
         }
         self.end_guarded(at, &[]);
         Ok(())
+    }
+
+    fn is_packed_fp16_color(&self, e: &Export, block: usize, index: usize) -> bool {
+        let Target::Color(target) = e.target else { return false };
+        if !self.s.pixel || self.x.mac.packed_fp16_export_mask & (1 << target) == 0 {
+            return false;
+        }
+        let Some(out) = self.s.outputs.iter().find(|o| o.kind == 16 && o.row == Some(u32::from(target))) else {
+            return false;
+        };
+        if out.comp != 9 || out.col != 0 {
+            return false;
+        }
+        let guard = self.x.st.guards[block][index];
+        // A compressed export also admits normalized and integer formats.
+        // Widen only values produced by the hardware's explicit FP16 pack.
+        e.values.iter().enumerate().all(|(channel, value)| {
+            value.is_none_or(|value| {
+                channel < usize::from(out.cols)
+                    && self.def_site(value).is_some_and(|(b, i, inst)| {
+                        inst.name() == "v_cvt_pkrtz_f16_f32"
+                            && self.x.st.guards[b][i].is_none_or(|packed_guard| Some(packed_guard) == guard)
+                    })
+            })
+        })
     }
 
     /// Mesh: `exp prim` as the lane's primitive. Each corner takes ten

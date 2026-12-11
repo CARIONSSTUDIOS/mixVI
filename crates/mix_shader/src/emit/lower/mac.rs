@@ -306,6 +306,8 @@ pub(crate) struct Mac {
     pub face_barriers: bool,
     /// Emit explicit NaN checks for minimum, maximum and saturation.
     pub nan_safe_minmax: bool,
+    /// MRTs with a verified FP16 color export format.
+    pub packed_fp16_export_mask: u8,
 }
 
 thread_local! {

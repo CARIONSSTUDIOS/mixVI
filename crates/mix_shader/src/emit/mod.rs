@@ -1099,6 +1099,9 @@ pub struct Options {
     /// Emit explicit NaN handling for Metal minimum, maximum and saturation
     /// under `MIX_NAN_SAFE_MINMAX`. This option has its own shader-cache key.
     pub nan_safe_minmax: bool,
+    /// Render targets known to use FP16 compressed color exports. Bit `n`
+    /// authorizes unpacking two half-floats from each source of MRT `n`.
+    pub packed_fp16_export_mask: u8,
     /// Disable resolving scalar copies, trivial phis and restored SGPR spills
     /// when opening EXEC skips in `emit::walk` / `emit::lockstep` (escape hatch;
     /// off by default so scalar origins are always resolved).
@@ -1901,6 +1904,7 @@ fn emit_form_with(
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
             face_barriers: options.face_barriers,
             nan_safe_minmax: options.nan_safe_minmax,
+            packed_fp16_export_mask: options.packed_fp16_export_mask,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

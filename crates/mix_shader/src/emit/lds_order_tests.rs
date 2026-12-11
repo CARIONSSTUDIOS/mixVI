@@ -60,6 +60,7 @@ const ORDER: Mac = Mac {
     read_marks_verify: false,
     face_barriers: false,
     nan_safe_minmax: false,
+    packed_fp16_export_mask: 0,
 };
 
 /// `v_mov_b32 v<dst>, <k>`.

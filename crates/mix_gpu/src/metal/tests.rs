@@ -1039,6 +1039,79 @@ fn a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures() {
     draw_triangle("a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures", false);
 }
 
+#[cfg(mix_dxc_metal)]
+#[test]
+fn packed_fp16_color_exports_preserve_the_channels_and_rounding_on_metal() {
+    use mix_shader::{Container, emit, io, ir, resource, structure};
+    use mix_shader::emit::root::{RootLayout, Visibility, with_root_signature};
+
+    let name = "packed_fp16_color_exports_preserve_the_channels_and_rounding_on_metal";
+    let Some(m) = bridge(name) else { return };
+    let mut words = vec![
+        0x7e00_02ff, (1.0f32 / 3.0).to_bits(), // v_mov_b32 v0, 1/3
+        0x7e02_02ff, 0.5f32.to_bits(),          // v_mov_b32 v1, 0.5
+        0x7e04_02ff, (-0.5f32).to_bits(),       // v_mov_b32 v2, -0.5
+        0x7e06_02ff, 1.25f32.to_bits(),         // v_mov_b32 v3, 1.25
+        0x5e08_0300, 0x5e0a_0702,              // v_cvt_pkrtz_f16_f32 v4, v0, v1; v5, v2, v3
+        0xf800_1c0f, 0x0000_0504,              // exp mrt0, v4, v5 compr done vm
+        0xbf81_0000,                          // s_endpgm
+    ];
+    let signature = Container::parse(DRAW_PS).unwrap();
+    let translate = |words: &[u32], packed_fp16_export_mask| {
+        let native = native::NativeProgram {
+            stage: native::HwStage::Ps,
+            wave64: false,
+            vgprs: 6,
+            layout: vec![],
+            used: vec![],
+            io: native::StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+            code: words.iter().flat_map(|word| word.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let resources = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let options = emit::Options { host_wave32: true, packed_fp16_export_mask, ..Default::default() };
+        emit::emit_with(&signature, &native, &p, &st, &io, &resources, options)
+    };
+    let refuses = |result| matches!(result, Err(mix_shader::ShaderError::Unsupported { what: "a compressed export", .. }));
+    assert!(refuses(translate(&words, 0)), "off by default");
+    assert!(refuses(translate(&words, 2)), "format specified for another MRT");
+    let pixel = translate(&words, 1).expect("translate the FP16 export");
+    words[8] = 0x7e08_0300; // v_mov_b32 v4, v0 does not establish an FP16 pair.
+    assert!(refuses(translate(&words, 1)), "unknown packing remains unsupported");
+
+    let root = RootLayout { params: Vec::new(), samplers: Vec::new(), flags: RootLayout::flags_for(false) };
+    let vertex = with_root_signature(DRAW_VS, &root.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let fragment = with_root_signature(&pixel.dxil, &root.for_stage(Visibility::Pixel).serialize()).unwrap();
+    let format = format::mtl::RGBA32_FLOAT;
+    let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets.colors[0] = format;
+    targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+    let pipeline = m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&fragment), &targets, &[])
+        .expect("native Metal packed color pipeline");
+    let target = m.texture(TextureArgs { kind: 2, format, width: 16, height: 16, usage: 1 | 4, storage: 0, ..Default::default() })
+        .expect("readback target");
+    let mut stream = Stream::default();
+    let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+    stream.pass(&[(attachment, [0.0; 4])], None, None, (16, 16), 1, 1);
+    stream.render_pipeline(pipeline.handle, 0);
+    stream.raster(0, 0, 0, [0.0; 3], 0);
+    stream.viewports(&[[0.0, 0.0, 16.0, 16.0, 0.0, 1.0]]);
+    stream.scissors(&[[0, 0, 16, 16]]);
+    stream.draw(3, 0, 3, 1, 0);
+    stream.end_pass();
+    let serial = m.submit(&mut stream).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), 0);
+    let mut pixels = vec![0u8; 16 * 16 * 16];
+    m.texture_region(target.handle, false, (16, 16), pixels.as_mut_ptr(), 256);
+    let expected = [0.333251953125f32, 0.5, -0.5, 1.25].map(f32::to_le_bytes).concat();
+    assert!(pixels.chunks_exact(16).all(|pixel| pixel == expected), "first pixel {:?}", &pixels[..16]);
+    m.release(target.handle);
+    m.release(pipeline.handle);
+}
+
 /// Run with an empty archive and then with the same archive in a new process.
 /// The bridge counters verify that both color-write variants were saved and hit.
 #[cfg(mix_dxc_metal)]

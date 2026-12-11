@@ -517,6 +517,15 @@ fn settings_key(build: &[u8; 32], options: mix_shader::emit::Options) -> [u8; 32
     } else {
         key
     };
+    let key = if options.packed_fp16_export_mask != 0 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"packed fp16 color export mask");
+        h.update(&[options.packed_fp16_export_mask]);
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the four-dword loads (`MIX_SHADER_OPT=64`); off, nothing.
     let key = if options.wide_loads {
         let mut h = blake3::Hasher::new();
@@ -933,6 +942,7 @@ pub(crate) fn exact_options(thread_counts: bool) -> mix_shader::emit::Options {
 
 pub(crate) fn runtime_options() -> mix_shader::emit::Options {
     static WAVE32_MASK_JOINS: OnceLock<bool> = OnceLock::new();
+    static PACKED_FP16_EXPORT_MASK: OnceLock<u8> = OnceLock::new();
     // Writes through views mark their pages: copy-backs compare only those
     // (`crate::shadow::copy_back_marks`).
     // Under Wine (D3DMetal), 64-bit image atomics run under locks: its own
@@ -965,6 +975,13 @@ pub(crate) fn runtime_options() -> mix_shader::emit::Options {
         halves_across: crate::mac_switches::across(),
         host_daz: crate::mac_switches::host_daz(),
         nan_safe_minmax: crate::metal::on() && crate::mac_switches::nan_safe_minmax(),
+        packed_fp16_export_mask: if crate::metal::on() {
+            *PACKED_FP16_EXPORT_MASK.get_or_init(|| {
+                std::env::var("MIX_PACKED_FP16_EXPORT_MASK").ok().and_then(|mask| mask.parse().ok()).unwrap_or(0)
+            })
+        } else {
+            0
+        },
         wide_loads: crate::mac_switches::wide_loads(),
         f16_host: crate::mac_switches::f16_host(),
         quad_swap: crate::mac_switches::quad_swap(),
@@ -1640,6 +1657,13 @@ mod tests {
         let on = mix_shader::emit::Options { first_lane_exact: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(mix_shader::emit::Options { first_lane_exact: false, ..off }));
+    }
+
+    #[test]
+    fn each_packed_fp16_color_export_mask_has_its_own_cache_key() {
+        let opts = |packed_fp16_export_mask| mix_shader::emit::Options { packed_fp16_export_mask, ..Default::default() };
+        assert_ne!(translation_build(opts(0)), translation_build(opts(1)));
+        assert_ne!(translation_build(opts(1)), translation_build(opts(2)));
     }
 
     /// `MIX_NAN_SAFE_MINMAX` changes the code of every program with a

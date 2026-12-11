@@ -483,6 +483,12 @@ For the direct slot-scan comparison, enable `MIX_METAL_EVICT_NAMED_SNAPSHOT=1` i
 
 The indexed scan now collects distinct live wrap IDs with the same routine as the direct scan. It still selects descriptor chunks through the reverse index and still reads the live slot words. On a synthetic M4 workload of 262,144 slot words, 50 alternating samples per implementation returned identical sets. Median collection time fell from 1.48 to 0.38 ms with one slot per run of IDs, from 1.40 to 0.22 ms with eight slots per run, and from 1.59 to 0.36 ms with eight slots per run and a candidate filter. Under Wine and Rosetta 2, the native fixtures kept a bound buffer resident during a large sweep and reclaimed it once its slot was cleared. Both scan modes passed. The full residency sweep and the effect on gameplay frame time still need a visible comparison.
 
+#### Deferred descriptor cleanup
+
+In the visible idle-wrap comparison above, the deferred ID phase reached 83.8 ms in the control and 86.4 ms in the trial. That phase also handles completed GPU tokens and page-table IDs. The `deferred descriptor cleanup` timing measures the heap work separately. Set `MIX_METAL_BATCH_FORGET_WRAPS=1` to trial clearing completed wraps together.
+
+A native Metal fixture under Wine and Rosetta 2 cleared 256 retired wrap IDs across eight shared descriptor chunks and a partial chunk. Both paths cleared and requeued the same slots and preserved a slot already rebound to a live wrap. Across three fixture processes, the median times were 1.44–1.49 ms per batch with individual wrap scans and 0.081–0.085 ms with grouped scans. Gameplay frame times still need a paired replay.
+
 #### Separate Metal compute queue comparison
 
 Two 1,180-second visible runs used the same local build of the MIXVI PR #138 draft, a base M4 with 16 GB, spatial MetalFX from 1280×720 to 1920×1080, and Rosetta 2. Both used the same input script and copies of the same save, with `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, `MIX_METAL_KEEP_NAMED_RESIDENT=1`, `MIX_METAL_REAP_COLD=1` and `MIX_LARP_SPENT_ROOM_FAST=0`. Both left the span override unset and frame generation off. The switch `MIX_METAL_ASYNC_QUEUE` changed from `0` to `1` in the test build.

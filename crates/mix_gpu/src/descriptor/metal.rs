@@ -3033,25 +3033,52 @@ pub(crate) fn kept_stats() -> (u64, u64) {
 /// addresses are gone), but for the slots that showed a texture of their own,
 /// which keep that picture (`MIX_METAL_KEEP_STALE`).
 pub(crate) fn forget_uses(wrap_id: u64) {
-    let Some(list) = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|u| u.remove(&wrap_id)) else {
+    let Some(chunks) = take_wrap_uses(wrap_id) else {
         return;
     };
+    forget_chunks(chunks, |id| id == wrap_id);
+}
+
+/// Invalidate slots for a batch of retired wraps with one scan per affected
+/// descriptor chunk. Call outside the build lock.
+pub(crate) fn forget_uses_batch(wrap_ids: &[u64]) {
+    let mut retired = FastSet::default();
+    let mut chunks = FastSet::default();
+    for &wrap_id in wrap_ids {
+        if let Some(uses) = take_wrap_uses(wrap_id) {
+            retired.insert(wrap_id);
+            chunks.extend(uses);
+        }
+    }
+    if !chunks.is_empty() {
+        // A descriptor sync cannot rebind a slot between the wrap check and
+        // the writes that clear the old entry.
+        let _building = crate::metal::memory::BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        forget_chunks(chunks, |id| retired.contains(&id));
+    }
+}
+
+fn take_wrap_uses(wrap_id: u64) -> Option<FastSet<(usize, u32)>> {
+    use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&wrap_id)
+}
+
+fn forget_chunks(chunks: impl IntoIterator<Item = (usize, u32)>, retired: impl Fn(u64) -> bool) {
     let heaps: HashMap<usize, Arc<MetalHeap>> = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
     };
     let default_stand = stand_in(0).unwrap_or(0);
-    for (heap, chunk) in list {
+    let keep = keep_stale();
+    for (heap, chunk) in chunks {
         let Some(h) = heaps.get(&heap) else {
             continue;
         };
         let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
         let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.count as usize);
         let mut added = Vec::new();
-        let keep = keep_stale();
         for slot in first..last {
             let word = h.slot_wraps[slot].load(Ordering::Relaxed);
-            if word & WRAP_MASK == wrap_id {
+            if retired(word & WRAP_MASK) {
                 h.slot_wraps[slot].store(0, Ordering::Relaxed);
                 h.set_key(slot, FORGOTTEN_KEY);
                 // The slot's view stride goes with the view it named: a
@@ -5687,6 +5714,63 @@ mod tests {
         assert!(forgotten() > before);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn batched_wrap_cleanup_keeps_a_rebound_slot() {
+        let slots = (8 << WRAP_CHUNK_SHIFT) + 1;
+        let Some(heap) = MetalHeap::new(false, slots) else {
+            println!("SKIPPED batched_wrap_cleanup_keeps_a_rebound_slot: no Metal bridge");
+            return;
+        };
+        // These IDs are local test markers. None of the entries are submitted.
+        let retired: Vec<_> = (0..256).map(|id| (1 << 57) + id).collect();
+        let rebound = 1 << 58;
+        let last = slots as usize - 1;
+        let entry = Entry { gpu: 0x1000, view: 5, metadata: 64 };
+        let mut times = [Vec::new(), Vec::new()];
+        for order in [[false, true], [true, false]].into_iter().cycle().take(4) {
+            for batch in order {
+                for slot in 0..slots as usize {
+                    let id = retired[slot % retired.len()];
+                    if slot % (1 << WRAP_CHUNK_SHIFT) < retired.len() {
+                        heap.note_use_chunk(id, (slot >> WRAP_CHUNK_SHIFT) as u32);
+                    }
+                    heap.slot_wraps[slot].store(id, Ordering::Relaxed);
+                    heap.set_key(slot, 77);
+                    // SAFETY: slot belongs to the heap and this fixture owns its descriptor writes.
+                    unsafe { write_entry(heap.entries.add(slot), entry) };
+                }
+                // The old reverse-index entry for the last slot stays behind.
+                heap.slot_wraps[last].store(rebound, Ordering::Relaxed);
+                heap.note_use_chunk(rebound, (last >> WRAP_CHUNK_SHIFT) as u32);
+                let started = std::time::Instant::now();
+                if batch {
+                    forget_uses_batch(&retired);
+                } else {
+                    for &id in &retired {
+                        forget_uses(id);
+                    }
+                }
+                times[usize::from(batch)].push(started.elapsed().as_micros());
+                for slot in 0..last {
+                    assert_eq!(heap.slot_wraps[slot].load(Ordering::Relaxed), 0);
+                    assert_eq!(heap.keys[slot].load(Ordering::Acquire), FORGOTTEN_KEY);
+                    // SAFETY: the fixture still owns the slot.
+                    assert_eq!(unsafe { heap.entries.add(slot).read() }.gpu, 0);
+                }
+                assert_eq!(heap.slot_wraps[last].load(Ordering::Relaxed), rebound);
+                assert_eq!(heap.keys[last].load(Ordering::Acquire), 77);
+                // SAFETY: the fixture still owns the last slot.
+                assert_eq!(unsafe { heap.entries.add(last).read() }.gpu, entry.gpu);
+                assert!(retired.iter().all(|&id| take_wrap_uses(id).is_none()));
+            }
+        }
+        let _ = take_wrap_uses(rebound);
+        for samples in &mut times {
+            samples.sort_unstable();
+        }
+        println!("Retired descriptor cleanup on shared chunks: per-wrap {} us, batched {} us", times[0][2], times[1][2]);
     }
 
     /// A freed copy's resource id is in no slot, and the first draw that

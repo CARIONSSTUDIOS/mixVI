@@ -2187,7 +2187,7 @@ type DeferredIdBatch = (u64, Vec<u32>, Vec<u64>);
 
 static DEFERRED_IDS: Mutex<VecDeque<DeferredIdBatch>> = Mutex::new(VecDeque::new());
 
-fn drain_deferred_ids() {
+fn drain_deferred_ids(frame: u64) {
     super::queue::advance_finished_tokens();
     let mut ready_ids = Vec::new();
     let mut ready_wraps = Vec::new();
@@ -2203,8 +2203,17 @@ fn drain_deferred_ids() {
     if !ready_ids.is_empty() {
         super::pages::free_ids(&ready_ids);
     }
-    for wrap_id in ready_wraps {
-        crate::descriptor::metal::forget_uses(wrap_id);
+    if !ready_wraps.is_empty() {
+        trace_reap(frame, "deferred descriptor cleanup", || {
+            static BATCH: OnceLock<bool> = OnceLock::new();
+            if ready_wraps.len() > 1 && *BATCH.get_or_init(|| crate::switch::on("MIX_METAL_BATCH_FORGET_WRAPS")) {
+                crate::descriptor::metal::forget_uses_batch(&ready_wraps);
+            } else {
+                for wrap_id in ready_wraps {
+                    crate::descriptor::metal::forget_uses(wrap_id);
+                }
+            }
+        });
     }
 }
 
@@ -2345,7 +2354,7 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
         super::wait_stats_frame(frame);
     }
     let done = m.completed();
-    trace_reap(frame, "deferred ids", drain_deferred_ids);
+    trace_reap(frame, "deferred ids", || drain_deferred_ids(frame));
     // The newest present whose work has all run.
     let mut finished = None;
     {

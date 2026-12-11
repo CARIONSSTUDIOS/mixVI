@@ -157,7 +157,7 @@ profile=$(
         -e '/^MIX_DSTORAGE_FAST_STORE_CRC=/d; /^MIX_LARP_REUSE_WHOLE_READ=/d; /^MIX_LARP_UPLOAD_TIMING=/d' \
         -e '/^MIX_DSTORAGE_COMPACT_SCRATCH=/d; /^MIX_METAL_RECT_GS_RETRY=/d; /^MIX_METAL_STAGGER_SWEEP=/d' \
         -e '/^MIX_METAL_PROGRESS_WAIT=/d' \
-        -e '/^MIX_CONFIG=/d; /^MIX_METAL_HUD=/d; /^MIX_METAL_FPS_OVERLAY=/d; /^MIX_GAME_MODE=/d' \
+        -e '/^MIX_CONFIG=/d; /^MIX_METAL_HUD=/d; /^MIX_METAL_FPS_OVERLAY=/d; /^MIX_METAL_COMPILE_HUD=/d; /^MIX_GAME_MODE=/d' \
         -e '/^MIX_APP_NAME=/d; /^MIX_APP_ICON=/d; /^MIX_LOG=/d; /^MIX_LOG_WINDOW=/d' \
         -e '/^MIX_DATA_DIR=/d; /^MIX_INPUT_SCRIPT=/d; /^MIX_INPUT_RECORD=/d; /^MIX_KEYS_FILE=/d; /^MIX_KEY_PROMPTS=/d' \
         -e '/^MIX_SHOTS=/d; /^MIX_SHOT_TIMES=/d; /^MIX_SHOT_GAME=/d' \

@@ -3002,12 +3002,59 @@ struct fps_hud_uniform {
     float fg_color[4];
     float vram_color[4];
     float err_color[4];
-    uint32_t row_len[9];
+    uint32_t row_len[10];
     uint32_t meta[8]; // [0..1]=fps, [2..3]=fg, [4..5]=vram, [6..7]=err
-    uint8_t chars[288]; // 9 rows x 32 chars
+    uint8_t chars[320]; // 10 rows x 32 chars
     uint8_t graph[48];  // 48 frame-time samples (0..255 -> 0..100ms)
-    uint8_t _pad[12];
+    uint32_t compile_status;
+    float compile_phase;
 };
+_Static_assert(sizeof(struct fps_hud_uniform) == 544, "FpsHud uniform layout");
+
+enum compile_status { COMPILE_HIDDEN, COMPILE_IDLE, COMPILE_ACTIVE, COMPILE_RECENT };
+static _Atomic u64 compiling, compile_finished;
+
+static bool compile_hud_enabled(void)
+{
+    static dispatch_once_t once;
+    static bool enabled;
+    dispatch_once(&once, ^{
+        const char *value = getenv("MIX_METAL_COMPILE_HUD");
+        enabled = value && strcmp(value, "0") != 0;
+    });
+    return enabled;
+}
+
+static bool begin_compile(void)
+{
+    if (!compile_hud_enabled()) return false;
+    atomic_fetch_add_explicit(&compiling, 1, memory_order_relaxed);
+    return true;
+}
+
+static void end_compile(bool *tracked)
+{
+    if (!*tracked) return;
+    atomic_fetch_add_explicit(&compile_finished, 1, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&compiling, 1, memory_order_release);
+}
+
+// Updated under hud_lock. A short or synchronous compile can start and
+// finish between presents, so report it as recent on the next frame.
+static enum compile_status compile_status_at(u64 now)
+{
+    static u64 observed, last_change;
+    if (!compile_hud_enabled()) return COMPILE_HIDDEN;
+    u64 active = atomic_load_explicit(&compiling, memory_order_acquire);
+    u64 finished = atomic_load_explicit(&compile_finished, memory_order_relaxed);
+    if (observed != finished) {
+        observed = finished;
+        last_change = now;
+    }
+    if (active) return COMPILE_ACTIVE;
+    return finished && now - last_change < 750000000ull ? COMPILE_RECENT : COMPILE_IDLE;
+}
+
 static NSString *const PRESENT_SOURCE = @
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -3036,11 +3083,12 @@ static NSString *const PRESENT_SOURCE = @
     "    float4 fg_color;\n"
     "    float4 vram_color;\n"
     "    float4 err_color;\n"
-    "    uint row_len[9];\n"
+    "    uint row_len[10];\n"
     "    uint meta[8];\n"
-    "    uchar chars[288];\n"
+    "    uchar chars[320];\n"
     "    uchar graph[48];\n"
-    "    uchar _pad[12];\n"
+    "    uint compile_status;\n"
+    "    float compile_phase;\n"
     "};\n"
     "constant uchar kHudGlyphs[45][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
@@ -3091,12 +3139,12 @@ static NSString *const PRESENT_SOURCE = @
     "};\n"
     "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out, thread uchar &g_out) {\n"
     "    if (gp.x < 0 || gp.y < 0) return false;\n"
-    "    const int kRowY[9] = { 0, 10, 23, 33, 43, 53, 66, 76, 86 };\n"
+    "    const int kRowY[10] = { 0, 10, 23, 33, 43, 53, 66, 76, 86, 120 };\n"
     "    uint row = 99u, ry = 0u;\n"
-    "    for (uint r = 0u; r < 9u; r++) {\n"
+    "    for (uint r = 0u; r < 10u; r++) {\n"
     "        if (gp.y >= kRowY[r] && gp.y < kRowY[r] + 7) { row = r; ry = uint(gp.y - kRowY[r]); break; }\n"
     "    }\n"
-    "    if (row >= 9u) return false;\n"
+    "    if (row >= 10u) return false;\n"
     "    uint ci = uint(gp.x) / 6u;\n"
     "    uint gx = uint(gp.x) % 6u;\n"
     "    if (ci >= h.row_len[row] || gx >= 5u) return false;\n"
@@ -3156,6 +3204,19 @@ static NSString *const PRESENT_SOURCE = @
     "        }\n"
     "        bg = mix(bg, gcol, gcol.a);\n"
     "    }\n"
+    "    float3 compile_color = h.compile_status == 2u ? float3(1.0, 0.80, 0.20)\n"
+    "                         : h.compile_status == 3u ? float3(0.39, 0.82, 1.0)\n"
+    "                                                  : float3(0.58, 0.63, 0.70);\n"
+    "    if (h.compile_status != 0u && lp.x >= 0.0 && lp.x < inner_w && lp.y >= 131.0 && lp.y < 135.0) {\n"
+    "        float amount = 0.19;\n"
+    "        if (h.compile_status == 2u) {\n"
+    "            float center = h.compile_phase * (inner_w + 32.0) - 16.0;\n"
+    "            amount += 0.81 * (1.0 - smoothstep(11.0, 16.0, abs(lp.x - center)));\n"
+    "        } else if (h.compile_status == 3u) {\n"
+    "            amount = 0.58;\n"
+    "        }\n"
+    "        bg = float4(compile_color * amount, 0.91);\n"
+    "    }\n"
     "    bg.a *= edge_a;\n"
     "    int2 gp = int2(floor(lp));\n"
     "    uint row = 0, ci = 0;\n"
@@ -3171,6 +3232,8 @@ static NSString *const PRESENT_SOURCE = @
     "            if (ci >= h.meta[4] && ci < h.meta[5]) fg = h.vram_color.rgb;\n"
     "        } else if (row == 8u) {\n"
     "            if (ci >= h.meta[6] && ci < h.meta[7]) fg = h.err_color.rgb;\n"
+    "        } else if (row == 9u) {\n"
+    "            fg = compile_color;\n"
     "        }\n"
     "        return float4(fg, 0.98 * edge_a);\n"
     "    }\n"
@@ -3334,6 +3397,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     double ram_g = disp_ram_gb, mtl_g = disp_mtl_gb, mtl_max = disp_mtl_max_gb;
     double res_g = disp_res_gb, buf_g = disp_buf_gb;
     u64 res_allocs = disp_res_allocs, evict_mb = disp_evict_mb, gpu_errs = disp_gpu_errs;
+    enum compile_status compile = compile_status_at(now);
     uint8_t graph_snap[48];
     for (int i = 0; i < 48; i++) graph_snap[i] = graph_ring[(graph_head + i) % 48];
     os_unfair_lock_unlock(&hud_lock);
@@ -3346,7 +3410,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     if (gpu_pct > 100) gpu_pct = 100;
     double mtl_cap = (b_gb > 0.1) ? b_gb : mtl_max;
 
-    char rows[9][33];
+    char rows[10][33];
     if (dfps >= 0.0 && fg_on && (did_fg || is_fg_2nd) && rfps >= 0.0) {
         snprintf(rows[0], sizeof(rows[0]), "  %5.1f FPS %5.1f NAT %3d%%G", dfps > 999.9 ? 999.9 : dfps, rfps > 999.9 ? 999.9 : rfps, gpu_pct);
     } else if (dfps >= 0.0) {
@@ -3382,14 +3446,24 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
              evict_mb > 9999 ? 9999ull : evict_mb,
              gpu_errs > 99 ? 99ull : gpu_errs);
 
+    const char *compile_label = "";
+    switch (compile) {
+        case COMPILE_IDLE: compile_label = "METAL COMPILE: IDLE"; break;
+        case COMPILE_ACTIVE: compile_label = "METAL: COMPILING"; break;
+        case COMPILE_RECENT: compile_label = "METAL COMPILE: RECENT"; break;
+        case COMPILE_HIDDEN: break;
+    }
+    snprintf(rows[9], sizeof(rows[9]), "%s", compile_label);
     memset(hud, 0, sizeof(*hud));
-    for (int r = 0; r < 9; r++) {
+    for (int r = 0; r < 10; r++) {
         uint32_t len = (uint32_t)strlen(rows[r]);
         if (len > 32) len = 32;
         hud->row_len[r] = len;
         for (uint32_t i = 0; i < len; i++) hud->chars[r * 32u + i] = hud_char_code(rows[r][i]);
     }
     memcpy(hud->graph, graph_snap, 48);
+    hud->compile_status = compile;
+    hud->compile_phase = (float)(now % 900000000ull) / 900000000.0f;
 
     // Highlight spans: FPS value on row 0, FG state on row 1, MTL memory on row 6, ERR on row 8
     hud->meta[0] = 2;  hud->meta[1] = 11; // " 25.2 FPS"
@@ -3400,7 +3474,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     float sc = (target_h >= 1400.0f) ? 2.5f : ((target_h >= 900.0f) ? 2.0f : 1.5f);
     float inner_w = 28.0f * 6.0f;
     float box_w = (inner_w + 16.0f) * sc;
-    float box_h = (115.0f + 12.0f) * sc;
+    float box_h = (compile == COMPILE_HIDDEN ? 127.0f : 147.0f) * sc;
     float margin = 10.0f * sc;
     // Top-right corner (classic Apple Metal Performance HUD placement)
     hud->rect[0] = (target_w > box_w + margin * 2.0f) ? (target_w - box_w - margin) : margin;
@@ -4674,6 +4748,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
         __block IRError *e = NULL;
         __block IRObject *out = NULL;
         if (in) {
+            bool tracked __attribute__((cleanup(end_compile))) = begin_compile();
             on_big_stack(^{
                 out = ir.CompileAndLink(compiler, NULL, in, &e);
             });
@@ -4865,7 +4940,10 @@ static NTSTATUS make_pipeline(void *p)
         } else {
             if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
             cd.binaryArchives = nil;
-            pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
+            {
+                bool tracked __attribute__((cleanup(end_compile))) = begin_compile();
+                pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
+            }
             if (pipeline) {
                 enqueue_archive_add(^BOOL(id<MTLBinaryArchive> wa, NSError **archive_error) {
                     return [wa addComputePipelineFunctionsWithDescriptor:cd error:archive_error];
@@ -5015,6 +5093,7 @@ static NTSTATUS make_graphics(void *p)
                 } else {
                     if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
                     d.binaryArchives = nil;
+                    bool tracked __attribute__((cleanup(end_compile))) = begin_compile();
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
                     if (@available(macOS 26.0, *)) pipeline = prepare_metal4_render(d, first_source, fragment_source);
 #endif
@@ -5059,6 +5138,7 @@ static NTSTATUS make_graphics(void *p)
                 } else {
                     if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
                     d.binaryArchives = nil;
+                    bool tracked __attribute__((cleanup(end_compile))) = begin_compile();
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
                     if (@available(macOS 26.0, *)) pipeline = prepare_metal4_mesh(d, first_source, fragment_source);
 #endif
@@ -5107,6 +5187,7 @@ static NTSTATUS make_graphics(void *p)
                 } else {
                     if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
                     d.binaryArchives = nil;
+                    bool tracked __attribute__((cleanup(end_compile))) = begin_compile();
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
                     if (pipeline) {
                         enqueue_archive_add(^BOOL(id<MTLBinaryArchive> wa, NSError **archive_error) {

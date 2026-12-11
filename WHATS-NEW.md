@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Metal compile activity in the HUD (11 December 2026)
+
+The in-game Metal HUD shows when shader conversion or pipeline compilation is active. It briefly shows recent activity when a compile finishes between frames. The bar leaves the existing frame-time graph in place. [HUD settings](docs/macos.md#optional-switches-for-slow-storage-low-memory-and-speed)
+
 ## Controller button prompts (11 December 2026)
 
 The launcher uses the game's button pictures for a selected controller profile or a connected controller in Auto-detect. Changing prompts reuses the prepared Metal caches. A Bluetooth DualSense sent buttons and both sticks in a visible world-save launch on the base M4 after applying the device-specific Wine setting. [Controller setup](docs/macos.md#game-controllers)

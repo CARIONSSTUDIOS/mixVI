@@ -22,6 +22,7 @@ d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 # bounded mixVI replays. Prebuild and play take the same defaults here.
 if [ "${MIX_MIXVI_PROFILE:-0}" = 1 ]; then
   d MIX_GPU metal
+  d MIX_METAL_COMPILE_HUD 1
   d MIX_DIAGNOSTICS 1
   d MIX_PREWARM 1
   d MIX_PREWARM_REBUILD 0

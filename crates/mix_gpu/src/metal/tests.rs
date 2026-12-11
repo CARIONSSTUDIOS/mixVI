@@ -514,6 +514,21 @@ fn the_completion_word_moves_with_no_wait() {
     m.release(w.handle);
 }
 
+#[test]
+fn a_rejected_render_command_does_not_drop_later_work() {
+    let Some(m) = bridge("a_rejected_render_command_does_not_drop_later_work") else { return };
+    let draw_outside_pass = [super::stream::Kind::Draw as u64 | (6 << 16), 3, 0, 3, 1, 0];
+    assert_eq!(m.submit_words(&draw_outside_pass), Err(0));
+    let memory = Memory::new(1 << 16);
+    let wrap = m.wrap(memory.at, memory.len).unwrap();
+    let mut stream = Stream::default();
+    stream.fill(wrap.handle, 0, 64, 0x4c);
+    let serial = m.submit(&mut stream).expect("the next stream should still submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(&memory.bytes()[..64], &[0x4c; 64]);
+    m.release(wrap.handle);
+}
+
 /// binding-test.hlsl: Mix's host binding contract (user data at b0,
 /// root views in space 1, the space-2 tables, a static sampler, both heaps
 /// directly indexed), compiled by the build script's DXC.

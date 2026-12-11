@@ -7986,6 +7986,19 @@ static NTSTATUS submit(void *p)
             if (!ok) break;
             at += len;
         }
+        if (!ok) {
+            static _Atomic u64 stream_rejections;
+            if (atomic_fetch_add_explicit(&stream_rejections, 1, memory_order_relaxed) < 8) {
+                u64 header = at < a->words ? w[at] : 0;
+                fprintf(stderr,
+                        "mix_metal: command stream rejected word=%llu kind=%llu length=%llu remaining=%llu "
+                        "render=%d compute=%d blit=%d\n",
+                        (unsigned long long)at, (unsigned long long)(header & 0xffff),
+                        (unsigned long long)((header >> 16) & 0xffff),
+                        (unsigned long long)(a->words - at),
+                        render != nil, compute != nil, blit != nil);
+            }
+        }
         END_COMPUTE
         END_BLIT
         END_RENDER

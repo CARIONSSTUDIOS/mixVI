@@ -599,6 +599,8 @@ These counts describe the peak staging drain in each five-second report. All slo
 
 Values show control → trial. At +60 s the control still displayed a title card and the trial showed the first in-engine scene. During the +440 s capture, the control was still fading into the cell and the trial showed the character at the window. The control also showed the character's hair, shoulders and the cell furniture in a later shot. The trial reproduced black skin in an earlier arrest capture with the compile HUD idle. The difference in scene timing limits the FPS and visual comparison. Keep this switch opt-in while collecting equivalent scenes and tracking stream decode failures.
 
+On later bridge builds, look for `mix_metal: command stream rejected` alongside the Rust stream error. The new line records the command kind, declared length and active encoder before the bridge closes it. The native test `a_rejected_render_command_does_not_drop_later_work` verifies that a draw outside a render pass reports kind 14 with no active render encoder and that a subsequent command buffer still completes and writes the expected bytes.
+
 | Game-clock window | Median rendered FPS | P95 frame time | Longest gap |
 | --- | ---: | ---: | ---: |
 | +60–95 s | 14.57 | 111.8 ms | 211.9 ms |

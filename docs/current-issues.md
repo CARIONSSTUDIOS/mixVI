@@ -2,43 +2,33 @@
 
 12 December 2026. This report covers the base Apple M4 with 16 GB of unified memory, CrossOver Wine 11 under Rosetta 2, native Metal, and spatial MetalFX at 1920×1080.
 
-**Playability is still blocked by frame pacing, late or missing materials, and motion artifacts.** The first milestone is a steady 15 rendered FPS with timely textures and clean motion through the opening, prison, bank flashback and open world. The next milestone is 20 rendered FPS. Frame generation stays enabled for these tests, and generated presents are counted separately.
+**Playability is still blocked by frame pacing, memory pressure, inconsistent materials, and motion artifacts.** The first milestone is a steady 15 rendered FPS with timely textures and clean motion through the opening, prison, bank flashback and open world. The next milestone is 20 rendered FPS. Frame generation stays enabled for these tests, and generated presents are counted separately.
 
 ## Frame rate and pacing
 
-| Checkpoint | Median rendered FPS | P95 present interval | Evidence |
-| --- | ---: | ---: | --- |
-| Opening | 14.85 | 113.4 ms | A separate short run reached 15.18 FPS with a 122.6 ms p95. |
-| Arrest | 11.52 | 135.6 ms | The prison transition later in the same run stalled for 753 ms. |
-| Prison cell | 12.62 | 102.9 ms | The longest gap in the cell was 360 ms. |
-| Bank flashback | 3.58 | 730.4 ms | The longest gap in this bank run was 1.43 seconds. |
-| Bank teller | 10.90 | 270.1 ms | A later replay reached the teller at this rate and had a 1.93-second gap in the wider bank window. |
-| Bank teller with candidate-only residency | 11.33 | 122.0 ms | The wider bank window measured 10.77 FPS, with a 755.5 ms longest gap. |
-| Open-world walk | 7.92–9.94 | 251.1–325.8 ms | Two windows from the same 200-second walk from an open-world save. |
+The latest completed **535-second replay** reached the prison cell after the vertex-buffer relocation fix. A steady 15 FPS corresponds to a 66.7 ms present interval. Every measured window exceeded that at p95. [Corrected replay](reproduce-mixvi.md#vertex-buffer-relocation-after-deduplication)
 
-The rows cover different replay windows and builds. Use them to locate slow sections. A steady 15 FPS would give a frame interval of about 66.7 ms. Each recorded p95 exceeds 100 ms. [Opening-to-bank replay](reproduce-mixvi.md#bank-replay-with-frame-generation-and-the-upload-deadline) · [Later bank timing](reproduce-mixvi.md#attachment-traffic-and-indirect-mesh-work) · [Candidate-only replay](reproduce-mixvi.md#candidate-only-buffer-residency-scan) · [Open-world timing](reproduce-mixvi.md#compare-native-and-interpolated-frames)
-
-The latest **535-second control** reached the prison cell with frame generation enabled. The transition was the slowest measured section. The batched-cleanup trial raised transition median rendered FPS to 9.66 and increased the longest gap to 670.0 ms. Cell median rendered FPS fell to 12.82. [Paired prison replay](reproduce-mixvi.md#deferred-descriptor-cleanup)
-
-| Control checkpoint, game clock | Median rendered FPS | P95 present interval | P99 present interval | Longest present gap |
+| Checkpoint, game clock | Median rendered FPS | P95 present interval | P99 present interval | Longest present gap |
 | --- | ---: | ---: | ---: | ---: |
-| Opening, +60–95 s | 13.24 | 135.6 ms | 214.2 ms | 274.0 ms |
-| Arrest, +105–165 s | 10.09 | 246.2 ms | 394.7 ms | 530.9 ms |
-| Prison transition, +355–370 s | 7.48 | 287.2 ms | 469.7 ms | 469.7 ms |
-| Prison cell, +440–475 s | 13.31 | 91.4 ms | 131.9 ms | 167.5 ms |
+| Opening, +60–95 s | 14.00 | 104.7 ms | 146.6 ms | 239.1 ms |
+| Arrest, +105–165 s | 11.33 | 165.4 ms | 283.8 ms | 411.9 ms |
+| Prison transition, +355–370 s | 8.16 | 271.2 ms | 401.7 ms | 401.7 ms |
+| Prison cell, +440–475 s | 11.95 | 105.0 ms | 129.2 ms | 160.7 ms |
+
+Earlier runs locate additional slow sections. The bank flashback ran at 3.58 median rendered FPS in one 140-second game-clock window. A later candidate-only residency trial reached 11.33 FPS at the teller with a 122.0 ms p95. An open-world walk ran at 7.92–9.94 FPS with p95 intervals of 251.1–325.8 ms. These measurements used different builds and scene windows. The longer bank comparison on the corrected build is underway. [Bank flashback](reproduce-mixvi.md#bank-replay-with-frame-generation-and-the-upload-deadline) · [Teller timing](reproduce-mixvi.md#candidate-only-buffer-residency-scan) · [Open-world timing](reproduce-mixvi.md#compare-native-and-interpolated-frames)
 
 ## Rendering and motion
 
 | Issue | Current evidence |
 | --- | --- |
-| **Late or missing textures and materials** | An arrest readback found black base color on skin where streamed handles had no native texture bound. The 12 December visible diagnostic reproduced the black skin in a native capture with the compile HUD idle and zero pipeline waits in the nearby summary. The mip-preservation trial still showed black faces after exercising the corrected upload path on 13 reads. Hair, clothing and props have rendered at prison checkpoints. Faces, hair, partial shoulders, the phone display and the two characters entering the restaurant still need consistent results across cuts. Issues #34 and #154 cover missing assets and texture stutter. [Opening evidence](reproduce-mixvi.md#opening-character-pipeline-readiness) · [Mip-preservation trial](reproduce-mixvi.md#finer-reads-during-a-pending-upload) |
+| **Late or missing textures and materials** | An earlier arrest readback found black base color on skin where streamed handles had no native texture bound. The visible diagnostic reproduced black skin with the compile HUD idle and zero pipeline waits in the nearby summary. The corrected replay showed both faces and hair in the arrest, and hair, shoulders, clothing and furnishings in the cell. Faces, hair, clothing, props, the phone display and the two characters entering the restaurant still need consistent results across cuts. Issues #34 and #154 cover missing assets and texture stutter. [Opening evidence](reproduce-mixvi.md#opening-character-pipeline-readiness) · [Corrected replay](reproduce-mixvi.md#vertex-buffer-relocation-after-deduplication) |
 | **Lighting, shadows and exposure** | A dark face in the prison dayroom had nonzero base color and near-zero lighting output before compositing. At the bank, the counter and clothing were already bright in HDR before MetalFX. In the composite, 2.5% of sampled pixels had at least one RGB channel at its maximum. Ceiling lights, moving shadows, washed-out prison windows and the night-time flicker in #151 need matching captures. The contributing lighting pass and the role of ray tracing remain unverified. [Lighting readbacks](reproduce-mixvi.md#lighting-replay-after-the-five-shader-updates) |
 | **Water-like warping and ghost shadows** | In the open world, a pedestrian's moving shadow and the curb broke up in the interpolated image. The same title frame's native capture showed intact edges. The moving prison guard also showed warped edges in a visible replay. Frame generation completed 11,504 extra presents with zero timing skips during that run. Clean motion with frame generation enabled remains open. [Paired captures](reproduce-mixvi.md#compare-native-and-interpolated-frames) · [Bank replay](reproduce-mixvi.md#bank-replay-with-frame-generation-and-the-upload-deadline) |
 | **Black patches, blur and noise while moving** | An open-world capture pair showed a dark coat in both the generated and native images. The coat's cause, the cause of the other reported black patches, and the reported blur and noise remain open. [Open-world captures](reproduce-mixvi.md#compare-native-and-interpolated-frames) |
 
 ## Memory, Metal buffers and stability
 
-- **Streaming bursts and high swap.** In one matched comparison, the opt-in texture deadline cut peak CPU texture staging from 4,733 to 3,744 MiB and reduced the largest five-second volume of repeated staging copies from 9,724 to 1,345 MiB. Transition p95 fell from 534.6 to 179.2 ms. The longer bank replay peaked at 9,902 MiB of system swap and 8,827 MiB of title Metal allocation. In the latest prison control, system swap rose from 3,970 to 9,097 MiB, title Metal allocation peaked at 8,275 MiB, and process RSS peaked at 4,080 MiB. These counters use different scopes and can overlap. A persistent leak still needs a long-session test. Issues #69, #90, #94 and #95 contain earlier memory or telemetry reports. [Texture deadline comparison](reproduce-mixvi.md#texture-staging-after-the-frame-deadline) · [Bank replay](reproduce-mixvi.md#bank-replay-with-frame-generation-and-the-upload-deadline)
+- **Streaming bursts and high swap.** In one matched comparison, the opt-in texture deadline cut peak CPU texture staging from 4,733 to 3,744 MiB and reduced the largest five-second volume of repeated staging copies from 9,724 to 1,345 MiB. Transition p95 fell from 534.6 to 179.2 ms. In the corrected prison replay, system swap rose from 3,861 to 9,469 MiB, title Metal allocation peaked at 8,509 MiB, and process RSS peaked at 3,979 MiB. The earlier bank replay peaked at 9,902 MiB of system swap and 8,827 MiB of title Metal allocation. These counters use different scopes and can overlap. A persistent leak still needs a long-session test. Issues #69, #90, #94 and #95 contain earlier memory or telemetry reports. [Texture deadline comparison](reproduce-mixvi.md#texture-staging-after-the-frame-deadline) · [Corrected replay](reproduce-mixvi.md#vertex-buffer-relocation-after-deduplication) · [Bank replay](reproduce-mixvi.md#bank-replay-with-frame-generation-and-the-upload-deadline)
 - **Bank and flashback freezes.** Earlier tests reproduced a Metal out-of-memory failure on flashback entry, GPU address faults, discarded command buffers, and title access violations across different runs. Later replays reached the teller. The three longest gaps in the 1.93-second-stall run coincided with 324–410 ms of resource residency or retirement work and 219–237 ms of CPU encoding. These counters can overlap. Mesh and deferred material rendering was the largest measured GPU program family in a separate profiling run. [Bank timing](reproduce-mixvi.md#attachment-traffic-and-indirect-mesh-work) · [GPU profiling](reproduce-mixvi.md#gpu-time-per-pipeline)
 - **Buffer residency under pressure.** The visible diagnostic compared two scans on each of 25 sweeps. The candidate-only scan protected every buffer the full scan kept and retained one additional buffer. Median scan time fell from 55.6 to 26.6 ms. A candidate-only replay reached the teller and returned to the prison office. A matched full-scan-only bank run is still needed to isolate the gameplay effect. Deferred descriptor cleanup reached 187 ms in the candidate-only bank replay. [Residency scan comparison](reproduce-mixvi.md#candidate-only-buffer-residency-scan)
 - **Deferred Metal descriptor cleanup and driver recovery.** In the paired prison test, the number of cleanup events logged above 10 ms fell from 41 to 6 with batching. The longest cleanup fell from 61.44 to 22.73 ms. The driver discarded two command buffers in the control and four in the trial. The local Metal fixture verified that batched cleanup preserved rebound slots and shortened the measured batch from about 1.45 to 0.08 ms. Batching remains opt-in. [Descriptor cleanup fixture and replay](reproduce-mixvi.md#deferred-descriptor-cleanup)
@@ -54,7 +44,7 @@ The latest **535-second control** reached the prison cell with frame generation 
 ## Controls, text and display
 
 - **Controller input and prompts.** A Bluetooth DualSense sent buttons and both sticks in a visible world-save launch with its Wine setting. Xbox input was confirmed working after an earlier report. DualShock 4 over Bluetooth and USB and device changes during gameplay still need a fresh verification of native stick input and button prompts. [Controller setup](macos.md#game-controllers)
-- **Text and fullscreen.** Jagged interaction and retry-menu text remains open in #37. Fullscreen needs a fresh check that filling the screen preserves the aspect ratio.
+- **Intro, text and fullscreen.** The intro and loading screen have displayed in past tests. Intro color flashes and missing or jagged title cards and menu text have also been reported. Jagged interaction and retry-menu text remains open in #37. Fullscreen needs a fresh check that filling the screen preserves the aspect ratio.
 - **Reports needing a reproducible case.** Issues #72, #91 and #139 need a matching build, route and symptom before they can be treated as separate confirmed bugs.
 
 ## Trials and acceptance

@@ -267,7 +267,7 @@ grep -qx 'mixVI prewarm coverage 1 3' "$fixture/prepare.log"
 grep -qx 'mixVI shader coverage 1 2' "$fixture/prepare.log"
 MIX_METAL_HUD=1 MIX_GAME_MODE=1 MIX_APP_NAME=mixVI MIX_CONFIG="Z:$fixture/mix.toml" \
     MIX_DATA_DIR="Z:$fixture/launch data" MIX_INPUT_SCRIPT="Z:$fixture/route" \
-    MIX_INPUT_RECORD="Z:$fixture/recording" MIX_KEYS_FILE="Z:$fixture/shared controls" MIX_SHOTS="$fixture/shots" \
+    MIX_INPUT_RECORD="Z:$fixture/recording" MIX_KEYS_FILE="Z:$fixture/shared controls" MIX_SHOTS="$fixture/shots" MIX_KEY_PROMPTS=0 \
     MIX_SHOT_TIMES=120 MIX_SHOT_GAME=180,210 MIX_GIT_COMMIT=fixture MIX_GIT_BRANCH=main \
     MIX_LOG=info MIX_LOG_WINDOW=1 MIX_PREWARM_SEED_EARLY=1 MIX_PREWARM_IN_APP=0 MIX_METAL_SPARSE_SLOT_LOOKUPS=1 \
     MIX_DSTORAGE_FAST_STORE_CRC=1 MIX_METAL_PRESENT_SAMPLES=1 MIX_LARP_REUSE_WHOLE_READ=1 MIX_LARP_UPLOAD_TIMING=1 \

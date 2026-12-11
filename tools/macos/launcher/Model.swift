@@ -1473,6 +1473,9 @@ final class LauncherModel: ObservableObject {
             env["MIX_PAD_RUMBLE"] = padRumble ? "1" : "0"
             env["MIX_XBOX_USB"] = xboxOneUSB ? "1" : "0"
             env["MIX_STICK_DEADZONE"] = String(format: "%.2f", stickDeadzone)
+            if inputProfile != .auto || !connectedPads.isEmpty {
+                env["MIX_KEY_PROMPTS"] = "0"
+            }
         }
         if !inputRefocus { env["MIX_INPUT_REFOCUS"] = "0" }
         if !inputLatch { env["MIX_INPUT_LATCH"] = "0" }

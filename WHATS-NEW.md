@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Controller button prompts (11 December 2026)
+
+The launcher uses the game's button pictures for a selected controller profile or a connected controller in Auto-detect. Changing prompts reuses the prepared Metal caches. A Bluetooth DualSense sent buttons and both sticks in a visible world-save launch on the base M4 after applying the device-specific Wine setting. [Controller setup](docs/macos.md#game-controllers)
+
 ## Metal staging delays (11 December 2026)
 
 The streaming report now measures buffer acquisition and texture detiling independently. Seventeen of 19 staging peaks of at least 10 ms used a single fresh Metal buffer during the visible opening-to-prison replay. The longest acquisition took 26.53 ms. [Replay and measurements](docs/reproduce-mixvi.md#metal-staging-acquisitions-in-the-opening-and-prison)

@@ -759,6 +759,10 @@ struct ContentView: View {
                     .frame(width: 240)
                 }
 
+                Text("The launcher chooses button prompts when the game opens.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                 if model.inputProfile.usesGamepad {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {

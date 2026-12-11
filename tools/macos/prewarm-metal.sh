@@ -159,7 +159,7 @@ profile=$(
         -e '/^MIX_METAL_PROGRESS_WAIT=/d' \
         -e '/^MIX_CONFIG=/d; /^MIX_METAL_HUD=/d; /^MIX_METAL_FPS_OVERLAY=/d; /^MIX_GAME_MODE=/d' \
         -e '/^MIX_APP_NAME=/d; /^MIX_APP_ICON=/d; /^MIX_LOG=/d; /^MIX_LOG_WINDOW=/d' \
-        -e '/^MIX_DATA_DIR=/d; /^MIX_INPUT_SCRIPT=/d; /^MIX_INPUT_RECORD=/d; /^MIX_KEYS_FILE=/d' \
+        -e '/^MIX_DATA_DIR=/d; /^MIX_INPUT_SCRIPT=/d; /^MIX_INPUT_RECORD=/d; /^MIX_KEYS_FILE=/d; /^MIX_KEY_PROMPTS=/d' \
         -e '/^MIX_SHOTS=/d; /^MIX_SHOT_TIMES=/d; /^MIX_SHOT_GAME=/d' \
         -e '/^MIX_GIT_COMMIT=/d; /^MIX_GIT_BRANCH=/d; /^MIX_/p'
 )

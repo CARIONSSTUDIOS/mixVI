@@ -196,6 +196,17 @@ Current mixVI Wine builds route official DualShock 4 models `054C:05C4` and `054
 
 For a manual Bluetooth test, press the PS button and confirm that macOS shows the controller as Connected before opening mixVI. Use a normal launch with `MIX_HOST_PADS=1`. The automated keyboard replay uses `MIX_HOST_PADS=0` and will ignore a physical controller.
 
+The launcher keeps the game's Xbox button pictures when you select a controller profile or when Auto-detect sees a connected controller. It chooses the pictures at launch. On the command line, use `MIX_HOST_PADS=1 MIX_KEY_PROMPTS=0` to keep the same prompts with the keyboard and mouse still available. Changing prompts can reuse the validated shader and pipeline preparation.
+
+If Wine's XInput sees no Bluetooth DualSense, this device-specific override routes the official `054C:0CE6` pad through SDL. Close the game and set this for the play prefix before launching again:
+
+```sh
+WINEPREFIX="/path/to/play-prefix" target/wine-cx/bin/wine reg add \
+  'HKLM\System\CurrentControlSet\Services\winebus\Devices\054C/0CE6' /v Hidraw /t REG_DWORD /d 0 /f
+```
+
+The base M4 world-save launch under Wine 11 and Rosetta 2 exposed the Bluetooth DualSense in XInput slot 0. The game logged a button press and movement on both sticks from that slot. The override applies only to this hardware ID. To remove it, use `wine reg delete` with the same prefix and key and `/v Hidraw /f`.
+
 On older Wine builds, a DualShock 4 or DualSense can be invisible to XInput when Wine selects raw HID. The manual override can route PlayStation pads through SDL. Apply it with the game closed:
 
 ```sh

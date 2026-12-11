@@ -776,6 +776,8 @@ Use the extended profile and route above. For turns and short movement holds dur
 
 For shared manual play, launch with `MIX_HOST_PADS=1`, `MIX_ONE_PAD=1`, and empty `MIX_KEYS` and `MIX_INPUT_SCRIPT` values. The keyboard, connected controllers, and input file feed the same in-game pad. The input file can start empty. Changing its path reuses the prepared shader and pipeline caches.
 
+For a controller-only prompt check, add `MIX_KEY_PROMPTS=0` before launching and leave the input script unset. Connect the pad before launch. The game log's `input watch: pad 0` line records real stick or button input with `MIX_INPUT_WATCH=1`. Keep imported saves in a local `MIX_DATA_DIR` so manual progress stays independent of benchmark runs. [Controller setup](macos.md#game-controllers)
+
 Follow the guard from the cell through the dayroom. Give the guard room to pass at A106 and follow through the open gate. At A107, turn into the open side door on the left and let the prison office conversation run. Confirm the outdoor flashback on screen. Continue toward the teller only while the Metal log is free of out-of-memory errors.
 
 With the same Series S profile and an 11,100 MiB soft residency target, the M4 replay reached the outdoor flashback and stopped at its first Metal out-of-memory error around +578 s. The last complete sample reported 12,320 MiB of sampled device allocation against a 12,124 MiB recommended working set and 0.62 FPS. Its longest gameplay gap was 3,271 ms.

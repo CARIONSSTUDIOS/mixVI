@@ -800,6 +800,17 @@ Instruments does not attach its Metal layer to the x86-64 Wine process under Ros
 
 Use `MIX_GPU_PASS_STATS=1` for named program estimates. Run `python3 tools/macos/bench/logparse.py <log> --game-window A:B --json` and read `gpu_programs` to summarize the sampled windows between matching captures. Each report lists its busiest programs, and each program's `listed_windows` shows how often it appeared. The bridge apportions time from shared encoders by invocation count. Compare `lost_samples` and the sampled time with the ordinary frame summaries before interpreting the program rankings.
 
+On the Wine 11 shared-staging profile with 1080p spatial MetalFX, `CS_RaytracingResolve` led the sampled rankings in the opening and prison. Prelaunch validation resolved 28,163 of 28,164 pipeline records with zero archive write failures. The timed launch reused its receipt.
+
+| Game-time window | Median rendered FPS | Median GPU busy, ms | Attributed ray resolve, ms/frame | Lost counter samples |
+| --- | ---: | ---: | ---: | ---: |
+| Opening, +105 to +165 s | 9.54 | 112.9 | 8.52 | 2,709 |
+| Prison cell, +400 to +475 s | 12.89 | 76.2 | 12.45 | 3,178 |
+| Cell to corridor, +475 to +605 s | 13.03 | 78.3 | 7.46 | 7,210 |
+| Late prison, +720 to +820 s | 14.88 | 67.7 | 8.67 | 6,654 |
+
+The profiled replay ended after an unhandled title exception near the bank transition and logged a GPU address fault and one discarded buffer. It supplies no teller timing. Dayroom faces still went dark, and some clothing details were dark in the opening capture. Use profiling to select candidates and disable it for the gameplay A/B.
+
 ### Ray intersection branches on native Metal
 
 Set `MIX_BVH_BRANCH_TYPES=1` to translate a ray intersection so each lane runs only the triangle or box calculation for its node type. Instance and procedural nodes take the existing miss result. The switch is off by default and uses separate shader cache keys.
@@ -828,6 +839,8 @@ Set `MIX_BVH_SINGLE_TAIL_LOAD=1` to resolve a box32 node's tail page before read
 The native Metal fixture splits the head and tail across separate view indices and checks results against its CPU reference. On the base M4 with the launcher's converter bounds setting, all three repeats matched for both pointer widths. Median GPU time stayed within 1.4% of the control in the mixed-node and box-only workloads. For the wide pointer used by the profiled ray-tracing pass, mixed-node time was 107.8 to 108.0 µs per dispatch. Keep the trial opt-in pending a visible comparison. These results verify the boundary read and give no evidence of a gameplay FPS improvement.
 
 The normal preparation command freshly translated 25,709 shader containers with 195 refusals. The first strict archive pass resolved 28,161 pipelines and reported 273 failed writes. The warm retry with `MIX_METAL4_PREBUILD_MESH=1` saved 701 mesh pipelines through Metal 4 and resolved 28,161 of 28,164 records with zero archive write failures. The next preparation reused that receipt.
+
+A second box trial used native extrema after replacing NaN slab distances with neutral values and kept invalid slabs as misses. It matched the CPU reference on Metal for both pointer widths, including NaN extents, planes and inverse directions. Across three processes per workload, baseline and trial median dispatch times were 111.80 and 111.99 µs for 32-bit mixed nodes, 109.84 and 109.98 µs for 64-bit mixed nodes, 121.69 and 122.72 µs for 32-bit boxes, and 122.01 and 121.89 µs for 64-bit boxes. The differences stayed within the spread of the control runs, so the trial was removed.
 
 ### Deferred compute barrier trial
 

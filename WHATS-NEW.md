@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## GPU profiling and fault reporting (11 December 2026)
+
+The benchmark ranks sampled GPU programs within matching capture windows and counts Metal failures after the final frame summary. Ray-tracing resolve was the largest named cost in the profiled opening and prison. A box-intersection trial matched the reference results, with timings within the control spread. The profiled route ended before the teller. [GPU measurements](docs/reproduce-mixvi.md#gpu-time-per-pipeline)
+
 ## Shared texture staging through the bank (11 December 2026)
 
 The Wine 11 replay with shared staging reached the teller at 1080p spatial MetalFX with zero logged Metal command errors through the checkpoint. It skipped immediate staging snapshot copies and improved prison-cell FPS in this pair. The prison transition still stalled, swap stayed high and the bank highlights clipped. The switch remains opt-in. [Replay and measurements](docs/reproduce-mixvi.md#wine-11-repeat-through-the-prison)

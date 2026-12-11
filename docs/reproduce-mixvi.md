@@ -827,6 +827,14 @@ Set `MIX_SHADER_DAZ=1` to test the translation that uses the host's treatment of
 
 The prison-cell captures showed the hair, uniform and room details in both runs. Dayroom characters still appeared dark in the trial. The live menu enabled optical flow shortly after +655 seconds, so the bank capture verifies that the title reached the teller and its highlights still clipped. A frame-generation-off replay is needed to compare the bank windows. The denormal switch remains opt-in pending repeat frame-pacing and image checks.
 
+### Optical-flow motion check
+
+Use `MIX_METAL_FRAMEGEN=1` on the normal Wine 11 launcher with spatial MetalFX at 1080p and a prepared cache. Leave `MIX_METAL_FRAMEGEN_OCCL` unset to use the motion safeguard. The benchmark logs the resolved pipeline count, native frame times, timing bypasses (`fgskip`), rejected flow pairs (`fgrep`) and extra presents (`fg2`). Use `MIX_METAL_FRAMEGEN=0` for the rendered-FPS baseline.
+
+The M4 opening replay exposed a close-up with warped skin and uniform edges at 8.9 native FPS even with whole-frame motion checks. With the added timing guard, the capture at the same subtitle showed the rendered image at 11.9 FPS and `FG: BYPASS`. Faster sections of that replay still logged extra presents. The Metal pixel test separately checked fallback on the first frame of a cut or pan and verified that interpolation resumes on a matched pair. This comparison covers the opening close-up.
+
+Across +105 to +165 game seconds, the earlier trial measured 9.59 median rendered FPS and a 228.3 ms p95. With the timing guard, the same window measured 12.05 FPS and a 134.2 ms p95. Both runs logged zero Metal command errors. The guarded run logged 1,337 timing bypasses and 554 extra presents across its full 195-second bound.
+
 ### Ray intersection branches on native Metal
 
 Set `MIX_BVH_BRANCH_TYPES=1` to translate a ray intersection so each lane runs only the triangle or box calculation for its node type. Instance and procedural nodes take the existing miss result. The switch is off by default and uses separate shader cache keys.

@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Optical-flow frame generation safeguards (11 December 2026)
+
+Frame generation uses the current rendered image when the flow for that same frame pair fails the motion checks. Below about 15 rendered FPS, it skips interpolation and primes fresh history when the cadence recovers. The opt-in generator keeps spatial MetalFX at 1080p. [Opening comparison and verification](docs/reproduce-mixvi.md#optical-flow-motion-check)
+
 ## Strict Metal archive retry (11 December 2026)
 
 An opt-in launcher check retries a cold pipeline build once when Metal rejects an archive with a missing mesh stage. It reuses the rebuilt shader cache and requires zero archive write failures and matching coverage on the retry. A manual recovery on the base M4 validated 28,163 of 28,164 records and then launched the title. [Archive retry and verification](docs/reproduce-mixvi.md#metal-archive-serialization)

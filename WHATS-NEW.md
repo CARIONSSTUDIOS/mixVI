@@ -10,7 +10,7 @@ The opt-in residency scan checks descriptor slots for buffers eligible for evict
 
 ## Physical-page waits (12 December 2026)
 
-The DirectStorage physical-page path validates the whole request before consuming any pending GPU waits. An invalid request leaves the waits available to later reads of the valid pages. The regression and all 25 XMem tests passed in Wine 11 under Rosetta 2. [Validation](docs/reproduce-mixvi.md#physical-page-waits)
+The DirectStorage physical-page path validates the whole request before consuming any pending GPU waits. The opt-in concurrent wait fix leaves a valid wait visible to other callers until GPU completion. All 26 XMem tests passed with the switch off and on in Wine 11 under Rosetta 2. [Validation](docs/reproduce-mixvi.md#physical-page-waits)
 
 ## Metal compile activity in the HUD (11 December 2026)
 

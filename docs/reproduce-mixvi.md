@@ -1029,7 +1029,9 @@ All 36 encoder dependency tests passed. Both 210-second Wine 11 replays reused t
 
 ### Physical-page waits
 
-Run `tools/macos/test-wine.sh -p mix_hle --lib modules::xmem::tests`. The regression places a GPU wait on a valid page, then requests that page followed by an unknown page. The previous runtime returned an error and lost the wait. The fix validates the full page list under the physical-page lock before consuming any waits. All 25 XMem tests passed on the M4 under Wine 11 and Rosetta 2. This regression exercises rejected requests. Concurrent access to a valid page during an outstanding wait needs separate coverage. [Upstream change](https://github.com/srt54558/macbox-gdk/pull/195)
+Run `tools/macos/test-wine.sh -p mix_hle --lib modules::xmem::tests`. The invalid-page regression puts a wait on a valid page followed by an unknown page in the request. The runtime validates the full page list under the physical-page lock so a rejected request leaves the wait available. [Upstream change](https://github.com/srt54558/macbox-gdk/pull/195)
+
+Set `MIX_XMEM_PUBLISH_GPU_WAITS=1` to retain a valid wait while a caller waits outside the page-table lock. The next caller sees the same token. When the first caller wakes, it checks the page list again and waits on any newer token before using the backing. Both settings passed 26 XMem tests under Wine 11 and Rosetta 2. The concurrency fixture simulates a pending token, an incomplete wait in a second reader and a newer unmap during the first reader's wait. For a visible replay, keep the same prepared cache and use `MIX_METAL_UNMAP_STATS=1` to confirm that the route exercised submission waits.
 
 The trial's +110 s arrest capture showed the faces more clearly. At +115 s, it showed additional dark patches on the hat and face in the same credits shot. The setting remains experimental while those visual differences are investigated.
 

@@ -674,6 +674,23 @@ const FIRST_PAGE: usize = 0x10_0000;
 const PAGE_LIMIT: usize = 1 << 25;
 
 impl Physical {
+    /// Return the outstanding wait. In the published-wait mode, a second
+    /// caller sees the same token while the first waits outside this lock.
+    fn unmap_wait(&mut self, key: (usize, usize), completed: Option<u64>) -> Option<u64> {
+        let std::collections::hash_map::Entry::Occupied(entry) = self.unmapped_until.entry(key) else {
+            return None;
+        };
+        let token = *entry.get();
+        match completed {
+            Some(done) if done < token => Some(token),
+            Some(_) => {
+                entry.remove();
+                None
+            }
+            None => Some(entry.remove()),
+        }
+    }
+
     /// The first of `n` numbers, [`FRAMES`] apart, for new pages: after the
     /// last one given while they fit the title's 21 bits (as before), then
     /// the lowest run of `n` freed ones. `None` if there is no such run.
@@ -1087,16 +1104,48 @@ impl Drop for View {
     }
 }
 
+fn published_wait_floor() -> Option<u64> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ON.get_or_init(|| {
+        let enabled = std::env::var_os("MIX_XMEM_PUBLISH_GPU_WAITS").is_some_and(|v| v == "1");
+        if enabled {
+            tracing::info!("XMem keeps physical-page waits published until GPU completion");
+        }
+        enabled
+    })
+    .then_some(0)
+}
+
+fn wait_for_unmapped_page(token: u64, completed: &mut Option<u64>) -> bool {
+    mix_gpu::metal_wait_serial(token);
+    if let Some(done) = completed {
+        if !mix_gpu::metal_token_finished(token) {
+            return false;
+        }
+        *done = (*done).max(token);
+    }
+    true
+}
+
 /// The pages behind bytes `[offset, offset + len)` of `pages` (64 KiB
 /// each), as runs of consecutive slices of one section: each run's first
 /// slice and its length in pages. One look at the page table, which the
 /// title's own mapping calls share with every DirectStorage worker. `None`
 /// if a page is unknown or `pages` ends early.
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
+    runs_with_wait(pages, offset, len, published_wait_floor(), wait_for_unmapped_page)
+}
+
+fn runs_with_wait(
+    pages: &[usize],
+    offset: usize,
+    len: usize,
+    mut completed: Option<u64>,
+    mut wait_for: impl FnMut(u64, &mut Option<u64>) -> bool,
+) -> Option<Vec<(Slice, usize)>> {
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
-    let mut wait_serial = 0u64;
-    let runs = {
+    loop {
         let mut physical = physical();
         let mut runs: Vec<(Slice, usize)> = Vec::new();
         for page in pages {
@@ -1111,21 +1160,28 @@ fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)
                 _ => runs.push((slice, 1)),
             }
         }
-        // An unknown page returns None above. Do not consume any waits until
-        // every page has been validated, or that error would lose a wait.
+        // Validate every page before looking at waits. An invalid list
+        // must leave all of the tokens published for later requests.
+        let mut wait = 0;
         for (slice, n) in &runs {
             for k in 0..*n {
-                if let Some(s) = physical.unmapped_until.remove(&slice.key(k)) {
-                    wait_serial = wait_serial.max(s);
+                if let Some(token) = physical.unmap_wait(slice.key(k), completed) {
+                    wait = wait.max(token);
                 }
             }
         }
-        runs
-    };
-    if wait_serial != 0 {
-        mix_gpu::metal_wait_serial(wait_serial);
+        if wait == 0 {
+            return Some(runs);
+        }
+        drop(physical);
+        if !wait_for(wait, &mut completed) {
+            return None;
+        }
+        if completed.is_none() {
+            return Some(runs);
+        }
+        // Re-resolve the page numbers and check for newer waits after waking.
     }
-    Some(runs)
 }
 
 /// Copies `data` into physical pages, from `offset` bytes into the first,
@@ -1207,6 +1263,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     let base = address as usize;
     // mac: stage 2's counts (`MIX_ALIAS_PHYSICAL` set), else nothing.
     let counting = mix_gpu::physical_counts();
+    let mut completed = published_wait_floor();
     let mut physical = loop {
         let mut physical = physical();
         if !pages.is_null() {
@@ -1228,14 +1285,16 @@ pub extern "system" fn XMemMapPhysicalPages(
             let mut wait_serial = 0u64;
             for page in pages {
                 if let Some(key) = physical.pages.get(page).map(|slice| slice.key(0))
-                    && let Some(s) = physical.unmapped_until.remove(&key)
+                    && let Some(s) = physical.unmap_wait(key, completed)
                 {
                     wait_serial = wait_serial.max(s);
                 }
             }
             if wait_serial != 0 {
                 drop(physical);
-                mix_gpu::metal_wait_serial(wait_serial);
+                if !wait_for_unmapped_page(wait_serial, &mut completed) {
+                    return std::ptr::null_mut();
+                }
                 continue;
             }
         }
@@ -1340,6 +1399,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     // mac: stage 2's counts (`MIX_ALIAS_PHYSICAL` set), else nothing.
     let counting = mix_gpu::physical_counts();
+    let mut completed = published_wait_floor();
     let mut physical = loop {
         let mut physical = physical();
         if from != 0
@@ -1358,14 +1418,16 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
             let mut wait_serial = 0u64;
             for k in (0..len).step_by(PAGE) {
                 if let Some(key) = key_at(&physical, from + k)
-                    && let Some(s) = physical.unmapped_until.remove(&key)
+                    && let Some(s) = physical.unmap_wait(key, completed)
                 {
                     wait_serial = wait_serial.max(s);
                 }
             }
             if wait_serial != 0 {
                 drop(physical);
-                mix_gpu::metal_wait_serial(wait_serial);
+                if !wait_for_unmapped_page(wait_serial, &mut completed) {
+                    return false;
+                }
                 continue;
             }
         }
@@ -1478,14 +1540,23 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     tests::MAPS.with(|m| m.set(m.get() + 1));
     // Wait only if any of these exact physical pages was unmapped from a Metal
     // view whose GPU work has not yet finished.
-    let mut wait_serial = 0u64;
-    for k in 0..len / PAGE {
-        if let Some(s) = physical.unmapped_until.remove(&slice.key(k)) {
-            wait_serial = wait_serial.max(s);
+    let mut completed = published_wait_floor();
+    loop {
+        let mut wait = 0;
+        for k in 0..len / PAGE {
+            if let Some(token) = physical.unmap_wait(slice.key(k), completed) {
+                wait = wait.max(token);
+            }
         }
-    }
-    if wait_serial != 0 {
-        mix_gpu::metal_wait_serial(wait_serial);
+        if wait == 0 {
+            break;
+        }
+        if !wait_for_unmapped_page(wait, &mut completed) {
+            return false;
+        }
+        if completed.is_none() {
+            break;
+        }
     }
     // Direct-mapped Metal physical reservation: remap the shared MTLBuffer
     // slice directly into the committed VA range with zero wineserver IPC.
@@ -2929,6 +3000,48 @@ mod tests {
     fn page_bytes(page: usize) -> Vec<u8> {
         let slice = physical().pages.get(&page).cloned().expect("known page");
         View::map(&slice, 1).expect("mapped").bytes().to_vec()
+    }
+
+    #[test]
+    fn concurrent_physical_reads_observe_the_wait_and_a_newer_unmap() {
+        let timeout = std::time::Duration::from_secs(5);
+        let pages = allocate(1);
+        let key = physical().pages[&pages[0]].key(0);
+        physical().unmapped_until.insert(key, 123);
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let (released_tx, released_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let pages = &pages;
+            let first = scope.spawn(move || {
+                let mut waited = Vec::new();
+                let runs = runs_with_wait(pages, 0, PAGE, Some(0), |token, completed| {
+                    waited.push(token);
+                    if waited.len() == 1 {
+                        waiting_tx.send(token).unwrap();
+                        released_rx.recv_timeout(timeout).unwrap();
+                    }
+                    *completed = Some(token);
+                    true
+                });
+                assert!(runs.is_some());
+                waited
+            });
+            let first_token = waiting_rx.recv_timeout(timeout).unwrap();
+            let mut second_token = None;
+            let second = runs_with_wait(pages, 0, PAGE, Some(0), |token, _| {
+                second_token = Some(token);
+                false
+            });
+            physical().unmapped_until.insert(key, 124);
+            released_tx.send(()).unwrap();
+            let first_waits = first.join().unwrap();
+            assert_eq!(first_token, 123);
+            assert_eq!(second_token, Some(123), "second reader sees the same outstanding wait");
+            assert!(second.is_none(), "a reader cannot take the page after an incomplete wait");
+            assert_eq!(first_waits, [123, 124]);
+        });
+        assert!(!physical().unmapped_until.contains_key(&key));
+        assert_eq!(XMemFreePhysicalPages(1, pages.as_ptr()), 1);
     }
 
     #[test]

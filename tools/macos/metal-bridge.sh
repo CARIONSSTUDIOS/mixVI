@@ -1510,7 +1510,6 @@ static id<MTLFXSpatialScaler> mfx_get_spatial_scaler(MTLPixelFormat in_fmt,
     return scaler;
 }
 
-<<<<<<< HEAD
 static id<MTLComputePipelineState> mfx_init_sharpen_pipeline(void)
 {
     if (mfx_sharpen_pso) return mfx_sharpen_pso;

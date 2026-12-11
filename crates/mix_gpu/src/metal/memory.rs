@@ -3469,7 +3469,7 @@ impl Removed {
         !self.any_unmapped && self.wraps.is_empty() && self.ids.is_empty() && self.views.is_empty() && self.linear_wrap_ids.is_empty()
     }
 
-    /// Takes `other`'s wraps, ids and views as its own.
+    /// Takes `other`'s wraps and all the state needed to finish releasing them.
     fn absorb(&mut self, other: Removed) {
         self.any_unmapped |= other.any_unmapped;
         self.needs_wait |= other.needs_wait;
@@ -3477,6 +3477,7 @@ impl Removed {
         self.ids.extend(other.ids);
         self.views.extend(other.views);
         self.linear_wrap_ids.extend(other.linear_wrap_ids);
+        self.wrap_ids.extend(other.wrap_ids);
     }
 }
 
@@ -3888,6 +3889,14 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn combined_removals_keep_all_wrap_ids_for_descriptor_cleanup() {
+        let mut combined = Removed::default();
+        combined.absorb(Removed { wrap_ids: vec![4], ..Removed::default() });
+        combined.absorb(Removed { wrap_ids: vec![8, 9], ..Removed::default() });
+        assert_eq!(combined.wrap_ids, [4, 8, 9]);
     }
 
     #[test]

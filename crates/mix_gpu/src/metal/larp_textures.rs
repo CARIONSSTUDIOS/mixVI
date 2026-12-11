@@ -483,6 +483,7 @@ static WAITS: Mutex<crate::larp_drain::Wait> = Mutex::new(crate::larp_drain::Wai
 static AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static AHEAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SPENT_ROOM_DRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SPENT_TIME_DRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MATERIAL_PROMOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WHOLE_READ_REUSED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RETAINED_STAGING_SNAPSHOT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -714,13 +715,25 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
     // frames after it, a piece a frame, and is shown only when whole.
     let room = frame_room(frame, per_frame);
     static TAKE_WITH_SPENT_ROOM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let most = if room == 0
-        && *TAKE_WITH_SPENT_ROOM.get_or_init(|| crate::switch::on("MIX_LARP_SPENT_ROOM_FAST"))
-    {
+    static TAKE_WITH_SPENT_TIME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let spent_room = room == 0
+        && *TAKE_WITH_SPENT_ROOM.get_or_init(|| crate::switch::on("MIX_LARP_SPENT_ROOM_FAST"));
+    // A later drain can already be past the deadline even with upload bytes
+    // left. Check the open slot without starting the first drain's timer
+    // before it has taken the ready list.
+    let spent_time = !spent_room
+        && !per_frame.is_zero()
+        && *TAKE_WITH_SPENT_TIME.get_or_init(|| crate::switch::on("MIX_LARP_SPENT_TIME_FAST"))
+        && BUDGET.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|slot| slot.spent_for(frame, started));
+    let most = if spent_room || spent_time {
         // `fill` always lets the first change make progress. Once it handles
-        // a fresh change or a partial one, zero room defers every other fresh
+        // a fresh change or a partial one, the spent budget defers every other fresh
         // change. Keep those entries and staging bytes in the ready queue.
-        SPENT_ROOM_DRAINS.fetch_add(1, Ordering::Relaxed);
+        if spent_room {
+            SPENT_ROOM_DRAINS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            SPENT_TIME_DRAINS.fetch_add(1, Ordering::Relaxed);
+        }
         1
     } else if burst_fix() {
         crate::larp_mips::BURST_CHANGES
@@ -866,6 +879,14 @@ fn take(s: &mut State, most: usize, share_retained_staging: bool) -> Vec<Change>
         if promoted != 0 {
             s.material_priority_frame = Some(now);
             MATERIAL_PROMOTED.fetch_add(promoted as u64, Ordering::Relaxed);
+        }
+    }
+    if most == 1 {
+        // A previously deferred handle may have gone away during a fill.
+        // Give this drain's one slot to the first handle that still exists.
+        let stale = latest.iter().take_while(|(handle, _)| !s.handles.contains_key(handle)).count();
+        for (handle, _) in latest.drain(..stale) {
+            s.landed_at.remove(&handle);
         }
     }
     let (taken, rest) = crate::larp_mips::take_changes(latest, most);
@@ -1376,6 +1397,7 @@ fn emit_report(n: ReportSnapshot) {
         drain_room_mib = format_args!("{:.2}", crate::larp_drain::room(drain_ms()) as f64 / 1048576.0),
         drain_partial = partial,
         spent_room_fast_drains = SPENT_ROOM_DRAINS.swap(0, Ordering::Relaxed),
+        spent_time_fast_drains = SPENT_TIME_DRAINS.swap(0, Ordering::Relaxed),
         material_promoted = MATERIAL_PROMOTED.swap(0, Ordering::Relaxed),
         ready_waits = waits.taken,
         ready_wait_med = waits.med(),
@@ -2348,7 +2370,7 @@ mod staging_tests {
         for handle in 1..=3 {
             state.handles.insert(handle, test_handle(None, vec![handle as u8; 16]));
         }
-        state.ready.extend([(1, 0), (2, 1), (3, 2)]);
+        state.ready.extend([(4, 0), (1, 0), (2, 1), (3, 2)]);
         let mut taken = take(&mut state, 1, false);
         let mut stream = super::super::Stream::default();
         let mut made = fill(&mut taken, FillOptions::default(), &mut stream, None, 0);

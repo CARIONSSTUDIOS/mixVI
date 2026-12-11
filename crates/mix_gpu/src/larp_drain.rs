@@ -162,6 +162,12 @@ impl Slot {
     pub fn spent(&self, now: Instant) -> bool {
         self.bounded && now >= self.until
     }
+
+    /// Whether this frame's existing allowance has expired before taking
+    /// ready changes. A deadline from another frame must not limit the take.
+    pub fn spent_for(&self, frame: u64, now: Instant) -> bool {
+        self.frame == frame && self.spent(now)
+    }
 }
 
 /// The allowance of `frame`, opening it in `slot` when this is a frame it has
@@ -482,7 +488,8 @@ mod tests {
         // The frame's next drain sees the same deadline, not a new one.
         let again = allowance(&mut slot, 7, start + ms(4), ms(3)).expect("an allowance");
         assert_eq!(again.until, start + ms(3), "the frame's next drain sees the same deadline");
-        assert!(again.spent(start + ms(4)));
+        assert!(again.spent_for(7, start + ms(4)));
+        assert!(!again.spent_for(8, start + ms(4)), "an old deadline does not limit the next frame's take");
         // A new frame opens a new one.
         let next = allowance(&mut slot, 8, start + ms(4), ms(3)).expect("an allowance");
         assert_eq!(next.until, start + ms(7));

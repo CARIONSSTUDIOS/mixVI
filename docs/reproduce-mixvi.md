@@ -572,6 +572,24 @@ At +355 to +370 s, 20 control frames and 15 trial frames logged at least 100 ms 
 
 Both runs finished with zero logged Metal command errors. The cell captures showed hair, clothing and bunk detail with an empty ready queue. At the matching arrest dialogue, the trial showed black skin on the arms and chest where the control showed their textures. The switch remains off by default. The repeated CPU staging copies warrant a separate comparison that leaves ready work queued once the frame's time budget expires.
 
+#### Texture staging after the frame deadline
+
+Set `MIX_LARP_SPENT_TIME_FAST=1` in the trial. If a frame's existing time allowance has expired, the drain prepares only the first live ready change and keeps later staging in the queue. The first drain of the next frame gets its own allowance. `spent_time_fast_drains` confirms the deadline path ran. Keep the byte budget and `MIX_LARP_BURST_FIX` at their defaults when isolating the change.
+
+The two visible 515-second runs used the same executable, Wine 11 under Rosetta 2, route, starting save, graphics settings and read-only SSD store. Both validated 28,163 of 28,164 pipelines with zero archive write failures and reached the prison cell with zero logged Metal command errors. The 16 Rust drain tests and 16 native Metal texture tests under Wine passed.
+
+| Measurement | Switch off | Switch on |
+| --- | ---: | ---: |
+| Highest cumulative staging copies in a five-second report | 9,724 MiB | 1,345 MiB |
+| Peak CPU texture staging | 4,733 MiB | 3,744 MiB |
+| Peak title Metal allocation | 8,529 MiB | 8,527 MiB |
+| Peak system swap | 8,519 MiB | 8,441 MiB |
+| Transition, +355 to +370 s, p95 present interval | 534.6 ms | 179.2 ms |
+| Transition, +355 to +370 s, longest interval | 598.0 ms | 611.3 ms |
+| Cell, +440 to +475 s, median rendered FPS | 10.44 | 11.36 |
+
+At +355 to +370 s, median CPU upload time for present intervals traced at 160 ms or longer fell from 197.9 to 8.9 ms. The 611.3 ms frame included 598.1 ms between present requests and 6.1 ms of reported CPU upload work. The trial's first arrest capture showed face and arm textures, then both went dark in the next capture. Both were dark in the matching switch-off captures. Opening arrest p95 rose from 137.9 to 147.0 ms. The switch stays opt-in. Bank performance and continuous motion remain unverified.
+
 #### Texture detiling worker scheduling
 
 The draft requested the host's interactive class for the three parallel detiling workers, using the existing thread library and its Wine fallback. The comparison kept `MIX_THREAD_QOS=1`, `MIX_LARP_UPLOAD_TIMING=1`, a 4 ms upload budget and `MIX_METAL_FRAMEGEN=0` in both arms. Worker count, image settings and the prewarm receipt were shared.

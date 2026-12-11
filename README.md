@@ -14,6 +14,8 @@ The local NeonFrames page-table trial reached 13.33 median rendered FPS during o
 
 The Metal command-stream cleanup raised the prison cell replay from 12.12 to 13.00 median rendered FPS with the same executable. The p95 frame interval rose from 104.2 to 140.7 ms. The opening arrest scene remained near 11 FPS and still showed a dark face. The switch stays off by default. [Command-stream comparison](docs/reproduce-mixvi.md#state-only-barrier-trial)
 
+The opt-in texture deadline check reduced the peak five-second staging copy volume from 9,724 to 1,345 MiB. In the same-executable comparison, the prison transition's p95 frame interval fell from 534.6 to 179.2 ms. The cell still ran at 11.36 rendered FPS. [Texture deadline replay](docs/reproduce-mixvi.md#texture-staging-after-the-frame-deadline)
+
 Bounding each texture drain to 1,024 ready changes shortened the first prison transition's p95 frame interval from 291.4 to 243.5 ms. The cell ran slower, and the arrest capture showed black skin. The frame trace identified repeated CPU staging copies during the transition even with the bound enabled. [Texture-drain comparison](docs/reproduce-mixvi.md#bounded-texture-drains-at-the-prison-transition)
 
 Texture-streaming diagnostics traced 17 of 19 staging peaks of at least 10 ms to a single fresh Metal buffer. The worst acquisition took 26.53 ms in the opening-to-prison replay. The dirty-row fix is active, and late appearance and long frame gaps still occur. [Texture replay](docs/reproduce-mixvi.md#metal-staging-acquisitions-in-the-opening-and-prison)

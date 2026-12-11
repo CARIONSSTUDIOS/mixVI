@@ -2821,34 +2821,45 @@ static NSString *const FRAMEGEN_SOURCE =
     "                                   texture2d<float> prev_tex [[texture(0)]],\n"
     "                                   texture2d<float> curr_tex [[texture(1)]],\n"
     "                                   texture2d<half> flow_tex [[texture(2)]],\n"
+    "                                   texture2d<half> raw_flow [[texture(3)]],\n"
     "                                   constant float2 &cover [[buffer(0)]],\n"
     "                                   constant float4 &tune [[buffer(1)]]) {\n"
     "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
     "    float2 uv = (v.uv - 0.5) * cover + 0.5;\n"
-    "    if (tune.x > 0.5 && v.repeat != 0) {\n"
-    "        uint2 size = uint2(curr_tex.get_width(), curr_tex.get_height());\n"
-    "        return float4(curr_tex.read(min(uint2(uv * float2(size)), size - 1)).rgb, 1.0);\n"
-    "    }\n"
+    "    constexpr sampler nearest(filter::nearest, address::clamp_to_edge);\n"
+    "    if (tune.x > 0.5 && v.repeat != 0) return float4(curr_tex.sample(nearest, uv).rgb, 1.0);\n"
     "    half4 f = flow_tex.sample(s, uv);\n"
     "    float2 mv = float2(f.xy);\n"
-    "    float2 uv0 = clamp(uv - 0.5 * mv, float2(0.0), float2(1.0));\n"
-    "    float2 uv1 = clamp(uv + 0.5 * mv, float2(0.0), float2(1.0));\n"
+    "    float2 uv0 = uv - 0.5 * mv;\n"
+    "    float2 uv1 = uv + 0.5 * mv;\n"
+    "    if (tune.y > 0.5) {\n"
+    "        // The field maps previous to current. Test the unfiltered match at\n"
+    "        // the previous tap: smoothing can pull a foreground vector into\n"
+    "        // the background and make both filtered color taps look plausible.\n"
+    "        float2 limit = 0.5 / float2(curr_tex.get_width(), curr_tex.get_height());\n"
+    "        if (any(uv0 < limit) || any(uv1 < limit) || any(uv0 > 1.0 - limit) || any(uv1 > 1.0 - limit))\n"
+    "            return float4(curr_tex.sample(nearest, uv).rgb, 1.0);\n"
+    "        half4 source = raw_flow.sample(nearest, uv0);\n"
+    "        float2 error = (float2(source.xy) - mv) * 2.0 * float2(raw_flow.get_width(), raw_flow.get_height());\n"
+    "        if (dot(error, error) > 2.25 || float(source.z) > 0.60)\n"
+    "            return float4(curr_tex.sample(nearest, uv).rgb, 1.0);\n"
+    "    }\n"
     "    float3 c0 = prev_tex.sample(s, uv0).rgb;\n"
     "    float3 c1 = curr_tex.sample(s, uv1).rgb;\n"
     "    // Where the flow is not trusted, the frame to fall back to is the current one as it\n"
     "    // is: `c1` has already been displaced by half a vector the mask just called wrong,\n"
     "    // which shows as the frame sliding rather than as the object ghosting.\n"
-    "    float3 trusted = (tune.x > 0.5) ? curr_tex.sample(s, uv).rgb : c1;\n"
+    "    float3 trusted = tune.y > 0.5 ? curr_tex.sample(nearest, uv).rgb :\n"
+    "                     (tune.x > 0.5 ? curr_tex.sample(s, uv).rgb : c1);\n"
     "    float err = length(c0 - c1);\n"
     "    float cut = smoothstep(tune.z, tune.w, err);\n"
     "    if (tune.x > 0.5) {\n"
-    "        // Forward-backward consistency: uv1 holds the same content as uv, so the\n"
-    "        // flow stored there must describe the same motion. Where it does not, uv1\n"
-    "        // landed on a different surface (disocclusion), and mixing the two taps\n"
-    "        // there is what smears a moving object onto the background behind it.\n"
-    "        float q = 1.5 / max(float(flow_tex.get_width()), 1.0);\n"
-    "        float2 mb = float2(flow_tex.sample(s, uv1).xy);\n"
-    "        cut = max(cut, smoothstep(q, q * 3.0, length(mb - mv)));\n"
+    "        if (tune.y < 0.5) {\n"
+    "            // Legacy check compares filtered vectors, including at the current tap.\n"
+    "            float q = 1.5 / max(float(flow_tex.get_width()), 1.0);\n"
+    "            float2 mb = float2(flow_tex.sample(s, uv1).xy);\n"
+    "            cut = max(cut, smoothstep(q, q * 3.0, length(mb - mv)));\n"
+    "        }\n"
     "        cut = max(cut, smoothstep(0.25, 0.60, float(f.z)));\n"
     "    }\n"
     "    float3 col = mix(0.5 * (c0 + c1), trusted, cut);\n"
@@ -2884,7 +2895,7 @@ static double fg_ema_dt = 0.066;
 #define FG_ON_DT 0.040
 #define FG_OFF_DT 0.034
 static int fg_generating;
-// `tune` for fg_interp_fragment: {disocclusion mask on, unused, error cut low, error cut
+// `tune` for fg_interp_fragment: {disocclusion mask on, source motion guard on, error cut low, error cut
 // high}. The mask costs one extra flow tap and uses the current frame for
 // pixels that lack a reliable match. MIX_METAL_FRAMEGEN_OCCL=0 restores the
 // comparison path when the opt-in frame generator is active.
@@ -2927,8 +2938,10 @@ static int fg_init_pipelines(void)
     }
     const char *occl = getenv("MIX_METAL_FRAMEGEN_OCCL");
     if (occl) fg_tune[0] = strcmp(occl, "1") == 0 ? 1.0f : 0.0f;
-    fprintf(stderr, "mix_metal: MIX_METAL_FRAMEGEN=1 enabled (2x optical-flow interpolation + adaptive 30 FPS pacing, disocclusion mask %s)\n",
-            fg_tune[0] > 0.5f ? "on" : "off");
+    const char *source_guard = getenv("MIX_METAL_FRAMEGEN_SOURCE_GUARD");
+    fg_tune[1] = (fg_tune[0] > 0.5f && source_guard && strcmp(source_guard, "1") == 0) ? 1.0f : 0.0f;
+    fprintf(stderr, "mix_metal: MIX_METAL_FRAMEGEN=1 enabled (2x optical-flow interpolation + adaptive 30 FPS pacing, disocclusion mask %s, source motion guard %s)\n",
+            fg_tune[0] > 0.5f ? "on" : "off", fg_tune[1] > 0.5f ? "on" : "off");
     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     fg_pace_queue = dispatch_queue_create("mix.metal.framegen.pace", attr);
     fg_present_queue = [device newCommandQueue];
@@ -3981,6 +3994,7 @@ static NTSTATUS present(void *p)
                 [enc1 setFragmentTexture:prev_hist atIndex:0];
                 [enc1 setFragmentTexture:cur_hist atIndex:1];
                 [enc1 setFragmentTexture:fg_flow_sm atIndex:2];
+                [enc1 setFragmentTexture:fg_flow_raw atIndex:3];
                 [enc1 setFragmentBytes:cover length:sizeof(cover) atIndex:0];
                 [enc1 setFragmentBytes:fg_tune length:sizeof(fg_tune) atIndex:1];
                 [enc1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];

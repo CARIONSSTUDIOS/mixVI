@@ -153,7 +153,7 @@ profile=$(
         -e '/^MIX_PREWARM_SEED_EARLY=/d; /^MIX_PREWARM_IN_APP=/d' \
         -e '/^MIX_PREWARM_RETRY_ARCHIVE=/d' \
         -e '/^MIX_METAL_SPARSE_SLOT_LOOKUPS=/d' \
-        -e '/^MIX_METAL_PRESENT_SAMPLES=/d' \
+        -e '/^MIX_METAL_PRESENT_SAMPLES=/d; /^MIX_METAL_FRAMEGEN_SOURCE_GUARD=/d' \
         -e '/^MIX_DSTORAGE_FAST_STORE_CRC=/d; /^MIX_LARP_REUSE_WHOLE_READ=/d; /^MIX_LARP_UPLOAD_TIMING=/d' \
         -e '/^MIX_CONFIG=/d; /^MIX_METAL_HUD=/d; /^MIX_METAL_FPS_OVERLAY=/d; /^MIX_GAME_MODE=/d' \
         -e '/^MIX_APP_NAME=/d; /^MIX_APP_ICON=/d; /^MIX_LOG=/d; /^MIX_LOG_WINDOW=/d' \

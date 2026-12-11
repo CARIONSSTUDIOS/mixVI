@@ -924,6 +924,14 @@ The M4 opening replay exposed a close-up with warped skin and uniform edges at 8
 
 Across +105 to +165 game seconds, the earlier trial measured 9.59 median rendered FPS and a 228.3 ms p95. With the timing guard, the same window measured 12.05 FPS and a 134.2 ms p95. Both runs logged zero Metal command errors. The guarded run logged 1,337 timing bypasses and 554 extra presents across its full 195-second bound.
 
+Set `MIX_METAL_FRAMEGEN_SOURCE_GUARD=1` to test an additional safeguard for rippling around moving edges. In the launcher, add it in **Extra switches** with **Metal 2x Frame Generation** enabled. The guard checks the original, unsmoothed motion where the generated pixel samples the previous frame. It takes the current rendered pixel when that match is poor, disagrees with the smoothed motion, or points outside the image. It uses the existing flow textures and shares the same prepared title cache with the control. For a comparison, set the guard to `0` and keep frame generation and the disocclusion mask enabled in both runs.
+
+Run `sh tools/macos/framegen-rule-test.sh --metal` to replay the moving-edge fixture. The legacy shader displaces the exposed background even when the two sampled colors agree. The source guard preserves the background and keeps valid motion interpolated. The fixture also checks a poor source match, a warp outside the image, a cut, and a fast pan.
+
+Two visible 195-second replays used Wine 11 on the base M4, Rosetta 2, and 720p spatial MetalFX to 1080p. Both validated 28,163 of 28,164 packed pipeline records and used the same cache. The window between the +45 and +95 game-clock captures ran at 16.32 median rendered FPS with the guard off and 16.15 with it on. The p95 frame times were 90.5 and 90.7 ms. The guard-off replay logged 456 extra presents, zero Metal command errors, and 6,727 MiB peak system swap. The guarded replay logged 505 extra presents, one Metal command discarded during GPU recovery, and 6,748 MiB peak system swap. The guarded replay later rendered the arrest again after a black capture with interpolation bypassed. The slower close-ups and timing differences mean the captures do not establish a change in rippling during gameplay.
+
+The 155-second guarded repeat restored the arrest shot at the same +110 game-clock capture and logged zero Metal command errors. Interpolation was bypassed in that shot. The guard stays opt-in while the motion artifact is still unconfirmed in gameplay.
+
 ### Ray intersection branches on native Metal
 
 Set `MIX_BVH_BRANCH_TYPES=1` to translate a ray intersection so each lane runs only the triangle or box calculation for its node type. Instance and procedural nodes take the existing miss result. The switch is off by default and uses separate shader cache keys.

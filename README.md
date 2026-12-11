@@ -24,7 +24,7 @@ On macOS 26, the opt-in `MIX_PREBUILD_PACK_GRAPHICS=1` prepared 28,163 of 28,164
 
 The opt-in DirectStorage worker handles now close when the title releases their file. All 35 DirectStorage tests passed under Wine and Rosetta 2. A fresh shader pass and strict Metal pipeline validation preserved the opening priorities at 1080p spatial MetalFX. [DirectStorage verification](docs/reproduce-mixvi.md#directstorage-worker-handles)
 
-The standard profile uses spatial MetalFX at 1920×1080. The optional optical-flow generator displays the rendered image when motion checks fail or the rendered rate is below about 15 FPS. [Frame generation verification](docs/reproduce-mixvi.md#optical-flow-motion-check)
+The standard profile uses spatial MetalFX at 1920×1080. The optional optical-flow generator displays the rendered image when motion checks fail or the rendered rate is below about 15 FPS. An additional opt-in guard preserved moving edges in the Metal pixel test. Its effect on rippling in the title is still unconfirmed. [Frame generation verification](docs/reproduce-mixvi.md#optical-flow-motion-check)
 
 Opening newer archive shards first shortened a mixed-cache prebuild from 148 to 90 seconds on the base M4. The launcher uses that order during preparation. Gameplay keeps number order after the newest-first trial hit a 3.2-second stall. [Archive ordering replay](docs/reproduce-mixvi.md#pipeline-archive-order-after-a-rebuild)
 

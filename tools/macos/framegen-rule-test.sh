@@ -74,11 +74,21 @@ clang -Wall -Werror -o "$tmp/rule" "$tmp/rule.c"
     }' "$bridge"
     cat <<'CASES'
 
+struct motion_case {
+    uint16_t filtered_x;
+    uint16_t source_x;
+    uint16_t residual;
+    uint16_t source_residual;
+    float mask;
+    float source_guard;
+};
+
 static int check(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLRenderPipelineState> pipeline,
-                 const char *name, uint32_t bad, uint32_t edge, uint16_t residual, float mask, uint8_t expected)
+                 const char *name, uint32_t bad, uint32_t edge, struct motion_case motion, uint8_t expected)
 {
+    enum { width = 8, sample_x = 4, previous_tap_x = 3 };
     MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                   width:1 height:1 mipmapped:NO];
+                                                                                   width:width height:1 mipmapped:NO];
     desc.storageMode = MTLStorageModeShared;
     desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
     id<MTLTexture> prev = [device newTextureWithDescriptor:desc];
@@ -87,13 +97,29 @@ static int check(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLRenderPi
     desc.pixelFormat = MTLPixelFormatRGBA16Float;
     desc.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> flow = [device newTextureWithDescriptor:desc];
-    if (!prev || !curr || !output || !flow) return 1;
-    MTLRegion pixel = MTLRegionMake2D(0, 0, 1, 1);
-    const uint8_t prev_pixel[] = {0, 0, 125, 255}, curr_pixel[] = {0, 0, 153, 255};
-    const uint16_t flow_pixel[] = {0, 0, residual, 0};
-    [prev replaceRegion:pixel mipmapLevel:0 withBytes:prev_pixel bytesPerRow:sizeof(prev_pixel)];
-    [curr replaceRegion:pixel mipmapLevel:0 withBytes:curr_pixel bytesPerRow:sizeof(curr_pixel)];
-    [flow replaceRegion:pixel mipmapLevel:0 withBytes:flow_pixel bytesPerRow:sizeof(flow_pixel)];
+    id<MTLTexture> raw = [device newTextureWithDescriptor:desc];
+    if (!prev || !curr || !output || !flow || !raw) return 1;
+    MTLRegion row = MTLRegionMake2D(0, 0, width, 1);
+    uint8_t prev_row[width][4], curr_row[width][4];
+    uint16_t flow_row[width][4], raw_row[width][4];
+    for (int x = 0; x < width; x++) {
+        // For a quarter-frame shift, the warped color taps are at columns 3 and 5.
+        // The untouched current color differs from either warped tap.
+        prev_row[x][0] = prev_row[x][1] = curr_row[x][0] = curr_row[x][1] = 0;
+        prev_row[x][2] = 125;
+        curr_row[x][2] = x == sample_x + 1 ? 125 : 153;
+        prev_row[x][3] = curr_row[x][3] = 255;
+        flow_row[x][0] = motion.filtered_x;
+        flow_row[x][1] = flow_row[x][3] = 0;
+        flow_row[x][2] = motion.residual;
+        memcpy(raw_row[x], flow_row[x], sizeof(raw_row[x]));
+    }
+    raw_row[previous_tap_x][0] = motion.source_x;
+    raw_row[previous_tap_x][2] = motion.source_residual;
+    [prev replaceRegion:row mipmapLevel:0 withBytes:prev_row bytesPerRow:sizeof(prev_row)];
+    [curr replaceRegion:row mipmapLevel:0 withBytes:curr_row bytesPerRow:sizeof(curr_row)];
+    [flow replaceRegion:row mipmapLevel:0 withBytes:flow_row bytesPerRow:sizeof(flow_row)];
+    [raw replaceRegion:row mipmapLevel:0 withBytes:raw_row bytesPerRow:sizeof(raw_row)];
     const uint32_t counts[] = {100, bad, edge};
     id<MTLBuffer> stats = [device newBufferWithBytes:counts length:sizeof(counts) options:MTLResourceStorageModeShared];
     if (!stats) return 1;
@@ -108,7 +134,8 @@ static int check(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLRenderPi
     [enc setFragmentTexture:prev atIndex:0];
     [enc setFragmentTexture:curr atIndex:1];
     [enc setFragmentTexture:flow atIndex:2];
-    const float cover[] = {1, 1}, tune[] = {mask, 0, 0.22f, 0.55f};
+    [enc setFragmentTexture:raw atIndex:3];
+    const float cover[] = {1, 1}, tune[] = {motion.mask, motion.source_guard, 0.22f, 0.55f};
     [enc setFragmentBytes:cover length:sizeof(cover) atIndex:0];
     [enc setFragmentBytes:tune length:sizeof(tune) atIndex:1];
     [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
@@ -120,7 +147,7 @@ static int check(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLRenderPi
         return 1;
     }
     uint8_t result[4];
-    [output getBytes:result bytesPerRow:sizeof(result) fromRegion:pixel mipmapLevel:0];
+    [output getBytes:result bytesPerRow:sizeof(result) fromRegion:MTLRegionMake2D(sample_x, 0, 1, 1) mipmapLevel:0];
     printf("%s: %s (red=%u, expected %u)\n", result[2] == expected ? "ok" : "fail", name, result[2], expected);
     return result[2] != expected;
 }
@@ -142,12 +169,26 @@ int main(void)
             return 1;
         }
         int failures = 0;
-        failures += check(device, queue, pipeline, "clean motion keeps interpolation", 0, 0, 0, 1, 139);
-        failures += check(device, queue, pipeline, "first frame of a cut uses the current image", 35, 0, 0, 1, 153);
-        failures += check(device, queue, pipeline, "first frame of a fast pan uses the current image", 0, 50, 0, 1, 153);
-        failures += check(device, queue, pipeline, "an unmatched block uses the current image", 0, 0, 0x3c00, 1, 153);
-        failures += check(device, queue, pipeline, "matched motion resumes after a rejected pair", 0, 0, 0, 1, 139);
-        failures += check(device, queue, pipeline, "mask off preserves the comparison path", 52, 0, 0, 0, 139);
+        struct motion_case legacy = {.mask = 1};
+        failures += check(device, queue, pipeline, "clean motion keeps interpolation", 0, 0, legacy, 139);
+        failures += check(device, queue, pipeline, "first frame of a cut uses the current image", 35, 0, legacy, 153);
+        failures += check(device, queue, pipeline, "first frame of a fast pan uses the current image", 0, 50, legacy, 153);
+        failures += check(device, queue, pipeline, "an unmatched block uses the current image", 0, 0,
+                          (struct motion_case){.mask = 1, .residual = 0x3c00}, 153);
+        failures += check(device, queue, pipeline, "mask off preserves the comparison path", 52, 0,
+                          (struct motion_case){0}, 139);
+        // 0x3400 is 0.25 in binary16. The legacy check accepts identical filtered
+        // vectors and colors even when the unsmoothed match points elsewhere.
+        struct motion_case boundary = {.mask = 1, .filtered_x = 0x3400};
+        failures += check(device, queue, pipeline, "filtered-only check warps the exposed background", 0, 0, boundary, 125);
+        boundary.source_guard = 1;
+        failures += check(device, queue, pipeline, "source match rejects the unrelated motion", 0, 0, boundary, 153);
+        boundary.source_x = 0x3400;
+        failures += check(device, queue, pipeline, "source match preserves a valid translation", 0, 0, boundary, 125);
+        boundary.source_residual = 0x3c00;
+        failures += check(device, queue, pipeline, "source match rejects a high residual", 0, 0, boundary, 153);
+        boundary.filtered_x = 0x3c00;
+        failures += check(device, queue, pipeline, "source match falls back outside the frame", 0, 0, boundary, 153);
         return failures != 0;
     }
 }

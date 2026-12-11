@@ -734,6 +734,12 @@ A bridge-only trial emitted each compute barrier just before the next dispatch i
 
 Both runs recorded zero GPU errors and no out-of-memory error. The trial removed about 7% of barriers without a measurable change in FPS or GPU time, so it was not kept. Frame time is set by 50–75 ms of GPU shader work spread across many passes.
 
+### DirectStorage worker handles
+
+Use `MIX_DSTORAGE_HANDLE_PER_WORKER=1` to give each DirectStorage worker a private handle to each file it reads. The title's file object owns these handles and releases them when it closes. Workers keep using the shared handle for any archive they cannot reopen. The normal profile leaves the option off.
+
+Run `sh tools/macos/test-wine.sh --release -p mix_hle --lib modules::dstorage -- --test-threads=1` to check concurrent reads, fallback and handle release while a worker remains alive. For a gameplay comparison, keep `MIX_DSTORAGE_STAGE_STATS=1` and the worker count fixed in both runs. Compare the opening and bank captures, file-read time, present gaps, and memory with the option off and on.
+
 ### larp's code patches and the DirectStorage store
 
 Two pieces of larp (a GPL-3.0 Windows fork of VIctory, GIMZZY build) run on the Mac. The standard launcher turns both on when it can.

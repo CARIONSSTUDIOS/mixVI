@@ -149,18 +149,19 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let read_cache = read_cache::ReadCache::for_source(&name, &file);
     // The decoded-result store's name for the file (`MIX_DSTORAGE_STORE`).
     let store_id = store::FileId::of(&name, &file);
-    // SAFETY: the title passes a NUL-terminated path.
-    let wide_path = unsafe {
-        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
-        let mut v = std::slice::from_raw_parts(path, len).to_vec();
-        v.push(0);
-        v
-    };
+    let worker_files = worker_handles::on().then(|| {
+        // SAFETY: the title passes a NUL-terminated path.
+        let wide_path = unsafe {
+            let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+            std::slice::from_raw_parts(path, len + 1).to_vec()
+        };
+        worker_handles::Handles::new(wide_path)
+    });
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let file = Instance::create(
         Object::new("dstorage file", &FILE_VTABLE),
-        File { file, path: name, read_cache, wide_path, id, store_id },
+        File { file, path: name, read_cache, worker_files, id, store_id },
     );
     put(out, file)
 }
@@ -306,9 +307,8 @@ struct File {
     /// As the title named it (diagnostics).
     path: String,
     read_cache: Option<&'static read_cache::ReadCache>,
-    /// The title's path as passed, NUL-terminated, and a unique id, for the
-    /// workers' own handles (`MIX_DSTORAGE_HANDLE_PER_WORKER=1`).
-    wide_path: Vec<u16>,
+    /// Worker handles close along with this title file.
+    worker_files: Option<worker_handles::Handles>,
     id: u64,
     /// The decoded-result store's name for it (`MIX_DSTORAGE_STORE`).
     store_id: Option<store::FileId>,
@@ -1678,10 +1678,10 @@ fn read_file(file: &std::fs::File, offset: u64, out: &mut [u8], done: &mut usize
 /// a 5 KB read averaged about 2 ms, with twenty about 14 ms. A file the
 /// worker cannot open again is read through the shared handle as before.
 mod worker_handles {
-    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::os::windows::io::FromRawHandle;
-    use std::sync::OnceLock;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::thread::{self, ThreadId};
 
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -1694,33 +1694,41 @@ mod worker_handles {
         })
     }
 
-    thread_local! {
-        static HANDLES: RefCell<HashMap<u64, Option<std::fs::File>>> = RefCell::new(HashMap::new());
+    pub(super) struct Handles {
+        wide_path: Vec<u16>,
+        opened: Mutex<HashMap<ThreadId, Option<Arc<std::fs::File>>>>,
     }
 
-    /// Runs `f` with this thread's handle to file `id` (opened from
-    /// `wide_path` on first use), or `None` where it could not be opened.
-    pub(super) fn with<T>(id: u64, wide_path: &[u16], f: impl FnOnce(Option<&std::fs::File>) -> T) -> T {
-        HANDLES.with(|handles| {
-            let mut handles = handles.borrow_mut();
-            let entry = handles.entry(id).or_insert_with(|| {
-                const GENERIC_READ: u32 = 0x8000_0000;
-                const FILE_SHARE_READ: u32 = 1;
-                const OPEN_EXISTING: u32 = 3;
-                let handle = super::super::files::CreateFileW(
-                    wide_path.as_ptr(),
-                    GENERIC_READ,
-                    FILE_SHARE_READ,
-                    std::ptr::null(),
-                    OPEN_EXISTING,
-                    0,
-                    std::ptr::null_mut(),
-                );
-                // SAFETY: a handle we just opened and nobody else owns.
-                (handle as isize != -1).then(|| unsafe { std::fs::File::from_raw_handle(handle) })
-            });
-            f(entry.as_ref())
-        })
+    impl Handles {
+        pub(super) fn new(wide_path: Vec<u16>) -> Self {
+            Self { wide_path, opened: Mutex::new(HashMap::new()) }
+        }
+
+        /// Open once per worker for this file. Leaving the lock before the
+        /// open and the read lets each worker issue I/O independently.
+        pub(super) fn get(&self) -> Option<Arc<std::fs::File>> {
+            let id = thread::current().id();
+            if let Some(file) = self.opened.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
+                return file.clone();
+            }
+            const GENERIC_READ: u32 = 0x8000_0000;
+            const FILE_SHARE_READ: u32 = 1;
+            const OPEN_EXISTING: u32 = 3;
+            let handle = super::super::files::CreateFileW(
+                self.wide_path.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            // SAFETY: a handle we just opened and nobody else owns.
+            let file = (handle as isize != -1)
+                .then(|| Arc::new(unsafe { std::fs::File::from_raw_handle(handle) }));
+            self.opened.lock().unwrap_or_else(|e| e.into_inner()).insert(id, file.clone());
+            file
+        }
     }
 }
 
@@ -1760,13 +1768,9 @@ fn read_into(
     } else {
         // A partial SSD read may have written a prefix. Retry the entire request.
         done = 0;
-        if worker_handles::on() {
-            worker_handles::with(source.id, &source.wide_path, |own| {
-                read_file(own.unwrap_or(&source.file), request.offset, out, &mut done)
-            })
-        } else {
-            read_file(&source.file, request.offset, out, &mut done)
-        }
+        let worker_file = source.worker_files.as_ref().and_then(worker_handles::Handles::get);
+        let file = worker_file.as_deref().unwrap_or(&source.file);
+        read_file(file, request.offset, out, &mut done)
     };
     let elapsed = started.elapsed();
     READING.fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
@@ -2071,24 +2075,27 @@ mod tests {
 
     #[test]
     fn worker_handles_read_the_same_bytes_from_every_thread() {
+        use std::sync::Arc;
+
         let dir = std::env::temp_dir().join(format!("mix-dstorage-workers-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("archive.bin");
         let bytes: Vec<u8> = (0..300_000u32).map(|i| (i * 13 + 5) as u8).collect();
         std::fs::write(&path, &bytes).unwrap();
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let wide = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let handles = Arc::new(worker_handles::Handles::new(wide));
         let threads: Vec<_> = (0..8u64)
             .map(|t| {
-                let (wide, bytes) = (wide.clone(), bytes.clone());
+                let (handles, bytes) = (handles.clone(), bytes.clone());
                 std::thread::spawn(move || {
+                    let opened = handles.get().expect("this thread's own handle");
                     for k in 0..50u64 {
                         let offset = ((t * 37_000 + k * 4_099) % 290_000) as usize;
                         let mut out = vec![0u8; 5_000];
                         let mut done = 0;
-                        worker_handles::with(777, &wide, |own| {
-                            let own = own.expect("this thread's own handle");
-                            read_file(own, offset as u64, &mut out, &mut done).expect("read");
-                        });
+                        let own = handles.get().expect("reuse the worker's handle");
+                        assert!(Arc::ptr_eq(&opened, &own));
+                        read_file(&own, offset as u64, &mut out, &mut done).expect("read");
                         assert_eq!(out, bytes[offset..offset + 5_000], "thread {t} at {offset}");
                     }
                 })
@@ -2097,9 +2104,37 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
-        let missing: Vec<u16> = dir.join("no-such-archive.bin").as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-        assert!(worker_handles::with(778, &missing, |own| own.is_none()), "an unopenable file falls back");
-        let _ = std::fs::remove_dir_all(&dir);
+        let missing = dir.join("no-such-archive.bin").as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        assert!(worker_handles::Handles::new(missing).get().is_none(), "an unopenable file falls back");
+        drop(handles);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn worker_handles_close_before_the_worker_exits() {
+        use std::sync::{Arc, mpsc};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.bin");
+        std::fs::write(&path, b"archive").unwrap();
+        let wide = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let handles = Arc::new(worker_handles::Handles::new(wide));
+        let worker_handles = handles.clone();
+        let (report, opened) = mpsc::sync_channel(1);
+        let (finish, wait) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let weak = Arc::downgrade(&worker_handles.get().expect("private worker handle"));
+            drop(worker_handles);
+            report.send(weak).unwrap();
+            let _ = wait.recv();
+        });
+        let weak = opened.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(weak.upgrade().is_some(), "the file retains the open handle");
+        drop(handles);
+        assert!(weak.upgrade().is_none(), "the file released the worker handle");
+        std::fs::remove_file(path).expect("no worker handle keeps the file open");
+        drop(finish);
+        worker.join().unwrap();
     }
 
     #[test]

@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## DirectStorage file lifetime (11 December 2026)
+
+The opt-in worker handles now close when the title releases the archive. Each worker still opens its own handle and falls back to the shared handle if the private open fails. [DirectStorage comparison](docs/reproduce-mixvi.md#directstorage-worker-handles)
+
 ## Opening pipeline priorities on external drives (11 December 2026)
 
 The launcher restores learned pipeline priorities on exFAT drives during preparation and receipt reuse. An earlier opening replay with those priorities eliminated eight missed head, skin, and eye pipelines. Launcher tests passed on APFS and exFAT. The latest opening scene still needs a visible replay. [Opening comparison](docs/reproduce-mixvi.md#opening-character-pipeline-readiness)

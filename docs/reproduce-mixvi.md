@@ -815,6 +815,18 @@ On the Wine 11 shared-staging profile with 1080p spatial MetalFX, `CS_Raytracing
 
 The profiled replay ended after an unhandled title exception near the bank transition and logged a GPU address fault and one discarded buffer. It supplies no teller timing. Dayroom faces still went dark, and some clothing details were dark in the opening capture. Use profiling to select candidates and disable it for the gameplay A/B.
 
+### Fresh shader denormal comparison
+
+Set `MIX_SHADER_DAZ=1` to test the translation that uses the host's treatment of denormals. The Wine 11 trial used the same input route, graphics settings and shared texture staging as the control. It freshly translated 25,709 shader containers, and the strict retry validated 28,163 of 28,164 pipeline records before launch. Both ran at 1080p spatial MetalFX with frame generation off through the prison cell and corridor.
+
+| Game-time window | Median rendered FPS | P95 frame time | P99 frame time | Longest gap |
+| --- | ---: | ---: | ---: | ---: |
+| Opening, +105 to +165 s | 11.29 → 11.58 | 141.0 → 125.6 ms | 212.8 → 216.0 ms | 296.0 → 334.0 ms |
+| Prison cell, +400 to +475 s | 12.63 → 13.69 | 153.7 → 115.5 ms | 255.4 → 194.4 ms | 311.9 → 481.3 ms |
+| Cell to corridor, +475 to +605 s | 12.91 → 13.68 | 98.5 → 112.6 ms | 133.9 → 163.2 ms | 296.3 → 251.0 ms |
+
+The prison-cell captures showed the hair, uniform and room details in both runs. Dayroom characters still appeared dark in the trial. The live menu enabled optical flow shortly after +655 seconds, so the bank capture verifies that the title reached the teller and its highlights still clipped. A frame-generation-off replay is needed to compare the bank windows. The denormal switch remains opt-in pending repeat frame-pacing and image checks.
+
 ### Ray intersection branches on native Metal
 
 Set `MIX_BVH_BRANCH_TYPES=1` to translate a ray intersection so each lane runs only the triangle or box calculation for its node type. Instance and procedural nodes take the existing miss result. The switch is off by default and uses separate shader cache keys.

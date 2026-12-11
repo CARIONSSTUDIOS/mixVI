@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use super::Handle;
 use super::budget::{SpanRow, cold_age, reap_cold, retirable_spans};
@@ -3481,31 +3482,97 @@ fn wait_for_serial_until(token: u64) {
         super::queue::advance_finished_tokens();
         return;
     }
-    let (started, errors) = (std::time::Instant::now(), m.errors());
+    let started = Instant::now();
+    static PROGRESS_WAIT: OnceLock<bool> = OnceLock::new();
+    if *PROGRESS_WAIT.get_or_init(|| crate::switch::on("MIX_METAL_PROGRESS_WAIT")) {
+        wait_for_serial_progress(m, serial, started);
+    } else {
+        wait_for_serial_legacy(m, serial, started);
+    }
+    super::queue::advance_finished_tokens();
+    let waited = started.elapsed();
+    if waited > Duration::from_secs(2) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 10 {
+            tracing::warn!(ms = waited.as_secs_f64() * 1e3, "metal: an unmapping waited over 2 s for the GPU");
+        }
+    }
+}
+
+fn wait_for_serial_legacy(m: &super::Metal, serial: u64, started: Instant) {
+    let errors = m.errors();
     while m.completed() < serial {
         if m.errors() > 0 {
             // Once Metal enters an error state, encodeSignalEvent does not fire
             // on ignored command buffers even though completion handlers still
             // advance `m.completed()`. Avoid stalling 2 s per unmap.
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            if m.errors() != errors || started.elapsed() > std::time::Duration::from_millis(200) {
+            std::thread::sleep(Duration::from_millis(1));
+            if m.errors() != errors || started.elapsed() > Duration::from_millis(200) {
                 break;
             }
             continue;
         }
-        if m.wait(serial, std::time::Duration::from_secs(2)) >= serial {
+        if m.wait(serial, Duration::from_secs(2)) >= serial {
             break;
         }
         if m.errors() != errors {
             break;
         }
     }
-    super::queue::advance_finished_tokens();
-    let waited = started.elapsed();
-    if waited > std::time::Duration::from_secs(2) {
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) < 10 {
-            tracing::warn!(ms = waited.as_secs_f64() * 1e3, "metal: an unmapping waited over 2 s for the GPU");
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DrainState {
+    Pending,
+    Complete,
+    Stalled,
+}
+
+struct DrainProgress {
+    completed: u64,
+    last_progress: Instant,
+    recovering: bool,
+}
+
+impl DrainProgress {
+    fn observe(&mut self, target: u64, completed: u64, now: Instant, recovering: bool) -> DrainState {
+        if completed >= target {
+            return DrainState::Complete;
+        }
+        if completed > self.completed || (recovering && !self.recovering) {
+            self.last_progress = now;
+        }
+        self.completed = self.completed.max(completed);
+        self.recovering = recovering;
+        if recovering && now.duration_since(self.last_progress) >= Duration::from_millis(200) {
+            DrainState::Stalled
+        } else {
+            DrainState::Pending
+        }
+    }
+}
+
+/// After a recovery, keep waiting if the serial still advances. A discarded
+/// command can finish without signaling the event, so sample callbacks too.
+fn wait_for_serial_progress(m: &super::Metal, serial: u64, started: Instant) {
+    let mut progress = DrainProgress { completed: m.completed(), last_progress: started, recovering: m.errors() != 0 };
+    while progress.completed < serial {
+        if m.errors() != 0 {
+            static FIRST: OnceLock<()> = OnceLock::new();
+            FIRST.get_or_init(|| tracing::info!(serial, completed = progress.completed, "metal: waiting for completion progress after a GPU error"));
+        }
+        let timeout = if m.errors() != 0 { Duration::from_millis(50) } else { Duration::from_secs(2) };
+        let completed = m.wait(serial, timeout).max(m.completed());
+        match progress.observe(serial, completed, Instant::now(), m.errors() != 0) {
+            DrainState::Pending => {}
+            DrainState::Complete => break,
+            DrainState::Stalled => {
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+                    tracing::warn!(serial, completed = progress.completed, "metal: no completion progress during GPU recovery wait");
+                }
+                break;
+            }
         }
     }
 }
@@ -3800,6 +3867,25 @@ pub(crate) fn counting_tests() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recovery_wait_keeps_following_advancing_gpu_serials() {
+        let start = Instant::now();
+        let mut drain = DrainProgress { completed: 50, recovering: true, last_progress: start };
+        for (ms, serial) in [(150, 51), (300, 52), (450, 53), (600, 54)] {
+            assert_eq!(drain.observe(55, serial, start + Duration::from_millis(ms), true), DrainState::Pending);
+        }
+        assert_eq!(drain.observe(55, 55, start + Duration::from_millis(750), true), DrainState::Complete);
+    }
+
+    #[test]
+    fn recovery_wait_only_counts_the_quiet_interval_after_an_error() {
+        let start = Instant::now();
+        let mut drain = DrainProgress { completed: 50, recovering: false, last_progress: start };
+        assert_eq!(drain.observe(51, 50, start + Duration::from_secs(2), true), DrainState::Pending);
+        assert_eq!(drain.observe(51, 50, start + Duration::from_millis(2199), true), DrainState::Pending);
+        assert_eq!(drain.observe(51, 50, start + Duration::from_millis(2200), true), DrainState::Stalled);
+    }
+
     #[test]
     fn staggered_sweep_finishes_all_phases_before_starting_another() {
         let mut next = None;

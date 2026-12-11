@@ -369,6 +369,10 @@ final class GameSplashWindow: NSObject, NSWindowDelegate {
         try? line.write(toFile: path, atomically: true, encoding: .utf8)
     }
 
+    func showPreparationStatus(_ message: String) {
+        footerPhase.stringValue = message
+    }
+
     func markLaunchingGame() {
         finished = true
         pollLog()
@@ -621,6 +625,33 @@ final class MixVIAppDelegate: NSObject, NSApplicationDelegate {
             self.splash = GameSplashWindow(logPath: logFile)
         }
 
+        // A checkout can live in a protected folder. Let the visible app
+        // request read access before its shell needs to open the script.
+        let waiting = DispatchWorkItem { [weak self] in
+            self?.logLauncher("still waiting to open the preparation script")
+            self?.splash?.showPreparationStatus("Waiting for file access. Check for a macOS prompt.")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: waiting)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let check = Result { try FileHandle(forReadingFrom: URL(fileURLWithPath: script)).close() }
+            DispatchQueue.main.async { [weak self] in
+                waiting.cancel()
+                guard let self, !self.reportedExit else { return }
+                switch check {
+                case .success:
+                    self.logLauncher("preparation script is readable")
+                    self.splash?.showPreparationStatus("Checking the prepared cache…")
+                    self.launchPrewarm(script: script, wine: wine, exe: exe, title: title, logFile: logFile)
+                case .failure(let error):
+                    self.recordExit(1, "cannot read preparation script: \(error.localizedDescription)")
+                    self.splash?.markFailed("Cannot read preparation script")
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { NSApp.terminate(nil) }
+                }
+            }
+        }
+    }
+
+    private func launchPrewarm(script: String, wine: String, exe: String, title: String, logFile: String) {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
         proc.arguments = [script, wine, exe, title]

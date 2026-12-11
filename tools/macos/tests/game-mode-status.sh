@@ -20,8 +20,8 @@ exit "$MIX_TEST_PREWARM_STATUS"
 EOF
 
 run_case() {
-    local prewarm_status=$1 wine_status=$2 expected=$3 actual=0 log_dir
-    MIXVI_PREWARM_ACTIVE=1 MIXVI_PREWARM_SCRIPT="$fixture/prepare.sh" \
+    local prewarm_status=$1 wine_status=$2 expected=$3 script=${4:-$fixture/prepare.sh} actual=0 log_dir
+    MIXVI_PREWARM_ACTIVE=1 MIXVI_PREWARM_SCRIPT="$script" \
         MIXVI_PREWARM_TITLE=fixture MIX_TEST_PREWARM_STATUS="$prewarm_status" \
         MIX_TEST_WINE_STATUS="$wine_status" MIX_LOG_WINDOW=0 \
         /bin/bash "$repo/tools/macos/run-game-mode.sh" "$fixture/bin/wine" \
@@ -34,6 +34,12 @@ run_case() {
     fi
     grep -qx "$expected" "$log_dir/exit-status"
     grep -q 'AppKit started' "$log_dir/launcher.log"
+    if [ "$prewarm_status" = unreadable ]; then
+        grep -q 'cannot read preparation script' "$log_dir/launcher.log"
+        [ ! -s "$log_dir/stdout.log" ] || ! grep -q 'fixture Wine launched' "$log_dir/stdout.log"
+        return
+    fi
+    grep -q 'preparation script is readable' "$log_dir/launcher.log"
     grep -q 'fixture preparation stderr' "$log_dir/game.log"
     if [ "$prewarm_status" = 0 ]; then
         grep -q 'Wine started' "$log_dir/launcher.log"
@@ -51,4 +57,5 @@ run_case 0 0 0
 run_case 0 19 19
 run_case 0 signal 143
 run_case 23 0 23
+run_case unreadable 0 1 "$fixture/missing.sh"
 printf 'Game Mode launch status and diagnostics passed\n'

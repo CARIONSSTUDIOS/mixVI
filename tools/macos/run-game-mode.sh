@@ -107,6 +107,8 @@ if [ "$(cat "$stamp" 2>/dev/null || true)" != "$fingerprint" ] || [ ! -x "$host"
     <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
     <key>LSSupportsGameMode</key><true/>
     <key>GCSupportsGameMode</key><true/>
+    <key>NSDocumentsFolderUsageDescription</key><string>mixVI reads its checkout and launch configuration when you store them in Documents.</string>
+    <key>NSRemovableVolumesUsageDescription</key><string>mixVI reads the game and shader caches you choose to store on an external drive.</string>
 </dict>
 </plist>
 PLIST

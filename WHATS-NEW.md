@@ -6,7 +6,7 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 ## Game Mode startup diagnostics (11 December 2026)
 
-The wrapper returns the preparation or Wine exit status and retains startup messages in the run’s local log directory. The desktop smoke test covers normal exit, startup failure and signal termination. [Opening test](docs/reproduce-mixvi.md#repeat-a-bounded-opening-test)
+The wrapper returns the preparation or Wine exit status and retains startup messages in the run’s local log directory. The Game Mode app checks that it can open the preparation script and reports when it is waiting for file access. The desktop smoke test covers normal exit, unreadable scripts, preparation failure and signal termination. [Opening test](docs/reproduce-mixvi.md#repeat-a-bounded-opening-test)
 
 ## Metal 4 pipeline preparation (11 December 2026)
 

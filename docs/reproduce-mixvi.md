@@ -1694,3 +1694,14 @@ The interrupted bank control with the decoder diagnostics reported six rejected 
 When the encoder omitted redundant vertex bindings, the recorder still added title-address fixups using their original slots. If it omitted the entire binding command, the fixup could land on the next draw's header. Fixups now use the locations of the bindings actually emitted. Deduplication also includes the title address and length, because two virtual ranges sharing a buffer during recording can resolve to different buffers at submission.
 
 Run `sh tools/macos/test-wine.sh -p mix_gpu --lib metal::stream::tests -- --nocapture --test-threads=1` with the native bridge configured. The old recorder failed the regression that remaps a vertex buffer after a skipped bind and overwrote the next draw's command header. The fixed recorder passed the complete stream and render-state suites. The native Metal input-layout fixture remapped the buffer, skipped the redundant bind, rendered both triangles and verified all 4,096 target pixels under Wine 11 and Rosetta 2.
+
+The corrected 535-second visible replay used Wine 11 under Rosetta 2, the same starting profile and input, spatial MetalFX at 1920×1080, and frame generation. The normal launcher validated 28,163 of 28,164 pipeline records with zero archive write failures. Both faces and hair appeared in the arrest capture, and the prison window shot showed the character's hair, shoulders, clothing and furnishings. The replay ended at its time bound with zero rejected streams and zero GPU command-buffer errors. Frame generation completed 6,613 extra presents with zero timing skips.
+
+| Game-clock window | Median rendered FPS | P95 present interval | P99 present interval | Longest gap | Median GPU busy | Median CPU encode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Opening, +60–95 s | 14.00 | 104.7 ms | 146.6 ms | 239.1 ms | 65.1 ms | 12.8 ms |
+| Arrest, +105–165 s | 11.33 | 165.4 ms | 283.8 ms | 411.9 ms | 88.8 ms | 16.1 ms |
+| Prison transition, +355–370 s | 8.16 | 271.2 ms | 401.7 ms | 401.7 ms | 92.8 ms | 19.4 ms |
+| Prison cell, +440–475 s | 11.95 | 105.0 ms | 129.2 ms | 160.7 ms | 82.6 ms | 9.8 ms |
+
+Peak title Metal allocation was 8,509 MiB, peak process RSS was 3,979 MiB, and system swap rose from 3,861 to 9,469 MiB. The arrest and prison screenshots establish that those shots rendered on the corrected build. Stable 15 rendered FPS, consistent materials across other cuts and the bank flashback remain open. The ordered residency comparison restarted on this build after the replay passed.

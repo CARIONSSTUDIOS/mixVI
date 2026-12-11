@@ -8,7 +8,7 @@
 - Stefa008 fixed retained CPU staging memory in the texture streamer and added separate reporting for loaded and streamed handles (PR #132).
 - potatobeyonddefeat contributed newest-first Metal archive loading (PR #152).
 - lilshit123 contributed the opt-in shader NaN handling for native Metal (PR #134).
-- froziiik contributed the opt-in MetalFX frame-generation bridge and launcher controls (`46db9f55`).
+- froziiik contributed the MetalFX frame-generation experiment (`46db9f55`) and its rollback after startup faults and gameplay hangs (`dd7dd8b0`).
 - The broader VIctory work includes contributions from hyphennn, Belobug, DexNom, myokex, avatarmanz, 64bitMango, darkworldhm, trustno1-coder, and paveledits (ScarlettMac).
 - CodeWeavers and the Wine contributors maintain the CrossOver Wine source used by setup. SDL contributors provide the controller library.
 

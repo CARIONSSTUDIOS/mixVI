@@ -935,10 +935,6 @@ final class LauncherModel: ObservableObject {
     @Published var smoothPacing = Stored.flag("smoothPacing", false) { didSet { save() } }
     /// Metal 2x optical-flow frame generation on world plane (UI stays crisp; MIX_METAL_FRAMEGEN=1).
     @Published var frameGen = Stored.flag("frameGen", false) { didSet { save() } }
-    /// MetalFX Frame Interpolation (macOS 26+, MIX_METALFX_FG=1 + MIX_FIDELITYFX_METALFX=temporal).
-    @Published var metalfxFrameGen = Stored.flag("metalfxFrameGen", false) { didSet { save() } }
-    /// MetalFX FG motion-vector clean-up & camera parameters (MIX_METALFX_FG_CLEAN=1).
-    @Published var metalfxFrameGenClean = Stored.flag("metalfxFrameGenClean", true) { didSet { save() } }
     /// Narrow KEEP_STALE to same-memory views to eliminate TAA ghosting trails (MIX_GHOST_FIX=1).
     @Published var ghostFix = Stored.flag("ghostFix", true) { didSet { save() } }
     /// Lower CPU/GPU wakeups and P-core boost on battery (MIX_THREAD_QOS=0, fewer sync threads & CBs).
@@ -1206,8 +1202,6 @@ final class LauncherModel: ObservableObject {
         d.set(skipBink, forKey: "skipBink")
         d.set(smoothPacing, forKey: "smoothPacing")
         d.set(frameGen, forKey: "frameGen")
-        d.set(metalfxFrameGen, forKey: "metalfxFrameGen")
-        d.set(metalfxFrameGenClean, forKey: "metalfxFrameGenClean")
         d.set(ghostFix, forKey: "ghostFix")
         d.set(batterySaver, forKey: "batterySaver")
         d.set(stallDiagnostics, forKey: "stallDiagnostics")
@@ -1440,11 +1434,6 @@ final class LauncherModel: ObservableObject {
             env["MIX_METAL_FRAMEGEN"] = "1"
             env["MIX_METAL_FRAMEGEN_OCCL"] = "1"
             env["MIX_METAL_FRAMEGEN_PRESENT"] = "1"
-        }
-        if metalfxFrameGen {
-            env["MIX_FIDELITYFX_METALFX"] = "temporal"
-            env["MIX_METALFX_FG"] = "1"
-            env["MIX_METALFX_FG_CLEAN"] = metalfxFrameGenClean ? "1" : "0"
         }
         env["MIX_GHOST_FIX"] = ghostFix ? "1" : "0"
         if batterySaver {

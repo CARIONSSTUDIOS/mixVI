@@ -513,10 +513,6 @@ final class GameSplashWindow: NSObject, NSWindowDelegate {
 final class MixVIAppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var statusMenuItem: NSMenuItem?
-    private var fgMenuItem: NSMenuItem?
-    private var fgCleanMenuItem: NSMenuItem?
-    private var metalfxFgEnabled = false
-    private var metalfxFgCleanEnabled = false
     private var wineProcess: Process?
     private var prewarmProcess: Process?
     private var splash: GameSplashWindow?
@@ -527,13 +523,14 @@ final class MixVIAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let env = ProcessInfo.processInfo.environment
         self.logDir = env["MIXVI_LOG_DIR"] ?? ""
+        // The game-mode wrapper ends bounded runs with SIGTERM. Let AppKit
+        // stop its Wine child before the launcher exits. A caught rather
+        // than ignored signal keeps the child's default disposition on exec.
         signal(SIGTERM) { _ in }
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         source.setEventHandler { [weak self] in self?.quitApp() }
         source.resume()
         terminateSignal = source
-        self.metalfxFgEnabled = env["MIX_METALFX_FG"] == "1"
-        self.metalfxFgCleanEnabled = env["MIX_METALFX_FG_CLEAN"] == "1"
         setupMainMenu()
         setupStatusItem()
 
@@ -575,15 +572,6 @@ final class MixVIAppDelegate: NSObject, NSApplicationDelegate {
         header.isEnabled = false
         menu.addItem(header)
         self.statusMenuItem = header
-        menu.addItem(.separator())
-        let fgItem = NSMenuItem(title: "MetalFX Frame Generation", action: #selector(toggleMetalFXFG), keyEquivalent: "")
-        fgItem.state = metalfxFgEnabled ? .on : .off
-        menu.addItem(fgItem)
-        self.fgMenuItem = fgItem
-        let fgCleanItem = NSMenuItem(title: "FG Motion Clean-up", action: #selector(toggleMetalFXFGClean), keyEquivalent: "")
-        fgCleanItem.state = metalfxFgCleanEnabled ? .on : .off
-        menu.addItem(fgCleanItem)
-        self.fgCleanMenuItem = fgCleanItem
         menu.addItem(.separator())
         if !logDir.isEmpty {
             menu.addItem(withTitle: "Open Logs Folder", action: #selector(openLogs), keyEquivalent: "")
@@ -703,32 +691,6 @@ final class MixVIAppDelegate: NSObject, NSApplicationDelegate {
         if ProcessInfo.processInfo.environment["MIX_HEADLESS"] != "1" {
             NSApp.setActivationPolicy(.accessory)
         }
-    }
-
-    @objc private func toggleMetalFXFG() {
-        metalfxFgEnabled.toggle()
-        fgMenuItem?.state = metalfxFgEnabled ? .on : .off
-        extraEnv["MIX_METALFX_FG"] = metalfxFgEnabled ? "1" : "0"
-        postFGSettings()
-    }
-
-    @objc private func toggleMetalFXFGClean() {
-        metalfxFgCleanEnabled.toggle()
-        fgCleanMenuItem?.state = metalfxFgCleanEnabled ? .on : .off
-        extraEnv["MIX_METALFX_FG_CLEAN"] = metalfxFgCleanEnabled ? "1" : "0"
-        postFGSettings()
-    }
-
-    private func postFGSettings() {
-        DistributedNotificationCenter.default().postNotificationName(
-            NSNotification.Name("org.mixvi.fg.settings"),
-            object: nil,
-            userInfo: [
-                "fg": NSNumber(value: metalfxFgEnabled ? 1 : 0),
-                "clean": NSNumber(value: metalfxFgCleanEnabled ? 1 : 0),
-            ],
-            deliverImmediately: true
-        )
     }
 
     @objc private func openLogs() {

@@ -74,6 +74,8 @@ The bridge naming trial saved both native fixture pipelines, loaded both from th
 
 ## Run the standard profile
 
+The MetalFX frame-generation rollback (`dd7dd8b0`) leaves the standard spatial MetalFX settings in place. On the base M4, the rebuilt launcher and game host passed signature verification. A normal `--prepare` check with the existing opt-in NaN shader cache resolved 28,161 of 28,164 pipeline states in 140.7 seconds. It reported 25,709 available shader containers and 195 refusals, with 2,439 archive writes failing. A second `--prepare` reused the receipt and returned the same coverage and write count. The rollback still needs a visible gameplay replay.
+
 Run these commands from the repo root in a fresh shell. Older exported `MIX_*` values take precedence over launcher defaults.
 
 ```sh

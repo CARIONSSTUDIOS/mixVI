@@ -23,8 +23,9 @@
 //! pipeline the title draws as a rectangle list, the first time it is drawn
 //! (`MIX_RECT_LIST_FIX`, on unless `0`).
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use mix_shader::emit::root::{Visibility, with_root_signature};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -102,7 +103,6 @@ pub(crate) struct MetalPipeline {
     /// `IASetPrimitiveTopology(RECTANGLE_LIST)` (D3D12.X), and the variant
     /// once it is made (none if it could not be).
     rect_gs_src: Option<Box<RectGsSource>>,
-    rect_gs: OnceLock<Option<(Handle, GeometrySizes)>>,
 }
 
 /// A `rectangle_gs` variant to make when the title draws a no-input-layout
@@ -113,6 +113,43 @@ struct RectGsSource {
     vs_container: Vec<u8>,
     ps_container: Option<Vec<u8>>,
     targets: RenderTargets,
+    compile: LazyRectPipeline,
+}
+
+type RectGeometry = (Handle, GeometrySizes);
+
+#[derive(Default)]
+struct LazyRectPipeline {
+    cached: OnceLock<Option<RectGeometry>>,
+    last_attempt: Mutex<Option<Instant>>,
+}
+
+impl LazyRectPipeline {
+    /// A missing translation is final. Metal can recover from a compiler failure.
+    fn get(
+        &self,
+        retry: bool,
+        now: Instant,
+        build: impl FnOnce() -> Result<Option<RectGeometry>, ()>,
+    ) -> Option<RectGeometry> {
+        if !retry {
+            return *self.cached.get_or_init(|| build().unwrap_or(None));
+        }
+        if let Some(cached) = self.cached.get() {
+            return *cached;
+        }
+        let mut last = self.last_attempt.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = self.cached.get() {
+            return *cached;
+        }
+        if last.is_some_and(|previous| now.saturating_duration_since(previous) < Duration::from_secs(1)) {
+            return None;
+        }
+        *last = Some(now);
+        let result = build().ok()?;
+        let _ = self.cached.set(result);
+        result
+    }
 }
 
 const CHECKERBOARD_SHADOW: &str = "5cf00dc39042edaf";
@@ -362,7 +399,8 @@ impl Drop for MetalPipeline {
     // Lists recorded or running may still use it (command buffers keep no
     // references): released frames on (`metal::memory::bury`).
     fn drop(&mut self) {
-        let lazy = self.rect_gs.get().and_then(|gs| gs.map(|(handle, _)| handle)).unwrap_or(0);
+        let lazy = self.rect_gs_src.as_ref().and_then(|src| src.compile.cached.get())
+            .and_then(|gs| gs.map(|(handle, _)| handle)).unwrap_or(0);
         for h in [self.handle, self.depth, lazy] {
             if h != 0 {
                 crate::metal::memory::bury(h);
@@ -412,14 +450,16 @@ impl MetalPipeline {
     /// variant made for it here the first time it is drawn as one (a
     /// no-input-layout `TRIANGLE` pipeline, `crate::rect_list::fix`). `None`
     /// for a pipeline that has neither: the draw drops, counted.
-    pub(crate) fn rect_geometry(&self) -> Option<(Handle, GeometrySizes)> {
+    pub(crate) fn rect_geometry(&self) -> Option<RectGeometry> {
         if let Some(s) = self.geometry {
             return Some((self.handle, s));
         }
         let src = self.rect_gs_src.as_deref()?;
-        *self.rect_gs.get_or_init(|| {
-            let m = crate::metal::metal()?;
-            let gs = mix_shader::emit::rectangle_gs(&src.vs_dxil).ok()?;
+        static RETRY: OnceLock<bool> = OnceLock::new();
+        let retry = *RETRY.get_or_init(|| crate::switch::on("MIX_METAL_RECT_GS_RETRY"));
+        src.compile.get(retry, Instant::now(), || {
+            let m = crate::metal::metal().ok_or(())?;
+            let Ok(gs) = mix_shader::emit::rectangle_gs(&src.vs_dxil) else { return Ok(None) };
             let p = m
                 .render_pipeline(
                     Program::Geometry { vertex: &src.vs_container, geometry: &gs },
@@ -427,9 +467,9 @@ impl MetalPipeline {
                     &src.targets,
                     &[],
                 )
-                .ok()?;
+                .map_err(|_| ())?;
             MADE[3].fetch_add(1, Ordering::Relaxed);
-            Some((p.handle, p.threads))
+            Ok(Some((p.handle, p.threads)))
         })
     }
 
@@ -787,7 +827,6 @@ impl MetalPipeline {
                     static_samplers: compute_samplers,
                     rect_inputs_by_fix: false,
                     rect_gs_src: None,
-                    rect_gs: OnceLock::new(),
                 })),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
@@ -867,6 +906,7 @@ impl MetalPipeline {
                 vs_container: containers[0].clone(),
                 ps_container: containers.get(1).cloned(),
                 targets,
+                compile: LazyRectPipeline::default(),
             })
         });
         let is_mesh = stages[0].1 == Visibility::Mesh;
@@ -914,7 +954,6 @@ impl MetalPipeline {
             static_samplers,
             rect_inputs_by_fix,
             rect_gs_src,
-            rect_gs: OnceLock::new(),
         }))
     }
 }
@@ -938,6 +977,25 @@ fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lazy_rectangle_pipeline_retries_only_transient_failures() {
+        let cache = LazyRectPipeline::default();
+        let start = Instant::now();
+        let ready = Some((7, [1, 2, 3]));
+        assert_eq!(cache.get(true, start, || Err(())), None);
+        assert_eq!(cache.get(true, start + Duration::from_millis(999), || panic!("retried too soon")), None);
+        assert_eq!(cache.get(true, start + Duration::from_secs(1), || Ok(ready)), ready);
+        assert_eq!(cache.get(true, start + Duration::from_secs(2), || panic!("rebuilt a cached pipeline")), ready);
+
+        let unsupported = LazyRectPipeline::default();
+        assert_eq!(unsupported.get(true, start, || Ok(None)), None);
+        assert_eq!(unsupported.get(true, start + Duration::from_secs(2), || panic!("retried translation")), None);
+
+        let disabled = LazyRectPipeline::default();
+        assert_eq!(disabled.get(false, start, || Err(())), None);
+        assert_eq!(disabled.get(false, start + Duration::from_secs(2), || panic!("retried with the switch off")), None);
+    }
 
     #[test]
     fn d3d12_render_state_values_become_metals() {

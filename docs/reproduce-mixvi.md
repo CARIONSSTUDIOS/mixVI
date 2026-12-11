@@ -1030,6 +1030,8 @@ The timer sampled from +835.033 to +1,040.060 game seconds. The +860 capture was
 
 The counters accounted for 108.31 ms per rendered frame, including 61.48 ms in the listed top programs. The mesh and material families are the largest measured cost. The captures still show clipped clothing and counter highlights and torn motion edges.
 
+A static audit of the two deferred pixel shader families found 3,057 eligible constant-mask f32 class tests across 751 `PS_DeferredTextured` variants and 354 across 104 `PS_DeferredPedTexturedNC` variants. The exact integer lowering in macbox-gdk PR #189 covers those masks. This count describes the archive. The Metal result and GPU time saved in the active variants still need a fresh build and a matched replay. The 385 mesh variants in the two profiled families use 128-thread groups. Applying the upstream exact mesh counts to them requires verifying that all lanes in the group receive the same counts. [macbox-gdk PR #189](https://github.com/srt54558/macbox-gdk/pull/189)
+
 On the Wine 11 shared-staging profile with 1080p spatial MetalFX, `CS_RaytracingResolve` led the sampled rankings in the opening and prison. Prelaunch validation resolved 28,163 of 28,164 pipeline records with zero archive write failures. The timed launch reused its receipt.
 
 | Game-time window | Median rendered FPS | Median GPU busy, ms | Attributed ray resolve, ms/frame | Lost counter samples |

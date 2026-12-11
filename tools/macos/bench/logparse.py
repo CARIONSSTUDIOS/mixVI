@@ -365,12 +365,17 @@ def parse(path, window=None, *, game_window=None):
 
                 p50, p95, p99 = (percentile(rank) for rank in (50, 95, 99))
                 worst = exact[-1] / 1000.0
+                hitches = [sample for sample in exact if sample >= 100_000]
                 result.update(
                     frame_median_ms=round(p50, 1), median_fps=round(1000.0 / p50, 2),
                     frame_p95_ms=round(p95, 1), low5_fps=round(1000.0 / p95, 2),
                     frame_p99_ms=round(p99, 1), low1_fps=round(1000.0 / p99, 2),
                     frame_max_ms=round(worst, 1), longest_gap_ms=round(worst, 1),
-                    present_samples=len(exact), frames_within_50_ms=sum(sample <= 50_000 for sample in exact),
+                    present_samples=len(exact),
+                    frames_within_66_7_ms=sum(sample <= 66_667 for sample in exact),
+                    frames_within_50_ms=sum(sample <= 50_000 for sample in exact),
+                    frames_at_least_100_ms=len(hitches),
+                    present_time_at_least_100_ms_pct=round(100.0 * sum(hitches) / sum(exact), 2),
                 )
             else:
                 p50 = [i["p50_ms"] for i in spans if i["p50_ms"] is not None]

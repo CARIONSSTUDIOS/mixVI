@@ -77,7 +77,7 @@ import sys
 
 with Path(sys.argv[1]).open("w") as log:
     print("2026-12-05T12:00:00.000000Z INFO gameinput: GameInputCreate", file=log)
-    for frame, offset, samples in [(10, 5, [75_000] * 10), (110, 10, [40_000] * 98 + [95_000, 200_000])]:
+    for frame, offset, samples in [(10, 5, [66_667, 66_668] + [75_000] * 8), (110, 10, [40_000] * 98 + [100_000, 200_000])]:
         at = f"2026-12-05T12:00:{offset:02d}.000000Z INFO mix_gpu::metal:"
         print(f"{at} metal frame summary frame={frame} fps=12.0", file=log)
         print(f"{at} metal present intervals frame={frame} samples={len(samples)} p50_ms=75.0 p95_ms=85.0 max_ms=200.0", file=log)
@@ -86,15 +86,19 @@ with Path(sys.argv[1]).open("w") as log:
 PY
 parsed="$(python3 "$bench/logparse.py" "$work/samples-log.txt")"
 expect exact_sample_count 110 "$(field present_samples)"
-expect exact_samples_reaching_target 98 "$(field frames_within_50_ms)"
+expect exact_samples_reaching_15_fps 99 "$(field frames_within_66_7_ms)"
+expect exact_samples_reaching_20_fps 98 "$(field frames_within_50_ms)"
 expect exact_pooled_fps 25.0 "$(field median_fps)"
 expect exact_pooled_p95 75.0 "$(field frame_p95_ms)"
-expect exact_pooled_p99 95.0 "$(field frame_p99_ms)"
+expect exact_pooled_p99 100.0 "$(field frame_p99_ms)"
 expect exact_pooled_max 200.0 "$(field longest_gap_ms)"
+expect exact_hitch_count 2 "$(field frames_at_least_100_ms)"
+expect exact_hitch_time_pct 6.06 "$(field present_time_at_least_100_ms_pct)"
 sed '/metal present samples frame=10 /d' "$work/samples-log.txt" > "$work/missing-batch.txt"
 parsed="$(python3 "$bench/logparse.py" "$work/missing-batch.txt")"
 expect incomplete_sample_fallback 75.0 "$(field frame_median_ms)"
 expect incomplete_sample_worst 5.0 "$(field low1_fps)"
+expect incomplete_sample_has_no_exact_count '' "$(field frames_within_66_7_ms)"
 
 # GPU program costs use the complete selected reports, weighted by their
 # present counts. A program only contributes where it appeared in the list.

@@ -165,9 +165,14 @@ if [ "${MIX_PREWARM_REBUILD:-0}" = 1 ]; then
     mkdir -p "$shader_cache/ab" "$(dirname "$archive")"
     printf 'fresh\n' > "$shader_cache/ab/entry"
     printf 'fresh\n' > "$archive"
-    printf 'containers  1 in 0.1 s: 0 already cached, 1 translated, 0 refused\n'
+    if [ "${FIXTURE_CACHED_SHADER_REFUSALS:-0}" = 1 ]; then
+        printf 'containers  2 in 0.1 s: 0 already cached, 1 translated, 1 refused, 1 cached refusals\n'
+    else
+        printf 'containers  2 in 0.1 s: 0 already cached, 1 translated, 1 refused\n'
+    fi
 fi
 printf 'cache  %s (1 MB)\n' "$shader_cache"
+printf 'mixVI shader coverage 1 2\n'
 printf 'mix_metal: prebuild archive queue waits=0 saturated_skips=%s rescue_dropped=%s hits=0 misses=1\n' \
     "${FIXTURE_ARCHIVE_SKIPS:-0}" "${FIXTURE_ARCHIVE_DROPS:-0}"
 printf '%s\n' "${FIXTURE_QUEUED:-1} of ${FIXTURE_QUEUED:-1} pipelines to make (100%), 1 native Metal states resolved" \
@@ -181,6 +186,7 @@ cd "$fixture"
 printf '# fixture config\n' > mix.toml
 MIX_METAL_HUD=0 MIX_PREWARM_LOG_FILE="$fixture/prepare.log" warm
 grep -qx 'mixVI prewarm coverage 1 3' "$fixture/prepare.log"
+grep -qx 'mixVI shader coverage 1 2' "$fixture/prepare.log"
 MIX_METAL_HUD=1 MIX_GAME_MODE=1 MIX_APP_NAME=mixVI MIX_CONFIG="Z:$fixture/mix.toml" \
     MIX_DATA_DIR="Z:$fixture/launch data" MIX_INPUT_SCRIPT="Z:$fixture/route" \
     MIX_INPUT_RECORD="Z:$fixture/recording" MIX_KEYS_FILE="Z:$fixture/shared controls" MIX_SHOTS="$fixture/shots" \
@@ -188,12 +194,20 @@ MIX_METAL_HUD=1 MIX_GAME_MODE=1 MIX_APP_NAME=mixVI MIX_CONFIG="Z:$fixture/mix.to
     MIX_LOG=info MIX_LOG_WINDOW=1 MIX_PREWARM_SEED_EARLY=1 MIX_PREWARM_LOG_FILE="$fixture/launch.log" warm
 grep -qx 'mixVI prewarm reused' "$fixture/launch.log"
 grep -qx 'mixVI prewarm coverage 1 3' "$fixture/launch.log"
+grep -qx 'mixVI shader coverage 1 2' "$fixture/launch.log"
 [ "$(cat "$FIXTURE_WARM_CALLS")" = warm ]
 
-# Receipts written before coverage reporting still validate their shader and
-# archive paths without making another preparation pass.
+# Older receipts still validate their shader and archive paths without
+# making another preparation pass.
 receipt=$(find "$MIX_METAL_CACHE/prewarm" -name '*.ready')
-sed '1d' "$receipt" >"$receipt.legacy"
+cp "$receipt" "$fixture/receipt-with-both-counts"
+sed '2d' "$fixture/receipt-with-both-counts" >"$receipt.legacy"
+mv "$receipt.legacy" "$receipt"
+MIX_PREWARM_LOG_FILE="$fixture/pipelines-only-receipt.log" warm
+grep -qx 'mixVI prewarm reused' "$fixture/pipelines-only-receipt.log"
+grep -qx 'mixVI prewarm coverage 1 3' "$fixture/pipelines-only-receipt.log"
+if grep -q '^mixVI shader coverage ' "$fixture/pipelines-only-receipt.log"; then exit 1; fi
+sed '1,2d' "$fixture/receipt-with-both-counts" >"$receipt.legacy"
 mv "$receipt.legacy" "$receipt"
 MIX_PREWARM_LOG_FILE="$fixture/legacy-receipt.log" warm
 [ "$(cat "$fixture/legacy-receipt.log")" = 'mixVI prewarm reused' ]
@@ -225,6 +239,12 @@ FIXTURE_ARCHIVE_EXTEND=0 MIX_METAL_EXTEND_ARCHIVE=0 FIXTURE_ARCHIVE_WAIT=1 MIX_M
 [ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 5 ]
 
 export MIX_PREWARM_REBUILD=1 MIX_PREWARM_BUILD_ROOT="$fixture/rebuilt" MIX_PREWARM_SEED_EARLY=1
+if (FIXTURE_CACHED_SHADER_REFUSALS=1 FIXTURE_WARM_CALLS="$fixture/shader-failures" \
+    MIX_PREWARM_LOG_FILE="$fixture/shader-failure.log" warm) >"$fixture/shader-failure.out" 2>&1; then
+    echo 'cold preparation using a cached shader refusal unexpectedly passed' >&2
+    exit 1
+fi
+grep -q 'the shader rebuild did not report a fresh translation pass' "$fixture/shader-failure.out"
 first=$(warm)
 [ -s "$first/shaders/fixture/ab/entry" ]
 [ -s "$first/metal-cache-v1-fixture/pipelines.metallib" ]
@@ -232,7 +252,8 @@ mkdir "$first/pipelines"
 key0=0123456789abcdef0123456789abcdef
 key1=fedcba9876543210fedcba9876543210
 printf '%s\n' "$key0" invalid "$key1" "$key0" > "$first/pipelines/early-pipelines.txt"
-[ "$(MIX_METAL_HUD=1 warm)" = "$first" ]
+[ "$(MIX_METAL_HUD=1 MIX_PREWARM_LOG_FILE="$fixture/cold-receipt.log" warm)" = "$first" ]
+grep -qx 'mixVI shader coverage 1 2' "$fixture/cold-receipt.log"
 [ "$(env -u MIX_PREWARM_BUILD_ROOT sh "$root/tools/macos/prewarm-metal.sh" \
     "$fixture/bin/prebuild" "$fixture/mix.exe" "$FIXTURE_TITLE")" = "$first" ]
 printf 'new build\n' > "$fixture/mix.exe"

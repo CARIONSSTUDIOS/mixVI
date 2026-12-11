@@ -170,9 +170,15 @@ build_dir=
 if [ -s "$receipt" ]; then
     shader_line=1
     coverage=
+    shader_coverage=
     header=$(sed -n '1p' "$receipt")
     case "$header" in
-        'mixVI prewarm coverage '*) coverage=$header; shader_line=2 ;;
+        'mixVI prewarm coverage '*)
+            coverage=$header
+            shader_line=2
+            shader_coverage=$(sed -n '2s/^mixVI shader coverage [0-9][0-9]* [0-9][0-9]*$/&/p' "$receipt")
+            if [ -n "$shader_coverage" ]; then shader_line=3; fi
+            ;;
     esac
     if [ "$rebuild" = 1 ]; then
         build_dir=$(sed -n "${shader_line}p" "$receipt")
@@ -195,6 +201,7 @@ if [ -s "$receipt" ]; then
         if [ -n "$log" ]; then
             printf 'mixVI prewarm reused\n' >"$log"
             if [ -n "$coverage" ]; then printf '%s\n' "$coverage" >>"$log"; fi
+            if [ -n "$shader_coverage" ]; then printf '%s\n' "$shader_coverage" >>"$log"; fi
         fi
         if [ -z "${MIX_PREWARM_LOG_FILE:-}" ] && [ -n "$log" ]; then
             start_loading
@@ -257,6 +264,7 @@ resolved=$(printf '%s\n' "$summary" | sed -n 's/.*: \([0-9][0-9]*\) native Metal
 total=$(printf '%s\n' "$summary" | sed -n 's/^pipelines  *\([0-9][0-9]*\) in the pack,.*/\1/p')
 [ "$total" -ge "$resolved" ] || fail 'prebuild returned inconsistent pipeline coverage'
 coverage="mixVI prewarm coverage $resolved $total"
+shader_coverage=$(sed -n '/^mixVI shader coverage [0-9][0-9]* [0-9][0-9]*$/p' "$log" | tail -1)
 lost_entries=$(sed -n '/^mix_metal: prebuild archive queue .*[[:space:]]saturated_skips=[1-9][0-9]*/p; /^mix_metal: prebuild archive queue .*[[:space:]]rescue_dropped=[1-9][0-9]*/p' "$log")
 if [ -n "$lost_entries" ]; then
     printf '%s\n' "$lost_entries" >&2
@@ -271,6 +279,7 @@ remember_early_pipelines "$shader_dir"
 stamp=$(mktemp "$receipts/receipt.XXXXXXXX")
 {
     printf '%s\n' "$coverage"
+    if [ -n "$shader_coverage" ]; then printf '%s\n' "$shader_coverage"; fi
     if [ "$rebuild" = 1 ]; then printf '%s\n' "$build_dir"; fi
     printf '%s\n' "$shader_dir" "$archives"
 } >"$stamp"

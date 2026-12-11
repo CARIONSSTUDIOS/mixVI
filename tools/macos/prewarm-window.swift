@@ -84,13 +84,17 @@ final class PrewarmWindow: NSObject {
             shaders.stringValue = "Prepared shaders reused"
             library.stringValue = "Prepared archives available"
             pipelines.stringValue = "Prepared pipelines reused"
-        } else if line.hasPrefix("mixVI prewarm coverage ") {
-            let counts = line.dropFirst("mixVI prewarm coverage ".count).split(separator: " ")
-            if counts.count == 2, let resolved = Int(counts[0]), let total = Int(counts[1]),
-               resolved > 0, resolved <= total {
-                let detail = "\(resolved) / \(total) resolved, \(total - resolved) unresolved"
-                pipelineCoverageDetail = detail
-                pipelines.stringValue = detail
+        } else if line.hasPrefix("mixVI shader coverage ") || line.hasPrefix("mixVI prewarm coverage ") {
+            let fields = line.split(separator: " ")
+            if fields.count == 5, let resolved = Int(fields[3]), let total = Int(fields[4]),
+               resolved >= 0, total > 0, resolved <= total {
+                if fields[1] == "shader" {
+                    shaders.stringValue = "\(resolved) / \(total) available, \(total - resolved) refused"
+                } else {
+                    let detail = "\(resolved) / \(total) resolved, \(total - resolved) unresolved"
+                    pipelineCoverageDetail = detail
+                    pipelines.stringValue = detail
+                }
             }
         } else if let statistics = line.range(of: "; all files so far: ") {
             cache.stringValue = String(line[statistics.upperBound...])

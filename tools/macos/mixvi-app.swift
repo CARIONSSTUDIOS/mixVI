@@ -421,14 +421,19 @@ final class GameSplashWindow: NSObject, NSWindowDelegate {
             footerPhase.stringValue = "Prepared cache ready"
             percentLabel.stringValue = "100%"
             progressBar.setProgress(100)
-        } else if line.hasPrefix("mixVI prewarm coverage ") {
-            let counts = line.dropFirst("mixVI prewarm coverage ".count).split(separator: " ")
-            if counts.count == 2, let resolved = Int(counts[0]), let total = Int(counts[1]),
-               resolved > 0, resolved <= total {
-                let detail = "\(resolved) / \(total) resolved, \(total - resolved) unresolved"
-                pipelineCoverageDetail = detail
-                pipelinesRow.detailLabel.stringValue = detail
-                pipelinesRow.setState(.done)
+        } else if line.hasPrefix("mixVI shader coverage ") || line.hasPrefix("mixVI prewarm coverage ") {
+            let fields = line.split(separator: " ")
+            if fields.count == 5, let resolved = Int(fields[3]), let total = Int(fields[4]),
+               resolved >= 0, total > 0, resolved <= total {
+                if fields[1] == "shader" {
+                    shadersRow.detailLabel.stringValue = "\(resolved) / \(total) available, \(total - resolved) refused"
+                    shadersRow.setState(.done)
+                } else {
+                    let detail = "\(resolved) / \(total) resolved, \(total - resolved) unresolved"
+                    pipelineCoverageDetail = detail
+                    pipelinesRow.detailLabel.stringValue = detail
+                    pipelinesRow.setState(.done)
+                }
             }
         } else if let statistics = line.range(of: "; all files so far: ") {
             cacheRow.detailLabel.stringValue = String(line[statistics.upperBound...])

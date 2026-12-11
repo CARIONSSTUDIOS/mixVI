@@ -445,8 +445,8 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     }
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
-    // Containers already cached, translated now, refused now.
-    let counts = [const { AtomicUsize::new(0) }; 3];
+    // Successful cache hits, new translations, new refusals, cached refusals.
+    let counts = [const { AtomicUsize::new(0) }; 4];
     // Code patches applied (`MIX_CODE_PATCHES`): "<patch> <program>".
     let patched = Mutex::new(std::collections::BTreeSet::new());
     let paired = Mutex::new(std::collections::BTreeSet::new());
@@ -499,12 +499,11 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                     lock(&patched).insert(format!("{name} {}", &hash.to_hex()[..16]));
                                 }
                                 extract(&hash.to_hex()[..16], container, done.as_ref().ok().map(|h| h.dxil.as_slice()));
-                                let k = if cached {
-                                    0
-                                } else if done.is_ok() {
-                                    1
-                                } else {
-                                    2
+                                let k = match (cached, done.is_ok()) {
+                                    (true, true) => 0,
+                                    (false, true) => 1,
+                                    (false, false) => 2,
+                                    (true, false) => 3,
                                 };
                                 counts[k].fetch_add(1, Ordering::Relaxed);
                                 tracing::debug!(
@@ -518,7 +517,6 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                         })
                     })
                     .collect();
-                let [c, t, r] = &counts;
                 report(
                     entry.path(),
                     jobs.len(),
@@ -527,19 +525,21 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                     started,
                     &workers,
                     || {
-                        let n = |a: &AtomicUsize| a.load(Ordering::Relaxed);
+                        let [cached, translated, new_refusals, cached_refusals] =
+                            counts.each_ref().map(|count| count.load(Ordering::Relaxed));
+                        let refused = new_refusals + cached_refusals;
                         format!(
-                            "; all files so far: {} cached, {} translated, {} refused",
-                            n(c),
-                            n(t),
-                            n(r)
+                            "; all files so far: {cached} cached, {translated} translated, {refused} refused",
                         )
                     },
                 );
             });
         }
     }
-    let [cached, translated, refused] = counts.map(AtomicUsize::into_inner);
+    let [cached, translated, new_refusals, cached_refusals] = counts.map(AtomicUsize::into_inner);
+    let ready = cached + translated;
+    let refused = new_refusals + cached_refusals;
+    let total = ready + refused;
     let bytes: u64 = walkdir::WalkDir::new(&dir)
         .into_iter()
         .filter_map(Result::ok)
@@ -548,11 +548,16 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         .map(|m| m.len())
         .sum();
     println!("cache        {} ({} MB)", dir.display(), bytes >> 20);
+    let cached_detail = if cached_refusals == 0 {
+        String::new()
+    } else {
+        format!(", {cached_refusals} cached refusals")
+    };
     println!(
-        "containers   {} in {:.1} s: {cached} already cached, {translated} translated, {refused} refused",
-        cached + translated + refused,
+        "containers   {total} in {:.1} s: {cached} already cached, {translated} translated, {refused} refused{cached_detail}",
         started.elapsed().as_secs_f64()
     );
+    println!("mixVI shader coverage {ready} {total}");
     let patched = patched.into_inner().unwrap_or_else(|e| e.into_inner());
     if !patched.is_empty() {
         println!(

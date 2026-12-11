@@ -418,20 +418,46 @@ fn enqueue(p: &Pending, now: bool) -> Option<bool> {
     (first || ahead && !p.taken.load(Ordering::Relaxed)).then_some(ahead)
 }
 
-/// At the title's creation of a pipeline: starts it at once if an earlier
-/// run drew with it (during loading, so the world's first frames find it).
+/// Starts known pipelines when the title creates them, so their first draw
+/// can find them ready. The optional character priority also works without history.
 pub(crate) fn early(p: &Arc<Pending>) {
     super::library::note_created(&p.key);
-    if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
-        super::library::EARLY.fetch_add(1, Ordering::Relaxed);
-        // mac: made in the order an earlier run first drew with them.
-        if super::ahead::first_use_order()
-            && let Some(place) = super::library::early_place(&p.key)
-        {
-            p.place.store(place, Ordering::Relaxed);
-        }
-        start(p, false);
+    if p.made.get().is_some() || p.shaders.is_empty() {
+        return;
     }
+
+    let place = if opening_character_early()
+        && p.shaders.iter().any(|shader| {
+            shader.stage == "pixel" && crate::list::metal::opening_character_shader(&shader.hash)
+        })
+    {
+        0
+    } else if let Some(learned) = super::library::early_place(&p.key) {
+        if super::ahead::first_use_order() {
+            learned + 1
+        } else {
+            usize::MAX
+        }
+    } else {
+        return;
+    };
+
+    super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+    p.place.store(place, Ordering::Relaxed);
+    start(p, false);
+}
+
+/// Start the opening head, skin, and eye pipelines even without a learned list.
+/// They lead the early queue and leave the on-demand queue and wait budget intact.
+fn opening_character_early() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::metal::on() && crate::switch::on("MIX_METAL_OPENING_CHARACTER_EARLY");
+        if on {
+            tracing::info!("opening character pipelines get early Metal workers");
+        }
+        on
+    })
 }
 
 /// Puts `p` in the queue `queue` (`now`: the one draws wait for): at its
@@ -781,6 +807,15 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifies_opening_character_pixel_programs() {
+        let selected = crate::list::metal::opening_character_shader;
+        assert!(selected("6695d7f5e3f6d351")); // Head material.
+        assert!(selected("c0a7fe77b1862e10")); // Skin bake.
+        assert!(selected("7fe75645c406cac6")); // Eye decal.
+        assert!(!selected("a402e650d0acbc92")); // Standard material.
+    }
 
     /// A graphics pipeline waits the tight gameplay budget, unless the frame
     /// is a burst of first uses and the switch is on.

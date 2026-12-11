@@ -41,6 +41,7 @@ use mix_shader::native::RootType;
 
 #[path = "metal_material.rs"]
 mod material;
+pub(crate) use material::opening_character_shader;
 #[path = "metal_bvh.rs"]
 mod bvh;
 #[path = "metal_probe.rs"]

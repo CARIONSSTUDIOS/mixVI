@@ -103,6 +103,8 @@ Two visible opening replays on a 16 GB M4 used runtime `65b03b56`, 1080p spatial
 
 The seeded replay showed both faces in the arrest close-up and the face at the earlier car-door close-up. The control also showed both faces in the later arrest close-up after the missed draws. The control logged two discarded Metal command buffers near the later arrest sequence, so the FPS and frame-gap measurements describe these runs. A first run with no saved priorities still has to learn the list.
 
+An audit of the control also found two delayed skin-bake pipelines. Nine of the ten character pipeline keys matched the pack exactly. Set `MIX_METAL_OPENING_CHARACTER_EARLY=1` to try compiling these head, skin, eye and skin-bake pipelines when the title creates them, before other background pipeline work. For a matched comparison, start both runs with identical prepared archives, disable saved priorities as above, and toggle only this switch. Check the car-door and arrest close-ups and compare draw-time misses and present intervals. The switch leaves the graphics settings and per-frame wait budget in place. It is off by default pending a visible comparison.
+
 ### Pipeline archive order after a rebuild
 
 On a base M4 with 16 GB, two visible 160-second replays started from separate copies of one local cache containing 32 legacy and 68 recent archive shards. Both used the same copy of the opening save, the same input recording, 1080p spatial MetalFX, and one archive shard open at launch. Both prepared and reused receipts for 28,161 of 28,164 records. The comparison used a bridge from MIXVI PR #152 with subsecond modification times preserved, on runtime commit `f9a136e3`. To repeat it, set `MIX_METAL_ARCHIVE_NEWEST_FIRST=0` for the control and `1` for the trial.

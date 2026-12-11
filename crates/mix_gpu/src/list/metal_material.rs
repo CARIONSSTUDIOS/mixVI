@@ -36,6 +36,18 @@ const TWELVE_WORDS: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 const NINE_WORDS: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8];
 const SEVEN_WORDS: &[u8] = &[0, 1, 2, 3, 4, 5, 6];
 
+/// Pixel programs used by the opening character draws that can miss first use.
+pub(crate) fn opening_character_shader(hash: &str) -> bool {
+    // The skin bake writes an input to the later skin materials.
+    hash == "c0a7fe77b1862e10"
+        || material_layout(hash).is_some_and(|layout| {
+            matches!(
+                layout.kind,
+                "head" | "head-packed" | "skin" | "skin-packed" | "eye" | "eye-decal"
+            )
+        })
+}
+
 pub(super) fn material_layout(hash: &str) -> Option<MaterialLayout> {
     let (kind, table_offset, words, additional_character): (_, _, &[u8], _) = match hash {
         // The deferred emissive layer reads these six indices relative to b500's byte offset.

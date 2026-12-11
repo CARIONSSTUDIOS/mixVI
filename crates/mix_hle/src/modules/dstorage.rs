@@ -1605,8 +1605,17 @@ struct Scratch {
 
 /// Bytes the pool of [`Scratch`] buffers keeps between requests.
 const SCRATCH_KEPT: usize = 128 << 20;
+const SCRATCH_COMPACT_KEPT: usize = 32 << 20;
 
 static SCRATCH: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+fn scratch_kept_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| match std::env::var_os("MIX_DSTORAGE_COMPACT_SCRATCH") {
+        Some(value) if value != "0" => SCRATCH_COMPACT_KEPT,
+        _ => SCRATCH_KEPT,
+    })
+}
 
 impl Scratch {
     /// `len` bytes, of whatever an earlier request left in them: the
@@ -1642,16 +1651,17 @@ impl std::ops::DerefMut for Scratch {
 
 impl Drop for Scratch {
     /// Returns the buffer to the pool, dropping the smallest kept buffers
-    /// while the pool holds more than [`SCRATCH_KEPT`] bytes.
+    /// while the pool holds more than the idle retention budget.
     fn drop(&mut self) {
         let buffer = std::mem::take(&mut self.buffer);
-        if buffer.is_empty() || buffer.len() > SCRATCH_KEPT {
+        let limit = scratch_kept_limit();
+        if buffer.is_empty() || buffer.len() > limit {
             return;
         }
         let mut pool = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
         pool.push(buffer);
         let mut kept: usize = pool.iter().map(Vec::len).sum();
-        while kept > SCRATCH_KEPT {
+        while kept > limit {
             let Some(smallest) = (0..pool.len()).min_by_key(|&i| pool[i].len()) else {
                 break;
             };

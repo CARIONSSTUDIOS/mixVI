@@ -29,7 +29,8 @@
 //!
 //! Entries are written by one thread from a queue of at most 256 MiB; a
 //! result that does not fit is not stored (counted). The store stops taking
-//! entries at `MIX_DSTORAGE_STORE_GB` of data (16 by default).
+//! entries at `MIX_DSTORAGE_STORE_GB` of data (16 by default). An optional
+//! `MIX_DSTORAGE_STORE_FREE_MIB` reserve stops new writes while keeping hits.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
@@ -54,6 +55,8 @@ const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
 const DEFAULT_CAP_GB: u64 = 16;
+/// Bound how much the writer can append before checking host free space again.
+const DISK_SPACE_CHECK_BYTES: u64 = 16 << 20;
 
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
@@ -86,6 +89,7 @@ static DATA_END: AtomicU64 = AtomicU64::new(0);
 struct Store {
     data: PathBuf,
     cap: u64,
+    free_reserve: u64,
     /// By the hash of the key: where the entry's data record is.
     index: RwLock<HashMap<u64, Loc>>,
     queue: Mutex<VecDeque<Entry>>,
@@ -177,6 +181,11 @@ fn open(dir: PathBuf) {
     let store = Store {
         data: dir.join("data.bin"),
         cap,
+        free_reserve: std::env::var("MIX_DSTORAGE_STORE_FREE_MIB")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1 << 20),
         index: RwLock::new(HashMap::new()),
         queue: Mutex::new(VecDeque::new()),
         wake: Condvar::new(),
@@ -196,7 +205,7 @@ fn open(dir: PathBuf) {
                     let _ = std::thread::Builder::new()
                         .name("dstorage store report".into())
                         .spawn(report_every_10_s);
-                    write(store, files);
+                    write(store, files, &dir);
                 }
                 Err(error) => {
                     fail_open_with(store, &STATE, &WRITING);
@@ -378,9 +387,27 @@ fn full_at(cap: u64) -> u64 {
     cap / 20 * 19
 }
 
+fn allow_disk_write(dir: &Path, reserve: u64, remaining: &mut u64, bytes: u64) -> bool {
+    if reserve == 0 {
+        return true;
+    }
+    if *remaining < bytes {
+        let free = super::super::storage::disk_free(dir);
+        *remaining = free.saturating_sub(reserve).min(DISK_SPACE_CHECK_BYTES.max(bytes));
+        if *remaining < bytes {
+            tracing::info!(free_mib = free >> 20, reserve_mib = reserve >> 20,
+                "dstorage store: free space reserve reached, serving existing entries");
+            return false;
+        }
+    }
+    *remaining -= bytes;
+    true
+}
+
 /// The writer: appends each queued entry not already stored, data record
 /// first, then its index record, then makes it visible.
-fn write(store: &Store, mut files: Files) {
+fn write(store: &Store, mut files: Files, dir: &Path) {
+    let mut disk_write_bytes = 0;
     loop {
         let entry = {
             let mut queue = store.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -412,6 +439,11 @@ fn write(store: &Store, mut files: Files) {
             }
             OVER_CAP.fetch_add(1, Relaxed);
             continue;
+        }
+        let append_bytes = loc.record_len() + INDEX_RECORD as u64;
+        if !allow_disk_write(dir, store.free_reserve, &mut disk_write_bytes, append_bytes) {
+            stop_writing_with(store, &WRITING);
+            return;
         }
         let mut head = Vec::with_capacity(RECORD_HEAD + entry.path.len());
         head.extend_from_slice(&RECORD_MAGIC.to_le_bytes());
@@ -713,6 +745,16 @@ mod tests {
     }
 
     #[test]
+    fn the_disk_reserve_checks_again_after_the_write_budget_is_spent() {
+        let dir = std::env::temp_dir();
+        let mut remaining = 100;
+        assert!(allow_disk_write(&dir, u64::MAX, &mut remaining, 100));
+        assert_eq!(remaining, 0);
+        assert!(!allow_disk_write(&dir, u64::MAX, &mut remaining, 1));
+        assert!(allow_disk_write(&dir, 0, &mut remaining, 1));
+    }
+
+    #[test]
     fn keys_differ_by_offset_size_and_decoding() {
         let file = FileId {
             path: "a".into(),
@@ -794,6 +836,7 @@ mod tests {
         let fresh = Store {
             data: dir.join("data.bin"),
             cap: 1 << 30,
+            free_reserve: 0,
             index: RwLock::new(HashMap::new()),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
@@ -816,6 +859,7 @@ mod tests {
         let store = |cap: u64| Store {
             data: dir.join("data.bin"),
             cap,
+            free_reserve: 0,
             index: RwLock::new(HashMap::new()),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
@@ -844,6 +888,7 @@ mod tests {
         Store {
             data: dir.join("data.bin"),
             cap: 64 << 20,
+            free_reserve: 0,
             index: RwLock::new(HashMap::new()),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),

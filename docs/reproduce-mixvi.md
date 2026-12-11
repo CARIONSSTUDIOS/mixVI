@@ -816,6 +816,10 @@ python3 -I tools/macos/larp-code-patches.py <larp source folder> ~/Library/Cache
 
 **DirectStorage store** (`MIX_DSTORAGE_STORE=<Windows path of a folder>`). Every finished read from a file is kept in the folder, in `data.bin` and `index.bin`. The same request later is served from the internal SSD instead of the game's archive on the external drive. `MIX_DSTORAGE_STORE_GB` caps it: 16 GB by default, and 32 GB from `play-main-mac.sh` when the disk has 40 GB free. The store stops adding entries at the cap, and a store found 95% full at a start begins again empty (there is no eviction of single entries). A replayed bank route with a 32 GB cap kept the 16.4 GB store, grew it to 20.6 GB and served 94% of requests from it. `MIX_DSTORAGE_STORE_KINDS=bcpack` keeps only BCPack requests, as larp does. `play-main-mac.sh` uses `~/Library/Caches/mixVI/dstorage-store` when that folder exists or the disk has 24 GB free. Set `MIX_DSTORAGE_STORE=` to turn it off. A `dstorage store (10 s)` line reports what it served and stored.
 
+Set `MIX_DSTORAGE_STORE_FREE_MIB` to reserve free space on the disk that holds the store. When the next append would cross the reserve, the writer discards queued cache writes and keeps serving existing entries for the rest of the run. Cache misses continue through DirectStorage. The reserve defaults to zero. To verify it on a warm route, choose a reserve above the current free space and look for `dstorage store: free space reserve reached` followed by a report with served entries and zero new writes.
+
+The 175-second opening test on Wine 11 enabled an 8,192 MiB reserve and stopped writes at 6,729 MiB of free space. One subsequent ten-second sample served 10,694 entries and wrote zero. The run reached the arrest and later close-ups with zero Metal command errors. All 36 DirectStorage tests passed under Wine and Rosetta 2.
+
 Measured on the 16 GB M4 bank route (420 s, Series S profile, raised wired limit):
 
 | Bank route, M4 | Merged main | Patches + store, first run | Patches + store, warm store |

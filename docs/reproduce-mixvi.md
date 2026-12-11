@@ -491,6 +491,8 @@ In the visible idle-wrap comparison above, the deferred ID phase reached 83.8 ms
 
 A native Metal fixture under Wine and Rosetta 2 cleared 256 retired wrap IDs across eight shared descriptor chunks and a partial chunk. Both paths cleared and requeued the same slots and preserved a slot already rebound to a live wrap. Across three fixture processes, the median times were 1.44–1.49 ms per batch with individual wrap scans and 0.081–0.085 ms with grouped scans. Gameplay frame times still need a paired replay.
 
+The freed-memory sweep now verifies the original wrap instance before releasing it. Run `tools/macos/test-wine.sh --release -p mix_gpu --lib freed_wrap_sweep_preserves_replacement_at_the_same_address` to check that reusing a title address preserves the new Metal backing while an earlier sweep is in progress.
+
 #### Separate Metal compute queue comparison
 
 Two 1,180-second visible runs used the same local build of the MIXVI PR #138 draft, a base M4 with 16 GB, spatial MetalFX from 1280×720 to 1920×1080, and Rosetta 2. Both used the same input script and copies of the same save, with `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, `MIX_METAL_KEEP_NAMED_RESIDENT=1`, `MIX_METAL_REAP_COLD=1` and `MIX_LARP_SPENT_ROOM_FAST=0`. Both left the span override unset and frame generation off. The switch `MIX_METAL_ASYNC_QUEUE` changed from `0` to `1` in the test build.

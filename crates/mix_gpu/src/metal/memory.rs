@@ -3370,23 +3370,20 @@ fn release_uncommitted(frame: u64, candidates: &[super::budget::Candidate]) {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         for (&start, w) in map.iter() {
             if w.owned && w.allocation != 0 && idle.contains(&w.handle) {
-                suspects.push((start, w.len, w.allocation));
+                suspects.push((start, w.allocation, w.wrap_id));
             }
         }
     }
-    let gone: Vec<(usize, usize)> =
-        suspects.into_iter().filter(|&(start, _, allocation)| !still_committed(start, allocation)).map(|(start, len, _)| (start, len)).collect();
+    let gone: Vec<_> = suspects.into_iter()
+        .filter_map(|(start, allocation, wrap_id)| (!still_committed(start, allocation)).then_some((start, wrap_id)))
+        .collect();
     if gone.is_empty() {
         return;
     }
     let removed = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        let mut all = Removed::default();
-        for (start, len) in gone {
-            all.absorb(remove_in(&mut map, start, len));
-        }
-        all
+        remove_confirmed_wraps(&mut map, gone)
     };
     let count = removed.wraps.len() as u64;
     if removed.is_empty() {
@@ -3397,6 +3394,20 @@ fn release_uncommitted(frame: u64, candidates: &[super::budget::Candidate]) {
         let (bytes, ..) = counts();
         tracing::debug!(count, wrapped_mib = bytes >> 20, "metal residency: wraps over memory the title freed or committed again released");
     }
+}
+
+fn remove_confirmed_wraps(map: &mut BTreeMap<usize, Wrap>, gone: Vec<(usize, u64)>) -> Removed {
+    let mut removed = Removed::default();
+    for (start, wrap_id) in gone {
+        // The title can replace a wrap while the sweep queries the mapping.
+        // Only the exact instance checked by that query can be retired.
+        if let Some(wrap) = map.get(&start)
+            && wrap.wrap_id == wrap_id
+        {
+            removed.absorb(remove_in(map, start, wrap.len));
+        }
+    }
+    removed
 }
 
 /// Waits for the GPU to finish the work submitted so far, however long it
@@ -3906,6 +3917,21 @@ mod tests {
         combined.absorb(Removed { wrap_ids: vec![4], ..Removed::default() });
         combined.absorb(Removed { wrap_ids: vec![8, 9], ..Removed::default() });
         assert_eq!(combined.wrap_ids, [4, 8, 9]);
+    }
+
+    #[test]
+    fn freed_wrap_sweep_preserves_replacement_at_the_same_address() {
+        const PAGE: usize = 64 << 10;
+        let mut wraps = map(&[(PAGE, PAGE, 0x1000_0000)]);
+        let old_id = wraps[&PAGE].wrap_id;
+        let replacement_id = old_id + 1;
+        wraps.get_mut(&PAGE).unwrap().wrap_id = replacement_id;
+
+        let removed = remove_confirmed_wraps(&mut wraps, vec![(PAGE, old_id)]);
+
+        assert!(removed.is_empty());
+        assert_eq!(wraps[&PAGE].wrap_id, replacement_id);
+        assert_eq!(wraps[&PAGE].gpu, 0x1000_0000);
     }
 
     #[test]

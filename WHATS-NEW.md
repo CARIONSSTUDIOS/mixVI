@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Metal descriptor rebinding (11 December 2026)
+
+Descriptor slots queued by a late Metal release now retry on the next heap sync, even if the replacement backing arrived earlier. The native Metal regression covers that order of events. The missing opening faces still need a visible replay. [Opening comparison](docs/reproduce-mixvi.md#opening-character-pipeline-readiness)
+
 ## Ray-tracing page boundaries (11 December 2026)
 
 An opt-in shader change selects the correct page before reading the end of a box32 node. Native Metal readback matched the CPU reference for both pointer widths, and GPU dispatch times stayed within the fixture's spread. The rebuilt shader cache passed strict pipeline preparation with the Metal 4 mesh archive option enabled. [Boundary test and preparation](docs/reproduce-mixvi.md#ray-intersection-branches-on-native-metal)

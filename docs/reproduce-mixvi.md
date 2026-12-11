@@ -182,6 +182,8 @@ For a separate texture comparison, keep the same learned pipeline priorities in 
 
 On the base M4 under Wine and Rosetta 2, the native fixture reproduced the cooldown after a busy upload with the switch off. Enabling the switch queued the refresh on the next draw in the same frame, and Metal read back the updated BC texture bytes. The normal preparation pass resolved 28,161 of 28,164 pipeline records with the rebuilt runtime.
 
+To check descriptor rebinding after a late Metal release, run `tools/macos/test-wine.sh --release -p mix_gpu --lib late_wrap_cleanup_rebinds_without_another_wrap_arrival -- --nocapture --test-threads=1` with `MIX_GPU=metal` and the bridge configured. The fixture queues a slot after the replacement backing is already live and checks that the next heap sync binds it. Before the fix, the slot stayed on the placeholder until another wrap arrived. Use a visible replay of the same opening close-ups to check whether this also resolves the missing faces in gameplay.
+
 ### Match prepared pipelines to title shader hashes
 
 Set `MIX_PREBUILD_PREFER_ENGINE_SHADER=1` during preparation and launch to prefer the shader database record that matches both the native program and the title's shader hash. The option uses the title hash on the first graphics stage and on compute records. For pixel stages and records without an exact hash match, it takes the first stage-compatible container in source order.

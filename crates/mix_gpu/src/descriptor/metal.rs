@@ -786,8 +786,7 @@ impl MetalHeap {
         }
     }
 
-    /// Re-mirrors any slots forgotten by [`forget_uses`] once new wraps have
-    /// arrived since the last check.
+    /// Re-mirrors slots queued since the last check or after new wraps arrive.
     pub(crate) fn sync_forgotten(&self, start: u64, step: u64) {
         let epoch = crate::metal::memory::wrap_epoch();
         if self.forgotten_epoch.load(Ordering::Acquire) == epoch {
@@ -3126,7 +3125,10 @@ fn forget_chunks(chunks: impl IntoIterator<Item = (usize, u32)>, retired: impl F
         }
         if !added.is_empty() {
             FORGOTTEN.fetch_add(added.len() as u64, Ordering::Relaxed);
-            h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&added);
+            let mut forgotten = h.forgotten.lock().unwrap_or_else(|e| e.into_inner());
+            forgotten.extend_from_slice(&added);
+            // A replacement may have arrived before we cleared the old entry.
+            h.forgotten_epoch.store(u64::MAX, Ordering::Release);
         }
     }
 }
@@ -5714,6 +5716,61 @@ mod tests {
         assert!(forgotten() > before);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn late_wrap_cleanup_rebinds_without_another_wrap_arrival() {
+        let Some(heap) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED late_wrap_cleanup_rebinds_without_another_wrap_arrival: no Metal bridge");
+            return;
+        };
+        const PAGE: usize = 1 << 16;
+        const SLOT: usize = 3;
+        const STEP: u64 = 64;
+        // SAFETY: fresh pages for the descriptor record and its two backing buffers.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        let old = base + PAGE as u64;
+        let replacement = old + PAGE as u64;
+        crate::metal::memory::wrap(old as usize, PAGE);
+        crate::metal::memory::wrap(replacement as usize, PAGE);
+        let mut old_meta = SlotMeta::default();
+        let old_entry = buffer(old, 256, &mut old_meta);
+        let mut replacement_meta = SlotMeta::default();
+        let replacement_entry = buffer(replacement, 256, &mut replacement_meta);
+        assert_ne!(old_meta.wrap_id, 0);
+        assert_ne!(replacement_meta.wrap_id, 0);
+        assert_ne!(old_meta.wrap_id, replacement_meta.wrap_id);
+        assert_ne!(old_entry.gpu, replacement_entry.gpu);
+
+        let handle = base + SLOT as u64 * STEP;
+        let [word, generation] = super::super::inline::words(&View::Constant(replacement, 256), false).unwrap();
+        // SAFETY: both the source record and destination entry lie inside their allocations.
+        unsafe {
+            (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, word, generation]);
+            write_entry(heap.entries.add(SLOT), old_entry);
+        }
+        heap.keys[SLOT].store(77, Ordering::Release);
+        heap.slot_wraps[SLOT].store(old_meta.wrap_id, Ordering::Relaxed);
+        heap.note_use_chunk(old_meta.wrap_id, (SLOT >> WRAP_CHUNK_SHIFT) as u32);
+
+        heap.sync_forgotten(base, STEP);
+        let epoch = crate::metal::memory::wrap_epoch();
+        assert_eq!(heap.forgotten_epoch.load(Ordering::Acquire), epoch);
+        crate::metal::memory::unwrap(old as usize, 0);
+        assert!(heap.deferred_at(SLOT as u32));
+
+        heap.sync_forgotten(base, STEP);
+        assert_eq!(crate::metal::memory::wrap_epoch(), epoch, "no other wrap arrived");
+        assert_eq!(heap.slot_wraps[SLOT].load(Ordering::Relaxed), replacement_meta.wrap_id);
+        assert!(!heap.deferred_at(SLOT as u32));
+        // SAFETY: the descriptor slot is inside the Metal heap.
+        assert_eq!(unsafe { heap.entries.add(SLOT).read() }.gpu, replacement_entry.gpu);
+
+        drop(heap);
+        crate::metal::memory::unwrap(replacement as usize, 0);
+        // SAFETY: the descriptor heap has gone and neither buffer is wrapped.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

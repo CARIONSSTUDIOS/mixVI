@@ -32,9 +32,15 @@ if [ -n "${FIXTURE_PREPARED_CACHE:-}" ]; then
     [ "$MIX_METAL_CACHE" = "$FIXTURE_PREPARED_CACHE" ] &&
         [ "$MIX_SHADER_CACHE_DIR" = "Z:$FIXTURE_PREPARED_CACHE/shaders" ] || exit 1
 fi
+if [ -n "${FIXTURE_RUNTIME_EXE:-}" ]; then
+    [ "$1" = "$FIXTURE_RUNTIME_EXE" ] && [ -s "$1" ] || exit 1
+fi
 EOF
 cat > "$fixture/tools/macos/prewarm-metal.sh" <<'EOF'
 [ "${FIXTURE_PREPARE_FAIL:-0}" != 1 ] || exit 3
+if [ -n "${FIXTURE_RUNTIME_EXE:-}" ]; then
+    [ "$2" = "$FIXTURE_RUNTIME_EXE" ] && [ -s "$2" ] || exit 1
+fi
 if [ "${FIXTURE_CHECK_PREWARM_PROFILE:-0}" = 1 ]; then
     printf 'early seed %s\npack compute %s\n' "${MIX_PREWARM_SEED_EARLY-unset}" "${MIX_PREBUILD_PACK_COMPUTE-unset}"
     exit 0
@@ -72,6 +78,7 @@ unset MTL_HUD_ENABLED MIX_METAL_HUD MIX_METAL_FPS_OVERLAY MIX_ALPHA_LIGHT MIX_GA
 unset MIX_PREWARM_REBUILD MIX_BVH_BUILDER
 unset MIX_PREWARM_SEED_EARLY MIX_PREBUILD_PACK_COMPUTE
 unset MIX_PREWARM_IN_APP MIX_METAL_SPARSE_SLOT_LOOKUPS
+unset MIX_WINDOWS_RUNTIME_DIR
 unset MIX_METAL_EXTEND_ARCHIVE MIX_METAL_PREBUILD_ARCHIVE
 unset MIX_METAL4_PREBUILD_ARCHIVE MIX_METAL_STRICT_ARCHIVE_WRITES
 export PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -150,6 +157,29 @@ FIXTURE_PREPARATION=outside FIXTURE_PREPARED_CACHE="$fixture/ready build" MIX_PR
 run unset 1 1' fixture.exe
 unset FIXTURE_PREPARATION FIXTURE_PREPARED_CACHE MIX_PREWARM_IN_APP MIXVI_PREWARM_ACTIVE
 unset MIX_PREWARM_REBUILD MIX_METAL_HUD
+runtime_dir="$fixture/Windows runtime"
+fixture_exe="$fixture/target/x86_64-pc-windows-gnullvm/release/mix.exe"
+mkdir -p "$(dirname "$fixture_exe")"
+printf 'fixture runtime\n' > "$fixture_exe"
+build_id=$(shasum -a 256 "$fixture_exe" | cut -d ' ' -f 1)
+installed_exe="$runtime_dir/$build_id/mix.exe"
+FIXTURE_RUNTIME_EXE="$installed_exe" MIX_WINDOWS_RUNTIME_DIR="$runtime_dir" MIX_PREWARM_IN_APP=0 \
+    check 'prewarm unset 1
+fullscreen launch
+run unset 1 1' fixture.exe
+cmp "$fixture_exe" "$installed_exe"
+installed_inode=$(stat -f %i "$installed_exe")
+FIXTURE_RUNTIME_EXE="$installed_exe" MIX_WINDOWS_RUNTIME_DIR="$runtime_dir" \
+    check 'prewarm unset 1' --prepare fixture.exe
+[ "$(stat -f %i "$installed_exe")" = "$installed_inode" ]
+printf 'updated fixture runtime\n' > "$fixture_exe"
+updated_id=$(shasum -a 256 "$fixture_exe" | cut -d ' ' -f 1)
+updated_exe="$runtime_dir/$updated_id/mix.exe"
+FIXTURE_RUNTIME_EXE="$updated_exe" MIX_WINDOWS_RUNTIME_DIR="$runtime_dir" \
+    check 'prewarm unset 1' --prepare fixture.exe
+cmp "$fixture_exe" "$updated_exe"
+grep -qx 'fixture runtime' "$installed_exe"
+unset FIXTURE_RUNTIME_EXE MIX_WINDOWS_RUNTIME_DIR MIX_PREWARM_IN_APP
 MIX_GAME_MODE=1 check 'translate unset 1 1' --prebuild "$fixture/shader-pack"
 default_lds=$(FIXTURE_LIGHTING_LDS=1 sh "$fixture/tools/macos/play-main-mac.sh" --prebuild "$fixture/shader-pack" | tail -1)
 exact_lds=$(FIXTURE_LIGHTING_LDS=1 MIX_HALVES_SHADER_BIN_LDS=1 sh "$fixture/tools/macos/play-main-mac.sh" --prebuild "$fixture/shader-pack" | tail -1)

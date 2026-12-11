@@ -340,6 +340,30 @@ A visible opening replay on the base M4 resolved 28,161 of 28,164 records in the
 
 A no-title test reproduced that wait with a synthetic script inside a checkout in Documents. The same signed app ran the same script from a temporary directory in 0.8 seconds. The app now checks the preparation script from the foreground app before starting the shell. On this Mac the direct file open still waited through the 55-second fixture bound, even though Files & Folders showed Documents and Removable Volumes access enabled. The wrapper now reuses the signed app if only the command’s relative or absolute path changed. If needed, reset only mixVI’s Documents grant and use the macOS prompt to approve access for the rebuilt app. [Apple’s Documents folder access documentation](https://developer.apple.com/documentation/bundleresources/information-property-list/nsdocumentsfolderusagedescription)
 
+### Install the generated runtime for a Game Mode replay
+
+After `./setup.sh`, put the built Wine and Metal bridge in a fresh per-user cache directory. Only build products move through these commands. Keep the title, local saves and shader caches in their normal locations. Take the Wine and bridge binaries from the same setup build.
+
+```sh
+mkdir -p "$HOME/Library/Caches/mixVI"
+runtime=$(mktemp -d "$HOME/Library/Caches/mixVI/runtime.XXXXXXXX")
+cp -cRp target/wine-cx "$runtime/wine-cx"
+cp -cRp target/metal "$runtime/metal"
+tools/macos/build-crossover-wine.sh --relink-runtime "$runtime/wine-cx"
+export WINE="$runtime/wine-cx/bin/wine"
+export WINEPREFIX="$runtime/wineprefix"
+export MIX_WINDOWS_RUNTIME_DIR="$runtime/windows"
+export MIX_METAL_BRIDGE_DIR="$runtime/metal"
+export MIX_MSC_LIB="$runtime/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
+export MIX_PREWARM_IN_APP=0
+WINEDLLOVERRIDES='mscoree,mshtml=;winedbg.exe=d' "$WINE" wineboot --init
+"$WINE" cmd /c ver
+```
+
+Run the visible launcher from the checkout with those exports. Use the same runtime directory for a benchmark repeat. `MIX_WINDOWS_RUNTIME_DIR` installs `mix.exe` under its SHA-256 and uses the same validated file for preparation and play. `--relink-runtime` makes bundled dependencies resolve from the installed library directory. An already prepared cache is still checked for the installed build and launch profile.
+
+On the base M4, the 245-second run validated 28,163 of 28,164 pipeline records with zero archive write failures. It restored 3,698 opening priorities and presented through native MetalFX at 1920×1080. Both faces were visible in an arrest close-up at +112 game seconds. The HUD showed 9.0 rendered FPS and 111.7 ms at that capture, and sampled system swap peaked at 7,059 MiB. Loading and title-card frame rates are excluded from the gameplay result.
+
 For an automatic menu entry, launch with `MIX_KEYS=menu:Enter:4`, `MIX_HOST_PADS=0` and `MIX_PAD_REARM=0`. Apply these settings before the first warm launch and keep them for the measured repeat. Begin the timer at `gameinput: GameInputCreate` in the runtime log. Compare +70–103 s in the diner and +125–155 s around the prison cut, and close the test at +165 s. Record the scenes actually reached. End the run at the first Metal out-of-memory error.
 
 The local storage and memory comparisons optionally use these same overrides for both runs of a pair:

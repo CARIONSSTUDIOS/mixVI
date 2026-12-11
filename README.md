@@ -142,7 +142,7 @@ To rebuild every shader and pipeline from scratch, set `MIX_PREWARM_REBUILD=1`. 
 
 If the frame rate drops when the game window is hidden or covered, check that the log shows `App Nap held off (on)`: the mixVI profile sets `MIX_METAL_NO_APP_NAP=1`, which applies only to the game process. [App Nap setup and measurements](docs/macos.md#app-nap).
 
-The benchmark reports separate timeouts for shader preparation and Wine startup. An alternate launch order validates the prepared cache before Game Mode starts. The M4 Documents checkout still needs a visible replay after the macOS loader stalled opening Wine. [Opening test and startup logs](docs/reproduce-mixvi.md#repeat-a-bounded-opening-test)
+The benchmark reports separate timeouts for shader preparation and Wine startup. A runtime installed in the per-user cache reached the opening close-ups on the base M4 after the macOS loader stalled when opening Wine in a Documents checkout. [Opening test and startup logs](docs/reproduce-mixvi.md#repeat-a-bounded-opening-test)
 
 ## Documentation
 

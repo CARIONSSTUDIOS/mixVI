@@ -10,7 +10,7 @@ The opt-in descriptor lookup avoids walking an entire historical index for a sma
 
 ## Game Mode startup measurements (11 December 2026)
 
-The launcher can opt in to validating shaders and pipelines before opening the Game Mode app. The benchmark distinguishes a preparation timeout from a Wine startup timeout. In the M4 trial, Game Mode spawned Wine after reusing the prepared cache, and the macOS loader stalled opening the Wine executable in Documents. [Bounded opening test](docs/reproduce-mixvi.md#repeat-a-bounded-opening-test)
+The launcher can validate shaders and pipelines before opening the Game Mode app and install the built Windows runtime outside the checkout. A visible M4 run reached the opening close-ups with Wine and MIXVI’s compiled runtime installed in the per-user cache. [Bounded opening test](docs/reproduce-mixvi.md#repeat-a-bounded-opening-test)
 
 ## DirectStorage file lifetime (11 December 2026)
 

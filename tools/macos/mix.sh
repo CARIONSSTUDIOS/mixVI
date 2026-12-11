@@ -12,6 +12,7 @@
 # black-frame reports, frame capture and the other debugging switches).
 # MIX_METAL_HUD=1 shows Apple's Metal Performance HUD during play.
 # MIX_PREWARM_IN_APP=0 prepares from this launcher before opening Game Mode.
+# MIX_WINDOWS_RUNTIME_DIR installs the built mix.exe into a separate runtime directory.
 set -e
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
@@ -73,6 +74,31 @@ fi
 # Rosetta tells the game about AVX and AVX2, which it may check for.
 export ROSETTA_ADVERTISE_AVX=1
 exe="$target_dir/$TARGET/release/mix.exe"
+if [ -n "${MIX_WINDOWS_RUNTIME_DIR:-}" ]; then
+    case "$MIX_WINDOWS_RUNTIME_DIR" in
+        /*) ;;
+        *) echo 'MIX_WINDOWS_RUNTIME_DIR needs an absolute path' >&2; exit 2 ;;
+    esac
+    build_id=$(shasum -a 256 "$exe" | cut -d ' ' -f 1)
+    [ "${#build_id}" -eq 64 ] || exit 1
+    installed_dir="$MIX_WINDOWS_RUNTIME_DIR/$build_id"
+    mkdir -p "$installed_dir"
+    installed_dir=$(cd "$installed_dir" && pwd -P)
+    installed="$installed_dir/mix.exe"
+    if [ ! -f "$installed" ] || [ "$(shasum -a 256 "$installed" | cut -d ' ' -f 1)" != "$build_id" ]; then
+        stage=$(mktemp -d "$installed_dir/.install.XXXXXXXX")
+        if ! cp -cp "$exe" "$stage/mix.exe" ||
+            [ "$(shasum -a 256 "$stage/mix.exe" | cut -d ' ' -f 1)" != "$build_id" ] ||
+            ! mv -f "$stage/mix.exe" "$installed"; then
+            [ ! -f "$stage/mix.exe" ] || unlink "$stage/mix.exe"
+            rmdir "$stage"
+            echo 'Could not install the Windows runtime' >&2
+            exit 1
+        fi
+        rmdir "$stage"
+    fi
+    exe="$installed"
+fi
 if [ "${1:-}" = prepare-metal ]; then
     if [ "${MIX_GPU:-}" != metal ] || [ "${2:-}" != --execute ] || [ -z "${3:-}" ]; then
         echo 'prepare-metal needs the native Metal profile and --execute <game executable>' >&2

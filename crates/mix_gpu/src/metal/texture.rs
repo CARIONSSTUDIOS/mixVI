@@ -1517,8 +1517,13 @@ pub(crate) fn note_sampled(t: &MetalTexture) {
     note_used(t);
 }
 
-static MATERIAL_POLLS: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
+static MATERIAL_POLLS: Mutex<Vec<(Arc<MetalTexture>, u64)>> = Mutex::new(Vec::new());
 static HAS_MATERIAL_POLLS: AtomicBool = AtomicBool::new(false);
+
+fn retry_busy_material_poll() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MIX_METAL_RETRY_BUSY_MATERIAL_POLL"))
+}
 
 /// Queue a refresh before submission for an actively sampled material texture.
 pub(crate) fn poll_material(t: &Arc<MetalTexture>) {
@@ -1529,7 +1534,7 @@ pub(crate) fn poll_material(t: &Arc<MetalTexture>) {
     if t.material_polled.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |last| {
         (last == u64::MAX || frame.saturating_sub(last) >= 6).then_some(frame)
     }).is_ok() {
-        MATERIAL_POLLS.lock().unwrap_or_else(|err| err.into_inner()).push(t.clone());
+        MATERIAL_POLLS.lock().unwrap_or_else(|err| err.into_inner()).push((t.clone(), frame));
         HAS_MATERIAL_POLLS.store(true, Ordering::Release);
     }
 }
@@ -1548,8 +1553,18 @@ pub(crate) fn refresh_materials(stream: &mut Stream) -> Option<Staging> {
     };
     let mut commands = Vec::new();
     let mut batch = StagingBatch::default();
-    for texture in queued {
-        if texture.gpu_written.load(Ordering::Acquire) || texture.uploading.swap(true, Ordering::AcqRel) {
+    for (texture, requested_frame) in queued {
+        if texture.gpu_written.load(Ordering::Acquire) {
+            continue;
+        }
+        if texture.uploading.swap(true, Ordering::AcqRel) {
+            // This request never checked the texture bytes. Let the next draw
+            // request it again without clearing a newer request's timestamp.
+            if retry_busy_material_poll() {
+                let _ = texture.material_polled.compare_exchange(
+                    requested_frame, u64::MAX, Ordering::AcqRel, Ordering::Relaxed,
+                );
+            }
             continue;
         }
         let before = commands.len();
@@ -6861,6 +6876,22 @@ mod tests {
         // SAFETY: the initial upload has finished and the reservation is still writable.
         unsafe { address.cast::<u8>().write_bytes(0x56, layout.size as usize) };
         poll_material(&texture);
+        assert!(has_material_polls());
+        // A concurrent upload can still hold this copy. A material refresh
+        // that did not read any bytes must leave it eligible for another draw.
+        texture.uploading.store(true, Ordering::Release);
+        let mut busy = Stream::default();
+        assert!(refresh_materials(&mut busy).is_none());
+        assert!(busy.is_empty());
+        assert!(!has_material_polls());
+        texture.uploading.store(false, Ordering::Release);
+        poll_material(&texture);
+        if !retry_busy_material_poll() {
+            assert!(!has_material_polls(), "a busy copy still spends the cooldown with the switch off");
+            // Make the next refresh due for the readback in the control arm.
+            texture.material_polled.store(u64::MAX, Ordering::Release);
+            poll_material(&texture);
+        }
         assert!(has_material_polls());
         let mut stream = Stream::default();
         let staging = refresh_materials(&mut stream).expect("active material re-upload");

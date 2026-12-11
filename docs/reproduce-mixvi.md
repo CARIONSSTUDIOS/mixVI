@@ -581,6 +581,17 @@ Prepare the caches separately for each arm. For pass attribution, use `MIX_METAL
 
 Set `MIX_BVH_ORDER_BOX_SLABS=1` to choose each box plane's near and far distance before multiplication. The Metal fixture checks the returned words with both pointer widths and both branch settings. Leave the switch off for the regular profile until it has a matched visible replay.
 
+Run the same fixture with `MIX_BVH_FIXTURE_TIMING=1` to verify 65,536 synthetic rays per dispatch and time all four switch combinations. Set `MIX_BVH_FIXTURE_BOXES=1` as well to restrict the workload to both box node types. The fixture rotates the order of the variants and uses Metal command-buffer GPU timestamps from 16 batches of 16 dispatches per variant. Each batch orders repeated writes to the output buffer.
+
+| Synthetic M4 workload | Both off | Branches | Ordered slabs | Both on |
+| --- | ---: | ---: | ---: | ---: |
+| Mixed nodes, 32-bit pointers | 111.6 µs | 113.0 µs | 113.4 µs | 112.7 µs |
+| Mixed nodes, 64-bit pointers | 106.3 µs | 107.2 µs | 108.4 µs | 108.2 µs |
+| Box nodes, 32-bit pointers | 122.3 µs | 119.9 µs | 120.7 µs | 119.9 µs |
+| Box nodes, 64-bit pointers | 121.8 µs | 123.5 µs | 125.6 µs | 127.6 µs |
+
+Values are median GPU times per dispatch across three runs of the fixture. All variants matched the CPU reference. The small gain for 32-bit box nodes did not carry over to wider pointers or mixed nodes. Keep both switches opt-in. A visible comparison is still needed to measure their effect on the title's full reflection pass.
+
 ### Deferred compute barrier trial
 
 A bridge-only trial emitted each compute barrier just before the next dispatch in the same encoder. It dropped barriers that an encoder closed first, because the encoder's fence already orders the following work. The Metal and list fixtures had the same results with the trial on and off. Two 250-second opening replays used the raised GPU limit and per-pass timing, starting from a fresh save:

@@ -149,8 +149,12 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
 
     let Some(m) = bridge("bvh_node_type_branches_match_the_cpu_reference_on_metal") else { return };
     let _pages = pages::pages_held();
-    let input = Memory::new(1 << 16);
-    let output = Memory::new(1 << 16);
+    let timing = crate::switch::on("MIX_BVH_FIXTURE_TIMING");
+    let boxes_only = timing && crate::switch::on("MIX_BVH_FIXTURE_BOXES");
+    let groups = if timing { 256u32 } else { 1 };
+    let rays = groups as usize * LANES;
+    let input = Memory::new((rays * (16 + 32) * 4).next_multiple_of(1 << 16));
+    let output = Memory::new((rays * 16).next_multiple_of(1 << 16));
     for mem in [&input, &output] {
         pages::name_buffer(mem.at as u64, mem.len as u64);
         memory::wrap(mem.at as usize, mem.len);
@@ -163,16 +167,31 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
     let uav = (heap.pair_index(dst.id).unwrap() + 1) * 32;
     let base = input.at as u64;
     for (wide, memory_operand) in [(false, false), (true, true)] {
-        let native = native_program(wide, memory_operand);
+        let mut native = native_program(wide, memory_operand);
+        if timing {
+            let native::StageIo::Cs(io) = &mut native.io else { unreachable!() };
+            io.rsrc2 |= 1 << 7; // Group X follows the three user SGPRs, in s3.
+            let global_thread = [
+                0x7e30_0203u32, // v_mov_b32 v24, s3
+                0x3430_3088,    // v_lshlrev_b32 v24, 8, v24
+                0x4a00_0118,    // v_add_nc_u32 v0, v24, v0
+            ];
+            native.code.splice(..0, global_thread.into_iter().flat_map(u32::to_le_bytes));
+        }
         let program = mix_shader::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
         let structured = mix_shader::structure::structure(&program).unwrap();
         let resources = mix_shader::resource::track(&program, &native.layout, native.stage, Some(&structured)).unwrap();
         let io = mix_shader::io::raise(&program, &native).unwrap();
+        if timing {
+            assert!(io.inputs.iter().any(|(_, input)| matches!(input, mix_shader::io::Input::GroupId(0))));
+        }
         let mut rng = Rng(if wide { 77 } else { 7 });
-        let mut expected = Vec::with_capacity(LANES);
+        let mut expected = Vec::with_capacity(rays);
         let mut types = [false; 8];
-        for (lane, (node, ty, ray)) in (0..LANES).map(|_| case(&mut rng)).enumerate() {
-            let at = LANES * 16 + 32 * lane;
+        let cases = std::iter::repeat_with(|| case(&mut rng))
+            .filter(|(_, ty, _)| !boxes_only || matches!(ty, 4 | 5));
+        for (lane, (node, ty, ray)) in cases.take(rays).enumerate() {
+            let at = rays * 16 + 32 * lane;
             let data = input.words();
             let ray_words = &mut data[lane * 16..lane * 16 + 13];
             ray_words[0] = ((at * 4) as u32 >> 3) | ty;
@@ -185,8 +204,14 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
             expected.push(intersect(&node, ty, &ray));
             types[ty as usize] = true;
         }
-        assert!(types.into_iter().all(|seen| seen), "the dispatch covers every node type");
+        let expected_types = if boxes_only {
+            [false, false, false, false, true, true, false, false]
+        } else {
+            [true; 8]
+        };
+        assert_eq!(types, expected_types);
         let mut baseline_dxil = Vec::new();
+        let mut timed_pipelines = Vec::new();
         for (bvh_branch_types, bvh_order_box_slabs) in [(false, false), (true, false), (false, true), (true, true)] {
             let shader = emit::emit_with(
                 &Container { parts: Vec::new() }, &native, &program, &structured, &io, &resources,
@@ -238,23 +263,81 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
             let container = with_root_signature(&shader.dxil, &layout.root.serialize()).unwrap();
             let pipeline = m.compute_pipeline(&container).expect("convert BVH ray program");
             assert_eq!(pipeline.threads, [LANES as u64, 1, 1]);
-            let words = &mut output.words()[..4 * LANES];
+            let words = &mut output.words()[..4 * rays];
             words.fill(0xdeadbeef);
             let mut stream = Stream::default();
-            stream.dispatch(pipeline.handle, pipeline.threads, (heap.handle(), 0), &arguments, [1, 1, 1]);
+            stream.dispatch(pipeline.handle, pipeline.threads, (heap.handle(), 0), &arguments, [groups, 1, 1]);
             let serial = m.submit(&mut stream).expect("submit BVH ray program");
             assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
             assert_eq!(m.errors(), 0);
             for (lane, (got, want)) in words.chunks_exact(4).zip(&expected).enumerate() {
                 assert_eq!(got, want, "wide={wide} branches={bvh_branch_types} ordered_slabs={bvh_order_box_slabs} lane={lane}");
             }
-            m.release(pipeline.handle);
+            if timing {
+                wait_for_bvh_timing(m, serial);
+                timed_pipelines.push((bvh_branch_types, bvh_order_box_slabs, pipeline, arguments));
+            } else {
+                m.release(pipeline.handle);
+            }
+        }
+        if timing {
+            println!("BVH timing workload: wide={wide} boxes_only={boxes_only} rays={rays}");
+            time_bvh_dispatches(m, heap.handle(), groups, timed_pipelines);
         }
     }
     drop(heap);
     for mem in [&input, &output] {
         memory::unwrap(mem.at as usize, 0);
         pages::buffer_released(mem.at as u64, mem.len as u64);
+    }
+}
+
+/// Timing mode runs each verified shader in every position of the sampling
+/// order. The completion callback records GPU time before publishing its serial.
+fn time_bvh_dispatches(
+    m: &Metal,
+    heap: Handle,
+    groups: u32,
+    pipelines: Vec<(bool, bool, ComputePipeline, Vec<u8>)>,
+) {
+    const ROUNDS: usize = 16;
+    const DISPATCHES: u64 = 16;
+    let mut samples = vec![Vec::with_capacity(ROUNDS); pipelines.len()];
+    let errors = m.errors();
+    for round in 0..ROUNDS {
+        for offset in 0..pipelines.len() {
+            let i = (round + offset) % pipelines.len();
+            let (_, _, pipeline, arguments) = &pipelines[i];
+            let mut stream = Stream::default();
+            for dispatch in 0..DISPATCHES {
+                if dispatch != 0 {
+                    stream.barrier(); // These dispatches write the same UAV range.
+                }
+                stream.dispatch(pipeline.handle, pipeline.threads, (heap, 0), arguments, [groups, 1, 1]);
+            }
+            let initial = GPU_NS.load(Ordering::Relaxed);
+            let serial = m.submit(&mut stream).expect("submit BVH timing dispatch");
+            assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+            wait_for_bvh_timing(m, serial);
+            let elapsed = GPU_NS.load(Ordering::Relaxed) - initial;
+            assert_ne!(elapsed, 0, "expected a GPU timestamp for the dispatch");
+            samples[i].push(elapsed / DISPATCHES);
+        }
+    }
+    assert_eq!(m.errors(), errors);
+    for ((branches, slabs, pipeline, _), mut values) in pipelines.into_iter().zip(samples) {
+        values.sort_unstable();
+        let median = (values[ROUNDS / 2 - 1] + values[ROUNDS / 2]) / 2;
+        println!("BVH timing result: branches={branches} ordered_slabs={slabs} dispatches_per_batch={DISPATCHES} median_ns={median} samples={values:?}");
+        m.release(pipeline.handle);
+    }
+}
+
+fn wait_for_bvh_timing(m: &Metal, serial: u64) {
+    let started = Instant::now();
+    while m.completed() < serial {
+        assert!(started.elapsed() < Duration::from_secs(5), "GPU timing callback did not complete");
+        std::thread::yield_now();
     }
 }
 

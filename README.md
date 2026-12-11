@@ -22,6 +22,8 @@ Opening newer archive shards first shortened a mixed-cache prebuild from 148 to 
 
 The launcher restores learned pipeline priorities when preparing a new cache for the same title and console profile. In the opening replay, this eliminated eight missed draw deadlines for head, skin, and eye pipelines. Both characters' faces were visible in the arrest close-up. [Opening character replay](docs/reproduce-mixvi.md#opening-character-pipeline-readiness)
 
+An opt-in preparation change uses the title's shader hashes to match 63 more of the saved opening pipeline keys. Strict Metal preparation passed with zero archive write failures. Its effect on frame pacing and faces still needs a visible replay. [Preparation comparison](docs/reproduce-mixvi.md#match-prepared-pipelines-to-title-shader-hashes)
+
 The recorded bank replay reached the teller and returned to the prison office with zero Metal command errors. A matched follow-up at the teller ran at 10.4 median FPS with severe overexposure. The residency trial recorded fewer evictions and longer stalls, so it remains opt-in. [Bank residency comparison](docs/reproduce-mixvi.md#live-view-heap-residency-comparison)
 
 In one paired M4 bank replay, batching idle-wrap descriptor checks shortened the longest eviction from 312 to 68 ms. Median rendered FPS rose from 5.72 to 12.05, and the teller highlights still clipped. The switch remains opt-in while the comparison is repeated. [Residency comparison](docs/reproduce-mixvi.md#batched-idle-wrap-descriptor-checks)

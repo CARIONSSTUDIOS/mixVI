@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Title shader hashes in preparation (11 December 2026)
+
+The opt-in Metal preparation matched 63 more saved opening pipeline keys, including 21 that had missed a draw deadline. Both key-only trials selected the same containers. Strict preparation resolved 28,161 of 28,164 records with zero archive write failures. [Preparation comparison](docs/reproduce-mixvi.md#match-prepared-pipelines-to-title-shader-hashes)
+
 ## Game Mode startup diagnostics (11 December 2026)
 
 The wrapper returns the preparation or Wine exit status and retains startup messages in the run’s local log directory. The Game Mode app checks that it can open the preparation script and reports when it is waiting for file access. The desktop smoke test covers normal exit, unreadable scripts, preparation failure and signal termination. [Opening test](docs/reproduce-mixvi.md#repeat-a-bounded-opening-test)

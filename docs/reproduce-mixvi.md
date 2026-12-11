@@ -182,6 +182,21 @@ For a separate texture comparison, keep the same learned pipeline priorities in 
 
 On the base M4 under Wine and Rosetta 2, the native fixture reproduced the cooldown after a busy upload with the switch off. Enabling the switch queued the refresh on the next draw in the same frame, and Metal read back the updated BC texture bytes. The normal preparation pass resolved 28,161 of 28,164 pipeline records with the rebuilt runtime.
 
+### Match prepared pipelines to title shader hashes
+
+Set `MIX_PREBUILD_PREFER_ENGINE_SHADER=1` during preparation and launch to prefer the shader database record that matches both the native program and the title's shader hash. The option uses the title hash on the first graphics stage and on compute records. For pixel stages and records without an exact hash match, it takes the first stage-compatible container in source order.
+
+An audit of the shader archive and executable found more than one possible container for 1,492 pack records. Compare two key-only passes per setting with `MIX_PREBUILD_KEYS` pointed at a distinct local file for each pass. Use the same shader archive, executable, Series S profile and input file order. Compare the resulting keys by pack record, then intersect them with a saved `early-pipelines.txt` from the opening or keys logged as unavailable during that route. Keep the key lists outside Git.
+
+| Opening key comparison on base M4 | Standard | Prefer title shader hash |
+| --- | ---: | ---: |
+| Pack records with a different key between two passes | 2 | 0 |
+| Matches among 3,698 saved opening pipeline priorities | 2,650 | 2,713 |
+| Matches among 1,495 keys logged as unavailable in an earlier opening | 1,335 | 1,356 |
+| Unresolved pack records | 3 | 3 |
+
+The trial kept all opening keys that matched in the standard passes. With the opt-in Metal 4 archive writer enabled, strict preparation resolved all 28,161 queued records in 46.0 seconds with zero failed archive writes, queue skips or rescue drops. The next preparation reused the receipt. A visible replay remains necessary to measure draw-time readiness, frame pacing and face rendering. Keep the option opt-in until that comparison.
+
 ### Pipeline archive order after a rebuild
 
 On a base M4 with 16 GB, two visible 160-second replays started from separate copies of one local cache containing 32 legacy and 68 recent archive shards. Both used the same copy of the opening save, the same input recording, 1080p spatial MetalFX, and one archive shard open at launch. Both prepared and reused receipts for 28,161 of 28,164 records. The comparison used a bridge from MIXVI PR #152 with subsecond modification times preserved, on runtime commit `f9a136e3`. To repeat it, set `MIX_METAL_ARCHIVE_NEWEST_FIRST=0` for the control and `1` for the trial.
@@ -904,6 +919,8 @@ A follow-up confirmed that the remaining compute program requests an active wave
 The preparation log identifies the graphics records as `Graphics(25457)` and `Graphics(25459)` and the halted compute record as `Compute(2646)`. The launcher verified the same 28,161 resolved records and reused the preparation receipt on the next check.
 
 A body comparison in the shader archive and 17 executable modules scanned 2,238 vertex and 12,114 pixel programs. It found no equal instruction body for either graphics stage, even after allowing different or absent build markers. The compute record's reachable instructions include `s_sethalt 1` at offset `0x60`. All three records stay unresolved on this build.
+
+The two graphics records are the only pack records with those exact stage bodies. Both vertex programs call the separate fetch helper, which returns to the vertex program after loading position and color. Reconstructing those records would require handling the call and recovering the compact stage metadata for resource bindings and interpolation. The compute record reaches its halt without a conditional branch. Replacing it with an ordinary dispatch would change its behavior.
 
 The validated launch rendered the opening arrest scene with faces, hair, clothes, street lighting and subtitles visible in a local capture. Ten five-second windows from +65 to +115 seconds after input initialization ran at 13.5 median FPS (10.3–22.3 FPS), with a median 0.25 ms of pipeline waits per window and 6,786 MiB peak Metal allocation. The logs reported 42 distinct unavailable keys after that sample. The runs reached the opening at different wall times.
 

@@ -572,7 +572,32 @@ A 550-second visible replay on the 16 GB M4 used Wine 11 under Rosetta 2, 720p i
 
 Nineteen five-second reports recorded a staging peak of at least 10 ms. Seventeen of those peaks acquired exactly one fresh Metal buffer and no pooled or wrapped chunks. The highest spent 26.53 ms in the acquisition. The separately measured texture detiling phase reached at least 30.24 ms in the opening. The largest texture-ready waits in the two later windows were 40 and 35 rendered frames.
 
-To test reuse of those shared staging buffers, set `MIX_METAL_STAGING_POOL_IDLE=1` with `MIX_LARP_UPLOAD_TIMING=1`. On the 16 GB M4 this lets the existing four 4 MiB free chunks survive a sweep for up to one second after the latest standard-sized request. The ordinary sweep can then trim back to one chunk. Upload bytes and texture settings stay the same. Compare the count and duration of fresh allocations, present intervals, Metal allocation and system swap with the switch off and on. The prelaunch receipt is reusable when changing only this switch. All 34 tests in the native Metal texture suite passed under Wine and Rosetta 2 in both modes. Visible gameplay measurements are pending.
+To test reuse of those shared staging buffers, set `MIX_METAL_STAGING_POOL_IDLE=1` with `MIX_LARP_UPLOAD_TIMING=1`. On the 16 GB M4 this lets the existing four 4 MiB free chunks survive a sweep for up to one second after the latest standard-sized request. The ordinary sweep can then trim back to one chunk. Upload bytes and texture settings stay the same. The prelaunch receipt is reusable when changing only this switch. All 34 tests in the native Metal texture suite passed under Wine and Rosetta 2 in both modes.
+
+Two 535-second visible replays used the same runtime code, input route, starting profile and read-only decoded SSD cache. They ran under Wine 11 and Rosetta 2 with frame generation and 1080p spatial MetalFX enabled. The control prepared 28,163 of 28,164 Metal pipeline records with zero failed archive writes. The trial reused that receipt. Both reached the prison cell and finished at the time bound. Each recorded one reported Metal stream decode failure and zero GPU command-buffer errors.
+
+| Whole-run sample | Standard trimming | Idle-aware trimming |
+| --- | ---: | ---: |
+| Five-second upload reports | 105 | 105 |
+| Reports with at least 10 ms in their slowest staging acquisition | 19 | 7 |
+| Longest staging acquisition | 44.98 ms | 31.74 ms |
+| Pooled chunks in the sampled peak drains | 10 | 23 |
+| Fresh chunks in the sampled peak drains | 109 | 95 |
+| Peak CPU texture staging | 2,812 MiB | 2,948 MiB |
+| Peak title Metal allocation | 8,522 MiB | 8,362 MiB |
+| Peak process RSS | 3,318 MiB | 4,097 MiB |
+| System swap, start to peak | 3,395 to 9,220 MiB | 4,142 to 9,101 MiB |
+
+These counts describe the peak staging drain in each five-second report. All slow acquisitions used fresh buffers within the standard chunk size. Keep logging `staging_oversized_chunks` for routes with larger uploads.
+
+| Game-clock window | Median rendered FPS | P95 present interval | P99 present interval | Longest gap |
+| --- | ---: | ---: | ---: | ---: |
+| Opening, +60–95 s | 14.17 → 16.22 | 145.7 → 102.6 ms | 229.6 → 156.5 ms | 380.8 → 253.1 ms |
+| Arrest, +105–165 s | 11.91 → 11.37 | 158.1 → 165.3 ms | 243.6 → 254.5 ms | 416.4 → 412.5 ms |
+| Prison transition, +355–370 s | 14.65 → 12.10 | 117.2 → 258.8 ms | 160.2 → 578.9 ms | 192.8 → 578.9 ms |
+| Prison cell, +440–475 s | 12.35 → 12.05 | 159.3 → 95.8 ms | 213.1 → 114.6 ms | 318.4 → 119.1 ms |
+
+Values show control → trial. At +60 s the control still displayed a title card and the trial showed the first in-engine scene. During the +440 s capture, the control was still fading into the cell and the trial showed the character at the window. The control also showed the character's hair, shoulders and the cell furniture in a later shot. The trial reproduced black skin in an earlier arrest capture with the compile HUD idle. The difference in scene timing limits the FPS and visual comparison. Keep this switch opt-in while collecting equivalent scenes and tracking stream decode failures.
 
 | Game-clock window | Median rendered FPS | P95 frame time | Longest gap |
 | --- | ---: | ---: | ---: |

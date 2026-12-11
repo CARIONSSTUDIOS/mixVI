@@ -24,6 +24,8 @@ Bounding each texture drain to 1,024 ready changes shortened the first prison tr
 
 Texture-streaming diagnostics traced 17 of 19 staging peaks of at least 10 ms to a single fresh Metal buffer. The worst acquisition took 26.53 ms in the opening-to-prison replay. The dirty-row fix is active, and late appearance and long frame gaps still occur. [Texture replay](docs/reproduce-mixvi.md#metal-staging-acquisitions-in-the-opening-and-prison)
 
+An opt-in trial kept free staging buffers available during uploads. Across two visible prison replays, slow acquisition reports fell from 19 to 7 and the longest acquisition fell from 44.98 to 31.74 ms. The trial reproduced black skin in the arrest and recorded a longer frame gap during the prison transition. [Staging reuse comparison](docs/reproduce-mixvi.md#metal-staging-acquisitions-in-the-opening-and-prison)
+
 An opt-in texture staging fix preserves coarser mip pixels when a finer read arrives during an unfinished upload. Native Metal readback verified all three levels. The visible trial used the fix on 13 reads, and black faces still appeared in the arrest. [Staging verification](docs/reproduce-mixvi.md#finer-reads-during-a-pending-upload)
 
 The macbox-gdk comparison added thread-safe Metal clock initialization and faster dirty-row bounds. A combined replay also exercised three opt-in changes for rectangle retries, idle DirectStorage scratch and periodic cleanup. The replay reached the teller, where lighting still clipped and the measured window ran at 9.86 median rendered FPS. [Upstream comparison and replay](docs/reproduce-mixvi.md#srt54558-macbox-gdk-combined-replay)

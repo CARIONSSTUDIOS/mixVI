@@ -47,6 +47,10 @@ pub struct Parts {
     /// The upload batch: every level of every texture of the drain detiled into
     /// staging and queued as a copy.
     pub upload: u64,
+    /// Planning upload pieces and acquiring their staging under diagnostics.
+    pub stage: u64,
+    /// Wall time waiting for the detilers to finish under diagnostics.
+    pub detile: u64,
     /// The GPU copies of the levels a remade texture keeps from the one shown.
     pub copy: u64,
 }
@@ -399,11 +403,11 @@ mod tests {
     #[test]
     fn the_window_keeps_the_longest_drains_time_and_its_own_split() {
         let mut w = Worst::default();
-        w.note(1_500_000, 3, 1024, Parts { take: 10, make: 200, upload: 900, copy: 0 });
-        w.note(76_970_000, 186, 58 << 20, Parts { take: 40, make: 31_000, upload: 40_000, copy: 100 });
+        w.note(1_500_000, 3, 1024, Parts { take: 10, make: 200, upload: 900, ..Parts::default() });
+        w.note(76_970_000, 186, 58 << 20, Parts { take: 40, make: 31_000, upload: 40_000, copy: 100, ..Parts::default() });
         // A short drain after it changes nothing: the split printed is the
         // longest drain's, and its own count is not mixed into it.
-        w.note(900_000, 1, 0, Parts { take: 1, make: 0, upload: 0, copy: 0 });
+        w.note(900_000, 1, 0, Parts { take: 1, ..Parts::default() });
         assert_eq!(w.drains, 3, "every drain is counted");
         assert_eq!(w.jobs, 186, "the longest drain's changes");
         assert_eq!(w.bytes, 58 << 20, "and its texels");

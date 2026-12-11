@@ -133,19 +133,20 @@ print(p["windows"], p["present_intervals"], p["gpu_ms_per_frame"], p["programs"]
 {
     cat "$log"
     cat <<'LOG'
-2026-12-05T12:00:08.000000Z INFO mix_gpu::metal::larp_textures: larp mips (5 s) waiting=1 drain_partial=0 staging_mib=999 staging_streamed_mib=999 whole_read_reused_mib=100 retained_staging_copy_mib=10
-2026-12-05T12:00:12.000000Z INFO mix_gpu::metal::larp_textures: larp mips (5 s) waiting=8 drain_partial=1 staging_mib=148 staging_streamed_mib=90 whole_read_reused_mib=80 retained_staging_copy_mib=5
-2026-12-05T12:00:17.000000Z INFO mix_gpu::metal::larp_textures: larp mips (5 s) waiting=0 drain_partial=0 staging_mib=62 staging_streamed_mib=2 whole_read_reused_mib=12 retained_staging_copy_mib=3
-2026-12-05T12:00:22.000000Z INFO mix_gpu::metal::larp_textures: larp mips (5 s) waiting=0 drain_partial=1 staging_mib=79 staging_streamed_mib=22 whole_read_reused_mib=24 retained_staging_copy_mib=5
+2026-12-05T12:00:08.000000Z INFO mix_gpu::metal::larp_textures: larp mips (5 s) waiting=1 drain_partial=0 staging_mib=999 staging_streamed_mib=999 whole_read_reused_mib=100 retained_staging_copy_mib=10 upload_stage_ms=99 upload_detile_ms=99
+2026-12-05T12:00:12.000000Z INFO mix_gpu::metal::larp_textures: larp mips (5 s) waiting=8 drain_partial=1 staging_mib=148 staging_streamed_mib=90 whole_read_reused_mib=80 retained_staging_copy_mib=5 upload_stage_ms=1.8 upload_detile_ms=5.5
+2026-12-05T12:00:17.000000Z INFO mix_gpu::metal::larp_textures: larp mips (5 s) waiting=0 drain_partial=0 staging_mib=62 staging_streamed_mib=2 whole_read_reused_mib=12 retained_staging_copy_mib=3 upload_stage_ms=0.1 upload_detile_ms=0.2
+2026-12-05T12:00:22.000000Z INFO mix_gpu::metal::larp_textures: larp mips (5 s) waiting=0 drain_partial=1 staging_mib=79 staging_streamed_mib=22 whole_read_reused_mib=24 retained_staging_copy_mib=5 upload_stage_ms=0.4 upload_detile_ms=9.9
 2026-12-05T12:00:27.000000Z INFO mix_gpu::metal::larp_textures: larp mips (5 s) waiting=0 drain_partial=0 staging_mib=911 staging_streamed_mib=911 whole_read_reused_mib=100 retained_staging_copy_mib=10
 LOG
 } > "$work/texture-staging.txt"
 staging=$(python3 "$bench/logparse.py" "$work/texture-staging.txt" --window 10:25 --json)
-expect texture_staging_window '3 1 2 148.0 2.0 36 8' "$(printf '%s\n' "$staging" | python3 -c '
+expect texture_staging_window '3 1 2 148.0 2.0 36 8 1.8 9.9' "$(printf '%s\n' "$staging" | python3 -c '
 import json, sys
 s = json.load(sys.stdin)["texture_staging"]
 print(*(s[k] for k in ("samples", "idle_samples", "complete_reports", "peak_staging_mib",
-                      "peak_idle_streamed_mib", "whole_read_reused_mib", "retained_staging_copy_mib")))')"
+                      "peak_idle_streamed_mib", "whole_read_reused_mib", "retained_staging_copy_mib",
+                      "peak_upload_stage_ms", "peak_upload_detile_ms")))')"
 
 # Diagnostic lines share the summary prefix. A stall can also delay the next sample.
 cat > "$work/stalled.txt" <<'LOG'

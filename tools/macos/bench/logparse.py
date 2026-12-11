@@ -143,7 +143,8 @@ def texture_staging_summary(reports, start, end):
     complete = [fields for (before, _), (at, fields) in zip(reports, reports[1:]) if start <= before < at <= end]
     idle = [fields for fields in samples if fields.get("waiting") == "0" and fields.get("drain_partial") == "0"]
     stats = {"samples": len(samples), "idle_samples": len(idle), "complete_reports": len(complete)}
-    for key in ("staging_mib", "staging_loaded_mib", "staging_streamed_mib", "waiting", "drain_max_ms", "ready_wait_max"):
+    for key in ("staging_mib", "staging_loaded_mib", "staging_streamed_mib", "waiting", "drain_max_ms", "ready_wait_max",
+                "upload_stage_ms", "upload_detile_ms"):
         values = [n for fields in samples if (n := number(fields.get(key))) is not None]
         if values:
             stats[f"peak_{key}"] = max(values)

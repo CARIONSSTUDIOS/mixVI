@@ -458,7 +458,7 @@ static WORST: Mutex<crate::larp_drain::Worst> = Mutex::new(crate::larp_drain::Wo
     ns: 0,
     jobs: 0,
     bytes: 0,
-    parts: crate::larp_drain::Parts { take: 0, make: 0, upload: 0, copy: 0 },
+    parts: crate::larp_drain::Parts { take: 0, make: 0, upload: 0, stage: 0, detile: 0, copy: 0 },
 });
 
 static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1094,7 +1094,7 @@ fn fill(
         items.push(ExternalUpload { texture, layout, tiled, slices: c.slices, levels: c.levels, at: c.at });
         item_of.push(index);
     }
-    let (st, progress, detiled) = upload_externals(&items, stream, room);
+    let (st, progress, detiled) = upload_externals(&items, stream, room, &mut made.parts);
     drop(items);
     // What went, and where each change stopped: one whose pieces are not all in
     // is not installed, and is the frames after's work.
@@ -1352,6 +1352,8 @@ fn emit_report(n: ReportSnapshot) {
         drain_max_ms = format_args!("{:.2}", worst.max_ms()),
         drain_max_mib = format_args!("{:.2}", worst.max_mib()),
         drain_parts_ms = worst.parts.ms(),
+        upload_stage_ms = format_args!("{:.2}", worst.parts.stage as f64 / 1e3),
+        upload_detile_ms = format_args!("{:.2}", worst.parts.detile as f64 / 1e3),
         drain_budget_ms = format_args!("{:.2}", drain_ms().as_secs_f64() * 1e3),
         drain_room_mib = format_args!("{:.2}", crate::larp_drain::room(drain_ms()) as f64 / 1048576.0),
         drain_partial = partial,

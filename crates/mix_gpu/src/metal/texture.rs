@@ -4373,7 +4373,11 @@ pub(crate) fn upload_externals(
     items: &[ExternalUpload<'_>],
     stream: &mut super::Stream,
     room: u64,
+    timing: &mut crate::larp_drain::Parts,
 ) -> (Option<Staging>, Vec<Progress>, u64) {
+    static UPLOAD_TIMING: OnceLock<bool> = OnceLock::new();
+    let enabled = *UPLOAD_TIMING.get_or_init(|| crate::switch::on("MIX_LARP_UPLOAD_TIMING"));
+    let staging_started = enabled.then(std::time::Instant::now);
     let mut batch = StagingBatch::default();
     let mut jobs: Vec<PieceJob> = Vec::with_capacity(items.len() * 2);
     let mut left = room;
@@ -4392,6 +4396,10 @@ pub(crate) fn upload_externals(
         staged.push(p);
     }
 
+    let detiling_started = enabled.then(std::time::Instant::now);
+    if let (Some(started), Some(detiling)) = (staging_started, detiling_started) {
+        timing.stage = (detiling - started).as_micros() as u64;
+    }
     let total_bytes: usize = jobs.iter().map(|job| job.band_bytes).sum();
     let detile = |job: &PieceJob| -> bool {
         let item = &items[job.change];
@@ -4439,6 +4447,9 @@ pub(crate) fn upload_externals(
         jobs.iter().map(detile).collect()
     };
 
+    if let Some(started) = detiling_started {
+        timing.detile = started.elapsed().as_micros() as u64;
+    }
     // Upload in piece order, one change at a time. A piece that did not detile
     // ends its change's walk at the piece before it, and the change is installed
     // with the levels that went.

@@ -1033,9 +1033,9 @@ impl Recording {
         let pppc_tiles = stage == "sun-cascade-checkerboard-pppc"
             && crate::switch::on("MIX_METAL_TRACE_SUN_TILES")
             && post_image_stage_on(stage);
-        // An indirect cascade can have zero work. Capture the PPPC tile trace
-        // once for each explicit request so the first frame cannot use up both.
-        let per_request = pppc_tiles
+        // Each requested frame has its own producer and consumer. The first
+        // frame's cascade may have no work and must not consume both captures.
+        let per_request = with_arguments
             && settings().is_some_and(|(at, _)| matches!(at, ProbeAt::Requested { twice: true, .. }));
         if per_request && settings().and_then(|(at, _)| at.frame()) != Some(frame) {
             return;
@@ -3207,6 +3207,7 @@ impl Recording {
             && crate::switch::on("MIX_METAL_TRACE_LIGHTING_SURFACES")
         {
             self.probe_lighting_surfaces(frame);
+            self.probe_scene_lighting_parameters(frame);
         }
         if stage == "composite" {
             self.probe_post_constants(frame, stage, 0, (1, 336));
@@ -3557,7 +3558,7 @@ impl Recording {
                 let address = table + u64::from(word) * 4;
                 if (start..end).contains(&address)
                     && let Some(input) = heap.tex_at(((address - start) / step) as u32)
-                    && input.format == format
+                    && input.format == input.packed_color_view(format)
                     && let Some((_, desc)) = self.probe_srv_record(0, (0, word))
                 {
                     if matches!(word, 400 | 456 | 1008) && scene_patch_producers(frame).is_some() {

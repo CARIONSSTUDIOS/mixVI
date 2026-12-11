@@ -25,6 +25,8 @@ whose present intervals lie wholly between those capture frames.
 
 With `MIX_GPU_PASS_STATS=1`, the selected reports also summarize the GPU time
 attributed to each program while it appeared in a report's top list.
+Texture staging peaks use samples inside the window. Copy and reuse totals only
+include reports whose entire sampling interval belongs to that window.
 """
 
 import argparse
@@ -134,6 +136,27 @@ def gpu_program_summary(spans, reports):
     }
 
 
+def texture_staging_summary(reports, start, end):
+    samples = [fields for at, fields in reports if start <= at <= end]
+    if not samples:
+        return None
+    complete = [fields for (before, _), (at, fields) in zip(reports, reports[1:]) if start <= before < at <= end]
+    idle = [fields for fields in samples if fields.get("waiting") == "0" and fields.get("drain_partial") == "0"]
+    stats = {"samples": len(samples), "idle_samples": len(idle), "complete_reports": len(complete)}
+    for key in ("staging_mib", "staging_loaded_mib", "staging_streamed_mib", "waiting", "drain_max_ms", "ready_wait_max"):
+        values = [n for fields in samples if (n := number(fields.get(key))) is not None]
+        if values:
+            stats[f"peak_{key}"] = max(values)
+    idle_streamed = [n for fields in idle if (n := number(fields.get("staging_streamed_mib"))) is not None]
+    if idle_streamed:
+        stats["peak_idle_streamed_mib"] = max(idle_streamed)
+    for key in ("whole_read_reused_mib", "retained_staging_copy_mib"):
+        values = [number(fields.get(key)) for fields in complete]
+        if values and all(n is not None for n in values):
+            stats[key] = int(sum(values))
+    return stats
+
+
 def parse(path, window=None, *, game_window=None):
     start_s, end_s = window_of(window)
     anchor = None
@@ -142,6 +165,7 @@ def parse(path, window=None, *, game_window=None):
     intervals = []
     present_samples = {}
     pass_reports = {}
+    staging_reports = []
     summary_frame = None
     shots = []
     game_frames = {}
@@ -214,6 +238,8 @@ def parse(path, window=None, *, game_window=None):
                 ms = number(pairs(line).get("gpu_ms"))
                 if ms is not None:
                     pass_reports[summary_frame]["programs"][match[1]] = ms
+            elif at is not None and "larp mips (5 s)" in line:
+                staging_reports.append((at, pairs(line)))
             elif "shot saved" in line:
                 if game_window and (match := GAME_SHOT.search(line)):
                     second, frame = map(int, match.groups())
@@ -300,6 +326,9 @@ def parse(path, window=None, *, game_window=None):
         result["gpu_programs"] = profile
     if kept:
         last = kept[-1]
+        left, right = (kept[0]["at"], last["at"]) if game_window else (base + start_s, base + end_s)
+        if staging := texture_staging_summary(staging_reports, left, right):
+            result["texture_staging"] = staging
         if len(kept) > 1:
             frames = last["frame"] - kept[0]["frame"]
             elapsed = last["at"] - kept[0]["at"]
@@ -315,6 +344,9 @@ def parse(path, window=None, *, game_window=None):
         device = [s["device_mib"] for s in summaries if s["device_mib"] is not None]
         if device:
             result["peak_device_mib"] = int(max(device))
+        window_device = [s["device_mib"] for s in kept if s["device_mib"] is not None]
+        if window_device:
+            result["window_peak_device_mib"] = int(max(window_device))
         if intervals:
             exact = exact_present_samples(spans, present_samples)
             if exact:

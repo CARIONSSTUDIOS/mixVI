@@ -41,6 +41,7 @@ expect frame_p95_ms 60.0 "$(field frame_p95_ms)"
 expect frame_max_ms 100.0 "$(field frame_max_ms)"
 expect longest_gap_ms 100.0 "$(field longest_gap_ms)"
 expect peak_device_mib 9000 "$(field peak_device_mib)"
+expect window_peak_device_mib 8400 "$(field window_peak_device_mib)"
 expect gpu_errors 0 "$(field gpu_errors)"
 expect drawable 1920x1080 "$(field drawable)"
 expect windows 4 "$(field windows)"
@@ -126,6 +127,25 @@ expect gpu_program_game_window '1 100 100.0 20.0' "$(printf '%s\n' "$profile" | 
 import json, sys
 p = json.load(sys.stdin)["gpu_programs"]
 print(p["windows"], p["present_intervals"], p["gpu_ms_per_frame"], p["programs"][0]["listed_ms_per_frame"])')"
+
+# Memory and copy traffic may peak in different scenes. The first in-window
+# snapshot is useful for memory, but its counters include the previous scene.
+{
+    cat "$log"
+    cat <<'LOG'
+2026-12-05T12:00:08.000000Z INFO mix_gpu::metal::larp_textures: larp mips (5 s) waiting=1 drain_partial=0 staging_mib=999 staging_streamed_mib=999 whole_read_reused_mib=100 retained_staging_copy_mib=10
+2026-12-05T12:00:12.000000Z INFO mix_gpu::metal::larp_textures: larp mips (5 s) waiting=8 drain_partial=1 staging_mib=148 staging_streamed_mib=90 whole_read_reused_mib=80 retained_staging_copy_mib=5
+2026-12-05T12:00:17.000000Z INFO mix_gpu::metal::larp_textures: larp mips (5 s) waiting=0 drain_partial=0 staging_mib=62 staging_streamed_mib=2 whole_read_reused_mib=12 retained_staging_copy_mib=3
+2026-12-05T12:00:22.000000Z INFO mix_gpu::metal::larp_textures: larp mips (5 s) waiting=0 drain_partial=1 staging_mib=79 staging_streamed_mib=22 whole_read_reused_mib=24 retained_staging_copy_mib=5
+2026-12-05T12:00:27.000000Z INFO mix_gpu::metal::larp_textures: larp mips (5 s) waiting=0 drain_partial=0 staging_mib=911 staging_streamed_mib=911 whole_read_reused_mib=100 retained_staging_copy_mib=10
+LOG
+} > "$work/texture-staging.txt"
+staging=$(python3 "$bench/logparse.py" "$work/texture-staging.txt" --window 10:25 --json)
+expect texture_staging_window '3 1 2 148.0 2.0 36 8' "$(printf '%s\n' "$staging" | python3 -c '
+import json, sys
+s = json.load(sys.stdin)["texture_staging"]
+print(*(s[k] for k in ("samples", "idle_samples", "complete_reports", "peak_staging_mib",
+                      "peak_idle_streamed_mib", "whole_read_reused_mib", "retained_staging_copy_mib")))')"
 
 # Diagnostic lines share the summary prefix. A stall can also delay the next sample.
 cat > "$work/stalled.txt" <<'LOG'

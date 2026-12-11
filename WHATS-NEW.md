@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Ray-tracing page boundaries (11 December 2026)
+
+An opt-in shader change selects the correct page before reading the end of a box32 node. Native Metal readback matched the CPU reference for both pointer widths, and GPU dispatch times stayed within the fixture's spread. The rebuilt shader cache passed strict pipeline preparation with the Metal 4 mesh archive option enabled. [Boundary test and preparation](docs/reproduce-mixvi.md#ray-intersection-branches-on-native-metal)
+
 ## Title shader hashes in preparation (11 December 2026)
 
 The opt-in Metal preparation matched 63 more saved opening pipeline keys, including 21 that had missed a draw deadline. Both key-only trials selected the same containers. Strict preparation resolved 28,161 of 28,164 records with zero archive write failures. [Preparation comparison](docs/reproduce-mixvi.md#match-prepared-pipelines-to-title-shader-hashes)

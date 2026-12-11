@@ -70,6 +70,7 @@ enum Nodes {
 #[derive(Clone, Copy)]
 struct Lookup {
     h: V,
+    view: V,
     at: V,
     lo: V,
     miss: V,
@@ -387,6 +388,11 @@ impl Lower<'_> {
     /// (`i64`), from title memory ([`Lower::memory`]), and the lookup they
     /// were read through.
     fn raw_load(&mut self, address: V, offset: u32, dwords: u32) -> (Vec<V>, Lookup) {
+        let lookup = self.raw_lookup(address, offset, dwords);
+        (self.raw_dwords(lookup.h, lookup.at, 0, dwords), lookup)
+    }
+
+    fn raw_lookup(&mut self, address: V, offset: u32, dwords: u32) -> Lookup {
         let c = self.cur;
         let i64t = self.s.m.int(64);
         let off = self.s.m.int_const(i64t, i64::from(offset));
@@ -402,8 +408,7 @@ impl Lower<'_> {
         self.pages.one_page = true;
         let entry = self.memory_access(lo, hi, 4 * dwords, false, false, None);
         self.pages.one_page = false;
-        let lookup = Lookup { h: entry.handle, at: entry.offset, lo, miss: entry.miss };
-        (self.raw_dwords(&lookup, 0, dwords), lookup)
+        Lookup { h: entry.handle, view: entry.view, at: entry.offset, lo, miss: entry.miss }
     }
 
     /// [`Self::raw_load`] at byte `offset` past `address`, whose first byte
@@ -416,7 +421,19 @@ impl Lower<'_> {
         let (page, last) = (self.s.m.i32(0xFFFF), self.s.m.i32(0x1_0000 - offset));
         let x = self.s.m.bin(c, Bin::And, head.lo, page);
         let crosses = self.s.m.cmp(c, pred::IUGE, x, last);
-        let reused = self.raw_dwords(&head, offset, dwords);
+        if self.x.mac.bvh_single_tail_load {
+            let delta = self.s.m.i32(offset);
+            let same_page = self.s.m.bin(c, Bin::Add, head.at, delta);
+            let at = self.begin_guarded(Some(crosses));
+            let next = self.raw_lookup(address, offset, dwords);
+            // Join the view index and byte offset before issuing the read.
+            // A crossing lane never reads the tail through the first page's view.
+            let address = self.end_guarded(at, &[(next.view, head.view), (next.at, same_page)]);
+            let handle = self.s.heap_handle(self.cur, address[0], false, true, (11, 0));
+            self.s.view_index.remove(&handle);
+            return self.raw_dwords(handle, address[1], 0, dwords);
+        }
+        let reused = self.raw_dwords(head.h, head.at, offset, dwords);
         let at = self.begin_guarded(Some(crosses));
         let (own, _) = self.raw_load(address, offset, dwords);
         let pairs: Vec<(V, V)> = own.into_iter().zip(reused).collect();
@@ -424,16 +441,16 @@ impl Lower<'_> {
     }
 
     /// `dwords` dwords at byte `offset` past a lookup's byte.
-    fn raw_dwords(&mut self, lookup: &Lookup, offset: u32, dwords: u32) -> Vec<V> {
+    fn raw_dwords(&mut self, handle: V, base: V, offset: u32, dwords: u32) -> Vec<V> {
         let c = self.cur;
         let (u, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let mut out = Vec::new();
         for k in (0..dwords).step_by(4) {
             let m = (dwords - k).min(4);
             let o = self.s.m.i32(offset + 4 * k);
-            let o = self.s.m.bin(c, Bin::Add, lookup.at, o);
+            let o = self.s.m.bin(c, Bin::Add, base, o);
             let mask = self.s.m.i8((1u8 << m) - 1);
-            let r = self.raw_buffer_load(c, &[lookup.h, o, u, mask, align]);
+            let r = self.raw_buffer_load(c, &[handle, o, u, mask, align]);
             for j in 0..m {
                 let x = self.s.m.extract(c, r, j);
                 out.push(self.as_int(x));

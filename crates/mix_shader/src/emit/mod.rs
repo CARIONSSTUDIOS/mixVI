@@ -975,6 +975,8 @@ pub struct Options {
     pub bvh_branch_types: bool,
     /// Select the near and far box distances before multiplying by the inverse ray.
     pub bvh_order_box_slabs: bool,
+    /// Read the box32 tail once, through the view for the page it lies in.
+    pub bvh_single_tail_load: bool,
     /// A descriptor's dwords the program only reads as numbers come from
     /// the descriptor's source instead of stopping it at the first dword
     /// the source cannot answer (`lower::mac`, "Descriptor dwords read as
@@ -1867,6 +1869,7 @@ fn emit_form_with(
             bvh_miss: options.bvh_miss,
             bvh_branch_types: options.bvh_branch_types,
             bvh_order_box_slabs: options.bvh_order_box_slabs,
+            bvh_single_tail_load: options.bvh_single_tail_load,
             descriptor_as_data: options.descriptor_as_data,
             code_table_loads: options.code_table_loads,
             cross_page_reads: options.cross_page_reads,

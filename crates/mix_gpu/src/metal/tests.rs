@@ -153,15 +153,21 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
     let boxes_only = timing && crate::switch::on("MIX_BVH_FIXTURE_BOXES");
     let groups = if timing { 256u32 } else { 1 };
     let rays = groups as usize * LANES;
-    let input = Memory::new((rays * (16 + 32) * 4).next_multiple_of(1 << 16));
+    let page = 1 << 16;
+    let head_bytes = (rays * (16 + 32) * 4).next_multiple_of(page) + page;
+    let input = Memory::new(head_bytes + page);
     let output = Memory::new((rays * 16).next_multiple_of(1 << 16));
-    for mem in [&input, &output] {
-        pages::name_buffer(mem.at as u64, mem.len as u64);
-        memory::wrap(mem.at as usize, mem.len);
+    let base = input.at as usize;
+    let ranges = [(base, head_bytes), (base + head_bytes, page), (output.at as usize, output.len)];
+    for (address, bytes) in ranges {
+        pages::name_buffer(address as u64, bytes as u64);
+        memory::wrap(address, bytes);
     }
-    let src = memory::translate(input.at as u64, input.len as u64).expect("ray memory");
+    let src = memory::translate(input.at as u64, head_bytes as u64).expect("ray memory");
+    let tail = memory::translate((base + head_bytes) as u64, page as u64).expect("box tail page");
     let dst = memory::translate(output.at as u64, output.len as u64).expect("output memory");
     assert!(src.id.is_some() && dst.id.is_some(), "both wraps must be in the page table");
+    assert!(tail.id.is_some() && src.id != tail.id, "the box tail must use a separate page view");
     let heap = crate::descriptor::metal::MetalHeap::new(false, 8).expect("view heap");
     let (table, addresses) = heap.memory().expect("page table");
     let uav = (heap.pair_index(dst.id).unwrap() + 1) * 32;
@@ -188,10 +194,16 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
         let mut rng = Rng(if wide { 77 } else { 7 });
         let mut expected = Vec::with_capacity(rays);
         let mut types = [false; 8];
+        let mut crossed = false;
         let cases = std::iter::repeat_with(|| case(&mut rng))
             .filter(|(_, ty, _)| !boxes_only || matches!(ty, 4 | 5));
         for (lane, (node, ty, ray)) in cases.take(rays).enumerate() {
-            let at = rays * 16 + 32 * lane;
+            let at = if ty == 5 && !crossed {
+                crossed = true;
+                (head_bytes - 64) / 4
+            } else {
+                rays * 16 + 32 * lane
+            };
             let data = input.words();
             let ray_words = &mut data[lane * 16..lane * 16 + 13];
             ray_words[0] = ((at * 4) as u32 >> 3) | ty;
@@ -210,14 +222,16 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
             [true; 8]
         };
         assert_eq!(types, expected_types);
+        assert!(crossed);
         let mut baseline_dxil = Vec::new();
         let mut timed_pipelines = Vec::new();
-        for (bvh_branch_types, bvh_order_box_slabs) in [(false, false), (true, false), (false, true), (true, true)] {
+        let variants = [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, false, true)];
+        for (bvh_branch_types, bvh_order_box_slabs, bvh_single_tail_load) in variants {
             let shader = emit::emit_with(
                 &Container { parts: Vec::new() }, &native, &program, &structured, &io, &resources,
-                Options { host_wave32: true, bvh_branch_types, bvh_order_box_slabs, ..Options::default() },
+                Options { host_wave32: true, bvh_branch_types, bvh_order_box_slabs, bvh_single_tail_load, ..Options::default() },
             ).expect("translate BVH ray program");
-            if bvh_branch_types || bvh_order_box_slabs {
+            if bvh_branch_types || bvh_order_box_slabs || bvh_single_tail_load {
                 assert_ne!(shader.dxil, baseline_dxil, "the variant must change the translated shader");
             } else {
                 baseline_dxil.clone_from(&shader.dxil);
@@ -271,11 +285,11 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
             assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
             assert_eq!(m.errors(), 0);
             for (lane, (got, want)) in words.chunks_exact(4).zip(&expected).enumerate() {
-                assert_eq!(got, want, "wide={wide} branches={bvh_branch_types} ordered_slabs={bvh_order_box_slabs} lane={lane}");
+                assert_eq!(got, want, "wide={wide} branches={bvh_branch_types} ordered_slabs={bvh_order_box_slabs} single_tail_load={bvh_single_tail_load} lane={lane}");
             }
             if timing {
                 wait_for_bvh_timing(m, serial);
-                timed_pipelines.push((bvh_branch_types, bvh_order_box_slabs, pipeline, arguments));
+                timed_pipelines.push(((bvh_branch_types, bvh_order_box_slabs, bvh_single_tail_load), pipeline, arguments));
             } else {
                 m.release(pipeline.handle);
             }
@@ -286,9 +300,9 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
         }
     }
     drop(heap);
-    for mem in [&input, &output] {
-        memory::unwrap(mem.at as usize, 0);
-        pages::buffer_released(mem.at as u64, mem.len as u64);
+    for (address, bytes) in ranges {
+        memory::unwrap(address, bytes);
+        pages::buffer_released(address as u64, bytes as u64);
     }
 }
 
@@ -298,7 +312,7 @@ fn time_bvh_dispatches(
     m: &Metal,
     heap: Handle,
     groups: u32,
-    pipelines: Vec<(bool, bool, ComputePipeline, Vec<u8>)>,
+    pipelines: Vec<((bool, bool, bool), ComputePipeline, Vec<u8>)>,
 ) {
     const ROUNDS: usize = 16;
     const DISPATCHES: u64 = 16;
@@ -307,7 +321,7 @@ fn time_bvh_dispatches(
     for round in 0..ROUNDS {
         for offset in 0..pipelines.len() {
             let i = (round + offset) % pipelines.len();
-            let (_, _, pipeline, arguments) = &pipelines[i];
+            let (_, pipeline, arguments) = &pipelines[i];
             let mut stream = Stream::default();
             for dispatch in 0..DISPATCHES {
                 if dispatch != 0 {
@@ -325,10 +339,10 @@ fn time_bvh_dispatches(
         }
     }
     assert_eq!(m.errors(), errors);
-    for ((branches, slabs, pipeline, _), mut values) in pipelines.into_iter().zip(samples) {
+    for (((branches, slabs, single_tail), pipeline, _), mut values) in pipelines.into_iter().zip(samples) {
         values.sort_unstable();
         let median = (values[ROUNDS / 2 - 1] + values[ROUNDS / 2]) / 2;
-        println!("BVH timing result: branches={branches} ordered_slabs={slabs} dispatches_per_batch={DISPATCHES} median_ns={median} samples={values:?}");
+        println!("BVH timing result: branches={branches} ordered_slabs={slabs} single_tail_load={single_tail} dispatches_per_batch={DISPATCHES} median_ns={median} samples={values:?}");
         m.release(pipeline.handle);
     }
 }

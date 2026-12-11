@@ -523,6 +523,7 @@ pub(super) const LOOP_LIMIT: u32 = 1 << 14;
 /// A page table lookup ([`Lower::memory`]).
 struct MemoryEntry {
     handle: V,
+    view: V,
     offset: V,
     /// Block × 4096 + page in the block.
     entry: V,
@@ -5812,6 +5813,7 @@ impl<'a> Lower<'a> {
         self.s.view_index.remove(&handle);
         MemoryEntry {
             handle,
+            view,
             offset: self.s.m.bin(c, Bin::Sub, lo, start),
             entry,
             block,

@@ -197,6 +197,8 @@ An audit of the shader archive and executable found more than one possible conta
 
 The trial kept all opening keys that matched in the standard passes. With the opt-in Metal 4 archive writer enabled, strict preparation resolved all 28,161 queued records in 46.0 seconds with zero failed archive writes, queue skips or rescue drops. The next preparation reused the receipt. A visible replay remains necessary to measure draw-time readiness, frame pacing and face rendering. Keep the option opt-in until that comparison.
 
+A separate audit reconstructed the key of each of those 28,161 records from its saved state and shader containers. It also checked every remaining same-stage container alias against the 3,698 saved opening priorities. Two records could select a different saved key, but another pack record already selected each key. This sample provides no coverage gain from trying more container variants.
+
 ### Pipeline archive order after a rebuild
 
 On a base M4 with 16 GB, two visible 160-second replays started from separate copies of one local cache containing 32 legacy and 68 recent archive shards. Both used the same copy of the opening save, the same input recording, 1080p spatial MetalFX, and one archive shard open at launch. Both prepared and reused receipts for 28,161 of 28,164 records. The comparison used a bridge from MIXVI PR #152 with subsecond modification times preserved, on runtime commit `f9a136e3`. To repeat it, set `MIX_METAL_ARCHIVE_NEWEST_FIRST=0` for the control and `1` for the trial.
@@ -691,6 +693,12 @@ Run the same fixture with `MIX_BVH_FIXTURE_TIMING=1` to verify 65,536 synthetic 
 | Box nodes, 64-bit pointers | 121.8 µs | 123.5 µs | 125.6 µs | 127.6 µs |
 
 Values are median GPU times per dispatch across three runs of the fixture. All variants matched the CPU reference. The small gain for 32-bit box nodes did not carry over to wider pointers or mixed nodes. Keep both switches opt-in. A visible comparison is still needed to measure their effect on the title's full reflection pass.
+
+Set `MIX_BVH_SINGLE_TAIL_LOAD=1` to resolve a box32 node's tail page before reading it. The normal lowering issues the read through the head buffer before replacing the result for lanes that cross a 64 KiB boundary. The trial chooses the view and byte offset first, then reads from that view. This avoids issuing a tail read beyond the first buffer's range when the two pages use separate views.
+
+The native Metal fixture splits the head and tail across separate view indices and checks results against its CPU reference. On the base M4 with the launcher's converter bounds setting, all three repeats matched for both pointer widths. Median GPU time stayed within 1.4% of the control in the mixed-node and box-only workloads. For the wide pointer used by the profiled ray-tracing pass, mixed-node time was 107.8 to 108.0 µs per dispatch. Keep the trial opt-in pending a visible comparison. These results verify the boundary read and give no evidence of a gameplay FPS improvement.
+
+The normal preparation command freshly translated 25,709 shader containers with 195 refusals. The first strict archive pass resolved 28,161 pipelines and reported 273 failed writes. The warm retry with `MIX_METAL4_PREBUILD_MESH=1` saved 701 mesh pipelines through Metal 4 and resolved 28,161 of 28,164 records with zero archive write failures. The next preparation reused that receipt.
 
 ### Deferred compute barrier trial
 

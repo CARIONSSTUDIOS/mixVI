@@ -221,6 +221,8 @@ pub(crate) struct Mac {
     pub bvh_branch_types: bool,
     /// Select the near and far box distances before multiplying by the inverse ray.
     pub bvh_order_box_slabs: bool,
+    /// Resolve a box32 node's tail view before reading it.
+    pub bvh_single_tail_load: bool,
     /// A descriptor's dwords that the program only reads as numbers come
     /// from the descriptor's own source rather than stopping the program
     /// (`emit::Options::descriptor_as_data`, [`Lower::view_addresses`],

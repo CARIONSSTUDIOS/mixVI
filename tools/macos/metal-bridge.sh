@@ -196,7 +196,7 @@ static _Atomic u64 archive_dirty_count, archive_save_scheduled, archive_pending;
 static _Atomic u64 archive_hits, archive_misses, archive_grown;
 static int archive_prebuild_report;
 static int archive_prebuild;
-static _Atomic u64 archive_prebuild_waits, archive_prebuild_skips;
+static _Atomic u64 archive_prebuild_waits, archive_prebuild_skips, archive_write_failures;
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
 
@@ -345,6 +345,8 @@ static int grow_archives(void)
 
 static void init_cache(void)
 {
+    archive_prebuild_report = getenv("MIX_METAL_PREBUILD_ARCHIVE") != NULL;
+    archive_prebuild = env_u64("MIX_METAL_PREBUILD_ARCHIVE", 0) == 1;
     for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
     ir_cache = [NSMutableDictionary new];
     ir_order = [NSMutableArray new];
@@ -388,8 +390,6 @@ static void init_cache(void)
     dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_BACKGROUND, 0);
     archive_save_queue = dispatch_queue_create("mix.metal.archive_save", qa);
     read_archives = @[];
-    archive_prebuild_report = getenv("MIX_METAL_PREBUILD_ARCHIVE") != NULL;
-    archive_prebuild = env_u64("MIX_METAL_PREBUILD_ARCHIVE", 0) == 1;
     const char *extend = getenv("MIX_METAL_EXTEND_ARCHIVE");
     if (extend && strcmp(extend, "1") == 0) archive_last_shard = EXTENDED_LAST_SHARD;
     int last_existing = -1;
@@ -500,11 +500,35 @@ static void ensure_write_archive_on_queue(void)
     }
 }
 
-static NSMutableArray<void (^)(id<MTLBinaryArchive>)> *archive_unsaved;
+typedef BOOL (^ArchiveAddition)(id<MTLBinaryArchive>, NSError **);
+static NSMutableArray<ArchiveAddition> *archive_unsaved;
 static _Atomic u64 archive_dropped;
 static const NSUInteger ARCHIVE_RESCUE_MAX = 256;
 
-static id<MTLBinaryArchive> archive_rebuilt_on_queue(NSArray<void (^)(id<MTLBinaryArchive>)> *adds)
+static void note_archive_write_failure(u64 count, const char *operation, NSError *error)
+{
+    if (!archive_prebuild_report || !count) return;
+    u64 earlier = atomic_fetch_add(&archive_write_failures, count);
+    if (!earlier) {
+        fprintf(stderr, "mix_metal: binary archive %s failed (%s)\n", operation,
+                error.localizedDescription.UTF8String ?: "archive writer unavailable");
+    }
+}
+
+static BOOL archive_storage_error(NSError *error)
+{
+    // Retrying each pipeline cannot repair an unwritable or full volume.
+    NSError *underlying = error.userInfo[NSUnderlyingErrorKey];
+    NSError *posix = [error.domain isEqualToString:NSPOSIXErrorDomain] ? error : underlying;
+    return ([posix.domain isEqualToString:NSPOSIXErrorDomain]
+            && (posix.code == ENOSPC || posix.code == EDQUOT || posix.code == EROFS
+                || posix.code == EIO || posix.code == EACCES || posix.code == EPERM))
+        || ([error.domain isEqualToString:NSCocoaErrorDomain]
+            && (error.code == NSFileWriteOutOfSpaceError || error.code == NSFileWriteVolumeReadOnlyError
+                || error.code == NSFileWriteNoPermissionError));
+}
+
+static id<MTLBinaryArchive> archive_rebuilt_on_queue(NSArray<ArchiveAddition> *adds)
 {
     MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
     NSError *err = nil;
@@ -518,41 +542,39 @@ static id<MTLBinaryArchive> archive_rebuilt_on_queue(NSArray<void (^)(id<MTLBina
         a = [device newBinaryArchiveWithDescriptor:bd error:&err];
     }
     if (!a) return nil;
-    for (void (^add)(id<MTLBinaryArchive>) in adds) add(a);
+    for (ArchiveAddition add in adds) {
+        if (!add(a, &err)) return nil;
+    }
     return a;
 }
 
 static int archive_rescue_on_queue(NSString *tmp)
 {
-    NSArray<void (^)(id<MTLBinaryArchive>)> *adds = [archive_unsaved copy];
+    NSArray<ArchiveAddition> *adds = [archive_unsaved copy];
     if (adds.count == 0) return 0;
-    NSMutableArray<void (^)(id<MTLBinaryArchive>)> *good = [NSMutableArray new];
-    NSMutableArray<void (^)(id<MTLBinaryArchive>)> *dropped = [NSMutableArray new];
+    NSMutableArray<ArchiveAddition> *good = [NSMutableArray new];
+    NSUInteger dropped = 0;
     NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
-    for (void (^add)(id<MTLBinaryArchive>) in adds) {
-        if (good.count + dropped.count >= ARCHIVE_RESCUE_MAX) {
-            [dropped addObject:add];
+    for (ArchiveAddition add in adds) {
+        if (good.count + dropped >= ARCHIVE_RESCUE_MAX) {
+            dropped++;
             continue;
         }
         @autoreleasepool {
             NSError *err = nil;
             id<MTLBinaryArchive> alone = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
-            if (!alone) {
-                [dropped addObject:add];
-                continue;
-            }
-            add(alone);
-            err = nil;
-            if ([alone serializeToURL:tmp_url error:&err]) {
+            if (alone && add(alone, &err) && [alone serializeToURL:tmp_url error:&err]) {
                 [good addObject:add];
             } else {
-                [dropped addObject:add];
+                if (archive_storage_error(err)) break;
+                dropped++;
             }
         }
     }
     unlink(tmp.UTF8String);
+    if (good.count + dropped != adds.count) return 0;
     if (good.count == 0) {
-        atomic_fetch_add(&archive_dropped, dropped.count);
+        atomic_fetch_add(&archive_dropped, dropped);
         [archive_unsaved removeAllObjects];
         return 0;
     }
@@ -568,10 +590,10 @@ static int archive_rescue_on_queue(NSString *tmp)
     }
     write_archive = rebuilt;
     [archive_unsaved removeAllObjects];
-    atomic_fetch_add(&archive_dropped, dropped.count);
+    atomic_fetch_add(&archive_dropped, dropped);
     fprintf(stderr, "mix_metal: binary archive %s: kept %lu of %lu new pipelines, dropped %lu it cannot serialize\n",
             write_archive_path.lastPathComponent.UTF8String ?: "?", (unsigned long)good.count,
-            (unsigned long)adds.count, (unsigned long)dropped.count);
+            (unsigned long)adds.count, (unsigned long)dropped);
     return 1;
 }
 
@@ -601,17 +623,24 @@ static void save_archive_on_queue(void)
     BOOL ok = [write_archive serializeToURL:tmp_url error:&err];
     if (ok) {
         if (rename(tmp.UTF8String, write_archive_path.UTF8String) != 0) {
+            int error = errno;
             unlink(tmp.UTF8String);
+            note_archive_write_failure(archive_unsaved.count, "replacement",
+                                       [NSError errorWithDomain:NSPOSIXErrorDomain code:error userInfo:nil]);
+            [archive_unsaved removeAllObjects];
+            write_archive = nil;
+            write_archive_loaded = 0;
             return;
         }
         [archive_unsaved removeAllObjects];
         archive_roll_on_queue();
     } else {
         unlink(tmp.UTF8String);
-        if (archive_rescue_on_queue(tmp)) {
+        if (!archive_storage_error(err) && archive_rescue_on_queue(tmp)) {
             archive_roll_on_queue();
             return;
         }
+        note_archive_write_failure(archive_unsaved.count, "serialization", err);
         // Reset a poisoned write archive so future pipelines still serialize cleanly.
         write_archive = nil;
         write_archive_loaded = 0;
@@ -659,21 +688,27 @@ static int archive_write_enabled(void)
     return on && archive_save_queue != nil;
 }
 
-static void add_archive_on_queue(void (^add_fn)(id<MTLBinaryArchive>))
+static void add_archive_on_queue(ArchiveAddition add_fn)
 {
     @autoreleasepool {
         ensure_write_archive_on_queue();
-        if (!write_archive) return;
-        add_fn(write_archive);
+        NSError *err = nil;
+        if (!write_archive || !add_fn(write_archive, &err)) {
+            note_archive_write_failure(1, "addition", err);
+            return;
+        }
         if (!archive_unsaved) archive_unsaved = [NSMutableArray new];
         [archive_unsaved addObject:[add_fn copy]];
         mark_archive_dirty_on_queue();
     }
 }
 
-static void enqueue_archive_add(void (^add_fn)(id<MTLBinaryArchive>))
+static void enqueue_archive_add(ArchiveAddition add_fn)
 {
-    if (!archive_write_enabled()) return;
+    if (!archive_write_enabled()) {
+        note_archive_write_failure(1, "addition", nil);
+        return;
+    }
     if (atomic_fetch_add(&archive_pending, 1) >= 128) {
         atomic_fetch_sub(&archive_pending, 1);
         // Preparation must keep each compiled addition. Wait behind pending
@@ -696,18 +731,20 @@ static void enqueue_archive_add(void (^add_fn)(id<MTLBinaryArchive>))
 static NTSTATUS flush_archives(void *p)
 {
     (void)p;
-    if (!archive_save_queue) return 0;
-    dispatch_sync(archive_save_queue, ^{
-        @autoreleasepool {
-            ensure_write_archive_on_queue();
-            save_archive_on_queue();
-        }
-    });
+    if (archive_save_queue) {
+        dispatch_sync(archive_save_queue, ^{
+            @autoreleasepool {
+                ensure_write_archive_on_queue();
+                save_archive_on_queue();
+            }
+        });
+    }
     if (archive_prebuild_report) {
-        fprintf(stderr, "mix_metal: prebuild archive queue waits=%llu saturated_skips=%llu rescue_dropped=%llu hits=%llu misses=%llu\n",
+        fprintf(stderr, "mix_metal: prebuild archive queue waits=%llu saturated_skips=%llu rescue_dropped=%llu write_failures=%llu hits=%llu misses=%llu\n",
                 (unsigned long long)atomic_exchange(&archive_prebuild_waits, 0),
                 (unsigned long long)atomic_exchange(&archive_prebuild_skips, 0),
                 (unsigned long long)atomic_load(&archive_dropped),
+                (unsigned long long)atomic_load(&archive_write_failures),
                 (unsigned long long)atomic_load(&archive_hits),
                 (unsigned long long)atomic_load(&archive_misses));
     }
@@ -5238,8 +5275,8 @@ static NTSTATUS make_pipeline(void *p)
             cd.binaryArchives = nil;
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
             if (pipeline) {
-                enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
-                    [wa addComputePipelineFunctionsWithDescriptor:cd error:nil];
+                enqueue_archive_add(^BOOL(id<MTLBinaryArchive> wa, NSError **archive_error) {
+                    return [wa addComputePipelineFunctionsWithDescriptor:cd error:archive_error];
                 });
             }
         }
@@ -5380,8 +5417,8 @@ static NTSTATUS make_graphics(void *p)
                     d.binaryArchives = nil;
                     pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
                     if (pipeline) {
-                        enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
-                            [wa addRenderPipelineFunctionsWithDescriptor:d error:nil];
+                        enqueue_archive_add(^BOOL(id<MTLBinaryArchive> wa, NSError **archive_error) {
+                            return [wa addRenderPipelineFunctionsWithDescriptor:d error:archive_error];
                         });
                     }
                 }
@@ -5419,8 +5456,8 @@ static NTSTATUS make_graphics(void *p)
                     d.binaryArchives = nil;
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
                     if (pipeline) {
-                        enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
-                            [wa addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+                        enqueue_archive_add(^BOOL(id<MTLBinaryArchive> wa, NSError **archive_error) {
+                            return [wa addMeshRenderPipelineFunctionsWithDescriptor:d error:archive_error];
                         });
                     }
                 }
@@ -5462,8 +5499,8 @@ static NTSTATUS make_graphics(void *p)
                     d.binaryArchives = nil;
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
                     if (pipeline) {
-                        enqueue_archive_add(^(id<MTLBinaryArchive> wa) {
-                            [wa addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+                        enqueue_archive_add(^BOOL(id<MTLBinaryArchive> wa, NSError **archive_error) {
+                            return [wa addMeshRenderPipelineFunctionsWithDescriptor:d error:archive_error];
                         });
                     }
                 }

@@ -46,11 +46,19 @@ MIXVI PR #134 adds the opt-in `MIX_NAN_SAFE_MINMAX=1` for explicit handling of N
 
 The `nan_safe_float_extrema_survive_the_metal_converter` fixture compares the normal and opt-in translations. Both produced the expected minimum, maximum, median and clamp results on a base M4 under Wine and Rosetta 2. The cases include NaNs loaded from memory, NaNs produced by multiplication, infinity and signed zero. The standard launcher resolved 28,161 of 28,164 pipeline records after rebuilding. Each mode translated 25,709 containers and refused 195 containers that lack a supported shader stage.
 
-With an empty opt-in cache on the external drive, shader translation took 434.9 seconds and the Metal pipeline build took 1,236.2 seconds. All 28,161 queued pipelines resolved with zero archive drops. Three pack records remain unresolved.
+With an empty opt-in cache on the external drive, shader translation took 434.9 seconds and the Metal pipeline build took 1,236.2 seconds. All 28,161 queued pipelines resolved with zero reported archive drops. This run predates the archive write-failure counter. Three pack records remain unresolved.
 
 A repeat preparation after rebuilding the bridge resolved 28,161 pipeline states and reported 516 archive additions dropped during serialization. The launcher withheld its preparation receipt. During that check, internal free space fell below 200 MiB while Metal compiler scratch data accumulated. The log did not identify the serialization error.
 
-After archiving 6 GiB of stale compiler scratch data, the normal launcher rechecked the cache with 5.5 GiB initially free. It resolved 28,161 pipeline states in 134 seconds with zero archive drops. The next preparation reused the receipt and displayed both the shader and pipeline counts.
+After archiving 6 GiB of stale compiler scratch data, the normal launcher rechecked the cache with 5.5 GiB initially free. It resolved 28,161 pipeline states in 134 seconds with zero reported archive drops. The next preparation reused the receipt and displayed both the shader and pipeline counts.
+
+The Metal archive summary reports `write_failures` separately from resolved pipeline states. The first recorded failure identifies whether Metal rejected a descriptor, failed to serialize an archive, or could not replace the published file. The default launcher displays the count and retains it on subsequent cache reuse. Set `MIX_METAL_STRICT_ARCHIVE_WRITES=1` to require zero write failures. This setting validates its own receipt. Saturation skips and per-pipeline rescue drops still stop preparation in either mode.
+
+The native Metal fixture flushed two compiled pipelines into a clean archive with zero write failures. With a directory occupying the output filename, both pipelines still ran and the flush counted two failed writes. The launcher fixture confirmed that the default profile reports the failure again on receipt reuse, and that the strict profile rejects the same result.
+
+With the new counter, a warm pass on the same opt-in title cache resolved 28,161 states in 114 seconds and reported 2,436 archive write failures. The first Metal serialization error reported an expected fragment stage while packing the archive. About 3.8 GiB of internal space was free at the first error. The link between this archive failure and the opening-scene faces is unverified.
+
+A native Metal experiment reproduced that error under Rosetta 2 with two synthetic render pipelines. Both compiled independently. The error occurred when a color pipeline followed a depth-only pipeline using the same vertex function in the same archive. Closing and reopening the archive between additions still reproduced the error. Using separate vertex functions or saving each pipeline in its own archive passed.
 
 For a gameplay comparison, set `MIX_NAN_SAFE_MINMAX=1` and `MIX_PREWARM_REBUILD=1` during both preparation and the trial launch. Verify the trial reused its preparation receipt. Keep the same save, input and graphics settings as the control and compare matching captures and frame times.
 

@@ -173,8 +173,8 @@ if [ "${MIX_PREWARM_REBUILD:-0}" = 1 ]; then
 fi
 printf 'cache  %s (1 MB)\n' "$shader_cache"
 printf 'mixVI shader coverage 1 2\n'
-printf 'mix_metal: prebuild archive queue waits=0 saturated_skips=%s rescue_dropped=%s hits=0 misses=1\n' \
-    "${FIXTURE_ARCHIVE_SKIPS:-0}" "${FIXTURE_ARCHIVE_DROPS:-0}"
+printf 'mix_metal: prebuild archive queue waits=0 saturated_skips=%s rescue_dropped=%s write_failures=%s hits=0 misses=1\n' \
+    "${FIXTURE_ARCHIVE_SKIPS:-0}" "${FIXTURE_ARCHIVE_DROPS:-0}" "${FIXTURE_ARCHIVE_WRITE_FAILURES:-0}"
 printf '%s\n' "${FIXTURE_QUEUED:-1} of ${FIXTURE_QUEUED:-1} pipelines to make (100%), 1 native Metal states resolved" \
     'pipelines  3 in the pack, fixture: 1 native Metal pipeline states resolved (complete)'
 EOF
@@ -269,4 +269,23 @@ third=$(warm)
 [ "$third" != "$second" ]
 [ ! -e "$third/pipelines/early-pipelines.txt" ]
 [ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 8 ]
+
+unset MIX_PREWARM_REBUILD
+printf '# unique archive warning profile\n' >> mix.toml
+FIXTURE_ARCHIVE_WRITE_FAILURES=2 FIXTURE_WARM_CALLS="$fixture/archive-warning-calls" \
+    MIX_PREWARM_LOG_FILE="$fixture/archive-warning.log" warm 2>"$fixture/archive-warning.out"
+grep -qx 'mixVI archive write failures 2' "$fixture/archive-warning.log"
+grep -q '2 pipeline archive writes failed during preparation' "$fixture/archive-warning.out"
+MIX_PREWARM_LOG_FILE="$fixture/archive-warning-reused.log" warm 2>"$fixture/archive-warning-reused.out"
+grep -qx 'mixVI prewarm reused' "$fixture/archive-warning-reused.log"
+grep -qx 'mixVI archive write failures 2' "$fixture/archive-warning-reused.log"
+grep -q '2 pipeline archive writes failed during preparation' "$fixture/archive-warning-reused.out"
+[ "$(cat "$fixture/archive-warning-calls")" = warm ]
+if MIX_METAL_STRICT_ARCHIVE_WRITES=1 FIXTURE_ARCHIVE_WRITE_FAILURES=2 FIXTURE_WARM_CALLS="$fixture/archive-warning-calls" \
+    MIX_PREWARM_LOG_FILE="$fixture/archive-strict.log" warm 2>"$fixture/archive-strict.out"; then
+    echo 'strict preparation accepted an incomplete archive' >&2
+    exit 1
+fi
+grep -q 'prebuild could not save every queued Metal pipeline' "$fixture/archive-strict.out"
+[ "$(wc -l < "$fixture/archive-warning-calls")" -eq 2 ]
 printf 'Metal launch, cache reuse, full shader rebuild, and early pipeline checks passed\n'

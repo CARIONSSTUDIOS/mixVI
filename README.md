@@ -12,6 +12,8 @@ The 10 December clean rebuild passed the native Metal tests and rendered the ope
 
 The standard mixVI Metal prebuild resolves 28,161 of 28,164 pipeline records with the documented title files. This includes three compute pipelines reconstructed from the pack's own code and metadata. All render-state descriptions now resolve, and support for uncompressed native shader metadata recovered four graphics records. The prison replay with the prepared cache restored the character's hair and shoulders at the checkpoint. [Preparation results](docs/reproduce-mixvi.md#shadow-rasterizer-coverage) · [Prison replay](docs/reproduce-mixvi.md#prison-character-check-after-shader-preparation)
 
+Metal preparation now reports archive write failures separately from resolved pipelines. A warm pass on the opt-in shader cache resolved 28,161 states and counted 2,436 failed writes. The first error occurred while Metal serialized an archive. The opening-scene faces still need a visible replay. [Archive verification](docs/reproduce-mixvi.md#nan-handling-in-metal-shaders)
+
 Opening newer archive shards first shortened a mixed-cache prebuild from 148 to 90 seconds on the base M4. The launcher uses that order during preparation. Gameplay keeps number order after the newest-first trial hit a 3.2-second stall. [Archive ordering replay](docs/reproduce-mixvi.md#pipeline-archive-order-after-a-rebuild)
 
 The launcher restores learned pipeline priorities when preparing a new cache for the same title and console profile. In the opening replay, this eliminated eight missed draw deadlines for head, skin, and eye pipelines. Both characters' faces were visible in the arrest close-up. [Opening character replay](docs/reproduce-mixvi.md#opening-character-pipeline-readiness)

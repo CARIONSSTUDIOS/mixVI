@@ -624,6 +624,7 @@ fn nan_safe_float_extrema_survive_the_metal_converter() {
             check(lane, &data[8..12], expected, true);
         }
     }
+    m.flush_archives();
     for handle in [wh.handle, wd.handle] {
         m.release(handle);
     }

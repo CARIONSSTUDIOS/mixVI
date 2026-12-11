@@ -152,6 +152,7 @@ profile=$(
 )
 archive_prebuild="${MIX_METAL_PREBUILD_ARCHIVE:-1}"
 archive_extension="${MIX_METAL_EXTEND_ARCHIVE:-1}"
+strict_archive_writes="${MIX_METAL_STRICT_ARCHIVE_WRITES:-0}"
 fingerprint=$(
     printf '%s\n' "$WINEPREFIX" "$wine_id" "$binary_id" "$config_id" "$pack_path" "$pack_version" \
         "$title_path" "$title_version" "$converter_id" "$bridge_id" "$unix_bridge_id" "$host_build" "$profile" \
@@ -171,6 +172,7 @@ if [ -s "$receipt" ]; then
     shader_line=1
     coverage=
     shader_coverage=
+    archive_warning=
     header=$(sed -n '1p' "$receipt")
     case "$header" in
         'mixVI prewarm coverage '*)
@@ -180,6 +182,8 @@ if [ -s "$receipt" ]; then
             if [ -n "$shader_coverage" ]; then shader_line=3; fi
             ;;
     esac
+    archive_warning=$(sed -n "${shader_line}s/^mixVI archive write failures [1-9][0-9]*$/&/p" "$receipt")
+    if [ -n "$archive_warning" ]; then shader_line=$((shader_line + 1)); fi
     if [ "$rebuild" = 1 ]; then
         build_dir=$(sed -n "${shader_line}p" "$receipt")
         shader_line=$((shader_line + 1))
@@ -202,6 +206,10 @@ if [ -s "$receipt" ]; then
             printf 'mixVI prewarm reused\n' >"$log"
             if [ -n "$coverage" ]; then printf '%s\n' "$coverage" >>"$log"; fi
             if [ -n "$shader_coverage" ]; then printf '%s\n' "$shader_coverage" >>"$log"; fi
+            if [ -n "$archive_warning" ]; then printf '%s\n' "$archive_warning" >>"$log"; fi
+        fi
+        if [ -n "$archive_warning" ]; then
+            printf 'Metal prewarm: %s pipeline archive writes failed during preparation\n' "${archive_warning##* }" >&2
         fi
         if [ -z "${MIX_PREWARM_LOG_FILE:-}" ] && [ -n "$log" ]; then
             start_loading
@@ -265,7 +273,16 @@ total=$(printf '%s\n' "$summary" | sed -n 's/^pipelines  *\([0-9][0-9]*\) in the
 [ "$total" -ge "$resolved" ] || fail 'prebuild returned inconsistent pipeline coverage'
 coverage="mixVI prewarm coverage $resolved $total"
 shader_coverage=$(sed -n '/^mixVI shader coverage [0-9][0-9]* [0-9][0-9]*$/p' "$log" | tail -1)
-lost_entries=$(sed -n '/^mix_metal: prebuild archive queue .*[[:space:]]saturated_skips=[1-9][0-9]*/p; /^mix_metal: prebuild archive queue .*[[:space:]]rescue_dropped=[1-9][0-9]*/p' "$log")
+lost_entries=$(sed -nE '/^mix_metal: prebuild archive queue .*[[:space:]](saturated_skips|rescue_dropped)=[1-9][0-9]*/p' "$log")
+write_failures=$(sed -nE 's/^mix_metal: prebuild archive queue .* write_failures=([1-9][0-9]*) .*/\1/p' "$log" | tail -1)
+archive_warning=
+if [ -n "$write_failures" ]; then
+    sed -nE '/^mix_metal: binary archive (addition|replacement|serialization) failed/p' "$log" >&2
+    printf 'Metal prewarm: %s pipeline archive writes failed during preparation\n' "$write_failures" >&2
+    [ "$strict_archive_writes" != 1 ] || fail 'prebuild could not save every queued Metal pipeline'
+    archive_warning="mixVI archive write failures $write_failures"
+    printf '\n%s\n' "$archive_warning" >>"$log"
+fi
 if [ -n "$lost_entries" ]; then
     printf '%s\n' "$lost_entries" >&2
     fail 'prebuild could not save every queued Metal pipeline'
@@ -280,6 +297,7 @@ stamp=$(mktemp "$receipts/receipt.XXXXXXXX")
 {
     printf '%s\n' "$coverage"
     if [ -n "$shader_coverage" ]; then printf '%s\n' "$shader_coverage"; fi
+    if [ -n "$archive_warning" ]; then printf '%s\n' "$archive_warning"; fi
     if [ "$rebuild" = 1 ]; then printf '%s\n' "$build_dir"; fi
     printf '%s\n' "$shader_dir" "$archives"
 } >"$stamp"

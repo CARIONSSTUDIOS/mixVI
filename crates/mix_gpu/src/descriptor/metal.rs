@@ -5544,7 +5544,7 @@ mod tests {
         // SAFETY: a fresh allocation large enough to exceed the idle sweep's batch threshold.
         let base = unsafe { VirtualAlloc(std::ptr::null(), WRAPS * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(base, 0);
-        let handles: std::collections::HashSet<_> = (0..WRAPS)
+        let handles: Vec<_> = (0..WRAPS)
             .map(|index| {
                 let start = base + index * PAGE;
                 crate::metal::memory::wrap(start, PAGE);
@@ -5560,17 +5560,22 @@ mod tests {
         unsafe { heap.entries.add(1).write(entry) };
         heap.slot_wraps[1].store(meta.wrap_id, Ordering::Relaxed);
         heap.note_use_chunk(meta.wrap_id, 0);
-        let pinned = crate::metal_residency::candidates(&|_| false).into_iter()
-            .map(|c| c.handle).filter(|h| !handles.contains(h)).collect();
+        let resident = || -> std::collections::HashSet<_> {
+            crate::metal_residency::candidates(&|_| false).into_iter().map(|c| c.handle).collect()
+        };
+        let initial = resident();
+        assert!(handles.iter().all(|handle| initial.contains(handle)));
+        let pinned = initial.into_iter().filter(|handle| !handles.contains(handle)).collect();
         let frame = crate::frame::current().saturating_add(1_000);
         let before = crate::metal::memory::named_snapshot_kept();
         crate::metal::memory::evict_idle(frame, m, 100, &pinned);
         assert!(crate::metal::memory::named_snapshot_kept() > before, "the batched path ran");
-        assert!(crate::metal::pages::named_at(base as u64), "the live descriptor's pages remain named");
-        assert!(!crate::metal::pages::named_at((base + PAGE) as u64), "an unbound wrap is still reclaimed");
+        let after = resident();
+        assert!(after.contains(&handles[0]), "the live descriptor's backing stays resident");
+        assert!(!after.contains(&handles[1]), "an unbound wrap is still reclaimed");
         heap.slot_wraps[1].store(0, Ordering::Relaxed);
         crate::metal::memory::evict_idle(frame, m, 100, &pinned);
-        assert!(!crate::metal::pages::named_at(base as u64), "clearing the slot lets the next sweep reclaim the wrap");
+        assert!(!resident().contains(&handles[0]), "clearing the slot lets the next sweep reclaim the backing");
         crate::metal::memory::unwrap(base, WRAPS * PAGE);
         drop(heap);
         // SAFETY: the heap no longer references the range, and it has been unwrapped.

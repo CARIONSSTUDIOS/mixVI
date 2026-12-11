@@ -3050,7 +3050,7 @@ fn sweep(frame: u64, m: &super::Metal) {
     // the client kept the drawing (`MIX_METAL_KEEP_NAMED_RESIDENT`).
     let keep_named = super::budget::keep_named_resident();
     let in_slot = if keep_named {
-        trace_reap(frame, "named descriptor buffers", || slot_named_handles(frame))
+        trace_reap(frame, "named descriptor buffers", || named_handles_for_sweep(frame, &candidates))
     } else {
         Default::default()
     };
@@ -3114,6 +3114,47 @@ fn sweep(frame: u64, m: &super::Metal) {
     }
 }
 
+fn named_handles_for_sweep(frame: u64, candidates: &[super::budget::Candidate]) -> std::collections::HashSet<super::Handle> {
+    static MODE: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
+    match MODE.get_or_init(|| std::env::var_os("MIX_METAL_CANDIDATE_SLOT_SCAN")).as_deref() {
+        Some(value) if value == "verify" => verify_candidate_slot_scan(frame, candidates),
+        value if crate::switch::value_is_on(value) => candidate_slot_named_handles(frame, candidates),
+        _ => slot_named_handles(frame),
+    }
+}
+
+fn verify_candidate_slot_scan(frame: u64, candidates: &[super::budget::Candidate]) -> std::collections::HashSet<super::Handle> {
+    static CANDIDATES_FIRST: AtomicBool = AtomicBool::new(false);
+    let reference = || {
+        let start = std::time::Instant::now();
+        let handles = slot_named_handles(frame);
+        (handles, start.elapsed())
+    };
+    let filtered = || {
+        let start = std::time::Instant::now();
+        let handles = candidate_slot_named_handles(frame, candidates);
+        (handles, start.elapsed())
+    };
+    let ((mut reference, elapsed_reference), (filtered, elapsed_filtered)) =
+        if CANDIDATES_FIRST.fetch_xor(true, Ordering::Relaxed) {
+            let filtered = filtered();
+            (reference(), filtered)
+        } else {
+            (reference(), filtered())
+        };
+    let reference_only = candidates.iter().filter(|c| reference.contains(&c.handle) && !filtered.contains(&c.handle)).count();
+    let filtered_only = filtered.iter().filter(|h| !reference.contains(h)).count();
+    tracing::info!(
+        frame, candidates = candidates.len(), reference_only, filtered_only,
+        reference_us = elapsed_reference.as_micros() as u64,
+        filtered_us = elapsed_filtered.as_micros() as u64,
+        "metal candidate descriptor scan comparison"
+    );
+    // Slot bindings can change between snapshots. Preserve either scan's protections.
+    reference.extend(filtered);
+    reference
+}
+
 /// Every handle a live view heap's slot names: the wraps and the span buffers
 /// whose wrap instance id `crate::descriptor::metal::wraps_in_use` answers for.
 /// A sweep keeps these in the residency set (`MIX_METAL_KEEP_NAMED_RESIDENT`):
@@ -3125,23 +3166,57 @@ fn slot_named_handles(frame: u64) -> std::collections::HashSet<super::Handle> {
     if in_use.is_empty() {
         return handles;
     }
+    visit_wrap_backings(|wrap_id, handle| {
+        if in_use.contains(&wrap_id) {
+            handles.insert(handle);
+        }
+    });
+    handles
+}
+
+/// Only these backings can leave the set this sweep. Limit the descriptor
+/// scan to their wrap IDs while retaining the live slot check.
+pub(crate) fn candidate_slot_named_handles(
+    frame: u64,
+    candidates: &[super::budget::Candidate],
+) -> std::collections::HashSet<super::Handle> {
+    if candidates.is_empty() {
+        return Default::default();
+    }
+    let candidates: std::collections::HashSet<_> = candidates.iter().map(|c| c.handle).collect();
+    let mut wanted = std::collections::HashSet::new();
+    visit_wrap_backings(|wrap_id, handle| {
+        if candidates.contains(&handle) {
+            wanted.insert(wrap_id);
+        }
+    });
+    let in_use = trace_reap(frame, "candidate descriptor slot scan", || {
+        crate::descriptor::metal::wraps_in_use_among(&wanted)
+    });
+    let mut handles = std::collections::HashSet::new();
+    visit_wrap_backings(|wrap_id, handle| {
+        // A physical backing can gain another mapped wrap while the slots
+        // are scanned. Keep it this sweep if the new ID was outside the scan.
+        if candidates.contains(&handle) && (!wanted.contains(&wrap_id) || in_use.contains(&wrap_id)) {
+            handles.insert(handle);
+        }
+    });
+    handles
+}
+
+fn visit_wrap_backings(mut visit: impl FnMut(u64, super::Handle)) {
     {
         let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
         for w in map.values() {
-            if in_use.contains(&w.wrap_id) {
-                handles.insert(w.handle);
-            }
+            visit(w.wrap_id, w.handle);
         }
     }
     {
         let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
         for w in spans.values() {
-            if in_use.contains(&w.wrap_id) {
-                handles.insert(w.handle);
-            }
+            visit(w.wrap_id, w.handle);
         }
     }
-    handles
 }
 
 /// The ageing a sweep does whether or not the device is under pressure: every

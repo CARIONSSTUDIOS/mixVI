@@ -10,6 +10,8 @@ The checkout contains the runtime source, build scripts and launcher. A fresh se
 
 The first target is a stable 15 rendered FPS with timely texture loading and no motion ghosting. Once the same visible replays meet those conditions, the next target is 20 rendered FPS. [Current issues](docs/current-issues.md) · [Benchmark setup](docs/reproduce-mixvi.md)
 
+When the bank replay came under memory pressure, checking descriptor slots only for buffers eligible for eviction cut the median scan from 55.6 to 26.6 ms across 25 paired sweeps. The narrower scan kept every buffer the full scan protected. The switch remains opt-in while its effect on gameplay is measured. [Residency scan comparison](docs/reproduce-mixvi.md#candidate-only-buffer-residency-scan)
+
 The local NeonFrames page-table trial reached 13.33 median rendered FPS during one prison camera pan. It crashed in the opening during the repeat with the same read-only disk cache in both arms. The trial was removed from the active build. [NeonFrames comparison](docs/reproduce-mixvi.md#neonframes-comparison)
 
 The Metal command-stream cleanup raised the prison cell replay from 12.12 to 13.00 median rendered FPS with the same executable. The p95 frame interval rose from 104.2 to 140.7 ms. The opening arrest scene remained near 11 FPS and still showed a dark face. The switch stays off by default. [Command-stream comparison](docs/reproduce-mixvi.md#state-only-barrier-trial)

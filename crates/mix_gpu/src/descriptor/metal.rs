@@ -5814,11 +5814,15 @@ mod tests {
         assert!(wraps_in_use().contains(&meta.wrap_id), "the residency snapshot keeps a live descriptor backing");
         let wanted = std::collections::HashSet::from([meta.wrap_id]);
         assert_eq!(wraps_in_use_among(&wanted), wanted);
+        let handle = crate::metal::memory::translate(at, 4096).expect("mapped buffer").handle;
+        let candidate = crate::metal::budget::Candidate { handle, bytes: 1 << 16, last_used: 0, span: (0, 0) };
+        assert_eq!(crate::metal::memory::candidate_slot_named_handles(0, &[candidate]), std::collections::HashSet::from([handle]));
         let unrelated = std::collections::HashSet::from([meta.wrap_id + 1]);
         assert!(!wraps_in_use_among(&unrelated).contains(&meta.wrap_id), "a snapshot is limited to its candidates");
         h.slot_wraps[3].store(0, Ordering::Relaxed);
         assert!(!wraps_in_use().contains(&meta.wrap_id), "an old reverse-index entry alone keeps no backing resident");
         assert!(wraps_in_use_among(&wanted).is_empty(), "a candidate's stale chunk never keeps the backing by itself");
+        assert!(crate::metal::memory::candidate_slot_named_handles(0, &[candidate]).is_empty());
         h.slot_wraps[3].store(meta.wrap_id, Ordering::Relaxed);
         let before = forgotten();
         crate::metal::memory::unwrap(at as usize, 0);

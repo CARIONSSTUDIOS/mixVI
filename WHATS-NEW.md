@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Metal buffer residency checks (12 December 2026)
+
+The opt-in residency scan checks descriptor slots for buffers eligible for eviction. In 25 paired sweeps during a visible replay, the scan protected every buffer the full scan protected and cut median scan time from 55.6 to 26.6 ms. Gameplay performance still needs a comparison with one scan per run. [Measurements](docs/reproduce-mixvi.md#candidate-only-buffer-residency-scan)
+
 ## Physical-page waits (12 December 2026)
 
 The DirectStorage physical-page path validates the whole request before consuming any pending GPU waits. An invalid request leaves the waits available to later reads of the valid pages. The regression and all 25 XMem tests passed in Wine 11 under Rosetta 2. [Validation](docs/reproduce-mixvi.md#physical-page-waits)

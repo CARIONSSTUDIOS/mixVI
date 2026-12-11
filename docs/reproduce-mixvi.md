@@ -674,6 +674,23 @@ For a visible trial, use `MIX_METAL_EVICT_NAMED_SNAPSHOT=1` and `MIX_METAL_SCAN_
 
 The idle eviction check now looks for any live descriptor binding once when named residency protection is enabled. Run `tools/macos/test-wine.sh --release -p mix_gpu --lib one_named_wrap_check_protects_the_same_read_and_write_slots -- --nocapture --test-threads=1` with the native bridge configured. The fixture covers 192 candidate IDs across eight chunks, including read-only views, UAVs, stale index entries and unseen IDs. Both versions kept the same 128 live IDs. The three process runs measured 0.50–1.24 ms for the previous checks and 0.17–0.36 ms for the single check. With named protection disabled, a separate native sweep test verified the existing UAV protection. Use `idle wrap eviction` timings in a visible replay to measure the effect on frame pacing.
 
+#### Candidate-only buffer residency scan
+
+Set `MIX_METAL_CANDIDATE_SLOT_SCAN=verify` to compare the full descriptor scan with the scan limited to backing buffers eligible for eviction. Each sweep alternates scan order and keeps every buffer either scan protects. Read `reference_us`, `filtered_us`, `reference_only` and `filtered_only` from the comparison lines. For a visible comparison of one scan at a time, use `0` and `1` with otherwise identical settings. Both modes reuse the same preparation receipt.
+
+One 1,190-second visible M4 replay used Wine 11 under Rosetta 2, 1080p spatial MetalFX and active frame generation. It reached the bank teller, captured the return to the prison office and exited at its time bound with zero logged Metal command errors. Preparation resolved 28,163 of 28,164 records with zero archive write failures. The 25 paired sweeps covered up to 3,499 candidate buffers. Median scan time was 55.6 ms for the full scan and 26.6 ms for the candidate-only scan. No candidates were protected only by the full scan. The candidate-only scan protected one additional buffer during the return to prison.
+
+| Game-clock window | Median rendered FPS | P95 present interval | P99 present interval | Longest gap | Median GPU busy |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Opening, +60 to +95 s | 13.96 | 114.7 ms | 161.1 ms | 340.9 ms | 60.2 ms |
+| Prison cell, +440 to +475 s | 12.43 | 88.6 ms | 96.9 ms | 136.3 ms | 79.5 ms |
+| Bank, +860 to +1,000 s | 7.39 | 445.8 ms | 723.2 ms | 1,108.4 ms | 96.0 ms |
+| Teller, +960 to +1,000 s | 7.55 | 442.8 ms | 723.2 ms | 794.8 ms | 95.3 ms |
+
+Peak sampled title Metal allocation was 8,802 MiB and process RSS was 4,142 MiB. System swap rose from 3,526 to 9,371 MiB. Frame generation recorded 12,526 extra presents and zero timing skips. The native arrest capture still showed black skin, and the native teller capture still showed clipped highlights. The timing table describes the diagnostic with both scans active. Measure the gameplay effect with one scan per run.
+
+The native Metal fixture `slots_made_from_a_wrap_are_null_once_it_goes` passed under Wine 11. It also verifies that the candidate scan protects a live descriptor and allows an unbound backing to remain eligible for eviction. The launcher fixture verifies that changing the scan mode reuses the prepared shader and pipeline receipt.
+
 #### Deferred descriptor cleanup
 
 In the visible idle-wrap comparison above, the deferred ID phase reached 83.8 ms in the control and 86.4 ms in the trial. That phase also handles completed GPU tokens and page-table IDs. The `deferred descriptor cleanup` timing measures the heap work separately. Set `MIX_METAL_BATCH_FORGET_WRAPS=1` to trial clearing completed wraps together.

@@ -6827,39 +6827,40 @@ static NTSTATUS begin_submit(void *p)
 }
 
 // `MIX_METAL_IMP_CACHE=1`: the four MTLComputeCommandEncoder methods a
-// dispatch calls and the indirect draw methods of a render pass are looked up
-// once per encoder class with `methodForSelector:` and then called through the
-// IMP, so encoding a frame stops paying an `objc_msgSend` class lookup on each
-// one. Off by default; an unresolved IMP means the message send, so the switch
-// only changes the calls it resolved (macbox-gdk 78666b3 and abc9ac6).
-static int imp_cache = -1;
+// dispatch calls are cached by encoder class on each submission thread. The
+// indirect draw methods are resolved for each run of records. Unresolved IMPs
+// use the original message send (macbox-gdk 78666b3 and abc9ac6).
 static int imp_cache_on(void)
 {
-    if (imp_cache < 0) {
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
         const char *v = getenv("MIX_METAL_IMP_CACHE");
-        imp_cache = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
-        if (imp_cache) fprintf(stderr, "mix_metal: IMP cache on (compute dispatch and indirect draw)\n");
-    }
-    return imp_cache;
+        enabled = v && v[0] && strcmp(v, "0") != 0;
+        if (enabled) fprintf(stderr, "mix_metal: IMP cache on (compute dispatch and indirect draw)\n");
+    });
+    return enabled;
 }
 
-static void (*fn_c_pipe)(id, SEL, id<MTLComputePipelineState>);
-static void (*fn_c_boff)(id, SEL, NSUInteger, NSUInteger);
-static void (*fn_c_disp)(id, SEL, MTLSize, MTLSize);
-static void (*fn_c_idisp)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize);
+struct compute_imp_cache {
+    __unsafe_unretained Class encoder_class;
+    void (*set_pipeline)(id, SEL, id<MTLComputePipelineState>);
+    void (*set_arguments_offset)(id, SEL, NSUInteger, NSUInteger);
+    void (*dispatch)(id, SEL, MTLSize, MTLSize);
+    void (*dispatch_indirect)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize);
+};
 
-/// Resolves the compute encoder's IMPs for its class the first time one is
-/// needed, and again only if a later encoder is of another class.
-static void compute_imp_resolve(id<MTLComputeCommandEncoder> enc)
+// A parallel worker can open a different encoder class while another worker
+// is dispatching. Keep the class and all its IMPs in that worker's cache.
+static void compute_imp_resolve(struct compute_imp_cache *cache, id<MTLComputeCommandEncoder> enc)
 {
-    static Class cached = Nil;
-    if (!imp_cache_on()) return;
-    if (fn_c_pipe && object_getClass((id)enc) == cached) return;
-    cached = object_getClass((id)enc);
-    fn_c_pipe = (void (*)(id, SEL, id<MTLComputePipelineState>))[(id)enc methodForSelector:@selector(setComputePipelineState:)];
-    fn_c_boff = (void (*)(id, SEL, NSUInteger, NSUInteger))[(id)enc methodForSelector:@selector(setBufferOffset:atIndex:)];
-    fn_c_disp = (void (*)(id, SEL, MTLSize, MTLSize))[(id)enc methodForSelector:@selector(dispatchThreadgroups:threadsPerThreadgroup:)];
-    fn_c_idisp = (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize))[(id)enc
+    Class encoder_class = object_getClass((id)enc);
+    if (cache->encoder_class == encoder_class) return;
+    cache->encoder_class = encoder_class;
+    cache->set_pipeline = (void (*)(id, SEL, id<MTLComputePipelineState>))[(id)enc methodForSelector:@selector(setComputePipelineState:)];
+    cache->set_arguments_offset = (void (*)(id, SEL, NSUInteger, NSUInteger))[(id)enc methodForSelector:@selector(setBufferOffset:atIndex:)];
+    cache->dispatch = (void (*)(id, SEL, MTLSize, MTLSize))[(id)enc methodForSelector:@selector(dispatchThreadgroups:threadsPerThreadgroup:)];
+    cache->dispatch_indirect = (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize))[(id)enc
         methodForSelector:@selector(dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:)];
 }
 
@@ -7102,16 +7103,21 @@ static NTSTATUS submit(void *p)
                     (bmode & BARRIER_EVERY) != 0, (bmode & BARRIER_FORCE_RO) != 0,
                     (bmode & BARRIER_FORCE_DIRTY) != 0, (bmode & BARRIER_FORCE_BATCH) != 0);
         }
+        static _Thread_local struct compute_imp_cache thread_compute_imps;
+        static const struct compute_imp_cache no_compute_imps;
+        const int use_imp_cache = imp_cache_on();
+        struct compute_imp_cache *active_compute_imps = use_imp_cache ? &thread_compute_imps : NULL;
+        const struct compute_imp_cache *compute_imps = active_compute_imps ?: &no_compute_imps;
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; cur_ctlab_len = 0; } while (0)
 // The hot compute calls, through the IMP when `MIX_METAL_IMP_CACHE=1` has
 // resolved it and as the message send when it has not.
-#define C_PIPE(obj) do { if (fn_c_pipe) fn_c_pipe(compute, @selector(setComputePipelineState:), (obj)); \
+#define C_PIPE(obj) do { if (compute_imps->set_pipeline) compute_imps->set_pipeline(compute, @selector(setComputePipelineState:), (obj)); \
             else [compute setComputePipelineState:(obj)]; } while (0)
-#define C_BOFF2(off) do { if (fn_c_boff) fn_c_boff(compute, @selector(setBufferOffset:atIndex:), (NSUInteger)(off), 2); \
+#define C_BOFF2(off) do { if (compute_imps->set_arguments_offset) compute_imps->set_arguments_offset(compute, @selector(setBufferOffset:atIndex:), (NSUInteger)(off), 2); \
             else [compute setBufferOffset:(off) atIndex:2]; } while (0)
-#define C_DISPATCH(g, t) do { if (fn_c_disp) fn_c_disp(compute, @selector(dispatchThreadgroups:threadsPerThreadgroup:), (g), (t)); \
+#define C_DISPATCH(g, t) do { if (compute_imps->dispatch) compute_imps->dispatch(compute, @selector(dispatchThreadgroups:threadsPerThreadgroup:), (g), (t)); \
             else [compute dispatchThreadgroups:(g) threadsPerThreadgroup:(t)]; } while (0)
-#define C_IDISPATCH(buf, off, t) do { if (fn_c_idisp) fn_c_idisp(compute, \
+#define C_IDISPATCH(buf, off, t) do { if (compute_imps->dispatch_indirect) compute_imps->dispatch_indirect(compute, \
             @selector(dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:), (buf), (NSUInteger)(off), (t)); \
             else [compute dispatchThreadgroupsWithIndirectBuffer:(buf) indirectBufferOffset:(off) threadsPerThreadgroup:(t)]; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); memset(cur_rtlab_len, 0, sizeof(cur_rtlab_len)); memset(cur_vb, 0, sizeof(cur_vb)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_nviewports = 0; cur_nscissors = 0; } while (0)
@@ -7186,7 +7192,8 @@ static NTSTATUS submit(void *p)
             } else \
             compute = [commands computeCommandEncoderWithDispatchType:(serial_compute || (bmode & BARRIER_EVERY)) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             if (labels_enabled()) compute.label = [NSString stringWithFormat:@"c%llu", first_pipeline(stream, at, stream_words, 0)]; \
-            ENC_OPEN(compute); st_cenc++; compute_imp_resolve(compute); }
+            ENC_OPEN(compute); st_cenc++; \
+            if (active_compute_imps) compute_imp_resolve(active_compute_imps, compute); }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
             if (pt_buf && pt_n < PT_ENCODERS) { \
                 MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor]; \
@@ -7404,7 +7411,7 @@ static NTSTATUS submit(void *p)
                     // the message send when the switch is off.
                     MTLPrimitiveType prim = (MTLPrimitiveType)o[8];
                     SEL sel = @selector(drawPrimitives:indirectBuffer:indirectBufferOffset:);
-                    void (*fn)(id, SEL, MTLPrimitiveType, id<MTLBuffer>, NSUInteger) = imp_cache_on()
+                    void (*fn)(id, SEL, MTLPrimitiveType, id<MTLBuffer>, NSUInteger) = use_imp_cache
                         ? (void (*)(id, SEL, MTLPrimitiveType, id<MTLBuffer>, NSUInteger))[(id)render methodForSelector:sel]
                         : NULL;
                     for (u64 r = 0; r < records; r++) {
@@ -7418,7 +7425,7 @@ static NTSTATUS submit(void *p)
                     __unsafe_unretained id<MTLBuffer> ibuf = OBJ(o[10]);
                     NSUInteger ioff = (NSUInteger)o[11];
                     SEL sel = @selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:);
-                    void (*fn)(id, SEL, MTLPrimitiveType, MTLIndexType, id<MTLBuffer>, NSUInteger, id<MTLBuffer>, NSUInteger) = imp_cache_on()
+                    void (*fn)(id, SEL, MTLPrimitiveType, MTLIndexType, id<MTLBuffer>, NSUInteger, id<MTLBuffer>, NSUInteger) = use_imp_cache
                         ? (void (*)(id, SEL, MTLPrimitiveType, MTLIndexType, id<MTLBuffer>, NSUInteger, id<MTLBuffer>, NSUInteger))[(id)render methodForSelector:sel]
                         : NULL;
                     for (u64 r = 0; r < records; r++) {
@@ -7431,7 +7438,7 @@ static NTSTATUS submit(void *p)
                     MTLSize obj_tg = MTLSizeMake(1, 1, 1);
                     MTLSize mesh_tg = MTLSizeMake(o[8], o[9], o[10]);
                     SEL sel = @selector(drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:);
-                    void (*fn)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize, MTLSize) = imp_cache_on()
+                    void (*fn)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize, MTLSize) = use_imp_cache
                         ? (void (*)(id, SEL, id<MTLBuffer>, NSUInteger, MTLSize, MTLSize))[(id)render methodForSelector:sel]
                         : NULL;
                     for (u64 r = 0; r < records; r++) {

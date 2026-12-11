@@ -34,6 +34,12 @@ tools/macos/test-wine.sh -p mix_gpu --lib metal:: -- --test-threads=1 --nocaptur
 
 Check the output for `SKIPPED` lines. A fixture that reports `no Metal bridge` did not exercise the GPU. The Wine runner locates the converter in the local toolkit installed by setup.
 
+### Parallel Metal dispatches
+
+Run the `indirect_dispatches_run_their_clamped_records_up_to_the_count` fixture with `MIX_METAL_IMP_CACHE=0` and `1`. Build with `MIX_HELPER_DXC` set to the launcher's DXC helper. Four threads encode pre-enqueued Metal command buffers in parallel. Each buffer must complete 195 compute groups with zero Metal command errors. Measure frame pacing in a matched, visible gameplay replay.
+
+On the base M4, all four buffers returned 195 groups with either setting. The indirect draw fixture also passed in both settings.
+
 ### NaN handling in Metal shaders
 
 MIXVI PR #134 adds the opt-in `MIX_NAN_SAFE_MINMAX=1` for explicit handling of NaN values in shader minimum, maximum and saturation operations. It uses a separate shader-cache key. The Direct3D rules preserve the numeric operand when only one is NaN and clamp a NaN to zero. [Direct3D float rules](https://learn.microsoft.com/en-us/windows/win32/direct3d11/floating-point-rules) · [Saturation](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/saturate)

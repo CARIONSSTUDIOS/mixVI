@@ -1447,6 +1447,46 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
     assert_eq!(m.errors(), 0);
     assert_eq!(memory.words()[0x400 / 4], 4, "the direct dispatch reads the GPU-written count");
 
+    // Each worker opens multiple compute encoders with the same methods and
+    // a separate counter. Use the native reservation path for parallel encodes.
+    const WORKERS: usize = 4;
+    const DISPATCHES: u32 = 192;
+    const PARALLEL_COUNTERS: usize = 0x500;
+    memory.words()[PARALLEL_COUNTERS / 4..][..WORKERS].fill(0);
+    let work: Vec<_> = (0..WORKERS).map(|worker| {
+        let counter = (w.gpu + (PARALLEL_COUNTERS + 4 * worker) as u64).to_le_bytes();
+        let mut stream = Stream::default();
+        for _ in 0..DISPATCHES / 2 {
+            stream.dispatch(pipeline.handle, pipeline.threads, (0, 0), &counter, [1, 1, 1]);
+            stream.dispatch(pipeline.handle, pipeline.threads, (0, 0), &counter, [1, 1, 1]);
+            stream.compute_boundary();
+        }
+        let what = stream::Indirect::Dispatch {
+            pipeline: pipeline.handle, threads: pipeline.threads, heaps: (0, 0), arguments: &counter,
+        };
+        stream.indirect(what, (w.handle, 0), 16, 1, None, 1 << 20);
+        (m.begin_submit().expect("reserve an ordered command buffer"), stream)
+    }).collect();
+    let &((_, last_serial), _) = work.last().expect("four reserved command buffers");
+    let start = std::sync::Barrier::new(WORKERS);
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = work.into_iter().map(|((handle, serial), mut stream)| {
+            let start = &start;
+            scope.spawn(move || {
+                let words = stream.sealed();
+                start.wait();
+                assert_eq!(m.submit_words_enqueued(words, handle, serial), Ok(serial));
+            })
+        }).collect();
+        for job in jobs {
+            job.join().unwrap();
+        }
+    });
+    assert!(m.wait(last_serial, Duration::from_secs(5)) >= last_serial);
+    assert_eq!(m.errors(), 0);
+    assert_eq!(memory.words()[PARALLEL_COUNTERS / 4..][..WORKERS], [DISPATCHES + 3; WORKERS]);
+    println!("Parallel Metal encode: {WORKERS} streams, {} groups completed in each", DISPATCHES + 3);
+
     m.release(w.handle);
     m.release(pipeline.handle);
 }

@@ -908,6 +908,10 @@ Run `sh tools/macos/test-wine.sh --release -p mix_hle --lib modules::dstorage --
 
 All 35 DirectStorage tests passed under Wine and Rosetta 2 on the base M4. With the option enabled, the normal launcher freshly translated 25,709 shader containers and reported 195 refusals. The strict packed-graphics profile resolved 28,163 of 28,164 pipeline records in 107.1 seconds with zero archive write failures, after the 485.8-second shader pass. It kept the restored opening priority list byte for byte. The second preparation reused the receipt. This run ended before the title opened.
 
+The per-worker option also applies to packed SSD pages selected by `MIX_DSTORAGE_READ_CACHE`. It opens an independent handle to the already-validated cache file for each worker and keeps the original shared handle as fallback. An incomplete cache read still retries the full range from the title archive. The 37-test Wine and Rosetta 2 run verified distinct cache handles and identical returned bytes.
+
+For a visible packed-cache comparison, set `MIX_DSTORAGE_TRACE_FILE` to the title's archive path and `MIX_LOG=info,mix_hle::asset_reads=trace` to record completed reads. Use `tools/macos/pack-dstorage-cache.sh` to copy the selected ranges to the internal SSD. Point `MIX_DSTORAGE_READ_CACHE` at that local cache in both arms. Toggle the worker handle option and compare SSD hits, read time and frame gaps on the same route. Keep the packed data and trace outside Git.
+
 ### larp's code patches and the DirectStorage store
 
 Two pieces of larp (a GPL-3.0 Windows fork of VIctory, GIMZZY build) run on the Mac. The standard launcher turns both on when it can.

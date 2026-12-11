@@ -1694,40 +1694,56 @@ mod worker_handles {
         })
     }
 
-    pub(super) struct Handles {
-        wide_path: Vec<u16>,
+    #[derive(Default)]
+    pub(super) struct FileHandles {
         opened: Mutex<HashMap<ThreadId, Option<Arc<std::fs::File>>>>,
     }
 
-    impl Handles {
-        pub(super) fn new(wide_path: Vec<u16>) -> Self {
-            Self { wide_path, opened: Mutex::new(HashMap::new()) }
-        }
-
+    impl FileHandles {
         /// Open once per worker for this file. Leaving the lock before the
         /// open and the read lets each worker issue I/O independently.
-        pub(super) fn get(&self) -> Option<Arc<std::fs::File>> {
+        pub(super) fn get_or_open(
+            &self,
+            open: impl FnOnce() -> Option<std::fs::File>,
+        ) -> Option<Arc<std::fs::File>> {
             let id = thread::current().id();
             if let Some(file) = self.opened.lock().unwrap_or_else(|e| e.into_inner()).get(&id) {
                 return file.clone();
             }
-            const GENERIC_READ: u32 = 0x8000_0000;
-            const FILE_SHARE_READ: u32 = 1;
-            const OPEN_EXISTING: u32 = 3;
-            let handle = super::super::files::CreateFileW(
-                self.wide_path.as_ptr(),
-                GENERIC_READ,
-                FILE_SHARE_READ,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                0,
-                std::ptr::null_mut(),
-            );
-            // SAFETY: a handle we just opened and nobody else owns.
-            let file = (handle as isize != -1)
-                .then(|| Arc::new(unsafe { std::fs::File::from_raw_handle(handle) }));
+            let file = open().map(Arc::new);
             self.opened.lock().unwrap_or_else(|e| e.into_inner()).insert(id, file.clone());
             file
+        }
+    }
+
+    pub(super) struct Handles {
+        wide_path: Vec<u16>,
+        files: FileHandles,
+    }
+
+    impl Handles {
+        pub(super) fn new(wide_path: Vec<u16>) -> Self {
+            Self { wide_path, files: FileHandles::default() }
+        }
+
+        pub(super) fn get(&self) -> Option<Arc<std::fs::File>> {
+            self.files.get_or_open(|| {
+                const GENERIC_READ: u32 = 0x8000_0000;
+                const FILE_SHARE_READ: u32 = 1;
+                const OPEN_EXISTING: u32 = 3;
+                let handle = super::super::files::CreateFileW(
+                    self.wide_path.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                );
+                // SAFETY: a handle we just opened and nobody else owns.
+                (handle as isize != -1)
+                    .then(|| unsafe { std::fs::File::from_raw_handle(handle) })
+            })
         }
     }
 }
@@ -1751,11 +1767,8 @@ fn read_into(
         stage_stats::note_offset(source.id, request.offset, out.len() as u64);
     }
     let started = std::time::Instant::now();
-    let mut done = 0;
     let cached = source.read_cache.is_some_and(|cache| {
-        let hit = cache.range(request.offset, out.len()).is_some_and(|(file, offset)| {
-            read_file(file, offset, out, &mut done).is_ok()
-        });
+        let hit = cache.read(request.offset, out);
         if hit {
             CACHE_HITS.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -1763,11 +1776,11 @@ fn read_into(
         }
         hit
     });
+    let mut done = if cached { out.len() } else { 0 };
     let result = if cached {
         Ok(())
     } else {
         // A partial SSD read may have written a prefix. Retry the entire request.
-        done = 0;
         let worker_file = source.worker_files.as_ref().and_then(worker_handles::Handles::get);
         let file = worker_file.as_deref().unwrap_or(&source.file);
         read_file(file, request.offset, out, &mut done)

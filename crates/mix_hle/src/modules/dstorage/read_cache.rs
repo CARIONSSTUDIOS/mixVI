@@ -4,9 +4,14 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::os::windows::fs::FileExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::UNIX_EPOCH;
+use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile};
+
+use super::{read_file, worker_handles};
 
 const BLOCK: u64 = 64 * 1024;
 const INDEX_LIMIT: u64 = 1 << 20;
@@ -17,6 +22,7 @@ pub(super) struct ReadCache {
     source_modified: u64,
     pages: Vec<u64>,
     data: File,
+    workers: Option<worker_handles::FileHandles>,
 }
 
 impl ReadCache {
@@ -87,6 +93,7 @@ impl ReadCache {
             source_modified,
             pages,
             data,
+            workers: worker_handles::on().then(worker_handles::FileHandles::default),
         })
     }
 
@@ -111,9 +118,35 @@ impl ReadCache {
             && original == copied
     }
 
+    pub(super) fn read(&self, offset: u64, out: &mut [u8]) -> bool {
+        let Some((original, offset)) = self.range(offset, out.len()) else {
+            return false;
+        };
+        let worker = self.workers.as_ref().and_then(|workers| workers.get_or_open(|| self.open_reader()));
+        let file = worker.as_deref().unwrap_or(original);
+        let mut done = 0;
+        read_file(file, offset, out, &mut done).is_ok()
+    }
+
+    fn open_reader(&self) -> Option<File> {
+        // Reopen the verified object itself. A replaced file at the same path
+        // must not supply pages for the original cache index.
+        // SAFETY: data owns the original live handle. On success ReOpenFile
+        // returns a separate handle that will be owned by the returned File.
+        unsafe {
+            let handle = ReOpenFile(
+                self.data.as_raw_handle(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                0,
+            );
+            (handle != INVALID_HANDLE_VALUE).then(|| File::from_raw_handle(handle))
+        }
+    }
+
     /// A hit covers the entire request, including any crossed page boundary.
     /// A missing page prevents reading unrelated bytes from the next packed page.
-    pub(super) fn range(&self, offset: u64, len: usize) -> Option<(&File, u64)> {
+    fn range(&self, offset: u64, len: usize) -> Option<(&File, u64)> {
         let end = offset.checked_add(len as u64)?;
         if len == 0 || end > self.source_len {
             return None;
@@ -155,6 +188,35 @@ mod tests {
         let single = ReadCache::load_set(&dir.path().join("first"));
         assert_eq!(single.len(), 1);
         assert!(single.contains_key("g:\\first.rpf"));
+    }
+
+    #[test]
+    fn each_worker_reopens_the_same_cache_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pages.dat");
+        std::fs::write(&path, vec![42; BLOCK as usize]).unwrap();
+        let cache = ReadCache {
+            source_path: String::new(),
+            source_len: BLOCK,
+            source_modified: 0,
+            pages: vec![0],
+            data: File::open(path).unwrap(),
+            workers: Some(worker_handles::FileHandles::default()),
+        };
+        std::thread::scope(|scope| {
+            let read = || {
+                let mut byte = [0];
+                assert!(cache.read(128, &mut byte));
+                assert_eq!(byte, [42]);
+                let original = cache.data.as_raw_handle();
+                let reader = cache.workers.as_ref().unwrap().get_or_open(|| cache.open_reader()).unwrap();
+                assert_ne!(original, reader.as_raw_handle());
+                reader.as_raw_handle() as usize
+            };
+            let first = scope.spawn(read);
+            let second = scope.spawn(read);
+            assert_ne!(first.join().unwrap(), second.join().unwrap());
+        });
     }
 
     #[test]

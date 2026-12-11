@@ -1911,6 +1911,15 @@ struct macdrv_functions {
     void (*on_main_thread)(dispatch_block_t block);
 };
 static struct macdrv_functions *macdrv;
+// Upstream Wine uses a separate client-surface API. The Wine 12 build exports
+// only the window operations the native bridge needs.
+struct mixvi_macdrv_window_functions {
+    void *(*create_metal_view)(void *hwnd, void *device);
+    void *(*get_metal_layer)(void *view);
+    void (*on_main_thread)(dispatch_block_t block);
+};
+static const struct mixvi_macdrv_window_functions *mixvi_macdrv_window;
+static void (*window_main_thread)(dispatch_block_t block);
 static CAMetalLayer *layer;
 static void *metal_view;
 static _Atomic float fullscreen_aspect;
@@ -2244,7 +2253,7 @@ static void restore_window_frame(NSWindow *window)
 static CGSize fit_layer(void)
 {
     __block CGSize size;
-    macdrv->on_main_thread(^{
+    window_main_thread(^{
         CGSize points = layer.bounds.size;
         CGFloat scale = layer.contentsScale;
         CGSize pixels = mfx_drawable_size.width > 0 ? mfx_drawable_size
@@ -2550,26 +2559,34 @@ static NTSTATUS make_layer(void *p)
             SAY(a->err, "no device yet");
             return 0;
         }
-        if (!macdrv) macdrv = dlsym(RTLD_DEFAULT, "macdrv_functions");
-        if (!macdrv) {
-            SAY(a->err, "winemac's macdrv_functions not found");
-            return 0;
-        }
         if (!layer) {
-            void *data = macdrv->get_win_data((void *)a->hwnd);
-            if (!data) {
-                SAY(a->err, "no winemac data for the window");
+            if (!macdrv) macdrv = dlsym(RTLD_DEFAULT, "macdrv_functions");
+            if (!macdrv && !mixvi_macdrv_window)
+                mixvi_macdrv_window = dlsym(RTLD_DEFAULT, "mixvi_macdrv_window_functions_v1");
+            if (macdrv) {
+                void *data = macdrv->get_win_data((void *)a->hwnd);
+                if (!data) {
+                    SAY(a->err, "no winemac data for the window");
+                    return 0;
+                }
+                void *view = *(void **)((char *)data + 24);
+                metal_view = view ? macdrv->view_create_metal_view(view, (__bridge void *)device) : NULL;
+                layer = metal_view ? (__bridge CAMetalLayer *)macdrv->view_get_metal_layer(metal_view) : nil;
+                macdrv->release_win_data(data);
+                window_main_thread = macdrv->on_main_thread;
+            } else if (mixvi_macdrv_window) {
+                metal_view = mixvi_macdrv_window->create_metal_view((void *)a->hwnd, (__bridge void *)device);
+                layer = metal_view ? (__bridge CAMetalLayer *)mixvi_macdrv_window->get_metal_layer(metal_view) : nil;
+                window_main_thread = mixvi_macdrv_window->on_main_thread;
+            } else {
+                SAY(a->err, "no compatible winemac window interface");
                 return 0;
             }
-            void *view = *(void **)((char *)data + 24);
-            metal_view = view ? macdrv->view_create_metal_view(view, (__bridge void *)device) : NULL;
-            layer = metal_view ? (__bridge CAMetalLayer *)macdrv->view_get_metal_layer(metal_view) : nil;
-            macdrv->release_win_data(data);
             if (!layer) {
-                SAY(a->err, view ? "no Metal layer on the window's view" : "the window has no view yet");
+                SAY(a->err, "no Metal layer on the window's view yet");
                 return 0;
             }
-            macdrv->on_main_thread(^{
+            window_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
                 if (framegen_enabled() && fg_present_tuned()) {
                     // maximumDrawableCount is clamped to [2, 3] and setting 4 raises
@@ -2640,7 +2657,7 @@ static NTSTATUS make_layer(void *p)
                 // while a windowed run of the same build went past it. Moved
                 // off the displays instead, the window stays visible and
                 // opaque, and nothing of it shows anywhere.
-                macdrv->on_main_thread(^{
+                window_main_thread(^{
                     NSWindow *window = ((__bridge NSView *)metal_view).window;
                     window.ignoresMouseEvents = YES;
                     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];

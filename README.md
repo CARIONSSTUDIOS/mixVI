@@ -144,6 +144,8 @@ If the frame rate drops when the game window is hidden or covered, check that th
 
 The benchmark reports separate timeouts for shader preparation and Wine startup. A runtime installed in the per-user cache reached the opening close-ups on the base M4 after the macOS loader stalled when opening Wine in a Documents checkout. [Opening test and startup logs](docs/reproduce-mixvi.md#repeat-a-bounded-opening-test)
 
+The Wine 12.0-rc1 build is available as a trial for the native Metal profile. It runs the x86-64 title under Rosetta 2 through a separate Wine prefix. [Build and test Wine 12](docs/reproduce-mixvi.md#try-wine-12-under-rosetta-2)
+
 ## Documentation
 
 - [docs/reproduce-mixvi.md](docs/reproduce-mixvi.md): set-up, test routes, and every change with its measurements.

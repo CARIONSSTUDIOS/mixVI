@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Wine 12 trial (11 December 2026)
+
+The opt-in Wine 12.0-rc1 build restores the Unix-call export and adds a window adapter for the native Metal bridge. On a base M4, it presented the opening at 1080p with MetalFX and measured 12.00 rendered FPS against 12.11 on CrossOver Wine 11.0. Both runs reproduced the black skin shading in the same arrest shot. [Wine 12 setup and verification](docs/reproduce-mixvi.md#try-wine-12-under-rosetta-2)
+
 ## Sparse residency checks (11 December 2026)
 
 The opt-in descriptor lookup avoids walking an entire historical index for a small eviction candidate set. In the M4 fixture, lookup fell from about 5.4 ms to 0.08 ms while keeping the same 128 live buffers resident. [Residency measurements](docs/reproduce-mixvi.md#batched-idle-wrap-descriptor-checks)

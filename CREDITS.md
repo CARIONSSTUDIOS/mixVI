@@ -10,6 +10,6 @@
 - lilshit123 contributed the opt-in shader NaN handling for native Metal (PR #134).
 - froziiik contributed the MetalFX frame-generation experiment (`46db9f55`) and its rollback after startup faults and gameplay hangs (`dd7dd8b0`).
 - The broader VIctory work includes contributions from hyphennn, Belobug, DexNom, myokex, avatarmanz, 64bitMango, darkworldhm, trustno1-coder, and paveledits (ScarlettMac).
-- CodeWeavers and the Wine contributors maintain the CrossOver Wine source used by setup. SDL contributors provide the controller library.
+- CodeWeavers and the Wine contributors maintain the CrossOver Wine source used by setup. The Wine 12 trial carries CodeWeavers’ Unix-call export for MIXVI’s native bridges. SDL contributors provide the controller library.
 
 See the attribution in source comments and commit messages for individual ports. The project licence is [GPL-3.0](LICENSE).

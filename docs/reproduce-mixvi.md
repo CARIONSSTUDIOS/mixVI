@@ -34,6 +34,34 @@ tools/macos/test-wine.sh -p mix_gpu --lib metal:: -- --test-threads=1 --nocaptur
 
 Check the output for `SKIPPED` lines. A fixture that reports `no Metal bridge` did not exercise the GPU. The Wine runner locates the converter in the local toolkit installed by setup.
 
+### Try Wine 12 under Rosetta 2
+
+The launcher uses CrossOver 26.3 with Wine 11.0 by default. Build the Wine 12.0-rc1 trial after `./setup.sh`. Choose a build directory on a volume that supports Unix symlinks, such as APFS. Use separate absolute build and installation paths without spaces. [WineHQ release notes](https://www.winehq.org/news/2026120401)
+
+```sh
+build="$HOME/Library/Caches/mixVI/wine12-build"
+installed="$HOME/Library/Caches/mixVI/wine-12.0-rc1"
+tools/macos/build-wine-12.sh "$build" "$installed"
+export WINE="$installed/bin/wine"
+export WINESERVER="$installed/bin/wineserver"
+export WINEPREFIX="$HOME/Library/Caches/mixVI/wineprefix-12.0-rc1"
+WINEDLLOVERRIDES='mscoree,mshtml=;winedbg.exe=d' "$WINE" wineboot --init
+"$WINE" cmd /c ver
+```
+
+The build keeps the Rosetta host-mapping change, ports the controller and Mac app hooks, and uses upstream Wine’s mapped-view tree. The native Metal and thread QoS bridges require the CrossOver `__wine_unix_call` export, which the trial build restores. The Wine 12 window adapter attaches a Metal layer through Wine’s Cocoa client surface. On the base M4, the unpatched build loaded the bridge library but skipped the GPU fixture. With the export restored, both the NaN compute readback and the graphics binding fixture passed under Rosetta 2. A visible synthetic window then attached a 712×446 Metal layer under both Wine versions.
+
+Use the generated runtime instructions for a visible run from a Documents checkout. Keep `WINE`, `WINESERVER` and `WINEPREFIX` pointed at the Wine 12 install above. Rebuild the native Metal bridge from this checkout before copying it to the runtime directory. Use the same graphics profile, starting save, input route and preparation settings in both runs. Set `MIX_METAL_FRAMEGEN=0` explicitly and record the rendered FPS from the same in-game window. [Install the generated runtime](#install-the-generated-runtime-for-a-game-mode-replay)
+
+The base M4 comparison used the same rebuilt bridge, 1080p spatial MetalFX, frame generation off and two 215-second visible runs. Each run validated 28,163 of 28,164 pipeline records with zero archive write failures. The benchmark sampled +100 to +150 seconds after `GameInputCreate` and both arms recorded zero Metal command errors.
+
+| Runtime | Median rendered FPS | Median frame time | P95 frame time | Peak Metal allocation | Peak system swap |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| CrossOver Wine 11.0 | 12.11 | 82.5 ms | 121.2 ms | 7,435 MiB | 6,452 MiB |
+| Wine 12.0-rc1 | 12.00 | 83.3 ms | 118.0 ms | 7,338 MiB | 6,254 MiB |
+
+The two captures of the same arrest shot show the same black skin shading. Other close-ups show visible faces and hair under both releases. This pair shows similar opening performance and persistent shading artifacts. CrossOver Wine 11.0 remains the default. The comparison covers the opening only.
+
 ### Parallel Metal dispatches
 
 Run the `indirect_dispatches_run_their_clamped_records_up_to_the_count` fixture with `MIX_METAL_IMP_CACHE=0` and `1`. Build with `MIX_HELPER_DXC` set to the launcher's DXC helper. Four threads encode pre-enqueued Metal command buffers in parallel. Each buffer must complete 195 compute groups with zero Metal command errors. Measure frame pacing in a matched, visible gameplay replay.

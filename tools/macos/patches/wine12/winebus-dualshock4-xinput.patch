@@ -1,0 +1,44 @@
+winebus: use the SDL XInput mapping for DualShock 4.
+
+The original raw HID preference can discard the SDL gamepad reported
+to XInput. Keep raw HID as the fallback if SDL fails to start or
+controller mapping is disabled. Existing device overrides still apply.
+
+Like Wine, this patch is under the LGPL 2.1 or later. Ported to upstream Wine 12.0-rc1.
+--- a/dlls/winebus.sys/main.c
++++ b/dlls/winebus.sys/main.c
+@@ -53,6 +53,7 @@
+ 
+ static struct bus_options options = {.devices = LIST_INIT(options.devices)};
+ static HANDLE driver_key;
++static LONG sdl_ready;
+ 
+ typedef struct
+ {
+@@ -532,7 +533,9 @@
+     if (usages->Usage != HID_USAGE_GENERIC_GAMEPAD && usages->Usage != HID_USAGE_GENERIC_JOYSTICK) return TRUE;
+ 
+     if (options.disable_sdl && options.disable_input) prefer_hidraw = TRUE;
+-    if (is_dualshock4_gamepad(vid, pid)) prefer_hidraw = TRUE;
++    /* Prefer the SDL XInput mapping once it is available. */
++    if (is_dualshock4_gamepad(vid, pid))
++        prefer_hidraw = !InterlockedCompareExchange(&sdl_ready, 0, 0) || !options.map_controllers;
+     if (is_dualsense_gamepad(vid, pid)) prefer_hidraw = TRUE;
+ 
+     switch (vid)
+@@ -979,6 +982,7 @@
+ 
+     TRACE("%s main loop starting\n", debugstr_w(bus.name));
+     status = winebus_call(bus.init_code, bus.init_args);
++    if (bus.init_code == sdl_init) InterlockedExchange(&sdl_ready, !status);
+     *bus.init_status = status;
+     SetEvent(bus.init_done);
+     TRACE("%s main loop started\n", debugstr_w(bus.name));
+@@ -1275,6 +1279,7 @@
+         free(device);
+     }
+ 
++    InterlockedExchange(&sdl_ready, 0);
+     memset(&options, 0, sizeof(options));
+     list_init(&options.devices);
+ }

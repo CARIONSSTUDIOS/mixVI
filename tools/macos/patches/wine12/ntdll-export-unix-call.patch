@@ -1,0 +1,35 @@
+ntdll: retain the CrossOver Unix-call export used by MIXVI.
+
+Ported from CodeWeavers CrossOver 26.3 Wine, CW HACK 22435.
+Like Wine, this patch is under LGPL 2.1 or later.
+
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -3405,6 +3405,17 @@
+ 
+ 
+ /***********************************************************************
++ *              __wine_unix_call
++ *
++ * CW HACK 22435: Needed by D3DMetal PE DLLs
++ */
++NTSTATUS WINAPI __wine_unix_call_exported( unixlib_handle_t handle, unsigned int code, void *args )
++{
++    return __wine_unix_call( handle, code, args );
++}
++
++
++/***********************************************************************
+  *           __wine_unix_spawnvp
+  */
+ NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1777,6 +1777,7 @@
+ @ extern -private __wine_unix_call_dispatcher
+ @ extern -private -arch=arm64ec __wine_unix_call_dispatcher_arm64ec
+ @ extern -private __wine_unixlib_handle
++@ stdcall __wine_unix_call(int64 long ptr) __wine_unix_call_exported
+ 
+ # Debugging
+ @ stdcall -norelay __wine_dbg_write(ptr long)

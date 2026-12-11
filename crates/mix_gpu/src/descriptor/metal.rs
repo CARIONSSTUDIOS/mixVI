@@ -2760,13 +2760,12 @@ fn collect_slot_wrap_ids(slots: &[AtomicU64], wraps: &mut FastSet<u64>, include:
 }
 
 fn live_slot_wraps(include: impl Fn(u64) -> bool) -> std::collections::HashSet<u64> {
-    let mut out = std::collections::HashSet::new();
     let heaps: HashMap<usize, Arc<MetalHeap>> = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
     };
     if heaps.is_empty() {
-        return out;
+        return Default::default();
     }
     let mut chunks = FastSet::default();
     for shard in &USES {
@@ -2778,6 +2777,7 @@ fn live_slot_wraps(include: impl Fn(u64) -> bool) -> std::collections::HashSet<u
             }
         }
     }
+    let mut wraps = FastSet::default();
     for (heap, chunk) in chunks {
         let Some(h) = heaps.get(&heap) else { continue };
         let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
@@ -2785,9 +2785,9 @@ fn live_slot_wraps(include: impl Fn(u64) -> bool) -> std::collections::HashSet<u
         let Some(slots) = h.slot_wraps.get(first..last) else { continue };
         // The reverse index also contains old bindings. The live slot words
         // decide which addresses the GPU can still read.
-        out.extend(slots.iter().map(|word| word.load(Ordering::Relaxed) & WRAP_MASK).filter(|&id| id != 0 && include(id)));
+        collect_slot_wrap_ids(slots, &mut wraps, &include);
     }
-    out
+    wraps.into_iter().collect()
 }
 
 /// Whether a live heap has an unordered view of a wrap. GPU writes still

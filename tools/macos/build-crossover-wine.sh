@@ -14,6 +14,8 @@
 # succeeds when that rebuild would take every patch, and fails when one
 # changes a file it does not install (the Dock's winemac source does), which
 # setup.sh reads before promising a rebuild.
+# `--relink-runtime <prefix>` makes the installed dependency libraries use
+# paths relative to their own directory after moving a Wine installation.
 set -eu
 VERSION="${CROSSOVER_VERSION:-26.3.0}"
 ROOT="${0:A:h:h:h}"
@@ -22,6 +24,47 @@ PATCHES=("${0:A:h}"/patches/*.patch(N))
 # built without them.
 stamp() { { cat "${PATCHES[@]}" "${0:A:h}"/patches/sdl2/*.patch(N) /dev/null; print 'with SDL2 and libusb'; } | shasum -a 256 | cut -c1-64; }
 if [[ ${1-} == --stamp ]]; then stamp; exit 0; fi
+
+relink_runtime() {
+  local prefix="$1" name lib dep previous
+  local -a libraries=(gmp.10 nettle.8 hogweed.6 gnutls.30 freetype.6 SDL2-2.0.0 usb-1.0.0)
+  local -a edits dependencies
+  [[ -x "$prefix/bin/wine" ]] || { echo "Wine is missing from the runtime prefix" >&2; return 1; }
+  for name in "${libraries[@]}"; do
+    [[ -f "$prefix/lib/lib$name.dylib" ]] || { echo "Wine runtime library missing: lib$name.dylib" >&2; return 1; }
+  done
+  for name in "${libraries[@]}"; do
+    lib="$prefix/lib/lib$name.dylib"
+    edits=()
+    previous=$(otool -D "$lib" | sed -n '2p')
+    if [[ "$previous" != "@loader_path/${lib:t}" ]]; then
+      edits+=(-id "@loader_path/${lib:t}")
+    fi
+    dependencies=("${(@f)$(otool -L "$lib" | sed -n '3,$s/^[[:space:]]*\(.*\) (compatibility version.*$/\1/p')}")
+    for dep in "${dependencies[@]}"; do
+      # Leave system frameworks and libraries at their original install names.
+      case "$dep" in /usr/lib/*|/System/Library/*) continue ;; esac
+      if [[ "$dep" == /* && -f "$prefix/lib/${dep:t}" ]]; then
+        edits+=(-change "$dep" "@loader_path/${dep:t}")
+      fi
+    done
+    if (( ${#edits[@]} != 0 )); then
+      install_name_tool "${edits[@]}" "$lib"
+      codesign --force --sign - "$lib"
+    fi
+    codesign --verify "$lib"
+  done
+}
+
+if [[ ${1-} == --relink-runtime ]]; then
+  if [[ $# -ne 2 || "$2" != /* ]]; then
+    echo 'Usage: build-crossover-wine.sh --relink-runtime <absolute Wine prefix>' >&2
+    exit 2
+  fi
+  relink_runtime "$2"
+  exit 0
+fi
+
 # The paths the patches change that the incremental rebuild installs: an
 # installed Wine can take a patch that stays inside them, and needs a fresh
 # build for one that does not.

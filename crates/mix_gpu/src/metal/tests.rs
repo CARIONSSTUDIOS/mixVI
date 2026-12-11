@@ -151,6 +151,8 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
     let _pages = pages::pages_held();
     let timing = crate::switch::on("MIX_BVH_FIXTURE_TIMING");
     let boxes_only = timing && crate::switch::on("MIX_BVH_FIXTURE_BOXES");
+    let triangles_only = timing && crate::switch::on("MIX_BVH_FIXTURE_TRIANGLES");
+    assert!(!(boxes_only && triangles_only));
     let groups = if timing { 256u32 } else { 1 };
     let rays = groups as usize * LANES;
     let page = 1 << 16;
@@ -195,8 +197,9 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
         let mut expected = Vec::with_capacity(rays);
         let mut types = [false; 8];
         let mut crossed = false;
-        let cases = std::iter::repeat_with(|| case(&mut rng))
-            .filter(|(_, ty, _)| !boxes_only || matches!(ty, 4 | 5));
+        let cases = std::iter::repeat_with(|| case(&mut rng)).filter(|(_, ty, _)| {
+            (!boxes_only || matches!(ty, 4 | 5)) && (!triangles_only || *ty < 4)
+        });
         for (lane, (node, ty, ray)) in cases.take(rays).enumerate() {
             let at = if ty == 5 && !crossed {
                 crossed = true;
@@ -218,11 +221,13 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
         }
         let expected_types = if boxes_only {
             [false, false, false, false, true, true, false, false]
+        } else if triangles_only {
+            [true, true, true, true, false, false, false, false]
         } else {
             [true; 8]
         };
         assert_eq!(types, expected_types);
-        assert!(crossed);
+        assert_eq!(crossed, !triangles_only);
         let mut baseline_dxil = Vec::new();
         let mut timed_pipelines = Vec::new();
         let variants = [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, false, true)];
@@ -295,7 +300,7 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
             }
         }
         if timing {
-            println!("BVH timing workload: wide={wide} boxes_only={boxes_only} rays={rays}");
+            println!("BVH timing workload: wide={wide} boxes_only={boxes_only} rays={rays} triangles_only={triangles_only}");
             time_bvh_dispatches(m, heap.handle(), groups, timed_pipelines);
         }
     }

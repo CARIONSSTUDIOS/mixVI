@@ -699,7 +699,7 @@ Prepare the caches separately for each arm. For pass attribution, use `MIX_METAL
 
 Set `MIX_BVH_ORDER_BOX_SLABS=1` to choose each box plane's near and far distance before multiplication. The Metal fixture checks the returned words with both pointer widths and both branch settings. Leave the switch off for the regular profile until it has a matched visible replay.
 
-Run the same fixture with `MIX_BVH_FIXTURE_TIMING=1` to verify 65,536 synthetic rays per dispatch and time all four switch combinations. Set `MIX_BVH_FIXTURE_BOXES=1` as well to restrict the workload to both box node types. The fixture rotates the order of the variants and uses Metal command-buffer GPU timestamps from 16 batches of 16 dispatches per variant. Each batch orders repeated writes to the output buffer.
+Run the same fixture with `MIX_BVH_FIXTURE_TIMING=1` to verify 65,536 synthetic rays per dispatch and time the variants. Set `MIX_BVH_FIXTURE_BOXES=1` to restrict the workload to both box node types, or `MIX_BVH_FIXTURE_TRIANGLES=1` to exercise the four packed triangle types. Use one workload switch per run. The fixture rotates the order of the variants and uses Metal command-buffer GPU timestamps from 16 batches of 16 dispatches per variant. Each batch orders repeated writes to the output buffer.
 
 | Synthetic M4 workload | Both off | Branches | Ordered slabs | Both on |
 | --- | ---: | ---: | ---: | ---: |
@@ -709,6 +709,8 @@ Run the same fixture with `MIX_BVH_FIXTURE_TIMING=1` to verify 65,536 synthetic 
 | Box nodes, 64-bit pointers | 121.8 µs | 123.5 µs | 125.6 µs | 127.6 µs |
 
 Values are median GPU times per dispatch across three runs of the fixture. All variants matched the CPU reference. The small gain for 32-bit box nodes did not carry over to wider pointers or mixed nodes. Keep both switches opt-in. A visible comparison is still needed to measure their effect on the title's full reflection pass.
+
+A separate trial merged predicates for packed vertices and shared the axis and winding selection across a triangle. With the launcher's Metal converter settings, all nine fixture runs matched the CPU reference for both pointer widths. Median GPU time in the 64-bit mixed workload was 106.53 µs before and 106.52 µs with the change. The 64-bit triangle-only workload went from 92.27 to 92.83 µs. The trial was removed after these timings. The triangle-only workload remains available for comparisons.
 
 Set `MIX_BVH_SINGLE_TAIL_LOAD=1` to resolve a box32 node's tail page before reading it. The normal lowering issues the read through the head buffer before replacing the result for lanes that cross a 64 KiB boundary. The trial chooses the view and byte offset first, then reads from that view. This avoids issuing a tail read beyond the first buffer's range when the two pages use separate views.
 

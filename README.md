@@ -14,6 +14,8 @@ When the bank replay came under memory pressure, checking descriptor slots only 
 
 In two visible prison replays, batching deferred descriptor cleanup reduced the longest cleanup from 61.44 to 22.73 ms. The trial recorded a 670 ms transition gap and four discarded Metal command buffers. Batching remains opt-in. [Descriptor cleanup comparison](docs/reproduce-mixvi.md#deferred-descriptor-cleanup)
 
+Vertex-buffer relocation now patches only the bindings the command stream emits. The old recorder could overwrite a draw header after skipping redundant bindings. The native Metal remap test rendered both triangles and verified every pixel. [Vertex-buffer verification](docs/reproduce-mixvi.md#vertex-buffer-relocation-after-deduplication)
+
 The local NeonFrames page-table trial reached 13.33 median rendered FPS during one prison camera pan. It crashed in the opening during the repeat with the same read-only disk cache in both arms. The trial was removed from the active build. [NeonFrames comparison](docs/reproduce-mixvi.md#neonframes-comparison)
 
 The Metal command-stream cleanup raised the prison cell replay from 12.12 to 13.00 median rendered FPS with the same executable. The p95 frame interval rose from 104.2 to 140.7 ms. The opening arrest scene remained near 11 FPS and still showed a dark face. The switch stays off by default. [Command-stream comparison](docs/reproduce-mixvi.md#state-only-barrier-trial)

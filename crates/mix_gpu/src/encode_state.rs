@@ -33,6 +33,16 @@
 /// The most vertex-buffer slots a pipeline's input layout can name.
 const SLOTS: usize = 16;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VertexBinding {
+    pub slot: u32,
+    pub handle: u64,
+    pub offset: u64,
+    pub stride: u32,
+    /// Title address and byte length to resolve again when the command list runs.
+    pub title_range: Option<(u64, u64)>,
+}
+
 /// Render state the open pass's encoder already holds.
 #[derive(Default)]
 pub(crate) struct PassState {
@@ -40,8 +50,8 @@ pub(crate) struct PassState {
     viewports: Vec<u64>,
     /// A scissor set's operands as last encoded: count, then 2 words each.
     scissors: Vec<u64>,
-    /// Per slot, the (buffer, offset, stride) it holds.
-    vertex: [Option<(u64, u64, u32)>; SLOTS],
+    /// Per slot, the binding and its relocation source.
+    vertex: [Option<VertexBinding>; SLOTS],
 }
 
 impl PassState {
@@ -67,16 +77,15 @@ impl PassState {
     }
 
     /// Whether this slot's bind is one the encoder does not hold yet.
-    pub(crate) fn bind(&mut self, slot: u32, buffer: u64, offset: u64, stride: u32) -> bool {
-        let Some(memo) = usize::try_from(slot).ok().and_then(|s| self.vertex.get_mut(s)) else {
+    pub(crate) fn bind(&mut self, binding: VertexBinding) -> bool {
+        let Some(memo) = self.vertex.get_mut(binding.slot as usize) else {
             // A slot past the ones the stream tracks: always bind it.
             return true;
         };
-        let bind = (buffer, offset, stride);
-        if *memo == Some(bind) {
+        if *memo == Some(binding) {
             return false;
         }
-        *memo = Some(bind);
+        *memo = Some(binding);
         true
     }
 
@@ -231,25 +240,29 @@ mod tests {
         assert!(p.scissors(&[1, 1280 | 720 << 32, 0]));
     }
 
+    fn vertex(slot: u32, handle: u64, offset: u64, stride: u32) -> VertexBinding {
+        VertexBinding { slot, handle, offset, stride, title_range: None }
+    }
+
     #[test]
-    fn a_vertex_buffer_slot_bound_to_the_same_three_is_not_bound_again() {
+    fn an_unchanged_vertex_binding_is_not_bound_again() {
         let mut p = open();
-        assert!(p.bind(0, 11, 64, 32));
-        assert!(!p.bind(0, 11, 64, 32), "same buffer, offset and stride");
-        assert!(p.bind(0, 11, 128, 32), "a moved offset");
-        assert!(p.bind(0, 11, 128, 64), "a different stride");
-        assert!(p.bind(0, 13, 128, 64), "a different buffer");
+        assert!(p.bind(vertex(0, 11, 64, 32)));
+        assert!(!p.bind(vertex(0, 11, 64, 32)), "same buffer, offset and stride");
+        assert!(p.bind(vertex(0, 11, 128, 32)), "a moved offset");
+        assert!(p.bind(vertex(0, 11, 128, 64)), "a different stride");
+        assert!(p.bind(vertex(0, 13, 128, 64)), "a different buffer");
         // Slots are independent.
-        assert!(p.bind(1, 12, 0, 16));
-        assert!(!p.bind(1, 12, 0, 16));
-        assert!(!p.bind(0, 13, 128, 64), "slot 0 still holds its bind");
+        assert!(p.bind(vertex(1, 12, 0, 16)));
+        assert!(!p.bind(vertex(1, 12, 0, 16)));
+        assert!(!p.bind(vertex(0, 13, 128, 64)), "slot 0 still holds its bind");
     }
 
     #[test]
     fn a_slot_past_the_ones_tracked_is_always_bound() {
         let mut p = open();
-        assert!(p.bind(20, 11, 0, 32));
-        assert!(p.bind(20, 11, 0, 32), "nothing remembered, so nothing dropped");
+        assert!(p.bind(vertex(20, 11, 0, 32)));
+        assert!(p.bind(vertex(20, 11, 0, 32)), "nothing remembered, so nothing dropped");
     }
 
     #[test]
@@ -257,13 +270,13 @@ mod tests {
         let mut p = open();
         assert!(p.viewports(&vp(1280.0)));
         assert!(p.scissors(&[1, 1280 | 720 << 32]));
-        assert!(p.bind(3, 11, 0, 32));
+        assert!(p.bind(vertex(3, 11, 0, 32)));
         p.moved(3);
-        assert!(p.bind(3, 11, 0, 32), "the bridge moved the slot's buffer");
+        assert!(p.bind(vertex(3, 11, 0, 32)), "the bridge moved the slot's buffer");
         p.clear();
         assert!(p.viewports(&vp(1280.0)), "a new encoder holds no viewport");
         assert!(p.scissors(&[1, 1280 | 720 << 32]));
-        assert!(p.bind(3, 11, 0, 32));
+        assert!(p.bind(vertex(3, 11, 0, 32)));
     }
 
     #[test]

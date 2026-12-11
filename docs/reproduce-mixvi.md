@@ -1686,3 +1686,11 @@ The native Metal producer fixture passed with either setting. It writes an argum
 Two 210-second Wine 11 opening replays reused prepared receipts covering 28,163 of 28,164 pipelines. With frame generation off, median rendered FPS at +105–165 game seconds was 10.22 → 10.96 and median GPU busy time was 102.1 → 94.9 ms. P95 frame time fell from 153.5 to 138.9 ms, and the longest gap grew from 252.2 to 511.5 ms. Both runs logged zero Metal command errors. Peak process RSS rose from 4,144 to 4,832 MiB, and whole-run driver allocation peaked at 9,543 and 9,645 MiB.
 
 The cut timing diverged after the arrest. At +108 s, both captures show the same subtitle and the trial shows a darker face, torso and arm. The arm and face are visible in a later trial close-up. Keep the full argument barrier in the standard profile.
+
+### Vertex-buffer relocation after deduplication
+
+The interrupted bank control with the decoder diagnostics reported six rejected commands during render encoding and two discarded GPU command buffers. It was stopped at 337 seconds before reaching the bank or exercising buffer restores. The first rejected command had kind 6,880 and a declared length of 31,670 words, well outside the stream format. Five subsequent failures shared the same word offset and malformed header fields.
+
+When the encoder omitted redundant vertex bindings, the recorder still added title-address fixups using their original slots. If it omitted the entire binding command, the fixup could land on the next draw's header. Fixups now use the locations of the bindings actually emitted. Deduplication also includes the title address and length, because two virtual ranges sharing a buffer during recording can resolve to different buffers at submission.
+
+Run `sh tools/macos/test-wine.sh -p mix_gpu --lib metal::stream::tests -- --nocapture --test-threads=1` with the native bridge configured. The old recorder failed the regression that remaps a vertex buffer after a skipped bind and overwrote the next draw's command header. The fixed recorder passed the complete stream and render-state suites. The native Metal input-layout fixture remapped the buffer, skipped the redundant bind, rendered both triangles and verified all 4,096 target pixels under Wine 11 and Rosetta 2.

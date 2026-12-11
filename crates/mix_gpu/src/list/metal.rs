@@ -30,6 +30,7 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 use super::{List, list_table};
 use crate::descriptor::RtvRecord;
 use crate::draw::{IndexView, VertexView};
+use crate::encode_state::VertexBinding;
 use crate::hold::ValueWait;
 use crate::metal::stream::{Attachment, RenderStage};
 use crate::metal::texture::MetalTexture;
@@ -2624,29 +2625,22 @@ impl Recording {
             && (expand.is_some() || (self.pass_vb_valid & p.vertex_slots) != p.vertex_slots);
         if need_vb {
             let zeros = crate::metal::pages::zeros().unwrap_or(0);
-            let mut fixes = [(0usize, 0u64, 0u64); 16];
-            let mut n_fixes = 0usize;
-            let mut buffers = [(0u32, 0 as Handle, 0u64, 0u32); 16];
+            let mut buffers = [VertexBinding::default(); 16];
             let mut n_bufs = 0usize;
             let pipeline = self.pipeline as This;
             for slot in 0..16u32 {
                 if p.vertex_slots & (1 << slot) == 0 {
                     continue;
                 }
-                let k = n_bufs;
-                buffers[n_bufs] = if let Some(&(_, handle, stride)) = expanded_slots.iter().find(|&&(es, _, _)| es == slot) {
-                    (slot, handle, 0, stride)
+                let (handle, offset, stride, title_range) = if let Some(&(_, handle, stride)) = expanded_slots.iter().find(|&&(es, _, _)| es == slot) {
+                    (handle, 0, stride, None)
                 } else {
                     let v = self.vertex[slot as usize].filter(|v| v.address != 0);
                     let place = v
                         .inspect(|v| crate::metal::pages::name_holding(v.address, u64::from(v.size)))
                         .and_then(|v| Some((self.translate_slot(v.address, u64::from(v.size))?, v.stride)));
                     match (place, v) {
-                        (Some((p, stride)), Some(v)) => {
-                            fixes[n_fixes] = (k, v.address, u64::from(v.size));
-                            n_fixes += 1;
-                            (slot, p.handle, p.offset, stride)
-                        }
+                        (Some((p, stride)), Some(v)) => (p.handle, p.offset, stride, Some((v.address, u64::from(v.size)))),
                         // mac: the slot names title memory and the port has none
                         // to read there - the title freed it, or never committed
                         // it (a miss `crate::slot_miss` could not repair): the
@@ -2656,19 +2650,15 @@ impl Recording {
                         (None, Some(_)) => {
                             let key = || crate::pipeline::key_of(pipeline);
                             crate::dropstat::note_zero_vertex_buffer(key);
-                            (slot, zeros, 0, 0)
+                            (zeros, 0, 0, None)
                         }
-                        _ => (slot, zeros, 0, 0),
+                        _ => (zeros, 0, 0, None),
                     }
                 };
+                buffers[n_bufs] = VertexBinding { slot, handle, offset, stride, title_range };
                 n_bufs += 1;
             }
-            let s = &mut self.current.stream;
-            s.vertex_buffers(&buffers[..n_bufs]);
-            // Per buffer k: its handle and offset, operands 2 + 4k and 3 + 4k.
-            for &(k, va, len) in &fixes[..n_fixes] {
-                s.fix_place(2 + 4 * k, 3 + 4 * k, va, len);
-            }
+            self.current.stream.vertex_buffers(&buffers[..n_bufs]);
             if expand.is_some() {
                 self.pass_vb_valid &= !p.vertex_slots;
             } else {

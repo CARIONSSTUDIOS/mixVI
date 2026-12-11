@@ -1252,9 +1252,9 @@ fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
 const DRAW_INPUT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-input.dxil"));
 
 /// An input layout through Metal's vertex fetch: vs_input reads POSITION
-/// (two floats) from the title's slot 0, a vertex buffer in title memory
-/// with a stride of 12 (the stride comes with the draw's buffers); two
-/// triangles cover the target's left half, every pixel checked.
+/// (two floats) from the title's slot 0, a vertex buffer with a stride of 12.
+/// The title address remaps after recording. The unchanged second bind is
+/// omitted, and the draw still fills the target's left half.
 #[cfg(mix_dxc_metal)]
 #[test]
 fn an_input_layout_reads_vertex_buffers_through_metals_vertex_fetch() {
@@ -1285,6 +1285,7 @@ fn an_input_layout_reads_vertex_buffers_through_metals_vertex_fetch() {
     let memory = Memory::new(1 << 16);
     let w = m.wrap(memory.at, memory.len).expect("wrap");
     // The left half, x in [-1, 0]: two triangles, 12 bytes a vertex.
+    let original = m.new_buffer(1 << 16).expect("the buffer seen during recording");
     let corners = [[-1.0f32, 1.0], [0.0, 1.0], [-1.0, -1.0], [0.0, 1.0], [0.0, -1.0], [-1.0, -1.0]];
     for (i, c) in corners.iter().enumerate() {
         memory.bytes()[i * 12..i * 12 + 4].copy_from_slice(&c[0].to_le_bytes());
@@ -1303,10 +1304,23 @@ fn an_input_layout_reads_vertex_buffers_through_metals_vertex_fetch() {
     s.viewports(&[[0.0, 0.0, 64.0, 64.0, 0.0, 1.0]]);
     s.scissors(&[[0, 0, 64, 64]]);
     s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
-    s.vertex_buffers(&[(0, w.handle, 0, 12)]);
+    let binding = crate::encode_state::VertexBinding {
+        handle: original.handle,
+        stride: 12,
+        title_range: Some((0x1000, 72)),
+        ..Default::default()
+    };
+    s.vertex_buffers(&[binding]);
+    s.render_pipeline(pipeline.handle, 0);
+    s.vertex_buffers(&[binding]);
     s.draw(3, 0, 6, 1, 0);
     s.end_pass();
-    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    let (words, arguments) = s.resolved(|va, len, _| {
+        assert_eq!((va, len), (0x1000, 72));
+        (w.handle, 0, 0, w.gpu, None)
+    }).expect("the vertex buffer was remapped");
+    let serial = m.submit_words(&words).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    drop(arguments);
     assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
     assert_eq!(m.errors(), 0, "a command buffer ended in an error");
     let mut pixels = vec![0u8; 64 * 64 * 4];
@@ -1323,6 +1337,7 @@ fn an_input_layout_reads_vertex_buffers_through_metals_vertex_fetch() {
     assert_eq!(wrong, 0, "{wrong} of 4096 pixels wrong");
     m.release(target.handle);
     m.release(w.handle);
+    m.release(original.handle);
     m.release(pipeline.handle);
 }
 

@@ -11,6 +11,8 @@
 
 use std::sync::OnceLock;
 
+use crate::encode_state::VertexBinding;
+
 /// A resolved root's handle, its address, offset and size, and its byte.
 type Resolved = (Handle, u64, u64, u64, Option<u32>);
 
@@ -444,23 +446,26 @@ impl Stream {
         self.push(Kind::ProbeClampedMesh, &[destination, u64::from(records)]);
     }
 
-    /// Binds vertex buffers for a pipeline with an input layout: per title
-    /// slot, the buffer, offset and stride. A slot already bound in the open
-    /// pass to the same three is not bound again.
-    pub(crate) fn vertex_buffers(&mut self, buffers: &[(u32, Handle, u64, u32)]) {
+    /// Binds input-layout vertex buffers and records relocation for the emitted slots.
+    /// An unchanged binding can be omitted only if it has the same title address.
+    pub(crate) fn vertex_buffers(&mut self, bindings: &[VertexBinding]) {
         let dedup = state_dedup();
         let mut words = [0u64; 1 + 4 * 16];
-        let n = buffers.len().min(16);
+        let operands_start = self.words.len() + 1;
         let mut kept = 0;
-        for &(slot, handle, offset, stride) in &buffers[..n] {
-            if dedup && !self.pass_state.bind(slot, handle, offset, stride) {
+        for &binding in bindings.iter().take(16) {
+            if dedup && !self.pass_state.bind(binding) {
                 continue;
             }
             let base = 1 + 4 * kept;
-            words[base] = u64::from(slot);
-            words[base + 1] = handle;
-            words[base + 2] = offset;
-            words[base + 3] = u64::from(stride);
+            words[base] = u64::from(binding.slot);
+            words[base + 1] = binding.handle;
+            words[base + 2] = binding.offset;
+            words[base + 3] = u64::from(binding.stride);
+            if let Some((va, len)) = binding.title_range {
+                let handle = operands_start + base + 1;
+                self.fixups.push(Fixup { va, len, fix: Fix::Place { handle, offset: handle + 1 } });
+            }
             kept += 1;
         }
         if kept == 0 {
@@ -1093,24 +1098,74 @@ mod tests {
         assert_eq!(s.commands(), 3);
     }
 
+    fn vertex(slot: u32, handle: Handle, offset: u64, stride: u32) -> VertexBinding {
+        VertexBinding { slot, handle, offset, stride, title_range: None }
+    }
+
     #[test]
     fn an_unchanged_vertex_buffer_is_not_bound_twice_in_a_pass() {
         let mut s = Stream::default();
         open_pass(&mut s);
-        s.vertex_buffers(&[(0, 11, 64, 32), (1, 12, 0, 16)]);
-        s.vertex_buffers(&[(0, 11, 64, 32), (1, 12, 0, 16)]);
+        s.vertex_buffers(&[vertex(0, 11, 64, 32), vertex(1, 12, 0, 16)]);
+        s.vertex_buffers(&[vertex(0, 11, 64, 32), vertex(1, 12, 0, 16)]);
         assert_eq!(s.commands(), 2, "one pass, one bind");
         // Slot 0 moved: it is bound, and slot 1 is not, so the command holds
         // the one that changed.
-        s.vertex_buffers(&[(0, 11, 128, 32), (1, 12, 0, 16)]);
+        s.vertex_buffers(&[vertex(0, 11, 128, 32), vertex(1, 12, 0, 16)]);
         assert_eq!(s.commands(), 3);
         let last = frames(&s).pop().expect("a command");
         assert_eq!(last.0, Kind::VertexBuffers as u64);
         assert_eq!(last.1, vec![1, 0, 11, 128, 32], "slot 0 alone");
         // A different stride is a different binding, as is a different buffer.
-        s.vertex_buffers(&[(0, 11, 128, 64)]);
-        s.vertex_buffers(&[(0, 13, 128, 64)]);
+        s.vertex_buffers(&[vertex(0, 11, 128, 64)]);
+        s.vertex_buffers(&[vertex(0, 13, 128, 64)]);
         assert_eq!(s.commands(), 5);
+    }
+
+    #[test]
+    fn a_deduplicated_vertex_bind_does_not_relocate_a_draw_header() {
+        let mut s = Stream::default();
+        open_pass(&mut s);
+        let binding = [VertexBinding { title_range: Some((0x1000, 256)), ..vertex(0, 11, 64, 32) }];
+        let first_bind = s.words().len();
+        s.vertex_buffers(&binding);
+        s.render_pipeline(7, 0);
+        s.vertex_buffers(&binding);
+        let draw = s.words().len();
+        s.draw(3, 0, 3, 1, 0);
+        s.end_pass();
+
+        let (words, _) = s.resolved(|_, _, _| (0x1234_ab10, 128, 128, 0, None)).unwrap();
+        assert_eq!(&words[first_bind + 3..first_bind + 5], &[0x1234_ab10, 128]);
+        assert_eq!(&words[draw..], &s.words()[draw..], "relocation must preserve the following draw");
+    }
+
+    #[test]
+    fn compacted_vertex_binds_relocate_only_the_slots_they_emit() {
+        let mut s = Stream::default();
+        open_pass(&mut s);
+        let first = VertexBinding { title_range: Some((0x1000, 256)), ..vertex(0, 11, 64, 32) };
+        let second = VertexBinding { title_range: Some((0x2000, 256)), ..vertex(1, 12, 0, 16) };
+        s.vertex_buffers(&[first, second]);
+
+        // Two virtual ranges share the same backing during recording, then
+        // one is remapped. Slot 0 can be dropped from the second command.
+        let alias = VertexBinding { title_range: Some((0x3000, 256)), ..second };
+        let bind = s.words().len();
+        s.vertex_buffers(&[first, alias]);
+        let draw = s.words().len();
+        s.draw(3, 0, 3, 1, 0);
+        s.end_pass();
+
+        assert_eq!(draw - bind, 6, "only the binding with the new title address should be recorded");
+        let (words, _) = s.resolved(|va, _, _| match va {
+            0x1000 => (11, 64, 64, 0, None),
+            0x2000 => (12, 0, 0, 0, None),
+            0x3000 => (21, 128, 128, 0, None),
+            _ => unreachable!(),
+        }).unwrap();
+        assert_eq!(&words[bind + 1..draw], &[1, 1, 21, 128, 16]);
+        assert_eq!(&words[draw..], &s.words()[draw..]);
     }
 
     #[test]
@@ -1119,7 +1174,7 @@ mod tests {
         open_pass(&mut s);
         s.viewports(&VP);
         s.scissors(&SC);
-        s.vertex_buffers(&[(0, 11, 64, 32)]);
+        s.vertex_buffers(&[vertex(0, 11, 64, 32)]);
         s.end_pass();
         assert_eq!(s.commands(), 5);
         // A second pass opens a new encoder: it holds none of that, so the
@@ -1128,7 +1183,7 @@ mod tests {
         open_pass(&mut s);
         s.viewports(&VP);
         s.scissors(&SC);
-        s.vertex_buffers(&[(0, 11, 64, 32)]);
+        s.vertex_buffers(&[vertex(0, 11, 64, 32)]);
         assert_eq!(s.commands(), 9);
     }
 
@@ -1136,10 +1191,10 @@ mod tests {
     fn the_rectangle_expansion_moves_a_slot_so_the_slot_is_bound_again() {
         let mut s = Stream::default();
         open_pass(&mut s);
-        s.vertex_buffers(&[(3, 11, 0, 32)]);
+        s.vertex_buffers(&[vertex(3, 11, 0, 32)]);
         // The bridge binds its own scratch at slot 3 for the expanded rects.
         s.expand_rects_indirect(3, 11, 0, 32, 16, 4, None, &[0]);
-        s.vertex_buffers(&[(3, 11, 0, 32)]);
+        s.vertex_buffers(&[vertex(3, 11, 0, 32)]);
         assert_eq!(s.commands(), 4, "bind, expand, bind again");
     }
 

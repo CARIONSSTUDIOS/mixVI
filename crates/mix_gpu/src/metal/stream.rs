@@ -73,16 +73,6 @@ pub(crate) enum Kind {
     ProbeClampedMesh = 27,
     /// Copy the float depth plane between combined and depth-only textures.
     CopyDepthPlane = 28,
-    /// mac (`MIX_DRAIN_BEFORE`, `crate::drain_before`): the bridge commits
-    /// the command buffer it is filling and encodes what follows in a new
-    /// one. One operand word: 1 = then wait until the GPU has finished the
-    /// committed command buffer, 0 = do not wait.
-    Drain = 32,
-    /// A bilinear upscale of one texture into another.
-    SpatialUpscale = 33,
-    /// A MetalFX temporal (or spatial) upscale: colour, depth, motion, exposure, reactive mask,
-    /// output, the sizes, jitter, motion-vector scale, pre-exposure, sharpness, camera, flags.
-    TemporalUpscale = 34,
 }
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
@@ -378,15 +368,6 @@ impl Stream {
         self.push(Kind::Barrier, &[1]);
     }
 
-    /// mac (`MIX_DRAIN_BEFORE`): what was recorded before this point is
-    /// committed as a command buffer of its own before what follows is
-    /// encoded ([`Kind::Drain`]); `wait`: and the encoding waits until the
-    /// GPU has finished it. The library's look-ahead (indirect clamps
-    /// gathered over later commands) also stops here.
-    pub(crate) fn drain(&mut self, wait: bool) {
-        self.push(Kind::Drain, &[u64::from(wait)]);
-    }
-
     pub(crate) fn copy(&mut self, from: (Handle, u64), to: (Handle, u64), bytes: u64) {
         self.push(Kind::Copy, &[from.0, from.1, to.0, to.1, bytes]);
     }
@@ -516,53 +497,6 @@ impl Stream {
 
     pub(crate) fn fill(&mut self, buffer: Handle, offset: u64, bytes: u64, value: u8) {
         self.push(Kind::Fill, &[buffer, offset, bytes, u64::from(value)]);
-    }
-
-    pub(crate) fn spatial_upscale(&mut self, src: Handle, dst: Handle, input: [u32; 2], output: [u32; 2]) {
-        self.push(Kind::SpatialUpscale, &[src, dst, input[0].into(), input[1].into(), output[0].into(), output[1].into()]);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn temporal_upscale(
-        &mut self,
-        color: Handle,
-        depth: Handle,
-        motion: Handle,
-        exposure: Handle,
-        reactive: Handle,
-        dst: Handle,
-        input: [u32; 2],
-        output: [u32; 2],
-        max_render: [u32; 2],
-        jitter: [f32; 2],
-        mv_scale: [f32; 2],
-        pre_exposure: f32,
-        sharpness: f32,
-        camera: [f32; 4],
-        flags: u64,
-    ) {
-        let pack_u32 = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
-        let pack_f32 = |lo: f32, hi: f32| pack_u32(lo.to_bits(), hi.to_bits());
-        self.push(
-            Kind::TemporalUpscale,
-            &[
-                color,
-                depth,
-                motion,
-                exposure,
-                reactive,
-                dst,
-                pack_u32(input[0], input[1]),
-                pack_u32(output[0], output[1]),
-                pack_u32(max_render[0], max_render[1]),
-                pack_f32(jitter[0], jitter[1]),
-                pack_f32(mv_scale[0], mv_scale[1]),
-                pack_f32(pre_exposure, sharpness),
-                flags,
-                pack_f32(camera[0], camera[1]),
-                pack_f32(camera[2], camera[3]),
-            ],
-        );
     }
 
     /// Begins a render pass on up to 8 colour targets (their clear colours

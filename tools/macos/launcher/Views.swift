@@ -660,11 +660,6 @@ struct ContentView: View {
             Toggle("Skip intro movies (Bink)", isOn: $model.skipBink)
             Toggle("Smooth frame pacing (cuts driving stutter on M4)", isOn: $model.smoothPacing)
             Toggle("Metal 2x Frame Generation (30+ FPS feel, crisp UI)", isOn: $model.frameGen)
-            Toggle("MetalFX Frame Generation (macOS 26+, depth + motion vectors)", isOn: $model.metalfxFrameGen)
-            if model.metalfxFrameGen {
-                Toggle("FG Motion Clean-up (MIX_METALFX_FG_CLEAN=1)", isOn: $model.metalfxFrameGenClean)
-                    .padding(.leading, 18)
-            }
             Toggle("TAA Ghosting Fix (MIX_GHOST_FIX=1)", isOn: $model.ghostFix)
             Toggle("Battery Saver / Eco mode (fewer wakeups & P-core boost)", isOn: $model.batterySaver)
             Toggle("Stall / freeze diagnostics (0% overhead)", isOn: $model.stallDiagnostics)

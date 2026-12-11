@@ -946,7 +946,7 @@ Both records use the same pixel program. Its MRT 0 export uses two explicit FP16
 
 Run `tools/macos/test-wine.sh --release -p mix_gpu --lib packed_fp16 -- --nocapture --test-threads=1` with the native Metal bridge and DXC configured. The fixture translates a synthetic FP16 color export, draws to a 32-bit floating-point render target and checks every pixel, including channel order and round-toward-zero. The same test verifies that an unselected MRT and an unrecognized packing instruction are refused. The shader cache separates translations by export mask.
 
-A local probe translated the shared pixel program after supplying a provisional color signature and interpolation state. The two full graphics pipelines still need a verified fetch-helper mapping, resource bindings and stage linkage before they can count as prepared.
+A local probe translated both shared stages with provisional metadata. The vertex probe substituted position and color inputs for the fetch call and used a descriptor table for its two resource reads. The pixel probe supplied a color signature and interpolation state. The two full graphics pipelines still need verified metadata, stage linkage and native Metal preparation before they can count as prepared.
 
 The validated launch rendered the opening arrest scene with faces, hair, clothes, street lighting and subtitles visible in a local capture. Ten five-second windows from +65 to +115 seconds after input initialization ran at 13.5 median FPS (10.3–22.3 FPS), with a median 0.25 ms of pipeline waits per window and 6,786 MiB peak Metal allocation. The logs reported 42 distinct unavailable keys after that sample. The runs reached the opening at different wall times.
 

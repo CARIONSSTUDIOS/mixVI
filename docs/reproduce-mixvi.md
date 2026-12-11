@@ -272,6 +272,23 @@ Two 210-second visible opening replays used the same Wine 11 runtime, prepared c
 
 The control showed the woman's face and the officer's face in the same line of dialogue where the trial showed both faces black. The camera poses differed slightly, and earlier controls reproduced black skin. The trial confirms that gameplay exercises the fixed upload path. Stable character materials and a repeatable pacing improvement remain unverified.
 
+#### Material priority with frame generation
+
+A separate 210-second Wine 11 replay used `MIX_LARP_PRIORITY_MATERIAL=1` and kept pending-mip preservation off. Its control was the 210-second replay above with both options off. The title used the same input and profile and kept frame generation enabled. Both launches validated 28,163 of 28,164 prepared pipelines with zero archive write failures. The priority replay promoted 151 texture uploads.
+
+| Arrest, +105 to +165 game seconds | Standard order | Material upload priority |
+| --- | ---: | ---: |
+| Median rendered FPS | 11.12 | 9.43 |
+| P95 present interval | 178.5 ms | 311.9 ms |
+| P99 present interval | 260.5 ms | 499.7 ms |
+| Longest present gap | 434.3 ms | 906.5 ms |
+| Median GPU busy | 95.2 ms | 85.4 ms |
+| Whole-run peak title Metal allocation | 7,201 MiB | 7,441 MiB |
+| Whole-run peak process RSS | 4,318 MiB | 2,892 MiB |
+| Whole-run system swap, start to peak | 3,746 to 7,606 MiB | 3,982 to 8,110 MiB |
+
+Both runs showed the woman's face and the nearby officer in arrest captures. The scene reached the relevant close-ups at different times. The priority replay completed at its bound after the driver discarded two command buffers during GPU recovery. The control logged zero Metal command errors. These runs leave the source of the different frame gaps and the consistency of the faces unresolved. Keep material priority opt-in.
+
 ### Match prepared pipelines to title shader hashes
 
 Set `MIX_PREBUILD_PREFER_ENGINE_SHADER=1` during preparation and launch to prefer the shader database record that matches both the native program and the title's shader hash. The option uses the title hash on the first graphics stage and on compute records. For pixel stages and records without an exact hash match, it takes the first stage-compatible container in source order.
@@ -1549,6 +1566,8 @@ Use the normal `--prepare` command with `MIX_PREBUILD_PACK_GRAPHICS=1`, the docu
 Apple's converter rejected sample-frequency barycentrics for the shared pixel program. The two records use one sample. A device probe measured its default location at `(0.5, 0.5)`, so the fallback evaluates interpolation at that same point and preserves whether it is perspective-correct. The option requires one sample. [Apple's default sample positions](https://developer.apple.com/documentation/metal/mtldevice/getdefaultsamplepositions%3Acount%3A?language=objc)
 
 On the base M4, the strict pass prepared 28,163 of 28,164 records in 68.1 seconds. It saved two Metal 4 pipelines with zero archive write failures or compile fallbacks. A fresh Wine process resolved the same 28,163 records in 49.4 seconds, with 27,190 archive hits, 973 misses and zero additions or write failures. The check without packed graphics had 27,188 hits and the same 973 misses. The remaining record is `Compute(2646)`, whose wave-halt instruction remains unsupported. Gameplay still needs to confirm when these two pipelines are drawn and how they render.
+
+Disassembly of the local `Compute(2646)` container showed a straight-line program that writes a NaN bit pattern, then executes `S_SETHALT 1` before its end instruction. The program unconditionally enters AMD's debugger-resumable halt state. Reaching the ordinary end instruction requires resuming the wave. MIXVI reports this record as unresolved while that behavior lacks a native implementation. [AMD wavefront debugging reference](https://rocm.docs.amd.com/projects/ROCgdb/en/docs-7.14.1/ROCgdb/gdb/doc/gdb/AMD-GPU.html#AMD-GPU-Wavefronts)
 
 ### Instrumented opening and prison replay
 

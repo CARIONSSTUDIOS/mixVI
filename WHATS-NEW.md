@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Game Mode startup diagnostics (11 December 2026)
+
+The wrapper returns the preparation or Wine exit status and retains startup messages in the run’s local log directory. The desktop smoke test covers normal exit, startup failure and signal termination. [Opening test](docs/reproduce-mixvi.md#repeat-a-bounded-opening-test)
+
 ## Metal 4 pipeline preparation (11 December 2026)
 
 An opt-in prebuild on macOS 26 saved 3,732 title pipelines through the Metal 4 compiler on its first warm pass. The game continues to use the existing Metal archive reader. The final strict prebuild resolved all 28,161 queued states with zero failed archive writes, and the launcher reused the receipt. Native tests verified archive reuse and GPU readback. [Preparation results](docs/reproduce-mixvi.md#metal-4-pipeline-preparation)

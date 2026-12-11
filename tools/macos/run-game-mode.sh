@@ -137,7 +137,7 @@ fi
 
 log_dir=$(mktemp -d /tmp/mixvi-play.XXXXXX)
 printf 'mixVI logs at %s\n' "$log_dir" >&2
-touch "$log_dir/stdout.log" "$log_dir/game.log"
+touch "$log_dir/stdout.log" "$log_dir/game.log" "$log_dir/launcher.log"
 export MIXVI_LOG_DIR="$log_dir"
 
 env_args=()
@@ -154,13 +154,13 @@ if [ "${MIX_LOG_WINDOW:-0}" = 1 ]; then
         -e 'set logDir to item 1 of argv' \
         -e 'tell application "Terminal"' \
         -e 'activate' \
-        -e 'do script "printf '\''\\033]0;mixVI Live Log\\007'\''; tail -q -n +1 -F " & quoted form of (logDir & "/stdout.log") & " " & quoted form of (logDir & "/game.log")' \
+        -e 'do script "printf '\''\\033]0;mixVI Live Log\\007'\''; tail -q -n +1 -F " & quoted form of (logDir & "/launcher.log") & " " & quoted form of (logDir & "/stdout.log") & " " & quoted form of (logDir & "/game.log")' \
         -e 'end tell' \
         -e 'end run' \
         "$log_dir" >/dev/null 2>&1 || true
 fi
 
-tail -q -n +1 -F "$log_dir/stdout.log" "$log_dir/game.log" &
+tail -q -n +1 -F "$log_dir/launcher.log" "$log_dir/stdout.log" "$log_dir/game.log" &
 log_reader=$!
 trap 'printf "\n--- mixVI exited ---\n" >> "$log_dir/stdout.log" 2>/dev/null || true; kill "$log_reader" 2>/dev/null || true' EXIT
 /usr/bin/open -n -W -a "$app" "${env_args[@]}" --args "$@" &
@@ -174,4 +174,18 @@ stop() {
     exit 130
 }
 trap stop INT TERM
-wait "$launch"
+wait "$launch" || exit "$?"
+# Launch Services reports whether it opened the app, even if the app's
+# child then fails. The app hands the child's exit status back here.
+app_status=""
+if [ -r "$log_dir/exit-status" ]; then
+    IFS= read -r app_status < "$log_dir/exit-status" || app_status=""
+fi
+case "$app_status" in
+    ''|*[!0-9]*) echo 'mixVI exited without a valid child status. See the launcher log.' >&2; exit 1 ;;
+esac
+if [ "${#app_status}" -gt 3 ] || [ "$app_status" -gt 255 ]; then
+    echo 'mixVI exited with an invalid child status. See the launcher log.' >&2
+    exit 1
+fi
+exit "$app_status"

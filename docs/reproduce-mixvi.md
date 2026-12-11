@@ -305,6 +305,8 @@ A route is written by playing it: `MIX_INPUT_RECORD=<file>` records the pad the 
 
 On a new Wine prefix, go through the title's first-launch screens in a visible window before using an unattended benchmark. The startup key script can reach those screens, and its draw-count heuristic can mistake an animated menu for the world. Confirm the scene in a local capture before reporting gameplay FPS. The benchmark defaults to `MIX_LOG=info` so its parser receives the game clock and frame-timing records. `--set MIX_LOG=...` overrides this for diagnostics.
 
+For a Game Mode launch that stalls or exits before the first frame, open the local directory printed as `mixVI logs at`. `launcher.log` records whether AppKit started, prewarm passed and Wine started. `game.log` includes preparation errors and Wine stderr. The wrapper returns the child exit status, and `exit-status` records the value from the app. The standalone smoke test `bash tools/macos/tests/game-mode-status.sh` verifies these paths on the macOS desktop without title files.
+
 For an automatic menu entry, launch with `MIX_KEYS=menu:Enter:4`, `MIX_HOST_PADS=0` and `MIX_PAD_REARM=0`. Apply these settings before the first warm launch and keep them for the measured repeat. Begin the timer at `gameinput: GameInputCreate` in the runtime log. Compare +70–103 s in the diner and +125–155 s around the prison cut, and close the test at +165 s. Record the scenes actually reached. End the run at the first Metal out-of-memory error.
 
 The local storage and memory comparisons optionally use these same overrides for both runs of a pair:

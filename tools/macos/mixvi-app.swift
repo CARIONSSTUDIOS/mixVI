@@ -519,10 +519,12 @@ final class MixVIAppDelegate: NSObject, NSApplicationDelegate {
     private var logDir: String = ""
     private var extraEnv: [String: String] = [:]
     private var terminateSignal: DispatchSourceSignal?
+    private var reportedExit = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let env = ProcessInfo.processInfo.environment
         self.logDir = env["MIXVI_LOG_DIR"] ?? ""
+        logLauncher("AppKit started")
         // The game-mode wrapper ends bounded runs with SIGTERM. Let AppKit
         // stop its Wine child before the launcher exits. A caught rather
         // than ignored signal keeps the child's default disposition on exec.
@@ -581,8 +583,38 @@ final class MixVIAppDelegate: NSObject, NSApplicationDelegate {
         self.statusItem = item
     }
 
+    private func logLauncher(_ message: String) {
+        let line = "mixVI launcher: \(message)\n"
+        let path = (logDir as NSString).appendingPathComponent("launcher.log")
+        guard !logDir.isEmpty, let handle = FileHandle(forWritingAtPath: path) else {
+            fputs(line, stderr)
+            return
+        }
+        handle.seekToEndOfFile()
+        handle.write(Data(line.utf8))
+        try? handle.close()
+    }
+
+    private func recordExit(_ status: Int32, _ message: String) {
+        guard !reportedExit else { return }
+        reportedExit = true
+        logLauncher(message)
+        guard !logDir.isEmpty else { return }
+        let path = (logDir as NSString).appendingPathComponent("exit-status")
+        do {
+            try "\(status)\n".write(toFile: path, atomically: true, encoding: .utf8)
+        } catch {
+            logLauncher("could not write exit status: \(error.localizedDescription)")
+        }
+    }
+
+    private func shellStatus(_ child: Process) -> Int32 {
+        child.terminationReason == .uncaughtSignal ? 128 + child.terminationStatus : child.terminationStatus
+    }
+
     private func runPrewarm(script: String, wine: String, exe: String, title: String) {
         statusMenuItem?.title = "Status: Preparing shaders…"
+        logLauncher("starting prewarm")
         let logFile = (NSTemporaryDirectory() as NSString).appendingPathComponent("mixvi-prewarm-\(getpid()).log")
         FileManager.default.createFile(atPath: logFile, contents: nil)
         if ProcessInfo.processInfo.environment["MIX_HEADLESS"] != "1" {
@@ -599,7 +631,13 @@ final class MixVIAppDelegate: NSObject, NSApplicationDelegate {
 
         let outPipe = Pipe()
         proc.standardOutput = outPipe
-        proc.standardError = FileHandle.standardError
+        if !logDir.isEmpty,
+           let childError = FileHandle(forWritingAtPath: (logDir as NSString).appendingPathComponent("game.log")) {
+            childError.seekToEndOfFile()
+            proc.standardError = childError
+        } else {
+            proc.standardError = FileHandle.standardError
+        }
         self.prewarmProcess = proc
 
         proc.terminationHandler = { [weak self] p in
@@ -607,16 +645,20 @@ final class MixVIAppDelegate: NSObject, NSApplicationDelegate {
             let outStr = String(data: outData, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             DispatchQueue.main.async {
-                self?.prewarmProcess = nil
-                if p.terminationStatus == 0 {
+                guard let self else { return }
+                self.prewarmProcess = nil
+                let status = self.shellStatus(p)
+                if status == 0 {
+                    self.logLauncher("prewarm passed")
                     if !outStr.isEmpty && outStr.hasPrefix("/") {
-                        self?.extraEnv["MIX_METAL_CACHE"] = outStr
-                        self?.extraEnv["MIX_SHADER_CACHE_DIR"] = "Z:\(outStr)/shaders"
+                        self.extraEnv["MIX_METAL_CACHE"] = outStr
+                        self.extraEnv["MIX_SHADER_CACHE_DIR"] = "Z:\(outStr)/shaders"
                     }
-                    self?.splash?.markLaunchingGame()
-                    self?.launchWine()
+                    self.splash?.markLaunchingGame()
+                    self.launchWine()
                 } else {
-                    self?.splash?.markFailed("Prewarm exited with status \(p.terminationStatus)")
+                    self.recordExit(status, "prewarm exited with status \(status)")
+                    self.splash?.markFailed("Prewarm exited with status \(status)")
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                         NSApp.terminate(nil)
                     }
@@ -627,6 +669,7 @@ final class MixVIAppDelegate: NSObject, NSApplicationDelegate {
         do {
             try proc.run()
         } catch {
+            recordExit(1, "failed to launch prewarm: \(error.localizedDescription)")
             splash?.markFailed(error.localizedDescription)
             NSApp.terminate(nil)
         }
@@ -635,12 +678,12 @@ final class MixVIAppDelegate: NSObject, NSApplicationDelegate {
     private func launchWine() {
         let env = ProcessInfo.processInfo.environment
         guard let winePath = env["MIXVI_WINE"], !winePath.isEmpty else {
-            fputs("mixVI: MIXVI_WINE not set\n", stderr)
+            recordExit(1, "MIXVI_WINE is missing")
             NSApp.terminate(nil)
             return
         }
 
-        statusMenuItem?.title = "Status: Running"
+        logLauncher("starting Wine")
         let wineArgs = Array(CommandLine.arguments.dropFirst())
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: winePath)
@@ -665,22 +708,27 @@ final class MixVIAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        proc.terminationHandler = { p in
+        proc.terminationHandler = { [weak self] p in
             DispatchQueue.main.async {
-                exit(p.terminationStatus)
+                guard let self else { return }
+                let status = self.shellStatus(p)
+                self.recordExit(status, "Wine exited with status \(status)")
+                exit(status)
             }
         }
 
         do {
             try proc.run()
             self.wineProcess = proc
+            statusMenuItem?.title = "Status: Running"
+            logLauncher("Wine started")
             if env["MIX_HEADLESS"] == "1" {
                 handleGameWindowReady()
             } else if splash == nil {
                 NSApp.setActivationPolicy(.accessory)
             }
         } catch {
-            fputs("mixVI: failed to launch wine: \(error)\n", stderr)
+            recordExit(1, "failed to launch Wine: \(error.localizedDescription)")
             NSApp.terminate(nil)
         }
     }
@@ -709,6 +757,7 @@ final class MixVIAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        recordExit(130, "app was closed")
         if let pre = prewarmProcess, pre.isRunning {
             pre.terminate()
         }

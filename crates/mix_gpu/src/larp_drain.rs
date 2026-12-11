@@ -35,6 +35,20 @@
 
 use std::time::{Duration, Instant};
 
+/// Buffer acquisition during the stage that plans a streamed upload, measured in microseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StagingAcquisitions {
+    pub micros: u64,
+    pub pooled: u64,
+    pub fresh: u64,
+    pub wrapped: u64,
+    pub failed: u64,
+}
+
+impl StagingAcquisitions {
+    pub const EMPTY: Self = Self { micros: 0, pooled: 0, fresh: 0, wrapped: 0, failed: 0 };
+}
+
 /// Where a drain's time goes, in microseconds. The rest of `drain_max_ms` is
 /// the install under the handle state and the drain's tail after the fill.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +63,7 @@ pub struct Parts {
     pub upload: u64,
     /// Planning upload pieces and acquiring their staging under diagnostics.
     pub stage: u64,
+    pub staging_acquisitions: StagingAcquisitions,
     /// Wall time waiting for the detilers to finish under diagnostics.
     pub detile: u64,
     /// The GPU copies of the levels a remade texture keeps from the one shown.
@@ -81,6 +96,10 @@ pub struct Worst {
     pub jobs: u64,
     pub bytes: u64,
     pub parts: Parts,
+    /// Independent peak, since the slowest overall drain may be dominated by another phase.
+    pub stage_peak: u64,
+    pub stage_peak_acquisitions: StagingAcquisitions,
+    pub detile_peak: u64,
 }
 
 impl Worst {
@@ -88,6 +107,11 @@ impl Worst {
     /// kept when it is the window's longest.
     pub fn note(&mut self, ns: u64, jobs: u64, bytes: u64, parts: Parts) {
         self.drains += 1;
+        if parts.stage > self.stage_peak {
+            self.stage_peak = parts.stage;
+            self.stage_peak_acquisitions = parts.staging_acquisitions;
+        }
+        self.detile_peak = self.detile_peak.max(parts.detile);
         if ns > self.ns {
             (self.ns, self.jobs, self.bytes, self.parts) = (ns, jobs, bytes, parts);
         }
@@ -431,6 +455,21 @@ mod tests {
         assert_eq!(w, Worst::default());
         assert_eq!(w.max_ms(), 0.0);
         assert_eq!(w.parts.ms(), "[take 0.00 make 0.00 upload 0.00 copy 0.00]");
+    }
+
+    #[test]
+    fn the_slowest_staging_and_detiling_phases_can_be_in_separate_drains() {
+        let mut window = Worst::default();
+        let acquisitions = StagingAcquisitions { micros: 29_000, fresh: 1, ..Default::default() };
+        window.note(32_000_000, 1, 4096, Parts {
+            stage: 30_000, staging_acquisitions: acquisitions, ..Default::default()
+        });
+        window.note(56_000_000, 120, 8 << 20, Parts { stage: 700, detile: 50_000, ..Default::default() });
+        assert_eq!(window.jobs, 120);
+        assert_eq!(window.parts.stage, 700);
+        assert_eq!(window.stage_peak, 30_000);
+        assert_eq!(window.stage_peak_acquisitions, acquisitions);
+        assert_eq!(window.detile_peak, 50_000);
     }
 
     #[test]

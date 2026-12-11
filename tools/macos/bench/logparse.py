@@ -144,10 +144,19 @@ def texture_staging_summary(reports, start, end):
     idle = [fields for fields in samples if fields.get("waiting") == "0" and fields.get("drain_partial") == "0"]
     stats = {"samples": len(samples), "idle_samples": len(idle), "complete_reports": len(complete)}
     for key in ("staging_mib", "staging_loaded_mib", "staging_streamed_mib", "waiting", "drain_max_ms", "ready_wait_max",
-                "upload_stage_ms", "upload_detile_ms"):
+                "upload_stage_ms", "upload_detile_ms", "upload_detile_peak_ms"):
         values = [n for fields in samples if (n := number(fields.get(key))) is not None]
         if values:
             stats[f"peak_{key}"] = max(values)
+    # Keep acquisition time and allocation sources from the same drain as the
+    # slowest staging sample. Independent maxima can describe different work.
+    slowest = max(samples, key=lambda fields: number(fields.get("upload_stage_peak_ms")) or 0.0)
+    if (stage := number(slowest.get("upload_stage_peak_ms"))) and stage > 0:
+        stats["slowest_upload_stage"] = {"ms": stage}
+        for key in ("staging_acquire_ms", "staging_pooled_chunks", "staging_fresh_chunks",
+                    "staging_wrapped_chunks", "staging_failed_chunks"):
+            if (n := number(slowest.get(key))) is not None:
+                stats["slowest_upload_stage"][key] = n
     idle_streamed = [n for fields in idle if (n := number(fields.get("staging_streamed_mib"))) is not None]
     if idle_streamed:
         stats["peak_idle_streamed_mib"] = max(idle_streamed)

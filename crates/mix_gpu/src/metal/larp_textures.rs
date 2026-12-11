@@ -458,7 +458,18 @@ static WORST: Mutex<crate::larp_drain::Worst> = Mutex::new(crate::larp_drain::Wo
     ns: 0,
     jobs: 0,
     bytes: 0,
-    parts: crate::larp_drain::Parts { take: 0, make: 0, upload: 0, stage: 0, detile: 0, copy: 0 },
+    parts: crate::larp_drain::Parts {
+        take: 0,
+        make: 0,
+        upload: 0,
+        stage: 0,
+        staging_acquisitions: crate::larp_drain::StagingAcquisitions::EMPTY,
+        detile: 0,
+        copy: 0,
+    },
+    stage_peak: 0,
+    stage_peak_acquisitions: crate::larp_drain::StagingAcquisitions::EMPTY,
+    detile_peak: 0,
 });
 
 static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1354,6 +1365,13 @@ fn emit_report(n: ReportSnapshot) {
         drain_parts_ms = worst.parts.ms(),
         upload_stage_ms = format_args!("{:.2}", worst.parts.stage as f64 / 1e3),
         upload_detile_ms = format_args!("{:.2}", worst.parts.detile as f64 / 1e3),
+        upload_stage_peak_ms = format_args!("{:.2}", worst.stage_peak as f64 / 1e3),
+        upload_detile_peak_ms = format_args!("{:.2}", worst.detile_peak as f64 / 1e3),
+        staging_acquire_ms = format_args!("{:.2}", worst.stage_peak_acquisitions.micros as f64 / 1e3),
+        staging_pooled_chunks = worst.stage_peak_acquisitions.pooled,
+        staging_fresh_chunks = worst.stage_peak_acquisitions.fresh,
+        staging_wrapped_chunks = worst.stage_peak_acquisitions.wrapped,
+        staging_failed_chunks = worst.stage_peak_acquisitions.failed,
         drain_budget_ms = format_args!("{:.2}", drain_ms().as_secs_f64() * 1e3),
         drain_room_mib = format_args!("{:.2}", crate::larp_drain::room(drain_ms()) as f64 / 1048576.0),
         drain_partial = partial,

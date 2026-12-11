@@ -4047,14 +4047,20 @@ struct StagingChunk {
     raw: Option<RawChunk>,
 }
 
+enum StagingSource {
+    Pooled,
+    Fresh,
+    Wrapped,
+}
+
 impl StagingChunk {
-    fn acquire(min_bytes: usize) -> Option<Self> {
+    fn acquire(min_bytes: usize) -> Option<(Self, StagingSource)> {
         let std_chunk = chunk_bytes();
         let size = if min_bytes <= std_chunk {
             if let Some(raw) = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).pop()
                 && raw.len >= min_bytes
             {
-                return Some(Self { raw: Some(raw) });
+                return Some((Self { raw: Some(raw) }, StagingSource::Pooled));
             }
             std_chunk
         } else {
@@ -4062,9 +4068,8 @@ impl StagingChunk {
         };
         let m = super::metal()?;
         if let Some(b) = m.new_buffer(size) {
-            return Some(Self {
-                raw: Some(RawChunk { at: b.cpu as *mut u8, len: size, handle: b.handle, virtual_alloc: false }),
-            });
+            let raw = RawChunk { at: b.cpu as *mut u8, len: size, handle: b.handle, virtual_alloc: false };
+            return Some((Self { raw: Some(raw) }, StagingSource::Fresh));
         }
         // SAFETY: fallback allocation of ours.
         let at = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
@@ -4076,7 +4081,8 @@ impl StagingChunk {
             unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
             return None;
         };
-        Some(Self { raw: Some(RawChunk { at, len: size, handle: w.handle, virtual_alloc: true }) })
+        let raw = RawChunk { at, len: size, handle: w.handle, virtual_alloc: true };
+        Some((Self { raw: Some(raw) }, StagingSource::Wrapped))
     }
 
     fn raw(&self) -> &RawChunk {
@@ -4108,6 +4114,7 @@ impl Drop for StagingChunk {
 struct StagingBatch {
     done: Vec<StagingChunk>,
     current: Option<(StagingChunk, usize)>,
+    acquisition: Option<crate::larp_drain::StagingAcquisitions>,
 }
 
 impl StagingBatch {
@@ -4121,7 +4128,18 @@ impl StagingBatch {
             if let Some((old, _)) = self.current.take() {
                 self.done.push(old);
             }
-            let chunk = StagingChunk::acquire(aligned)?;
+            let started = self.acquisition.is_some().then(std::time::Instant::now);
+            let acquired = StagingChunk::acquire(aligned);
+            if let (Some(timing), Some(started)) = (&mut self.acquisition, started) {
+                timing.micros += started.elapsed().as_micros() as u64;
+                match acquired.as_ref().map(|(_, source)| source) {
+                    Some(StagingSource::Pooled) => timing.pooled += 1,
+                    Some(StagingSource::Fresh) => timing.fresh += 1,
+                    Some(StagingSource::Wrapped) => timing.wrapped += 1,
+                    None => timing.failed += 1,
+                }
+            }
+            let (chunk, _) = acquired?;
             self.current = Some((chunk, 0));
         }
         let (chunk, used) = self.current.as_mut()?;
@@ -4378,7 +4396,7 @@ pub(crate) fn upload_externals(
     static UPLOAD_TIMING: OnceLock<bool> = OnceLock::new();
     let enabled = *UPLOAD_TIMING.get_or_init(|| crate::switch::on("MIX_LARP_UPLOAD_TIMING"));
     let staging_started = enabled.then(std::time::Instant::now);
-    let mut batch = StagingBatch::default();
+    let mut batch = StagingBatch { acquisition: enabled.then(Default::default), ..Default::default() };
     let mut jobs: Vec<PieceJob> = Vec::with_capacity(items.len() * 2);
     let mut left = room;
     // The drain's first change takes its piece whatever the room says: a change
@@ -4399,6 +4417,7 @@ pub(crate) fn upload_externals(
     let detiling_started = enabled.then(std::time::Instant::now);
     if let (Some(started), Some(detiling)) = (staging_started, detiling_started) {
         timing.stage = (detiling - started).as_micros() as u64;
+        timing.staging_acquisitions = batch.acquisition.unwrap_or_default();
     }
     let total_bytes: usize = jobs.iter().map(|job| job.band_bytes).sum();
     let detile = |job: &PieceJob| -> bool {

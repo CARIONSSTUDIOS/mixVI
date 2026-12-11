@@ -7,6 +7,7 @@
 - Horia73 and the [macbox-gdk contributors](https://github.com/srt54558/macbox-gdk) contributed Metal fixes including deferred creation of writable depth copies. [Upstream change](https://github.com/srt54558/macbox-gdk/commit/2df13f8b1e9e3b2cfdd60f51da5678ef0ed98907)
 - Stefa008 fixed retained CPU staging memory in the texture streamer and added separate reporting for loaded and streamed handles (PR #132).
 - potatobeyonddefeat contributed newest-first Metal archive loading (PR #152).
+- froziiik contributed the opt-in MetalFX frame-generation bridge and launcher controls (`46db9f55`).
 - The broader VIctory work includes contributions from hyphennn, Belobug, DexNom, myokex, avatarmanz, 64bitMango, darkworldhm, trustno1-coder, and paveledits (ScarlettMac).
 - CodeWeavers and the Wine contributors maintain the CrossOver Wine source used by setup. SDL contributors provide the controller library.
 

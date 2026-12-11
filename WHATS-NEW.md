@@ -12,6 +12,10 @@ The mixVI launcher now restores saved pipeline priorities during preparation. Th
 
 The launcher prioritizes recently written Metal archive shards during preparation. A mixed-cache comparison cut pipeline preparation from 148 to 90 seconds. Gameplay uses number order after the newest-first run had a longer stall. Benchmarks now report unhandled Windows exceptions even when the launcher returns zero. [Startup measurements](docs/reproduce-mixvi.md#pipeline-archive-order-after-a-rebuild)
 
+## Idle-wrap residency sweeps (11 December 2026)
+
+An opt-in snapshot batches descriptor checks for large idle-wrap evictions. In one paired bank replay, the longest eviction fell from 312 to 68 ms and median rendered FPS rose from 5.72 to 12.05. The peak Metal allocation rose by 125 MiB, and the teller highlights remained clipped. [Measurements and reproduction](docs/reproduce-mixvi.md#batched-idle-wrap-descriptor-checks)
+
 ## Separate Metal compute queue comparison (11 December 2026)
 
 The draft compute queue overlapped GPU work by about 5–6 ms per frame. Median rendered FPS fell in the opening, diner and bank, and the prison corridor darkened. The standard queue remains the gameplay path. Both runs reused a prepared cache covering 28,161 of 28,164 pack records and completed without Metal command errors. [Comparison and remaining coverage](docs/reproduce-mixvi.md#separate-metal-compute-queue-comparison)

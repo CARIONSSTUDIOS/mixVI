@@ -358,6 +358,25 @@ A full replay on `d864d7c6` kept `MIX_METAL_KEEP_NAMED_RESIDENT=1` and `MIX_META
 
 Peak Metal allocation was 8,753 MiB, peak process RSS was 4,914 MiB, peak CPU staging was 2,200 MiB, and machine-wide swap rose from 2,622 to a peak of 4,458 MiB. The two prison shots showed hair, shoulders and bunk detail. The prison frame-time tail improved relative to the shorter replay with the span override, while the diner transition had a longer gap. The teller image continued to show clipped highlights at two captures 40 game seconds apart. The regular launch profile still leaves cold reap opt-in while this one-run comparison is repeated.
 
+#### Batched idle-wrap descriptor checks
+
+On a base M4 with 16 GB, two visible replays on `3dda3211` used Rosetta 2, 1080p spatial MetalFX, matching input and starting save copies, and the same starting pipeline priorities. Both kept named residency and cold reaping enabled. Both prepared 28,161 of 28,164 pack records. Set `MIX_METAL_EVICT_NAMED_SNAPSHOT=1` for the trial and `0` for the control. Set `MIX_METAL_TRACE_REAP_MS=12` in both arms to record slow cleanup phases.
+
+| Bank window, +860 to +1000 game seconds | Control | Trial |
+| --- | ---: | ---: |
+| Median rendered FPS | 5.72 | 12.05 |
+| Median five-second present p95, ms | 315.4 | 167.3 |
+| Longest present gap, ms | 867.8 | 803.5 |
+| Median GPU busy time, ms | 164.5 | 82.0 |
+| Longest idle-wrap eviction, ms | 311.67 | 67.99 |
+| Longest wrap-residency sweep, ms | 396.73 | 139.75 |
+| Peak sampled Metal allocation, MiB | 8,479 | 8,604 |
+| Peak process RSS, MiB | 3,193 | 3,195 |
+| Peak system swap, MiB | 4,309 | 4,328 |
+| Metal command errors | 0 | 0 |
+
+The trial batched live descriptor checks once per large idle-wrap eviction. It retains the original live-slot checks for any wrap absent from the snapshot. The largest stalls fell and the teller remained overexposed in both captures. Camera positions varied and median GPU time also changed. Keep the switch opt-in while repeating the pair on the current renderer.
+
 #### Separate Metal compute queue comparison
 
 Two 1,180-second visible runs used the same local build of the MIXVI PR #138 draft, a base M4 with 16 GB, spatial MetalFX from 1280×720 to 1920×1080, and Rosetta 2. Both used the same input script and copies of the same save, with `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, `MIX_METAL_KEEP_NAMED_RESIDENT=1`, `MIX_METAL_REAP_COLD=1` and `MIX_LARP_SPENT_ROOM_FAST=0`. Both left the span override unset and frame generation off. The switch `MIX_METAL_ASYNC_QUEUE` changed from `0` to `1` in the test build.

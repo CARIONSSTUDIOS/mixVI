@@ -8,6 +8,8 @@ The checkout contains the runtime source, build scripts and launcher. A fresh se
 
 ## Performance on the base M4
 
+On Wine 11 under Rosetta 2, opt-in texture upload priority restored the affected skin in three opening replays at 1080p spatial MetalFX. The latest comparison measured about 11 median rendered FPS in the opening. Both runs logged GPU restarts. The control recovered and reached the prison cell at 8.08 median rendered FPS in the captured window. The sustained 20 FPS target remains open. [Opening and prison replay](docs/reproduce-mixvi.md#opening-character-pipeline-readiness)
+
 The 10 December clean rebuild passed the native Metal tests and rendered the opening arrest scene through MetalFX at 1080p. The opening sample ran at 13.5 median FPS, below the 20–30 FPS target. The prelaunch pass using the shader archive and the title executable resolved 27,177 of 28,164 pipeline records. [Rebuild results](docs/reproduce-mixvi.md#clean-rebuild-of-10-december-2026)
 
 The standard mixVI Metal prebuild resolves 28,161 of 28,164 pipeline records with the documented title files. This includes three compute pipelines reconstructed from the pack's own code and metadata. All render-state descriptions now resolve, and support for uncompressed native shader metadata recovered four graphics records. The prison replay with the prepared cache restored the character's hair and shoulders at the checkpoint. [Preparation results](docs/reproduce-mixvi.md#shadow-rasterizer-coverage) · [Prison replay](docs/reproduce-mixvi.md#prison-character-check-after-shader-preparation)

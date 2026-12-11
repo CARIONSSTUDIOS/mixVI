@@ -223,7 +223,15 @@ Both 175-second priority runs rendered the face, arms and skin in the arrest sho
 | Peak Metal allocation | 7,495 MiB | 7,296 MiB | 7,450 MiB |
 | Peak system swap | 6,301 MiB | 6,350 MiB | 6,451 MiB |
 
-Keep the switch opt-in while checking frame pacing and texture coverage through the prison and bank. The evidence covers the captured opening shot.
+The longer Wine 11 run also showed the restored skin in the arrest capture at +109 game seconds. It reached the credits and the beach transition, then exited before the prison. From +105 to +165 game seconds it measured 10.83 median rendered FPS, a median five-second p95 of 131.3 ms, and a longest present gap of 497.5 ms. Peak sampled Metal allocation was 7,369 MiB and system swap peaked at 6,760 MiB. The run used the existing raised wired limit of 13,824 MiB on the 16 GB Mac.
+
+The control rerun reproduced black skin at +108 game seconds and showed the face again about one capture later. The priority run already showed the face and arms at +108. The dialogue matched, and the animation poses differed slightly. In the same +105 to +165 game-second window, the control recorded a median of 11.00 FPS across five-second reports. Of the 565 individual intervals from that window, 7 took 50 ms or less. The p95 was 160.0 ms and the p99 was 241.6 ms.
+
+The system diagnostics recorded firmware-detected GPU lockups in both runs. The priority run restarted near the end of the credits, around +327 game seconds. Rendering resumed for several seconds before the title failed. The control restarted near the first beach scene and again near the end of the credits. It recovered and ran to its 620-second wall-clock bound. Each run used the same build, opening save, input script and display settings. The control also enabled per-frame present logging.
+
+The control reached the prison cell with the character's hair, clothing and bunk visible. Window lighting was washed out and movement stuttered. From +400 to +475 game seconds it measured 8.08 median FPS, with p95 at 273.6 ms, p99 at 427.7 ms, and a longest present interval of 2,076.4 ms. Eight of 521 sampled intervals took 50 ms or less. Peak sampled Metal allocation was 8,597 MiB and system swap peaked at 7,930 MiB. The comparison did not reach the bank. Keep the switch opt-in while testing stability beyond the opening.
+
+For a matching crash, compare the last `metal frame summary` and first `Mix: unhandled exception` with the Wine and WindowServer Metal entries in macOS Console. A discarded command buffer can follow a restart recorded only by the system. Compare at the same cutscene before attributing the failure to an upload switch.
 
 An audit of the control also found two delayed skin-bake pipelines. Nine of the ten character pipeline keys matched the pack exactly. Set `MIX_METAL_OPENING_CHARACTER_EARLY=1` to try compiling these head, skin, eye and skin-bake pipelines when the title creates them, before other background pipeline work. For a matched comparison, start both runs with identical prepared archives, disable saved priorities as above, and toggle only this switch. Check the car-door and arrest close-ups and compare draw-time misses and present intervals. The switch leaves the graphics settings and per-frame wait budget in place. It is off by default pending a visible comparison.
 

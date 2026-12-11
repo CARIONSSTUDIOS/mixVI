@@ -1260,7 +1260,6 @@ static _Atomic u64 fg_late_n = 0, fg_late_us_sum = 0, fg_late_us_max = 0;
 // match. Both are what a run needs to calibrate FG_BAD_SHARE_PCT against a real picture.
 static _Atomic u64 fg_repeat_shown = 0;
 static _Atomic u64 fg_conf_pct_sum = 0, fg_conf_n = 0;
-static _Atomic u64 fg_timing_bypassed = 0;
 
 static void stats_maybe_report_locked(void)
 {
@@ -1299,7 +1298,7 @@ static void stats_maybe_report_locked(void)
             "fen(k=%.1f s=%.1f f=%.1f) "
             "t_ms(lock=%.1f scr=%.1f enc=%.1f res=%.1f com=%.1f) "
             "tlab=%.0fKiB res=%llu(%.2fGiB) dev=%.2fGiB arch=%llu/%llu+%llu fg2=%llu "
-            "fglate=%.2f/%.2fms fgrep=%llu fgbad=%.0f%% fgskip=%llu\n",
+            "fglate=%.2f/%.2fms fgrep=%llu fgbad=%.0f%% fgskip=0\n",
             gstats.frames, dt_ns * 1e-9,
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
@@ -1319,7 +1318,7 @@ static void stats_maybe_report_locked(void)
             atomic_load(&archive_hits), atomic_load(&archive_misses), atomic_load(&archive_grown),
             atomic_exchange(&fg_2nd_shown, 0),
             late_mean, late_worst,
-            atomic_exchange(&fg_repeat_shown, 0), conf_mean_pct, atomic_exchange(&fg_timing_bypassed, 0));
+            atomic_exchange(&fg_repeat_shown, 0), conf_mean_pct);
     pt_report(f);
     memset(&gstats, 0, sizeof(gstats));
     gstats.last_report_ns = now;
@@ -2695,12 +2694,11 @@ static NTSTATUS make_layer(void *p)
 // an optional live FPS HUD pill (disable with MIX_METAL_FPS_OVERLAY=0).
 static id<MTLRenderPipelineState> present_pipeline, overlay_pipeline, fps_hud_pipeline;
 
-// Opt-in 2x optical-flow frame generation + adaptive 30 FPS pacing (`MIX_METAL_FRAMEGEN=1`).
+// Opt-in 2x optical-flow frame generation (`MIX_METAL_FRAMEGEN=1`).
 // Interpolates only the world plane between consecutive completed frames, composites the
 // UI/subtitles overlay and FPS HUD crisply on top of both frames, and paces the 2nd frame
 // halfway between GPU completions on a dedicated `fg_present_queue` to avoid stalling
-// `nextDrawable` or queuing behind the next frame's render work. Bypasses while the native
-// frame interval is short enough that a generated frame is worthless (see FG_ON_DT).
+// `nextDrawable` or queuing behind the next frame's render work.
 
 // Use the same cut and fast-pan rule when the GPU draws the frame and when
 // the completion handler decides whether to schedule a second present.
@@ -2713,12 +2711,14 @@ static int fg_frame_is_repeat(u64 sad_bad, u64 edge, u64 total)
     return FG_FRAME_REJECT(sad_bad, edge, total);
 }
 
-// The optical search covers a small range of motion. Slow pairs can give a
-// low luma error for a different surface, which tears faces into moving blocks.
-#define FG_MAX_PAIR_DT (1.0 / 15.0)
-static int fg_pair_timing_valid(double interval, double average)
+// Native cadence sets the second present's delay. Motion confidence
+// decides whether a pair can be interpolated.
+static double fg_half_duration(double interval)
 {
-    return interval > 0.005 && interval <= FG_MAX_PAIR_DT && average <= FG_MAX_PAIR_DT;
+    double half = interval * 0.5;
+    if (half < 0.008) return 0.008;
+    if (half > 0.120) return 0.120;
+    return half;
 }
 
 #define FG_SHADER_TEXT_(expr) #expr
@@ -2852,6 +2852,7 @@ static NSString *const FRAMEGEN_SOURCE =
     "    // which shows as the frame sliding rather than as the object ghosting.\n"
     "    float3 trusted = tune.y > 0.5 ? curr_tex.sample(nearest, uv).rgb :\n"
     "                     (tune.x > 0.5 ? curr_tex.sample(s, uv).rgb : c1);\n"
+    "    float3 midpoint = 0.5 * (c0 + c1);\n"
     "    float err = length(c0 - c1);\n"
     "    float cut = smoothstep(tune.z, tune.w, err);\n"
     "    if (tune.x > 0.5) {\n"
@@ -2860,10 +2861,20 @@ static NSString *const FRAMEGEN_SOURCE =
     "            float q = 1.5 / max(float(flow_tex.get_width()), 1.0);\n"
     "            float2 mb = float2(flow_tex.sample(s, uv1).xy);\n"
     "            cut = max(cut, smoothstep(q, q * 3.0, length(mb - mv)));\n"
+    "        } else {\n"
+    "            // Similar luma blocks can still belong to different surfaces.\n"
+    "            // Use the full colors and check how much the warp would\n"
+    "            // change a pixel that agrees at the same position in both frames.\n"
+    "            cut = max(cut, smoothstep(0.08, 0.20, err));\n"
+    "            float change = length(midpoint - trusted);\n"
+    "            if (change > 0.025) {\n"
+    "                float direct = length(prev_tex.sample(nearest, uv).rgb - trusted);\n"
+    "                cut = max(cut, smoothstep(0.025, 0.08, change - direct));\n"
+    "            }\n"
     "        }\n"
     "        cut = max(cut, smoothstep(0.25, 0.60, float(f.z)));\n"
     "    }\n"
-    "    float3 col = mix(0.5 * (c0 + c1), trusted, cut);\n"
+    "    float3 col = mix(midpoint, trusted, cut);\n"
     "    return float4(col, 1.0);\n"
     "}\n";
 
@@ -2888,14 +2899,6 @@ static u64 fg_seq;
 static int fg_history_valid;
 static u64 fg_last_ns;
 static double fg_ema_dt = 0.066;
-// The adaptive gate is a latch, not a per-frame test. `fg_ema_dt` is a 0.8/0.2 EMA of the
-// present interval, so at a native 26-27 FPS it walks across any single threshold on its
-// own every few frames; generating on alternating frames shows up as 19 ms, 38 ms, 19 ms
-// judder, which is the worst possible state to be in near 30 FPS. Latch on at 25 FPS
-// (0.040 s) and off at 29.4 FPS (0.034 s) so the decision survives the EMA's own wobble.
-#define FG_ON_DT 0.040
-#define FG_OFF_DT 0.034
-static int fg_generating;
 // `tune` for fg_interp_fragment: {disocclusion mask on, source motion guard on, error cut low, error cut
 // high}. The mask costs one extra flow tap and uses the current frame for
 // pixels that lack a reliable match. MIX_METAL_FRAMEGEN_OCCL=0 restores the
@@ -2940,8 +2943,8 @@ static int fg_init_pipelines(void)
     const char *occl = getenv("MIX_METAL_FRAMEGEN_OCCL");
     if (occl) fg_tune[0] = strcmp(occl, "1") == 0 ? 1.0f : 0.0f;
     const char *source_guard = getenv("MIX_METAL_FRAMEGEN_SOURCE_GUARD");
-    fg_tune[1] = (fg_tune[0] > 0.5f && source_guard && strcmp(source_guard, "1") == 0) ? 1.0f : 0.0f;
-    fprintf(stderr, "mix_metal: MIX_METAL_FRAMEGEN=1 enabled (2x optical-flow interpolation + adaptive 30 FPS pacing, disocclusion mask %s, source motion guard %s)\n",
+    fg_tune[1] = (fg_tune[0] > 0.5f && (!source_guard || strcmp(source_guard, "1") == 0)) ? 1.0f : 0.0f;
+    fprintf(stderr, "mix_metal: MIX_METAL_FRAMEGEN=1 enabled (2x optical-flow interpolation, disocclusion mask %s, source motion guard %s)\n",
             fg_tune[0] > 0.5f ? "on" : "off", fg_tune[1] > 0.5f ? "on" : "off");
     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     fg_pace_queue = dispatch_queue_create("mix.metal.framegen.pace", attr);
@@ -3403,7 +3406,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     os_unfair_lock_unlock(&hud_lock);
 
     int fg_on = framegen_enabled();
-    const char *fg_label = !fg_on ? "OFF   " : ((did_fg || is_fg_2nd) ? "2x ON " : "BYPASS");
+    const char *fg_label = !fg_on ? "OFF   " : ((did_fg || is_fg_2nd) ? "2x ON " : "WAIT  ");
     double gap_ms = (fms > 0.0 && fms > g_ms) ? (fms - g_ms) : 0.0;
     int gpu_pct = (fms > 0.1) ? (int)(g_ms / fms * 100.0 + 0.5) : 0;
     if (gpu_pct < 0) gpu_pct = 0;
@@ -3978,25 +3981,10 @@ static NTSTATUS present(void *p)
                 fg_ema_dt = fg_ema_dt * 0.8 + dt * 0.2;
             }
             fg_last_ns = now;
-            if (!fg_generating && fg_ema_dt >= FG_ON_DT) {
-                fg_generating = 1;
-                fg_history_valid = 0;
-                fprintf(stderr, "mix_metal: framegen latch on (ema %.1f ms)\n", fg_ema_dt * 1e3);
-            } else if (fg_generating && fg_ema_dt <= FG_OFF_DT) {
-                fg_generating = 0;
-                fprintf(stderr, "mix_metal: framegen latch off (ema %.1f ms)\n", fg_ema_dt * 1e3);
-            }
-            want_fg = fg_generating;
-            if (want_fg && fg_tune[0] > 0.5f && !fg_pair_timing_valid(dt, fg_ema_dt)) {
-                want_fg = 0;
-                atomic_fetch_add(&fg_timing_bypassed, 1);
-            }
+            want_fg = 1;
             // Whether the title presents its UI as a separate plane decides whether the UI
             // is composited crisply onto both generated frames or interpolated along with
-            // the world, which is the difference between a crisp crosshair and a ghosted
-            // one. Nothing can be decided about UI smearing without knowing which case a
-            // run is in, so say it once each time it changes -- at the decision, not at the
-            // generated frame, because a run that is bypassing is a case worth knowing too.
+            // the world. Report the plane when it changes, including on the first frame.
             static int fg_said_overlay = -1;
             int has_ovl = a->overlay != 0;
             if (fg_said_overlay != has_ovl) {
@@ -4099,6 +4087,7 @@ static NTSTATUS present(void *p)
             fg_history_valid = 1;
         } else {
             fg_history_valid = 0;
+            fg_last_ns = 0;
         }
         if (!did_fg) {
             id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
@@ -4178,16 +4167,14 @@ static NTSTATUS present(void *p)
         u64 shot_frame = a->frame;
         // The generated frame is the midpoint of the interval that ends at this present, so
         // the two frames it produces have to be half an interval apart. A floor of 24 ms
-        // broke that everywhere the latch generates: at 25 FPS the pair came out 24 ms and
+        // made cadence uneven: at 25 FPS the pair came out 24 ms and
         // then 16 ms apart, which is the uneven cadence this is meant to remove. The floor
         // only has to keep the pair off a single refresh, so it is 8 ms (a 120 Hz refresh).
         // A ceiling of 45 ms broke it the other way on slow frames: a 187 ms frame showed the
         // pair 45 ms apart and then nothing for 142 ms, one frame held for three refreshes and
         // the other for nine. The hold is half the interval by construction, so let it be, up
         // to 120 ms, past which the interval is a stall and not a frame.
-        double fg_half_dur = fg_ema_dt * 0.5;
-        if (fg_half_dur < 0.008) fg_half_dur = 0.008;
-        if (fg_half_dur > 0.120) fg_half_dur = 0.120;
+        double fg_half_dur = fg_half_duration(fg_ema_dt);
         id<MTLRenderPipelineState> fg_pipe_ref = pipeline;
         float fg_cover0 = cover[0], fg_cover1 = cover[1];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {

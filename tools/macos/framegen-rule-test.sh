@@ -17,7 +17,7 @@ trap 'rm -rf "$tmp"' EXIT
     echo '#include <stdint.h>'
     echo 'typedef uint64_t u64;'
     sed -n '/^#define FG_BAD_SHARE_PCT/,/^}$/p' "$bridge"
-    sed -n '/^#define FG_MAX_PAIR_DT/,/^}$/p' "$bridge"
+    sed -n '/^static double fg_half_duration/,/^}$/p' "$bridge"
     cat <<'CASES'
 
 static int failures;
@@ -44,12 +44,12 @@ int main(void)
     expect(1, 900, 900, 1000, "a camera turn repeats");
     expect(0, 1, 1, 4, "a tiny grid with one bad block stays under the share");
     expect(1, 4, 0, 4, "a tiny grid where every block is bad repeats");
-    if (!fg_pair_timing_valid(0.050, 0.055) ||
-        fg_pair_timing_valid(0.105, 0.055) ||
-        fg_pair_timing_valid(0.050, 0.105) ||
-        fg_pair_timing_valid(0.250, 0.055) ||
-        fg_pair_timing_valid(0.000, 0.055)) {
-        printf("FAIL frame-pair timing must reject slow cadence and gaps\n");
+    if (fg_half_duration(0.010) != 0.008 ||
+        fg_half_duration(0.030) != 0.015 ||
+        fg_half_duration(0.050) != 0.025 ||
+        fg_half_duration(0.100) != 0.050 ||
+        fg_half_duration(0.300) != 0.120) {
+        printf("FAIL native cadence should only set the bounded delay between presents\n");
         failures++;
     }
     if (failures) {
@@ -81,6 +81,7 @@ struct motion_case {
     uint16_t source_residual;
     float mask;
     float source_guard;
+    uint8_t static_pixel;
 };
 
 static int check(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLRenderPipelineState> pipeline,
@@ -106,7 +107,7 @@ static int check(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLRenderPi
         // For a quarter-frame shift, the warped color taps are at columns 3 and 5.
         // The untouched current color differs from either warped tap.
         prev_row[x][0] = prev_row[x][1] = curr_row[x][0] = curr_row[x][1] = 0;
-        prev_row[x][2] = 125;
+        prev_row[x][2] = motion.static_pixel && x == sample_x ? 153 : 125;
         curr_row[x][2] = x == sample_x + 1 ? 125 : 153;
         prev_row[x][3] = curr_row[x][3] = 255;
         flow_row[x][0] = motion.filtered_x;
@@ -185,6 +186,9 @@ int main(void)
         failures += check(device, queue, pipeline, "source match rejects the unrelated motion", 0, 0, boundary, 153);
         boundary.source_x = 0x3400;
         failures += check(device, queue, pipeline, "source match preserves a valid translation", 0, 0, boundary, 125);
+        boundary.static_pixel = 1;
+        failures += check(device, queue, pipeline, "a false translation preserves the matching pixel", 0, 0, boundary, 153);
+        boundary.static_pixel = 0;
         boundary.source_residual = 0x3c00;
         failures += check(device, queue, pipeline, "source match rejects a high residual", 0, 0, boundary, 153);
         boundary.filtered_x = 0x3c00;

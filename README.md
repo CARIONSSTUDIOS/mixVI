@@ -50,6 +50,8 @@ An opt-in preparation change uses the title's shader hashes to match 63 more of 
 
 The recorded bank replay reached the teller and returned to the prison office with zero Metal command errors. A matched follow-up at the teller ran at 10.4 median FPS with severe overexposure. The residency trial recorded fewer evictions and longer stalls, so it remains opt-in. [Bank residency comparison](docs/reproduce-mixvi.md#live-view-heap-residency-comparison)
 
+The longer replay with frame generation and the texture deadline reached the bank teller at 3.58 median rendered FPS over the bank window. It finished at the time bound with zero Metal command errors and 9,902 MiB peak system swap. Highlights still clipped and the aim prompt was still active. [Current bank replay](docs/reproduce-mixvi.md#bank-replay-with-frame-generation-and-the-upload-deadline)
+
 In one paired M4 bank replay, batching idle-wrap descriptor checks shortened the longest eviction from 312 to 68 ms. Median rendered FPS rose from 5.72 to 12.05, and the teller highlights still clipped. The switch remains opt-in while the comparison is repeated. [Residency comparison](docs/reproduce-mixvi.md#batched-idle-wrap-descriptor-checks)
 
 An opt-in sparse descriptor lookup reduced the M4 fixture's candidate check from about 5.4 ms to 0.08 ms with the same 128 live buffers protected. The gameplay effect still needs a visible comparison. [Residency fixtures](docs/reproduce-mixvi.md#batched-idle-wrap-descriptor-checks)

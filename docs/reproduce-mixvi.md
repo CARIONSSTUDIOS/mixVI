@@ -835,6 +835,28 @@ The visible `56cae13d` replay reproduced the bank overexposure and stayed at the
 
 A later visible replay disabled title sharpening in a copied profile. In the bank entrance capture, the left wall sample rose from 11 to 149 on the 8-bit luma scale, and the central ceiling tube's sampled edge widened from 2.5 to 3.2 pixels. Lighting and animation differed between the replays. A flat ceiling patch measured 1.57 and 1.59 of 255 high-frequency luma RMS. The bank probe measured that patch at 0.00020 RMS after temporal AA and 0.00284 after the color composite, in their respective stored luma scales.
 
+#### Bank replay with frame generation and the upload deadline
+
+The 1,120-second visible replay of `b7b48db6` used the standard Metal bridge, Wine 11 under Rosetta 2, the recorded input route, the original graphics profile and spatial MetalFX at 1920×1080. It enabled `MIX_LARP_SPENT_TIME_FAST` and frame generation. The existing 13,824 MiB GPU wired-memory setting was in effect. The prelaunch pass validated 28,163 of 28,164 pipelines with zero archive write failures, and the decoded SSD store was read-only.
+
+| Game-clock window | Median rendered FPS | P95 present interval | Longest gap | Median GPU busy |
+| --- | ---: | ---: | ---: | ---: |
+| Opening, +60 to +95 s | 14.85 | 113.4 ms | 498.2 ms | 68.2 ms |
+| Arrest, +105 to +165 s | 11.52 | 135.6 ms | 305.4 ms | 85.1 ms |
+| Prison transition, +355 to +370 s | 11.61 | 179.1 ms | 753.1 ms | 73.3 ms |
+| Prison cell, +440 to +475 s | 12.62 | 102.9 ms | 360.2 ms | 78.9 ms |
+| Prison corridor, +475 to +605 s | 12.32 | 118.4 ms | 336.1 ms | 81.5 ms |
+| Bank, +860 to +1,000 s | 3.58 | 730.4 ms | 1,432.5 ms | 293.7 ms |
+| Teller, +960 to +1,000 s | 4.03 | 611.2 ms | 1,010.0 ms | 293.6 ms |
+
+The replay reached the teller and was still at the aim prompt when it finished at the time bound. It recorded zero Metal command errors. Peak title Metal allocation was 8,827 MiB and peak title RSS was 3,154 MiB. System swap rose from 3,210 to 9,902 MiB, and system GPU driver allocation peaked at 11,761 MiB. The largest five-second volume of staging copies was 851 MiB. Frame generation logged 11,504 extra presents, 379 rejected motion pairs, and zero timing skips.
+
+The cell capture shows hair, clothing and room props. The corridor capture shows edge warping around the moving guard. The bank still shows clipped counter and clothing highlights. This run verifies that the combined profile reaches the bank with frame generation active. Earlier bank runs used different builds or settings, so the timing does not isolate the effect of frame generation or the upload deadline.
+
+At the 753 ms prison transition hitch, 735 ms elapsed between the title's present requests. CPU uploads took 3.24 ms on the measured frame. This narrows the stall to work before the request. The cause of that gap remains open.
+
+Two 480×270 optical-flow fixtures produced the same flow and confidence counters as their controls. Cutting off losing block searches raised median kernel time from 0.61 to 1.11 ms across seven measured iterations per mode. Counting motion blocks on the CPU reduced the median from 0.67 to 0.61 ms across nine measured iterations per mode. Both trials were dropped after fixture testing. The latter saved 0.06 ms in the fixture and has no measured gameplay benefit.
+
 #### Live view-heap residency comparison
 
 Two 890-second visible replays of `5f4ffc89` used the same input route, profile seed, prepared cache and 1080p spatial MetalFX. Only the trial set `MIX_METAL_KEEP_NAMED_RESIDENT=1`. The frame statistics use complete reports between the +605 and +750 game-second captures. Memory peaks cover the whole run.

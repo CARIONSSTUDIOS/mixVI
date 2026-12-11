@@ -6,15 +6,15 @@
 
 | Issue | Current evidence |
 | --- | --- |
-| **Low native FPS and stutter** | The matched texture-deadline replay measured around 11 median rendered FPS in the arrest and prison-cell windows. The cell ran at 11.36 FPS with a 123.1 ms p95 frame interval. The transition still had a 611 ms hitch. In the cell, median GPU busy time was 89.4 ms per frame with an empty ready-upload queue. Reaching 15 FPS there requires reducing GPU work as well as upload stalls. |
+| **Low native FPS and stutter** | The longer replay measured 14.85 median rendered FPS in the opening, 12.62 in the prison cell and 3.58 in the bank. The bank's p95 frame interval was 730.4 ms. The prison transition still had a 753 ms hitch, with 735 ms between the title's present requests. A separate matched replay found 89.4 ms median GPU busy time in the cell even with an empty ready-upload queue. |
 | **Late or missing textures and materials** | The arrest character's face and arms appeared in one capture and went dark in the next. An earlier readback found the affected skin was already black in the base-color surface, with a streamed texture handle present and no native texture bound. Prison hair, clothing and props have rendered at matched checkpoints. Their visibility across scene cuts, the phone screen and the restaurant entrances remains inconsistent or lacks a current repeat. Issues #34 and #154 cover missing assets and texture stutter. |
-| **Lighting, shadows and exposure** | The bank teller and counter highlights still clip. Prison window lighting can wash out detail, and some corridor or dayroom characters have appeared dark. Ceiling lighting, shadow motion and the night-time light flicker reported in #151 still need matched scene captures. |
-| **Frame-generation artifacts** | Removing the FPS cutoff kept generation active in the opening. The first run showed distorted edges on the hat and shoulder. The color check reduced the obvious tearing in a matching dialogue capture and logged 2,779 extra presents with zero timing skips. Residual edge artifacts remain, and arrest p95 worsened from 130.5 to 171.7 ms between the two runs. Continuous motion through prison and the bank still needs validation. |
+| **Lighting, shadows and exposure** | The later bank replay still clipped the counter and clothing highlights. Prison window lighting can wash out detail, and some corridor or dayroom characters have appeared dark. Ceiling lighting, shadow motion and the night-time light flicker reported in #151 still need matched scene captures. |
+| **Frame-generation artifacts** | The longer replay kept frame generation active through the bank, with 11,504 extra presents and zero timing skips. The moving guard still showed warped edges in the prison corridor and the bank capture showed artifacts around the character. The color check reduced tearing in one opening capture, while arrest p95 rose from 130.5 to 171.7 ms between the two short runs. |
 
 ## Memory and stability
 
 - **High swap during scene changes.** The matched deadline replay peaked at 8,527 MiB of title Metal allocation and 8,441 MiB of system swap. Swap is machine-wide. The opt-in change cut peak CPU texture staging from 4,733 to 3,744 MiB and the largest five-second total of repeated staging copies from 9,724 to 1,345 MiB. Transition p95 fell from 534.6 to 179.2 ms. These measurements establish memory pressure and repeated copying. A persistent leak still needs a long-session test. Issues #69, #90, #94 and #95 contain prior memory or telemetry reports.
-- **Bank and flashback freezes.** Earlier replays reproduced Metal out-of-memory failures on entry to a flashback, GPU address faults or discarded command buffers in other trials, and Windows access violations. Some bank runs reached the teller and returned to the prison office. The latest 515-second matched pair reached the prison cell with zero logged Metal command errors and ended before the bank. The latest opt-in needs a bank-length replay before the flashback issue can be closed.
+- **Bank and flashback freezes.** Earlier replays reproduced Metal out-of-memory failures on flashback entry, GPU address faults or discarded command buffers in other trials, and Windows access violations. The latest 1,120-second run reached the teller without a Metal error. It still ran at 3.58 median rendered FPS in the bank window, with a 1.43-second longest gap and 9,902 MiB peak system swap. It ended at the aim prompt, so completion of the bank sequence remains open.
 
 ## Startup, UI and test coverage
 
@@ -25,7 +25,7 @@
 
 ## Current decisions
 
-- The texture-deadline change is on private `main` as `MIX_LARP_SPENT_TIME_FAST=1`. Its arrest p95 was slightly worse and its benefit through the bank is unverified.
+- The texture-deadline change is on private `main` as `MIX_LARP_SPENT_TIME_FAST=1`. Its arrest p95 was slightly worse in the matched replay. The bank replay measured frame generation and the deadline together. The deadline's individual effect at the bank remains unmeasured.
 - The fixed 1,024-entry texture-drain trial and command-stream cleanup remain off by default after regressions in the cell or arrest. The NeonFrames page-table trial was reverted after the matched run crashed in the opening.
 - The remaining acceptance test is a repeatable visible route through the opening, prison and bank with stable rendered FPS, timely asset delivery, clean lighting and motion, and no memory-related freezes.
 

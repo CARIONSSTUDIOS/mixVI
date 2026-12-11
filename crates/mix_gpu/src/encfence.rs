@@ -31,6 +31,8 @@
 //! Otherwise the wait is left out ([`SKIP`]). The command buffer's first
 //! encoder is [`Why::First`]: the bridge already starts it without a wait,
 //! because `local_fence` is created per command buffer.
+//! The check covers subsequent commands that run inside the same encoder,
+//! since its opening fence is their only wait on the preceding encoders.
 //!
 //! **What the stream names, and what it cannot.** A command's operands name
 //! buffers, textures and attachments (see [`touches`]). Two things it cannot:
@@ -820,6 +822,41 @@ fn pass_body_owes(pending: &Pending, words: &[u64], from: usize) -> Option<Why> 
     Some(Why::EarlierWrite)
 }
 
+/// Check the commands that can share a compute or blit encoder with its opener.
+/// The opener's fence is the only wait these commands get against prior encoders.
+fn encoder_body_owes(pending: &Pending, words: &[u64], from: usize, enc: Enc) -> Option<Why> {
+    let mut at = from;
+    while at < words.len() {
+        let header = words[at];
+        let (kind, len) = (header & 0xffff, ((header >> 16) & 0xffff) as usize);
+        if len == 0 || at + len > words.len() || !certain(kind) {
+            return Some(Why::EarlierWrite);
+        }
+        let end = at + len;
+        let operands = &words[at + 1..end];
+        if !shaped(kind, operands) {
+            return Some(Why::EarlierWrite);
+        }
+        if kind == kind::BARRIER && (enc == Enc::Blit || operands == [1]) {
+            return None;
+        }
+        // A render pass can use the already-open compute encoder for its
+        // clamp or rectangle expansion before it opens the render encoder.
+        if enc == Enc::Compute && kind == kind::PASS && pass_reaches_scratch(words, end) {
+            return Some(Why::Clamp);
+        }
+        if clears_pending(kind) && opens(kind, operands, Some(enc)).is_some_and(|next| next != enc) {
+            return None;
+        }
+        let touched = touches(kind, operands, header & UNNAMED_READ != 0, header & UNNAMED_WRITE != 0);
+        if let Some(why) = owed(pending, &touched, false) {
+            return Some(why);
+        }
+        at = end;
+    }
+    None
+}
+
 /// Sets [`SKIP`] in the header of every command that opens an encoder the
 /// bridge may start without waiting, and counts what it decided.
 pub(crate) fn annotate(words: &mut [u64]) {
@@ -902,7 +939,7 @@ fn walk(words: &mut [u64]) -> Counts {
                 // and buffers, and their marks are on those commands.
                 pass_body_owes(&pending, words, to)
             } else {
-                None
+                encoder_body_owes(&pending, words, to, enc)
             };
             match why {
                 Some(why) => {
@@ -1046,6 +1083,24 @@ mod tests {
         let c = walk(&mut w);
         assert_eq!((c.first, c.skipped), (1, 1));
         assert_eq!(skipped_at(&mut stream(&[clear(7), copy(1, 2)])), vec![8], "the copy opens the blit encoder at word 8");
+    }
+
+    #[test]
+    fn a_later_blit_reads_a_previous_encoders_write() {
+        let mut commands = stream(&[clear(7), copy(1, 2), copy(7, 9)]);
+        assert!(skipped_at(&mut commands).is_empty());
+    }
+
+    #[test]
+    fn a_later_dispatch_reads_a_previous_encoders_write() {
+        let mut commands = stream(&[copy(1, 2), dispatch(), dispatch_reading_heap()]);
+        assert!(skipped_at(&mut commands).is_empty());
+    }
+
+    #[test]
+    fn a_blit_barrier_ends_the_independent_encoder() {
+        let mut commands = stream(&[clear(7), copy(1, 2), command(kind::BARRIER, &[]), copy(7, 9)]);
+        assert_eq!(skipped_at(&mut commands), vec![8]);
     }
 
     #[test]

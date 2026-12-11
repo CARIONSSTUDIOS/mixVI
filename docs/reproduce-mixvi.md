@@ -833,6 +833,63 @@ On the Wine 11 shared-staging profile with 1080p spatial MetalFX, `CS_Raytracing
 
 The profiled replay ended after an unhandled title exception near the bank transition and logged a GPU address fault and one discarded buffer. It supplies no teller timing. Dayroom faces still went dark, and some clothing details were dark in the opening capture. Use profiling to select candidates and disable it for the gameplay A/B.
 
+### Encoder fence dependencies
+
+The opt-in `MIX_METAL_ENCODER_FENCES=deps` setting omits a fence wait only when no earlier encoder dependency is found. A later dispatch or blit can use a resource that the opening command leaves untouched. The scan checks those later commands before omitting their shared wait. The new tests cover both cases plus a barrier that closes a blit encoder.
+
+Run `cargo test -p mix_gpu --lib encfence`. For a visible comparison, preserve the same prepared profile and use `MIX_METAL_ENCODER_FENCES=0` for the control and `deps` for the trial. With `MIX_METAL_STATS=1`, check the bridge's `fen(k= s= f=)` counters along with GPU time, frame timing, and matching captures. Leave the setting opt-in while checking visual consistency and performance.
+
+All 36 encoder dependency tests passed. Both 210-second Wine 11 replays reused their launch receipts covering 28,163 of 28,164 Metal pipelines. During +105–165 game seconds, the trial omitted a median of 95.0 waits per frame, and median GPU busy time went from 106.8 to 92.4 ms. Median rendered FPS went from 9.69 to 11.17, with a p95 of 151.6 → 136.8 ms and a longest gap of 287.1 → 310.6 ms. Both runs logged zero Metal command errors. Peak process RSS was 4,115 → 4,078 MiB and system swap peaked at 6,458 → 6,395 MiB.
+
+The trial's +110 s arrest capture showed the faces more clearly. At +115 s, it showed additional dark patches on the hat and face in the same credits shot. The setting remains experimental while those visual differences are investigated.
+
+#### Repeat the opening checksum and fence comparisons
+
+Record a route and choose a clean local title-data directory before running this comparison. Select CrossOver Wine 11 and the prepared native Metal installation from setup. Use the same configuration, shader and Metal caches, Wine prefix and local input for both arms. The title writes in the new run directory for each arm.
+
+```sh
+title_dir="/absolute/path/to/title"
+test_profile="/absolute/path/to/starting-title-data"
+route_file="/absolute/path/to/recorded-input.txt"
+config="/absolute/path/to/local/mix.toml"
+metal_cache="/absolute/path/to/metal-cache"
+work_dir=$(mktemp -d "${TMPDIR:-/tmp}/mixvi-opening.XXXXXX")
+switch=MIX_DSTORAGE_FAST_STORE_CRC
+trial_value=1
+# For the fence comparison use switch=MIX_METAL_ENCODER_FENCES and trial_value=deps.
+
+run_arm() {
+  out="$work_dir/$1"
+  mkdir -p "$out"
+  test ! -e "$out/title-data" || return 1
+  cp -R "$test_profile" "$out/title-data" || return 1
+  tools/macos/bench/run.sh --seconds 210 --window 95:175 --scene opening \
+    --arm "$1" --label "opening-$1" --out "$out" \
+    --shots-at 105,108,109,110,115,120,140,155,165,175 \
+    --set MIX_HEADLESS=0 --set MIX_GAME_MODE=1 --set MIX_PREWARM_IN_APP=0 \
+    --set MIX_PREWARM_WINDOW=1 --set MIX_METAL_FRAMEGEN=0 \
+    --set MIX_METAL_PRESENT_SAMPLES=1 --set MIX_METAL_TRACE_PRESENT_MS=160 \
+    --set MIX_LARP_PRIORITY_MATERIAL=0 --set MIX_LARP_SHARE_RETAINED_STAGING=1 \
+    --set MIX_LARP_REUSE_WHOLE_READ=0 --set MIX_DSTORAGE_STAGE_STATS=1 \
+    --set MIX_DSTORAGE_HANDLE_PER_WORKER=1 --set MIX_DSTORAGE_STORE_FREE_MIB=524288 \
+    --set MIX_METAL_STRICT_ARCHIVE_WRITES=1 --set MIX_METAL4_PREBUILD_ARCHIVE=1 \
+    --set MIX_METAL4_PREBUILD_MESH=1 --set MIX_PREBUILD_PACK_GRAPHICS=1 \
+    --set MIX_METAL_PREBUILD_WORKERS=5 --set MIX_METAL_PREBUILD_RETRY=1 \
+    --set MIX_PREBUILD_PREFER_ENGINE_SHADER=1 --set MIX_NAN_SAFE_MINMAX=1 \
+    --set MIX_BVH_SINGLE_TAIL_LOAD=1 --set MIX_METAL_BATCH_FORGET_WRAPS=0 \
+    --set MIX_METAL_EVICT_NAMED_SNAPSHOT=1 --set MIX_METAL_SCAN_RESIDENT_SLOTS=0 \
+    --set MIX_METAL_SPARSE_SLOT_LOOKUPS=1 --set MIX_KEYS= --set MIX_HOST_PADS=0 \
+    --set MIX_PAD_REARM=0 --set "MIX_CONFIG=$config" --set "MIX_GAME_DIR=Z:$title_dir" \
+    --set "MIX_DATA_DIR=Z:$out/title-data" --set "MIX_INPUT_SCRIPT=Z:$route_file" \
+    --set "MIX_METAL_CACHE=$metal_cache" --set "MIX_SHADER_CACHE_DIR=Z:$metal_cache/shaders" \
+    --set "$switch=$2" -- "$title_dir/game_scarlett_master.exe" --console series-s
+}
+
+run_arm control 0 && run_arm trial "$trial_value"
+```
+
+The trial used an existing decoded cache with appends disabled. The 512 GiB disk reserve exceeds the free space on the test Mac. Choose a reserve above available free space on a larger disk if you need the same condition. Run the prewarm on each arm, compare the measured windows between +105 and +165 s with `logparse.py --game-window 105:165 --json`, and check the +110 s captures before comparing frame timing. Keep the entire run directory outside Git.
+
 ### Fresh shader denormal comparison
 
 Set `MIX_SHADER_DAZ=1` to test the translation that uses the host's treatment of denormals. The Wine 11 trial used the same input route, graphics settings and shared texture staging as the control. It freshly translated 25,709 shader containers, and the strict retry validated 28,163 of 28,164 pipeline records before launch. Both ran at 1080p spatial MetalFX with frame generation off through the prison cell and corridor.

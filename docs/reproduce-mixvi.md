@@ -74,13 +74,30 @@ The bridge naming trial saved both native fixture pipelines, loaded both from th
 
 ### Metal 4 pipeline preparation
 
-On macOS 26 with a Metal 4 device, set `MIX_METAL4_PREBUILD_ARCHIVE=1` for both preparation and the trial launch. During preparation, the option collects newly compiled vertex and fragment pipelines with the Metal 4 compiler and saves them in separate archive shards. Compute, mesh, fragmentless graphics and compiler fallbacks continue to use the existing compiler. During gameplay the bridge uses the existing Metal binary archive reader and encoder. The standard launcher enables the extended archive writer, which owns the lock required by the Metal 4 writer. The option is off by default. [Metal 4 compilation API](https://developer.apple.com/documentation/metal/using-the-metal-4-compilation-api)
+On macOS 26 with a Metal 4 device, set `MIX_METAL4_PREBUILD_ARCHIVE=1` for both preparation and the trial launch. During preparation, the option collects newly compiled vertex and fragment pipelines with the Metal 4 compiler and saves them in separate archive shards. Set `MIX_METAL4_PREBUILD_MESH=1` as well to prepare mesh and fragment pipelines through the same writer. This additional option is off by default. Compute, fragmentless graphics, geometry emulation and compiler fallbacks use the existing compiler. During gameplay the bridge uses the existing Metal binary archive reader and encoder. The standard launcher enables the extended archive writer, which owns the lock required by the Metal 4 writer. [Metal 4 compilation API](https://developer.apple.com/documentation/metal/using-the-metal-4-compilation-api)
 
 In the configured Wine test environment, run `shared_shaders_with_distinct_color_writes_flush_to_binary_archives` with an empty `MIX_METAL_CACHE`, `MIX_METAL4_PREBUILD_ARCHIVE=1`, `MIX_METAL_EXTEND_ARCHIVE=1` and `MIX_METAL_PREBUILD_ARCHIVE=1`. Keep the cache and rerun in a fresh Wine process with `MIX_METAL_PREBUILD_ARCHIVE=0`. On the base M4 under Rosetta 2, the first process saved two DXIL pipeline variants with zero compile fallbacks and zero write failures. The second recorded two hits and zero misses, with no Metal 4 writes. A separate GPU readback verified outputs from Metal 4 archives through a legacy render encoder. The legacy archive API also hit all eight tested combinations of color writes, depth format and immutable argument buffers.
 
 The first title prebuild with this switch resolved 28,161 of 28,164 pipeline records in 69.3 seconds. It persisted 3,732 entries through Metal 4 with zero compile fallbacks. The legacy serializer still failed to write 256 entries. The preceding warm pass with the legacy writer resolved the same number of states in 140.7 seconds and reported 2,439 write failures. These passes used the same evolving cache, so the timings do not establish an isolated speedup.
 
 A strict repeat resolved 28,161 records in 56.1 seconds, with 24,086 archive hits. It saved a further 2,502 entries through Metal 4 without compile fallback. The remaining 55 legacy archive failures prevented a strict preparation receipt. The next strict pass completed with zero failed writes. After installing the rebuilt bridge in the checkout, the standard launcher entry point resolved 28,161 states in 40.9 seconds with 26,605 archive hits, zero failed writes and no queue skips or rescue drops. A subsequent launcher check reused that receipt. The two packed graphics fetch stages and one compute wave halt remain unresolved. Visible opening, prison and bank replays remain pending.
+
+#### Mesh archive comparison
+
+Run `shared_mesh_shaders_with_distinct_color_writes_flush_to_binary_archives` using the same cold and new-process procedure as the vertex fixture, with `MIX_METAL4_PREBUILD_MESH=1` set for both invocations. The Rosetta 2 fixture saved two mesh pipelines and recorded two hits after reopening. The separate vertex and mesh draw tests verified GPU pixel output.
+
+The two title preparations used separate copies of the same 12,708 Metal IR entries, 25 vertex-only Metal 4 archive shards and 36 legacy shards. Preparation used the same translated shader cache and a 240-second pipeline budget. The 32 most recent legacy shards were left out of both copies so both runs encountered archive misses.
+
+| Measurement | Vertex only | Vertex and mesh |
+| --- | ---: | ---: |
+| Resolved pipeline states | 28,161 | 26,973 |
+| Pipeline preparation time | 152.2 s | 241.1 s, deadline reached |
+| Metal 4 archive entries saved | 2,836 | 7,688 |
+| Mesh pipelines compiled by Metal 4 | 0 | 4,906 |
+| Failed archive writes | 2,048 | 0 |
+| Peak RSS of the largest preparation process | 4,996 MiB | 4,633 MiB |
+
+The mesh pass stopped at its deadline and produced no preparation receipt. Its zero failed writes cover only the states it reached. Continuing on that cache with both Metal 4 options and `MIX_METAL_STRICT_ARCHIVE_WRITES=1` then resolved all 28,161 queued states in 64.1 seconds. It recorded 26,810 archive hits, compiled 1,040 additional mesh pipelines, and reported zero failed writes, queue skips and rescue drops. The next launcher check reused the strict receipt. The mesh option remains off by default because of the longer initial build.
 
 ## Run the standard profile
 
@@ -873,6 +890,8 @@ The standard mixVI profile sets `MIX_PREBUILD_PACK_COMPUTE=1` to prepare three m
 A follow-up confirmed that the remaining compute program requests an active wave halt. The two graphics records share the same vertex and pixel code and a separate vertex-fetch helper. Their saved input layouts match the helper's position and color formats and offsets. A search of the local shader archive, title executable and bundled runtime libraries found no matching vertex or pixel container. Preparation still reports all three unresolved records.
 
 The preparation log identifies the graphics records as `Graphics(25457)` and `Graphics(25459)` and the halted compute record as `Compute(2646)`. The launcher verified the same 28,161 resolved records and reused the preparation receipt on the next check.
+
+A body comparison in the shader archive and 17 executable modules scanned 2,238 vertex and 12,114 pixel programs. It found no equal instruction body for either graphics stage, even after allowing different or absent build markers. The compute record's reachable instructions include `s_sethalt 1` at offset `0x60`. All three records stay unresolved on this build.
 
 The validated launch rendered the opening arrest scene with faces, hair, clothes, street lighting and subtitles visible in a local capture. Ten five-second windows from +65 to +115 seconds after input initialization ran at 13.5 median FPS (10.3–22.3 FPS), with a median 0.25 ms of pipeline waits per window and 6,786 MiB peak Metal allocation. The logs reported 42 distinct unavailable keys after that sample. The runs reached the opening at different wall times.
 

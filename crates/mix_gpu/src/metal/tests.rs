@@ -1030,20 +1030,31 @@ fn a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures() {
 #[cfg(mix_dxc_metal)]
 #[test]
 fn shared_shaders_with_distinct_color_writes_flush_to_binary_archives() {
+    shared_color_writes_in_archive("shared_shaders_with_distinct_color_writes_flush_to_binary_archives", false);
+}
+
+#[cfg(mix_dxc_metal)]
+#[test]
+fn shared_mesh_shaders_with_distinct_color_writes_flush_to_binary_archives() {
+    shared_color_writes_in_archive("shared_mesh_shaders_with_distinct_color_writes_flush_to_binary_archives", true);
+}
+
+#[cfg(mix_dxc_metal)]
+fn shared_color_writes_in_archive(name: &str, mesh: bool) {
     use format::mtl::{DEPTH32_FLOAT, RGBA8_UNORM};
     use mix_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
-    let name = "shared_shaders_with_distinct_color_writes_flush_to_binary_archives";
     let Some(m) = bridge(name) else { return };
     let layout = RootLayout {
         params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
         samplers: Vec::new(),
         flags: RootLayout::flags_for(false),
     };
-    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let stage = if mesh { Visibility::Mesh } else { Visibility::Vertex };
+    let first = with_root_signature(if mesh { DRAW_MS } else { DRAW_VS }, &layout.for_stage(stage).serialize()).unwrap();
     let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
     let mut targets = RenderTargets { depth: DEPTH32_FLOAT, samples: 1, topology: 3, ..Default::default() };
     targets.colors[0] = RGBA8_UNORM;
-    let program = crate::metal::Program::Vertex(&vertex);
+    let program = if mesh { crate::metal::Program::Mesh(&first) } else { crate::metal::Program::Vertex(&first) };
     let no_writes = match m.render_pipeline(program, Some(&pixel), &targets, &[]) {
         Ok(p) => p,
         Err(e) if e.contains("MIX_MSC_LIB") => {
@@ -1054,6 +1065,10 @@ fn shared_shaders_with_distinct_color_writes_flush_to_binary_archives() {
     };
     targets.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
     let color = m.render_pipeline(program, Some(&pixel), &targets, &[]).expect("color pipeline");
+    if mesh {
+        assert_eq!(no_writes.threads, [1, 1, 1]);
+        assert_eq!(color.threads, [1, 1, 1]);
+    }
     m.flush_archives();
     m.release(no_writes.handle);
     m.release(color.handle);

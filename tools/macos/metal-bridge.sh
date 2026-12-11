@@ -225,9 +225,10 @@ static id<MTL4PipelineDataSetSerializer> metal4_serializer API_AVAILABLE(macos(2
 // Several preparation workers can compile while a completed batch waits to
 // be written. A flush excludes compilation through the same serializer.
 static pthread_rwlock_t metal4_lock = PTHREAD_RWLOCK_INITIALIZER;
-static _Atomic u64 metal4_pending, metal4_saved, metal4_compile_retries;
+static _Atomic u64 metal4_pending, metal4_saved, metal4_compile_retries, metal4_mesh_compiles;
 static int metal4_slot;
 static BOOL metal4_writer_stopped;
+static BOOL metal4_mesh_prebuild;
 static const u64 METAL4_BATCH_SIZE = 256;
 #endif
 
@@ -475,6 +476,7 @@ static void init_cache(void)
     if (metal4_archives && archive_prebuild && extended_writer_lock >= 0 && !getenv("MTL_SHADER_VALIDATION")) {
         if (@available(macOS 26.0, *)) {
             if ([device supportsFamily:MTLGPUFamilyMetal4]) {
+                metal4_mesh_prebuild = ir_trial_on("MIX_METAL4_PREBUILD_MESH");
                 MTL4PipelineDataSetSerializerDescriptor *sd = [MTL4PipelineDataSetSerializerDescriptor new];
                 sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
                 metal4_serializer = [device newPipelineDataSetSerializerWithDescriptor:sd];
@@ -569,27 +571,22 @@ static void flush_metal4_archive(BOOL final)
 }
 
 API_AVAILABLE(macos(26.0))
-static id<MTLRenderPipelineState> prepare_metal4_render(MTLRenderPipelineDescriptor *legacy,
-                                                     NSArray *vertex, NSArray *fragment)
+static MTL4LibraryFunctionDescriptor *metal4_library_function(NSArray *source)
 {
-    if (!metal4_compiler || !vertex || !fragment) return nil;
-    MTL4LibraryFunctionDescriptor *vs = [MTL4LibraryFunctionDescriptor new];
-    vs.library = vertex[0];
-    vs.name = vertex[1];
-    MTL4LibraryFunctionDescriptor *ps = [MTL4LibraryFunctionDescriptor new];
-    ps.library = fragment[0];
-    ps.name = fragment[1];
-    MTL4RenderPipelineDescriptor *d = [MTL4RenderPipelineDescriptor new];
-    d.vertexFunctionDescriptor = vs;
-    d.fragmentFunctionDescriptor = ps;
-    d.vertexDescriptor = legacy.vertexDescriptor;
-    d.rasterSampleCount = legacy.rasterSampleCount;
-    d.alphaToCoverageState = legacy.alphaToCoverageEnabled ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
-    d.inputPrimitiveTopology = legacy.inputPrimitiveTopology;
+    MTL4LibraryFunctionDescriptor *descriptor = [MTL4LibraryFunctionDescriptor new];
+    descriptor.library = source[0];
+    descriptor.name = source[1];
+    return descriptor;
+}
+
+API_AVAILABLE(macos(26.0))
+static void copy_metal4_color_targets(MTL4RenderPipelineColorAttachmentDescriptorArray *targets,
+                                      MTLRenderPipelineColorAttachmentDescriptorArray *legacy)
+{
     for (int i = 0; i < 8; i++) {
-        MTLRenderPipelineColorAttachmentDescriptor *from = legacy.colorAttachments[i];
+        MTLRenderPipelineColorAttachmentDescriptor *from = legacy[i];
         if (!from.pixelFormat) continue;
-        MTL4RenderPipelineColorAttachmentDescriptor *to = d.colorAttachments[i];
+        MTL4RenderPipelineColorAttachmentDescriptor *to = targets[i];
         to.pixelFormat = from.pixelFormat;
         to.blendingState = from.blendingEnabled ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
         to.sourceRGBBlendFactor = from.sourceRGBBlendFactor;
@@ -600,7 +597,11 @@ static id<MTLRenderPipelineState> prepare_metal4_render(MTLRenderPipelineDescrip
         to.alphaBlendOperation = from.alphaBlendOperation;
         to.writeMask = from.writeMask;
     }
+}
 
+API_AVAILABLE(macos(26.0))
+static id<MTLRenderPipelineState> prepare_metal4_pipeline(MTL4PipelineDescriptor *d)
+{
     pthread_rwlock_rdlock(&metal4_lock);
     id<MTLRenderPipelineState> state = nil;
     if (!metal4_writer_stopped) {
@@ -612,6 +613,40 @@ static id<MTLRenderPipelineState> prepare_metal4_render(MTLRenderPipelineDescrip
     BOOL flush = state && atomic_fetch_add(&metal4_pending, 1) + 1 >= METAL4_BATCH_SIZE;
     pthread_rwlock_unlock(&metal4_lock);
     if (flush) flush_metal4_archive(NO);
+    return state;
+}
+
+API_AVAILABLE(macos(26.0))
+static id<MTLRenderPipelineState> prepare_metal4_render(MTLRenderPipelineDescriptor *legacy,
+                                                      NSArray *vertex, NSArray *fragment)
+{
+    if (!metal4_compiler || !vertex || !fragment) return nil;
+    MTL4RenderPipelineDescriptor *d = [MTL4RenderPipelineDescriptor new];
+    d.vertexFunctionDescriptor = metal4_library_function(vertex);
+    d.fragmentFunctionDescriptor = metal4_library_function(fragment);
+    d.vertexDescriptor = legacy.vertexDescriptor;
+    d.rasterSampleCount = legacy.rasterSampleCount;
+    d.alphaToCoverageState = legacy.alphaToCoverageEnabled ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
+    d.inputPrimitiveTopology = legacy.inputPrimitiveTopology;
+    copy_metal4_color_targets(d.colorAttachments, legacy.colorAttachments);
+    return prepare_metal4_pipeline(d);
+}
+
+API_AVAILABLE(macos(26.0))
+static id<MTLRenderPipelineState> prepare_metal4_mesh(MTLMeshRenderPipelineDescriptor *legacy,
+                                                    NSArray *mesh, NSArray *fragment)
+{
+    if (!metal4_compiler || !mesh || !fragment) return nil;
+    MTL4MeshRenderPipelineDescriptor *d = [MTL4MeshRenderPipelineDescriptor new];
+    d.meshFunctionDescriptor = metal4_library_function(mesh);
+    d.fragmentFunctionDescriptor = metal4_library_function(fragment);
+    d.maxTotalThreadsPerMeshThreadgroup = legacy.maxTotalThreadsPerMeshThreadgroup;
+    d.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = legacy.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth;
+    d.rasterSampleCount = legacy.rasterSampleCount;
+    d.alphaToCoverageState = legacy.alphaToCoverageEnabled ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
+    copy_metal4_color_targets(d.colorAttachments, legacy.colorAttachments);
+    id<MTLRenderPipelineState> state = prepare_metal4_pipeline(d);
+    if (state) atomic_fetch_add(&metal4_mesh_compiles, 1);
     return state;
 }
 #endif
@@ -844,9 +879,10 @@ static NTSTATUS flush_archives(void *p)
     if (@available(macOS 26.0, *)) {
         if (metal4_compiler) {
             flush_metal4_archive(YES);
-            fprintf(stderr, "mix_metal: prebuild Metal 4 archive saved=%llu compile_fallbacks=%llu\n",
+            fprintf(stderr, "mix_metal: prebuild Metal 4 archive saved=%llu compile_fallbacks=%llu mesh_compiled=%llu\n",
                     (unsigned long long)atomic_load(&metal4_saved),
-                    (unsigned long long)atomic_load(&metal4_compile_retries));
+                    (unsigned long long)atomic_load(&metal4_compile_retries),
+                    (unsigned long long)atomic_load(&metal4_mesh_compiles));
         }
     }
 #endif
@@ -4844,15 +4880,17 @@ static NTSTATUS make_graphics(void *p)
     @autoreleasepool {
         u64 t = now_ns();
         NSString *json = nil;
-        NSArray *vertex_source = nil, *fragment_source = nil;
+        NSArray *first_source = nil, *fragment_source = nil;
         BOOL harvest = NO;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
-        if (@available(macOS 26.0, *)) harvest = metal4_compiler && a->kind == 1 && a->fragment;
+        if (@available(macOS 26.0, *)) {
+            harvest = metal4_compiler && (a->kind == 1 || (a->kind == 2 && metal4_mesh_prebuild)) && a->fragment;
+        }
 #endif
         long vertex_output = 0;
         id<MTLFunction> first = a->kind == 3
             ? convert_as(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, a->err, sizeof(a->err), NULL, NULL)
-            : convert_as(a->first, a->first_len, PLAIN, NULL, 0, a->err, sizeof(a->err), &json, harvest ? &vertex_source : NULL);
+            : convert_as(a->first, a->first_len, PLAIN, NULL, 0, a->err, sizeof(a->err), &json, harvest ? &first_source : NULL);
         id<MTLFunction> geometry = first && a->kind == 3
             ? convert_as(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &vertex_output, 0, a->err, sizeof(a->err), &json, NULL)
             : nil;
@@ -4945,7 +4983,7 @@ static NTSTATUS make_graphics(void *p)
                     if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
                     d.binaryArchives = nil;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
-                    if (@available(macOS 26.0, *)) pipeline = prepare_metal4_render(d, vertex_source, fragment_source);
+                    if (@available(macOS 26.0, *)) pipeline = prepare_metal4_render(d, first_source, fragment_source);
 #endif
                     if (!pipeline) {
                         pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
@@ -4988,11 +5026,16 @@ static NTSTATUS make_graphics(void *p)
                 } else {
                     if (use_binary_archive()) atomic_fetch_add(&archive_misses, 1);
                     d.binaryArchives = nil;
-                    pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-                    if (pipeline) {
-                        enqueue_archive_add(^BOOL(id<MTLBinaryArchive> wa, NSError **archive_error) {
-                            return [wa addMeshRenderPipelineFunctionsWithDescriptor:d error:archive_error];
-                        });
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+                    if (@available(macOS 26.0, *)) pipeline = prepare_metal4_mesh(d, first_source, fragment_source);
+#endif
+                    if (!pipeline) {
+                        pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
+                        if (pipeline) {
+                            enqueue_archive_add(^BOOL(id<MTLBinaryArchive> wa, NSError **archive_error) {
+                                return [wa addMeshRenderPipelineFunctionsWithDescriptor:d error:archive_error];
+                            });
+                        }
                     }
                 }
             } else if (a->kind == 3) {

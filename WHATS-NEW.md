@@ -8,6 +8,8 @@ This repository has source code only. It contains nothing from the game. Bring y
 
 An opt-in prebuild on macOS 26 saved 3,732 title pipelines through the Metal 4 compiler on its first warm pass. The game continues to use the existing Metal archive reader. The final strict prebuild resolved all 28,161 queued states with zero failed archive writes, and the launcher reused the receipt. Native tests verified archive reuse and GPU readback. [Preparation results](docs/reproduce-mixvi.md#metal-4-pipeline-preparation)
 
+A separate mesh option compiled 4,906 title mesh pipelines during a matched cache test. The initial pass reached its deadline, and the warm continuation finished strict preparation with zero failed archive writes. The launcher reused the receipt. The mesh option remains off by default because of the longer initial build. [Mesh comparison](docs/reproduce-mixvi.md#mesh-archive-comparison)
+
 ## MetalFX startup rollback (11 December 2026)
 
 The upstream rollback removes the experimental MetalFX frame-generation path and its launcher controls. The standard profile still selects spatial MetalFX at 1920×1080. The rollback was applied to the native bridge, the launcher and the game host. Gameplay verification is pending.

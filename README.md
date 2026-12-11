@@ -14,7 +14,7 @@ The standard mixVI Metal prebuild resolves 28,161 of 28,164 pipeline records wit
 
 Metal preparation now reports archive write failures separately from resolved pipelines. A warm pass on an opt-in shader cache resolved 28,161 states and counted 2,436 failed writes. The loading screen reports those failures when preparing or reusing the cache. The opening-scene faces still need a visible replay. [Archive verification](docs/reproduce-mixvi.md#metal-archive-serialization)
 
-On macOS 26, the opt-in Metal 4 prebuild prepared 28,161 pipeline states with zero failed archive writes on the final strict check. Three shader-pack records remain unresolved. [Metal 4 preparation](docs/reproduce-mixvi.md#metal-4-pipeline-preparation)
+On macOS 26, the opt-in Metal 4 prebuild prepared 28,161 pipeline states with zero failed archive writes on the final strict check. Mesh preparation is a separate opt-in with a longer initial build. Three shader-pack records remain unresolved. [Metal 4 preparation](docs/reproduce-mixvi.md#metal-4-pipeline-preparation)
 
 The latest MetalFX rollback removes the experimental frame-generation path after startup faults and gameplay hangs. The standard profile continues to use spatial MetalFX at 1920×1080. [Change history](WHATS-NEW.md#metalfx-startup-rollback-11-december-2026)
 

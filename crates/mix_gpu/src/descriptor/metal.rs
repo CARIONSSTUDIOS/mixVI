@@ -2661,6 +2661,10 @@ fn use_shard(wrap_id: u64) -> &'static Mutex<Option<UseMap>> {
 /// or UAV). Used before freeing an idle owned span so no descriptor heap slot
 /// is ever left pointing at a released GPU address.
 pub(crate) fn wrap_in_use(wrap_id: u64) -> bool {
+    wrap_slot_matches(wrap_id, |slot| slot & WRAP_MASK == wrap_id)
+}
+
+fn wrap_slot_matches(wrap_id: u64, matches: impl Fn(u64) -> bool) -> bool {
     if wrap_id == 0 {
         return false;
     }
@@ -2682,7 +2686,7 @@ pub(crate) fn wrap_in_use(wrap_id: u64) -> bool {
         let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
         let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.slot_wraps.len());
         for slot in first..last {
-            if (h.slot_wraps[slot].load(Ordering::Relaxed) & WRAP_MASK) == wrap_id {
+            if matches(h.slot_wraps[slot].load(Ordering::Relaxed)) {
                 return true;
             }
         }
@@ -2792,33 +2796,7 @@ fn live_slot_wraps(include: impl Fn(u64) -> bool) -> std::collections::HashSet<u
 /// Whether a live heap has an unordered view of a wrap. GPU writes still
 /// need the named pages even when the wrap has otherwise gone idle.
 pub(crate) fn wrap_uav_viewed(wrap_id: u64) -> bool {
-    if wrap_id == 0 {
-        return false;
-    }
-    let list = {
-        let uses = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner());
-        let Some(map) = uses.as_ref() else { return false };
-        let Some(list) = map.get(&wrap_id) else { return false };
-        list.iter().copied().collect::<Vec<_>>()
-    };
-    if list.is_empty() {
-        return false;
-    }
-    let heaps: HashMap<usize, Arc<MetalHeap>> = {
-        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
-    };
-    for (heap, chunk) in list {
-        let Some(h) = heaps.get(&heap) else { continue };
-        let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
-        let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.slot_wraps.len());
-        for slot in first..last {
-            if h.slot_wraps[slot].load(Ordering::Relaxed) == wrap_id | UAV_BIT {
-                return true;
-            }
-        }
-    }
-    false
+    wrap_slot_matches(wrap_id, |slot| slot == (wrap_id | UAV_BIT))
 }
 
 /// Slots forgotten because the wrap they named went.
@@ -5677,6 +5655,53 @@ mod tests {
         drop(heap);
         // SAFETY: the heap no longer references the range, and it has been unwrapped.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn one_named_wrap_check_protects_the_same_read_and_write_slots() {
+        const CHUNKS: usize = 8;
+        const READ: usize = 96;
+        const WRITE: usize = 32;
+        const STALE: usize = 32;
+        const UNSEEN: usize = 32;
+        let count = (CHUNKS << WRAP_CHUNK_SHIFT) as u32;
+        let Some(heap) = MetalHeap::new(false, count) else {
+            println!("SKIPPED one_named_wrap_check_protects_the_same_read_and_write_slots: no Metal bridge");
+            return;
+        };
+        let first_id = 2u64 << 56;
+        let ids: Vec<_> = (first_id..first_id + (READ + WRITE + STALE + UNSEEN) as u64).collect();
+        for (offset, &id) in ids.iter().enumerate().take(READ + WRITE + STALE) {
+            for chunk in 0..CHUNKS {
+                heap.note_use_chunk(id, chunk as u32);
+            }
+            if offset < READ + WRITE {
+                let slot = (count as usize) - READ - WRITE + offset;
+                let flags = if offset < READ { 0 } else { UAV_BIT };
+                heap.slot_wraps[slot].store(id | flags, Ordering::Relaxed);
+            }
+        }
+
+        let scan = |old| {
+            let start = std::time::Instant::now();
+            let protected: Vec<_> = ids.iter().copied().filter(|&id| (old && wrap_uav_viewed(id)) || wrap_in_use(id)).collect();
+            (protected, start.elapsed())
+        };
+        let mut previous = Vec::new();
+        let mut single = Vec::new();
+        for i in 0..8 {
+            let a = scan(i % 2 == 0);
+            let b = scan(i % 2 != 0);
+            let (old, new) = if i % 2 == 0 { (a, b) } else { (b, a) };
+            assert_eq!(old.0, ids[..READ + WRITE]);
+            assert_eq!(old.0, new.0);
+            previous.push(old.1);
+            single.push(new.1);
+        }
+        assert_eq!(ids.iter().copied().filter(|&id| wrap_uav_viewed(id)).collect::<Vec<_>>(), ids[READ..READ + WRITE]);
+        previous.sort_unstable();
+        single.sort_unstable();
+        println!("Idle descriptor checks: two lookups {} us, single lookup {} us", previous[4].as_micros(), single[4].as_micros());
     }
 
     #[test]

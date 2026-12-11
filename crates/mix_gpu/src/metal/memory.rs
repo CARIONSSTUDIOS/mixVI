@@ -2583,16 +2583,17 @@ fn evict_idle_with_pool_guard(
                 protected += 1;
                 continue;
             }
-            if crate::descriptor::metal::wrap_uav_viewed(wrap_id) {
-                continue;
-            }
             // A slot of a live view heap holds this range's GPU address from
             // the record that made it, and no draw resolves it again: a wrap
             // taken out from under one stays unreachable for as long as the
-            // slot names it (`MIX_METAL_KEEP_NAMED_RESIDENT`, as in `sweep`).
-            if keep_named && crate::descriptor::metal::wrap_in_use(wrap_id) {
-                protected += 1;
-                super::budget::note_slot_kept(1);
+            // slot names it. With named protection off, still protect UAVs.
+            if keep_named {
+                if crate::descriptor::metal::wrap_in_use(wrap_id) {
+                    protected += 1;
+                    super::budget::note_slot_kept(1);
+                    continue;
+                }
+            } else if crate::descriptor::metal::wrap_uav_viewed(wrap_id) {
                 continue;
             }
             // A page this wrap holds less of than another keeps that one's

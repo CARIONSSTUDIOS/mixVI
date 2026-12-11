@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Metal buffer residency checks (11 December 2026)
+
+The freed-memory sweep checks the original wrap identity before releasing a buffer. Idle eviction also checks each candidate's read and write bindings together when named residency protection is enabled. Native Metal tests protected the same live bindings with less CPU work. [Residency comparison](docs/reproduce-mixvi.md#batched-idle-wrap-descriptor-checks)
+
 ## Metal descriptor rebinding (11 December 2026)
 
 Descriptor slots queued by a late Metal release now retry on the next heap sync, even if the replacement backing arrived earlier. The native Metal regression covers that order of events. The missing opening faces still need a visible replay. [Opening comparison](docs/reproduce-mixvi.md#opening-character-pipeline-readiness)

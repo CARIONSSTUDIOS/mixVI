@@ -10,7 +10,7 @@ The checkout contains the runtime source, build scripts and launcher. A fresh se
 
 The first target is a stable 15 rendered FPS with timely texture loading and no motion ghosting. Once the same visible replays meet those conditions, the next target is 20 rendered FPS. [Current issues](docs/current-issues.md) · [Benchmark setup](docs/reproduce-mixvi.md)
 
-When the bank replay came under memory pressure, checking descriptor slots only for buffers eligible for eviction cut the median scan from 55.6 to 26.6 ms across 25 paired sweeps. The narrower scan kept every buffer the full scan protected. The switch remains opt-in while its effect on gameplay is measured. [Residency scan comparison](docs/reproduce-mixvi.md#candidate-only-buffer-residency-scan)
+When the bank replay came under memory pressure, checking descriptor slots only for buffers eligible for eviction cut the median scan from 55.6 to 26.6 ms across 25 paired sweeps. The candidate-only replay reached 11.33 median rendered FPS at the teller with a 122.0 ms p95 present interval. The switch remains opt-in pending a full-scan control. [Residency scan comparison](docs/reproduce-mixvi.md#candidate-only-buffer-residency-scan)
 
 The local NeonFrames page-table trial reached 13.33 median rendered FPS during one prison camera pan. It crashed in the opening during the repeat with the same read-only disk cache in both arms. The trial was removed from the active build. [NeonFrames comparison](docs/reproduce-mixvi.md#neonframes-comparison)
 

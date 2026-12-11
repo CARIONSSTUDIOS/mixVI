@@ -691,6 +691,10 @@ Peak sampled title Metal allocation was 8,802 MiB and process RSS was 4,142 MiB.
 
 The native Metal fixture `slots_made_from_a_wrap_are_null_once_it_goes` passed under Wine 11. It also verifies that the candidate scan protects a live descriptor and allows an unbound backing to remain eligible for eviction. The launcher fixture verifies that changing the scan mode reuses the prepared shader and pipeline receipt.
 
+The candidate-only follow-up ran for 1,190 seconds with the same visible route, preparation coverage and graphics settings. It reached the teller and returned to the prison office with zero logged Metal command errors. The bank window ran at 10.77 median rendered FPS, with a 254.8 ms p95, 573.1 ms p99 and 755.5 ms longest gap. The teller window ran at 11.33 FPS, with a 122.0 ms p95. Peak title Metal allocation was 8,545 MiB, process RSS was 3,892 MiB, and system swap rose from 3,509 to 9,069 MiB. Frame generation completed 13,044 extra presents with zero timing skips.
+
+The teller's native capture still showed clipped highlights. Among phases logged above the 10 ms threshold, the candidate-only descriptor scan including backing lookup took at most 39.1 ms, while deferred descriptor cleanup took up to 187.2 ms. The earlier diagnostic ran both scans on every sweep, so a full-scan-only run is needed to attribute any gameplay timing difference to the candidate scan.
+
 #### Deferred descriptor cleanup
 
 In the visible idle-wrap comparison above, the deferred ID phase reached 83.8 ms in the control and 86.4 ms in the trial. That phase also handles completed GPU tokens and page-table IDs. The `deferred descriptor cleanup` timing measures the heap work separately. Set `MIX_METAL_BATCH_FORGET_WRAPS=1` to trial clearing completed wraps together.

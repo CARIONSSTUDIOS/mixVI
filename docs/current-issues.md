@@ -11,9 +11,10 @@
 | Prison cell | 12.62 | 102.9 ms | The longest gap in the cell was 360 ms. |
 | Bank flashback | 3.58 | 730.4 ms | The longest gap in this bank run was 1.43 seconds. |
 | Bank teller | 10.90 | 270.1 ms | A later replay reached the teller at this rate and had a 1.93-second gap in the wider bank window. |
+| Bank teller with candidate-only residency | 11.33 | 122.0 ms | The wider bank window measured 10.77 FPS, with a 755.5 ms longest gap. |
 | Open-world walk | 7.92–9.94 | 251.1–325.8 ms | Two windows from the same 200-second walk from an open-world save. |
 
-The rows cover different replay windows and builds. Use them to locate slow sections. A steady 15 FPS would give a frame interval of about 66.7 ms. Each recorded p95 exceeds 100 ms. [Opening-to-bank replay](reproduce-mixvi.md#bank-replay-with-frame-generation-and-the-upload-deadline) · [Later bank timing](reproduce-mixvi.md#attachment-traffic-and-indirect-mesh-work) · [Open-world timing](reproduce-mixvi.md#compare-native-and-interpolated-frames)
+The rows cover different replay windows and builds. Use them to locate slow sections. A steady 15 FPS would give a frame interval of about 66.7 ms. Each recorded p95 exceeds 100 ms. [Opening-to-bank replay](reproduce-mixvi.md#bank-replay-with-frame-generation-and-the-upload-deadline) · [Later bank timing](reproduce-mixvi.md#attachment-traffic-and-indirect-mesh-work) · [Candidate-only replay](reproduce-mixvi.md#candidate-only-buffer-residency-scan) · [Open-world timing](reproduce-mixvi.md#compare-native-and-interpolated-frames)
 
 ## Rendering and motion
 
@@ -28,7 +29,7 @@ The rows cover different replay windows and builds. Use them to locate slow sect
 
 - **Streaming bursts and high swap.** In one matched comparison, the opt-in texture deadline cut peak CPU texture staging from 4,733 to 3,744 MiB and reduced the largest five-second volume of repeated staging copies from 9,724 to 1,345 MiB. Transition p95 fell from 534.6 to 179.2 ms. The longer bank replay peaked at 9,902 MiB of system swap and 8,827 MiB of title Metal allocation. Swap is machine-wide, and a persistent leak still needs a long-session test. Issues #69, #90, #94 and #95 contain earlier memory or telemetry reports. [Texture deadline comparison](reproduce-mixvi.md#texture-staging-after-the-frame-deadline) · [Bank replay](reproduce-mixvi.md#bank-replay-with-frame-generation-and-the-upload-deadline)
 - **Bank and flashback freezes.** Earlier tests reproduced a Metal out-of-memory failure on flashback entry, GPU address faults, discarded command buffers, and title access violations across different runs. Later replays reached the teller. The three longest gaps in the 1.93-second-stall run coincided with 324–410 ms of resource residency or retirement work and 219–237 ms of CPU encoding. These counters can overlap. Mesh and deferred material rendering was the largest measured GPU program family in a separate profiling run. [Bank timing](reproduce-mixvi.md#attachment-traffic-and-indirect-mesh-work) · [GPU profiling](reproduce-mixvi.md#gpu-time-per-pipeline)
-- **Buffer residency under pressure.** The visible diagnostic compared two scans on each of 25 sweeps. The candidate-only scan protected every buffer the full scan kept and retained one additional buffer. Median scan time fell from 55.6 to 26.6 ms. The diagnostic runs both scans, so gameplay performance still needs a separate comparison. Deferred descriptor cleanup was a separate cost and reached 175 ms before the bank. [Residency scan comparison](reproduce-mixvi.md#candidate-only-buffer-residency-scan)
+- **Buffer residency under pressure.** The visible diagnostic compared two scans on each of 25 sweeps. The candidate-only scan protected every buffer the full scan kept and retained one additional buffer. Median scan time fell from 55.6 to 26.6 ms. A candidate-only replay reached the teller and returned to the prison office. A run with only the full scan is still needed to isolate the gameplay effect. Deferred descriptor cleanup reached 187 ms in the candidate-only replay. [Residency scan comparison](reproduce-mixvi.md#candidate-only-buffer-residency-scan)
 
 ## Prelaunch and the compile HUD
 

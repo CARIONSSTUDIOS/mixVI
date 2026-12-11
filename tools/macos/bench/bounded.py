@@ -14,7 +14,8 @@ a file, which the caller puts in the run's log header.
 A run that ends by itself before the bound is reported as `exited:<code>`.
 With a game log, the runner marks a fatal Metal error as `gpu-fault:<code>`
 and an unhandled Windows exception as `title-crash:<code>`, even if the
-launcher exits successfully.
+launcher exits successfully. The time bound reports `prewarm-timeout:<code>`
+when the Game Mode launcher began preparation and still has not finished it.
 """
 
 import argparse
@@ -35,6 +36,7 @@ RUN_FAULT = re.compile(
     rb"|wine: Unhandled (?:page fault|exception)\b))",
     re.MULTILINE,
 )
+PREWARM_EVENT = re.compile(rb"^mixVI launcher: (starting prewarm|prewarm passed)$", re.MULTILINE)
 
 
 def wait_for_run(child, deadline, log):
@@ -46,6 +48,7 @@ def wait_for_run(child, deadline, log):
             return None, "bounded"
 
     pending = b""
+    prewarming = False
     while True:
         code = child.poll()
         data = pending + log.read()
@@ -65,9 +68,11 @@ def wait_for_run(child, deadline, log):
             return code, "title-crash"
         if code is not None:
             return code, "exited"
+        for event in PREWARM_EVENT.finditer(data, 0, end):
+            prewarming = event[1] == b"starting prewarm"
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return None, "bounded"
+            return None, "prewarm-timeout" if prewarming else "bounded"
         pending = data[end:]
         time.sleep(min(0.25, remaining))
 
@@ -189,7 +194,8 @@ def main(argv):
             log.close()
     stop.set()
     elapsed = time.monotonic() - started
-    summary = f"elapsed={elapsed:.1f} status={status_text} bounded={int(reason == 'bounded')}"
+    bounded = reason in {"bounded", "prewarm-timeout"}
+    summary = f"elapsed={elapsed:.1f} status={status_text} bounded={int(bounded)}"
     print(summary, file=sys.stderr)
     if args.status:
         with open(args.status, "w") as out:

@@ -15,6 +15,13 @@ cat > "$fixture/tools/macos/play-main-mac.sh" <<'EOF'
 printf '%s %s\n' "$MIX_PREWARM" "$*" >> "$FIXTURE_CALLS"
 [ "${FIXTURE_PREPARE_FAIL:-0}" != 1 ] || { echo 'no shader pack'; exit 1; }
 [ "${1:-}" = --prepare ] || {
+    if [ -n "${FIXTURE_APP_PREWARM:-}" ]; then
+        printf 'mixVI launcher: starting prewarm\n'
+        if [ "$FIXTURE_APP_PREWARM" = passed ]; then
+            printf 'mixVI launcher: prewarm passed\nmixVI launcher: Wine started\n'
+        fi
+        exec sleep 8
+    fi
     if [ "${FIXTURE_METAL_FAULT:-0}" = 1 ]; then
         printf 'mix_metal: command buffer 123 failed: code 2, Caused GPU Hang Error (00000003:kIOGPUCommandBufferCallbackErrorHang)\n'
         exec sleep 8
@@ -97,4 +104,16 @@ if bench crash > "$fixture/crash.out"; then
 fi
 unset FIXTURE_TITLE_EVENT
 grep -q 'status=title-crash:0 bounded=0' "$fixture/crash/status.txt"
+
+# The CLI prepared successfully in both runs. Only the AppKit recheck stalled.
+export FIXTURE_APP_PREWARM=stalled
+if bench prewarm-timeout --seconds 1 > "$fixture/prewarm-timeout.out"; then
+    echo 'a Game Mode preparation timeout unexpectedly passed' >&2
+    exit 1
+fi
+grep -q 'status=prewarm-timeout:-15 bounded=1' "$fixture/prewarm-timeout/status.txt"
+export FIXTURE_APP_PREWARM=passed
+bench game-bound --seconds 1 > "$fixture/game-bound.out"
+unset FIXTURE_APP_PREWARM
+grep -q 'status=bounded:-15 bounded=1' "$fixture/game-bound/status.txt"
 printf 'bench preparation checks passed\n'

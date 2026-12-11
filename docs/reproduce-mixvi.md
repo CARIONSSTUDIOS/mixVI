@@ -960,7 +960,7 @@ Use the normal `--prepare` command with `MIX_PREBUILD_PACK_GRAPHICS=1`, the docu
 
 Apple's converter rejected sample-frequency barycentrics for the shared pixel program. The two records use one sample. A device probe measured its default location at `(0.5, 0.5)`, so the fallback evaluates interpolation at that same point and preserves whether it is perspective-correct. The option requires one sample. [Apple's default sample positions](https://developer.apple.com/documentation/metal/mtldevice/getdefaultsamplepositions%3Acount%3A?language=objc)
 
-On the base M4, the strict pass prepared 28,163 of 28,164 records in 68.1 seconds. It saved two Metal 4 pipelines with zero archive write failures or compile fallbacks. The remaining record is `Compute(2646)`, whose wave-halt instruction remains unsupported. Gameplay still needs to confirm when these two pipelines are drawn and how they render.
+On the base M4, the strict pass prepared 28,163 of 28,164 records in 68.1 seconds. It saved two Metal 4 pipelines with zero archive write failures or compile fallbacks. A fresh Wine process resolved the same 28,163 records in 49.4 seconds, with 27,190 archive hits, 973 misses and zero additions or write failures. The check without packed graphics had 27,188 hits and the same 973 misses. The remaining record is `Compute(2646)`, whose wave-halt instruction remains unsupported. Gameplay still needs to confirm when these two pipelines are drawn and how they render.
 
 ### Instrumented opening and prison replay
 

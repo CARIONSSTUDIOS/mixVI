@@ -200,7 +200,7 @@ grep -qx 'mixVI shader coverage 1 2' "$fixture/launch.log"
 
 # Older receipts still validate their shader and archive paths without
 # making another preparation pass.
-receipt=$(find "$MIX_METAL_CACHE/prewarm" -name '*.ready')
+receipt=$(find "$MIX_METAL_CACHE/prewarm" -name '[0-9a-f]*.ready')
 cp "$receipt" "$fixture/receipt-with-both-counts"
 sed '2d' "$fixture/receipt-with-both-counts" >"$receipt.legacy"
 mv "$receipt.legacy" "$receipt"
@@ -265,6 +265,20 @@ second=$(warm)
 printf '%s\n' "$key0" "$key1" > "$fixture/expected-early-list"
 cmp "$fixture/expected-early-list" "$second/pipelines/early-pipelines.txt"
 [ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 7 ]
+
+# A prepared cache may be missing its learned priorities, or the runtime
+# may already have written a newer list. Receipt reuse only fills the gap.
+history=$(grep -Flx "$second/pipelines/early-pipelines.txt" "$MIX_METAL_CACHE/prewarm"/early-*.path)
+printf '%s\n' "$first/pipelines/early-pipelines.txt" > "$history"
+printf '%s\n' "$key1" > "$second/pipelines/early-pipelines.txt"
+[ "$(warm)" = "$second" ]
+[ "$(cat "$second/pipelines/early-pipelines.txt")" = "$key1" ]
+printf '%s\n' "$first/pipelines/early-pipelines.txt" > "$history"
+rm "$second/pipelines/early-pipelines.txt"
+[ "$(warm)" = "$second" ]
+cmp "$fixture/expected-early-list" "$second/pipelines/early-pipelines.txt"
+[ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 7 ]
+
 printf 'another title update\n' > "$FIXTURE_TITLE"
 third=$(warm)
 [ "$third" != "$second" ]

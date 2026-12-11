@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Opening pipeline priorities on external drives (11 December 2026)
+
+The launcher restores learned pipeline priorities on exFAT drives during preparation and receipt reuse. An earlier opening replay with those priorities eliminated eight missed head, skin, and eye pipelines. Launcher tests passed on APFS and exFAT. The latest opening scene still needs a visible replay. [Opening comparison](docs/reproduce-mixvi.md#opening-character-pipeline-readiness)
+
 ## Packed vertex-fetch pipelines (11 December 2026)
 
 The opt-in preparation found the saved vertex fetch layout and built both single-sample graphics records through native Metal. Strict preparation resolved 28,163 of 28,164 records and wrote both new pipelines to the archive. The remaining compute record uses a wave halt. [Preparation and verification](docs/reproduce-mixvi.md#prepare-packed-vertex-fetch-records)

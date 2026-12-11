@@ -20,7 +20,7 @@ The latest MetalFX rollback removes the experimental frame-generation path after
 
 Opening newer archive shards first shortened a mixed-cache prebuild from 148 to 90 seconds on the base M4. The launcher uses that order during preparation. Gameplay keeps number order after the newest-first trial hit a 3.2-second stall. [Archive ordering replay](docs/reproduce-mixvi.md#pipeline-archive-order-after-a-rebuild)
 
-The launcher restores learned pipeline priorities when preparing a new cache for the same title and console profile. In the opening replay, this eliminated eight missed draw deadlines for head, skin, and eye pipelines. Both characters' faces were visible in the arrest close-up. [Opening character replay](docs/reproduce-mixvi.md#opening-character-pipeline-readiness)
+The launcher restores learned pipeline priorities on APFS and exFAT when preparing a cache for the same title and console profile. In the earlier opening replay, this eliminated eight missed draw deadlines for head, skin, and eye pipelines. Both characters' faces were visible in the arrest close-up. [Opening character replay](docs/reproduce-mixvi.md#opening-character-pipeline-readiness)
 
 An opt-in preparation change uses the title's shader hashes to match 63 more of the saved opening pipeline keys. Strict Metal preparation passed with zero archive write failures. Its effect on frame pacing and faces still needs a visible replay. [Preparation comparison](docs/reproduce-mixvi.md#match-prepared-pipelines-to-title-shader-hashes)
 

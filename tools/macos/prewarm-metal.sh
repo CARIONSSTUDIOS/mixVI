@@ -76,9 +76,12 @@ seed_early_pipelines() {
     parent=$(dirname "$1")
     mkdir -p "$parent" || return 0
     seed=$(mktemp "$parent/early.XXXXXXXX") || return 0
+    # Rename within the cache volume. External exFAT drives cannot hard-link
+    # the seed, and an existing list may already contain newer priorities.
     if awk 'length($0)==32 && $0 !~ /[^0-9a-f]/ && !seen[$0]++ { print; if (++n == 8192) exit }' \
-        "$previous" >"$seed" && [ -s "$seed" ] && ln "$seed" "$1" 2>/dev/null; then
-        printf 'Metal prewarm: restored %s early pipeline keys\n' "$(awk 'END { print NR }' "$seed")" >&2
+        "$previous" >"$seed" && [ -s "$seed" ] &&
+        mv -n "$seed" "$1" && [ ! -e "$seed" ]; then
+        printf 'Metal prewarm: restored %s early pipeline keys\n' "$(awk 'END { print NR }' "$1")" >&2
     fi
     rm -f "$seed"
 }

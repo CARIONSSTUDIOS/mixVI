@@ -48,6 +48,10 @@ The `nan_safe_float_extrema_survive_the_metal_converter` fixture compares the no
 
 With an empty opt-in cache on the external drive, shader translation took 434.9 seconds and the Metal pipeline build took 1,236.2 seconds. All 28,161 queued pipelines resolved with zero reported archive drops. This run predates the archive write-failure counter. Three pack records remain unresolved.
 
+For a gameplay comparison, set `MIX_NAN_SAFE_MINMAX=1` and `MIX_PREWARM_REBUILD=1` during both preparation and the trial launch. Verify the trial reused its preparation receipt. Keep the same save, input and graphics settings as the control and compare matching captures and frame times.
+
+### Metal archive serialization
+
 A repeat preparation after rebuilding the bridge resolved 28,161 pipeline states and reported 516 archive additions dropped during serialization. The launcher withheld its preparation receipt. During that check, internal free space fell below 200 MiB while Metal compiler scratch data accumulated. The log did not identify the serialization error.
 
 After archiving 6 GiB of stale compiler scratch data, the normal launcher rechecked the cache with 5.5 GiB initially free. It resolved 28,161 pipeline states in 134 seconds with zero reported archive drops. The next preparation reused the receipt and displayed both the shader and pipeline counts.
@@ -56,11 +60,17 @@ The Metal archive summary reports `write_failures` separately from resolved pipe
 
 The native Metal fixture flushed two compiled pipelines into a clean archive with zero write failures. With a directory occupying the output filename, both pipelines still ran and the flush counted two failed writes. The launcher fixture confirmed that the default profile reports the failure again on receipt reuse, and that the strict profile rejects the same result.
 
-With the new counter, a warm pass on the same opt-in title cache resolved 28,161 states in 114 seconds and reported 2,436 archive write failures. The first Metal serialization error reported an expected fragment stage while packing the archive. About 3.8 GiB of internal space was free at the first error. The link between this archive failure and the opening-scene faces is unverified.
+With the new counter, a warm pass on the same opt-in title cache resolved 28,161 states in 114 seconds and reported 2,436 archive write failures. The first Metal serialization error reported an expected fragment stage while packing the archive. About 3.8 GiB of internal space was free at the first error. A second pass in the default warning mode completed preparation and reported 2,695 failed writes. The link between this archive failure and the opening-scene faces is unverified.
 
 A native Metal experiment reproduced that error under Rosetta 2 with two synthetic render pipelines. Both compiled independently. The error occurred when a color pipeline followed a depth-only pipeline using the same vertex function in the same archive. Closing and reopening the archive between additions still reproduced the error. Using separate vertex functions or saving each pipeline in its own archive passed.
 
-For a gameplay comparison, set `MIX_NAN_SAFE_MINMAX=1` and `MIX_PREWARM_REBUILD=1` during both preparation and the trial launch. Verify the trial reused its preparation receipt. Keep the same save, input and graphics settings as the control and compare matching captures and frame times.
+A split based only on the presence of a fragment function still reported 4,352 failed writes for 11,185 resolved states during a 125-second title prebuild sample. A second native experiment reproduced the fragment error with the same fragment function on both descriptors. Disabling every color write or removing the color target from one descriptor was enough to trigger the error when the pair shared an archive.
+
+A second split based on writable color attachments still reported 4,188 failed writes for 11,450 states over the same configured duration. Its first error reported a missing vertex stage. Both archive-split trials were removed from the launcher.
+
+A native fixture also reproduced the vertex error by reusing a vertex export name across different shader libraries. In the same fixture, assigning distinct names to those vertex functions and to the color-write variants let the archive save each tested pair. [Metal function naming](https://developer.apple.com/documentation/metal/mtlfunctiondescriptor/specializedname)
+
+The bridge naming trial saved both native fixture pipelines, loaded both from the archive in the next Wine process, and passed the vertex and mesh draw readback checks. The 125-second title prebuild sample resolved only 1,011 of the 28,161 queued states, with zero reported archive write failures. The running launcher script was edited during the experiment and exited after the runtime reported its totals. This sample produced no preparation receipt. The two earlier samples each resolved over 11,000 states. The naming trial covered too few title states to establish that it addressed the title's failures. Its throughput was too low for normal preparation. The launcher retains the write diagnostics and omits the experimental archive changes.
 
 ## Run the standard profile
 

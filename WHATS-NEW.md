@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Metal archive write verification (11 December 2026)
+
+The loading screen reports failed archive writes alongside the number of resolved pipelines. The native tests reproduced serialization failures involving vertex export names and color write state. The title-cache comparisons showed that the experimental archive layouts still lost entries and the naming trial prepared too slowly. Opening-scene verification is pending. [Archive verification](docs/reproduce-mixvi.md#metal-archive-serialization)
+
 ## Compute pipelines from the shader pack (11 December 2026)
 
 The standard mixVI launch profile prepares three additional compute pipelines from the shader pack. The base M4 resolved 28,161 of 28,164 records with this setting. [Pipeline coverage](docs/reproduce-mixvi.md#shadow-rasterizer-coverage)

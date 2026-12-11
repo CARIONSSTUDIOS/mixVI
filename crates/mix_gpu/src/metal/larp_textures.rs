@@ -1448,6 +1448,7 @@ fn emit_report(n: ReportSnapshot) {
         staging_fresh_chunks = worst.stage_peak_acquisitions.fresh,
         staging_wrapped_chunks = worst.stage_peak_acquisitions.wrapped,
         staging_failed_chunks = worst.stage_peak_acquisitions.failed,
+        staging_oversized_chunks = worst.stage_peak_acquisitions.oversized,
         drain_budget_ms = format_args!("{:.2}", drain_ms().as_secs_f64() * 1e3),
         drain_room_mib = format_args!("{:.2}", crate::larp_drain::room(drain_ms()) as f64 / 1048576.0),
         drain_partial = partial,

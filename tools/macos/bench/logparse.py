@@ -160,7 +160,7 @@ def texture_staging_summary(reports, start, end):
     if (stage := number(slowest.get("upload_stage_peak_ms"))) and stage > 0:
         stats["slowest_upload_stage"] = {"ms": stage}
         for key in ("staging_acquire_ms", "staging_pooled_chunks", "staging_fresh_chunks",
-                    "staging_wrapped_chunks", "staging_failed_chunks"):
+                    "staging_wrapped_chunks", "staging_failed_chunks", "staging_oversized_chunks"):
             if (n := number(slowest.get(key))) is not None:
                 stats["slowest_upload_stage"][key] = n
     idle_streamed = [n for fields in idle if (n := number(fields.get("staging_streamed_mib"))) is not None]

@@ -43,10 +43,12 @@ pub struct StagingAcquisitions {
     pub fresh: u64,
     pub wrapped: u64,
     pub failed: u64,
+    /// Requests larger than the standard pooled chunk.
+    pub oversized: u64,
 }
 
 impl StagingAcquisitions {
-    pub const EMPTY: Self = Self { micros: 0, pooled: 0, fresh: 0, wrapped: 0, failed: 0 };
+    pub const EMPTY: Self = Self { micros: 0, pooled: 0, fresh: 0, wrapped: 0, failed: 0, oversized: 0 };
 }
 
 /// Where a drain's time goes, in microseconds. The rest of `drain_max_ms` is

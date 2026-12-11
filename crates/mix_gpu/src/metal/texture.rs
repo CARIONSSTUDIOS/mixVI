@@ -19,6 +19,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
@@ -4002,7 +4003,42 @@ unsafe impl Send for RawChunk {}
 // SAFETY: as above.
 unsafe impl Sync for RawChunk {}
 
-static FREE_CHUNKS: Mutex<Vec<RawChunk>> = Mutex::new(Vec::new());
+const STAGING_IDLE: Duration = Duration::from_secs(1);
+
+struct StagingPool {
+    free: Vec<RawChunk>,
+    last_standard_acquire: Option<Instant>,
+}
+
+static STAGING_POOL: Mutex<StagingPool> = Mutex::new(StagingPool {
+    free: Vec::new(),
+    last_standard_acquire: None,
+});
+
+fn reuse_staging_during_bursts() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::switch::on("MIX_METAL_STAGING_POOL_IDLE"))
+        && crate::metal_residency::small_mac()
+}
+
+impl StagingPool {
+    fn take(&mut self, now: Option<Instant>) -> Option<RawChunk> {
+        self.last_standard_acquire = now;
+        self.free.pop()
+    }
+
+    fn take_excess(&mut self, now: Option<Instant>) -> Vec<RawChunk> {
+        if self.free.len() <= 1 {
+            return Vec::new();
+        }
+        if let Some((now, last)) = now.zip(self.last_standard_acquire)
+            && now.saturating_duration_since(last) < STAGING_IDLE
+        {
+            return Vec::new();
+        }
+        self.free.drain(1..).collect()
+    }
+}
 
 /// Releases excess idle staging chunks on small Macs so unused shared staging
 /// heaps can empty out and be pruned.
@@ -4011,12 +4047,12 @@ pub(crate) fn trim_staging_pool() {
         return;
     }
     let excess: Vec<RawChunk> = {
-        let mut pool = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.len() <= 1 {
-            return;
-        }
-        pool.drain(1..).collect()
+        let mut pool = STAGING_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.take_excess(reuse_staging_during_bursts().then(Instant::now))
     };
+    if excess.is_empty() {
+        return;
+    }
     let m = super::metal();
     for raw in excess {
         if let Some(metal) = m {
@@ -4033,8 +4069,8 @@ pub(crate) fn trim_staging_pool() {
 /// free, what they hold, and how many the pool keeps, or `None` while a detile
 /// holds it (the diagnostic must not wait for a lock to report a stall).
 pub(crate) fn staging_pool() -> Option<(usize, usize, usize)> {
-    let pool = FREE_CHUNKS.try_lock().ok()?;
-    Some((pool.len(), pool.iter().map(|raw| raw.len).sum(), max_pooled_chunks()))
+    let pool = STAGING_POOL.try_lock().ok()?;
+    Some((pool.free.len(), pool.free.iter().map(|raw| raw.len).sum(), max_pooled_chunks()))
 }
 
 /// How many textures wait for a refresh (`VIEWED`), for the stall diagnostic,
@@ -4057,7 +4093,11 @@ impl StagingChunk {
     fn acquire(min_bytes: usize) -> Option<(Self, StagingSource)> {
         let std_chunk = chunk_bytes();
         let size = if min_bytes <= std_chunk {
-            if let Some(raw) = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner()).pop()
+            let raw = {
+                let mut pool = STAGING_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                pool.take(reuse_staging_during_bursts().then(Instant::now))
+            };
+            if let Some(raw) = raw
                 && raw.len >= min_bytes
             {
                 return Some((Self { raw: Some(raw) }, StagingSource::Pooled));
@@ -4094,9 +4134,9 @@ impl Drop for StagingChunk {
     fn drop(&mut self) {
         let Some(raw) = self.raw.take() else { return };
         if raw.len == chunk_bytes() {
-            let mut pool = FREE_CHUNKS.lock().unwrap_or_else(|e| e.into_inner());
-            if pool.len() < max_pooled_chunks() {
-                pool.push(raw);
+            let mut pool = STAGING_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.free.len() < max_pooled_chunks() {
+                pool.free.push(raw);
                 return;
             }
         }
@@ -4132,6 +4172,7 @@ impl StagingBatch {
             let acquired = StagingChunk::acquire(aligned);
             if let (Some(timing), Some(started)) = (&mut self.acquisition, started) {
                 timing.micros += started.elapsed().as_micros() as u64;
+                timing.oversized += u64::from(aligned > chunk_bytes());
                 match acquired.as_ref().map(|(_, source)| source) {
                     Some(StagingSource::Pooled) => timing.pooled += 1,
                     Some(StagingSource::Fresh) => timing.fresh += 1,
@@ -6382,6 +6423,31 @@ impl MetalTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_keeps_recent_free_chunks_until_idle() {
+        let start = Instant::now();
+        let mut pool = StagingPool {
+            free: (1..=max_pooled_chunks() as u64).map(|handle| RawChunk {
+                at: std::ptr::null_mut(),
+                len: chunk_bytes(),
+                handle,
+                virtual_alloc: false,
+            }).collect(),
+            last_standard_acquire: None,
+        };
+        let last = pool.take(Some(start)).expect("an available standard chunk");
+        pool.free.push(last);
+        assert!(pool.take_excess(Some(start + STAGING_IDLE - Duration::from_millis(1))).is_empty());
+        assert_eq!(pool.free.len(), max_pooled_chunks());
+        let excess = pool.take_excess(Some(start + STAGING_IDLE));
+        assert_eq!(excess.len(), max_pooled_chunks() - 1);
+        assert_eq!(pool.free[0].handle, 1);
+
+        pool.free.extend(excess);
+        let excess = pool.take_excess(None);
+        assert_eq!(excess.len(), max_pooled_chunks() - 1, "default trimming remains immediate");
+    }
 
     /// `MIX_METAL_SAFE_RETIRE`: a retired heap target's space goes back
     /// now (the switch off, unchanged), or only once the submission that may

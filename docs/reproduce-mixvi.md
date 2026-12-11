@@ -938,7 +938,7 @@ A follow-up confirmed that the remaining compute program requests an active wave
 
 The preparation log identifies the graphics records as `Graphics(25457)` and `Graphics(25459)` and the halted compute record as `Compute(2646)`. The launcher verified the same 28,161 resolved records and reused the preparation receipt on the next check.
 
-A body comparison in the shader archive and 17 executable modules scanned 2,238 vertex and 12,114 pixel programs. It found no equal instruction body for either graphics stage, even after allowing different or absent build markers. The compute record's reachable instructions include `s_sethalt 1` at offset `0x60`. All three records stay unresolved on this build.
+A body comparison in the shader archive and 17 executable modules scanned 2,238 vertex and 12,114 pixel programs. It found no equal instruction body for either graphics stage, even after allowing different or absent build markers. The compute record's reachable instructions include `s_sethalt 1` at offset `0x60`. That audit left all three records unresolved.
 
 The two graphics records are the only pack records with those exact stage bodies. Both vertex programs call the separate fetch helper, which returns to the vertex program after loading position and color. Reconstructing those records would require handling the call and recovering the compact stage metadata for resource bindings and interpolation. The compute record reaches its halt without a conditional branch. Replacing it with an ordinary dispatch would change its behavior.
 
@@ -946,13 +946,21 @@ Both records use the same pixel program. Its MRT 0 export uses two explicit FP16
 
 Run `tools/macos/test-wine.sh --release -p mix_gpu --lib packed_fp16 -- --nocapture --test-threads=1` with the native Metal bridge and DXC configured. The fixture translates a synthetic FP16 color export, draws to a 32-bit floating-point render target and checks every pixel, including channel order and round-toward-zero. The same test verifies that an unselected MRT and an unrecognized packing instruction are refused. The shader cache separates translations by export mask.
 
-A local probe translated both shared stages with provisional metadata. The vertex probe substituted position and color inputs for the fetch call and used a descriptor table for its two resource reads. The pixel probe supplied a color signature and interpolation state. The two full graphics pipelines still need verified metadata, stage linkage and native Metal preparation before they can count as prepared.
+A local probe translated both shared stages with provisional metadata. The vertex probe substituted position and color inputs for the fetch call and used a descriptor table for its two resource reads. The pixel probe supplied a color signature and interpolation state.
 
 The default-off FP16 build on the base M4 produced 25,709 shader translations and recorded 195 refusals. Wine stopped in the first pass. The retry reused 12,459 entries from the new cache and translated the remaining 13,250 with `RUST_MIN_STACK=8388608` for that invocation. Strict preparation resolved 28,161 of 28,164 pipeline records in 87.8 seconds with zero archive write failures. The next launcher check reused that receipt.
 
 The validated launch rendered the opening arrest scene with faces, hair, clothes, street lighting and subtitles visible in a local capture. Ten five-second windows from +65 to +115 seconds after input initialization ran at 13.5 median FPS (10.3–22.3 FPS), with a median 0.25 ms of pipeline waits per window and 6,786 MiB peak Metal allocation. The logs reported 42 distinct unavailable keys after that sample. The runs reached the opening at different wall times.
 
 The same launch reached the playable prison corridor with character hair, clothing, bars and lighting visible. In the ten five-second windows following that capture, performance ranged from 10.2 to 14.4 FPS with 68.4–75.2 ms of GPU time per frame. Pipeline waits and Metal command errors stayed at zero throughout those windows. Sustained 20–30 FPS and texture consistency along the rest of the route remain to be verified.
+
+### Prepare packed vertex-fetch records
+
+Use the normal `--prepare` command with `MIX_PREBUILD_PACK_GRAPHICS=1`, the documented Metal 4 archive and mesh options, and `MIX_METAL_STRICT_ARCHIVE_WRITES=1`. The option checks the native fetch helper against the saved vertex layout, confirms the caller can use the resulting attributes without the helper's scratch registers, and translates both stages with the saved graphics state. Reproduce the parser checks with `tools/macos/test-wine.sh --release -p mix --features diagnostics --bin mix packed_graphics -- --nocapture --test-threads=1`.
+
+Apple's converter rejected sample-frequency barycentrics for the shared pixel program. The two records use one sample. A device probe measured its default location at `(0.5, 0.5)`, so the fallback evaluates interpolation at that same point and preserves whether it is perspective-correct. The option requires one sample. [Apple's default sample positions](https://developer.apple.com/documentation/metal/mtldevice/getdefaultsamplepositions%3Acount%3A?language=objc)
+
+On the base M4, the strict pass prepared 28,163 of 28,164 records in 68.1 seconds. It saved two Metal 4 pipelines with zero archive write failures or compile fallbacks. The remaining record is `Compute(2646)`, whose wave-halt instruction remains unsupported. Gameplay still needs to confirm when these two pipelines are drawn and how they render.
 
 ### Instrumented opening and prison replay
 

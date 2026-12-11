@@ -27,6 +27,8 @@ use mix_shader::{Container, FourCC, HwStage, native_programs};
 use crate::shader::{MAX_FILE, Source, sources};
 use crate::translate::lock;
 
+mod packed_graphics;
+
 /// Where a native program's container is: file, source, and its stage.
 type Found = (usize, usize, HwStage);
 type ProgramId = [u8; 24];
@@ -80,6 +82,7 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     let started = Instant::now();
     let native_metal = std::env::var("MIX_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
     let use_pack_compute = native_metal && std::env::var("MIX_PREBUILD_PACK_COMPUTE").as_deref() == Ok("1");
+    let use_pack_graphics = native_metal && std::env::var("MIX_PREBUILD_PACK_GRAPHICS").as_deref() == Ok("1");
     let prefer_engine = native_metal && std::env::var("MIX_PREBUILD_PREFER_ENGINE_SHADER").as_deref() == Ok("1");
     let threads = if native_metal {
         crate::workers::native_threads(
@@ -196,6 +199,9 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
             }
         };
         let [ps, vs, gs, ..] = g.stages;
+        if use_pack_graphics && g.stages[6].is_some() {
+            return packed_graphics::build(g, &named);
+        }
         if g.stages[3..].iter().any(Option::is_some) {
             let stages = shaderpack::STAGES[3..]
                 .iter()
@@ -217,15 +223,7 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
             HwStage::Vs => false,
             _ => return Err("first stage not a vertex or mesh shader".into()),
         };
-        let stream = pipelines::stream(g, &named, &first, mesh, pixel.as_deref()).map_err(|u| {
-            match u {
-                Unnamed::DepthStencil => "depth-stencil state not named",
-                Unnamed::Rasterizer => "rasteriser state not named",
-                Unnamed::Blend => "blend state not named",
-                Unnamed::Metadata => "metadata not read",
-            }
-            .to_owned()
-        })?;
+        let stream = pipelines::stream(g, &named, &first, mesh, pixel.as_deref()).map_err(unnamed_state)?;
         // SAFETY: the stream points at `first`, `pixel` and its own input
         // elements, all alive here.
         Ok(unsafe { Prebuild::graphics(stream.bytes()) })
@@ -413,6 +411,15 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         println!("  {omitted} more skipped records. Set MIX_PREBUILD_KEYS to list every record.");
     }
     Ok(())
+}
+
+fn unnamed_state(error: Unnamed) -> String {
+    match error {
+        Unnamed::DepthStencil => "depth-stencil state not named",
+        Unnamed::Rasterizer => "rasteriser state not named",
+        Unnamed::Blend => "blend state not named",
+        Unnamed::Metadata => "metadata not read",
+    }.to_owned()
 }
 
 /// Runs `f` on every job, on `threads` threads.

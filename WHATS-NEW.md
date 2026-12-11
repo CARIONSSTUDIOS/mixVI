@@ -4,9 +4,13 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Packed vertex-fetch pipelines (11 December 2026)
+
+The opt-in preparation found the saved vertex fetch layout and built both single-sample graphics records through native Metal. Strict preparation resolved 28,163 of 28,164 records and wrote both new pipelines to the archive. The remaining compute record uses a wave halt. [Preparation and verification](docs/reproduce-mixvi.md#prepare-packed-vertex-fetch-records)
+
 ## Packed FP16 color exports (11 December 2026)
 
-The Metal translator can opt in to unpacking FP16 color for known targets. A native Metal draw verified channel order and rounding under Rosetta 2. The option covers the pixel export used by the two unresolved graphics pipelines. Those records still need vertex-fetch and stage metadata. [Pipeline coverage](docs/reproduce-mixvi.md#shadow-rasterizer-coverage)
+The Metal translator can opt in to unpacking FP16 color for known targets. A native Metal draw verified channel order and rounding under Rosetta 2. The option covers the pixel export used by the packed vertex-fetch pipelines. [Pipeline coverage](docs/reproduce-mixvi.md#shadow-rasterizer-coverage)
 
 ## Metal buffer residency checks (11 December 2026)
 

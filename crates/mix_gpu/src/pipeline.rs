@@ -1551,6 +1551,46 @@ impl Prebuild {
         }
     }
 
+    /// Prepares a verified packed vertex and pixel pair with the ordinary
+    /// graphics state and Metal pipeline builder.
+    ///
+    /// # Safety
+    /// The stream's pointers must point at live shader code and input elements.
+    pub unsafe fn graphics_native(
+        stream: &[u8],
+        vertex: (&mix_shader::NativeProgram, &mix_shader::Container<'_>),
+        pixel: (&mix_shader::NativeProgram, &mix_shader::Container<'_>),
+        packed_fp16_export_mask: u8,
+    ) -> Result<Self, mix_shader::ShaderError> {
+        use mix_shader::{HwStage, ShaderError, emit, io, range, resource};
+        // SAFETY: the caller supplied a live, ordinary creation stream.
+        let pipeline = unsafe { Self::graphics(stream) };
+        let [vs, ps] = pipeline.shaders.as_slice() else {
+            return Err(ShaderError::Malformed("packed graphics stream must contain two stages"));
+        };
+        let options = crate::shader_cache::runtime_options();
+        for (shader, (native, signature), stage, mask) in [
+            (vs, vertex, HwStage::Vs, 0),
+            (ps, pixel, HwStage::Ps, packed_fp16_export_mask),
+        ] {
+            if native.stage != stage || shader.stage != if stage == HwStage::Vs { "vertex" } else { "pixel" } {
+                return Err(ShaderError::Malformed("packed graphics stage order disagrees with the stream"));
+            }
+            let (program, structured) = range::build(&native.patched_code(), native.wave64, native.vgprs)?;
+            let resources = resource::track(&program, &native.layout, stage, structured.as_ref().ok())?;
+            let io = io::raise(&program, native)?;
+            let host = emit::emit_with(signature, native, &program, &structured?, &io, &resources, emit::Options {
+                packed_fp16_export_mask: mask,
+                ..options
+            })?;
+            let result = Translated { host, used: native.used.clone() };
+            if shader.translated.set(Some(result)).is_err() {
+                return Err(ShaderError::Malformed("packed graphics shader translated twice"));
+            }
+        }
+        Ok(pipeline)
+    }
+
     /// The compute pipeline of a container.
     pub fn compute(container: &[u8]) -> Prebuild {
         Prebuild {

@@ -139,10 +139,8 @@ struct State {
     /// Head and skin draws that asked for a handle with no texture yet.
     material_missing: HashSet<u64>,
     material_priority_frame: Option<u64>,
-    /// The frame each handle's last change completed in, for the wait it has
-    /// for its drain (`crate::larp_drain::Wait`): the number the 5 s line's
-    /// `ready_wait_med` and `ready_wait_max` are read from. A handle's entry is
-    /// its last change's, and it goes when a drain takes the handle.
+    /// The completion frame of each ready change. A budget deferral keeps
+    /// this frame unless a newer completion arrived during the fill.
     landed_at: HashMap<u64, u64>,
     /// Changes whose texture is made and only part of its levels uploaded: the
     /// drain stopped at a [`crate::larp_drain::Piece`]. Their bytes are in the
@@ -813,9 +811,8 @@ struct Change {
     grow: bool,
     /// The texture a made one copies its kept levels from.
     from: Option<Arc<MetalTexture>>,
-    /// The frames between its last read landing and the drain that took it
-    /// (`crate::larp_drain::Wait`): what `MIX_LARP_STREAM_AHEAD` shortens.
-    waited: u32,
+    /// The completion frame until the first drain that handles this change.
+    landed_at: Option<u64>,
 }
 
 #[derive(Default)]
@@ -825,7 +822,7 @@ struct Made {
     retired: Vec<(Arc<MetalTexture>, Slots)>,
     /// Changes the byte bound left for the next refresh.
     left: Vec<(u64, u32)>,
-    /// The frames each change this drain took waited for it, in frames
+    /// The wait for each change handled for the first time, in frames
     /// ([`crate::larp_drain::Wait`]).
     waits: Vec<u32>,
     handled: u64,
@@ -882,7 +879,7 @@ fn take(s: &mut State, most: usize, share_retained_staging: bool) -> Vec<Change>
     }
     let mut retained_snapshot_bytes = 0u64;
     for (handle, first) in taken {
-        let waited = s.landed_at.remove(&handle).map_or(0, |landed| now.saturating_sub(landed) as u32);
+        let landed_at = s.landed_at.remove(&handle);
         let Some(h) = s.handles.get_mut(&handle) else { continue };
         // A handle's bytes go once they are uploaded, unless the title reads
         // them on the CPU or the texture is whole in title memory. Keep
@@ -915,7 +912,7 @@ fn take(s: &mut State, most: usize, share_retained_staging: bool) -> Vec<Change>
             deferred: false,
             grow: false,
             from: None,
-            waited,
+            landed_at,
         });
     }
     if retained_snapshot_bytes != 0 {
@@ -1154,8 +1151,8 @@ fn fill(
 /// state again ([`crate::larp_fill::fill`]'s last step).
 fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std::time::Instant, take_us: u64) {
     made.parts.take = take_us;
-    for c in taken.drain(..) {
-        made.waits.push(c.waited);
+    let now = crate::frame::current();
+    for mut c in taken.drain(..) {
         let Some(h) = s.handles.get_mut(&c.handle) else {
             // The handle went while the fill ran with the state released: the
             // title released the texture it was placed at
@@ -1167,6 +1164,13 @@ fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std
             }
             continue;
         };
+        if let Some(landed_at) = c.landed_at.take() {
+            if c.deferred {
+                s.landed_at.entry(c.handle).or_insert(landed_at);
+            } else {
+                made.waits.push(now.saturating_sub(landed_at).min(u64::from(u32::MAX)) as u32);
+            }
+        }
         if c.incomplete {
             // The drain stopped at a piece of this change: its texture is made
             // and not shown, its bytes are still the change's, and the drain
@@ -2363,6 +2367,7 @@ mod staging_tests {
         s.ready.push((h_perm, 0));
         s.ready.push((h_first, 0));
         s.ready.push((h_deferred, 0));
+        s.landed_at.extend([(h_perm, 3), (h_first, 4), (h_deferred, 5)]);
 
         // Take only h_perm on first drain so it is guaranteed permanently skipped with room=1.
         let mut s_single = State::default();
@@ -2387,9 +2392,14 @@ mod staging_tests {
         assert!(!taken2[0].deferred);
         assert!(taken2[1].deferred);
         assert!(taken2[2].deferred);
+        apply(&mut s, vec![Event::Complete { handle: h_deferred, change: 1, first: 1 }], false);
+        let new_completion = s.landed_at[&h_deferred];
         install(&mut s, &mut taken2, &mut made2, std::time::Instant::now(), 0);
         assert!(s.handles[&h_perm].staging.is_none());
         assert_eq!(s.handles[&h_first].staging.as_deref(), Some(&vec![0xBB; 4096][..]));
         assert_eq!(s.handles[&h_deferred].staging.as_deref(), Some(&vec![0xCC; 8192][..]));
+        assert_eq!(made2.waits.len(), 1, "budget deferrals are not first upload attempts");
+        assert_eq!(s.landed_at.get(&h_first), Some(&4));
+        assert_eq!(s.landed_at.get(&h_deferred), Some(&new_completion));
     }
 }

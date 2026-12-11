@@ -150,7 +150,7 @@ config_id=
 profile=$(
     env | LC_ALL=C sort | sed -n \
         -e '/^MIX_PREWARM_WINDOW=/d; /^MIX_PREWARM_LOG_FILE=/d; /^MIX_PREWARM_BUILD_ROOT=/d' \
-        -e '/^MIX_PREWARM_SEED_EARLY=/d' \
+        -e '/^MIX_PREWARM_SEED_EARLY=/d; /^MIX_PREWARM_IN_APP=/d' \
         -e '/^MIX_CONFIG=/d; /^MIX_METAL_HUD=/d; /^MIX_METAL_FPS_OVERLAY=/d; /^MIX_GAME_MODE=/d' \
         -e '/^MIX_APP_NAME=/d; /^MIX_APP_ICON=/d; /^MIX_LOG=/d; /^MIX_LOG_WINDOW=/d' \
         -e '/^MIX_DATA_DIR=/d; /^MIX_INPUT_SCRIPT=/d; /^MIX_INPUT_RECORD=/d; /^MIX_KEYS_FILE=/d' \

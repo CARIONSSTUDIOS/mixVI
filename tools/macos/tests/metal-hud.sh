@@ -47,6 +47,15 @@ fi
 EOF
 cat > "$fixture/tools/macos/run-game-mode.sh" <<'EOF'
 printf 'fullscreen launch\n'
+case "${FIXTURE_PREPARATION:-}" in
+    inline)
+        [ "$MIXVI_PREWARM_ACTIVE" = 1 ] && [ -f "$MIXVI_PREWARM_SCRIPT" ] || exit 1
+        printf 'inline preparation\n'
+        ;;
+    outside)
+        [ -z "${MIXVI_PREWARM_ACTIVE:-}" ] || exit 1
+        ;;
+esac
 wine="$1"; shift 2
 exec "$wine" "$@"
 EOF
@@ -62,6 +71,7 @@ touch "$fixture/converter" "$fixture/shader-pack"
 unset MTL_HUD_ENABLED MIX_METAL_HUD MIX_METAL_FPS_OVERLAY MIX_ALPHA_LIGHT MIX_GAME_MODE
 unset MIX_PREWARM_REBUILD MIX_BVH_BUILDER
 unset MIX_PREWARM_SEED_EARLY MIX_PREBUILD_PACK_COMPUTE
+unset MIX_PREWARM_IN_APP
 unset MIX_METAL_EXTEND_ARCHIVE MIX_METAL_PREBUILD_ARCHIVE
 unset MIX_METAL4_PREBUILD_ARCHIVE MIX_METAL_STRICT_ARCHIVE_WRITES
 export PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -121,6 +131,25 @@ unset MIX_GAME_MODE
 MIX_METAL_HUD=1 check 'prewarm unset 1
 fullscreen launch
 run 1 0 1' fixture.exe
+printf '\n# SUPPORTS_INLINE_PREWARM\n' >> "$fixture/tools/macos/run-game-mode.sh"
+FIXTURE_PREPARATION=inline MIX_METAL_HUD=1 check 'fullscreen launch
+inline preparation
+run 1 0 1' fixture.exe
+FIXTURE_PREPARATION=outside MIX_PREWARM_IN_APP=0 MIXVI_PREWARM_ACTIVE=1 MIX_METAL_HUD=1 \
+    check 'prewarm unset 1
+fullscreen launch
+run 1 0 1' fixture.exe
+if FIXTURE_PREPARE_FAIL=1 MIX_PREWARM_IN_APP=0 \
+    sh "$fixture/tools/macos/play-main-mac.sh" fixture.exe > "$fixture/failed-fullscreen"; then
+    echo 'Game Mode started after preparation failed' >&2
+    exit 1
+fi
+[ ! -s "$fixture/failed-fullscreen" ]
+FIXTURE_PREPARATION=outside FIXTURE_PREPARED_CACHE="$fixture/ready build" MIX_PREWARM_REBUILD=1 \
+    MIX_PREWARM_IN_APP=0 MIX_METAL_HUD=0 check 'fullscreen launch
+run unset 1 1' fixture.exe
+unset FIXTURE_PREPARATION FIXTURE_PREPARED_CACHE MIX_PREWARM_IN_APP MIXVI_PREWARM_ACTIVE
+unset MIX_PREWARM_REBUILD MIX_METAL_HUD
 MIX_GAME_MODE=1 check 'translate unset 1 1' --prebuild "$fixture/shader-pack"
 default_lds=$(FIXTURE_LIGHTING_LDS=1 sh "$fixture/tools/macos/play-main-mac.sh" --prebuild "$fixture/shader-pack" | tail -1)
 exact_lds=$(FIXTURE_LIGHTING_LDS=1 MIX_HALVES_SHADER_BIN_LDS=1 sh "$fixture/tools/macos/play-main-mac.sh" --prebuild "$fixture/shader-pack" | tail -1)
@@ -192,7 +221,8 @@ MIX_METAL_HUD=1 MIX_GAME_MODE=1 MIX_APP_NAME=mixVI MIX_CONFIG="Z:$fixture/mix.to
     MIX_DATA_DIR="Z:$fixture/launch data" MIX_INPUT_SCRIPT="Z:$fixture/route" \
     MIX_INPUT_RECORD="Z:$fixture/recording" MIX_KEYS_FILE="Z:$fixture/shared controls" MIX_SHOTS="$fixture/shots" \
     MIX_SHOT_TIMES=120 MIX_SHOT_GAME=180,210 MIX_GIT_COMMIT=fixture MIX_GIT_BRANCH=main \
-    MIX_LOG=info MIX_LOG_WINDOW=1 MIX_PREWARM_SEED_EARLY=1 MIX_PREWARM_LOG_FILE="$fixture/launch.log" warm
+    MIX_LOG=info MIX_LOG_WINDOW=1 MIX_PREWARM_SEED_EARLY=1 MIX_PREWARM_IN_APP=0 \
+    MIX_PREWARM_LOG_FILE="$fixture/launch.log" warm
 grep -qx 'mixVI prewarm reused' "$fixture/launch.log"
 grep -qx 'mixVI prewarm coverage 1 3' "$fixture/launch.log"
 grep -qx 'mixVI shader coverage 1 2' "$fixture/launch.log"

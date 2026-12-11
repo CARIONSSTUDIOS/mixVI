@@ -11,6 +11,7 @@
 # MIX_DIAGNOSTICS=1 builds with the diagnostics feature (debug logs,
 # black-frame reports, frame capture and the other debugging switches).
 # MIX_METAL_HUD=1 shows Apple's Metal Performance HUD during play.
+# MIX_PREWARM_IN_APP=0 prepares from this launcher before opening Game Mode.
 set -e
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
@@ -84,7 +85,9 @@ if [ "${MIX_PREWARM:-0}" = 1 ] && [ "${1:-}" = run ] && [ "${MIX_GPU:-}" = metal
         echo "MIX_PREWARM=1 expects run --execute <game executable>" >&2
         exit 2
     }
-    if [ "${MIX_GAME_MODE:-1}" = 1 ] && grep -q '^# SUPPORTS_INLINE_PREWARM$' tools/macos/run-game-mode.sh 2>/dev/null; then
+    unset MIXVI_PREWARM_ACTIVE
+    if [ "${MIX_GAME_MODE:-1}" = 1 ] && [ "${MIX_PREWARM_IN_APP:-1}" != 0 ] &&
+        grep -q '^# SUPPORTS_INLINE_PREWARM$' tools/macos/run-game-mode.sh 2>/dev/null; then
         export MIXVI_PREWARM_ACTIVE=1
         export MIXVI_PREWARM_SCRIPT="$ROOT/tools/macos/prewarm-metal.sh"
         export MIXVI_PREWARM_TITLE="$3"

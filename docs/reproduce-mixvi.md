@@ -740,6 +740,8 @@ Use `MIX_DSTORAGE_HANDLE_PER_WORKER=1` to give each DirectStorage worker a priva
 
 Run `sh tools/macos/test-wine.sh --release -p mix_hle --lib modules::dstorage -- --test-threads=1` to check concurrent reads, fallback and handle release while a worker remains alive. For a gameplay comparison, keep `MIX_DSTORAGE_STAGE_STATS=1` and the worker count fixed in both runs. Compare the opening and bank captures, file-read time, present gaps, and memory with the option off and on.
 
+All 35 DirectStorage tests passed under Wine and Rosetta 2 on the base M4. With the option enabled, the normal launcher freshly translated 25,709 shader containers and reported 195 refusals. The strict packed-graphics profile resolved 28,163 of 28,164 pipeline records in 107.1 seconds with zero archive write failures, after the 485.8-second shader pass. It kept the restored opening priority list byte for byte. The second preparation reused the receipt. This run ended before the title opened.
+
 ### larp's code patches and the DirectStorage store
 
 Two pieces of larp (a GPL-3.0 Windows fork of VIctory, GIMZZY build) run on the Mac. The standard launcher turns both on when it can.

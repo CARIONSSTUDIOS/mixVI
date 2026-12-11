@@ -16,6 +16,8 @@ Metal preparation now reports archive write failures separately from resolved pi
 
 On macOS 26, the opt-in `MIX_PREBUILD_PACK_GRAPHICS=1` prepared 28,163 of 28,164 records with zero failed archive writes. The added records reconstruct two single-sample graphics pipelines with packed vertex fetch. The remaining compute program uses a wave halt. [Packed graphics preparation](docs/reproduce-mixvi.md#prepare-packed-vertex-fetch-records)
 
+The opt-in DirectStorage worker handles now close when the title releases their file. All 35 DirectStorage tests passed under Wine and Rosetta 2. A fresh shader pass and strict Metal pipeline validation preserved the opening priorities at 1080p spatial MetalFX. [DirectStorage verification](docs/reproduce-mixvi.md#directstorage-worker-handles)
+
 The latest MetalFX rollback removes the experimental frame-generation path after startup faults and gameplay hangs. The standard profile continues to use spatial MetalFX at 1920×1080. [Change history](WHATS-NEW.md#metalfx-startup-rollback-11-december-2026)
 
 Opening newer archive shards first shortened a mixed-cache prebuild from 148 to 90 seconds on the base M4. The launcher uses that order during preparation. Gameplay keeps number order after the newest-first trial hit a 3.2-second stall. [Archive ordering replay](docs/reproduce-mixvi.md#pipeline-archive-order-after-a-rebuild)

@@ -31,7 +31,7 @@ use crate::translate::lock;
 type Found = (usize, usize, HwStage);
 
 /// One pipeline to make: a graphics or compute record of the pack.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Job {
     Graphics(usize),
     Compute(usize),
@@ -140,14 +140,18 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         };
         let [ps, vs, gs, ..] = g.stages;
         if g.stages[3..].iter().any(Option::is_some) {
-            return Err("stages other than vertex, mesh and pixel".into());
+            let stages = shaderpack::STAGES[3..]
+                .iter()
+                .zip(&g.stages[3..])
+                .filter_map(|(&name, stage)| stage.is_some().then_some(name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!("unsupported packed graphics stages: {stages}"));
         }
-        let (first, stage) = vs
-            .or(gs)
-            .and_then(|s| container(s.program))
-            .ok_or("shader not found")?;
+        let program = vs.or(gs).ok_or("vertex or mesh program is absent")?;
+        let (first, stage) = container(program.program).ok_or("vertex or mesh shader container not found")?;
         let pixel = match ps {
-            Some(ps) => Some(container(ps.program).ok_or("shader not found")?.0),
+            Some(ps) => Some(container(ps.program).ok_or("pixel shader container not found")?.0),
             None => None,
         };
         let mesh = match stage {
@@ -217,6 +221,11 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     }
     let skipped: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
     let skip = |why: String| *lock(&skipped).entry(why).or_default() += 1;
+    // Keep a stable sample in the preparation log. The key listing includes
+    // every rejected record when a pack has more than this.
+    const MAX_REPORTED_SKIPS: usize = 8;
+    let skipped_records = Mutex::new(BTreeMap::new());
+    let skipped_count = AtomicUsize::new(0);
     // First every record's key, which needs no translation: what a
     // pre-build put in the library is skipped, what an earlier run drew
     // with is made first.
@@ -232,6 +241,13 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         Err(why) => {
             if keys_only.is_some() {
                 lock(&lines).push(format!("-\t{job:?}\t{}\t{why}", shaders_of(job)));
+            } else if native_metal {
+                skipped_count.fetch_add(1, Ordering::Relaxed);
+                let mut records = lock(&skipped_records);
+                records.insert(job, why.clone());
+                if records.len() > MAX_REPORTED_SKIPS {
+                    records.pop_last();
+                }
             }
             skip(why);
         }
@@ -329,6 +345,14 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     }
     for (why, n) in lock(&skipped).iter() {
         println!("  {n:>7}  skipped: {why}");
+    }
+    let records = skipped_records.into_inner().unwrap_or_else(|e| e.into_inner());
+    let omitted = skipped_count.into_inner() - records.len();
+    for (job, why) in records {
+        println!("  unresolved shader-pack record {job:?}: {why}");
+    }
+    if omitted > 0 {
+        println!("  {omitted} more skipped records. Set MIX_PREBUILD_KEYS to list every record.");
     }
     Ok(())
 }

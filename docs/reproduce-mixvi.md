@@ -842,6 +842,8 @@ The standard mixVI profile sets `MIX_PREBUILD_PACK_COMPUTE=1` to prepare three m
 
 A follow-up confirmed that the remaining compute program requests an active wave halt. The two graphics records share the same vertex and pixel code and a separate vertex-fetch helper. Their saved input layouts match the helper's position and color formats and offsets. A search of the local shader archive, title executable and bundled runtime libraries found no matching vertex or pixel container. Preparation still reports all three unresolved records.
 
+The preparation log identifies the graphics records as `Graphics(25457)` and `Graphics(25459)` and the halted compute record as `Compute(2646)`. The launcher verified the same 28,161 resolved records and reused the preparation receipt on the next check.
+
 The validated launch rendered the opening arrest scene with faces, hair, clothes, street lighting and subtitles visible in a local capture. Ten five-second windows from +65 to +115 seconds after input initialization ran at 13.5 median FPS (10.3–22.3 FPS), with a median 0.25 ms of pipeline waits per window and 6,786 MiB peak Metal allocation. The logs reported 42 distinct unavailable keys after that sample. The runs reached the opening at different wall times.
 
 The same launch reached the playable prison corridor with character hair, clothing, bars and lighting visible. In the ten five-second windows following that capture, performance ranged from 10.2 to 14.4 FPS with 68.4–75.2 ms of GPU time per frame. Pipeline waits and Metal command errors stayed at zero throughout those windows. Sustained 20–30 FPS and texture consistency along the rest of the route remain to be verified.

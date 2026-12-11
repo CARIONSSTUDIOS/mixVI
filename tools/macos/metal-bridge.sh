@@ -1115,6 +1115,31 @@ static u64 pt_lost = 0;
 // blits, a pass's own clear.
 static u64 pt_unattributed = 0;
 static MTLTimestamp pt_cal_cpu = 0, pt_cal_gpu = 0;
+// Optional half-open range on the same game clock as MIX_SHOT_GAME. Keep the
+// counters off during the rest of a replay, including the route to the scene.
+static pthread_once_t pt_window_once = PTHREAD_ONCE_INIT;
+static double pt_window_start, pt_window_end;
+static int pt_window_set;
+static _Atomic int pt_window_active;
+static void pt_read_window(void)
+{
+    const char *v = getenv("MIX_METAL_PASS_TIMING_GAME_WINDOW");
+    if (!v || !*v) return;
+    pt_window_set = 1;
+    char *split, *end;
+    double start = strtod(v, &split);
+    if (split != v && *split == ':') {
+        double stop = strtod(split + 1, &end);
+        if (end != split + 1 && !*end && isfinite(start) && isfinite(stop) &&
+            start >= 0 && start < stop) {
+            pt_window_start = start;
+            pt_window_end = stop;
+            fprintf(stderr, "mix_metal: pass timing game window %.3f:%.3f s\n", start, stop);
+            return;
+        }
+    }
+    fprintf(stderr, "mix_metal: invalid pass timing game window; encoder sampling disabled\n");
+}
 static int pass_timing_enabled(void)
 {
     if (pass_timing < 0) {
@@ -1136,6 +1161,8 @@ static int pass_timing_enabled(void)
 }
 static id<MTLCounterSampleBuffer> pt_take(void)
 {
+    pthread_once(&pt_window_once, pt_read_window);
+    if (pt_window_set && !atomic_load_explicit(&pt_window_active, memory_order_relaxed)) return nil;
     id<MTLCounterSampleBuffer> b = nil;
     os_unfair_lock_lock(&pt_lock);
     if (pt_pool_n) { b = pt_pool[--pt_pool_n]; pt_pool[pt_pool_n] = nil; }
@@ -2099,18 +2126,28 @@ static void shots_once(void)
 static void game_advance(u64 now)
 {
     shots_once();
-    if (!game_count) return;
+    pthread_once(&pt_window_once, pt_read_window);
+    if (!game_count && pt_window_end <= pt_window_start) return;
     static double clamp = -1.0;
     if (clamp < 0.0) {
         clamp = game_clamp();
-        fprintf(stderr, "mix_metal: %d shots on the game clock, whose step is capped at %.3f s\n",
-                game_count, clamp);
+        if (game_count)
+            fprintf(stderr, "mix_metal: %d shots on the game clock, whose step is capped at %.3f s\n",
+                    game_count, clamp);
     }
     if (game_last_ns) {
         double gap = (double)(now - game_last_ns) * 1e-9;
         game_now += gap < clamp ? gap : clamp;
     }
     game_last_ns = now;
+    if (pt_window_set) {
+        int active = game_now >= pt_window_start && game_now < pt_window_end;
+        if (active != atomic_load_explicit(&pt_window_active, memory_order_relaxed)) {
+            atomic_store_explicit(&pt_window_active, active, memory_order_relaxed);
+            fprintf(stderr, "mix_metal: pass timing %s at game %.3f s\n",
+                    active ? "window opened" : "window closed", game_now);
+        }
+    }
 }
 
 #define SHOT_NONE 0

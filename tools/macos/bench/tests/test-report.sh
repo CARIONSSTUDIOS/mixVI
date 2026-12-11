@@ -117,6 +117,9 @@ cat > "$work/pass-profile.txt" <<'LOG'
 2026-12-05T12:00:15.000100Z INFO mix_gpu::pass_stats: MIX_GPU_PASS_STATS: GPU time per program, per frame, top 15 programs=2 gpu_ms=40.0 top_ms=10.0 lost_samples=0
 2026-12-05T12:00:15.000200Z INFO mix_gpu::pass_stats: MIX_GPU_PASS_STATS: program rank=1 program=CS_Incomplete pipelines=1 gpu_ms=6.0
 2026-12-05T12:00:15.000300Z INFO mix_gpu::metal: metal present intervals frame=210 samples=100 p50_ms=50.0 p95_ms=50.0 max_ms=50.0
+2026-12-05T12:00:20.000000Z INFO mix_gpu::metal: metal frame summary frame=310 fps=20.0
+2026-12-05T12:00:20.000100Z INFO mix_gpu::pass_stats: MIX_GPU_PASS_STATS: GPU time per program, per frame, top 15 programs=0 gpu_ms=0.0 top_ms=0.0 lost_samples=0
+2026-12-05T12:00:20.000200Z INFO mix_gpu::metal: metal present intervals frame=310 samples=100 p50_ms=50.0 p95_ms=50.0 max_ms=50.0
 mix_metal: shot saved /tmp/fake/game-0105-frame-000010.png (1920x1080, 2000 bytes)
 mix_metal: shot saved /tmp/fake/game-0165-frame-000110.png (1920x1080, 2000 bytes)
 LOG

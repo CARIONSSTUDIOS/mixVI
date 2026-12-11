@@ -24,7 +24,8 @@ A game-clock window requires a capture at each endpoint. It uses only reports
 whose present intervals lie wholly between those capture frames.
 
 With `MIX_GPU_PASS_STATS=1`, the selected reports also summarize the GPU time
-attributed to each program while it appeared in a report's top list.
+attributed to each program while it appeared in a report's top list. Empty
+reports outside a sampling window are skipped.
 Texture staging peaks use samples inside the window. Copy and reuse totals only
 include reports whose entire sampling interval belongs to that window.
 """
@@ -112,6 +113,8 @@ def gpu_program_summary(spans, reports):
         report = reports.get(span["frame"])
         count = span["samples"]
         if not report or not count or len(report["programs"]) != report["expected"]:
+            continue
+        if not (report["expected"] or report["gpu_ms"] or report["lost_samples"]):
             continue
         frames += count
         windows += 1

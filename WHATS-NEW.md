@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Streamed mip preservation (12 December 2026)
+
+The opt-in staging fix preserves earlier mip data when a finer read arrives before the previous upload is complete. A native Metal readback verified that both coarse levels retain their pixels after the finer level arrives. [Verification](docs/reproduce-mixvi.md#finer-reads-during-a-pending-upload)
+
 ## Metal buffer residency checks (12 December 2026)
 
 The opt-in residency scan checks descriptor slots for buffers eligible for eviction. In 25 paired sweeps during a visible replay, the scan protected every buffer the full scan protected and cut median scan time from 55.6 to 26.6 ms. Gameplay performance still needs a comparison with one scan per run. [Measurements](docs/reproduce-mixvi.md#candidate-only-buffer-residency-scan)

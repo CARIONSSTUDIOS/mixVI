@@ -121,6 +121,9 @@ struct Handle {
     /// the first read, dropped once its texture is uploaded unless the title
     /// reads the texture on the CPU (`cpu_read`).
     staging: Option<StagingBytes>,
+    /// Snapshot of a pending in-place upload. Later reads can update only
+    /// the new levels while the texture still needs these earlier bytes.
+    pending_source: Option<StagingBytes>,
     /// Bytes of the range as laid out (the staging's size when made).
     size: usize,
     cpu_read: bool,
@@ -186,7 +189,9 @@ pub(crate) fn hand_out(range: Range) -> Option<u64> {
     Some(with(|s| {
         let handle = s.mips.hand_out(range);
         let size = layout.as_ref().map_or(range.size as usize, |l| l.size as usize);
-        s.handles.insert(handle, Handle { desc, layout, slices, staging: None, size, cpu_read: range.cpu_read, shown: None });
+        s.handles.insert(handle, Handle {
+            desc, layout, slices, staging: None, pending_source: None, size, cpu_read: range.cpu_read, shown: None,
+        });
         handle
     }))
 }
@@ -273,16 +278,35 @@ fn apply(s: &mut State, events: Vec<Event>, reuse_whole_read: bool) {
                 }
                 if let Some(h) = s.handles.get_mut(&handle) {
                     let size = h.size;
-                    if reuse_whole_read && !failed && offset == 0 && bytes.len() == size {
+                    if (reuse_whole_read || h.pending_source.is_some()) && !failed && offset == 0 && bytes.len() == size {
                         // A completed read owns the whole range. An in-flight upload
                         // can keep its previous snapshot without cloning it for this write.
                         h.staging = Some(StagingBytes::Owned(bytes));
                         WHOLE_READ_REUSED_BYTES.fetch_add(size as u64, Ordering::Relaxed);
                         continue;
                     }
-                    let staging = h.staging.get_or_insert_with(|| StagingBytes::Owned(vec![0u8; size]));
                     let at = offset as usize;
-                    let end = (at + bytes.len()).min(staging.len());
+                    if at >= size || bytes.is_empty() {
+                        continue;
+                    }
+                    let end = at + bytes.len().min(size - at);
+                    if h.staging.is_none()
+                        && let Some(source) = h.pending_source.as_deref()
+                        && source.len() == size
+                    {
+                        // The active upload has its own snapshot. Build the next
+                        // one in one pass, copying only the portions it still needs.
+                        let mut merged = Vec::with_capacity(size);
+                        merged.extend_from_slice(&source[..at]);
+                        merged.extend_from_slice(&bytes[..end - at]);
+                        merged.extend_from_slice(&source[end..]);
+                        h.staging = Some(StagingBytes::Owned(merged));
+                        PENDING_MIP_READS.fetch_add(1, Ordering::Relaxed);
+                        PENDING_MIP_SEEDED_BYTES.fetch_add((size - (end - at)) as u64, Ordering::Relaxed);
+                        continue;
+                    }
+                    let staging = h.staging.get_or_insert_with(|| StagingBytes::Owned(vec![0u8; size]));
+                    let end = end.min(staging.len());
                     if at < end {
                         staging.make_mut()[at..end].copy_from_slice(&bytes[..end - at]);
                     }
@@ -486,6 +510,8 @@ static SPENT_ROOM_DRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 static SPENT_TIME_DRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MATERIAL_PROMOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WHOLE_READ_REUSED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PENDING_MIP_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PENDING_MIP_SEEDED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RETAINED_STAGING_SNAPSHOT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RETAINED_STAGING_COPY_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Textures made for a handle that already had one: a change grew it because
@@ -700,8 +726,11 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
     }
     static KEEP_COMPLETE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static MATCH_MIP_EXTENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    static SHARE_RETAINED_STAGING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let share_retained_staging = *SHARE_RETAINED_STAGING.get_or_init(|| crate::switch::on("MIX_LARP_SHARE_RETAINED_STAGING"));
+    static STAGING: std::sync::OnceLock<StagingPolicy> = std::sync::OnceLock::new();
+    let staging = *STAGING.get_or_init(|| StagingPolicy {
+        share_retained: crate::switch::on("MIX_LARP_SHARE_RETAINED_STAGING"),
+        preserve_pending_mips: crate::switch::on("MIX_LARP_PRESERVE_PENDING_MIPS"),
+    });
     let options = FillOptions {
         in_place: in_place(),
         keep_complete: *KEEP_COMPLETE.get_or_init(|| crate::switch::on("MIX_LARP_KEEP_COMPLETE_TEXTURES")),
@@ -756,7 +785,7 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
         || crate::stall_watch::hold(crate::stall_watch::Lock::LarpState),
         |s| {
             let at = std::time::Instant::now();
-            let taken = take(s.get_or_insert_with(State::default), most, share_retained_staging);
+            let taken = take(s.get_or_insert_with(State::default), most, staging);
             take_us.set(at.elapsed().as_micros() as u64);
             taken
         },
@@ -862,12 +891,18 @@ struct Made {
     numbers: Option<ReportSnapshot>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct StagingPolicy {
+    share_retained: bool,
+    preserve_pending_mips: bool,
+}
+
 /// Takes this drain's changes under the handle state: the last completed
 /// change of each handle, in completion order, up to the bound, with what the
 /// fill needs to make their textures without the state. The bound's leftovers
 /// stay in `ready`, so `pending` keeps routing each frame to the worker while
 /// the fill runs.
-fn take(s: &mut State, most: usize, share_retained_staging: bool) -> Vec<Change> {
+fn take(s: &mut State, most: usize, policy: StagingPolicy) -> Vec<Change> {
     // The last completed change of each handle, in completion order: the ready
     // list a scene's burst fills (15,641 changes at once in `c5-warm`) is one
     // pass and a bound, both rules of `larp_mips`.
@@ -902,6 +937,13 @@ fn take(s: &mut State, most: usize, share_retained_staging: bool) -> Vec<Change>
     let mut changes = Vec::with_capacity(partial.len() + taken.len());
     for c in partial.drain(..) {
         if taken.iter().any(|(handle, _)| *handle == c.handle) || s.ready.iter().any(|(handle, _)| *handle == c.handle) {
+            if policy.preserve_pending_mips
+                && let Some(h) = s.handles.get_mut(&c.handle)
+                && h.staging.is_some()
+            {
+                // The later staging already carries the earlier bytes.
+                h.pending_source = None;
+            }
             if let Some(Fit::Made(t)) = c.into {
                 s.retired.push(Arc::new(*t));
             }
@@ -920,14 +962,21 @@ fn take(s: &mut State, most: usize, share_retained_staging: bool) -> Vec<Change>
         let tiled = if hold {
             h.staging.as_mut().map(|bytes| {
                 retained_snapshot_bytes += bytes.len() as u64;
-                if share_retained_staging {
+                if policy.share_retained {
                     bytes.share()
                 } else {
                     StagingBytes::Owned(bytes.to_vec())
                 }
             })
         } else {
-            h.staging.take()
+            let mut tiled = h.staging.take();
+            if policy.preserve_pending_mips
+                && s.mips.range(handle).is_some_and(|range| range.kind == crate::larp_mips::Kind::InPlace)
+            {
+                tiled = tiled.or_else(|| h.pending_source.take());
+                h.pending_source = tiled.as_mut().map(StagingBytes::share);
+            }
+            tiled
         };
         changes.push(Change {
             handle,
@@ -949,7 +998,7 @@ fn take(s: &mut State, most: usize, share_retained_staging: bool) -> Vec<Change>
     }
     if retained_snapshot_bytes != 0 {
         RETAINED_STAGING_SNAPSHOT_BYTES.fetch_add(retained_snapshot_bytes, Ordering::Relaxed);
-        if !share_retained_staging {
+        if !policy.share_retained {
             RETAINED_STAGING_COPY_BYTES.fetch_add(retained_snapshot_bytes, Ordering::Relaxed);
         }
     }
@@ -1212,6 +1261,7 @@ fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std
             s.partial.push(c);
             continue;
         }
+        h.pending_source = None;
         // The title reads this handle's bytes on the CPU, or holds them whole in
         // title memory: they are copied, not moved, and stay where the fill found
         // them.
@@ -1280,6 +1330,7 @@ struct ReportSnapshot {
     staging_mib: usize,
     staging_loaded_mib: usize,
     staging_streamed_mib: usize,
+    pending_mip_staging_mib: usize,
     /// Changes a drain stopped at a piece of: their texture is made and the
     /// frames after upload the rest of their levels.
     partial: usize,
@@ -1302,8 +1353,10 @@ fn snapshot_report(s: &State) -> Option<ReportSnapshot> {
     *last = Some(std::time::Instant::now());
     let mut staging_loaded_bytes = 0usize;
     let mut staging_streamed_bytes = 0usize;
+    let mut pending_mip_staging_bytes = 0usize;
     for (handle, h) in &s.handles {
         let len = h.staging.as_deref().map_or(0, <[u8]>::len);
+        pending_mip_staging_bytes += h.pending_source.as_deref().map_or(0, <[u8]>::len);
         if s.loaded.contains(handle) {
             staging_loaded_bytes += len;
         } else {
@@ -1341,6 +1394,7 @@ fn snapshot_report(s: &State) -> Option<ReportSnapshot> {
         staging_mib,
         staging_loaded_mib,
         staging_streamed_mib,
+        pending_mip_staging_mib: pending_mip_staging_bytes >> 20,
         loaded_texture_mib,
         coarse_handles,
         read_buffers: s.mips.open_buffers(),
@@ -1358,6 +1412,7 @@ fn emit_report(n: ReportSnapshot) {
         staging_mib,
         staging_loaded_mib,
         staging_streamed_mib,
+        pending_mip_staging_mib,
         loaded_texture_mib,
         coarse_handles,
         read_buffers,
@@ -1430,9 +1485,12 @@ fn emit_report(n: ReportSnapshot) {
         staging_mib,
         staging_loaded_mib,
         staging_streamed_mib,
+        pending_mip_staging_mib,
         whole_read_reused_mib = WHOLE_READ_REUSED_BYTES.swap(0, Ordering::Relaxed) >> 20,
         retained_staging_snapshot_mib = RETAINED_STAGING_SNAPSHOT_BYTES.swap(0, Ordering::Relaxed) >> 20,
         retained_staging_copy_mib = RETAINED_STAGING_COPY_BYTES.swap(0, Ordering::Relaxed) >> 20,
+        pending_mip_reads_seeded = PENDING_MIP_READS.swap(0, Ordering::Relaxed),
+        pending_mip_seeded_mib = PENDING_MIP_SEEDED_BYTES.swap(0, Ordering::Relaxed) >> 20,
         views_shown = VIEWS_SHOWN.swap(0, Ordering::Relaxed),
         views_coarse = VIEWS_COARSE.swap(0, Ordering::Relaxed),
         views_not_yet = VIEWS_NONE.swap(0, Ordering::Relaxed),
@@ -2163,6 +2221,7 @@ mod staging_tests {
             slices: 1,
             size: staging.len(),
             staging: Some(StagingBytes::Owned(staging)),
+            pending_source: None,
             cpu_read: false,
             shown: None,
         }
@@ -2182,7 +2241,8 @@ mod staging_tests {
                 }
                 state.ready.push((handle, 0));
 
-                let taken = take(&mut state, usize::MAX, share);
+                let policy = StagingPolicy { share_retained: share, ..StagingPolicy::default() };
+                let taken = take(&mut state, usize::MAX, policy);
                 let snapshot = taken[0].tiled.as_deref().expect("the drain keeps its bytes");
                 let retained = state.handles[&handle].staging.as_deref().expect("the handle keeps its bytes");
                 assert_eq!(snapshot.as_ptr() == retained.as_ptr(), share);
@@ -2223,6 +2283,108 @@ mod staging_tests {
     }
 
     #[test]
+    fn a_late_read_keeps_earlier_bytes_when_the_upload_is_deferred() {
+        for preserve_pending_mips in [false, true] {
+            let policy = StagingPolicy { preserve_pending_mips, ..StagingPolicy::default() };
+            let mut state = State::default();
+            let handle = state.mips.hand_out(Range { first: 1, size: 4, ..Range::default() });
+            state.handles.insert(1, test_handle(None, vec![0; 4]));
+            state.handles.insert(handle, test_handle(None, vec![1, 2, 3, 4]));
+            state.ready.extend([(1, 0), (handle, 1)]);
+
+            let mut taken = take(&mut state, usize::MAX, policy);
+            apply(&mut state, vec![
+                Event::Landed { handle, change: 1, offset: 2, bytes: vec![8, 9], failed: false },
+                Event::Complete { handle, change: 1, first: 0 },
+            ], false);
+            let mut stream = super::super::Stream::default();
+            let mut made = fill(&mut taken, FillOptions::default(), &mut stream, None, 0);
+            assert_eq!(made.left, [(handle, 1)]);
+            install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0);
+            assert!(state.handles[&handle].pending_source.is_none());
+
+            let next = take(&mut state, usize::MAX, policy);
+            assert_eq!(next.len(), 1);
+            assert_eq!(next[0].first, 0);
+            let expected: &[u8] = if preserve_pending_mips { &[1, 2, 8, 9] } else { &[0, 0, 8, 9] };
+            assert_eq!(next[0].tiled.as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_finer_read_preserves_coarse_pixels_from_a_superseded_partial_upload() {
+        let Some(metal) = super::super::metal() else {
+            println!("SKIPPED a_finer_read_preserves_coarse_pixels_from_a_superseded_partial_upload: no Metal bridge");
+            return;
+        };
+        let mut words = burst::words();
+        words[7] = 1 | (3 << 16);
+        let desc = desc_of(&words);
+        let layout = Arc::new(crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.clone());
+        let size = layout.size as usize;
+        let coarse_size = layout.bytes_from(1) as usize;
+        assert!((1..size).contains(&coarse_size));
+        let range = Range { desc: words, first: 1, size: layout.size, ..Range::default() };
+        let options = FillOptions { in_place: true, keep_complete: true, ..FillOptions::default() };
+
+        for preserve_pending_mips in [false, true] {
+            let policy = StagingPolicy { preserve_pending_mips, ..StagingPolicy::default() };
+            let mut state = State::default();
+            let handle = state.mips.hand_out(range);
+            let mut texture = test_handle(Some(layout.clone()), vec![0; size]);
+            texture.desc = desc;
+            state.handles.insert(handle, texture);
+            apply(&mut state, vec![
+                Event::Landed { handle, change: 0, offset: 0, bytes: vec![0x2e; coarse_size], failed: false },
+                Event::Complete { handle, change: 0, first: 1 },
+            ], false);
+
+            let mut stream = super::super::Stream::default();
+            let mut coarse = take(&mut state, usize::MAX, policy);
+            let mut first = fill(&mut coarse, options, &mut stream, None, 0);
+            install(&mut state, &mut coarse, &mut first, std::time::Instant::now(), 0);
+            assert_eq!(state.partial.len(), 1, "the first upload still has coarse pixels to copy");
+            assert!(state.handles[&handle].shown.is_none());
+
+            apply(&mut state, vec![
+                Event::Landed {
+                    handle, change: 1, offset: coarse_size as u64, bytes: vec![0x6d; size - coarse_size], failed: false,
+                },
+                Event::Complete { handle, change: 1, first: 0 },
+            ], false);
+            let mut fine = take(&mut state, usize::MAX, policy);
+            let mut second = fill(&mut fine, options, &mut stream, None, u64::MAX);
+            install(&mut state, &mut fine, &mut second, std::time::Instant::now(), 0);
+            let handle_state = state.handles.get_mut(&handle).expect("still live");
+            assert!(handle_state.pending_source.is_none(), "completed uploads release their snapshots");
+            let shown = handle_state.shown.take().expect("all three levels were published");
+            let mut readbacks = Vec::new();
+            for (level, mip) in layout.mips.iter().enumerate() {
+                let row = u64::from(mip.width) * 4;
+                let bytes = row * u64::from(mip.height);
+                let buffer = metal.new_buffer(bytes as usize).expect("readback buffer");
+                stream.download(shown.handle, level as u32, 0, [0; 3], [mip.width, mip.height, 1],
+                    buffer.handle, 0, row, bytes);
+                let expected = if level == 0 { 0x6d } else if preserve_pending_mips { 0x2e } else { 0 };
+                readbacks.push((level, buffer, bytes as usize, expected));
+            }
+
+            let serial = metal.submit(&mut stream).expect("submitted");
+            assert!(metal.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            for (level, buffer, bytes, expected) in readbacks {
+                // SAFETY: the GPU finished writing this buffer.
+                let got = unsafe { std::slice::from_raw_parts(buffer.cpu as *const u8, bytes) };
+                assert!(got.iter().all(|&byte| byte == expected), "level {level} with source preservation {preserve_pending_mips}");
+                metal.release(buffer.handle);
+            }
+            for (texture, slots) in second.retired {
+                retire(texture, slots);
+            }
+            retire(shown, Slots::Leave);
+        }
+    }
+
+    #[test]
     fn a_reduced_mip_allocation_keeps_its_texels_when_reused_or_grown() {
         let Some(m) = super::super::metal() else {
             println!("SKIPPED a_reduced_mip_allocation_keeps_its_texels_when_reused_or_grown: no Metal bridge");
@@ -2244,11 +2406,11 @@ mod staging_tests {
             let mut state = State::default();
             state.handles.insert(handle, Handle {
                 desc, layout: Some(layout.clone()), slices: 1, size, staging: Some(StagingBytes::Owned(vec![0x2e; size])),
-                cpu_read: false, shown: None,
+                cpu_read: false, shown: None, pending_source: None,
             });
             state.ready.push((handle, 2));
             let mut stream = super::super::Stream::default();
-            let mut taken = take(&mut state, usize::MAX, false);
+            let mut taken = take(&mut state, usize::MAX, StagingPolicy::default());
             let mut initial = fill(&mut taken, options, &mut stream, None, u64::MAX);
             install(&mut state, &mut taken, &mut initial, std::time::Instant::now(), 0);
             let old = state.handles[&handle].shown.clone().expect("coarse texture");
@@ -2256,7 +2418,7 @@ mod staging_tests {
 
             state.handles.get_mut(&handle).unwrap().staging = Some(StagingBytes::Owned(vec![0x6d; size]));
             state.ready.push((handle, first));
-            let mut taken = take(&mut state, usize::MAX, false);
+            let mut taken = take(&mut state, usize::MAX, StagingPolicy::default());
             let mut update = fill(&mut taken, options, &mut stream, None, u64::MAX);
             install(&mut state, &mut taken, &mut update, std::time::Instant::now(), 0);
             let shown = state.handles[&handle].shown.as_ref().expect("updated texture");
@@ -2310,10 +2472,10 @@ mod staging_tests {
                 let mut state = State::default();
                 state.handles.insert(handle, Handle {
                     desc, layout: Some(layout.clone()), slices: 1, size: layout.size as usize,
-                    staging: None, cpu_read: false, shown: shown.clone(),
+                    staging: None, pending_source: None, cpu_read: false, shown: shown.clone(),
                 });
                 state.ready.push((handle, 0));
-                let mut taken = take(&mut state, usize::MAX, false);
+                let mut taken = take(&mut state, usize::MAX, StagingPolicy::default());
                 let mut stream = super::super::Stream::default();
                 let options = FillOptions { in_place, ..FillOptions::default() };
                 let mut made = fill(&mut taken, options, &mut stream, None, u64::MAX);
@@ -2345,11 +2507,12 @@ mod staging_tests {
             slices: 1,
             size: 1,
             staging: Some(StagingBytes::Owned(vec![0; 1])),
+            pending_source: None,
             cpu_read: false,
             shown: Some(original.clone()),
         });
         state.ready.push((handle, 0));
-        let mut taken = take(&mut state, usize::MAX, false);
+        let mut taken = take(&mut state, usize::MAX, StagingPolicy::default());
         let mut stream = super::super::Stream::default();
         let options = FillOptions { keep_complete: true, ..FillOptions::default() };
         let mut made = fill(&mut taken, options, &mut stream, None, u64::MAX);
@@ -2371,7 +2534,7 @@ mod staging_tests {
             state.handles.insert(handle, test_handle(None, vec![handle as u8; 16]));
         }
         state.ready.extend([(4, 0), (1, 0), (2, 1), (3, 2)]);
-        let mut taken = take(&mut state, 1, false);
+        let mut taken = take(&mut state, 1, StagingPolicy::default());
         let mut stream = super::super::Stream::default();
         let mut made = fill(&mut taken, FillOptions::default(), &mut stream, None, 0);
         assert_eq!(made.handled, 1);
@@ -2382,7 +2545,7 @@ mod staging_tests {
         // A completion can arrive while the drain works outside the lock.
         apply(&mut state, vec![Event::Complete { handle: 2, change: 1, first: 0 }], false);
         install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0);
-        let next = take(&mut state, usize::MAX, false);
+        let next = take(&mut state, usize::MAX, StagingPolicy::default());
         assert_eq!(
             next.iter().map(|change| (change.handle, change.first)).collect::<Vec<_>>(),
             [(3, 2), (2, 0)]
@@ -2416,7 +2579,7 @@ mod staging_tests {
         s_single.handles.insert(h_perm, test_handle(None, vec![0xAA; 4096]));
         s_single.ready.push((h_perm, 0));
         let mut stream = super::super::Stream::default();
-        let mut taken = take(&mut s_single, usize::MAX, false);
+        let mut taken = take(&mut s_single, usize::MAX, StagingPolicy::default());
         let mut made = fill(&mut taken, FillOptions::default(), &mut stream, None, 1);
         assert!(made.left.is_empty());
         assert!(!taken[0].deferred);
@@ -2428,7 +2591,7 @@ mod staging_tests {
 
         // Now verify that when `handled > 0` and room == 0, `c` is marked `deferred = true`
         // and its staging bytes are preserved for the next drain.
-        let mut taken2 = take(&mut s, usize::MAX, false);
+        let mut taken2 = take(&mut s, usize::MAX, StagingPolicy::default());
         let mut made2 = fill(&mut taken2, FillOptions::default(), &mut stream, None, 0);
         assert_eq!(made2.left, vec![(h_first, 0), (h_deferred, 0)]);
         assert!(!taken2[0].deferred);

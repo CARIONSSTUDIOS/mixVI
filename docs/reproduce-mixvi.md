@@ -249,6 +249,29 @@ On the base M4 under Wine and Rosetta 2, the native fixture reproduced the coold
 
 To check descriptor rebinding after a late Metal release, run `tools/macos/test-wine.sh --release -p mix_gpu --lib late_wrap_cleanup_rebinds_without_another_wrap_arrival -- --nocapture --test-threads=1` with `MIX_GPU=metal` and the bridge configured. The fixture queues a slot after the replacement backing is already live and checks that the next heap sync binds it. Before the fix, the slot stayed on the placeholder until another wrap arrived. Use a visible replay of the same opening close-ups to check whether this also resolves the missing faces in gameplay.
 
+#### Finer reads during a pending upload
+
+An in-place streamed texture can receive a finer mip read while its earlier upload is still waiting on the frame budget. The finer read can cover only the new mip data. Set `MIX_LARP_PRESERVE_PENDING_MIPS=1` to carry the earlier bytes into that read until the upload completes or is deferred. This uses the same shader and pipeline preparation and the same frame upload budget. A full new read can supply its own staging directly.
+
+With the native Metal bridge configured, run `tools/macos/test-wine.sh -p mix_gpu --lib metal::larp_textures::staging_tests -- --nocapture --test-threads=1`. On Wine 11 under Rosetta 2, all nine staging tests passed. The Metal readback returned zeros for both coarse levels when the finer read superseded a partial upload with the switch off. With it on, all three levels matched the bytes supplied by the two reads. A separate fixture verified that a read arriving while the drain is outside the state lock preserves the earlier bytes even when the frame budget defers the upload.
+
+For visible comparisons, keep frame generation enabled, use the same prepared profile, and compare arrest close-ups by dialogue and camera angle. Track `pending_mip_reads_seeded`, `pending_mip_seeded_mib`, and `pending_mip_staging_mib` alongside present intervals, process memory, and swap.
+
+Two 210-second visible opening replays used the same Wine 11 runtime, prepared cache and recorded inputs, with 1080p spatial MetalFX and frame generation enabled. Both validated 28,163 of 28,164 records and ended at their time bounds with zero logged Metal command errors. The opt-in replay seeded 13 reads with earlier mip data.
+
+| Arrest, +105 to +165 game seconds | Switch off | Switch on |
+| --- | ---: | ---: |
+| Median rendered FPS | 11.12 | 11.21 |
+| P95 present interval | 178.5 ms | 173.0 ms |
+| P99 present interval | 260.5 ms | 276.4 ms |
+| Longest present gap | 434.3 ms | 448.1 ms |
+| Median GPU busy | 95.2 ms | 90.7 ms |
+| Whole-run peak title Metal allocation | 7,201 MiB | 7,367 MiB |
+| Whole-run peak process RSS | 4,318 MiB | 4,080 MiB |
+| Whole-run system swap, start to peak | 3,746 to 7,606 MiB | 4,199 to 7,736 MiB |
+
+The control showed the woman's face and the officer's face in the same line of dialogue where the trial showed both faces black. The camera poses differed slightly, and earlier controls reproduced black skin. The trial confirms that gameplay exercises the fixed upload path. Stable character materials and a repeatable pacing improvement remain unverified.
+
 ### Match prepared pipelines to title shader hashes
 
 Set `MIX_PREBUILD_PREFER_ENGINE_SHADER=1` during preparation and launch to prefer the shader database record that matches both the native program and the title's shader hash. The option uses the title hash on the first graphics stage and on compute records. For pixel stages and records without an exact hash match, it takes the first stage-compatible container in source order.

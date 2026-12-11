@@ -99,6 +99,8 @@ The two title preparations used separate copies of the same 12,708 Metal IR entr
 
 The mesh pass stopped at its deadline and produced no preparation receipt. Its zero failed writes cover only the states it reached. Continuing on that cache with both Metal 4 options and `MIX_METAL_STRICT_ARCHIVE_WRITES=1` then resolved all 28,161 queued states in 64.1 seconds. It recorded 26,810 archive hits, compiled 1,040 additional mesh pipelines, and reported zero failed writes, queue skips and rescue drops. The next launcher check reused the strict receipt. The mesh option remains off by default because of the longer initial build.
 
+The installed bridge also passed strict preparation with only vertex preparation enabled. It resolved 28,161 states in 43.6 seconds, reported zero failed writes and zero Metal 4 mesh compiles, and reused the receipt on the next launcher check.
+
 ## Run the standard profile
 
 The MetalFX frame-generation rollback (`dd7dd8b0`) leaves the standard spatial MetalFX settings in place. On the base M4, the rebuilt launcher and game host passed signature verification. A normal `--prepare` check with the existing opt-in NaN shader cache resolved 28,161 of 28,164 pipeline states in 140.7 seconds. It reported 25,709 available shader containers and 195 refusals, with 2,439 archive writes failing. A second `--prepare` reused the receipt and returned the same coverage and write count. The rollback still needs a visible gameplay replay.

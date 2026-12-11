@@ -2366,13 +2366,34 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     }
     let due = sweep_due(frame);
     let Some(finished) = finished else { return };
-    if due && finished > 0 {
-        trace_reap(frame, "unused textures", || super::texture::evict_unused(finished));
-        trace_reap(frame, "texture residency", || super::texture::evict_copies(finished, m));
-        trace_reap(frame, "texture cull", || super::texture::cull(finished));
-        trace_reap(frame, "wrap residency", || sweep(finished, m));
-    } else if finished > 0 {
-        super::texture::cull_after_refusal(finished);
+    if finished > 0 {
+        static STAGGER: OnceLock<bool> = OnceLock::new();
+        static NEXT: Mutex<Option<SweepPhase>> = Mutex::new(None);
+        let stagger = *STAGGER.get_or_init(|| {
+            let on = crate::switch::on("MIX_METAL_STAGGER_SWEEP");
+            if on {
+                tracing::info!("metal: periodic textures, copies and wrap sweeps use separate completed presents");
+            }
+            on
+        });
+        let phase = if stagger {
+            next_sweep_phase(&mut NEXT.lock().unwrap_or_else(|e| e.into_inner()), due)
+        } else {
+            due.then_some(SweepPhase::Textures)
+        };
+        if phase == Some(SweepPhase::Textures) {
+            trace_reap(frame, "unused textures", || super::texture::evict_unused(finished));
+        }
+        if phase == Some(SweepPhase::Copies) || (!stagger && due) {
+            trace_reap(frame, "texture residency", || super::texture::evict_copies(finished, m));
+            trace_reap(frame, "texture cull", || super::texture::cull(finished));
+        }
+        if phase == Some(SweepPhase::Wraps) || (!stagger && due) {
+            trace_reap(frame, "wrap residency", || sweep(finished, m));
+        }
+        if phase.is_none() {
+            super::texture::cull_after_refusal(finished);
+        }
     }
     let mut popped = Vec::new();
     {
@@ -2448,6 +2469,24 @@ const RELEASE_AGE: u64 = 30;
 fn now_ms() -> u64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SweepPhase {
+    Textures,
+    Copies,
+    Wraps,
+}
+
+/// Keep sweep order while distributing the work across completed presents.
+fn next_sweep_phase(next: &mut Option<SweepPhase>, due: bool) -> Option<SweepPhase> {
+    let active = next.take().or_else(|| due.then_some(SweepPhase::Textures));
+    *next = match active {
+        Some(SweepPhase::Textures) => Some(SweepPhase::Copies),
+        Some(SweepPhase::Copies) => Some(SweepPhase::Wraps),
+        Some(SweepPhase::Wraps) | None => None,
+    };
+    active
 }
 
 /// Whether a sweep is due at `frame`: every [`SWEEP_FRAMES`] frames, and in
@@ -3761,6 +3800,17 @@ pub(crate) fn counting_tests() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn staggered_sweep_finishes_all_phases_before_starting_another() {
+        let mut next = None;
+        assert_eq!(next_sweep_phase(&mut next, false), None);
+        assert_eq!(next_sweep_phase(&mut next, true), Some(SweepPhase::Textures));
+        assert_eq!(next_sweep_phase(&mut next, true), Some(SweepPhase::Copies));
+        assert_eq!(next_sweep_phase(&mut next, false), Some(SweepPhase::Wraps));
+        assert_eq!(next_sweep_phase(&mut next, false), None);
+        assert_eq!(next_sweep_phase(&mut next, true), Some(SweepPhase::Textures));
+    }
+
     #[test]
     fn span_bytes_under_named_wraps_count_each_span() {
         let covered: super::BTreeMap<usize, usize> = [(0, 100), (100, 150), (300, 400)].into_iter().collect();

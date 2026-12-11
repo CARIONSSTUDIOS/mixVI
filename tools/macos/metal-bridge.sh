@@ -905,6 +905,19 @@ static u64 last_serial;
 // ended in an error.
 static _Atomic u64 *completion_word;
 static _Atomic u64 *error_word;
+static _Atomic u64 presentation_errors;
+// A burst of rejected submissions can finish before the fault that caused it.
+// Keep separate log limits for those rejections, internal errors and faults.
+static int should_log_gpu_error(_Atomic u64 reports[3], NSError *error, u64 fault_limit)
+{
+    unsigned bucket = 0;
+    if ([error.domain isEqualToString:MTLCommandBufferErrorDomain]) {
+        if (error.code == MTLCommandBufferErrorAccessRevoked) bucket = 1;
+        else if (error.code == MTLCommandBufferErrorInternal) bucket = 2;
+    }
+    return atomic_fetch_add_explicit(&reports[bucket], 1, memory_order_relaxed)
+        < (bucket == 0 ? fault_limit : 4);
+}
 // Nanoseconds the GPU spent running command buffers, summed.
 static _Atomic u64 *gpu_word;
 // Nanoseconds the GPU sat idle between one command buffer's end and the next
@@ -1325,7 +1338,7 @@ static void stats_maybe_report_locked(void)
             "fen(k=%.1f s=%.1f f=%.1f) "
             "t_ms(lock=%.1f scr=%.1f enc=%.1f res=%.1f com=%.1f) "
             "tlab=%.0fKiB res=%llu(%.2fGiB) dev=%.2fGiB arch=%llu/%llu+%llu fg2=%llu "
-            "fglate=%.2f/%.2fms fgrep=%llu fgbad=%.0f%% fgskip=0\n",
+            "fglate=%.2f/%.2fms fgrep=%llu fgbad=%.0f%% fgskip=0 perr=%llu\n",
             gstats.frames, dt_ns * 1e-9,
             gstats.cbs / f, gstats.compute_enc / f, gstats.render_enc / f, gstats.blit_enc / f,
             gstats.dispatches / f, gstats.draws / f, gstats.mesh_draws / f,
@@ -1345,7 +1358,8 @@ static void stats_maybe_report_locked(void)
             atomic_load(&archive_hits), atomic_load(&archive_misses), atomic_load(&archive_grown),
             atomic_exchange(&fg_2nd_shown, 0),
             late_mean, late_worst,
-            atomic_exchange(&fg_repeat_shown, 0), conf_mean_pct);
+            atomic_exchange(&fg_repeat_shown, 0), conf_mean_pct,
+            atomic_load_explicit(&presentation_errors, memory_order_relaxed));
     pt_report(f);
     memset(&gstats, 0, sizeof(gstats));
     gstats.last_report_ns = now;
@@ -3831,6 +3845,27 @@ struct present_args {
     u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns;
     u64 hud_gpu_us, hud_enc_us, hud_sync_us, hud_up_us, hud_pump_us, hud_reap_us, hud_pres_us, hud_budget_mb;
 };
+
+enum presentation_stage { PRESENT_SCALE_INPUT, PRESENT_SCALE, PRESENT_PRIMARY, PRESENT_FOLLOWUP, PRESENT_STAGE_COUNT };
+
+static void report_presentation_error(id<MTLCommandBuffer> done, enum presentation_stage stage, u64 frame)
+{
+    static _Atomic u64 reports[PRESENT_STAGE_COUNT][3];
+    static const char *const labels[PRESENT_STAGE_COUNT] = {
+        [PRESENT_SCALE_INPUT] = "MetalFX input",
+        [PRESENT_SCALE] = "MetalFX spatial",
+        [PRESENT_PRIMARY] = "present",
+        [PRESENT_FOLLOWUP] = "framegen follow-up",
+    };
+    // The PE error word also drives title-stream recovery. Errors in one of
+    // these command buffers have no title submission serial to recover.
+    atomic_fetch_add_explicit(&presentation_errors, 1, memory_order_relaxed);
+    NSError *error = done.error;
+    if (should_log_gpu_error(reports[stage], error, 4))
+        fprintf(stderr, "mix_metal: %s command buffer failed: code %ld, frame %llu, %s\n",
+                labels[stage], (long)error.code, frame, error.localizedDescription.UTF8String ?: "?");
+}
+
 static NTSTATUS present(void *p)
 {
     static _Thread_local int present_qos_set = 0;
@@ -3929,6 +3964,7 @@ static NTSTATUS present(void *p)
                     }
                 }
                 if (out && input) {
+                    u64 mfx_frame = a->frame;
                     os_unfair_lock_lock(&residency_lock);
                     if (residency_added) residency_commit_locked();
                     os_unfair_lock_unlock(&residency_lock);
@@ -3942,6 +3978,10 @@ static NTSTATUS present(void *p)
                     // scaler from our multi-pass present buffer avoids mixing
                     // MetalFX's internal work with unretained title resources.
                     if (commands) {
+                        [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                            if (done.status == MTLCommandBufferStatusError)
+                                report_presentation_error(done, PRESENT_SCALE_INPUT, mfx_frame);
+                        }];
                         [commands commit];
                     }
                     id<MTLCommandBuffer> mfx_commands = [queue commandBuffer];
@@ -3949,7 +3989,6 @@ static NTSTATUS present(void *p)
                     [scaler encodeToCommandBuffer:mfx_commands];
                     scaler.colorTexture = nil;
                     scaler.outputTexture = nil;
-                    NSUInteger mfx_frame = a->frame;
                     NSUInteger mfx_out_w = target.width, mfx_out_h = target.height;
                     [mfx_commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
                         if (done.status == MTLCommandBufferStatusCompleted && mfx_trace &&
@@ -3959,10 +3998,7 @@ static NTSTATUS present(void *p)
                                     (unsigned long)ih, (unsigned long)mfx_out_w,
                                     (unsigned long)mfx_out_h);
                         } else if (done.status == MTLCommandBufferStatusError) {
-                            static _Atomic u64 mfx_errors_said;
-                            if (atomic_fetch_add(&mfx_errors_said, 1) < 4)
-                                fprintf(stderr, "mix_metal: MetalFX spatial command buffer failed: code %ld, %s\n",
-                                        (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+                            report_presentation_error(done, PRESENT_SCALE, mfx_frame);
                         }
                     }];
                     [mfx_commands commit];
@@ -4216,10 +4252,7 @@ static NTSTATUS present(void *p)
         float fg_cover0 = cover[0], fg_cover1 = cover[1];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             if (done.status == MTLCommandBufferStatusError) {
-                static _Atomic u64 psaid;
-                if (atomic_fetch_add(&psaid, 1) < 4)
-                    fprintf(stderr, "mix_metal: present command buffer failed: code %ld, %s\n",
-                            (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
+                report_presentation_error(done, PRESENT_PRIMARY, shot_frame);
             } else if (shot_buffer && done.status == MTLCommandBufferStatusCompleted) {
                 save_shot(shot_kind, shot_at, shot_frame, target.width, target.height,
                           shot_buffer.contents, shot_pitch);
@@ -4276,7 +4309,12 @@ static NTSTATUS present(void *p)
                             [enc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
                         }
                         [enc2 endEncoding];
-                        atomic_fetch_add(&fg_2nd_shown, 1);
+                        [cb2 addCompletedHandler:^(id<MTLCommandBuffer> followup) {
+                            if (followup.status == MTLCommandBufferStatusCompleted)
+                                atomic_fetch_add_explicit(&fg_2nd_shown, 1, memory_order_relaxed);
+                            else if (followup.status == MTLCommandBufferStatusError)
+                                report_presentation_error(followup, PRESENT_FOLLOWUP, shot_frame);
+                        }];
                         [cb2 presentDrawable:d2];
                         [cb2 commit];
                     }
@@ -6302,17 +6340,12 @@ static id<MTLCommandBuffer> new_submit_buffer(void)
     return [queue commandBufferWithDescriptor:descriptor];
 }
 
-// Report the first few command buffers that caused GPU errors (not the victims
-// of an earlier fault, code 1).
+// Report faults even if earlier completion callbacks had their access revoked.
 static void report_error(id<MTLCommandBuffer> done, u64 serial)
 {
-    static _Atomic u64 said, said_code1;
+    static _Atomic u64 reports[3];
     NSError *e = done.error;
-    if (e.code == 1) {
-        if (atomic_fetch_add(&said_code1, 1) >= 4) return;
-    } else if (atomic_fetch_add(&said, 1) >= 10) {
-        return;
-    }
+    if (!should_log_gpu_error(reports, e, 10)) return;
     say_memory("a GPU error");
     fprintf(stderr, "mix_metal: command buffer %llu failed: code %ld, %s\n", serial, (long)e.code,
             e.localizedDescription.UTF8String ?: "?");

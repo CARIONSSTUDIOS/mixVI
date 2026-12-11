@@ -181,10 +181,19 @@ expect stalled_drawable 1920x1080 "$(field drawable)"
     printf '%s\n' \
         'mix_metal: command buffer 123 failed: code 3, GPU address fault' \
         'mix_metal: command buffer 123 failed: code 3, GPU address fault' \
-        'mix_metal: command buffer 124 failed: code 1, Discarded'
+        'mix_metal: command buffer 124 failed: code 1, Discarded' \
+        'mix_metal: MetalFX input command buffer failed: code 2, frame 124, Hung' \
+        'mix_metal: MetalFX spatial command buffer failed: code 4, frame 124, Ignored' \
+        'mix_metal: present command buffer failed: code 4, frame 124, Ignored' \
+        'mix_metal: framegen follow-up command buffer failed: code 4, frame 123, Ignored' \
+        'mix_metal: framegen follow-up command buffer failed: code 4, frame 123, Ignored'
 } > "$work/late-fault.txt"
 parsed="$(python3 "$bench/logparse.py" "$work/late-fault.txt" --window 10:25)"
-expect terminal_gpu_faults 2 "$(field gpu_errors)"
+expect terminal_gpu_faults 6 "$(field gpu_errors)"
+cp "$work/late-fault.txt" "$work/present-error-counter.txt"
+printf '%s\n' 'mix_metal: stats/frame (n=2 5.0s): fg2=2 perr=9' >> "$work/present-error-counter.txt"
+parsed="$(python3 "$bench/logparse.py" "$work/present-error-counter.txt" --window 10:25)"
+expect presentation_error_counter 11 "$(field gpu_errors)"
 
 # A Wine-visible route path still gets the content hash in the Mac-side header.
 route="$work/route with spaces.txt"

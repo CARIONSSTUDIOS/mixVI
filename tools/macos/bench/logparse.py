@@ -44,6 +44,9 @@ GAME_SHOT = re.compile(r"\bgame-(\d+)-frame-(\d+)\.png(?=\s|$)")
 PASS_HEADER = re.compile(r"MIX_GPU_PASS_STATS: GPU time per program, per frame, top (\d+)")
 PASS_PROGRAM = re.compile(r"MIX_GPU_PASS_STATS: program\s+.*?\bprogram=(.+?)\s+pipelines=")
 NATIVE_GPU_FAULT = re.compile(r"^mix_metal: command buffer (\d+) failed:")
+NATIVE_PRESENT_FAULT = re.compile(
+    r"^mix_metal: (MetalFX input|MetalFX spatial|present|framegen follow-up) command buffer failed: code \d+, frame (\d+),"
+)
 
 
 def stamp(line):
@@ -183,6 +186,8 @@ def parse(path, window=None, *, game_window=None):
     shots = []
     game_frames = {}
     native_faults = set()
+    present_faults = set()
+    present_error_counts = []
     errors = 0
     cached = 0
     translated = 0
@@ -194,6 +199,10 @@ def parse(path, window=None, *, game_window=None):
                 errors += 1
             if (fault := NATIVE_GPU_FAULT.match(line)):
                 native_faults.add(fault[1])
+            elif (fault := NATIVE_PRESENT_FAULT.match(line)):
+                present_faults.add(fault.groups())
+            elif line.startswith("mix_metal: stats/frame") and (count := number(pairs(line).get("perr"))) is not None:
+                present_error_counts.append(count)
             at = stamp(line)
             if at is not None:
                 if first is None:
@@ -272,6 +281,9 @@ def parse(path, window=None, *, game_window=None):
     gpu_error_counts = [s["gpu_errors"] for s in summaries if s["gpu_errors"] is not None]
     if native_faults:
         gpu_error_counts.append(len(native_faults))
+    if present_faults:
+        present_error_counts.append(len(present_faults))
+    gpu_error_total = max(gpu_error_counts, default=0) + max(present_error_counts, default=0)
     result = {
         "log": path,
         "anchor": "gameinput" if anchor is not None else ("first line" if first else None),
@@ -293,7 +305,7 @@ def parse(path, window=None, *, game_window=None):
         "encode_median_ms": None,
         "longest_gap_ms": None,
         "peak_device_mib": None,
-        "gpu_errors": int(max(gpu_error_counts)) if gpu_error_counts else None,
+        "gpu_errors": int(gpu_error_total) if gpu_error_counts or present_error_counts else None,
         "reached_s": None,
         "windows": 0,
         "drawable": None,

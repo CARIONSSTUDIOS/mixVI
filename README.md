@@ -12,6 +12,8 @@ The first target is a stable 15 rendered FPS with timely texture loading and no 
 
 When the bank replay came under memory pressure, checking descriptor slots only for buffers eligible for eviction cut the median scan from 55.6 to 26.6 ms across 25 paired sweeps. The candidate-only replay reached 11.33 median rendered FPS at the teller with a 122.0 ms p95 present interval. The switch remains opt-in pending a full-scan control. [Residency scan comparison](docs/reproduce-mixvi.md#candidate-only-buffer-residency-scan)
 
+In two visible prison replays, batching deferred descriptor cleanup reduced the longest cleanup from 61.44 to 22.73 ms. The trial recorded a 670 ms transition gap and four discarded Metal command buffers. Batching remains opt-in. [Descriptor cleanup comparison](docs/reproduce-mixvi.md#deferred-descriptor-cleanup)
+
 The local NeonFrames page-table trial reached 13.33 median rendered FPS during one prison camera pan. It crashed in the opening during the repeat with the same read-only disk cache in both arms. The trial was removed from the active build. [NeonFrames comparison](docs/reproduce-mixvi.md#neonframes-comparison)
 
 The Metal command-stream cleanup raised the prison cell replay from 12.12 to 13.00 median rendered FPS with the same executable. The p95 frame interval rose from 104.2 to 140.7 ms. The opening arrest scene remained near 11 FPS and still showed a dark face. The switch stays off by default. [Command-stream comparison](docs/reproduce-mixvi.md#state-only-barrier-trial)

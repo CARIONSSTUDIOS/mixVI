@@ -739,7 +739,20 @@ The teller's native capture still showed clipped highlights. Among phases logged
 
 In the visible idle-wrap comparison above, the deferred ID phase reached 83.8 ms in the control and 86.4 ms in the trial. That phase also handles completed GPU tokens and page-table IDs. The `deferred descriptor cleanup` timing measures the heap work separately. Set `MIX_METAL_BATCH_FORGET_WRAPS=1` to trial clearing completed wraps together.
 
-A native Metal fixture under Wine and Rosetta 2 cleared 256 retired wrap IDs across eight shared descriptor chunks and a partial chunk. Both paths cleared and requeued the same slots and preserved a slot already rebound to a live wrap. Across three fixture processes, the median times were 1.44–1.49 ms per batch with individual wrap scans and 0.081–0.085 ms with grouped scans. Gameplay frame times still need a paired replay.
+A native Metal fixture under Wine and Rosetta 2 cleared 256 retired wrap IDs across eight shared descriptor chunks and a partial chunk. Both paths cleared and requeued the same slots and preserved a slot already rebound to a live wrap. Across three fixture processes, the median times were 1.44–1.49 ms per batch with individual wrap scans and 0.081–0.085 ms with grouped scans.
+
+Two 535-second visible replays used Wine 11 under Rosetta 2, 1080p spatial MetalFX, frame generation, the same recorded inputs and a read-only decoded SSD store. The two checkout revisions differed in documentation and prewarm receipt handling. They used the same shader and renderer source and native Metal bridge. The control used `MIX_METAL_BATCH_FORGET_WRAPS=0`, the trial used `1`, and both kept candidate-only residency and material upload priority off. The trial reused the preparation receipt for 28,163 of 28,164 pipeline records. Both replays reached the prison and ended at their time bounds.
+
+| Game-clock window | Median rendered FPS | P95 present interval | P99 present interval | Longest gap | Median GPU busy | Median CPU encode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Opening, +60–95 s | 13.24 → 13.70 | 135.6 → 120.5 ms | 214.2 → 164.8 ms | 274.0 → 249.9 ms | 63.0 → 64.2 ms | 13.8 → 12.8 ms |
+| Arrest, +105–165 s | 10.09 → 10.87 | 246.2 → 176.2 ms | 394.7 → 294.0 ms | 530.9 → 476.1 ms | 85.3 → 97.2 ms | 22.5 → 15.1 ms |
+| Prison transition, +355–370 s | 7.48 → 9.66 | 287.2 → 216.3 ms | 469.7 → 670.0 ms | 469.7 → 670.0 ms | 115.7 → 91.2 ms | 23.1 → 16.4 ms |
+| Prison cell, +440–475 s | 13.31 → 12.82 | 91.4 → 122.9 ms | 131.9 → 197.6 ms | 167.5 → 228.7 ms | 73.8 → 76.5 ms | 11.6 → 11.9 ms |
+
+The table shows control → trial. Deferred descriptor cleanups above the 10 ms logging threshold fell from 41 to 6, with the longest falling from 61.44 to 22.73 ms. The trial recorded four discarded Metal command buffers. The control recorded two. The longest sampled system GPU allocation gap was 1,328 MiB in the control and 1,330 MiB in the trial. Peak title Metal allocation was 8,275 → 8,315 MiB and peak process RSS was 4,080 → 4,066 MiB. System swap rose from 3,970 to 9,097 MiB in the control and from 3,919 to 8,878 MiB in the trial. Frame generation completed 6,337 and 6,431 follow-up presents, with zero timing skips in either run.
+
+The native arrest captures showed the woman's and the officer's faces during the same dialogue. The window view in the cell showed hair, shoulders and clothing in both runs. Batching reduced the cleanup phase measured here. The trial had a longer transition stall and slower cell pacing. Keep batching opt-in and repeat under matched conditions before attributing a gameplay change or enabling it by default.
 
 The freed-memory sweep now verifies the original wrap instance before releasing it. Run `tools/macos/test-wine.sh --release -p mix_gpu --lib freed_wrap_sweep_preserves_replacement_at_the_same_address` to check that reusing a title address preserves the new Metal backing while an earlier sweep is in progress.
 

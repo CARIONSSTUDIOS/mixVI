@@ -885,6 +885,14 @@ pub(crate) fn translate_buffer_srv(va: u64, len: u64) -> Option<Place> {
     translate_checked_with_padding(va, len, compact).map(|(p, _)| p)
 }
 
+/// Resolves the full row-padded byte range of a sampled linear texture.
+#[track_caller]
+pub(super) fn translate_linear_texture(va: u64, len: u64) -> Option<Place> {
+    static COMPACT: OnceLock<bool> = OnceLock::new();
+    let compact = *COMPACT.get_or_init(|| crate::switch::on("MIX_METAL_COMPACT_LINEAR_TEXTURES"));
+    translate_checked_with_padding(va, len, compact).map(|(p, _)| p)
+}
+
 /// Refresh a page already known to Metal. GPU feedback is speculative and
 /// must leave lazy CPU allocations to the normal resource-binding path.
 pub(crate) fn touch_shader_page(va: u64) -> Option<u32> {

@@ -533,6 +533,14 @@ Replay `vimac-rebuilt-memory-bank-compact-srv-motion-20261205-035635` averaged 1
 
 A follow-up with the same settings and `MIX_METAL_LOW_MIP_POOL=1` finished 800 seconds at prison gate A106 with zero Metal command errors. It peaked at 11,748 MiB and had a 985 ms longest gameplay gap. Diner and prison-cut FPS were 5.11 and 6.90, with missing body parts visible at the prison gate. Keep the separate low-mip heaps disabled for the repeat. This run ended before the flashback, so its peak describes the opening and prison route only.
 
+### Compact linear texture backing
+
+The recorded bank route logged two linear texture creation requests totaling 1.08 MiB. The original path used 64 MiB of Metal buffer spans to wrap their title memory. Set `MIX_METAL_COMPACT_LINEAR_TEXTURES=1` to keep the complete row-padded texture range while rounding newly created large spans to 256 KiB. This affects sampled, single-mip linear textures backed directly by shared title memory.
+
+On the base M4, the native Metal fixture measured 16 MiB of additional device allocation for a synthetic texture spanning two title mappings. With the switch enabled, the same texture added 512 KiB. Both modes returned identical pixels from both halves and read updated pixels after a remap replaced the backing. Run `linear_texture_crossing_wraps_preserves_rows_after_remap` with the native Metal fixtures and `MIX_METAL_KEEP_LINEAR_PARENTS=1` to repeat the check.
+
+For a gameplay comparison, keep the standard MetalFX profile and prepared caches. Enable `MIX_METAL_TRACE_SPAN_CREATIONS=1` in both runs and toggle only the compact linear texture switch. The `metal direct span allocation site` lines report requested and allocated bytes for the texture code. Compare those totals, peak Metal allocation, swap, and matching opening and bank captures. Gameplay memory savings are pending a visible comparison.
+
 ### GPU wired-memory limit and the flashback
 
 Each bank replay with the default macOS GPU limit stopped at its first Metal out-of-memory error as the outdoor flashback loaded. At the failure, the bridge logged `device 12.0 GiB allocated of 11.8 GiB working set`. Under `MIX_METAL_TRACE_SPAN_CREATIONS=1`, 99% or more of owned Metal span bytes lie over pages whose wraps are still named (`owned_span_named_wrap_mib`). Metal counts those pages twice, about 1.1–1.9 GiB on this route. Only about 85 MiB of spans come from runs crossing a 32 MiB physical section (`section_boundary_only_span_mib`), so larger sections do not remove them.

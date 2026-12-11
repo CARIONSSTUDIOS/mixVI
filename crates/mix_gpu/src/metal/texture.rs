@@ -3466,7 +3466,7 @@ fn make_with_mip_policy(
         let byte_len = row_bytes.saturating_mul(u64::from(tex_h));
         let total_need = mip_off.saturating_add(byte_len);
         if byte_len != 0
-            && let Some(place) = super::memory::translate(memory as u64, total_need)
+            && let Some(place) = super::memory::translate_linear_texture(memory as u64, total_need)
             && (place.left as u64) >= total_need
             && let Some(made) = m.linear_texture(
                 place.handle,
@@ -6405,6 +6405,79 @@ mod tests {
         assert!(pixels.iter().all(|&byte| byte == 0x6d));
         m.release(full.handle);
         m.release(buffer.handle);
+    }
+
+    #[test]
+    fn linear_texture_crossing_wraps_preserves_rows_after_remap() {
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED linear_texture_crossing_wraps_preserves_rows_after_remap: no Metal bridge");
+            return;
+        };
+        let _held = super::super::memory::counting_tests();
+        use super::super::{memory, Stream};
+
+        const REGION: usize = 8 << 20;
+        const ALIGNMENT: usize = 256 << 10;
+        const WIDTH: u32 = 64;
+        const HEIGHT: u32 = 256;
+        const ROW: usize = WIDTH as usize * 4;
+        const BYTES: usize = ROW * HEIGHT as usize;
+        let resource = crate::resource::test_texture(u64::from(WIDTH), HEIGHT, 28, 1);
+        let (_, desc) = crate::resource::texture_memory(resource).expect("linear RGBA8 description");
+        // SAFETY: test-owned pages committed for the lifetime of the two wraps.
+        let allocation = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * REGION + ALIGNMENT, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(allocation, 0);
+        let base = allocation.next_multiple_of(ALIGNMENT);
+        let boundary = base + REGION;
+        let address = boundary - BYTES / 2;
+        memory::wrap(base, REGION);
+        memory::wrap(boundary, REGION);
+        let readback = m.new_buffer(BYTES).expect("shared readback");
+        let compact = crate::switch::on("MIX_METAL_COMPACT_LINEAR_TEXTURES");
+        let expected_span = if compact { 2 * ALIGNMENT } else { 2 * REGION };
+        let initial_allocation = m.residency().allocated;
+        let mut previous_wrap = 0;
+
+        for tail in [0x98, 0x37] {
+            // SAFETY: the prior GPU read, if any, completed before the remap.
+            let source = unsafe { std::slice::from_raw_parts_mut(address as *mut u8, BYTES) };
+            source[..BYTES / 2].fill(0x52);
+            source[BYTES / 2..].fill(tail);
+            let texture = texture_of(address, &desc).expect("sampled linear texture");
+            assert_eq!(texture.est_bytes, 0, "the texture aliases the buffer");
+            let place = memory::translate_linear_texture(address as u64, BYTES as u64)
+                .expect("linear texture backing");
+            assert_eq!((place.wrap_offset as usize) + place.left, expected_span);
+            assert_ne!(place.wrap_id, previous_wrap, "remapping replaces the backing span");
+            if previous_wrap == 0 {
+                let additional_allocation = m.residency().allocated.saturating_sub(initial_allocation);
+                println!("linear backing bytes={expected_span}, added Metal allocation bytes={additional_allocation}");
+            }
+            previous_wrap = place.wrap_id;
+            let errors = m.errors();
+            let mut stream = Stream::default();
+            stream.download(
+                texture.handle, 0, 0, [0; 3], [WIDTH, HEIGHT, 1], readback.handle, 0,
+                ROW as u64, BYTES as u64,
+            );
+            let serial = m.submit(&mut stream).expect("download the sampled texture");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            assert_eq!(m.errors(), errors);
+            // SAFETY: the download into this shared memory has finished.
+            let actual = unsafe { std::slice::from_raw_parts(readback.cpu as *const u8, BYTES) };
+            assert_eq!(actual, source);
+            drop(texture);
+            memory::unwrap(boundary, REGION);
+            assert!(cached(address, &desc).is_none(), "unmapping either half forgets the texture");
+            memory::wrap(boundary, REGION);
+        }
+
+        m.release(readback.handle);
+        memory::unwrap(base, 2 * REGION);
+        // SAFETY: the GPU reads are complete and the mappings have been withdrawn.
+        unsafe { VirtualFree(allocation as *mut _, 0, MEM_RELEASE) };
     }
 
     #[test]

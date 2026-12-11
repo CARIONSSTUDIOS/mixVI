@@ -1290,4 +1290,8 @@ The buffer-only trial was slower in the first pair and faster in the second. The
 
 `MIX_METAL_NARROW_DIRECT_BARRIER=1` is a separate opt-in. It scopes the barrier before a single direct indirect compute dispatch to buffers. The dispatch reads its arguments from title memory. Explicit barriers and the counted or multi-record clamp path retain their existing scopes. Keep `MIX_METAL_NARROW_CLAMP_BARRIER=0` when comparing this switch.
 
-The native Metal producer fixture passed with either setting. It writes an argument record on the GPU, then reads it from a direct indirect dispatch in the same encoder. Gameplay performance and scene fidelity still need a paired comparison.
+The native Metal producer fixture passed with either setting. It writes an argument record on the GPU, then reads it from a direct indirect dispatch in the same encoder.
+
+Two 210-second Wine 11 opening replays reused prepared receipts covering 28,163 of 28,164 pipelines. With frame generation off, median rendered FPS at +105–165 game seconds was 10.22 → 10.96 and median GPU busy time was 102.1 → 94.9 ms. P95 frame time fell from 153.5 to 138.9 ms, and the longest gap grew from 252.2 to 511.5 ms. Both runs logged zero Metal command errors. Peak process RSS rose from 4,144 to 4,832 MiB, and whole-run driver allocation peaked at 9,543 and 9,645 MiB.
+
+The cut timing diverged after the arrest. At +108 s, both captures show the same subtitle and the trial shows a darker face, torso and arm. The arm and face are visible in a later trial close-up. Keep the full argument barrier in the standard profile.

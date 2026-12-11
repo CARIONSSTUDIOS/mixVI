@@ -506,6 +506,16 @@ For a captured scene, run `python3 tools/macos/bench/logparse.py <log> --game-wi
 
 Use `ready_wait_med` and `ready_wait_max` to measure the game frames from a texture read's completion to the first drain that handles it. Budget deferrals preserve the original completion frame, and later pieces of one upload do not count again. Earlier logs could report a one-frame maximum even while thousands of changes remained queued.
 
+Two 650-second Wine 11 replays compared the existing queue against a draft that reused the deduplicated queue until a new completion arrived. Both reused prepared receipts covering 28,163 of 28,164 pipelines, played at 1080p spatial MetalFX with generation off, reached the prison corridor and logged zero Metal command errors. The corrected counter reached 47 frames in the control while textures waited for their first upload attempt.
+
+| Game-clock window | Ready entries rescanned, control → draft | Median rendered FPS | P95 frame time | Peak streamed staging |
+| --- | ---: | ---: | ---: | ---: |
+| Opening, +105–165 s | 1,942,437 → 257,912 | 12.35 → 11.14 | 138.2 → 133.1 ms | 86 → 5 MiB |
+| Prison cell window, +400–475 s | 429,835 → 178,984 | 12.80 → 9.67 | 136.5 → 167.6 ms | 125 → 533 MiB |
+| Cell to corridor, +475–605 s | 249,203 → 106,509 | 13.03 → 10.62 | 95.2 → 131.6 ms | 4 → 446 MiB |
+
+The +475 s window shots show the hair, prison clothing and furnishings in both runs. The later corridor shots show a different camera position and guard animation. Both +400 s captures are still in the diner, and the credits and helicopter transition advanced at different rates. Peak process RSS was 3,840 and 4,059 MiB, and system swap peaked at 8,061 and 7,833 MiB. The queue draft stayed outside the published build after these results.
+
 The 16 native-Metal texture fixtures passed under Wine 11 and Rosetta 2. The buffer-ownership fixture checks that the successful whole read becomes the handle's staging, the earlier upload still sees its previous bytes, and the completion still enters the upload queue. The launcher receipt fixture confirms that toggling the staging option reuses validated preparation.
 
 A 240-second visible run with shared staging and whole-read reuse moved 3,290 MiB of completed reads directly into staging. It ended at the time bound with zero logged Metal command errors. The normal launch validated 28,163 of 28,164 pipeline records with zero archive write failures. The arrest capture kept the face and clothes visible. From +105 to +165 game seconds, the shared-only run measured 11.29 median FPS with a 141.0 ms p95. Adding whole-read reuse measured 11.02 FPS with a 140.6 ms p95. Keep the option off by default while checking memory and frame pacing in longer matched runs.

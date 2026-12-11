@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Metal staging delays (11 December 2026)
+
+The streaming report now measures buffer acquisition and texture detiling independently. Seventeen of 19 staging peaks of at least 10 ms used a single fresh Metal buffer during the visible opening-to-prison replay. The longest acquisition took 26.53 ms. [Replay and measurements](docs/reproduce-mixvi.md#metal-staging-acquisitions-in-the-opening-and-prison)
+
 ## macbox-gdk comparison and combined replay (11 December 2026)
 
 The native Metal clock now initializes once, and dirty-row tracking computes the same column range without a per-column scan. Three further changes remain opt-in after a combined opening-to-bank replay showed black faces in one opening capture, long frame gaps and persistent teller overexposure. [Source comparison and verification](docs/reproduce-mixvi.md#srt54558-macbox-gdk-combined-replay)

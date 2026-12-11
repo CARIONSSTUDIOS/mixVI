@@ -804,6 +804,21 @@ impl Layout {
         )
     }
 
+    /// Bounds of a row's columns relative to its start.
+    fn row_column_bounds(&self, m: &Mip) -> Option<(usize, usize)> {
+        let element_bytes = self.desc.element_bytes as usize;
+        if self.desc.swizzle == Swizzle::LINEAR {
+            return Some((0, m.width as usize * element_bytes));
+        }
+        // A configured render XOR layout can be detiled, but does not use
+        // the separable row and column patterns this planner needs.
+        self.pattern[0].first()?;
+        // The remaining patterns deposit X bits in ascending address order.
+        // Each new block starts after all column offsets in the last block.
+        let last = m.width.checked_sub(1)?;
+        Some((self.column(m, 0) as usize, self.column(m, last) as usize + element_bytes))
+    }
+
     /// The rows (in elements, the same for every depth slice) of mip `mip`
     /// of array slice `slice` (3D: 0) whose tiled bytes overlap `ranges`
     /// (byte offsets into the texture's memory, sorted and disjoint), and
@@ -827,20 +842,7 @@ impl Layout {
         let n = self.desc.element_bytes as usize;
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         // A row's bytes lie in [row start + lo, row start + hi).
-        let (lo, hi) = if linear {
-            (0, m.width as usize * n)
-        } else {
-            let (mut lo, mut hi) = (usize::MAX, 0usize);
-            for x in 0..m.width {
-                let c = self.column(m, x) as usize;
-                lo = lo.min(c);
-                hi = hi.max(c + n);
-            }
-            if lo >= hi {
-                return None;
-            }
-            (lo, hi)
-        };
+        let (lo, hi) = self.row_column_bounds(m)?;
         let start = |z: u32, y: u32| {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
@@ -897,20 +899,7 @@ impl Layout {
         }
         let n = self.desc.element_bytes as usize;
         let linear = self.desc.swizzle == Swizzle::LINEAR;
-        let (lo, hi) = if linear {
-            (0, m.width as usize * n)
-        } else {
-            let (mut lo, mut hi) = (usize::MAX, 0usize);
-            for x in 0..m.width {
-                let c = self.column(m, x) as usize;
-                lo = lo.min(c);
-                hi = hi.max(c + n);
-            }
-            if lo >= hi {
-                return None;
-            }
-            (lo, hi)
-        };
+        let (lo, hi) = self.row_column_bounds(m)?;
         let (s, inner) = self.split(slice);
         let base = u64::from(s) * self.slice_size + m.offset;
         let row_start = |y: u32| -> usize {
@@ -1626,6 +1615,9 @@ mod tests {
             assert!(!layout.addressable());
             layout.configure_render_xor(config);
             assert!(layout.addressable());
+            // A configured XOR surface uses full detiling rather than a row plan.
+            assert!(layout.touched_rows(0, 0, &[(0, 65536)]).is_none());
+            assert!(layout.touched_row_bands(0, 0, &[(0, 65536)], 0).is_none());
             let mut tiled = vec![0xbc; layout.size as usize];
             layout.tile(&mut tiled, 0, 0, &linear, pitch, 256 * pitch).unwrap();
             let digest = tiled.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
@@ -2013,6 +2005,44 @@ mod tests {
         let l = Layout::new(&desc(64, 64, 1, 16, Swizzle::SW_64KB_D)).unwrap();
         assert_eq!(l.block, [64, 64, 1]);
         assert_eq!((l.size, l.alignment), (65536, 65536));
+    }
+
+    #[test]
+    fn row_column_bounds_match_the_full_column_scan() {
+        for kind in 0..3 {
+            for block_log2 in [8, 12, 16] {
+                for element_log2 in 0..=4 {
+                    let columns = &pattern(kind, element_log2, block_log2)[0];
+                    assert!(columns.windows(2).all(|pair| pair[0] < pair[1]));
+                }
+            }
+        }
+
+        let widths = [1, 7, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1024, 4096];
+        let swizzles = [Swizzle::LINEAR, Swizzle::SW_256B_S, Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S, Swizzle::SW_4KB_D, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D];
+        for swizzle in swizzles {
+            for element_bytes in [1, 2, 4, 8, 16] {
+                for width in widths {
+                    let flat = desc(width, 31, 8, element_bytes, swizzle);
+                    let volume = matches!(swizzle, Swizzle::LINEAR | Swizzle::SW_4KB_S | Swizzle::SW_64KB_S)
+                        .then_some(Desc { dimension: Dimension::Tex3d, depth: 17, ..flat });
+                    let compressed = (element_bytes >= 8).then_some(Desc { block: 4, ..flat });
+                    for shape in std::iter::once(flat).chain(volume).chain(compressed) {
+                        let layout = Layout::new(&shape).unwrap();
+                        for mip in &layout.mips {
+                            let expected = if swizzle == Swizzle::LINEAR {
+                                (0, mip.width as usize * element_bytes as usize)
+                            } else {
+                                let offsets = (0..mip.width).map(|x| layout.column(mip, x) as usize);
+                                (offsets.clone().min().unwrap(), offsets.max().unwrap() + element_bytes as usize)
+                            };
+                            assert_eq!(layout.row_column_bounds(mip), Some(expected), "{shape:?} {mip:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

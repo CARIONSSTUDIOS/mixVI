@@ -40,6 +40,7 @@ ANCHOR = "gameinput: GameInputCreate"
 GAME_SHOT = re.compile(r"\bgame-(\d+)-frame-(\d+)\.png(?=\s|$)")
 PASS_HEADER = re.compile(r"MIX_GPU_PASS_STATS: GPU time per program, per frame, top (\d+)")
 PASS_PROGRAM = re.compile(r"MIX_GPU_PASS_STATS: program\s+.*?\bprogram=(.+?)\s+pipelines=")
+NATIVE_GPU_FAULT = re.compile(r"^mix_metal: command buffer (\d+) failed:")
 
 
 def stamp(line):
@@ -144,6 +145,7 @@ def parse(path, window=None, *, game_window=None):
     summary_frame = None
     shots = []
     game_frames = {}
+    native_faults = set()
     errors = 0
     cached = 0
     translated = 0
@@ -153,6 +155,8 @@ def parse(path, window=None, *, game_window=None):
             line = ANSI.sub("", raw)
             if " ERROR " in line:
                 errors += 1
+            if (fault := NATIVE_GPU_FAULT.match(line)):
+                native_faults.add(fault[1])
             at = stamp(line)
             if at is not None:
                 if first is None:
@@ -226,6 +230,9 @@ def parse(path, window=None, *, game_window=None):
                 prewarm.append(line.strip())
 
     base = anchor if anchor is not None else first
+    gpu_error_counts = [s["gpu_errors"] for s in summaries if s["gpu_errors"] is not None]
+    if native_faults:
+        gpu_error_counts.append(len(native_faults))
     result = {
         "log": path,
         "anchor": "gameinput" if anchor is not None else ("first line" if first else None),
@@ -247,7 +254,7 @@ def parse(path, window=None, *, game_window=None):
         "encode_median_ms": None,
         "longest_gap_ms": None,
         "peak_device_mib": None,
-        "gpu_errors": None,
+        "gpu_errors": int(max(gpu_error_counts)) if gpu_error_counts else None,
         "reached_s": None,
         "windows": 0,
         "drawable": None,
@@ -308,9 +315,6 @@ def parse(path, window=None, *, game_window=None):
         device = [s["device_mib"] for s in summaries if s["device_mib"] is not None]
         if device:
             result["peak_device_mib"] = int(max(device))
-        guesses = [s["gpu_errors"] for s in summaries if s["gpu_errors"] is not None]
-        if guesses:
-            result["gpu_errors"] = int(max(guesses))
         if intervals:
             exact = exact_present_samples(spans, present_samples)
             if exact:

@@ -166,7 +166,7 @@ A measured run prepares too. `tools/macos/bench/run.sh` runs `--prepare` under t
 
 Preparation waits for archive writes when the queue fills. If the bridge reports any skipped or dropped archive entries, the launcher leaves the title closed and reports the archive counters.
 
-The benchmark stops the timed run on a Metal GPU hang, rejected submissions or out-of-memory error and records `gpu-fault`. It records an unhandled Windows exception as `title-crash`, even when the launcher returns zero, and gives the crash handler time to write its stack. A first-chance exception can still be handled by the title. Compare only valid runs that reach the required checkpoints.
+The benchmark stops the timed run on a Metal GPU hang, address fault, rejected submissions or out-of-memory error and records `gpu-fault`. It records an unhandled Windows exception as `title-crash`, even when the launcher returns zero, and gives the crash handler time to write its stack. The GPU error count includes command-buffer failures that arrive after the final frame summary. A first-chance exception can still be handled by the title. Compare only valid runs that reach the required checkpoints.
 
 In one base M4 run of `e019105d`, the latest residency defaults reached the prison cell and then hit an AGX hang near wall time +495 s, with 7.5 GiB of Metal allocation. The title continued announcing frames after the driver rejected all submissions. The texture queue experiment was off for that run. The incomplete replay gives no usable prison-to-bank performance comparison.
 

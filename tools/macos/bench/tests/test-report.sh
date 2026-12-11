@@ -141,6 +141,17 @@ expect stalled_mean_fps 10.0 "$(field mean_fps)"
 expect stalled_windows 2 "$(field windows)"
 expect stalled_drawable 1920x1080 "$(field drawable)"
 
+# A terminal GPU failure can arrive after the last periodic summary.
+{
+    cat "$log"
+    printf '%s\n' \
+        'mix_metal: command buffer 123 failed: code 3, GPU address fault' \
+        'mix_metal: command buffer 123 failed: code 3, GPU address fault' \
+        'mix_metal: command buffer 124 failed: code 1, Discarded'
+} > "$work/late-fault.txt"
+parsed="$(python3 "$bench/logparse.py" "$work/late-fault.txt" --window 10:25)"
+expect terminal_gpu_faults 2 "$(field gpu_errors)"
+
 # A Wine-visible route path still gets the content hash in the Mac-side header.
 route="$work/route with spaces.txt"
 printf 'clock game\n1 A press\n' > "$route"

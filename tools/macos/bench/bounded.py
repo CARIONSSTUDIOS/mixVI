@@ -32,7 +32,7 @@ import time
 
 RUN_FAULT = re.compile(
     rb"^(?:(?P<gpu>mix_metal:[^\n]*command buffer[^\n]*failed:(?: code 8,|[^\n]*(?:"
-    rb"kIOGPUCommandBufferCallbackError(?:Hang|SubmissionsIgnored|OutOfMemory)"
+    rb"kIOGPUCommandBufferCallbackError(?:Hang|SubmissionsIgnored|OutOfMemory|PageFault)"
     rb"|MTLCommandBufferErrorOutOfMemory)))"
     rb"|(?P<title>Mix: unhandled exception 0x[0-9a-fA-F]{8}\b"
     rb"|wine: Unhandled (?:page fault|exception)\b))",

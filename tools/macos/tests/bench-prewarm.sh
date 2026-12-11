@@ -34,6 +34,10 @@ printf '%s %s\n' "$MIX_PREWARM" "$*" >> "$FIXTURE_CALLS"
         printf 'mix_metal: command buffer 123 failed: code 2, Caused GPU Hang Error (00000003:kIOGPUCommandBufferCallbackErrorHang)\n'
         exec sleep 8
     fi
+    if [ "${FIXTURE_METAL_FAULT:-0}" = address ]; then
+        printf 'mix_metal: command buffer 123 failed: code 3, Caused GPU Address Fault Error (0000000b:kIOGPUCommandBufferCallbackErrorPageFault)\n'
+        exec sleep 8
+    fi
     if [ -n "${FIXTURE_TITLE_EVENT:-}" ]; then
         printf 'Mix: first-chance exception 0xc0000005 at fixture\n'
         if [ "$FIXTURE_TITLE_EVENT" = crash ]; then
@@ -99,6 +103,14 @@ if bench fault > "$fixture/fault.out"; then
 fi
 unset FIXTURE_METAL_FAULT
 grep -q 'status=gpu-fault:-15 bounded=0' "$fixture/fault/status.txt"
+
+export FIXTURE_METAL_FAULT=address
+if bench address-fault > "$fixture/address-fault.out"; then
+    echo 'a Metal address fault unexpectedly passed' >&2
+    exit 1
+fi
+unset FIXTURE_METAL_FAULT
+grep -q 'status=gpu-fault:-15 bounded=0' "$fixture/address-fault/status.txt"
 
 # A recovered exception is allowed. An unhandled exception fails the run
 # even when the launcher exits successfully, as Game Mode can on Wine.

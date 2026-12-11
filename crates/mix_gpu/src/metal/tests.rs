@@ -529,6 +529,106 @@ fn lane_fixture_program(words: &[u32], wave64: bool, threads: [u32; 3]) -> mix_s
     }
 }
 
+#[test]
+fn nan_safe_float_extrema_survive_the_metal_converter() {
+    use mix_shader::Container;
+    use mix_shader::emit::{self, Options, root::{Visibility, with_root_signature}};
+
+    let Some(m) = bridge("nan_safe_float_extrema_survive_the_metal_converter") else { return };
+    let extrema = [
+        0xd50f0004, 0x00020501, // v4 = min(a, b)
+        0xd5100005, 0x00020501, // v5 = max(a, b)
+        0xd5038006, 0x00010101, // v6 = clamp(a + 0)
+        0xd5570007, 0x040e0501, // v7 = med3(a, b, third)
+    ];
+    let words = [
+        0xbe840300, 0xbe850380, 0xf4080202, 0xfa000000, // raw UAV descriptor in s[8:11]
+        0x34200086, // v16 = local_x * 64
+        0xe0381000, 0x80020110, 0xbf8c3f70, // a, b, third, padding -> v1..v4
+    ].into_iter().chain(extrema).chain([
+        0xe0781010, 0x80020410, // store the results at offset 16
+        0x10020701, // a = a * third, producing NaN from zero times infinity
+        0xe0701030, 0x80020110, // store the product's bits at offset 48
+    ]).chain(extrema).chain([
+        0xe0781020, 0x80020410, 0xbf810000, // store the second set of results at offset 32
+    ]).collect::<Vec<_>>();
+    let native = lane_fixture_program(&words, false, [10, 1, 1]);
+    let program = mix_shader::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+    let structured = mix_shader::structure::structure(&program).unwrap();
+    let resources = mix_shader::resource::track(&program, &native.layout, native.stage, Some(&structured)).unwrap();
+    let io = mix_shader::io::raise(&program, &native).unwrap();
+    let heap = Memory::new(1 << 16);
+    let data = Memory::new(1 << 16);
+    let wh = m.wrap(heap.at, heap.len).unwrap();
+    let wd = m.wrap(data.at, data.len).unwrap();
+    // SAFETY: the heap slot points to the live, wrapped input and output buffer.
+    unsafe { heap.at.cast::<Entry>().write(Entry { gpu: wd.gpu, view: 0, metadata: 640 }) };
+    let negative_nan = f32::from_bits(0xffc0_0001);
+    let signaling_nan = f32::from_bits(0x7f80_0001);
+    let cases = [
+        ([f32::NAN, 0.75, 0.25], [0.75, 0.75, 0.0, 0.25]),
+        ([0.75, negative_nan, 0.25], [0.75, 0.75, 0.75, 0.25]),
+        ([0.75, 0.25, signaling_nan], [0.25, 0.75, 0.75, 0.25]),
+        ([signaling_nan, negative_nan, 0.25], [f32::NAN, f32::NAN, 0.0, 0.25]),
+        ([f32::INFINITY, 0.25, 0.75], [0.25, f32::INFINITY, 1.0, 0.75]),
+        ([f32::NEG_INFINITY, 0.25, 0.75], [f32::NEG_INFINITY, 0.25, 0.0, 0.25]),
+        ([-0.0, 0.0, 0.75], [-0.0, 0.0, 0.0, 0.0]),
+        ([1.25, -0.25, 0.75], [-0.25, 1.25, 1.0, 0.75]),
+        ([f32::INFINITY, 0.25, 0.0], [0.25, f32::INFINITY, 1.0, 0.25]),
+        ([0.0, 0.75, f32::NEG_INFINITY], [0.0, 0.75, 0.0, 0.0]),
+    ];
+    let mut baseline = Vec::new();
+    for nan_safe_minmax in [false, true] {
+        let shader = emit::emit_with(
+            &Container { parts: Vec::new() }, &native, &program, &structured, &io, &resources,
+            Options { host_wave32: true, nan_safe_minmax, ..Options::default() },
+        ).expect("translate float extrema");
+        if nan_safe_minmax {
+            assert_ne!(shader.dxil, baseline, "the switch must alter this translation");
+        } else {
+            baseline.clone_from(&shader.dxil);
+        }
+        let layout = crate::pipeline::layout::layout(&[(&shader, Visibility::All)], true, true);
+        let container = with_root_signature(&shader.dxil, &layout.root.serialize()).unwrap();
+        let pipeline = m.compute_pipeline(&container).expect("convert float extrema");
+        assert_eq!(pipeline.threads, [10, 1, 1]);
+        for (lane, (inputs, _)) in cases.iter().enumerate() {
+            let row = &mut data.words()[lane * 16..][..16];
+            row[..3].copy_from_slice(&inputs.map(f32::to_bits));
+            row[3..].fill(0xdead_beef);
+        }
+        let mut stream = Stream::default();
+        stream.dispatch(pipeline.handle, pipeline.threads, (wh.handle, 0), &[0; 16], [1, 1, 1]);
+        let errors = m.errors();
+        let serial = m.submit(&mut stream).expect("submit float extrema");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), errors);
+        m.release(pipeline.handle);
+        let check = |lane: usize, actual: &[u32], expected: [f32; 4], produced: bool| {
+            let matches = actual.iter().zip(expected).all(|(&bits, value)| {
+                if value.is_nan() { f32::from_bits(bits).is_nan() } else { bits == value.to_bits() }
+            });
+            if !matches {
+                println!("nan_safe_minmax={nan_safe_minmax} lane={lane} produced={produced}: actual={actual:08x?}, expected={:08x?}", expected.map(f32::to_bits));
+            }
+            if nan_safe_minmax || (!produced && lane >= 4) {
+                assert!(matches, "unexpected float extrema in lane {lane}");
+            }
+        };
+        for (lane, (_, expected)) in cases.iter().enumerate() {
+            check(lane, &data.words()[lane * 16 + 4..][..4], *expected, false);
+        }
+        for (lane, expected) in [(8, [0.25, 0.25, 0.0, 0.0]), (9, [0.75, 0.75, 0.0, f32::NEG_INFINITY])] {
+            let data = &data.words()[lane * 16..][..16];
+            assert!(f32::from_bits(data[12]).is_nan(), "zero times infinity in lane {lane}");
+            check(lane, &data[8..12], expected, true);
+        }
+    }
+    for handle in [wh.handle, wd.handle] {
+        m.release(handle);
+    }
+}
+
 /// Wave32 byte-addressed neighbor reads and a cross-row read after EXEC
 /// widens, compiled by the recompiler and run by the Metal bridge.
 #[test]

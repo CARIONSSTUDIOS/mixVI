@@ -302,6 +302,8 @@ pub(crate) struct Mac {
     /// `emit::Options::face_barriers`), instead of the program getting no
     /// barrier at all.
     pub face_barriers: bool,
+    /// Emit explicit NaN checks for minimum, maximum and saturation.
+    pub nan_safe_minmax: bool,
 }
 
 thread_local! {

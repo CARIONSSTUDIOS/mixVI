@@ -1094,6 +1094,9 @@ pub struct Options {
     /// `MIX_FACE_BARRIERS`, after vilocity's and El1xr's
     /// `MIX_GROUP_SYNC_FULL`). The shader cache keys on it.
     pub face_barriers: bool,
+    /// Emit explicit NaN handling for Metal minimum, maximum and saturation
+    /// under `MIX_NAN_SAFE_MINMAX`. This option has its own shader-cache key.
+    pub nan_safe_minmax: bool,
     /// Disable resolving scalar copies, trivial phis and restored SGPR spills
     /// when opening EXEC skips in `emit::walk` / `emit::lockstep` (escape hatch;
     /// off by default so scalar origins are always resolved).
@@ -1894,6 +1897,7 @@ fn emit_form_with(
             host_read_marks: options.host_read_marks,
             read_marks_verify: options.host_read_marks && options.read_marks_verify,
             face_barriers: options.face_barriers,
+            nan_safe_minmax: options.nan_safe_minmax,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

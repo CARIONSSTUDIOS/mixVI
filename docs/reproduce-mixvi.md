@@ -34,6 +34,14 @@ tools/macos/test-wine.sh -p mix_gpu --lib metal:: -- --test-threads=1 --nocaptur
 
 Check the output for `SKIPPED` lines. A fixture that reports `no Metal bridge` did not exercise the GPU. The Wine runner locates the converter in the local toolkit installed by setup.
 
+### NaN handling in Metal shaders
+
+MIXVI PR #134 adds the opt-in `MIX_NAN_SAFE_MINMAX=1` for explicit handling of NaN values in shader minimum, maximum and saturation operations. It uses a separate shader-cache key. The Direct3D rules preserve the numeric operand when only one is NaN and clamp a NaN to zero. [Direct3D float rules](https://learn.microsoft.com/en-us/windows/win32/direct3d11/floating-point-rules) · [Saturation](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/saturate)
+
+The `nan_safe_float_extrema_survive_the_metal_converter` fixture compares the normal and opt-in translations. Both produced the expected minimum, maximum, median and clamp results on a base M4 under Wine and Rosetta 2. The cases include NaNs loaded from memory, NaNs produced by multiplication, infinity and signed zero. The standard launcher resolved 28,161 of 28,164 pipeline records after rebuilding. Each mode translated 25,709 containers and refused 195 containers that lack a supported shader stage.
+
+For a gameplay comparison, set `MIX_NAN_SAFE_MINMAX=1` and `MIX_PREWARM_REBUILD=1` during both preparation and the trial launch. Verify the trial reused its preparation receipt. Keep the same save, input and graphics settings as the control and compare matching captures and frame times.
+
 ## Run the standard profile
 
 Run these commands from the repo root in a fresh shell. Older exported `MIX_*` values take precedence over launcher defaults.

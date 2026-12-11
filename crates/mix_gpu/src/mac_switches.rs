@@ -964,6 +964,21 @@ pub(crate) fn host_daz() -> bool {
     })
 }
 
+/// `MIX_NAN_SAFE_MINMAX=1` asks the Metal translator to emit explicit NaN
+/// handling for minimum, maximum and saturation before conversion.
+pub(crate) fn nan_safe_minmax() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("MIX_NAN_SAFE_MINMAX").ok().as_deref(), false);
+        if on {
+            tracing::info!(
+                "MIX_NAN_SAFE_MINMAX=1: a minimum, maximum or clamp answers a NaN in code (the other operand, or 0), as D3D12 does"
+            );
+        }
+        on
+    })
+}
+
 /// `MIX_DISPATCH_CLAMPS`'s rule: on only for `1`.
 fn dispatch_rule(value: Option<&str>) -> bool {
     value.map(str::trim) == Some("1")

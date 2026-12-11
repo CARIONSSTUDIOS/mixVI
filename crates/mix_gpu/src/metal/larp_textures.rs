@@ -44,7 +44,7 @@
 //! on the card and frees its buffers. The memory saving is the title's range
 //! (no longer resident); the staging is ours, on the CPU side.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
@@ -136,6 +136,9 @@ struct State {
     loaded: std::collections::HashSet<u64>,
     /// Changes complete and not yet uploaded: (handle, first level).
     ready: Vec<(u64, u32)>,
+    /// Head and skin draws that asked for a handle with no texture yet.
+    material_missing: HashSet<u64>,
+    material_priority_frame: Option<u64>,
     /// The frame each handle's last change completed in, for the wait it has
     /// for its drain (`crate::larp_drain::Wait`): the number the 5 s line's
     /// `ready_wait_med` and `ready_wait_max` are read from. A handle's entry is
@@ -462,6 +465,7 @@ static WAITS: Mutex<crate::larp_drain::Wait> = Mutex::new(crate::larp_drain::Wai
 static AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static AHEAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SPENT_ROOM_DRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MATERIAL_PROMOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RETAINED_STAGING_SNAPSHOT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RETAINED_STAGING_COPY_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Textures made for a handle that already had one: a change grew it because
@@ -836,8 +840,16 @@ fn take(s: &mut State, most: usize, share_retained_staging: bool) -> Vec<Change>
     // The last completed change of each handle, in completion order: the ready
     // list a scene's burst fills (15,641 changes at once in `c5-warm`) is one
     // pass and a bound, both rules of `larp_mips`.
-    let (latest, superseded) = crate::larp_mips::latest_changes(&std::mem::take(&mut s.ready));
+    let (mut latest, superseded) = crate::larp_mips::latest_changes(&std::mem::take(&mut s.ready));
     SUPERSEDED.fetch_add(superseded, Ordering::Relaxed);
+    let now = crate::frame::current();
+    if !latest.is_empty() && !s.material_missing.is_empty() && s.material_priority_frame != Some(now) {
+        let promoted = promote_material_changes(&mut latest, &mut s.material_missing);
+        if promoted != 0 {
+            s.material_priority_frame = Some(now);
+            MATERIAL_PROMOTED.fetch_add(promoted as u64, Ordering::Relaxed);
+        }
+    }
     let (taken, rest) = crate::larp_mips::take_changes(latest, most);
     s.ready = rest;
     // The changes a drain before this one stopped at a piece are older than any
@@ -858,7 +870,6 @@ fn take(s: &mut State, most: usize, share_retained_staging: bool) -> Vec<Change>
         }
         changes.push(c);
     }
-    let now = crate::frame::current();
     let mut retained_snapshot_bytes = 0u64;
     for (handle, first) in taken {
         let waited = s.landed_at.remove(&handle).map_or(0, |landed| now.saturating_sub(landed) as u32);
@@ -904,6 +915,25 @@ fn take(s: &mut State, most: usize, share_retained_staging: bool) -> Vec<Change>
         }
     }
     changes
+}
+
+/// Advance at most two completed changes per frame. Keep the relative order
+/// of the remaining work and leave any split uploads ahead of fresh work.
+fn promote_material_changes(latest: &mut [crate::larp_mips::Completed], missing: &mut HashSet<u64>) -> usize {
+    let mut selected = 0;
+    let mut promoted = 0;
+    for index in 0..latest.len() {
+        if missing.remove(&latest[index].0) {
+            latest[selected..=index].rotate_right(1);
+            promoted += usize::from(index != selected);
+            selected += 1;
+            if selected == 2 {
+                break;
+            }
+        }
+    }
+    missing.clear();
+    promoted
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1312,6 +1342,7 @@ fn emit_report(n: ReportSnapshot) {
         drain_room_mib = format_args!("{:.2}", crate::larp_drain::room(drain_ms()) as f64 / 1048576.0),
         drain_partial = partial,
         spent_room_fast_drains = SPENT_ROOM_DRAINS.swap(0, Ordering::Relaxed),
+        material_promoted = MATERIAL_PROMOTED.swap(0, Ordering::Relaxed),
         ready_waits = waits.taken,
         ready_wait_med = waits.med(),
         ready_wait_max = waits.max,
@@ -1487,6 +1518,20 @@ pub(crate) fn texture(handle: u64) -> Option<Arc<MetalTexture>> {
     with(|s| s.handles.get(&handle).and_then(|h| h.shown.clone()))
 }
 
+/// Request earlier upload of a material's first texture once its reads finish.
+pub(crate) fn prioritize_missing_material(handle: u64) {
+    if !crate::larp_mips::is_handle(handle) {
+        return;
+    }
+    with(|state| {
+        if state.material_missing.len() < 128
+            && state.handles.get(&handle).is_some_and(|texture| texture.shown.is_none())
+        {
+            state.material_missing.insert(handle);
+        }
+    });
+}
+
 /// This file's tests drive the one handle state the process has --- `pending`
 /// is every handle's backlog, not a test's --- so they run one at a time, and
 /// the burst change bound is on as they take the lock.
@@ -1510,6 +1555,15 @@ fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prioritizes_two_completed_material_changes_without_reordering_other_textures() {
+        let mut ready = [(1, 0), (2, 1), (3, 0), (4, 2), (5, 0), (6, 0)];
+        let mut missing = HashSet::from([2, 4, 6, 7]);
+        assert_eq!(promote_material_changes(&mut ready, &mut missing), 2);
+        assert_eq!(ready, [(2, 1), (4, 2), (1, 0), (3, 0), (5, 0), (6, 0)]);
+        assert!(missing.is_empty());
+    }
 
     #[test]
     fn a_handles_landed_levels_reach_its_metal_texture_once_its_change_completes() {

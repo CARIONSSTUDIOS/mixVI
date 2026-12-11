@@ -419,7 +419,10 @@ impl Recording {
         let slots = &mut slots[..count];
         heap.sync_indices(slots, true);
         let mut ready = 0;
-        for &(index, _) in slots.iter() {
+        static PRIORITIZE_MISSING: OnceLock<bool> = OnceLock::new();
+        let prioritize_missing = matches!(layout.kind, "head" | "head-packed" | "skin" | "skin-packed")
+            && *PRIORITIZE_MISSING.get_or_init(|| crate::switch::on("MIX_LARP_PRIORITY_MATERIAL"));
+        for &(index, handle) in slots.iter() {
             if let Some(texture) = heap.tex_at(index) {
                 crate::metal::texture::note_sampled(&texture);
                 if crate::metal::texture::gputrace::materials() {
@@ -433,8 +436,13 @@ impl Recording {
                 }
                 self.current.keep.push(texture);
                 ready += 1;
-            } else if crate::metal::texture::gputrace::materials() {
-                crate::metal::texture::gputrace::slot_without_texture(layout.kind, hash, index, heap.deferred_at(index));
+            } else {
+                if prioritize_missing {
+                    prioritize_missing_material(handle);
+                }
+                if crate::metal::texture::gputrace::materials() {
+                    crate::metal::texture::gputrace::slot_without_texture(layout.kind, hash, index, heap.deferred_at(index));
+                }
             }
         }
         static LOGGED_CHARACTER: AtomicU64 = AtomicU64::new(0);
@@ -461,6 +469,19 @@ impl Recording {
                 material_offset = material.as_ref().map_or(0, |m| m.offset), setting = name,
                 "metal material textures prepared for the draw");
         }
+    }
+}
+
+fn prioritize_missing_material(handle: u64) {
+    let (end, readable) = crate::host::source_region(handle as usize);
+    if !readable || handle as usize + 12 > end {
+        return;
+    }
+    let Some(view) = crate::descriptor::view(handle) else { return };
+    let placed = crate::descriptor::host::placed_texture(&view);
+    let &View::Shader(resource, _) = placed.as_ref().unwrap_or(&view) else { return };
+    if let Some((memory, _)) = crate::resource::texture_memory(resource as This) {
+        crate::metal::larp_textures::prioritize_missing_material(memory as u64);
     }
 }
 

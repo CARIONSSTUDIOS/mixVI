@@ -208,6 +208,23 @@ On the base M4, a normal preparation run restored all 3,698 learned priorities t
 
 In a separate earlier replay, the frame 1587 and 2057 probes showed head draws writing depth and native textures bound in every declared head and eye slot inspected. Both faces were visible in the arrest capture near +90 game seconds. Capture the same shot when the faces disappear and check both the head draw and the bound textures. Pipeline counts alone cannot show whether a draw produced a visible face.
 
+A later Wine 11 replay used two requested readbacks for the black-skinned arrest shot and the lit close-up that followed. The affected skin was already black in the base-color surface read by tiled lighting at the 1066×600 scene resolution. The head draw changed pixels in that face, and its primary texture and one detail texture had title descriptors naming streamed handles with no native texture bound. The log recorded zero pipeline deadline misses at the captured frame. The nearby stream report showed 1,328 completed changes waiting to upload.
+
+Set `MIX_LARP_PRIORITY_MATERIAL=1` to move completed uploads for missing head and skin textures ahead of fresh background work. Keep the same recorded input, opening save, warmed archive, frame generation off and the default per-frame upload budget. Compare the arrest shot by camera angle and dialogue because its game-clock offset can move between runs. The ordering fixture and the Metal streamed-texture readback fixture passed under Wine 11.
+
+Both 175-second priority runs rendered the face, arms and skin in the arrest shot. The control capture from the same dialogue showed black skin. The first priority run moved up 81 uploads. The repeat reused its preparation receipt. Each run reported zero Metal command errors, and preparation covered 28,163 of 28,164 pipeline records with zero archive write failures.
+
+| Opening, +95 to +145 s after input initialization | Standard order | Prioritized uploads | Priority repeat |
+| --- | ---: | ---: | ---: |
+| Median rendered FPS | 12.22 | 11.83 | 11.74 |
+| Median frame time | 81.8 ms | 84.5 ms | 85.2 ms |
+| P95 frame time | 129.2 ms | 117.5 ms | 120.8 ms |
+| Longest present gap | 283.5 ms | 329.2 ms | 320.4 ms |
+| Peak Metal allocation | 7,495 MiB | 7,296 MiB | 7,450 MiB |
+| Peak system swap | 6,301 MiB | 6,350 MiB | 6,451 MiB |
+
+Keep the switch opt-in while checking frame pacing and texture coverage through the prison and bank. The evidence covers the captured opening shot.
+
 An audit of the control also found two delayed skin-bake pipelines. Nine of the ten character pipeline keys matched the pack exactly. Set `MIX_METAL_OPENING_CHARACTER_EARLY=1` to try compiling these head, skin, eye and skin-bake pipelines when the title creates them, before other background pipeline work. For a matched comparison, start both runs with identical prepared archives, disable saved priorities as above, and toggle only this switch. Check the car-door and arrest close-ups and compare draw-time misses and present intervals. The switch leaves the graphics settings and per-frame wait budget in place. It is off by default pending a visible comparison.
 
 For a separate texture comparison, keep the same learned pipeline priorities in both runs and toggle only `MIX_METAL_RETRY_BUSY_MATERIAL_POLL=1`. When an overlapping upload prevents a character texture refresh from checking its bytes, the next draw can request it again before the usual six-frame interval. Compare the same opening close-ups and present intervals. Use the native Metal fixture `tools/macos/test-wine.sh -p mix_gpu --lib active_material_poll_updates_a_copy_after_the_regular_upload_check -- --nocapture --test-threads=1` with `MIX_GPU=metal` and the bridge configured to verify the retry and read back the updated texture. Leave the switch off for normal play until the visible comparison is done.

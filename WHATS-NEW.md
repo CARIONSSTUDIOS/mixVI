@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Opening skin textures and DirectStorage disk headroom (11 December 2026)
+
+An opt-in upload priority restored the affected character's skin in the same arrest shot in two Wine 11 replays. Rendered FPS remained around 12. The DirectStorage disk reserve can keep serving cached reads while it stops new cache writes. [Opening comparison](docs/reproduce-mixvi.md#opening-character-pipeline-readiness) · [DirectStorage store](docs/reproduce-mixvi.md#larps-code-patches-and-the-directstorage-store)
+
 ## Wine 12 trial (11 December 2026)
 
 The opt-in Wine 12.0-rc1 build restores the Unix-call export and adds a window adapter for the native Metal bridge. On a base M4, it presented the opening at 1080p with MetalFX and measured 12.00 rendered FPS against 12.11 on CrossOver Wine 11.0. Both runs reproduced the black skin shading in the same arrest shot. [Wine 12 setup and verification](docs/reproduce-mixvi.md#try-wine-12-under-rosetta-2)

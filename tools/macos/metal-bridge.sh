@@ -1563,7 +1563,8 @@ static id<MTLComputePipelineState> mfx_init_sharpen_pipeline(void)
 
 // MIX_METALFX_FG=1: MetalFX Frame Interpolation (MTLFXFrameInterpolator, macOS 26+)
 // driven by depth and motion-vector snapshots from K_TEMPORAL_UPSCALE.
-static int mfx_fg_enabled;
+static _Atomic int mfx_fg_enabled;
+static _Atomic int mfx_fg_requested = -1;
 static int mfx_fg_ok;
 static int mfx_fg_mtl4_ok;
 static int fg_mv_scale_custom;
@@ -1660,12 +1661,7 @@ static void mfx_fg_init_once(void)
         if ([fgVal isKindOfClass:[NSNumber class]]) {
             int want = [fgVal intValue] != 0;
             int next = (want && mfx_fg_ok) ? 1 : 0;
-            if (next != mfx_fg_enabled) {
-                mfx_fg_enabled = next;
-                mfx_fg_need_reset = 1;
-                atomic_store_explicit(&mfx_fg_prev_ready, 0, memory_order_release);
-                fprintf(stderr, "mix_metal: MetalFX Frame Interpolation %s (topbar)\n", next ? "on" : "off");
-            }
+            atomic_store_explicit(&mfx_fg_requested, next, memory_order_release);
         }
         id cleanVal = info[@"clean"];
         if ([cleanVal isKindOfClass:[NSNumber class]]) {
@@ -1699,6 +1695,18 @@ static void mfx_fg_init(void)
 {
     static dispatch_once_t once;
     dispatch_once(&once, ^{ mfx_fg_init_once(); });
+}
+
+// A topbar notification can arrive between frames or during an encode.
+// Apply the latest request before either drawable is acquired for this frame.
+static void mfx_fg_apply_requested(void)
+{
+    int next = atomic_exchange_explicit(&mfx_fg_requested, -1, memory_order_acq_rel);
+    if (next < 0 || next == mfx_fg_enabled) return;
+    mfx_fg_need_reset = 1;
+    atomic_store_explicit(&mfx_fg_prev_ready, 0, memory_order_release);
+    atomic_store_explicit(&mfx_fg_enabled, next, memory_order_release);
+    fprintf(stderr, "mix_metal: MetalFX Frame Interpolation %s (topbar)\n", next ? "on" : "off");
 }
 
 struct fg_snap_args { uint32_t w, h; float mv_sx, mv_sy; uint32_t depth_rev, clean; };
@@ -3850,6 +3858,7 @@ static NTSTATUS present(void *p)
         if (a->refit) fit_layer();
         u64 asked = now_ns();
         mfx_fg_init();
+        mfx_fg_apply_requested();
         int want_mfx_fg = (!headless() && mfx_fg_enabled && mfx_fg_ok && a->texture
                            && atomic_load_explicit(&mfx_fg_snap_valid, memory_order_acquire)
                            && atomic_load_explicit(&mfx_fg_prev_ready, memory_order_acquire));

@@ -144,7 +144,8 @@ config_id=
 [ ! -f "$config_path" ] || config_id=$(shasum -a 256 "$config_path" | cut -d ' ' -f 1)
 # A progress log gets a different path on every app launch. The config is
 # hashed above, even when the app passes its absolute path to Wine.
-# Playback paths and presentation metadata do not affect prepared shaders.
+# Playback paths, profiling and command encoding do not affect the prepared
+# shaders or pipeline descriptors.
 # Early priorities change the order of preparation, and receipt reuse still
 # restores them through remember_early_pipelines.
 profile=$(
@@ -154,6 +155,8 @@ profile=$(
         -e '/^MIX_PREWARM_RETRY_ARCHIVE=/d' \
         -e '/^MIX_METAL_SPARSE_SLOT_LOOKUPS=/d' \
         -e '/^MIX_METAL_PRESENT_SAMPLES=/d; /^MIX_METAL_FRAMEGEN_SOURCE_GUARD=/d' \
+        -e '/^MIX_GPU_PASS_STATS=/d; /^MIX_METAL_PASS_TIMING=/d; /^MIX_METAL_PASS_TIMING_GAME_WINDOW=/d' \
+        -e '/^MIX_METAL_MESH_INDIRECT_SAMPLE=/d; /^MIX_METAL_DEAD_STORES=/d; /^MIX_METAL_MERGE_CLEARS=/d' \
         -e '/^MIX_DSTORAGE_FAST_STORE_CRC=/d; /^MIX_LARP_REUSE_WHOLE_READ=/d; /^MIX_LARP_UPLOAD_TIMING=/d' \
         -e '/^MIX_DSTORAGE_COMPACT_SCRATCH=/d; /^MIX_METAL_RECT_GS_RETRY=/d; /^MIX_METAL_STAGGER_SWEEP=/d' \
         -e '/^MIX_METAL_PROGRESS_WAIT=/d' \

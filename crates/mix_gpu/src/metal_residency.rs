@@ -60,10 +60,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 
 /// A Metal handle (`crate::metal::Handle`).
 pub(crate) type Handle = u64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Residency {
+    Out,
+    Restoring(u64),
+    Resident,
+}
 
 /// A backing allocation the GPU can be given.
 #[derive(Clone, Copy, Debug)]
@@ -71,8 +78,7 @@ struct Backing {
     bytes: u64,
     /// The frame [`touch`] last saw an address in it.
     last_used: u64,
-    /// In the residency set now.
-    resident: bool,
+    residency: Residency,
     /// Memory of ours, not the title's: always resident (the page tables and
     /// the upload buffers are reached through heap slots and stream words
     /// that nothing re-resolves).
@@ -90,6 +96,10 @@ struct Backing {
 
 /// The backing allocations this module moves in and out of the residency set.
 static BACKINGS: Mutex<Option<HashMap<Handle, Backing>>> = Mutex::new(None);
+static RESTORE_FINISHED: Condvar = Condvar::new();
+/// A completed bridge call can only publish the specific restore it began,
+/// even if the handle was removed and registered again.
+static NEXT_RESTORE: AtomicU64 = AtomicU64::new(0);
 /// True once an allocation has been taken out: [`touch`] skips the map until.
 static TAKEN: AtomicBool = AtomicBool::new(false);
 /// Incremented whenever [`taken`] moves any allocation out of the set, so
@@ -699,8 +709,8 @@ fn register_kind(handle: Handle, bytes: u64, permanent: bool) {
     let map = map.get_or_insert_with(HashMap::new);
     if let Some(old) = map.insert(
         handle,
-        Backing { bytes, last_used: crate::frame::current(), resident: true, permanent, span: (0, 0), texture: false },
-    ) && old.resident
+        Backing { bytes, last_used: crate::frame::current(), residency: Residency::Resident, permanent, span: (0, 0), texture: false },
+    ) && old.residency == Residency::Resident
         && !old.texture
     {
         RESIDENT_BYTES.fetch_sub(old.bytes, Ordering::Relaxed);
@@ -734,7 +744,7 @@ pub(crate) fn register_texture(handle: Handle, bytes: u64) {
         Backing {
             bytes,
             last_used: crate::frame::current(),
-            resident: true,
+            residency: Residency::Resident,
             permanent: false,
             span: (0, 0),
             texture: true,
@@ -763,7 +773,7 @@ pub(crate) fn is_permanent(handle: Handle) -> bool {
 pub(crate) fn release(handle: Handle) {
     let mut map = BACKINGS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(b) = map.as_mut().and_then(|m| m.remove(&handle))
-        && b.resident
+        && b.residency == Residency::Resident
         && !b.texture
     {
         RESIDENT_BYTES.fetch_sub(b.bytes, Ordering::Relaxed);
@@ -809,21 +819,10 @@ pub(crate) fn touch(handle: Handle) {
     if hit {
         return;
     }
-    let mut back_in = false;
-    {
-        let mut map = BACKINGS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(b) = map.as_mut().and_then(|m| m.get_mut(&handle)) else { return };
-        b.last_used = frame;
-        if !b.resident {
-            b.resident = true;
-            if !b.texture {
-                RESIDENT_BYTES.fetch_add(b.bytes, Ordering::Relaxed);
-            }
-            back_in = true;
-        }
-    }
+    static ORDERED_RESTORE: OnceLock<bool> = OnceLock::new();
+    let ordered = *ORDERED_RESTORE.get_or_init(|| crate::switch::on("MIX_METAL_ORDERED_RESTORE"));
+    let Some(back_in) = touch_backing(&BACKINGS, &RESTORE_FINISHED, handle, frame, ordered, restore) else { return };
     if back_in {
-        restore(handle);
         BACK_IN.fetch_add(1, Ordering::Relaxed);
     }
     if handle != 0 {
@@ -835,6 +834,60 @@ pub(crate) fn touch(handle: Handle) {
                 c.next = (idx + 1) & 31;
             }
         });
+    }
+}
+
+fn touch_backing(
+    backings: &Mutex<Option<HashMap<Handle, Backing>>>,
+    finished: &Condvar,
+    handle: Handle,
+    frame: u64,
+    ordered: bool,
+    restore: impl FnOnce(Handle),
+) -> Option<bool> {
+    let mut map = backings.lock().unwrap_or_else(|e| e.into_inner());
+    let ticket = loop {
+        let backing = map.as_mut()?.get_mut(&handle)?;
+        backing.last_used = backing.last_used.max(frame);
+        match backing.residency {
+            Residency::Resident => return Some(false),
+            Residency::Restoring(_) => {
+                map = finished.wait(map).unwrap_or_else(|e| e.into_inner());
+            }
+            Residency::Out if !ordered => {
+                publish_resident(backing);
+                drop(map);
+                restore(handle);
+                return Some(true);
+            }
+            Residency::Out => {
+                let ticket = NEXT_RESTORE.fetch_add(1, Ordering::Relaxed);
+                backing.residency = Residency::Restoring(ticket);
+                break ticket;
+            }
+        }
+    };
+    // Keep other backings accessible while Metal commits this restore.
+    drop(map);
+    restore(handle);
+    let mut map = backings.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = map.as_mut().and_then(|m| m.get_mut(&handle))
+        .filter(|backing| backing.residency == Residency::Restoring(ticket));
+    let published = if let Some(backing) = pending {
+        publish_resident(backing);
+        true
+    } else {
+        false
+    };
+    drop(map);
+    finished.notify_all();
+    published.then_some(true)
+}
+
+fn publish_resident(backing: &mut Backing) {
+    backing.residency = Residency::Resident;
+    if !backing.texture {
+        RESIDENT_BYTES.fetch_add(backing.bytes, Ordering::Relaxed);
     }
 }
 
@@ -855,7 +908,7 @@ pub(crate) fn candidates(pinned: &dyn Fn(Handle) -> bool) -> Vec<Candidate> {
     let map = BACKINGS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = map.as_ref() else { return Vec::new() };
     map.iter()
-        .filter(|&(&handle, b)| b.resident && !b.permanent && !b.texture && !pinned(handle))
+        .filter(|&(&handle, b)| b.residency == Residency::Resident && !b.permanent && !b.texture && !pinned(handle))
         .map(|(&handle, b)| Candidate { handle, bytes: b.bytes, last_used: b.last_used, span: b.span })
         .collect()
 }
@@ -894,7 +947,7 @@ pub(crate) fn nonresident_spans() -> std::collections::HashSet<Handle> {
     let map = BACKINGS.lock().unwrap_or_else(|e| e.into_inner());
     map.iter()
         .flat_map(|backings| backings.iter())
-        .filter_map(|(&handle, backing)| (!backing.resident && backing.span.0 != 0).then_some(handle))
+        .filter_map(|(&handle, backing)| (backing.residency == Residency::Out && backing.span.0 != 0).then_some(handle))
         .collect()
 }
 
@@ -907,8 +960,8 @@ pub(crate) fn taken(handles: &[Handle]) -> (u64, u64) {
         let Some(map) = map.as_mut() else { return (0, 0) };
         for &handle in handles {
             let Some(b) = map.get_mut(&handle) else { continue };
-            if b.resident {
-                b.resident = false;
+            if b.residency == Residency::Resident {
+                b.residency = Residency::Out;
                 if !b.texture {
                     RESIDENT_BYTES.fetch_sub(b.bytes, Ordering::Relaxed);
                 }
@@ -1442,6 +1495,62 @@ mod tests {
         let (_, out, out_bytes, back) = counts();
         assert!(out >= 1 && out_bytes >= 4 << 20 && back >= 1);
         release(0xbbb1);
+    }
+
+    #[test]
+    fn a_restore_serializes_the_same_backing_without_holding_the_table() {
+        const FIRST: Handle = 0xbbb2;
+        const SECOND: Handle = 0xbbb3;
+        let out = Backing {
+            bytes: 4 << 20, last_used: 7, residency: Residency::Out, permanent: false, span: (0, 0), texture: true,
+        };
+        let backings = Mutex::new(Some(HashMap::from([(FIRST, out), (SECOND, out)])));
+        let finished = Condvar::new();
+        let done = AtomicBool::new(false);
+        std::thread::scope(|work| {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (permit_tx, permit_rx) = std::sync::mpsc::channel();
+            let map = &backings;
+            let cv = &finished;
+            let native_done = &done;
+            let first = work.spawn(move || touch_backing(map, cv, FIRST, 8, true, |handle| {
+                assert_eq!(handle, FIRST);
+                entered_tx.send(()).unwrap();
+                if permit_rx.recv().is_ok() {
+                    native_done.store(true, Ordering::Release);
+                }
+            }));
+            entered_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                backings.try_lock().unwrap().as_ref().unwrap()[&FIRST].residency,
+                Residency::Restoring(_)
+            ));
+            assert_eq!(touch_backing(&backings, &finished, SECOND, 9, true, |h| assert_eq!(h, SECOND)), Some(true));
+            let neighbour = work.spawn(move || {
+                let result = touch_backing(map, cv, FIRST, 10, true, |_| panic!("duplicate restore"));
+                assert!(native_done.load(Ordering::Acquire));
+                result
+            });
+            permit_tx.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), Some(true));
+            assert_eq!(neighbour.join().unwrap(), Some(false));
+        });
+        assert_eq!(backings.lock().unwrap().as_ref().unwrap()[&FIRST].last_used, 10);
+    }
+
+    #[test]
+    fn a_late_restore_does_not_publish_into_a_reused_handle() {
+        const HANDLE: Handle = 0xbbb4;
+        let out = Backing {
+            bytes: 4 << 20, last_used: 7, residency: Residency::Out, permanent: false, span: (0, 0), texture: true,
+        };
+        let backings = Mutex::new(Some(HashMap::from([(HANDLE, out)])));
+        let finished = Condvar::new();
+        let result = touch_backing(&backings, &finished, HANDLE, 8, true, |handle| {
+            backings.lock().unwrap().as_mut().unwrap().insert(handle, out);
+        });
+        assert_eq!(result, None);
+        assert_eq!(backings.lock().unwrap().as_ref().unwrap()[&HANDLE].residency, Residency::Out);
     }
 
     #[test]

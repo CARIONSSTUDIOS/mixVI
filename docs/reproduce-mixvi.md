@@ -783,6 +783,12 @@ The native arrest captures showed the woman's and the officer's faces during the
 
 The freed-memory sweep now verifies the original wrap instance before releasing it. Run `tools/macos/test-wine.sh --release -p mix_gpu --lib freed_wrap_sweep_preserves_replacement_at_the_same_address` to check that reusing a title address preserves the new Metal backing while an earlier sweep is in progress.
 
+#### Ordering a backing's return to Metal residency
+
+Set `MIX_METAL_ORDERED_RESTORE=1` to keep a backing pending until the native Metal residency call returns. A new touch of that backing waits for the restore. Touches of other backings can still use the table, and an older restore cannot publish into a reused handle. This adapts the ordering fix from macbox-gdk to MIXVI's backing table and per-thread touch cache. Changing this switch reuses the prepared shader and pipeline receipt. [Upstream restore ordering](https://github.com/srt54558/macbox-gdk/pull/204)
+
+The 25 residency tests and the native Metal readback passed under Wine 11 and Rosetta 2 with the switch enabled. The readback removes a buffer from residency, resolves the same GPU address again, submits a write and copy, and checks the copied bytes. The concurrency tests check overlapping touches, access to unrelated backings and handle reuse. For gameplay, compare the same bank route with the switch off and on. Confirm `taken_back_in` rises in both runs. It remained zero in both staging-buffer replays, while a prior bank replay logged 1,133 returns. Track frame intervals, stalls, Metal allocation, swap and graphics faults before increasing the switch's scope. [Bank route](#candidate-only-buffer-residency-scan)
+
 #### Separate Metal compute queue comparison
 
 Two 1,180-second visible runs used the same local build of the MIXVI PR #138 draft, a base M4 with 16 GB, spatial MetalFX from 1280×720 to 1920×1080, and Rosetta 2. Both used the same input script and copies of the same save, with `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, `MIX_METAL_KEEP_NAMED_RESIDENT=1`, `MIX_METAL_REAP_COLD=1` and `MIX_LARP_SPENT_ROOM_FAST=0`. Both left the span override unset and frame generation off. The switch `MIX_METAL_ASYNC_QUEUE` changed from `0` to `1` in the test build.

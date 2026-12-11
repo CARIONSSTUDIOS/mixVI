@@ -626,6 +626,22 @@ Two 495-second visible runs on `cb27a189` used the same 16 GB M4, route, startin
 
 The trial confirms that taking a shared snapshot avoids an immediate copy. The captures show the same scene at different camera angles, and the total volume of requested snapshots differed. The frame-time comparison is provisional and the switch remains opt-in. The shorter route ended before the bank.
 
+##### Wine 11 repeat through the prison
+
+A repeat used the same Wine 11 build, fresh copies of the opening save, input route, per-frame logging and 1080p spatial MetalFX settings as the later control in the [opening comparison](#opening-character-pipeline-readiness). Texture priority stayed off. Both arms prepared 28,163 of 28,164 pipeline records with zero archive write failures. The existing 13,824 MiB GPU wired-memory setting remained in place on the 16 GB Mac.
+
+| Game-time window | Median rendered FPS, copy → share | P95, ms | P99, ms | Longest present interval, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Opening, +105 to +165 s | 10.73 → 11.29 | 160.0 → 141.0 | 241.6 → 212.8 | 299.6 → 296.0 |
+| Prison transition, +345 to +370 s | 7.93 → 5.80 | 274.7 → 3,070.4 | 467.9 → 3,361.9 | 4,385.4 → 3,361.9 |
+| Prison cell, +400 to +475 s | 8.08 → 12.63 | 273.6 → 153.7 | 427.7 → 255.4 | 2,076.4 → 311.9 |
+
+The shared run kept the face visible in the arrest shot where the control had black skin. Both prison-cell captures show the ponytail, clothing and bunk, with washed-out window lighting still visible. The control recovered from two GPU restarts. The shared run recorded zero Metal command errors through the cell, but it took substantially longer to pass the prison transition. The difference in GPU recovery makes the cell FPS gain provisional.
+
+Through the +475 s capture, the copy path logged 52,617 MiB cumulatively copied while taking snapshots. The shared path logged zero immediate copies across 36,560 MiB of snapshots. Peak process RSS fell from 4,178 to 3,709 MiB. Peak CPU staging rose from 2,349 to 2,786 MiB, and system swap peaked at 7,930 and 7,985 MiB respectively. The shared run had about 850 MiB of internal disk space left during the prison transition. Moving an inactive Wine test prefix off the internal disk restored about 1 GiB after that transition.
+
+The shared run continued to the bank teller and ended at its 1,120-second wall-clock bound with zero logged Metal command errors. From +860 to +1,000 game seconds it measured 9.70 median rendered FPS, a 250.9 ms p95, a 430.7 ms p99 and a longest interval of 767.8 ms. Peak Metal allocation was 8,827 MiB and system swap peaked at 8,199 MiB over the full run. The counter and hood highlights remained clipped. The control ended earlier, so there is no matched bank comparison on this build. Keep shared staging opt-in pending a repeat of the transition and bank windows.
+
 #### Streamed mip extent comparison
 
 Both visible runs used `92b27727` on the base M4 with 16 GB, 1080p spatial MetalFX, `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, and the same script and isolated starting profile. Set `MIX_LARP_MATCH_MIP_EXTENT=0` for the control and `1` for the trial. Each arm ended at the 780-second bound. Pass `--set MIX_PREWARM=1` to the benchmark to prepare each arm with the full environment before timing it, then verify that the timed launch reused the receipt. With `MIX_PREBUILD_PACK_COMPUTE=1`, both preparation passes resolved 28,161 of 28,164 pack records with zero archive queue skips and zero rescue drops.

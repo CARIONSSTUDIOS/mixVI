@@ -2992,7 +2992,7 @@ fn sweep(frame: u64, m: &super::Metal) {
     // the client kept the drawing (`MIX_METAL_KEEP_NAMED_RESIDENT`).
     let keep_named = super::budget::keep_named_resident();
     let in_slot = if keep_named {
-        trace_reap(frame, "named descriptor buffers", slot_named_handles)
+        trace_reap(frame, "named descriptor buffers", || slot_named_handles(frame))
     } else {
         Default::default()
     };
@@ -3061,8 +3061,8 @@ fn sweep(frame: u64, m: &super::Metal) {
 /// A sweep keeps these in the residency set (`MIX_METAL_KEEP_NAMED_RESIDENT`):
 /// nothing resolves a slot again, so a backing taken out from under one stays
 /// unreachable for as long as the slot names it.
-fn slot_named_handles() -> std::collections::HashSet<super::Handle> {
-    let in_use = crate::descriptor::metal::wraps_in_use();
+fn slot_named_handles(frame: u64) -> std::collections::HashSet<super::Handle> {
+    let in_use = trace_reap(frame, "named descriptor slot scan", crate::descriptor::metal::wraps_in_use);
     let mut handles = std::collections::HashSet::new();
     if in_use.is_empty() {
         return handles;

@@ -379,6 +379,8 @@ On a base M4 with 16 GB, two visible replays on `3dda3211` used Rosetta 2, 1080p
 
 The trial batched live descriptor checks once per large idle-wrap eviction. It retains the original live-slot checks for any wrap absent from the snapshot. The largest stalls fell and the teller remained overexposed in both captures. Camera positions varied and median GPU time also changed. Keep the switch opt-in while repeating the pair on the current renderer.
 
+For the direct slot-scan comparison, enable `MIX_METAL_EVICT_NAMED_SNAPSHOT=1` in both arms and toggle `MIX_METAL_SCAN_RESIDENT_SLOTS`. A synthetic M4 scan of 9,500 candidate IDs across a dense descriptor heap kept the same 2,967 live wraps and took 1.13 ms median, down from 1.92 ms through the index. The sparse test favored the index, which remains the fallback. Native Metal fixtures passed in both modes. Record gameplay separately and use the `named descriptor slot scan`, `named descriptor buffers`, and `idle wrap named descriptor snapshot` timings to find which work overlaps a slow present.
+
 #### Separate Metal compute queue comparison
 
 Two 1,180-second visible runs used the same local build of the MIXVI PR #138 draft, a base M4 with 16 GB, spatial MetalFX from 1280×720 to 1920×1080, and Rosetta 2. Both used the same input script and copies of the same save, with `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, `MIX_METAL_KEEP_NAMED_RESIDENT=1`, `MIX_METAL_REAP_COLD=1` and `MIX_LARP_SPENT_ROOM_FAST=0`. Both left the span override unset and frame generation off. The switch `MIX_METAL_ASYNC_QUEUE` changed from `0` to `1` in the test build.

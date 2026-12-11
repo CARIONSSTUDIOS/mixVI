@@ -2701,9 +2701,22 @@ pub(crate) fn wrap_in_use(wrap_id: u64) -> bool {
 /// wrap taken out from under a live slot leaves those draws reading memory the
 /// GPU cannot reach.
 pub(crate) fn wraps_in_use() -> std::collections::HashSet<u64> {
+    resident_descriptor_wraps(None)
+}
+
+/// Names from the descriptor chunks reached by the wraps in this sweep.
+pub(crate) fn wraps_in_use_among(wanted: &std::collections::HashSet<u64>) -> std::collections::HashSet<u64> {
+    if wanted.is_empty() {
+        return std::collections::HashSet::new();
+    }
+    resident_descriptor_wraps(Some(wanted))
+}
+
+fn resident_descriptor_wraps(wanted: Option<&std::collections::HashSet<u64>>) -> std::collections::HashSet<u64> {
+    let include = |id| wanted.is_none_or(|ids| ids.contains(&id));
     static SCAN_SLOTS: OnceLock<bool> = OnceLock::new();
     if !*SCAN_SLOTS.get_or_init(|| crate::switch::on("MIX_METAL_SCAN_RESIDENT_SLOTS")) {
-        return live_slot_wraps(|_| true);
+        return live_slot_wraps(include);
     }
     let heaps: Vec<_> = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2714,37 +2727,36 @@ pub(crate) fn wraps_in_use() -> std::collections::HashSet<u64> {
     let chunks = heaps.iter().map(|heap| heap.chunk_seen.len()).sum::<usize>();
     let used_chunks = heaps.iter().flat_map(|heap| heap.chunk_seen.iter())
         .filter(|row| row.iter().any(|seen| seen.load(Ordering::Relaxed) != 0)).count();
-    let direct = used_chunks >= chunks.div_ceil(4);
-    static REPORT: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
-    REPORT[usize::from(direct)].call_once(|| {
-        tracing::info!(used_chunks, chunks, direct, "metal resident descriptor scan selection");
+    // An idle sweep for a small subset can still benefit from the index even
+    // if the heap is dense. Its direct scan would read the entire heap.
+    let direct = used_chunks >= chunks.div_ceil(4)
+        && wanted.is_none_or(|ids| ids.len() >= used_chunks);
+    let filtered = wanted.is_some();
+    static REPORT: [[std::sync::Once; 2]; 2] = [const { [const { std::sync::Once::new() }; 2] }; 2];
+    REPORT[usize::from(filtered)][usize::from(direct)].call_once(|| {
+        tracing::info!(used_chunks, chunks, filtered, direct, "metal resident descriptor scan selection");
     });
     if !direct {
-        return live_slot_wraps(|_| true);
+        return live_slot_wraps(include);
     }
     let mut wraps = FastSet::default();
     for heap in heaps {
-        collect_slot_wrap_ids(&heap.slot_wraps, &mut wraps);
+        collect_slot_wrap_ids(&heap.slot_wraps, &mut wraps, include);
     }
     wraps.into_iter().collect()
 }
 
 /// Scan the current slot words without enumerating the historical use index.
 /// Adjacent slots commonly carry the same wrap or are all unbound.
-fn collect_slot_wrap_ids(slots: &[AtomicU64], wraps: &mut FastSet<u64>) {
+fn collect_slot_wrap_ids(slots: &[AtomicU64], wraps: &mut FastSet<u64>, include: impl Fn(u64) -> bool) {
     let mut previous = 0;
     for slot in slots {
         let id = slot.load(Ordering::Relaxed) & WRAP_MASK;
-        if id != 0 && id != previous {
+        if id != 0 && id != previous && include(id) {
             wraps.insert(id);
         }
         previous = id;
     }
-}
-
-/// Names from the descriptor chunks reached by the wraps in this sweep.
-pub(crate) fn wraps_in_use_among(wanted: &std::collections::HashSet<u64>) -> std::collections::HashSet<u64> {
-    live_slot_wraps(|id| wanted.contains(&id))
 }
 
 fn live_slot_wraps(include: impl Fn(u64) -> bool) -> std::collections::HashSet<u64> {
@@ -5575,8 +5587,12 @@ mod tests {
         slots[(1 << WRAP_CHUNK_SHIFT) + 8].store(19, Ordering::Relaxed);
         slots[7].store(0, Ordering::Relaxed);
         let mut wraps = FastSet::default();
-        collect_slot_wrap_ids(&slots, &mut wraps);
+        collect_slot_wrap_ids(&slots, &mut wraps, |_| true);
         assert_eq!(wraps, [12, 19].into_iter().collect());
+        let wanted = std::collections::HashSet::from([0, 7, 19]);
+        wraps.clear();
+        collect_slot_wrap_ids(&slots, &mut wraps, |id| wanted.contains(&id));
+        assert_eq!(wraps, [19].into_iter().collect());
     }
 
     #[test]

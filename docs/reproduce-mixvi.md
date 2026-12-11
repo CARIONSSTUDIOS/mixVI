@@ -965,6 +965,43 @@ On the Wine 11 shared-staging profile with 1080p spatial MetalFX, `CS_Raytracing
 
 The profiled replay ended after an unhandled title exception near the bank transition and logged a GPU address fault and one discarded buffer. It supplies no teller timing. Dayroom faces still went dark, and some clothing details were dark in the opening capture. Use profiling to select candidates and disable it for the gameplay A/B.
 
+### Attachment traffic and indirect mesh work
+
+Three opening runs on the same base M4 used the same Wine 11 runtime, native Metal bridge, copied start profile, 1080p spatial MetalFX and active frame generation. Each arm passed preparation with 28,163 of 28,164 packed pipeline records and no archive write failures. The trial arms separately enabled `MIX_METAL_DEAD_STORES=1` and `MIX_METAL_MERGE_CLEARS=1`.
+
+| Game-time window | Median rendered FPS, control → dead stores | P95 present interval | Longest present gap |
+| --- | ---: | ---: | ---: |
+| Opening, +60–95 s | 15.18 → 14.01 | 122.6 → 125.7 ms | 228.2 → 288.1 ms |
+| Arrest, +105–165 s | 10.87 → 11.18 | 160.7 → 163.6 ms | 342.2 → 402.5 ms |
+
+The dead-store run removed two stores and zero loads out of 216,570 reported attachments. Both arms finished at the 195-second limit with zero Metal errors and zero frame-generation timing skips. The trial's +110 arrest capture showed black skin where the control showed the face and arms, with a slightly different pose and subtitle. Merged clears recorded zero merges before an unhandled title exception at 110.5 seconds. Neither switch was promoted.
+
+A synthetic native Metal fixture compared the existing indirect mesh draws with a GPU-generated indirect command buffer on the same M4 under Rosetta 2. Both paths produced the same pixels for 2,048 possible draws at each density. The table uses the medians of 36 samples per mode and includes the GPU command packing pass. [Metal indirect command encoding](https://developer.apple.com/documentation/metal/indirect-command-encoding)
+
+| Active draws | CPU encode, current → packed | GPU time, current → packed |
+| ---: | ---: | ---: |
+| 64 | 0.525 → 0.125 ms | 0.195 → 0.502 ms |
+| 256 | 0.538 → 0.146 ms | 0.245 → 0.482 ms |
+| 1,024 | 0.565 → 0.157 ms | 0.418 → 1.353 ms |
+| 2,048 | 0.574 → 0.172 ms | 0.633 → 3.513 ms |
+
+A separate 1,190-second visible route counted 24,406,539 indirect mesh jobs in 222 bridge reports. Every counted job requested one argument record. Seven full reports within the teller window counted 779,085 jobs. The replay reached the teller and ran at 10.90 median rendered FPS over +960–1,000 game seconds, with a 270.1 ms p95 frame interval and 81.8 ms median GPU busy time. The full bank window had a 1.93-second longest gap. Peak title Metal allocation was 8,290 MiB and peak system swap was 9,808 MiB. Frame generation completed 11,597 extra presents with zero timing skips. One title command buffer was discarded before the bank, and the teller capture still showed clipped highlights with the compile HUD idle.
+
+From +860 to +1,000 game seconds, all 35 frame summaries reported zero queued pipelines and zero pipeline wait. Among the 317 separately logged slow presents, the three longest gaps were 1.93, 1.37 and 1.37 seconds. They coincided with 324–410 ms of residency or retirement work, 219–237 ms of CPU command encoding and 124–219 ms of completed GPU work. These counters can overlap. The same window also recorded a peak five-second average of 258.5 ms per frame for upload jobs. Compare those phases as well as native FPS when tuning this transition.
+
+The next fixture measured the clamp that prepares those records for the existing draws. It gave each single-record mesh job one lane, up to 64 per Metal threadgroup. Across 60 samples per mode and arm on the base M4 under Rosetta 2, GPU time went from 0.1794 to 0.0622 ms for 2,048 sparse jobs and from 0.0765 to 0.0291 ms for 2,048 dense jobs. Clamp outputs and accounted work matched byte for byte below the work limit, including GPU count-buffer entries, and a 73-job case exercised the partially filled last group. The saturation case stayed within the command buffer's work limit. A prototype handled mixed batches too, but raised measured GPU time from 0.0674 to 0.8131 ms in that fixture. The revised version sends mixed batches through the existing clamp kernel.
+
+Four visible 195-second repeats alternated the packed kernel and control on the same runtime and bridge. All validated 28,163 of 28,164 pipelines at 1080p spatial MetalFX. Frame generation stayed active with zero timing skips. The earlier comparison used two runtime builds and was excluded from the table.
+
+| Run order | Opening median FPS | Opening p95 | Arrest median FPS | Arrest p95 | Arrest GPU median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Packed | 13.94 | 126.6 ms | 11.10 | 184.2 ms | 88.1 ms |
+| Control | 14.28 | 135.6 ms | 10.94 | 192.1 ms | 95.0 ms |
+| Packed | 15.21 | 114.6 ms | 10.95 | 180.2 ms | 91.2 ms |
+| Control | 14.19 | 115.3 ms | 11.28 | 162.5 ms | 89.6 ms |
+
+Packing removed about 2,243 and 2,294 clamp threadgroups per rendered frame in the two arrest windows. The frame-rate and p95 changes varied across repeats. One packed run reported a discarded Metal command buffer and finished at the time limit. The measurements leave the standard clamp in the launcher. Opening and arrest windows are +60–95 and +105–165 game seconds.
+
 ### Encoder fence dependencies
 
 The opt-in `MIX_METAL_ENCODER_FENCES=deps` setting omits a fence wait only when no earlier encoder dependency is found. A later dispatch or blit can use a resource that the opening command leaves untouched. The scan checks those later commands before omitting their shared wait. The new tests cover both cases plus a barrier that closes a blit encoder.
@@ -972,6 +1009,10 @@ The opt-in `MIX_METAL_ENCODER_FENCES=deps` setting omits a fence wait only when 
 Run `cargo test -p mix_gpu --lib encfence`. For a visible comparison, preserve the same prepared profile and use `MIX_METAL_ENCODER_FENCES=0` for the control and `deps` for the trial. With `MIX_METAL_STATS=1`, check the bridge's `fen(k= s= f=)` counters along with GPU time, frame timing, and matching captures. Leave the setting opt-in while checking visual consistency and performance.
 
 All 36 encoder dependency tests passed. Both 210-second Wine 11 replays reused their launch receipts covering 28,163 of 28,164 Metal pipelines. During +105–165 game seconds, the trial omitted a median of 95.0 waits per frame, and median GPU busy time went from 106.8 to 92.4 ms. Median rendered FPS went from 9.69 to 11.17, with a p95 of 151.6 → 136.8 ms and a longest gap of 287.1 → 310.6 ms. Both runs logged zero Metal command errors. Peak process RSS was 4,115 → 4,078 MiB and system swap peaked at 6,458 → 6,395 MiB.
+
+### Physical-page waits
+
+Run `tools/macos/test-wine.sh -p mix_hle --lib modules::xmem::tests`. The regression places a GPU wait on a valid page, then requests that page followed by an unknown page. The previous runtime returned an error and lost the wait. The fix validates the full page list under the physical-page lock before consuming any waits. All 25 XMem tests passed on the M4 under Wine 11 and Rosetta 2. This regression exercises rejected requests. Concurrent access to a valid page during an outstanding wait needs separate coverage. [Upstream change](https://github.com/srt54558/macbox-gdk/pull/195)
 
 The trial's +110 s arrest capture showed the faces more clearly. At +115 s, it showed additional dark patches on the hat and face in the same credits shot. The setting remains experimental while those visual differences are investigated.
 

@@ -72,6 +72,8 @@ An opt-in ray intersection change skips unused calculations and matched every re
 
 The target is 20–30 rendered FPS with consistent textures and frame pacing on a 16 GB M4. The 7 December opening replay reached 27.2 median FPS and 22.3 low-5% FPS after removing Rosetta's per-instruction exceptions from the hot clear loops. That replay covers the opening only. [Replay notes](WHATS-NEW.md#the-exception-load-7-december-2026)
 
+Physical-page reads preserve any pending GPU waits when one of the requested pages is unknown. The regression reproduced on the earlier runtime and passed with the fix in the Wine 11 suite. [Validation](docs/reproduce-mixvi.md#physical-page-waits)
+
 ### Streaming baseline (6 December 2026)
 
 Measured on a 16 GB M4 with a build made from scratch (every shader, pipeline and texture cache rebuilt), over the 250-second opening route from the arrest, against the same route before the larp port:

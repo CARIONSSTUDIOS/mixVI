@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Physical-page waits (12 December 2026)
+
+The DirectStorage physical-page path validates the whole request before consuming any pending GPU waits. An invalid request leaves the waits available to later reads of the valid pages. The regression and all 25 XMem tests passed in Wine 11 under Rosetta 2. [Validation](docs/reproduce-mixvi.md#physical-page-waits)
+
 ## Metal compile activity in the HUD (11 December 2026)
 
 The in-game Metal HUD shows when shader conversion or pipeline compilation is active. It briefly shows recent activity when a compile finishes between frames. The bar leaves the existing frame-time graph in place. [HUD settings](docs/macos.md#optional-switches-for-slow-storage-low-memory-and-speed)

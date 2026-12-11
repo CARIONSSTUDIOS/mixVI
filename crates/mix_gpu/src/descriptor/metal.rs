@@ -2718,8 +2718,10 @@ pub(crate) fn wraps_in_use_among(wanted: &std::collections::HashSet<u64>) -> std
 fn resident_descriptor_wraps(wanted: Option<&std::collections::HashSet<u64>>) -> std::collections::HashSet<u64> {
     let include = |id| wanted.is_none_or(|ids| ids.contains(&id));
     static SCAN_SLOTS: OnceLock<bool> = OnceLock::new();
+    static LOOK_UP_SPARSE: OnceLock<bool> = OnceLock::new();
+    let sparse = *LOOK_UP_SPARSE.get_or_init(|| crate::switch::on("MIX_METAL_SPARSE_SLOT_LOOKUPS"));
     if !*SCAN_SLOTS.get_or_init(|| crate::switch::on("MIX_METAL_SCAN_RESIDENT_SLOTS")) {
-        return live_slot_wraps(include);
+        return live_slot_wraps(wanted, sparse);
     }
     let heaps: Vec<_> = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -2740,7 +2742,7 @@ fn resident_descriptor_wraps(wanted: Option<&std::collections::HashSet<u64>>) ->
         tracing::info!(used_chunks, chunks, filtered, direct, "metal resident descriptor scan selection");
     });
     if !direct {
-        return live_slot_wraps(include);
+        return live_slot_wraps(wanted, sparse);
     }
     let mut wraps = FastSet::default();
     for heap in heaps {
@@ -2762,7 +2764,10 @@ fn collect_slot_wrap_ids(slots: &[AtomicU64], wraps: &mut FastSet<u64>, include:
     }
 }
 
-fn live_slot_wraps(include: impl Fn(u64) -> bool) -> std::collections::HashSet<u64> {
+fn live_slot_wraps(
+    wanted: Option<&std::collections::HashSet<u64>>,
+    look_up_sparse: bool,
+) -> std::collections::HashSet<u64> {
     let heaps: HashMap<usize, Arc<MetalHeap>> = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
@@ -2770,13 +2775,35 @@ fn live_slot_wraps(include: impl Fn(u64) -> bool) -> std::collections::HashSet<u
     if heaps.is_empty() {
         return Default::default();
     }
+    let include = |id| wanted.is_none_or(|ids| ids.contains(&id));
+    let by_shard = wanted.filter(|_| look_up_sparse).map(|ids| {
+        let mut groups: [Vec<u64>; USE_SHARDS] = std::array::from_fn(|_| Vec::new());
+        for &id in ids {
+            groups[(id as usize) & (USE_SHARDS - 1)].push(id);
+        }
+        groups
+    });
     let mut chunks = FastSet::default();
-    for shard in &USES {
+    for (index, shard) in USES.iter().enumerate() {
+        let requested = by_shard.as_ref().map(|groups| &groups[index]);
+        if requested.is_some_and(Vec::is_empty) {
+            continue;
+        }
         let uses = shard.lock().unwrap_or_else(|e| e.into_inner());
         let Some(map) = uses.as_ref() else { continue };
-        for (&id, uses) in map {
-            if include(id) {
-                chunks.extend(uses.iter().copied());
+        // Sparse sweeps need only a few of this shard's historical entries.
+        // Walk the shorter side and keep one lock acquisition per shard.
+        if let Some(ids) = requested.filter(|ids| ids.len() < map.len()) {
+            for id in ids {
+                if let Some(uses) = map.get(id) {
+                    chunks.extend(uses.iter().copied());
+                }
+            }
+        } else {
+            for (&id, uses) in map {
+                if include(id) {
+                    chunks.extend(uses.iter().copied());
+                }
             }
         }
     }
@@ -5600,6 +5627,67 @@ mod tests {
         wraps.clear();
         collect_slot_wrap_ids(&slots, &mut wraps, |id| wanted.contains(&id));
         assert_eq!(wraps, [19].into_iter().collect());
+    }
+
+    #[test]
+    fn sparse_residency_lookups_keep_the_same_live_wraps() {
+        const CHUNKS: usize = 128;
+        const HISTORY: usize = 192 * 1024;
+        const FIRST_ID: u64 = 6 << 55;
+        let Some(heap) = MetalHeap::new(false, (CHUNKS << WRAP_CHUNK_SHIFT) as u32) else {
+            println!("SKIPPED sparse_residency_lookups_keep_the_same_live_wraps: no Metal bridge");
+            return;
+        };
+        let mut uses = Vec::with_capacity(HISTORY);
+        for offset in 0..HISTORY {
+            let id = FIRST_ID + offset as u64;
+            let slot = offset / 2;
+            let chunk = slot >> WRAP_CHUNK_SHIFT;
+            uses.push((id, chunk as u32));
+            // Odd IDs only remain in the reverse index. The live slot can
+            // name either a read-only or an unordered view of the buffer.
+            if offset % 2 == 0 {
+                let flag = if slot % 3 == 0 { UAV_BIT } else { 0 };
+                heap.slot_wraps[slot].store(id | flag, Ordering::Relaxed);
+            }
+        }
+        heap.note_uses_batch(&mut uses);
+
+        let sparse_ids = (FIRST_ID..FIRST_ID + 256)
+            .chain(FIRST_ID + HISTORY as u64..FIRST_ID + HISTORY as u64 + 64)
+            .collect::<std::collections::HashSet<_>>();
+        let expected = (FIRST_ID..FIRST_ID + 256).step_by(2).collect::<std::collections::HashSet<_>>();
+        let scan = |lookups| {
+            let start = std::time::Instant::now();
+            let protected = live_slot_wraps(Some(&sparse_ids), lookups);
+            (protected, start.elapsed())
+        };
+        let mut index_walk = Vec::new();
+        let mut sparse_lookup = Vec::new();
+        for iteration in 0..30 {
+            let first = scan(iteration % 2 != 0);
+            let second = scan(iteration % 2 == 0);
+            let (walk, lookup) = if iteration % 2 == 0 { (first, second) } else { (second, first) };
+            assert_eq!(walk.0, expected);
+            assert_eq!(lookup.0, expected);
+            index_walk.push(walk.1);
+            sparse_lookup.push(lookup.1);
+        }
+        index_walk.sort_unstable();
+        sparse_lookup.sort_unstable();
+        println!(
+            "Sparse residency index: {HISTORY} historical IDs, {} candidates, {} live, index walk {} us, sparse lookup {} us",
+            sparse_ids.len(),
+            expected.len(),
+            index_walk[15].as_micros(),
+            sparse_lookup[15].as_micros(),
+        );
+
+        // Request every indexed ID in one shard to exercise its dense
+        // fallback, and include an unseen ID so it cannot use sparse lookups.
+        let crowded = (FIRST_ID..=FIRST_ID + HISTORY as u64)
+            .step_by(USE_SHARDS).collect::<std::collections::HashSet<_>>();
+        assert_eq!(live_slot_wraps(Some(&crowded), true), live_slot_wraps(Some(&crowded), false));
     }
 
     #[test]

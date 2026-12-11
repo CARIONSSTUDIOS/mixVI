@@ -71,7 +71,7 @@ touch "$fixture/converter" "$fixture/shader-pack"
 unset MTL_HUD_ENABLED MIX_METAL_HUD MIX_METAL_FPS_OVERLAY MIX_ALPHA_LIGHT MIX_GAME_MODE
 unset MIX_PREWARM_REBUILD MIX_BVH_BUILDER
 unset MIX_PREWARM_SEED_EARLY MIX_PREBUILD_PACK_COMPUTE
-unset MIX_PREWARM_IN_APP
+unset MIX_PREWARM_IN_APP MIX_METAL_SPARSE_SLOT_LOOKUPS
 unset MIX_METAL_EXTEND_ARCHIVE MIX_METAL_PREBUILD_ARCHIVE
 unset MIX_METAL4_PREBUILD_ARCHIVE MIX_METAL_STRICT_ARCHIVE_WRITES
 export PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -221,7 +221,7 @@ MIX_METAL_HUD=1 MIX_GAME_MODE=1 MIX_APP_NAME=mixVI MIX_CONFIG="Z:$fixture/mix.to
     MIX_DATA_DIR="Z:$fixture/launch data" MIX_INPUT_SCRIPT="Z:$fixture/route" \
     MIX_INPUT_RECORD="Z:$fixture/recording" MIX_KEYS_FILE="Z:$fixture/shared controls" MIX_SHOTS="$fixture/shots" \
     MIX_SHOT_TIMES=120 MIX_SHOT_GAME=180,210 MIX_GIT_COMMIT=fixture MIX_GIT_BRANCH=main \
-    MIX_LOG=info MIX_LOG_WINDOW=1 MIX_PREWARM_SEED_EARLY=1 MIX_PREWARM_IN_APP=0 \
+    MIX_LOG=info MIX_LOG_WINDOW=1 MIX_PREWARM_SEED_EARLY=1 MIX_PREWARM_IN_APP=0 MIX_METAL_SPARSE_SLOT_LOOKUPS=1 \
     MIX_PREWARM_LOG_FILE="$fixture/launch.log" warm
 grep -qx 'mixVI prewarm reused' "$fixture/launch.log"
 grep -qx 'mixVI prewarm coverage 1 3' "$fixture/launch.log"

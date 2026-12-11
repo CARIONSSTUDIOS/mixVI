@@ -46,6 +46,12 @@ MIXVI PR #134 adds the opt-in `MIX_NAN_SAFE_MINMAX=1` for explicit handling of N
 
 The `nan_safe_float_extrema_survive_the_metal_converter` fixture compares the normal and opt-in translations. Both produced the expected minimum, maximum, median and clamp results on a base M4 under Wine and Rosetta 2. The cases include NaNs loaded from memory, NaNs produced by multiplication, infinity and signed zero. The standard launcher resolved 28,161 of 28,164 pipeline records after rebuilding. Each mode translated 25,709 containers and refused 195 containers that lack a supported shader stage.
 
+With an empty opt-in cache on the external drive, shader translation took 434.9 seconds and the Metal pipeline build took 1,236.2 seconds. All 28,161 queued pipelines resolved with zero archive drops. Three pack records remain unresolved.
+
+A repeat preparation after rebuilding the bridge resolved 28,161 pipeline states and reported 516 archive additions dropped during serialization. The launcher withheld its preparation receipt. During that check, internal free space fell below 200 MiB while Metal compiler scratch data accumulated. The log did not identify the serialization error.
+
+After archiving 6 GiB of stale compiler scratch data, the normal launcher rechecked the cache with 5.5 GiB initially free. It resolved 28,161 pipeline states in 134 seconds with zero archive drops. The next preparation reused the receipt and displayed both the shader and pipeline counts.
+
 For a gameplay comparison, set `MIX_NAN_SAFE_MINMAX=1` and `MIX_PREWARM_REBUILD=1` during both preparation and the trial launch. Verify the trial reused its preparation receipt. Keep the same save, input and graphics settings as the control and compare matching captures and frame times.
 
 ## Run the standard profile

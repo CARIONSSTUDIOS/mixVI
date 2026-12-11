@@ -654,6 +654,22 @@ Through the +475 s capture, the copy path logged 52,617 MiB cumulatively copied 
 
 The shared run continued to the bank teller and ended at its 1,120-second wall-clock bound with zero logged Metal command errors. From +860 to +1,000 game seconds it measured 9.70 median rendered FPS, a 250.9 ms p95, a 430.7 ms p99 and a longest interval of 767.8 ms. Peak Metal allocation was 8,827 MiB and system swap peaked at 8,199 MiB over the full run. The counter and hood highlights remained clipped. The control ended earlier, so there is no matched bank comparison on this build. Keep shared staging opt-in pending a repeat of the transition and bank windows.
 
+#### Whole texture reads through the bank
+
+Repeat the visible bank route with the same fresh test save, Wine 11 runtime, Series S profile, 1280×720 input and 1920×1080 spatial MetalFX. Set `MIX_METAL_FRAMEGEN=0`, `MIX_LARP_SHARE_RETAINED_STAGING=1`, and `MIX_METAL_PRESENT_SAMPLES=1` in both arms. Change `MIX_LARP_REUSE_WHOLE_READ` from 0 to 1 in the trial. Use a 1,120-second bound and capture at +400, +475, +605, +655, +895, +945 and +960 game seconds. Keep the input route and initial test profile identical.
+
+Both arms validated 28,163 of 28,164 pipeline records with zero archive write failures and reused their prepared receipts for gameplay. The remaining program uses a compute wave halt. The existing DirectStorage decoded cache served both runs with appends disabled. The trial started near its 8 GiB disk reserve and later overlapped a background file deletion. The control used a 512 GiB reserve to keep appends disabled with more disk space available. Treat the results as one comparison under those conditions.
+
+| Capture window | Median rendered FPS, control → trial | P95 frame time | P99 frame time | Longest gap | Streamed staging peak |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prison cell, +400–475 s | 10.69 → 13.02 | 182.6 → 150.6 ms | 295.5 → 378.6 ms | 516.1 → 660.0 ms | 82 → 608 MiB |
+| Cell to corridor, +475–605 s | 11.31 → 10.69 | 142.9 → 181.2 ms | 184.9 → 214.6 ms | 338.2 → 303.0 ms | 144 → 30 MiB |
+| Teller aim prompt, +945–960 s | 12.69 → 7.21 | 109.2 → 168.7 ms | 147.9 → 195.9 ms | 158.4 → 195.9 ms | 0 → 0 MiB |
+
+The +475 s captures show similar cell views with the hair, uniform and furnishings visible. Both dayroom captures still show mottled hair and dark faces. The control reached the bank sooner, so the wider +860–1000 s window covers different mixes of scenes. The +945 and +960 captures show the teller with the aim prompt in both arms, at slightly different angles. The hood and counter highlights clip in both.
+
+Peak process RSS was 3,594 → 3,768 MiB and peak driver allocation was 11,143 → 10,588 MiB. System swap peaked at 8,219 → 8,079 MiB. The trial recovered from two discarded Metal command buffers in the opening, and the control logged zero. Keep whole-read reuse off in the standard profile while measuring staging and GPU time independently.
+
 #### Streamed mip extent comparison
 
 Both visible runs used `92b27727` on the base M4 with 16 GB, 1080p spatial MetalFX, `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, and the same script and isolated starting profile. Set `MIX_LARP_MATCH_MIP_EXTENT=0` for the control and `1` for the trial. Each arm ended at the 780-second bound. Pass `--set MIX_PREWARM=1` to the benchmark to prepare each arm with the full environment before timing it, then verify that the timed launch reused the receipt. With `MIX_PREBUILD_PACK_COMPUTE=1`, both preparation passes resolved 28,161 of 28,164 pack records with zero archive queue skips and zero rescue drops.

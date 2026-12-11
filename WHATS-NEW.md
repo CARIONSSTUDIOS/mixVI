@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Whole texture reads through the bank (11 December 2026)
+
+Both visible Wine 11 runs reached the teller with 1080p spatial MetalFX and frame generation off. The whole-read trial rendered faster in the prison cell and slower at the teller. It remains opt-in. Bank highlights still clipped and peak system swap reached about 8 GiB in both runs. [Replay and conditions](docs/reproduce-mixvi.md#whole-texture-reads-through-the-bank)
+
 ## Optical-flow frame generation safeguards (11 December 2026)
 
 Frame generation uses the current rendered image when the flow for that same frame pair fails the motion checks. Below about 15 rendered FPS, it skips interpolation and primes fresh history when the cadence recovers. The opt-in generator keeps spatial MetalFX at 1080p. [Opening comparison and verification](docs/reproduce-mixvi.md#optical-flow-motion-check)

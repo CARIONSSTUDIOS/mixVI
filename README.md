@@ -10,6 +10,8 @@ The checkout contains the runtime source, build scripts and launcher. A fresh se
 
 On Wine 11 under Rosetta 2, opt-in texture upload priority restored the affected skin in three opening replays at 1080p spatial MetalFX. A separate opt-in shared-staging run reached the teller with zero logged Metal command errors through that checkpoint. It measured 12.63 median rendered FPS in the prison cell and 9.70 across the bank sequence. Long transition stalls, high swap and clipped bank highlights remain. [Opening replay](docs/reproduce-mixvi.md#opening-character-pipeline-readiness) · [Shared-staging replay](docs/reproduce-mixvi.md#wine-11-repeat-through-the-prison)
 
+In a longer Wine 11 comparison, moving completed whole texture reads directly into upload staging improved prison-cell throughput from 10.69 to 13.02 rendered FPS. The same trial had worse frame pacing at the teller and used more CPU staging at the prison checkpoint. Both runs reproduced the clipped bank highlights. The switch stays opt-in. [Whole-read replay](docs/reproduce-mixvi.md#whole-texture-reads-through-the-bank)
+
 The 10 December clean rebuild passed the native Metal tests and rendered the opening arrest scene through MetalFX at 1080p. The opening sample ran at 13.5 median FPS, below the 20–30 FPS target. The prelaunch pass using the shader archive and the title executable resolved 27,177 of 28,164 pipeline records. [Rebuild results](docs/reproduce-mixvi.md#clean-rebuild-of-10-december-2026)
 
 The standard mixVI Metal prebuild resolves 28,161 of 28,164 pipeline records with the documented title files. This includes three compute pipelines reconstructed from the pack's own code and metadata. All render-state descriptions now resolve, and support for uncompressed native shader metadata recovered four graphics records. The prison replay with the prepared cache restored the character's hair and shoulders at the checkpoint. [Preparation results](docs/reproduce-mixvi.md#shadow-rasterizer-coverage) · [Prison replay](docs/reproduce-mixvi.md#prison-character-check-after-shader-preparation)
@@ -20,7 +22,7 @@ On macOS 26, the opt-in `MIX_PREBUILD_PACK_GRAPHICS=1` prepared 28,163 of 28,164
 
 The opt-in DirectStorage worker handles now close when the title releases their file. All 35 DirectStorage tests passed under Wine and Rosetta 2. A fresh shader pass and strict Metal pipeline validation preserved the opening priorities at 1080p spatial MetalFX. [DirectStorage verification](docs/reproduce-mixvi.md#directstorage-worker-handles)
 
-The latest MetalFX rollback removes the experimental frame-generation path after startup faults and gameplay hangs. The standard profile continues to use spatial MetalFX at 1920×1080. [Change history](WHATS-NEW.md#metalfx-startup-rollback-11-december-2026)
+The standard profile uses spatial MetalFX at 1920×1080. The optional optical-flow generator displays the rendered image when motion checks fail or the rendered rate is below about 15 FPS. [Frame generation verification](docs/reproduce-mixvi.md#optical-flow-motion-check)
 
 Opening newer archive shards first shortened a mixed-cache prebuild from 148 to 90 seconds on the base M4. The launcher uses that order during preparation. Gameplay keeps number order after the newest-first trial hit a 3.2-second stall. [Archive ordering replay](docs/reproduce-mixvi.md#pipeline-archive-order-after-a-rebuild)
 

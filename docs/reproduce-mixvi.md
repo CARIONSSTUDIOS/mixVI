@@ -912,6 +912,27 @@ The per-worker option also applies to packed SSD pages selected by `MIX_DSTORAGE
 
 For a visible packed-cache comparison, set `MIX_DSTORAGE_TRACE_FILE` to the title's archive path and `MIX_LOG=info,mix_hle::asset_reads=trace` to record completed reads. Use `tools/macos/pack-dstorage-cache.sh` to copy the selected ranges to the internal SSD. Point `MIX_DSTORAGE_READ_CACHE` at that local cache in both arms. Toggle the worker handle option and compare SSD hits, read time and frame gaps on the same route. Keep the packed data and trace outside Git.
 
+### Decoded cache checksum
+
+The decoded DirectStorage store verifies each hit before copying the bytes into the destination. Set `MIX_DSTORAGE_FAST_STORE_CRC=1` to try the eight-byte checksum. It preserves the file format and validates every record with the same CRC-32. The `MIX_DSTORAGE_STAGE_STATS=1` logs give separate `store_read` and `store_crc` measurements.
+
+The base M4 ran an x86-64 checksum fixture under Rosetta 2 with matching reference checksums, byte offsets and tail lengths. It measured 432.6 → 1,829.7 MiB/s on 64 KiB records and 437.3 → 1,773.3 MiB/s on 4 MiB records read from memory. All 38 DirectStorage tests passed with the option enabled under Wine and Rosetta 2. The launcher test switched the checksum mode without invalidating its preparation receipt.
+
+For a gameplay comparison, use the same populated store and recorded route in both arms. Start with the same free-space reserve and keep archive reads, cache hits and frame-time distributions together when interpreting the result.
+
+In two 210-second visible runs, the only playback option changed was `MIX_DSTORAGE_FAST_STORE_CRC`. Both used Wine 11, a 512 GiB cache write reserve and 1080p spatial MetalFX with frame generation off. Both reused prepared receipts covering 28,163 of 28,164 pipelines. The +110 s captures showed the same arrest close-up, and each run served more than 226,000 decoded cache hits with zero bad records, zero appends and zero Metal command errors.
+
+| Opening, +105–165 game seconds | Control | Faster checksum |
+| --- | ---: | ---: |
+| Mean checksum time per hit | 301.1 µs | 78.9 µs |
+| Mean decoded cache read time per hit | 306.9 µs | 330.5 µs |
+| Median rendered FPS | 10.68 | 11.13 |
+| P95 / P99 frame time | 146.8 / 202.6 ms | 137.4 / 207.3 ms |
+| Longest gap | 334.5 ms | 272.4 ms |
+| Peak Metal allocation in the window | 7,462 MiB | 7,390 MiB |
+
+Across the full runs, peak process RSS moved from 3,810 to 4,330 MiB and system swap peaked at 6,661 and 6,512 MiB. Starting swap differed by 374 MiB. The lower checksum cost is measurable in this pair. Repeat alternating runs before attributing the small FPS difference, and leave the switch opt-in.
+
 ### larp's code patches and the DirectStorage store
 
 Two pieces of larp (a GPL-3.0 Windows fork of VIctory, GIMZZY build) run on the Mac. The standard launcher turns both on when it can.

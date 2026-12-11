@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 
-use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
+use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, stage_stats};
 
 const MAGIC: &[u8; 16] = b"mixvi dstorage\0\0";
 /// The layout of the two files and what a key means.
@@ -511,20 +511,71 @@ fn fnv(bytes: &[u8]) -> u64 {
 }
 
 /// CRC-32 (IEEE 802.3, reflected), as zlib computes it.
-fn crc32(bytes: &[u8]) -> u32 {
-    static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
-    let table = TABLE.get_or_init(|| {
-        let mut t = [0u32; 256];
-        for (i, slot) in t.iter_mut().enumerate() {
-            let mut c = i as u32;
-            for _ in 0..8 {
-                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-            }
-            *slot = c;
+const fn crc_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0; 256]; 8];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut crc = byte as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 { 0xEDB8_8320 ^ (crc >> 1) } else { crc >> 1 };
+            bit += 1;
         }
-        t
-    });
-    !bytes.iter().fold(!0u32, |c, &b| table[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8))
+        tables[0][byte] = crc;
+        byte += 1;
+    }
+    let mut table = 1;
+    while table < 8 {
+        let mut byte = 0;
+        while byte < 256 {
+            let crc = tables[table - 1][byte];
+            tables[table][byte] = tables[0][(crc & 0xff) as usize] ^ (crc >> 8);
+            byte += 1;
+        }
+        table += 1;
+    }
+    tables
+}
+
+static CRC_TABLES: [[u32; 256]; 8] = crc_tables();
+
+fn crc32_tail(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        crc = CRC_TABLES[0][((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8);
+    }
+    !crc
+}
+
+fn crc32_bulk(bytes: &[u8]) -> u32 {
+    let (words, tail) = bytes.as_chunks::<8>();
+    let mut crc = !0u32;
+    for &word in words {
+        let [a, b, c, d, e, f, g, h] = (u64::from_le_bytes(word) ^ u64::from(crc)).to_le_bytes();
+        crc = CRC_TABLES[7][a as usize]
+            ^ CRC_TABLES[6][b as usize]
+            ^ CRC_TABLES[5][c as usize]
+            ^ CRC_TABLES[4][d as usize]
+            ^ CRC_TABLES[3][e as usize]
+            ^ CRC_TABLES[2][f as usize]
+            ^ CRC_TABLES[1][g as usize]
+            ^ CRC_TABLES[0][h as usize];
+    }
+    crc32_tail(crc, tail)
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    static FAST: OnceLock<bool> = OnceLock::new();
+    if *FAST.get_or_init(|| {
+        let on = std::env::var_os("MIX_DSTORAGE_FAST_STORE_CRC").is_some_and(|value| value == "1");
+        if on {
+            tracing::info!("MIX_DSTORAGE_FAST_STORE_CRC=1: check decoded store records eight bytes at a time");
+        }
+        on
+    }) {
+        crc32_bulk(bytes)
+    } else {
+        crc32_tail(!0, bytes)
+    }
 }
 
 /// What decides a request's bytes.
@@ -657,7 +708,11 @@ impl Wanted<'_> {
                     .open(&store.data)
                     .ok()
             });
-            file.as_ref().map(|f| read_all_at(f, &mut record, loc.offset).is_ok())
+            file.as_ref().map(|file| {
+                stage_stats::time(stage_stats::STORE_READ, record.len(), || {
+                    read_all_at(file, &mut record, loc.offset).is_ok()
+                })
+            })
         });
         let Some(read) = read else {
             return Err(Unread::NoReader);
@@ -668,7 +723,9 @@ impl Wanted<'_> {
             && record[4..8] == loc.path_len.to_le_bytes()
             && record[8..RECORD_HEAD] == self.key.0
             && record[RECORD_HEAD..start] == *self.file.path.as_bytes()
-            && crc32(&record[start..]) == loc.crc;
+            && stage_stats::time(stage_stats::STORE_CRC, loc.len as usize, || {
+                crc32(&record[start..]) == loc.crc
+            });
         if ok { Ok(Stored { record, start }) } else { Err(Unread::Bad) }
     }
 
@@ -742,6 +799,19 @@ mod tests {
     fn crc32_matches_zlib() {
         assert_eq!(crc32(b""), 0);
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn bulk_crc_agrees_with_bytewise_at_every_alignment_and_tail() {
+        let bytes: Vec<u8> = (0..4104u32)
+            .map(|index| (index.wrapping_mul(0x9e37_79b9) >> 8) as u8)
+            .collect();
+        for offset in 0..8 {
+            for len in (0..80).chain([257, 4095, 4096]) {
+                let slice = &bytes[offset..offset + len];
+                assert_eq!(crc32_bulk(slice), crc32_tail(!0, slice));
+            }
+        }
     }
 
     #[test]

@@ -1288,7 +1288,8 @@ extern "system" fn close(this: QueueRef) {
 }
 
 /// Worker time by stage (`MIX_DSTORAGE_STAGE_STATS=1`, off by default):
-/// reads, zlib inflates and BCPack decodes, in nanoseconds and destination
+/// archive reads, zlib inflates, BCPack decodes and decoded-cache reads
+/// and checksums, in nanoseconds and destination
 /// bytes, summed over every worker and logged about every five seconds, to
 /// show which stage keeps the streaming workers busy.
 mod stage_stats {
@@ -1299,10 +1300,12 @@ mod stage_stats {
     pub(super) const READ: usize = 0;
     pub(super) const INFLATE: usize = 1;
     pub(super) const BCPACK: usize = 2;
-    const NAMES: [&str; 3] = ["read", "inflate", "bcpack"];
-    static NS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-    static BYTES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-    static COUNT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    pub(super) const STORE_READ: usize = 3;
+    pub(super) const STORE_CRC: usize = 4;
+    const NAMES: [&str; 5] = ["read", "inflate", "bcpack", "store_read", "store_crc"];
+    static NS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+    static BYTES: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+    static COUNT: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
     static LAST_MS: AtomicU64 = AtomicU64::new(0);
 
     pub(super) fn on() -> bool {
@@ -1358,13 +1361,15 @@ mod stage_stats {
             return;
         }
         let window = now.saturating_sub(last).max(1) as f64 / 1000.0;
-        let take = |a: &[AtomicU64; 3]| [0, 1, 2].map(|i| a[i].swap(0, Ordering::Relaxed));
+        let take = |a: &[AtomicU64; NAMES.len()]| -> [u64; NAMES.len()] {
+            std::array::from_fn(|i| a[i].swap(0, Ordering::Relaxed))
+        };
         let (ns, bytes, count) = (take(&NS), take(&BYTES), take(&COUNT));
         let (near, all) = (NEAR.swap(0, Ordering::Relaxed), ALL.swap(0, Ordering::Relaxed));
         tracing::info!(near, all, "dstorage reads starting within 64 KiB after a recent read of the same file");
-        for i in 0..3 {
+        for (i, name) in NAMES.iter().enumerate() {
             tracing::info!(
-                stage = NAMES[i],
+                stage = *name,
                 busy_s_per_s = format_args!("{:.2}", ns[i] as f64 / 1e9 / window),
                 mib_per_s = format_args!("{:.1}", bytes[i] as f64 / 1048576.0 / window),
                 requests = count[i],

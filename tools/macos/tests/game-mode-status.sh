@@ -58,4 +58,14 @@ run_case 0 19 19
 run_case 0 signal 143
 run_case 23 0 23
 run_case unreadable 0 1 "$fixture/missing.sh"
+
+# Calling the wrapper from the checkout must reuse the signed host just made
+# by the absolute-path launches above.
+host="$fixture/mixVI.app/Contents/MacOS/mixVI"
+host_inode=$(stat -f %i "$host")
+(
+    cd "$repo"
+    /bin/bash tools/macos/run-game-mode.sh "$fixture/bin/wine" "$fixture/mixVI.app"
+)
+[ "$(stat -f %i "$host")" = "$host_inode" ]
 printf 'Game Mode launch status and diagnostics passed\n'

@@ -23,7 +23,8 @@ elif [ -f "$HOME/Library/Application Support/mixVI/launcher.icns" ]; then
 fi
 
 fingerprint=$(
-    shasum -a 256 "$app_src" "$0"
+    # shasum prints filenames too. Use the same path for CLI and app callers.
+    shasum -a 256 "$app_src" "$script_dir/run-game-mode.sh"
     if [ -n "$custom_icon" ]; then shasum -a 256 "$custom_icon"; fi
 )
 

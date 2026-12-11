@@ -236,7 +236,7 @@ pub(crate) fn note_unrouted() {
 pub(crate) fn issued(handle: u64) {
     with(|s| {
         if let Ok(events) = s.mips.issued(handle) {
-            apply(s, events);
+            apply(s, events, false);
         }
     });
 }
@@ -251,10 +251,12 @@ pub(crate) fn is_read_buffer(at: usize, len: usize) -> bool {
 /// [`stream_ahead`] on, a change this completes is handed over now, on this
 /// thread, instead of at the frame's next refresh ([`hand_over`]).
 pub(crate) fn landed(at: usize, len: usize, ok: bool) {
+    static REUSE_WHOLE_READ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let reuse_whole_read = *REUSE_WHOLE_READ.get_or_init(|| crate::switch::on("MIX_LARP_REUSE_WHOLE_READ"));
     let completed = with(|s| {
         let before = s.ready.len();
         let events = s.mips.landed(at, len, ok);
-        apply(s, events);
+        apply(s, events, reuse_whole_read);
         // `apply` pushes a change of a handle when its last read lands, so a
         // longer ready list is a change that is whole now.
         stream_ahead() && s.ready.len() > before
@@ -264,7 +266,7 @@ pub(crate) fn landed(at: usize, len: usize, ok: bool) {
     }
 }
 
-fn apply(s: &mut State, events: Vec<Event>) {
+fn apply(s: &mut State, events: Vec<Event>, reuse_whole_read: bool) {
     for e in events {
         match e {
             Event::Landed { handle, offset, bytes, failed, .. } => {
@@ -273,6 +275,13 @@ fn apply(s: &mut State, events: Vec<Event>) {
                 }
                 if let Some(h) = s.handles.get_mut(&handle) {
                     let size = h.size;
+                    if reuse_whole_read && !failed && offset == 0 && bytes.len() == size {
+                        // A completed read owns the whole range. An in-flight upload
+                        // can keep its previous snapshot without cloning it for this write.
+                        h.staging = Some(StagingBytes::Owned(bytes));
+                        WHOLE_READ_REUSED_BYTES.fetch_add(size as u64, Ordering::Relaxed);
+                        continue;
+                    }
                     let staging = h.staging.get_or_insert_with(|| StagingBytes::Owned(vec![0u8; size]));
                     let at = offset as usize;
                     let end = (at + bytes.len()).min(staging.len());
@@ -466,6 +475,7 @@ static AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 static AHEAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SPENT_ROOM_DRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MATERIAL_PROMOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WHOLE_READ_REUSED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RETAINED_STAGING_SNAPSHOT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RETAINED_STAGING_COPY_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Textures made for a handle that already had one: a change grew it because
@@ -1374,6 +1384,7 @@ fn emit_report(n: ReportSnapshot) {
         staging_mib,
         staging_loaded_mib,
         staging_streamed_mib,
+        whole_read_reused_mib = WHOLE_READ_REUSED_BYTES.swap(0, Ordering::Relaxed) >> 20,
         retained_staging_snapshot_mib = RETAINED_STAGING_SNAPSHOT_BYTES.swap(0, Ordering::Relaxed) >> 20,
         retained_staging_copy_mib = RETAINED_STAGING_COPY_BYTES.swap(0, Ordering::Relaxed) >> 20,
         views_shown = VIEWS_SHOWN.swap(0, Ordering::Relaxed),
@@ -1414,7 +1425,7 @@ pub(crate) fn hand_out_loaded(desc: [u32; 14], memory: usize, size: u64) -> Opti
         }
         s.loaded.insert(handle);
         if let Ok(events) = s.mips.issued(handle) {
-            apply(s, events);
+            apply(s, events, false);
         }
     });
     Some(handle)
@@ -2132,9 +2143,35 @@ mod staging_tests {
 
                 apply(&mut state, vec![Event::Landed {
                     handle, change: 2, offset: 1, bytes: vec![8, 9], failed: false,
-                }]);
+                }], true);
                 assert_eq!(snapshot, &[1, 2, 3, 4]);
                 assert_eq!(state.handles[&handle].staging.as_deref(), Some(&[1, 8, 9, 4][..]));
+            }
+        }
+    }
+
+    #[test]
+    fn whole_read_reuse_preserves_the_previous_upload_snapshot() {
+        for reuse in [false, true] {
+            for failed in [false, true] {
+                let handle = 1;
+                let mut state = State::default();
+                let mut resource = test_handle(None, vec![1, 2, 3, 4]);
+                let snapshot = resource.staging.as_mut().expect("initial staging").share();
+                state.handles.insert(handle, resource);
+
+                let bytes = vec![5, 6, 7, 8];
+                let read_address = bytes.as_ptr();
+                apply(&mut state, vec![
+                    Event::Landed { handle, change: 2, offset: 0, bytes, failed },
+                    Event::Complete { handle, change: 2, first: 0 },
+                ], reuse);
+
+                let staging = state.handles[&handle].staging.as_deref().expect("updated staging");
+                assert_eq!(staging.as_ptr() == read_address, reuse && !failed);
+                assert_eq!(staging, &[5, 6, 7, 8]);
+                assert_eq!(&*snapshot, &[1, 2, 3, 4]);
+                assert_eq!(state.ready, vec![(handle, 0)]);
             }
         }
     }
@@ -2297,7 +2334,7 @@ mod staging_tests {
         assert_eq!(state.handles[&3].staging.as_deref(), Some(&[3; 16][..]));
 
         // A completion can arrive while the drain works outside the lock.
-        apply(&mut state, vec![Event::Complete { handle: 2, change: 1, first: 0 }]);
+        apply(&mut state, vec![Event::Complete { handle: 2, change: 1, first: 0 }], false);
         install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0);
         let next = take(&mut state, usize::MAX, false);
         assert_eq!(

@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Compute pipelines from the shader pack (11 December 2026)
+
+The standard mixVI launch profile prepares three additional compute pipelines from the shader pack. The base M4 resolved 28,161 of 28,164 records with this setting. [Pipeline coverage](docs/reproduce-mixvi.md#shadow-rasterizer-coverage)
+
 ## Opening character pipelines (11 December 2026)
 
 The mixVI launcher now restores saved pipeline priorities during preparation. The base M4 replay with saved priorities logged no missed draw deadlines for head, skin, or eye pipelines, down from eight without the list. Both faces were visible in the arrest close-up. [Opening comparison](docs/reproduce-mixvi.md#opening-character-pipeline-readiness)

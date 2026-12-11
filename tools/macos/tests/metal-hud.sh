@@ -35,8 +35,8 @@ fi
 EOF
 cat > "$fixture/tools/macos/prewarm-metal.sh" <<'EOF'
 [ "${FIXTURE_PREPARE_FAIL:-0}" != 1 ] || exit 3
-if [ "${FIXTURE_CHECK_EARLY_SEED:-0}" = 1 ]; then
-    printf 'early seed %s\n' "${MIX_PREWARM_SEED_EARLY-unset}"
+if [ "${FIXTURE_CHECK_PREWARM_PROFILE:-0}" = 1 ]; then
+    printf 'early seed %s\npack compute %s\n' "${MIX_PREWARM_SEED_EARLY-unset}" "${MIX_PREBUILD_PACK_COMPUTE-unset}"
     exit 0
 fi
 if [ "${MIX_PREWARM_REBUILD:-0}" = 1 ]; then
@@ -61,7 +61,7 @@ chmod +x "$fixture/bin/cargo" "$fixture/wine/bin/wine"
 touch "$fixture/converter" "$fixture/shader-pack"
 unset MTL_HUD_ENABLED MIX_METAL_HUD MIX_METAL_FPS_OVERLAY MIX_ALPHA_LIGHT MIX_GAME_MODE
 unset MIX_PREWARM_REBUILD MIX_BVH_BUILDER
-unset MIX_PREWARM_SEED_EARLY
+unset MIX_PREWARM_SEED_EARLY MIX_PREBUILD_PACK_COMPUTE
 unset MIX_METAL_EXTEND_ARCHIVE MIX_METAL_PREBUILD_ARCHIVE
 export PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export WINE="$fixture/wine/bin/wine" MIX_METAL_DLL=fixture
@@ -105,8 +105,12 @@ run unset 1 0' fixture.exe
 unset MIX_ALPHA_LIGHT
 MIX_METAL_HUD=1 check 'translate unset 1 1' --prebuild "$fixture/shader-pack"
 MIX_METAL_HUD=1 check 'prewarm unset 1' --prepare fixture.exe
-(FIXTURE_CHECK_EARLY_SEED=1 check 'early seed 1' --prepare fixture.exe)
-(FIXTURE_CHECK_EARLY_SEED=1 MIX_PREWARM_SEED_EARLY=0 check 'early seed 0' --prepare fixture.exe)
+(FIXTURE_CHECK_PREWARM_PROFILE=1 check 'early seed 1
+pack compute 1' --prepare fixture.exe)
+(FIXTURE_CHECK_PREWARM_PROFILE=1 MIX_PREWARM_SEED_EARLY=0 MIX_PREBUILD_PACK_COMPUTE=0 check 'early seed 0
+pack compute 0' --prepare fixture.exe)
+(FIXTURE_CHECK_PREWARM_PROFILE=1 MIX_MIXVI_PROFILE=0 check 'early seed unset
+pack compute unset' --prepare fixture.exe)
 if FIXTURE_PREPARE_FAIL=1 MIX_GAME_MODE=0 sh "$fixture/tools/macos/play-main-mac.sh" fixture.exe > "$fixture/failed-play"; then
     echo 'play unexpectedly succeeded after failed preparation' >&2
     exit 1

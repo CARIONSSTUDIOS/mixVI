@@ -687,7 +687,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                 } else {
                     if cur == 0 {
                         let texture = if n >= w {
-                            // 0x140123043: the first residency, whole.
+                            // the first residency, whole.
                             let size = t.round_size(u32::from(class.pages(class.first(w))) << 12);
                             fresh_range(t, texinfo, class.first(w), size, class.size(), &mut counter)
                         } else {
@@ -705,7 +705,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
                         }
                         entry.set_memory(texture);
                     } else if n >= w {
-                        // 0x140123015: whole -> whole.
+                        // whole -> whole.
                         let size = t.round_size(u32::from(class.pages(class.first(w))) << 12);
                         let handle = hand_out_whole(t, texinfo, class, class.first(w), size, t.name_hash(texinfo), &mut counter);
                         entry.set_memory(handle);
@@ -1487,7 +1487,7 @@ fn tls_ready(t: &At) {
     }
 }
 
-/// In place of `tex_hashed_texture_readback_once_q()` 0x140123730: the one
+/// In place of `tex_hashed_texture_readback_once_q()`: the one
 /// mip texture the title's CPU reads, read once into the title's table of
 /// 16-byte texels. The title copied the texture's memory to the readback
 /// item's buffer on the card and read it three frames later; the layer
@@ -1621,7 +1621,7 @@ extern "system" fn readback_once() -> u64 {
 }
 
 /// The reader's item freed (its copy destination +0x50, then the item) and
-/// the done flag set: 0x140123876.
+/// the done flag set.
 fn finish_readback(t: &At, item: usize) {
     let g = &t.m.globals;
     tls_ready(t);
@@ -1634,7 +1634,7 @@ fn finish_readback(t: &At, item: usize) {
     }
 }
 
-/// In place of `tex_init_loaded_q(texture, &map) -> texture` 0x140325090: a
+/// In place of `tex_init_loaded_q(texture, &map) -> texture`: a
 /// loaded texture's place, the title's lines in the title's order; where
 /// the title passed the texture's memory to `tex_create_d3d_resource`, a
 /// loaded handle for the description as it then stands, with the bytes at
@@ -1680,7 +1680,6 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
                 }
             }
         }
-        // 0x140325118
         let memory = get::<u64>(tex + 0x18);
         let handle = if memory == 0 || layer::is_handle(memory) {
             warn(Warn::LoadedMemory, || {
@@ -1701,7 +1700,6 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
         let mut placement = Block::<48>::new();
         placement.u64(0x10, handle.unwrap_or(memory));
         placement.u64(0x18, u64::from(size));
-        // 0x140325141
         let created = t.call4(c.create_resource, texture, placement.at() as u64, 0, 0) as u8 != 0;
         if let Some(handle) = handle {
             layer::field_names(handle, get::<u64>(tex + 0x18) == handle);
@@ -1709,7 +1707,6 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
         if !created {
             unreached(0x1_4032_522D, "tex_create_d3d_resource failed for a loaded texture");
         }
-        // 0x140325152
         t.call1(c.view_init, get::<u64>(tex + 0x28));
         let srv = get::<usize>(tex + 0x28);
         // 0x14032515B: the view's kind by dimension.
@@ -1717,18 +1714,14 @@ extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
         let (dimension, kind) = match get::<u8>(tex + 0x3E) {
             // 0x1403251EF
             0 => (0u8, if array <= 1 && flags13 >= 0 { 0x20u8 } else { 0x30 }),
-            // 0x140325244
             1 if get::<u8>(tex + 0x41) != 0 => (1, if array <= 1 && flags13 >= 0 { 0x50 } else { 0x70 }),
-            // 0x140325179
             1 => (1, if array <= 1 && flags13 >= 0 { 0x40 } else { 0x60 }),
             // 0x14032520D
             2 => (2, if array <= 6 && flags13 >= 0 { 0x80 } else { 0x90 }),
             // 0x14032523B
             3 => (3, 0xA0),
-            // 0x140325262
             _ => (4, 0x10),
         };
-        // 0x140325199
         put::<usize>(srv + 8, tex);
         put::<u8>(srv + 0x10, kind | dimension);
         put::<u32>(srv + 0x12, u32::MAX);
@@ -2598,23 +2591,19 @@ extern "system" fn wind_levels(entry: u64) -> u64 {
                 return texture;
             }
         }
-        // 0x140978331
         let count = if get::<u32>(e + 0xD8) >= levels {
             0
         } else {
-            // 0x140978342
             t.call2(c.array_reserve, (e + 0xD8) as u64, u64::from(levels));
             get::<u32>(e + 0xDC)
         };
         if count != levels {
-            // 0x140978371
             let items = get::<usize>(e + 0xE0);
             std::ptr::write_bytes((items + 8 * count as usize) as *mut u8, 0, 8 * levels.wrapping_sub(count) as usize);
         }
         put::<u32>(e + 0xDC, levels);
         let handle = loaded_handle(texture as usize);
         for level in 0..levels {
-            // 0x140978391
             let cache = t.call1(c.new16, 0x1010) as usize;
             if cache != 0 {
                 // 0x1409783AA

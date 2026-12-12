@@ -47,7 +47,7 @@ pub struct Input {
     /// 1.0 is full stick deflection from 60 px of motion between two polls.
     pub mouse_sensitivity: f32,
     /// Lifts any non-zero mouse deflection past the title's own stick dead
-    /// zone (Rockstar titles use about 0.15 to 0.22).
+    /// zone (titles commonly use about 0.15 to 0.22).
     pub mouse_deadzone: f32,
     /// The key that flips the layer at once and sends nothing (`` ` ``, under
     /// Esc, by default), to resync after a cutscene. It is in no table, so it

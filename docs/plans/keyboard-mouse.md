@@ -211,7 +211,7 @@ Nothing from the game's files goes into git: the key pictures are drawn by us.
 - Curve: linear. The title already applies its own stick acceleration and
   possibly aim assist, and a curve on top compounds both. Add `mouse_curve` only
   if the manual check says aiming is twitchy.
-- Dead zone: the title ignores small stick deflections (Rockstar titles use about
+- Dead zone: the title ignores small stick deflections (titles commonly use about
   0.15 to 0.22), which would swallow slow mouse moves. Any non-zero stick value
   is lifted past `mouse_deadzone` (default 0.15, radial), so the slowest mouse
   move still turns the view. The manual check tunes it.

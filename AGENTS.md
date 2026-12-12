@@ -1,7 +1,7 @@
 # Notes for AI coding agents
 
-- **What this is:** MIXVI uses the Mix runtime, derived from VIctory, for the Xbox Series build of the title. The Windows x86-64 executable runs on Apple Silicon under CrossOver Wine and Rosetta 2. The MIXVI profile uses the native Metal backend. Rust workspace. The MIXVI working branch is `main`.
-- **Start with:** `README.md` (status, how to run), `DEVELOPING.md` (rules, measuring), `WHATS-NEW.md` (latest changes), `docs/macos.md` (every Mac problem and fix), `docs/architecture.md` (Mix's design).
+- **What this is:** MIXVI uses the Mix runtime, derived from VIctory, for the Xbox Series build of the title. The Windows x86-64 executable runs on Apple Silicon under CrossOver Wine and Rosetta 2. The MIXVI profile uses the native Metal backend. Rust workspace. The MIXVI integration branch is `dev`.
+- **Start with:** `README.md` (status, how to run), `CONTRIBUTING.md` (branch and review rules), `DEVELOPING.md` (rules, measuring), `WHATS-NEW.md` (latest changes), `docs/macos.md` (every Mac problem and fix), `docs/architecture.md` (Mix's design).
 - **Code map:**
   - `crates/mix_loader`: maps and patches the game image.
   - `crates/mix_hle`: the console runtime.
@@ -15,8 +15,10 @@
   - `tools/macos/play-main-mac.sh <exe>` (run with the measured settings)
 - **Hard rule:** nothing from the game in git (executables, shaders, textures, keys, dumps, screenshots). The game files are the user's own, outside the repository.
 - **Conventions:**
-  - Develop and publish MIXVI changes on `main` from this checkout.
-  - Merge verified PR fixes directly. Put other safe PR changes behind an opt-in `MIX_*` switch. Reject harmful changes only. See [the review rules](DEVELOPING.md#pull-requests).
+  - Create feature and fix branches from `dev` and target `dev` in the PR. Use PRs for all changes to `dev` and `main`.
+  - Leave merges into `dev` and `main` to repository owners. Owners merge into `dev` after review and successful checks.
+  - For `main`, the PR must come from this repository's `dev`. Owners merge only after approval, passing CI, and recorded verification for the current revision. Include applicable Mac runtime or gameplay checks.
+  - Put safe experimental or hardware-specific PR changes behind an opt-in `MIX_*` switch. Reject harmful changes only. See [the review rules](DEVELOPING.md#pull-requests).
   - After merging a collaborator fix, immediately apply it to the local MIXVI app in this checkout. Rebuild the affected components, refresh any invalidated shader or pipeline cache, and verify the normal launcher before reporting the update.
   - Use the standard prepared caches for normal gameplay. Use `MIX_PREWARM_REBUILD=1` when a comparison calls for a fresh translation and pipeline rebuild.
   - One fix per commit, with its source at the start of the message (`from <fork> <hash>:` or `mac:`).

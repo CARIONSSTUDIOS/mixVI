@@ -2,8 +2,9 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
   push:
-    branches: [main]
+    branches: [dev, main]
   workflow_dispatch:
 
 permissions:
@@ -21,6 +22,16 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
+      - name: Verify release PR source
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [[ "$HEAD_REF" != dev || "$HEAD_REPOSITORY" != "$GITHUB_REPOSITORY" ]]; then
+            echo "::error::Release PRs into main must come from this repository's dev branch. Target dev for feature and fix PRs."
+            exit 1
+          fi
       - uses: actions/checkout@v5
       # Install the version and components pinned in rust-toolchain.toml
       # and put that toolchain first on PATH for later steps.

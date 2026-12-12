@@ -32,6 +32,21 @@ if [ "${MIX_MIXVI_PROFILE:-0}" = 1 ]; then
   d MIX_PREWARM_REBUILD 0
   d MIX_PREWARM_SEED_EARLY 1
   d MIX_PREBUILD_PACK_COMPUTE 1
+  # The base M4 profile has validated both Metal 4 archive writers and the
+  # packed graphics records. Launch only after their writes are confirmed.
+  if [ "$MIX_GPU" = metal ] && [ "${MIX_METAL_EXTEND_ARCHIVE-1}" = 1 ] &&
+      [ "${MIX_METAL_PREBUILD_ARCHIVE-1}" = 1 ] && [ "${MIX_METAL4_PREBUILD_ARCHIVE-1}" = 1 ] &&
+      [ "${MIX_METAL4_PREBUILD_MESH-1}" = 1 ] && [ "${MIX_PREBUILD_PACK_GRAPHICS-1}" = 1 ] &&
+      [ "$(sysctl -n machdep.cpu.brand_string 2>/dev/null)" = 'Apple M4' ]; then
+    macos_version=$(sw_vers -productVersion)
+    if [ "${macos_version%%.*}" -ge 26 ] 2>/dev/null; then
+      d MIX_METAL4_PREBUILD_ARCHIVE 1
+      d MIX_METAL4_PREBUILD_MESH 1
+      d MIX_PREBUILD_PACK_GRAPHICS 1
+      d MIX_METAL_STRICT_ARCHIVE_WRITES 1
+      d MIX_PREWARM_RETRY_ARCHIVE 1
+    fi
+  fi
   d MIX_OUTPUT 1280x720
   d MIX_UI_SIZE 1280x720
   d MIX_RENDER_SCALE 0.833334

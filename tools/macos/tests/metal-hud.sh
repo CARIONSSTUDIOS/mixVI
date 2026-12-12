@@ -22,6 +22,19 @@ case "$1" in
     *) exit 1 ;;
 esac
 EOF
+cat > "$fixture/bin/sysctl" <<'EOF'
+#!/bin/sh
+case "$2" in
+    machdep.cpu.brand_string) printf '%s\n' "${FIXTURE_MAC_CHIP:-Apple M4}" ;;
+    hw.memsize) printf '17179869184\n' ;;
+    *) exit 1 ;;
+esac
+EOF
+cat > "$fixture/bin/sw_vers" <<'EOF'
+#!/bin/sh
+printf '%s\n' "${FIXTURE_MACOS_VERSION:-26.0}"
+EOF
+chmod +x "$fixture/bin/sysctl" "$fixture/bin/sw_vers"
 cat > "$fixture/wine/bin/wine" <<'EOF'
 #!/bin/sh
 printf '%s %s %s %s\n' "$2" "${MTL_HUD_ENABLED-unset}" "${MIX_METAL_FPS_OVERLAY-unset}" \
@@ -41,6 +54,11 @@ cat > "$fixture/tools/macos/prewarm-metal.sh" <<'EOF'
 [ "${FIXTURE_PREPARE_FAIL:-0}" != 1 ] || exit 3
 if [ -n "${FIXTURE_RUNTIME_EXE:-}" ]; then
     [ "$2" = "$FIXTURE_RUNTIME_EXE" ] && [ -s "$2" ] || exit 1
+fi
+if [ "${FIXTURE_CHECK_ARCHIVE_DEFAULTS:-0}" = 1 ]; then
+    printf '%s %s %s %s %s\n' "${MIX_METAL4_PREBUILD_ARCHIVE-unset}" "${MIX_METAL4_PREBUILD_MESH-unset}" \
+        "${MIX_PREBUILD_PACK_GRAPHICS-unset}" "${MIX_METAL_STRICT_ARCHIVE_WRITES-unset}" "${MIX_PREWARM_RETRY_ARCHIVE-unset}"
+    exit 0
 fi
 if [ "${FIXTURE_CHECK_PREWARM_PROFILE:-0}" = 1 ]; then
     printf 'early seed %s\npack compute %s\n' "${MIX_PREWARM_SEED_EARLY-unset}" "${MIX_PREBUILD_PACK_COMPUTE-unset}"
@@ -88,6 +106,7 @@ unset MIX_PREWARM_IN_APP MIX_METAL_SPARSE_SLOT_LOOKUPS
 unset MIX_WINDOWS_RUNTIME_DIR
 unset MIX_METAL_EXTEND_ARCHIVE MIX_METAL_PREBUILD_ARCHIVE
 unset MIX_METAL4_PREBUILD_ARCHIVE MIX_METAL_STRICT_ARCHIVE_WRITES
+unset MIX_METAL4_PREBUILD_MESH MIX_PREBUILD_PACK_GRAPHICS MIX_PREWARM_RETRY_ARCHIVE
 export PATH="$fixture/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 export WINE="$fixture/wine/bin/wine" MIX_METAL_DLL=fixture
 export MIX_MSC_LIB="$fixture/converter" MIX_MIXVI_PROFILE=1
@@ -136,6 +155,11 @@ pack compute 1' --prepare fixture.exe)
 pack compute 0' --prepare fixture.exe)
 (FIXTURE_CHECK_PREWARM_PROFILE=1 MIX_MIXVI_PROFILE=0 check 'early seed unset
 pack compute unset' --prepare fixture.exe)
+(FIXTURE_CHECK_ARCHIVE_DEFAULTS=1 check '1 1 1 1 1' --prepare fixture.exe)
+(FIXTURE_CHECK_ARCHIVE_DEFAULTS=1 FIXTURE_MACOS_VERSION=15.7 check 'unset unset unset unset unset' --prepare fixture.exe)
+(FIXTURE_CHECK_ARCHIVE_DEFAULTS=1 FIXTURE_MAC_CHIP='Apple M4 Pro' check 'unset unset unset unset unset' --prepare fixture.exe)
+(FIXTURE_CHECK_ARCHIVE_DEFAULTS=1 MIX_METAL4_PREBUILD_MESH=0 check 'unset 0 unset unset unset' --prepare fixture.exe)
+(FIXTURE_CHECK_ARCHIVE_DEFAULTS=1 MIX_METAL_STRICT_ARCHIVE_WRITES=0 check '1 1 1 0 1' --prepare fixture.exe)
 cat > "$fixture/tools/macos/larp-tables-from-game.py" <<'EOF'
 from pathlib import Path
 import sys

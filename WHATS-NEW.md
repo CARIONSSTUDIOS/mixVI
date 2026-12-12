@@ -10,7 +10,7 @@ The opt-in queue keeps undrained work in place and rescans when a newly complete
 
 ## Strict Metal archive validation (12 December 2026)
 
-Strict preparation requires the completed Metal writer's counters before the launcher opens the title. An opt-in retry checks the same cache in a fresh Wine process when the first pass omits its report. On the base M4 that repeat confirmed 28,163 of 28,164 pipeline records with zero failed writes, skips or drops. The preparation window keeps the unresolved record on cache reuse. [Archive validation](docs/reproduce-mixvi.md#metal-archive-serialization)
+The standard native Metal profile on the base M4 running macOS 26 or later uses the Metal 4 vertex and mesh archive writers and prepares the packed graphics records. The launcher checks the writer's counters before opening the title and can recheck the same cache once when the first pass omits its report. A launch with the new defaults prepared 28,163 of 28,164 records in 27.8 seconds with zero failed writes, skips or drops. The preparation window keeps the unresolved record on cache reuse. [Archive validation](docs/reproduce-mixvi.md#metal-4-pipeline-preparation)
 
 ## Same-asset texture handoffs (12 December 2026)
 

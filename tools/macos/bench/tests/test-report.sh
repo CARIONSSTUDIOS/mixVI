@@ -267,6 +267,20 @@ grep -q 'no floor measured' "$work/summary.txt" || {
     fail=1
 }
 
+# Identical controls, zero baselines and lower-is-better metrics.
+cat > "$work/comparison.tsv" <<'ROWS'
+run_id	arm	batch	median_fps	frame_max_ms	gpu_errors
+c1	control	fake	20	100	0
+c2	control	fake	20	100	0
+t1	trial	fake	20	80	1
+ROWS
+summary_line() {
+    python3 "$bench/summary.py" --batch fake --results "$work/comparison.tsv" --metric "$1" | tail -1
+}
+expect tied "trial: +0.0% against the control median (no proven difference)" "$(summary_line median_fps)"
+expect latency "trial: -20.0% against the control median (gain)" "$(summary_line frame_max_ms)"
+expect zero "no floor measured: zero control median; percentage changes are undefined" "$(summary_line gpu_errors)"
+
 if [ "$fail" = 0 ]; then
     echo "bench tests passed"
 else

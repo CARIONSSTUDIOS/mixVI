@@ -4,13 +4,16 @@ How this fork is worked on, kept short. The Mac details are in [docs/macos.md](d
 
 ## Branch
 
-- `main` is the mixVI working branch. Use it for edits, tests, and publication from the regular checkout.
+- `dev` is the integration branch. Start feature branches from `dev` and select it as the base for feature and fix PRs.
+- `main` is the release branch. Promote verified changes from this repository's `dev` branch through a release PR.
 - Apply each merged collaborator fix to the local mixVI app immediately. Rebuild the affected runtime or native Metal bridge, refresh any invalidated pipeline or shader cache, and verify through the normal launcher before reporting the update.
 - The macOS work started from VIctory for macOS `main` on 25 November 2026. Upstream branches remain references for compatible fixes.
 
 ## Pull requests
 
-- Merge verified fixes directly when they are suitable for the default profile.
+- A repository owner reviews each feature or fix PR, confirms the applicable checks pass, and merges it into `dev`.
+- For a release, open a PR from `dev` to `main`. Record the verification results for the current revision in the PR, including CI and any relevant Mac runtime or gameplay checks. A repository owner merges after approval and successful verification. Use a merge commit for the release PR to preserve the shared branch history.
+- Use PRs for all changes to either branch. Delete a feature branch after its changes are integrated and its PR is closed.
 - Keep safe experimental or hardware-specific changes opt-in with a documented `MIX_*` switch. Verify the default and opt-in behavior.
 - Reject a PR only when it introduces harm. If it also contains a usable fix, isolate and keep that part when possible.
 

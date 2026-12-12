@@ -1,6 +1,6 @@
 # Notes for AI coding agents
 
-- **What this is:** MIXVI uses the Mix runtime, derived from VIctory, for the Xbox Series build of the title. The Windows x86-64 executable runs on Apple Silicon under CrossOver Wine and Rosetta 2. The MIXVI profile uses the native Metal backend. Rust workspace. The MIXVI working branch is `main`.
+- **What this is:** MIXVI uses the Mix runtime, derived from VIctory, for the Xbox Series build of the title. The Windows x86-64 executable runs on Apple Silicon under CrossOver Wine and Rosetta 2. The MIXVI profile uses the native Metal backend. Rust workspace. The MIXVI integration branch is `dev`.
 - **Start with:** `README.md` (status, how to run), `DEVELOPING.md` (rules, measuring), `WHATS-NEW.md` (latest changes), `docs/macos.md` (every Mac problem and fix), `docs/architecture.md` (Mix's design).
 - **Code map:**
   - `crates/mix_loader`: maps and patches the game image.
@@ -15,8 +15,8 @@
   - `tools/macos/play-main-mac.sh <exe>` (run with the measured settings)
 - **Hard rule:** nothing from the game in git (executables, shaders, textures, keys, dumps, screenshots). The game files are the user's own, outside the repository.
 - **Conventions:**
-  - Develop and publish MIXVI changes on `main` from this checkout.
-  - Merge verified PR fixes directly. Put other safe PR changes behind an opt-in `MIX_*` switch. Reject harmful changes only. See [the review rules](DEVELOPING.md#pull-requests).
+  - Branch from `dev` and open PRs into `dev`. Repository owners review and merge them. Promote `dev` to `main` through a verified release PR.
+  - Put safe experimental or hardware-specific PR changes behind an opt-in `MIX_*` switch. Reject harmful changes only. See [the review rules](DEVELOPING.md#pull-requests).
   - After merging a collaborator fix, immediately apply it to the local MIXVI app in this checkout. Rebuild the affected components, refresh any invalidated shader or pipeline cache, and verify the normal launcher before reporting the update.
   - Use the standard prepared caches for normal gameplay. Use `MIX_PREWARM_REBUILD=1` when a comparison calls for a fresh translation and pipeline rebuild.
   - One fix per commit, with its source at the start of the message (`from <fork> <hash>:` or `mac:`).

@@ -5,7 +5,7 @@ on:
   pull_request:
     paths: ["tools/fleet/**", ".github/workflows/fleet-*.yml", "docs/fleet*.md"]
   push:
-    branches: [main]
+    branches: [dev, main]
     paths: ["tools/fleet/**", ".github/workflows/fleet-*.yml", "docs/fleet*.md"]
   workflow_dispatch:
 

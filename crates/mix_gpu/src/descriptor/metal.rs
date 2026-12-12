@@ -2376,11 +2376,17 @@ impl MetalHeap {
     /// replaced under `MIX_LARP_MIPS_LINGER=1`, which keeps the old
     /// picture rather than a 1x1 stand-in.
     pub(crate) fn requeue_texture(&self, t: &Arc<crate::metal::texture::MetalTexture>) -> usize {
+        self.requeue_matching_textures(|texture| Arc::ptr_eq(texture, t))
+    }
+
+    fn requeue_matching_textures(
+        &self, matches: impl Fn(&Arc<crate::metal::texture::MetalTexture>) -> bool,
+    ) -> usize {
         let mut again = Vec::new();
         for stripe in self.slot_locks.iter() {
             let s = stripe.lock().unwrap_or_else(|e| e.into_inner());
             for (&index, arc) in s.iter() {
-                if Arc::ptr_eq(arc, t) && index < self.count {
+                if index < self.count && matches(arc) {
                     self.set_key(index as usize, FORGOTTEN_KEY);
                     again.push(index);
                 }
@@ -2643,6 +2649,27 @@ pub(crate) fn requeue_texture(t: &Arc<crate::metal::texture::MetalTexture>) -> u
         slots += heap.requeue_texture(t);
     }
     slots
+}
+
+/// Keep the existing Metal entries while scheduling refreshed texture views.
+pub(crate) fn requeue_textures(textures: &[Arc<crate::metal::texture::MetalTexture>]) -> usize {
+    match textures {
+        [] => return 0,
+        [texture] => return requeue_texture(texture),
+        _ => {}
+    }
+    if STRIPES_HELD.with(|held| held.get()) != 0 {
+        PENDING_REQUEUES.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(textures);
+        return 0;
+    }
+    let selected: FastSet<_> = textures.iter().map(|texture| Arc::as_ptr(texture) as usize).collect();
+    let heaps: Vec<_> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.as_ref().map(|heaps| heaps.values().filter_map(Weak::upgrade).collect()).unwrap_or_default()
+    };
+    heaps.iter().map(|heap| {
+        heap.requeue_matching_textures(|texture| selected.contains(&(Arc::as_ptr(texture) as usize)))
+    }).sum()
 }
 
 /// Sharded by wrap instance id: the `(twin, chunk)` 1,024-slot chunks that
@@ -5945,6 +5972,84 @@ mod tests {
             samples.sort_unstable();
         }
         println!("Retired descriptor cleanup on shared chunks: per-wrap {} us, batched {} us", times[0][2], times[1][2]);
+    }
+
+    #[test]
+    fn batched_texture_refresh_keeps_the_entries_until_sync() {
+        let name = "batched_texture_refresh_keeps_the_entries_until_sync";
+        const TEXTURES: u32 = 48;
+        const SLOTS: u32 = 12 * 1024;
+        let Some(heap) = MetalHeap::new(false, SLOTS) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let resources: Vec<_> = (0..TEXTURES).map(|index| {
+            crate::resource::test_texture(16 + u64::from(index % 8), 16, 87, 0)
+        }).collect();
+        let textures: Vec<_> = resources.iter().map(|&resource| {
+            crate::metal::texture::texture(resource).expect("a sampled copy")
+        }).collect();
+        let (refresh, untouched) = textures.split_at((TEXTURES - 1) as usize);
+        let untouched = &untouched[0];
+        for index in 0..SLOTS {
+            let texture = &textures[(index % TEXTURES) as usize];
+            // SAFETY: within the native heap whose entries this fixture owns.
+            unsafe { write_entry(heap.entries.add(index as usize), Entry {
+                gpu: 0, view: texture.resource_id, metadata: 0,
+            }) };
+            let stripe = (index as usize >> 8) & (SLOT_LOCKS - 1);
+            heap.slot_locks[stripe].lock().unwrap_or_else(|error| error.into_inner()).insert(index, texture.clone());
+            heap.tex_bits[index as usize >> 6].fetch_or(1u64 << (index & 63), Ordering::Release);
+            crate::metal::texture::add_slot(texture);
+        }
+
+        for order in [[false, true], [true, false]] {
+            for batched in order {
+                for index in 0..SLOTS {
+                    heap.set_key(index as usize, 77);
+                }
+                heap.forgotten.lock().unwrap_or_else(|error| error.into_inner()).clear();
+                let started = std::time::Instant::now();
+                let touched = if batched {
+                    requeue_textures(refresh)
+                } else {
+                    refresh.iter().map(|texture| requeue_texture(texture)).sum()
+                };
+                println!("Refresh {touched} descriptor slots, batch={batched}, {} us", started.elapsed().as_micros());
+                assert_eq!(touched, (SLOTS / TEXTURES * (TEXTURES - 1)) as usize);
+                let mut forgotten = heap.forgotten.lock().unwrap_or_else(|error| error.into_inner()).clone();
+                forgotten.sort_unstable();
+                let expected: Vec<_> = (0..SLOTS).filter(|index| index % TEXTURES != TEXTURES - 1).collect();
+                assert_eq!(forgotten, expected);
+                for index in 0..SLOTS {
+                    let current = heap.tex_at(index).expect("refresh retained the native view");
+                    let original = &textures[(index % TEXTURES) as usize];
+                    assert!(Arc::ptr_eq(&current, original));
+                    let unchanged = Arc::ptr_eq(original, untouched);
+                    let key = heap.keys[index as usize].load(Ordering::Acquire);
+                    assert_eq!(key, if unchanged { 77 } else { FORGOTTEN_KEY });
+                    // SAFETY: within the fixture's heap.
+                    assert_eq!(unsafe { heap.entries.add(index as usize).read() }.view, original.resource_id);
+                }
+            }
+        }
+        // Resolve a marked slot from the current title record, as a material
+        // draw does. The neighboring descriptor keeps its existing entry.
+        let record = unsafe {
+            VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as u64;
+        assert_ne!(record, 0);
+        super::super::record(record, View::Shader(resources[(TEXTURES - 1) as usize] as usize, None));
+        heap.sync_indices(&mut [(0, record)], true);
+        assert!(Arc::ptr_eq(&heap.tex_at(0).expect("rebound descriptor"), untouched));
+        assert_ne!(heap.keys[0].load(Ordering::Acquire), FORGOTTEN_KEY);
+        assert!(Arc::ptr_eq(&heap.tex_at(1).expect("neighboring descriptor"), &textures[1]));
+        drop(heap);
+        // SAFETY: the fixture owns the record page and dropped its descriptor heap.
+        unsafe { VirtualFree(record as *mut _, 0, MEM_RELEASE) };
+        for resource in resources {
+            crate::object::release(resource);
+        }
     }
 
     /// A freed copy's resource id is in no slot, and the first draw that

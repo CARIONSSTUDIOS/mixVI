@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Streamed texture descriptor refresh (12 December 2026)
+
+The opt-in runtime marks retained texture views in batches, preserving the current image until the next descriptor sync. The native fixture verified both the retained view and its replacement. Visible replays improved opening and arrest pacing, with a longer stall at the prison transition. [Measurements](docs/reproduce-mixvi.md#streamed-texture-descriptor-refresh)
+
 ## Clamp scratch for indirect compute (12 December 2026)
 
 The opt-in bridge path skips clamp scratch for dispatches that already read their arguments directly from title memory. Native Metal readback passed in both modes. The visible arrest replay recorded 8 MiB less median pooled scratch and a 6.6 ms longer p95 present interval. [Measurements](docs/reproduce-mixvi.md#unused-clamp-scratch-for-indirect-compute)

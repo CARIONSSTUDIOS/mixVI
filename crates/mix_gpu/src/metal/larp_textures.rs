@@ -506,6 +506,8 @@ static WAITS: Mutex<crate::larp_drain::Wait> = Mutex::new(crate::larp_drain::Wai
 /// `upload_parts_ms`.
 static AHEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static AHEAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RETIRE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RETIRE_PEAK_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SPENT_ROOM_DRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SPENT_TIME_DRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MATERIAL_PROMOTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -806,8 +808,37 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
     for t in made.requeued {
         crate::descriptor::metal::requeue_texture(&t);
     }
+    static BATCH_TEXTURE_REQUEUES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static TRACE_TEXTURE_REQUEUES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let batch_requeues = *BATCH_TEXTURE_REQUEUES.get_or_init(|| crate::switch::on("MIX_LARP_BATCH_TEXTURE_REQUEUES"))
+        && linger();
+    let retirement_started = if !made.retired.is_empty()
+        && *TRACE_TEXTURE_REQUEUES.get_or_init(|| crate::switch::on("MIX_METAL_STALL_DIAGNOSTICS"))
+    {
+        Some(std::time::Instant::now())
+    } else {
+        None
+    };
+    if batch_requeues {
+        // Queue the views with the old backings still pinned. A draw reaching
+        // the slot before sync keeps its previous Metal view.
+        let replaced: Vec<_> = made.retired.iter().filter_map(|(texture, slots)| {
+            matches!(slots, Slots::Strip).then(|| texture.clone())
+        }).collect();
+        let views = crate::descriptor::metal::requeue_textures(&replaced);
+        LINGERED.fetch_add(views as u64, Ordering::Relaxed);
+    }
     for (old, slots) in made.retired {
+        let slots = match slots {
+            Slots::Strip if batch_requeues => Slots::Leave,
+            slots => slots,
+        };
         retire(old, slots);
+    }
+    if let Some(started) = retirement_started {
+        let micros = started.elapsed().as_micros() as u64;
+        RETIRE_US.fetch_add(micros, Ordering::Relaxed);
+        RETIRE_PEAK_US.fetch_max(micros, Ordering::Relaxed);
     }
     // What this drain detiled is the frame's now: the next drain of the same
     // frame has what is left, and a frame detiles one room.
@@ -1437,6 +1468,8 @@ fn emit_report(n: ReportSnapshot) {
         drains = worst.drains,
         drain_max_jobs = worst.jobs,
         drain_max_ms = format_args!("{:.2}", worst.max_ms()),
+        texture_retire_ms = format_args!("{:.2}", RETIRE_US.swap(0, Ordering::Relaxed) as f64 / 1e3),
+        texture_retire_peak_ms = format_args!("{:.2}", RETIRE_PEAK_US.swap(0, Ordering::Relaxed) as f64 / 1e3),
         drain_max_mib = format_args!("{:.2}", worst.max_mib()),
         drain_parts_ms = worst.parts.ms(),
         upload_stage_ms = format_args!("{:.2}", worst.parts.stage as f64 / 1e3),

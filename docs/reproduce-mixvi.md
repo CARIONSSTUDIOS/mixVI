@@ -1769,3 +1769,22 @@ The two visible 235-second opening replays used the same bridge, starting save, 
 The arrest ran roughly 1,150 direct indirect compute records per rendered frame and logged zero compute clamp batches in either run. Median pooled scratch in that window fell from 85 to 77 MiB, with a 92 MiB peak in both arms. Whole-run peak Metal allocation was 7,348 MiB in both arms, peak process RSS went from 4,201 to 3,995 MiB, and peak system swap went from 7,721 to 7,917 MiB. The switch stays opt-in.
 
 Both +110-second native captures show facial detail in the same arrest dialogue. Later captures advanced through the shots at different speeds. This comparison covers the opening.
+
+### Streamed texture descriptor refresh
+
+Set `MIX_LARP_BATCH_TEXTURE_REQUEUES=1` with `MIX_LARP_MIPS_LINGER=1` to mark the views of a drain's replaced textures in batches. The views keep their previous backing until the normal descriptor sync binds the replacement. The launcher reuses the prepared shader and pipeline receipt when this setting changes.
+
+Run `sh tools/macos/test-wine.sh -p mix_gpu --lib batched_texture_refresh_keeps_the_entries_until_sync -- --nocapture --test-threads=1` with the native bridge configured. The Metal fixture marked the same 12,032 views in both modes, preserved each native entry until sync, and successfully rebound a marked slot. Timings were 10.70–11.89 ms for individual scans and 2.06–2.77 ms for batches.
+
+Both 535-second visible runs used the same Wine 11 and Rosetta 2 runtime, Metal bridge, starting save, input route, read-only decoded store, 1280×720 spatial MetalFX input, 1920×1080 output and active frame generation. Strict preparation validated 28,163 of 28,164 pipeline records with zero archive write failures, and the trial reused the receipt. Both finished at their time bounds with zero Metal command-buffer errors, rejected streams or frame-generation timing skips.
+
+| Game-clock window | Median rendered FPS, control → trial | P95 present interval | P99 present interval | Longest gap |
+| --- | ---: | ---: | ---: | ---: |
+| Opening, +60–95 s | 13.94 → 14.78 | 121.6 → 104.1 ms | 177.8 → 176.8 ms | 302.1 → 211.2 ms |
+| Arrest, +105–165 s | 11.02 → 11.44 | 200.9 → 140.9 ms | 314.0 → 264.6 ms | 593.1 → 430.7 ms |
+| Prison transition, +355–370 s | 8.11 → 8.34 | 358.1 → 513.0 ms | 484.8 → 1,442.7 ms | 484.8 → 1,442.7 ms |
+| Cell, +440–475 s | 12.15 → 12.59 | 102.6 → 143.9 ms | 168.8 → 181.3 ms | 183.9 → 217.1 ms |
+
+Median texture-retirement time per complete five-second report fell from 109.25 to 18.52 ms in the opening and from 154.45 to 60.37 ms in the arrest. The arrest reports marked 1,764 and 1,756 views. The whole-run maximum for one retirement operation fell from 194.98 to 66.88 ms. The longest trial stall in the prison transition included 1,446.9 ms between present requests and 54.2 ms from request to presentation.
+
+Peak title Metal allocation was 8,401 → 7,993 MiB, peak process RSS was 3,999 → 4,190 MiB, and peak system swap was 9,009 → 8,912 MiB. Both runs showed the characters' faces in the sampled arrest dialogue and rendered the hair, uniform, and furnishings in the cell. Keep batching opt-in while checking the transition and bank on matched repeats.

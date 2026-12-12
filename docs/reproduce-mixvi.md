@@ -562,6 +562,12 @@ The replay stopped at 1,190.3 seconds with zero logged Metal command-buffer erro
 
 In the +110-second arrest pair, the face, clothing and shoulder appeared in the native image. The interpolated image broke up along the woman's face and shoulder strap and around the officer's outline. The +455-second native view showed the character's hair, shoulders, bedding and other room props. At +860 and +1,000 seconds, the clothing and teller counter still showed clipped highlights in the native frames with the compile HUD idle. The last capture at +1,040 seconds still showed the teller and the aim prompt. This route needs a more reliable input sequence to verify the return to the prison office.
 
+#### Background resource cleanup comparison
+
+In the standard bank replay, the three slowest present-worker timings in the +860–1,000 second window were 192.16, 184.96 and 142.33 ms. Their reports recorded 189.15, 182.09 and 141.33 ms of resource cleanup, respectively. Drawable waits in the same three reports were below 1 ms.
+
+For a matched pair on this route, add `--set MIX_METAL_TRACE_REAP_MS=10` to both commands and toggle only `MIX_RAMLINE_BESIDE` between `0` and `1`. Use the same runtime and bridge, fresh copies of the same starting save, and the same script. Keep frame generation enabled. Compare the native captures at matching dialogue and camera angles. Read `worker_ms` and `drawable_wait_ms` in `metal slow present delivery`, plus the separately timed phases in `metal slow reaping phase`. With background cleanup, the ordinary cleanup timer also includes work outside the present thread. Record the cumulative `ramline_runs` and `ramline_skips`, frame-time percentiles, Metal allocation, process RSS and starting and peak system swap in each arm.
+
 ### A/B: the cold reap of span buffers and typed buffer views
 
 The cold reap is off by default (`MIX_METAL_REAP_COLD=1` asks for it): a retire releases a span, which takes it out of the GPU's residency set itself, and nothing puts it back, which is what lost the walk's hair on the defaults. So a pair run is the same route twice with the pass turned on in one arm only. Everything else stays identical, including `MIX_METAL_TRIM_IDLE_ROOT_SPANS`, which the pass now implies; leave it out of both arms.

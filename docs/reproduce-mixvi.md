@@ -568,9 +568,23 @@ In the standard bank replay, the three slowest present-worker timings in the +86
 
 For a matched pair on this route, add `--set MIX_METAL_TRACE_REAP_MS=10` to both commands and toggle only `MIX_RAMLINE_BESIDE` between `0` and `1`. Use the same runtime and bridge, fresh copies of the same starting save, and the same script. Keep frame generation enabled. Compare the native captures at matching dialogue and camera angles. Read `worker_ms` and `drawable_wait_ms` in `metal slow present delivery`, plus the separately timed phases in `metal slow reaping phase`. With background cleanup, the ordinary cleanup timer also includes work outside the present thread. Record the cumulative `ramline_runs` and `ramline_skips`, frame-time percentiles, Metal allocation, process RSS and starting and peak system swap in each arm.
 
-The background arm finished at 1,190.5 seconds with zero logged Metal errors. It passed the teller's aim prompt and reached the cash pickup. The last capture still showed the bank. The native arrest capture reproduced black skin with the compile HUD idle. Hair and the furnishings appeared in the cell capture, and highlights remained clipped at the teller.
+Both visible replays completed the 1,190-second bound with zero logged Metal command-buffer errors. Prelaunch validated 28,163 of 28,164 pipelines in each arm with zero failed archive writes, saturated skips or rescue drops. Both used Wine 11 under Rosetta 2, identical runtime and bridge binaries, the same starting save and route, spatial MetalFX at 1080p and frame generation.
 
-In the +860–1,000 second bank window, median rendered FPS was 11.70, p95 was 203.6 ms and p99 was 405.7 ms. The longest gap was 1,266.1 ms, including 1,246.3 ms between present requests. At the teller (+960–1,000 s), median rendered FPS was 12.07 and p95 was 130.2 ms. Peak title Metal allocation was 8,628 MiB, peak RSS was 4,819 MiB, and system swap rose from 3,847 to 6,912 MiB. The last frame report counted 13,980 completed cleanup runs and seven skipped requests. The earlier replay was at a different teller interaction at +1,000 seconds. The matched inline-cleanup arm is needed to estimate the switch's effect.
+| Game-clock window | Median rendered FPS, inline → background | P95 present interval | P99 present interval | Longest traced gap | Median GPU busy | Median CPU encode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Opening, +60–95 s | 14.10 → 13.22 | 146.6 → 145.0 ms | 237.7 → 337.1 ms | 261.0 → 712.3 ms | 63.1 → 79.0 ms | 29.4 → 34.7 ms |
+| Arrest, +105–165 s | 8.12 → 10.85 | 315.4 → 227.9 ms | 478.1 → 384.2 ms | 662.5 → 797.6 ms | 128.2 → 89.2 ms | 40.5 → 36.2 ms |
+| Prison transition, +355–370 s | 4.19 → 7.45 | 510.8 → 355.6 ms | 968.8 → 664.1 ms | 968.8 → 664.1 ms | 84.3 → 93.0 ms | 50.1 → 43.8 ms |
+| Cell, +440–475 s | 12.95 → 10.55 | 118.2 → 211.6 ms | 162.2 → 343.0 ms | 225.8 → 406.2 ms | 75.2 → 83.8 ms | 21.8 → 59.0 ms |
+| Corridor, +475–605 s | 12.01 → 13.01 | 138.2 → 136.5 ms | 198.2 → 211.5 ms | 419.9 → 530.3 ms | 79.8 → 77.7 ms | 29.7 → 27.1 ms |
+| Bank, +860–1,000 s | 11.99 → 11.70 | 277.9 → 203.6 ms | 615.2 → 405.7 ms | 1,025.2 → 1,266.1 ms | 80.5 → 85.7 ms | 47.7 → 33.2 ms |
+| Teller, +960–1,000 s | 12.55 → 12.07 | 146.5 → 130.2 ms | 215.2 → 155.6 ms | 439.0 → 289.3 ms | 78.5 → 83.2 ms | 46.0 → 20.7 ms |
+
+The longest logged present-worker time in the bank window fell from 379.4 to 129.5 ms. The inline event included 370.8 ms of recorded cleanup. In the background arm, that worker's longest reported event included a 123.2 ms drawable wait. The background arm's 1,266.1 ms bank gap included 1,246.3 ms between requests. The longest whole-run gap rose from 1,025.2 to 1,718.5 ms. The background arm's last report counted 13,980 completed cleanup runs and seven skipped requests.
+
+Peak title Metal allocation was 8,428 → 8,628 MiB and peak process RSS was 4,373 → 4,819 MiB. System swap rose from 3,528 to 6,676 MiB in the inline arm and from 3,847 to 6,912 MiB in the background arm. Frame generation logged 12,663 and 13,469 completed follow-up commands, respectively.
+
+Both runs showed black skin in native arrest captures and visible hair, shoulders and furnishings in the cell. The native teller captures showed clipped counter and clothing highlights. The inline capture still showed the aim prompt at +1,040 seconds. The background run reached the cash pickup at +1,000 seconds and showed a later cut inside the bank at +1,040. The different interaction stages limit the teller timing comparison. Background cleanup remains opt-in because cell pacing, the longest bank gap and peak memory all worsened in this pair.
 
 ### A/B: the cold reap of span buffers and typed buffer views
 

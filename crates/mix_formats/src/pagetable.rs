@@ -67,28 +67,17 @@ impl Scratch {
         let packed = copies.len() <= PACKED_MASK as usize;
         self.order_packed.clear();
         self.order_wide.clear();
+        // Validate before packing: an oversized length can underflow the sort key.
+        let valid = copies.iter().enumerate().filter_map(|(k, &(start, len))| {
+            let end = start.checked_add(len)?;
+            (len != 0 && end <= LIMIT).then_some((len, k))
+        });
         if packed {
-            self.order_packed.extend(
-                copies
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(k, &(start, len))| {
-                        let end = start.checked_add(len)?;
-                        (len != 0 && end <= LIMIT)
-                            .then_some((((1u64 << 41) - len) << 22) | (k as u64))
-                    }),
-            );
+            self.order_packed
+                .extend(valid.map(|(len, k)| (((1u64 << 41) - len) << 22) | k as u64));
             self.order_packed.sort_unstable();
         } else {
-            self.order_wide.extend(
-                copies
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(k, &(start, len))| {
-                        let end = start.checked_add(len)?;
-                        (len != 0 && end <= LIMIT).then_some((len, k))
-                    }),
-            );
+            self.order_wide.extend(valid);
             self.order_wide
                 .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         }
@@ -290,6 +279,7 @@ mod tests {
                 .collect();
             copies.push(((1 << 40) - 0x8000, 0x1_0000));
             copies.push((u64::MAX - 4, 16));
+            copies.push((0, u64::MAX));
             let pairs: Vec<u32> = (0..copies.len() as u32).map(|k| 0x40_000 | k).collect();
             let built = scratch.build(&copies, &pairs, 7, &mut out);
             let (dwords, blocks, owners, full) = page_by_page(&copies, &pairs, 7);

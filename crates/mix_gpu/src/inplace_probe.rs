@@ -25,7 +25,6 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
@@ -110,23 +109,6 @@ fn open(device: &ID3D12Device, from: From) -> windows::core::Result<ID3D12Heap> 
     }
 }
 
-fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
-    D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size.max(1),
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: flags,
-        ..Default::default()
-    }
-}
-
 /// A buffer over all of `heap`. Windows wants `ALLOW_CROSS_ADAPTER` on a
 /// buffer in an opened heap (the heap is cross-adapter shared); if the
 /// host refuses that, the plain buffer is tried too. The flag set used is
@@ -151,7 +133,7 @@ fn place(
             device.CreatePlacedResource(
                 heap,
                 0,
-                &buffer_desc(size, flags),
+                &crate::host::buffer_desc(size, flags),
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
                 &mut placed,
@@ -251,7 +233,7 @@ impl Rig {
             self.device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
-                &buffer_desc(size, D3D12_RESOURCE_FLAG_NONE),
+                &crate::host::buffer_desc(size, D3D12_RESOURCE_FLAG_NONE),
                 state,
                 None,
                 &mut buffer,
@@ -788,7 +770,7 @@ fn inplace_probe_6_remap_cpu_visible_tiles() {
     unsafe {
         device
             .CreateReservedResource(
-                &buffer_desc(BYTES as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                &crate::host::buffer_desc(BYTES as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
                 D3D12_RESOURCE_STATE_COMMON,
                 None,
                 &mut reserved,

@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{CloseHandle, E_FAIL, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, s};
 use windows_sys::Win32::System::Memory as mem;
@@ -131,26 +131,12 @@ impl Rng {
     }
 }
 
-fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
-    D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size.max(1),
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: flags,
-        ..Default::default()
-    }
-}
-
 fn reserved(device: &ID3D12Device, size: usize) -> windows::core::Result<ID3D12Resource> {
     let mut out = None;
     // SAFETY: plain creation with an output slot of ours.
     unsafe {
         device.CreateReservedResource(
-            &buffer_desc(size as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            &crate::host::buffer_desc(size as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
             D3D12_RESOURCE_STATE_COMMON,
             None,
             &mut out,
@@ -166,7 +152,7 @@ fn placed(device: &ID3D12Device, heap: &ID3D12Heap, offset: usize, size: usize) 
         device.CreatePlacedResource(
             heap,
             offset as u64,
-            &buffer_desc(size as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            &crate::host::buffer_desc(size as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
             D3D12_RESOURCE_STATE_COMMON,
             None,
             &mut out,
@@ -404,7 +390,7 @@ impl Rig {
         // SAFETY: plain creation.
         unsafe {
             self.device
-                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer_desc(size as u64, flags), state, None, &mut out)?;
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &crate::host::buffer_desc(size as u64, flags), state, None, &mut out)?;
         }
         out.ok_or_else(windows::core::Error::empty)
     }

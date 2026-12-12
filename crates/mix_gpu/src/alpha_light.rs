@@ -148,20 +148,6 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     .as_ref()
 }
 
-fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: std::mem::ManuallyDrop::new(None),
-            }),
-        },
-    };
-    // SAFETY: an open list; the barrier names no resource.
-    unsafe { list.ResourceBarrier(&[barrier]) };
-}
-
 /// Clears or scales the volume in the title texture `volume`, in `list`,
 /// right after the program that wrote it. Whether it recorded anything
 /// (the list's heaps, compute root signature and pipeline are then ours).
@@ -202,7 +188,7 @@ pub(crate) fn record(list: &HostList, volume: This) -> bool {
     list.keep(&volume.texture);
     let constants = set::constants(mode.scale(), size);
     let l = &list.list;
-    uav_barrier(l);
+    crate::host::insert_uav_barrier(l);
     // SAFETY: an open list; a live texture the list keeps, in the
     // unordered-access state as the program before left it; a view in a
     // slot no list in flight reads.
@@ -237,7 +223,7 @@ pub(crate) fn record(list: &HostList, volume: This) -> bool {
             size[2].div_ceil(set::GROUP),
         );
     }
-    uav_barrier(l);
+    crate::host::insert_uav_barrier(l);
     true
 }
 

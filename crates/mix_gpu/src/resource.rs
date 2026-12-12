@@ -948,6 +948,15 @@ pub(crate) struct HostTexture {
 
 #[cfg(windows)]
 impl HostTexture {
+    /// A view can use the original format or one declared castable at creation.
+    pub(crate) fn can_view_as(
+        &self,
+        own: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+        wanted: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    ) -> bool {
+        own == wanted || self.castable.contains(&(wanted.0 as u32))
+    }
+
     /// A host texture made outside the title's resources (twins).
     pub(crate) fn new(
         texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,

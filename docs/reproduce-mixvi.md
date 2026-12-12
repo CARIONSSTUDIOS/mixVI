@@ -1750,3 +1750,20 @@ Run `sh tools/macos/test-wine.sh -p mix_gpu --lib indirect_dispatches_run_their_
 | Prison cell, +440–475 s | 11.66 | 131.9 ms | 189.5 ms | 228.3 ms |
 
 Peak Metal allocation was 8,384 MiB and peak process RSS was 3,262 MiB. System swap rose from 3,842 to 8,972 MiB. At +110 game seconds the woman's skin appeared black in a native arrest capture. Facial detail appeared in the next close-up at +112 seconds, and the compile HUD read idle in both captures. The +475-second cell capture showed the character's hair, uniform shoulders and nearby furnishings. The compute fix passes the native reproduction, and consistent character materials and stable 15 rendered FPS remain open.
+
+### Unused clamp scratch for indirect compute
+
+Set `MIX_METAL_SKIP_UNUSED_CLAMP_SCRATCH=1` to skip clamp scratch for a single uncounted indirect compute record that reads its arguments directly from the title's buffer. The bridge uses the same test when sizing scratch, assembling clamp batches and encoding the dispatch. Counted and multi-record paths still allocate scratch. Changing this switch reuses the prepared shader and pipeline receipt.
+
+Run the native Metal indirect compute fixture above in separate processes with the switch set to `0` and `1`. The ordinary dispatch warmed 1 MiB of argument storage. The subsequent uncounted indirect dispatch used 2 MiB of pooled scratch with the switch off and 1 MiB with it on. GPU readbacks matched in both modes, including the mixed counted dispatches and four parallel encoders.
+
+The two visible 235-second opening replays used the same bridge, starting save, recorded route, and decoded cache. Both used Wine 11 under Rosetta 2, 1280×720 spatial MetalFX input, 1920×1080 output, and frame generation enabled. The control validated 28,163 of 28,164 pipelines with zero archive write failures. The trial reused that receipt. Both finished at the time bound with zero rejected streams, zero GPU command-buffer errors and zero frame-generation timing skips.
+
+| Game-clock window | Median rendered FPS, control → trial | P95 present interval | P99 present interval | Longest gap |
+| --- | ---: | ---: | ---: | ---: |
+| Opening, +60–95 s | 14.23 → 13.78 | 100.5 → 116.6 ms | 188.1 → 167.6 ms | 404.8 → 265.0 ms |
+| Arrest, +105–165 s | 11.33 → 11.44 | 148.0 → 154.6 ms | 224.2 → 236.4 ms | 303.1 → 365.6 ms |
+
+The arrest ran roughly 1,150 direct indirect compute records per rendered frame and logged zero compute clamp batches in either run. Median pooled scratch in that window fell from 85 to 77 MiB, with a 92 MiB peak in both arms. Whole-run peak Metal allocation was 7,348 MiB in both arms, peak process RSS went from 4,201 to 3,995 MiB, and peak system swap went from 7,721 to 7,917 MiB. The switch stays opt-in.
+
+Both +110-second native captures show facial detail in the same arrest dialogue. Later captures advanced through the shots at different speeds. This comparison covers the opening.

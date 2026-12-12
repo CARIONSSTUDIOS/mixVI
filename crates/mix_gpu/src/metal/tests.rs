@@ -1580,6 +1580,37 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
     for (i, r) in [[3u32, 1, 1], [70000, 70000, 1], [2, 2, 1], [5, 1, 1]].iter().enumerate() {
         words[i * 4..i * 4 + 3].copy_from_slice(r);
     }
+    // The ordinary dispatch warms the argument slab. The following one-record
+    // indirect dispatch uses the same slab without needing clamp storage.
+    if crate::switch::on_unless_off("MIX_METAL_DIRECT_INDIRECT_COMPUTE") {
+        let counter_offset = 0x200;
+        let counter = (w.gpu + counter_offset).to_le_bytes();
+        let mut stream = Stream::default();
+        stream.dispatch(pipeline.handle, pipeline.threads, (0, 0), &counter, [1, 1, 1]);
+        let serial = m.submit(&mut stream).expect("ordinary dispatch");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+        let warm_bytes = m.residency().scratch_bytes;
+        assert!(warm_bytes > 0, "the ordinary dispatch allocated an argument slab");
+
+        let mut stream = Stream::default();
+        let what = stream::Indirect::Dispatch {
+            pipeline: pipeline.handle,
+            threads: pipeline.threads,
+            heaps: (0, 0),
+            arguments: &counter,
+        };
+        stream.indirect(what, (w.handle, 0), 16, 1, None, 1 << 20);
+        let serial = m.submit(&mut stream).expect("one uncounted indirect dispatch");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), 0);
+        assert_eq!(memory.words()[counter_offset as usize / 4], 4);
+
+        let indirect_bytes = m.residency().scratch_bytes;
+        let expects_clamp = !crate::switch::on("MIX_METAL_SKIP_UNUSED_CLAMP_SCRATCH");
+        assert_eq!(indirect_bytes, warm_bytes + if expects_clamp { 1 << 20 } else { 0 });
+        println!("Scratch bytes after ordinary and uncounted indirect dispatches: {warm_bytes} → {indirect_bytes}");
+    }
+
     let run = |count: Option<u32>| -> u32 {
         let words = memory.words();
         words[0x100 / 4] = count.unwrap_or(0);

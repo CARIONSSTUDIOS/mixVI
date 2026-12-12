@@ -18,6 +18,8 @@ Vertex-buffer relocation now patches only the bindings the command stream emits.
 
 The bridge now keeps the compute argument cache current across direct and indirect dispatches. A native Metal readback confirmed that both indirect paths and the direct dispatch that follows them receive the correct arguments. A subsequent visible replay reached the prison cell with zero rejected streams or GPU errors. It reproduced intermittent black skin in the arrest with the compile HUD idle. [Compute argument verification](docs/reproduce-mixvi.md#compute-arguments-after-an-indirect-dispatch)
 
+Skipping unused clamp scratch reduced the median pooled Metal scratch in the arrest from 85 to 77 MiB. Peak Metal allocation was 7,348 MiB in both runs, and arrest p95 rose from 148.0 to 154.6 ms. The switch remains opt-in. [Clamp scratch comparison](docs/reproduce-mixvi.md#unused-clamp-scratch-for-indirect-compute)
+
 The corrected 1,190-second bank control also finished with zero rejected streams and zero GPU command-buffer errors. It measured 12.52 median rendered FPS at the teller. The wider bank window had a 1,124 ms gap, and the counter and clothing highlights still clipped. [Bank control and reproduction](docs/reproduce-mixvi.md#bank-control-after-the-vertex-relocation-fix)
 
 The ordered-residency trial reached the prison office after the flashback with zero GPU errors. It measured 8.88 median rendered FPS over the bank window, compared with 11.64 in the control. The two runs advanced through the teller interaction differently. Ordered restores remain opt-in. [Ordered residency replay](docs/reproduce-mixvi.md#ordered-residency-replay)

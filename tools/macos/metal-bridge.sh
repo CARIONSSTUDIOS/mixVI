@@ -6465,6 +6465,37 @@ static void compute_imp_resolve(struct compute_imp_cache *cache, id<MTLComputeCo
         methodForSelector:@selector(dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:)];
 }
 
+// Uncounted one-record compute reads its arguments from the title buffer.
+// Read this before sizing clamp scratch as well as when encoding the dispatch.
+static int direct_indirect_compute_on(void)
+{
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *v = getenv("MIX_METAL_DIRECT_INDIRECT_COMPUTE");
+        enabled = !(v && strcmp(v, "0") == 0);
+    });
+    return enabled;
+}
+
+static int skip_unused_clamp_scratch_on(void)
+{
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *v = getenv("MIX_METAL_SKIP_UNUSED_CLAMP_SCRATCH");
+        enabled = v && strcmp(v, "0") != 0;
+    });
+    return enabled;
+}
+
+/// The predicate is shared by scratch sizing, clamp look-ahead and dispatch.
+/// The array points at the operands of a validated K_INDIRECT word.
+static int direct_compute_record(int enabled, const u64 *operands)
+{
+    return enabled && operands[0] == 2 && operands[1] && operands[4] == 1 && !operands[5];
+}
+
 static NTSTATUS submit(void *p)
 {
     static _Thread_local int submit_qos_set = 0;
@@ -6481,7 +6512,10 @@ static NTSTATUS submit(void *p)
         int st_on = stats_enabled();
         u64 ts0 = st_on ? now_ns() : 0;
         // Pre-scan outside `submit_lock` to size pooled scratch/TLAB buffers.
-        u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0;
+        const int direct_ind_c = direct_indirect_compute_on();
+        const int skip_unused_clamp_scratch = skip_unused_clamp_scratch_on();
+        const int exclude_direct_from_clamp = skip_unused_clamp_scratch && direct_ind_c;
+        u64 indirect = 0, scratch_bytes = 0, tlab_bytes = 0;
         u64 rect_expands = 0, rect_scratch_bytes = 0, sync_depth_max_bytes = 0, sync_depth_run_bytes = 0;
         const u64 SYNC_DEPTH_BATCH_CAP = 16ull << 20;
         for (u64 i = 0; i < a->words;) {
@@ -6494,8 +6528,10 @@ static NTSTATUS submit(void *p)
                 tlab_bytes += (w[i + 3] + 15) & ~15ull;
             } else if (k == K_INDIRECT && l == 17) {
                 indirect++;
-                u64 rec_bytes = w[i + 1] >= 4 ? 32 : 20;
-                scratch_bytes += ((w[i + 5] * rec_bytes + 15) & ~15ull) + sizeof(struct clamp_job);
+                if (!direct_compute_record(exclude_direct_from_clamp, w + i + 1)) {
+                    u64 rec_bytes = w[i + 1] >= 4 ? 32 : 20;
+                    scratch_bytes += ((w[i + 5] * rec_bytes + 15) & ~15ull) + sizeof(struct clamp_job);
+                }
                 if (w[i + 1] == 2) tlab_bytes += (w[i + 13] + 15) & ~15ull;
             } else if (k == K_EXPAND_RECTS_INDIRECT && l >= 9) {
                 rect_expands++;
@@ -6557,8 +6593,9 @@ static NTSTATUS submit(void *p)
         id<MTLBuffer> depth_scratch = sync_depth_max_bytes > 0
             ? acquire_scratch(depth_ring_buf, depth_ring_serial, DEPTH_SLOTS, sync_depth_max_bytes, done_serial, 0, &depth_slot)
             : nil;
-        if (indirect) {
-            scratch = acquire_scratch(scratch_buf, scratch_serial, SCRATCH_SLOTS, scratch_bytes, done_serial, 1, &scratch_slot);
+        if (scratch_bytes) {
+            // Only buffers used by the clamp need its sixteen-byte budget.
+            scratch = acquire_scratch(scratch_buf, scratch_serial, SCRATCH_SLOTS, 16 + scratch_bytes, done_serial, 1, &scratch_slot);
             if (scratch) memset(scratch.contents, 0, 16);
         }
         id<MTLBuffer> tlab = nil;
@@ -6580,7 +6617,7 @@ static NTSTATUS submit(void *p)
         pthread_mutex_unlock(&submit_lock);
         u64 *rect_offs = rect_expands ? calloc(rect_expands, sizeof(u64)) : NULL;
         u64 rect_scratch_used = 0, rect_seen = 0, rect_prepped = 0;
-        if (indirect) clamped_at = calloc(indirect, sizeof(u64));
+        if (scratch) clamped_at = calloc(indirect, sizeof(u64));
         id<MTLFence> local_fence = [device newFence];
         int has_prior_enc = 0;
         id<MTLComputeCommandEncoder> compute = nil;
@@ -6637,16 +6674,6 @@ static NTSTATUS submit(void *p)
             const char *keep = getenv("MIX_METAL_CLAMP_NO_RESTART");
             clamp_restart = (v && strcmp(v, "1") == 0) &&
                             !(keep && strcmp(keep, "1") == 0);
-        }
-        // A single-record, uncounted indirect compute dispatch has nothing for
-        // the clamp batch to bound, so it dispatches straight from the title's
-        // buffer (macbox-gdk 8dd23d1's MACBOX_METAL_DIRECT_INDIRECT_COMPUTE).
-        // The port reads the same switch: with it on, `Stream::indirect` records
-        // the barrier the clamp path used to emit before reading the arguments.
-        static int direct_ind_c = -1;
-        if (direct_ind_c < 0) {
-            const char *v = getenv("MIX_METAL_DIRECT_INDIRECT_COMPUTE");
-            direct_ind_c = (v && strcmp(v, "0") == 0) ? 0 : 1;
         }
         static id<MTLDepthStencilState> default_depth = nil;
         static dispatch_once_t default_depth_once;
@@ -6828,7 +6855,7 @@ static NTSTATUS submit(void *p)
                     // so read the title's buffer where it lies. The barrier the
                     // batch emitted before reading those bytes is in the stream
                     // already (`Stream::indirect`).
-                    if (direct_ind_c && o[5] == 0 && records == 1 && o[1]) {
+                    if (direct_compute_record(direct_ind_c, o)) {
                         if (cur_cpipe != o[8]) { C_PIPE(OBJ(o[8])); cur_cpipe = o[8]; }
                         if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                         if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
@@ -6852,7 +6879,11 @@ static NTSTATUS submit(void *p)
                             u64 sh = w[si], sl = (sh >> 16) & 0xffff, skind = sh & 0xffff;
                             if (sl == 0) break;
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
-                                if (!clamped_at[sk] && w[si + 5] && w[si + 2]) n_jobs++;
+                                const u64 *co = w + si + 1;
+                                if (!clamped_at[sk] && co[4] && co[1]
+                                    && !direct_compute_record(exclude_direct_from_clamp, co)) {
+                                    n_jobs++;
+                                }
                                 sk++;
                             } else if (skind == K_DISPATCH && sl == 12 && !(bmode & BARRIER_FORCE_BATCH)) {
                                 // Barrier-free compute dispatch: safe to look past
@@ -6877,7 +6908,8 @@ static NTSTATUS submit(void *p)
                                 if (sl == 0) break;
                                 if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                     const u64 *co = w + si + 1;
-                                    if (!clamped_at[sk] && co[4] && co[1]) {
+                                    if (!clamped_at[sk] && co[4] && co[1]
+                                        && !direct_compute_record(exclude_direct_from_clamp, co)) {
                                         u64 out_off = scratch_used;
                                         scratch_used += (co[4] * 20 + 15) & ~15ull;
                                         __unsafe_unretained id<MTLBuffer> inb = OBJ(co[1]);

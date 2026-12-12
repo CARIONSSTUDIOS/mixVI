@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Clamp scratch for indirect compute (12 December 2026)
+
+The opt-in bridge path skips clamp scratch for dispatches that already read their arguments directly from title memory. Native Metal readback passed in both modes. The visible arrest replay recorded 8 MiB less median pooled scratch and a 6.6 ms longer p95 present interval. [Measurements](docs/reproduce-mixvi.md#unused-clamp-scratch-for-indirect-compute)
+
 ## Metal compute arguments (12 December 2026)
 
 Direct and indirect compute dispatches share the same cache of bound arguments. A native Metal fixture reproduced stale arguments after both uncounted and clamped indirect dispatches and passed with the fix. [Verification](docs/reproduce-mixvi.md#compute-arguments-after-an-indirect-dispatch)

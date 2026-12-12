@@ -630,6 +630,12 @@ For an isolated descriptor comparison, keep section reuse off in both runs and s
 
 The Metal regression `oversized_single_mip_refusals_do_not_starve_later_deferred_slots` fills most of a small test cache, refuses 40 large single-mip speculative copies, and checks that the smaller textures later in the descriptor heap still load. Run it under Wine with the native Metal bridge enabled. It also checks that later passes cool down repeated refusals of the same large textures.
 
+### Metal texture key validation
+
+Set `MIX_METAL_FAST_TEXTURE_KEYS=1` to validate the console swizzle without laying out the mips when a Metal texture key needs only the swizzle. The same checks cover both planes of depth-stencil formats. The fallback target lookup reuses the sampled texture's shape and ownership epoch with a normalized swizzle. Changing the switch reuses the prepared shader and pipeline receipt for the same build.
+
+Run `tools/macos/test-wine.sh -p mix_gpu --lib metal::texture::tests -- --nocapture --test-threads=1` with a configured native Metal bridge. All 36 tests passed with the switch off and on under Wine 11 and Rosetta 2, including target aliasing, compressed streamed arrays, and valid and invalid swizzle cases. The console format suite passed 84 tests with nine ignored. A standalone x86-64 benchmark under Rosetta 2 measured 255.8 ns per full layout and 9.8 ns per validated swizzle across seven synthetic descriptors and five measurements per mode. This measures the CPU operation in isolation. The visible frame-time comparison is pending.
+
 ### Check texture staging memory
 
 Export the settings under [Verify the native Metal build](#verify-the-native-metal-build), then run `sh tools/macos/test-wine.sh -p mix_gpu --lib larp_textures -- --nocapture`. Check that the output has no `SKIPPED` lines. The staging regression covers both a skipped change and a change deferred by the upload budget. The skipped change releases its bytes. The deferred change returns to the queue with its bytes available for upload.

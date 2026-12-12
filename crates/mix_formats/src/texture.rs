@@ -355,6 +355,15 @@ const BLOCK_1K_3D: [[u32; 3]; 5] = [[16, 8, 8], [8, 8, 8], [8, 8, 4], [8, 4, 4],
 impl Layout {
     pub fn new(desc: &Desc) -> Result<Layout, Error> {
         let d = *desc;
+        let block_log2 = Self::validate(d)?;
+        if block_log2 == 0 {
+            Ok(Layout::linear(d))
+        } else {
+            Ok(Layout::tiled(d, block_log2))
+        }
+    }
+
+    fn validate(d: Desc) -> Result<u32, Error> {
         let block_log2 = d.swizzle.block_log2().ok_or(Error::Invalid)?;
         let valid = (1..=MAX_EXTENT).contains(&d.width)
             && (1..=MAX_EXTENT).contains(&d.height)
@@ -370,14 +379,7 @@ impl Layout {
             && (d.dimension != Dimension::Tex1d || d.height == 1)
             && (d.dimension != Dimension::Tex3d
                 || matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27));
-        if !valid {
-            return Err(Error::Invalid);
-        }
-        if block_log2 == 0 {
-            Ok(Layout::linear(d))
-        } else {
-            Ok(Layout::tiled(d, block_log2))
-        }
+        valid.then_some(block_log2).ok_or(Error::Invalid)
     }
 
     /// `HwlComputeSurfaceInfoLinear`: rows aligned to 256 bytes, mips packed
@@ -1525,43 +1527,62 @@ pub struct Texture {
     pub alignment: u64,
 }
 
-impl Texture {
-    pub fn new(desc: &TextureDesc) -> Result<Texture, Error> {
-        let f = format(desc.format).ok_or(Error::Invalid)?;
-        let depth3d = if desc.dimension == Dimension::Tex3d {
-            desc.depth_or_array
+impl TextureDesc {
+    fn first_plane(&self) -> Result<(Desc, bool), Error> {
+        let f = format(self.format).ok_or(Error::Invalid)?;
+        let depth3d = if self.dimension == Dimension::Tex3d {
+            self.depth_or_array
         } else {
             1
         };
-        let mips = match desc.mips {
-            0 => {
-                32 - desc
-                    .width
-                    .max(desc.height)
-                    .max(depth3d)
-                    .max(1)
-                    .leading_zeros()
-            }
+        let mips = match self.mips {
+            0 => 32 - self.width.max(self.height).max(depth3d).max(1).leading_zeros(),
             n => n,
         };
-        let plane = |bytes| Desc {
-            dimension: desc.dimension,
-            width: desc.width,
-            height: desc.height,
-            depth: desc.depth_or_array,
-            mips,
-            element_bytes: bytes,
-            block: f.block,
-            samples: desc.samples.max(1),
-            swizzle: desc.swizzle,
-        };
+        Ok((
+            Desc {
+                dimension: self.dimension,
+                width: self.width,
+                height: self.height,
+                depth: self.depth_or_array,
+                mips,
+                element_bytes: f.bytes,
+                block: f.block,
+                samples: self.samples.max(1),
+                swizzle: self.swizzle,
+            },
+            f.stencil,
+        ))
+    }
+
+    /// Validate the layout's planes and return their swizzle without allocating
+    /// mip records. Cache keys that only name a swizzle can use this directly.
+    pub fn validated_swizzle(&self) -> Result<Swizzle, Error> {
+        let (plane, stencil) = self.first_plane()?;
+        Layout::validate(plane)?;
+        if stencil {
+            Layout::validate(Desc {
+                element_bytes: 1,
+                ..plane
+            })?;
+        }
+        Ok(plane.swizzle)
+    }
+}
+
+impl Texture {
+    pub fn new(desc: &TextureDesc) -> Result<Texture, Error> {
+        let (plane, stencil) = desc.first_plane()?;
         let mut planes = vec![Plane {
             offset: 0,
             stencil: false,
-            layout: Layout::new(&plane(f.bytes))?,
+            layout: Layout::new(&plane)?,
         }];
-        if f.stencil {
-            let layout = Layout::new(&plane(1))?;
+        if stencil {
+            let layout = Layout::new(&Desc {
+                element_bytes: 1,
+                ..plane
+            })?;
             let offset = planes[0].layout.size.next_multiple_of(layout.alignment);
             planes.push(Plane {
                 offset,

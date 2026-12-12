@@ -332,7 +332,16 @@ struct TexKey {
 }
 
 fn desc_swizzle(desc: &ResourceDesc) -> u32 {
-    crate::resource::texture_layout(desc).map_or(desc.layout, |t| t.planes[0].layout.desc.swizzle.0)
+    if fast_texture_keys() {
+        crate::resource::texture_swizzle(desc).unwrap_or(desc.layout)
+    } else {
+        crate::resource::texture_layout(desc).map_or(desc.layout, |t| t.planes[0].layout.desc.swizzle.0)
+    }
+}
+
+fn fast_texture_keys() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MIX_METAL_FAST_TEXTURE_KEYS"))
 }
 
 fn tex_key(memory: usize, desc: &ResourceDesc, normalize_target: bool) -> Option<TexKey> {
@@ -360,6 +369,18 @@ fn tex_key(memory: usize, desc: &ResourceDesc, normalize_target: bool) -> Option
         // the switch and a zero, so every key is the one it was before.
         epoch: crate::tex_epoch::epoch_at(memory),
     })
+}
+
+fn texture_lookup_keys(memory: usize, desc: &ResourceDesc, fast: bool) -> Option<(TexKey, TexKey)> {
+    let exact = tex_key(memory, desc, false)?;
+    let target = if fast {
+        // Both lookups address the same shape and memory owner. Normalize
+        // only the target swizzle and use the same ownership epoch.
+        TexKey { swizzle: 0, ..exact }
+    } else {
+        tex_key(memory, desc, true)?
+    };
+    Some((exact, target))
 }
 
 /// Textures by Metal texture key and compressed format class: the title reads
@@ -2406,8 +2427,7 @@ pub(crate) fn cached(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalText
 }
 
 fn cached_lookup(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
-    let exact_key = tex_key(memory, desc, false)?;
-    let target_key = tex_key(memory, desc, true)?;
+    let (exact_key, target_key) = texture_lookup_keys(memory, desc, fast_texture_keys())?;
     let needed = usage_for(desc);
     let map = TEXTURES.read().unwrap_or_else(|e| e.into_inner());
     let m = map.as_ref()?;
@@ -2965,12 +2985,12 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
     // any lock and without a make (`resolve_null`). A null *descriptor* never
     // reaches this function: `texture()` returns at `resource::texture_memory`
     // for it, and the slot records `StandIn::MakeNull` without a lookup.
-    let Some(exact_key) = tex_key(memory, desc, false) else {
+    let fast = fast_texture_keys();
+    let Some((exact_key, target_key)) = texture_lookup_keys(memory, desc, fast) else {
         NULL_FAST.fetch_add(1, Ordering::Relaxed);
         return None;
     };
-    let target_key = tex_key(memory, desc, true)?;
-    let raw_swizzle = desc_swizzle(desc);
+    let raw_swizzle = if fast && !is_target_desc { exact_key.swizzle } else { desc_swizzle(desc) };
     let needed = usage_for(desc);
     let key = if is_target_desc { target_key } else { exact_key };
     // Read-only fast path: parallel heap-sync threads avoid serializing on TEXTURES.
@@ -7564,6 +7584,41 @@ mod tests {
         assert!(actual.iter().all(|&byte| byte == 0), "both bands must be cleared");
         metal.release(prefill.handle);
         metal.release(readback.handle);
+    }
+
+    #[test]
+    fn fast_texture_keys_preserve_swizzle_and_target_aliases() {
+        let resource = crate::resource::test_texture_mips(80, 48, 28, 0, 7);
+        let (_, mut desc) = crate::resource::texture_memory(resource).expect("test description");
+        crate::object::release(resource);
+
+        for (format, layout, samples, mips) in [
+            (28, 0, 1, 7), // Default tiled color.
+            (28, 1, 1, 1), // Linear color.
+            (71, 0, 1, 0), // Full BC1 mip chain.
+            (98, 0x105, 1, 7), // Explicit BC7 swizzle.
+            (45, 0, 1, 1), // Depth with a stencil plane.
+            (28, 0, 4, 1), // Multisampled color.
+            (98, 0x103, 1, 1), // Unsupported swizzle.
+            (28, 1, 4, 1), // Unsupported linear MSAA.
+        ] {
+            desc.format = format;
+            desc.layout = layout;
+            desc.sample_count = samples;
+            desc.mip_levels = mips;
+            for flags in [0, RENDER_TARGET, DEPTH_FLAG, UNORDERED] {
+                desc.flags = flags;
+                let full =
+                    crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.desc.swizzle.0);
+                assert_eq!(crate::resource::texture_swizzle(&desc), full, "{desc:?}");
+                let reference = texture_lookup_keys(0x10000, &desc, false).expect("reference keys");
+                let reused = texture_lookup_keys(0x10000, &desc, true).expect("reused keys");
+                assert_eq!(reused, reference, "{desc:?}");
+                if flags == 0 {
+                    assert_eq!(reused.0.swizzle, full.unwrap_or(desc.layout), "{desc:?}");
+                }
+            }
+        }
     }
 
     /// Targets at the same memory with differing console swizzle/flags share

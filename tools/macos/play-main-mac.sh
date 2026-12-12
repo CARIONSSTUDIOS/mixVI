@@ -17,6 +17,10 @@ done
 [ -n "${1:-}" ] || { echo "usage: $0 [--prepare] <game executable> [run options] or $0 --prebuild <shader pack> [translate options]" >&2; exit 2; }
 input="$1"; shift
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
+# CrossOver Wine's msync: events and waits through Mach semaphores in the process instead of a round trip to the
+# wineserver each. WINEMSYNC=0 turns it off. A wineserver already running without it refuses a process with it:
+# quit Wine (wineserver -k) first.
+d WINEMSYNC 1
 
 # Reproduce the native Series S rendering and residency settings used in the
 # bounded mixVI replays. Prebuild and play take the same defaults here.
@@ -188,13 +192,26 @@ if [ "${MIX_GPU:-}" = metal ]; then
   larp_dir="$HOME/Library/Caches/mixVI/larp"
   mips_table="${MIX_LARP_MIPS_TABLE-$larp_dir/mips-table.rs}"
   pager_table="${MIX_LARP_PAGER_TABLE-$larp_dir/pager-table.rs}"
-  if [ "$mode" != translate ] && [ -f "$input" ] && [ "${MIX_LARP_MIPS:-1}" != 0 ] &&
+  rain_table="${MIX_LARP_RAIN_TABLE-$larp_dir/rain-table.rs}"
+  need_tables=0
+  if [ "${MIX_LARP_MIPS:-1}" != 0 ] &&
      { { [ "${MIX_LARP_MIPS_TABLE+x}" != x ] && [ ! -f "$mips_table" ]; } ||
        { [ -n "$mips_table" ] && [ "${MIX_LARP_PAGER_TABLE+x}" != x ] && [ ! -f "$pager_table" ]; }; }; then
+    need_tables=1
+  fi
+  if [ "${MIX_LARP_RAIN:-1}" != 0 ] && [ "${MIX_LARP_RAIN_TABLE+x}" != x ] && [ ! -f "$rain_table" ]; then
+    need_tables=1
+  fi
+  if [ "$mode" != translate ] && [ -f "$input" ] && [ "$need_tables" = 1 ]; then
     generated="$larp_dir/generated-series-1.0.2.1"
     if python3 -I "$(dirname "$0")/larp-tables-from-game.py" "$input" "$generated"; then
-      [ "${MIX_LARP_MIPS_TABLE+x}" = x ] || [ -f "$mips_table" ] || mips_table="$generated/mips-table.rs"
-      [ "${MIX_LARP_PAGER_TABLE+x}" = x ] || [ -f "$pager_table" ] || pager_table="$generated/pager-table.rs"
+      if [ "${MIX_LARP_MIPS:-1}" != 0 ]; then
+        [ "${MIX_LARP_MIPS_TABLE+x}" = x ] || [ -f "$mips_table" ] || mips_table="$generated/mips-table.rs"
+        [ "${MIX_LARP_PAGER_TABLE+x}" = x ] || [ -f "$pager_table" ] || pager_table="$generated/pager-table.rs"
+      fi
+      if [ "${MIX_LARP_RAIN:-1}" != 0 ]; then
+        [ "${MIX_LARP_RAIN_TABLE+x}" = x ] || [ -f "$rain_table" ] || rain_table="$generated/rain-table.rs"
+      fi
     fi
   fi
   if [ -f "$mips_table" ]; then
@@ -205,12 +222,7 @@ if [ "${MIX_GPU:-}" = metal ]; then
     # longer mapped whole (docs/reproduce-mixvi.md).
     [ ! -f "$pager_table" ] || export MIX_LARP_PAGER_TABLE="$pager_table"
   fi
-  # larp's rain height-range fix, with its table
-  # (tools/macos/larp-rain-table.py): the rain height map reads the range
-  # its depth was drawn with, so the ground fog no longer jumps for a frame
-  # (docs/reproduce-mixvi.md).
-  rain_table="$HOME/Library/Caches/mixVI/larp/rain-table.rs"
-  [ ! -f "$rain_table" ] || export MIX_LARP_RAIN_TABLE="${MIX_LARP_RAIN_TABLE-$rain_table}"
+  [ ! -f "$rain_table" ] || export MIX_LARP_RAIN_TABLE="$rain_table"
   # Preserve full resolution for textures the frame actually samples; limit
   # speculative copies to make room for sampled textures and smaller mips.
   mac_memory_bytes="$(sysctl -n hw.memsize 2>/dev/null || echo 0)"

@@ -850,7 +850,7 @@ struct ContentView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
-                Text("MIXVI generates mip and pager tables from the supported game executable at launch. A local larp source folder can supply the optional rain and shader patch tables.")
+                Text("MIXVI generates mip, pager, and rain tables at launch. A local larp source folder can supply the optional shader patch table.")
                     .font(.caption).foregroundStyle(.white.opacity(0.75))
                 if let src = model.larpSource {
                     Text("Last source: \((src as NSString).abbreviatingWithTildeInPath)")

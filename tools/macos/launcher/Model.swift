@@ -396,7 +396,7 @@ enum RunsStore {
 }
 
 enum Repo {
-    static let larpFiles = ["code-patches.txt", "mips-table.rs", "pager-table.rs", "rain-table.rs"]
+    static let larpFiles = ["mips-table.rs", "pager-table.rs", "rain-table.rs"]
 
     static var cacheRoot: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/mixVI")
@@ -504,8 +504,8 @@ enum Repo {
             id: "larp tables",
             ok: larpCount == larpFiles.count,
             detail: larpCount == larpFiles.count
-                ? "all 4 tables in ~/Library/Caches/mixVI/larp"
-                : "Mip and pager tables are generated at launch for the supported Series build.",
+                ? "mip, pager, and rain tables cached"
+                : "Mip, pager, and rain tables are generated at launch for the supported Series build.",
             required: false))
 
         let dstorage = cacheRoot.appendingPathComponent("dstorage-store")

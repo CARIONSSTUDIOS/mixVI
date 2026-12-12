@@ -46,7 +46,9 @@ if [ "${FIXTURE_CHECK_PREWARM_PROFILE:-0}" = 1 ]; then
     exit 0
 fi
 if [ "${FIXTURE_CHECK_LARP:-0}" = 1 ]; then
-    printf 'mips %s\npager %s\n' "${MIX_LARP_MIPS_TABLE-unset}" "${MIX_LARP_PAGER_TABLE-unset}"
+    printf 'mips %s\npager %s\nrain %s\n' \
+        "${MIX_LARP_MIPS_TABLE-unset}" "${MIX_LARP_PAGER_TABLE-unset}" \
+        "${MIX_LARP_RAIN_TABLE-unset}"
     exit 0
 fi
 if [ "${MIX_PREWARM_REBUILD:-0}" = 1 ]; then
@@ -139,16 +141,18 @@ import sys
 
 out = Path(sys.argv[2])
 out.mkdir(parents=True, exist_ok=True)
-for name in ("mips", "pager"):
+for name in ("mips", "pager", "rain"):
     (out / f"{name}-table.rs").touch()
 EOF
 touch "$fixture/title.exe"
 larp_home="$fixture/larp-home"
 generated="$larp_home/Library/Caches/mixVI/larp/generated-series-1.0.2.1"
 (HOME="$larp_home" FIXTURE_CHECK_LARP=1 check "mips $generated/mips-table.rs
-pager $generated/pager-table.rs" --prepare "$fixture/title.exe")
-(HOME="$larp_home" FIXTURE_CHECK_LARP=1 MIX_LARP_MIPS=0 check 'mips unset
-pager unset' --prepare "$fixture/title.exe")
+pager $generated/pager-table.rs
+rain $generated/rain-table.rs" --prepare "$fixture/title.exe")
+(HOME="$larp_home" FIXTURE_CHECK_LARP=1 MIX_LARP_MIPS=0 check "mips unset
+pager unset
+rain $generated/rain-table.rs" --prepare "$fixture/title.exe")
 if FIXTURE_PREPARE_FAIL=1 MIX_GAME_MODE=0 sh "$fixture/tools/macos/play-main-mac.sh" fixture.exe > "$fixture/failed-play"; then
     echo 'play unexpectedly succeeded after failed preparation' >&2
     exit 1

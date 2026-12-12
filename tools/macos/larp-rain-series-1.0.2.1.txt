@@ -1,0 +1,11 @@
+// Address metadata adapted from larp (GIMZZY build), GPL-3.0-or-later.
+// Placeholders are filled from the local, hash-verified executable.
+RainHeightRange {
+
+        prepare: Function { rva: 0x200_E050, entry: &[@0x200_E050:6@], rip_relative: &[] },
+        reads: [
+            CallSite { rva: 0x359_DEFD, bytes: [@0x359_DEFD:5@] },
+            CallSite { rva: 0x359_DF10, bytes: [@0x359_DF10:5@] },
+        ],
+        range_at: 0xF50,
+    }

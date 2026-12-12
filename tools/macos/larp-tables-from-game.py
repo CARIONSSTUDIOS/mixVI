@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate the mip and pager hook tables from a supported local PE image."""
+"""Generate the mip, pager and rain hook tables from a supported local PE image."""
 
 import hashlib
 import mmap
@@ -67,7 +67,7 @@ def main():
                 sys.exit("larp tables: no generation recipe for this executable")
             sections = list(executable_sections(image))
             tables = {}
-            for name in ("mips", "pager"):
+            for name in ("mips", "pager", "rain"):
                 template = Path(__file__).with_name(f"larp-{name}-series-1.0.2.1.txt").read_text()
                 tables[name] = render(template, image, sections)
         output.mkdir(mode=0o700, parents=True, exist_ok=True)

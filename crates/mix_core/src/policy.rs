@@ -76,51 +76,48 @@ fn resolve(path: &Path) -> Result<PathBuf, PolicyError> {
             .join(path)
     };
 
+    let io_error = |source| PolicyError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
     let mut existing = absolute.as_path();
-    let mut rest = Vec::new();
-    loop {
+    let mut resolved = loop {
         match std::fs::canonicalize(existing) {
-            Ok(canon) => {
-                let mut out = canon;
-                for component in rest.iter().rev() {
-                    out.push(component);
-                }
-                return Ok(normalize(&out));
+            Ok(prefix) => break prefix,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                existing = existing.parent().ok_or_else(|| io_error(source))?;
             }
-            Err(source) => match (existing.parent(), existing.file_name()) {
-                (Some(parent), Some(name)) => {
-                    rest.push(name.to_os_string());
-                    existing = parent;
-                }
-                // `file_name()` is None for a trailing `..`; keep it so `normalize` resolves it.
-                (Some(parent), None) if existing.ends_with("..") => {
-                    rest.push("..".into());
-                    existing = parent;
-                }
-                _ => {
-                    return Err(PolicyError::Io {
-                        path: path.to_path_buf(),
-                        source,
-                    });
-                }
-            },
+            Err(source) => return Err(io_error(source)),
         }
-    }
-}
+    };
 
-/// Removes `.` and resolves `..` lexically (only used on the non-existing tail).
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
+    // A missing directory followed by ".." can lead back to an existing
+    // symlink. Resume resolving names whenever we return to known ground.
+    let mut missing = 0usize;
+    for component in absolute.strip_prefix(existing).unwrap().components() {
         match component {
-            Component::CurDir => {}
             Component::ParentDir => {
-                out.pop();
+                resolved.pop();
+                missing = missing.saturating_sub(1);
             }
-            c => out.push(c),
+            Component::Normal(name) => {
+                resolved.push(name);
+                if missing == 0 {
+                    match std::fs::canonicalize(&resolved) {
+                        Ok(real) => {
+                            resolved = real;
+                            continue;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(io_error(e)),
+                    }
+                }
+                missing += 1;
+            }
+            _ => {}
         }
     }
-    out
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -154,6 +151,21 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(ROOT_MARKER), "").unwrap();
         assert!(ensure_outside_repo(&tmp.path().join("cache")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_link_into_repo_after_missing_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::write(repo.join(ROOT_MARKER), "").unwrap();
+        std::os::unix::fs::symlink(repo, tmp.path().join("link")).unwrap();
+        let path = tmp.path().join("missing/../link/cache");
+        assert!(matches!(
+            ensure_outside_repo(&path),
+            Err(PolicyError::InsideRepo { .. })
+        ));
     }
 
     #[test]

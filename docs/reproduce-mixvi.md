@@ -1345,6 +1345,17 @@ In two 210-second visible runs, the only playback option changed was `MIX_DSTORA
 
 Across the full runs, peak process RSS moved from 3,810 to 4,330 MiB and system swap peaked at 6,661 and 6,512 MiB. Starting swap differed by 374 MiB. The lower checksum cost is measurable in this pair. Repeat alternating runs before attributing the small FPS difference, and leave the switch opt-in.
 
+The follow-up ran two visible 535-second opening-to-prison replays with frame generation enabled, 720p spatial MetalFX input and 1080p output. Both used the same Wine 11 and Rosetta 2 build, bridge, save, input and read-only decoded cache. Texture descriptor batching was on in both arms. Preparation validated 28,163 of 28,164 pipelines with zero archive write failures, and the trial reused the receipt. Complete cache reports counted 634,698 and 634,500 hits, with zero bad or written records in either arm.
+
+| Game-clock window | Median rendered FPS, control → trial | P95 present interval | Longest individually traced present gap | Mean checksum time per hit |
+| --- | ---: | ---: | ---: | ---: |
+| Opening, +60–95 s | 13.77 → 14.54 | 116.9 → 112.8 ms | 204.9 → 192.1 ms | 368.5 → 88.4 µs |
+| Arrest, +105–165 s | 11.16 → 11.08 | 167.8 → 157.7 ms | 481.6 → 460.4 ms | 321.4 → 89.4 µs |
+| Prison transition, +355–370 s | 7.32 → 10.46 | 294.6 → 211.9 ms | 678.2 → 541.1 ms | 262.0 → 62.0 µs |
+| Prison cell, +440–475 s | 6.54 → 4.17 | 196.2 → 311.3 ms | 274.6 → 378.6 ms | 347.8 → 119.2 µs |
+
+Peak title Metal allocation was 8,468 → 8,357 MiB, peak process RSS was 4,196 → 4,067 MiB, and peak system swap was 8,980 → 8,799 MiB. Starting swap was 3,801 and 4,015 MiB. Both arms completed with zero GPU command-buffer errors and zero frame-generation timing skips. The cell captures showed hair, uniform shoulders and room props in both arms. The arrest captures showed different poses during the same line of dialogue, with dark skin in the control and visible facial detail in the trial. They leave the material flicker unresolved. Median GPU busy time in the cell rose from 153.2 to 241.1 ms, with relatively few decoded reads in either run. The checksum remains opt-in while the cell GPU slowdown is isolated and frame pacing is checked in an alternating repeat.
+
 ### larp's code patches and the DirectStorage store
 
 Two pieces of larp (a GPL-3.0 Windows fork of VIctory, GIMZZY build) run on the Mac. The standard launcher turns both on when it can.

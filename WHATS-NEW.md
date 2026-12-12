@@ -56,6 +56,8 @@ The scheduling trial shortened the longest present gap from 293 to 236 ms during
 
 The opt-in DirectStorage checksum checks the same cached bytes faster and adds separate read and verification timings. In a visible Wine 11 opening comparison, verification averaged 301 → 79 µs per hit. Both runs logged zero cache validation and Metal command errors. [Results](docs/reproduce-mixvi.md#decoded-cache-checksum)
 
+The 12 December follow-up with frame generation enabled repeated the lower checksum cost. The prison entry ran faster in the trial, and the cell was slower. The checksum remains opt-in. [Follow-up replay](docs/reproduce-mixvi.md#decoded-cache-checksum)
+
 ## Whole texture reads through the bank (11 December 2026)
 
 Both visible Wine 11 runs reached the teller with 1080p spatial MetalFX and frame generation off. The whole-read trial rendered faster in the prison cell and slower at the teller. It remains opt-in. Bank highlights still clipped and peak system swap reached about 8 GiB in both runs. [Replay and conditions](docs/reproduce-mixvi.md#whole-texture-reads-through-the-bank)

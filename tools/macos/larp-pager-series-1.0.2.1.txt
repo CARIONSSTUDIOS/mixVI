@@ -1,0 +1,36 @@
+// Address metadata adapted from larp (GIMZZY build), GPL-3.0-or-later.
+// Placeholders are filled from the local, hash-verified executable.
+StreamPager {
+        init: Function { rva: 0x1E6_C110, entry: &[@0x1E6_C110:8@], rip_relative: &[] },
+        alloc_map: Function { rva: 0x14_C640, entry: &[@0x14_C640:5@], rip_relative: &[] },
+        free_map: Function { rva: 0x4F8_ED40, entry: &[@0x4F8_ED40:6@], rip_relative: &[] },
+        span_encode: Function { rva: 0x4FF_D920, entry: &[@0x4FF_D920:5@], rip_relative: &[] },
+        readback_dest: Function {
+            rva: 0x97_99E0,
+            entry: &[@0x97_99E0:8@],
+            rip_relative: &[],
+        },
+        readback_calls: ReadbackCalls {
+            substitute: 0x248_4B20,
+            blocks: 0x515_1F10,
+            bits: 0x4D9_F3C0,
+            getter: 0x97_9BC0,
+            set_getter: 0x19_C380,
+            copy_wanted: 0x4F6_68F0,
+            new16: 0x4F9_7130,
+            plain_size: 0x97_9820,
+        },
+        lock: 0x71B_FAD8,
+        lock_fn: 0x4B40,
+        unlock_fn: 0x4D9_DAB0,
+        used: 0x98D_26D8,
+        budget: 0x9C3_E060,
+        starved: 0x98D_26D0,
+        peak: 0x75D_DB98,
+        categories: 0x98D_26E0,
+        prereserved: 0x71B_F970,
+        prereserved_size: 0x71B_F980,
+        window_a: 0x9E1_DAC0,
+        window_size: 0x9E1_DAC8,
+        window_b: 0x9E1_DAD0,
+    }

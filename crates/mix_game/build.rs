@@ -1,6 +1,6 @@
 //! The table of mip streaming's functions (`src/larp_mips.rs`) is compiled
-//! in only when `MIX_LARP_MIPS_TABLE` names a file written by
-//! `tools/macos/larp-mips-table.py`: it holds the title's own instructions,
+//! in only when `MIX_LARP_MIPS_TABLE` names a generated file.
+//! It holds the title's own instructions,
 //! so it is never part of the repository.
 
 fn main() {

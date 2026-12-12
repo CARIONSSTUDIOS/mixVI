@@ -408,7 +408,11 @@ enum Repo {
 
     static func larpTableCount() -> Int {
         let fm = FileManager.default
-        return larpFiles.filter { fm.fileExists(atPath: larpDir.appendingPathComponent($0).path) }.count
+        let generated = larpDir.appendingPathComponent("generated-series-1.0.2.1")
+        return larpFiles.filter { name in
+            fm.fileExists(atPath: larpDir.appendingPathComponent(name).path)
+                || fm.fileExists(atPath: generated.appendingPathComponent(name).path)
+        }.count
     }
 
     static func isRoot(_ url: URL) -> Bool {
@@ -501,7 +505,7 @@ enum Repo {
             ok: larpCount == larpFiles.count,
             detail: larpCount == larpFiles.count
                 ? "all 4 tables in ~/Library/Caches/mixVI/larp"
-                : "\(larpCount) of \(larpFiles.count): write them from the larp source in Builds",
+                : "Mip and pager tables are generated at launch for the supported Series build.",
             required: false))
 
         let dstorage = cacheRoot.appendingPathComponent("dstorage-store")
@@ -1014,7 +1018,6 @@ final class LauncherModel: ObservableObject {
     var optionalChecks: [Check] { checks.filter { !$0.required } }
     var ready: Bool { !requiredChecks.isEmpty && requiredChecks.allSatisfy(\.ok) }
     var busy: Bool { activity != .idle }
-    var hasLarpTables: Bool { Repo.larpTableCount() == Repo.larpFiles.count }
     var logDir: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/MIXVI") }
 
     var bestMedianRunID: UUID? {

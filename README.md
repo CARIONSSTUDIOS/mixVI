@@ -155,15 +155,15 @@ mixVI's own fixes to the texture system keep a handle's texture in place until a
    ./setup.sh
    ```
 
-2. To match a measurement that used larp's local tables, generate them from a compatible source tree you have locally. The launcher can also run with its built-in paths when these tables are absent. Keep generated tables at `~/Library/Caches/mixVI/larp/`.
+2. Select your game executable in the launcher. For the supported Xbox Series 1.0.2.1 executable, MIXVI generates the larp mip-streaming and pager tables locally before it builds the runtime. It checks the exact executable hash first and stores the tables under `~/Library/Caches/mixVI/larp/`. Existing manual tables take precedence. Set `MIX_LARP_MIPS=0` to skip automatic generation and disable the hooks.
+
+   The rain fix and shader code-patch tables are optional and still require a compatible local larp source tree if you want to enable them.
 
    ```sh
    larp_src="/path/to/gimzzy-larp-src"
    tables="$HOME/Library/Caches/mixVI/larp"
    mkdir -p "$tables"
    python3 -I tools/macos/larp-code-patches.py "$larp_src" "$tables/code-patches.txt"
-   python3 -I tools/macos/larp-mips-table.py "$larp_src" "$tables/mips-table.rs"
-   python3 -I tools/macos/larp-pager-table.py "$larp_src" "$tables/pager-table.rs"
    python3 -I tools/macos/larp-rain-table.py "$larp_src" "$tables/rain-table.rs"
    ```
 

@@ -205,8 +205,6 @@ struct ContentView: View {
                         Text("\(model.runs.count)")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.white.opacity(0.65))
-                    } else if item == .builds && !model.hasLarpTables {
-                        Circle().fill(.orange).frame(width: 6, height: 6)
                     }
                 }
             }
@@ -422,12 +420,6 @@ struct ContentView: View {
                 Text("About an hour the first time. Leave Apple's Game Porting Toolkit .dmg in Downloads.")
                     .font(.caption).foregroundStyle(.white.opacity(0.72))
             }
-            if !model.hasLarpTables {
-                Button("Write larp tables in Builds →") { model.page = .builds }
-                    .buttonStyle(.plain)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .card()
@@ -626,14 +618,6 @@ struct ContentView: View {
     private var compareSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label("Compare options (larp & streaming)", systemImage: "arrow.left.arrow.right").font(.headline)
-            if !model.hasLarpTables {
-                HStack {
-                    Label("The larp tables are missing, so the larp switches do nothing.", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption).foregroundStyle(.orange)
-                    Spacer()
-                    Button("Open Builds") { model.page = .builds }.glassButton().controlSize(.mini)
-                }
-            }
             Toggle("larp streamed textures (MIX_LARP_MIPS)", isOn: $model.larpMips)
             Toggle("larp lane pairs (cascade shadows)", isOn: $model.larpLanePairs)
             Toggle("larp rain height range", isOn: $model.larpRain)
@@ -862,19 +846,19 @@ struct ContentView: View {
                 HStack {
                     Label("larp tables", systemImage: "doc.badge.gearshape").font(.headline)
                     Spacer()
-                    Text("\(Repo.larpTableCount()) of \(Repo.larpFiles.count)")
+                    Text("\(Repo.larpTableCount()) of \(Repo.larpFiles.count) cached")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(model.hasLarpTables ? .green : .orange)
+                        .foregroundStyle(.secondary)
                 }
-                Text("Written from larp's source folder (the GIMZZY build). They hold the game's own code, so they stay in ~/Library/Caches/mixVI/larp, outside every build.")
+                Text("MIXVI generates mip and pager tables from the supported game executable at launch. A local larp source folder can supply the optional rain and shader patch tables.")
                     .font(.caption).foregroundStyle(.white.opacity(0.75))
                 if let src = model.larpSource {
                     Text("Last source: \((src as NSString).abbreviatingWithTildeInPath)")
                         .font(.caption2).foregroundStyle(.white.opacity(0.65))
                 }
                 HStack {
-                    Button("Write larp tables…") { model.writeLarpTables() }
-                        .glassButton(prominent: !model.hasLarpTables)
+                    Button("Import from larp source…") { model.writeLarpTables() }
+                        .glassButton()
                         .disabled(model.busy)
                     Button("Reveal folder") { NSWorkspace.shared.open(Repo.larpDir) }
                         .glassButton()

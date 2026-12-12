@@ -183,19 +183,27 @@ if [ "${MIX_GPU:-}" = metal ]; then
   # visible difference (docs/reproduce-mixvi.md). Their own cache folder.
   d MIX_METAL_IR_NO_BOUNDS 1
   d MIX_METAL_IR_NOT_COHERENT 1
-  # larp's streamed-texture system (docs/reproduce-mixvi.md): on whenever the
-  # table of the title's mip functions was written from a larp source with
-  # tools/macos/larp-mips-table.py (it holds the title's code, so it stays
-  # outside the repository). The build reads it (crates/mix_game/build.rs).
-  mips_table="$HOME/Library/Caches/mixVI/larp/mips-table.rs"
+  # Keep manually installed tables and explicit overrides. Fill missing tables
+  # from the supported local executable before Cargo reads them.
+  larp_dir="$HOME/Library/Caches/mixVI/larp"
+  mips_table="${MIX_LARP_MIPS_TABLE-$larp_dir/mips-table.rs}"
+  pager_table="${MIX_LARP_PAGER_TABLE-$larp_dir/pager-table.rs}"
+  if [ "$mode" != translate ] && [ -f "$input" ] && [ "${MIX_LARP_MIPS:-1}" != 0 ] &&
+     { { [ "${MIX_LARP_MIPS_TABLE+x}" != x ] && [ ! -f "$mips_table" ]; } ||
+       { [ -n "$mips_table" ] && [ "${MIX_LARP_PAGER_TABLE+x}" != x ] && [ ! -f "$pager_table" ]; }; }; then
+    generated="$larp_dir/generated-series-1.0.2.1"
+    if python3 -I "$(dirname "$0")/larp-tables-from-game.py" "$input" "$generated"; then
+      [ "${MIX_LARP_MIPS_TABLE+x}" = x ] || [ -f "$mips_table" ] || mips_table="$generated/mips-table.rs"
+      [ "${MIX_LARP_PAGER_TABLE+x}" = x ] || [ -f "$pager_table" ] || pager_table="$generated/pager-table.rs"
+    fi
+  fi
   if [ -f "$mips_table" ]; then
-    export MIX_LARP_MIPS_TABLE="${MIX_LARP_MIPS_TABLE-$mips_table}"
+    export MIX_LARP_MIPS_TABLE="$mips_table"
     d MIX_LARP_MIPS 1
     # And larp's allocator in place of the title's stream pager, with its
     # table (tools/macos/larp-pager-table.py): the title's stream pool is no
     # longer mapped whole (docs/reproduce-mixvi.md).
-    pager_table="$HOME/Library/Caches/mixVI/larp/pager-table.rs"
-    [ ! -f "$pager_table" ] || export MIX_LARP_PAGER_TABLE="${MIX_LARP_PAGER_TABLE-$pager_table}"
+    [ ! -f "$pager_table" ] || export MIX_LARP_PAGER_TABLE="$pager_table"
   fi
   # larp's rain height-range fix, with its table
   # (tools/macos/larp-rain-table.py): the rain height map reads the range

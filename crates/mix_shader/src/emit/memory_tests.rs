@@ -791,6 +791,7 @@ fn writes_through_views_mark_their_pages() {
     })
     .expect("lower");
     assert!(l.view_marks && !l.memory, "marks without the page table");
+    assert_eq!(l.root_srvs, [VIEW_STRIDES]);
     let shader = HostShader {
         stage: HwStage::Cs,
         dxil: l.dxil,
@@ -843,14 +844,11 @@ fn writes_through_views_mark_their_pages() {
                     &Dispatch {
                         roots: vec![
                             (0, Root::Constants(ud)),
-                            (
-                                1,
-                                Root::View {
-                                    srv: true,
-                                    data: marks,
-                                },
-                            ),
-                            (2, Root::Uav(8)),
+                            // The three raw views use byte offsets. Their stride
+                            // table precedes the marks table in the root signature.
+                            (1, Root::View { srv: true, data: vec![0; 3] }),
+                            (2, Root::View { srv: true, data: marks }),
+                            (3, Root::Uav(8)),
                         ],
                         views: &[View::RawUav(8), View::RawUav(8), View::RawUav(8)],
                         samplers: &[],

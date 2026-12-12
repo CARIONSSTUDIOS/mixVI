@@ -110,7 +110,10 @@ impl Title {
     /// Where game saves live: next to persistent local storage, under the
     /// data directory, never the cache.
     pub fn saves(&self) -> PathBuf {
-        self.storage.with_file_name("saves")
+        std::env::var_os("MIX_SAVE_DIR")
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.storage.with_file_name("saves"))
     }
 }
 

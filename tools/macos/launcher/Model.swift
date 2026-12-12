@@ -897,6 +897,32 @@ private final class PipeStream: @unchecked Sendable {
 final class LauncherModel: ObservableObject {
     enum Activity: Equatable { case idle, setup, update, playing, rebuild, larp, prewarm }
 
+    @Published var saveProfiles: [String] = UserDefaults.standard.stringArray(forKey: "saveProfiles") ?? [] {
+        didSet { UserDefaults.standard.set(saveProfiles, forKey: "saveProfiles") }
+    }
+    @Published var selectedSave: String = UserDefaults.standard.string(forKey: "selectedSave") ?? "" {
+        didSet { UserDefaults.standard.set(selectedSave, forKey: "selectedSave") }
+    }
+
+    func addSaveProfile() {
+        guard !busy, !Mac.gameRunning else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.message = "Choose a saves folder containing the XGameSave user folders."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let path = url.resolvingSymlinksInPath().path
+        let user = url.appendingPathComponent("0009000000000001")
+        var directory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: user.path, isDirectory: &directory), directory.boolValue,
+              FileManager.default.isWritableFile(atPath: path) else {
+            error = "Choose a writable saves folder containing 0009000000000001."
+            return
+        }
+        if !saveProfiles.contains(path) { saveProfiles.append(path) }
+        selectedSave = path
+    }
+
     @Published var page: AppPage = .home
     @Published var theme: LauncherTheme = Stored.theme() { didSet { save() } }
 
@@ -1515,6 +1541,16 @@ final class LauncherModel: ObservableObject {
         let env: [String: String]
         do { env = try switches() } catch let e { error = e.localizedDescription; return }
         var vars = env
+        vars["MIX_SAVE_DIR"] = ""
+        if !selectedSave.isEmpty {
+            var directory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: selectedSave, isDirectory: &directory), directory.boolValue,
+                  FileManager.default.isWritableFile(atPath: selectedSave) else {
+                error = "The selected save folder is unavailable or not writable. Choose another save."
+                return
+            }
+            vars["MIX_SAVE_DIR"] = "Z:" + selectedSave.replacingOccurrences(of: "/", with: "\\")
+        }
         vars["MIX_PREWARM"] = "1"
         vars["MIXVI_GAME_EXE"] = URL(fileURLWithPath: gameDir).appendingPathComponent(GameDir.exe).path
         vars["MIXVI_CONSOLE"] = console == "series-x" ? "series-x" : "series-s"
@@ -1565,8 +1601,13 @@ final class LauncherModel: ObservableObject {
 
     /// The XGameSave provider folder inside the play prefix, if initialized.
     var saveProviderFolder: URL? {
-        guard let saves = savesFolder else { return nil }
         let fm = FileManager.default
+        if !selectedSave.isEmpty {
+            let user = URL(fileURLWithPath: selectedSave).appendingPathComponent("0009000000000001")
+            return (try? fm.contentsOfDirectory(at: user, includingPropertiesForKeys: [.isDirectoryKey]))?
+                .first { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+        }
+        guard let saves = savesFolder else { return nil }
         let titleDirs = (try? fm.contentsOfDirectory(at: saves, includingPropertiesForKeys: nil)) ?? []
         for title in titleDirs {
             let userRoot = title.appendingPathComponent("saves/0009000000000001")
@@ -1590,9 +1631,8 @@ final class LauncherModel: ObservableObject {
         }
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.zip]
-        panel.message = "Choose a zipped save container (.zip)"
+        panel.canChooseDirectories = true
+        panel.message = "Choose a zipped save container or an extracted SARC folder."
         guard panel.runModal() == .OK, let zipURL = panel.url else { return }
         status = "Importing save…"
         Task.detached(priority: .userInitiated) {
@@ -1601,6 +1641,34 @@ final class LauncherModel: ObservableObject {
             defer { try? fm.removeItem(at: staging) }
             do {
                 try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+                var isDirectory: ObjCBool = false
+                guard fm.fileExists(atPath: zipURL.path, isDirectory: &isDirectory) else {
+                    throw LauncherError("The selected save no longer exists.")
+                }
+                if isDirectory.boolValue {
+                    let name = zipURL.lastPathComponent
+                    guard name.range(of: #"^SARC[0-9]{4}(~[0-9a-fA-F]{16})?$"#, options: .regularExpression) != nil else {
+                        throw LauncherError("Choose an extracted SARC slot folder.")
+                    }
+                    let slotName = String(name.prefix(8))
+                    let hash = slotName.utf8.reduce(UInt64(0xcbf2_9ce4_8422_2325)) { ($0 ^ UInt64($1)) &* 0x100_0000_01b3 }
+                    let target = staging.appendingPathComponent("\(slotName)~\(String(format: "%016llx", hash))")
+                    try fm.copyItem(at: zipURL, to: target)
+                    let candidates = ((try? fm.contentsOfDirectory(at: target, includingPropertiesForKeys: nil)) ?? []) + [target]
+                    guard candidates.contains(where: { folder in
+                        ["manifest", "0", "1"].allSatisfy { file in
+                            let values = try? folder.appendingPathComponent(file).resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                            return values?.isRegularFile == true && (values?.fileSize ?? 0) > 0
+                        }
+                    }) else { throw LauncherError("This SARC folder needs its manifest and both save files.") }
+                    if fm.fileExists(atPath: target.appendingPathComponent("manifest").path) {
+                        let version = target.appendingPathComponent("v1")
+                        try fm.createDirectory(at: version, withIntermediateDirectories: false)
+                        for name in ["manifest", "0", "1"] {
+                            try fm.moveItem(at: target.appendingPathComponent(name), to: version.appendingPathComponent(name))
+                        }
+                    }
+                } else {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
                 proc.arguments = ["-qq", "-o", zipURL.path, "-d", staging.path]
@@ -1614,6 +1682,7 @@ final class LauncherModel: ObservableObject {
                         .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     throw LauncherError(msg.isEmpty ? "unzip exited with status \(proc.terminationStatus)." : msg)
                 }
+                }
                 let entries = try fm.contentsOfDirectory(
                     at: staging, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
                 ).filter { $0.lastPathComponent != "__MACOSX" }
@@ -1623,6 +1692,7 @@ final class LauncherModel: ObservableObject {
                 // Replace each top-level save entry safely: move existing aside first so
                 // a failed copy restores the original save intact.
                 var backups: [(original: URL, backup: URL)] = []
+                var installed: [URL] = []
                 do {
                     for entry in entries {
                         let target = dest.appendingPathComponent(entry.lastPathComponent)
@@ -1632,11 +1702,13 @@ final class LauncherModel: ObservableObject {
                             backups.append((target, bak))
                         }
                         try fm.copyItem(at: entry, to: target)
+                        installed.append(target)
                     }
                     for pair in backups {
                         try? fm.removeItem(at: pair.backup)
                     }
                 } catch {
+                    for target in installed { try? fm.removeItem(at: target) }
                     for pair in backups.reversed() {
                         try? fm.removeItem(at: pair.original)
                         try? fm.moveItem(at: pair.backup, to: pair.original)

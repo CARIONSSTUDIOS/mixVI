@@ -471,7 +471,18 @@ struct ContentView: View {
                 Button("Choose…") { model.chooseGame() }.glassButton().disabled(model.busy)
             }
             HStack {
-                Text("Saves live in this build's Wine prefix.").font(.caption).foregroundStyle(.white.opacity(0.72))
+                Menu {
+                    Button("Usual saves") { model.selectedSave = "" }
+                    ForEach(model.saveProfiles, id: \.self) { path in
+                        Button(URL(fileURLWithPath: path).lastPathComponent) { model.selectedSave = path }
+                    }
+                    Divider()
+                    Button("Add save folder…") { model.addSaveProfile() }
+                } label: {
+                    Label(model.selectedSave.isEmpty ? "Usual saves" : URL(fileURLWithPath: model.selectedSave).lastPathComponent, systemImage: "folder")
+                }
+                .disabled(model.busy || Mac.gameRunning)
+                .help(model.selectedSave.isEmpty ? "Use this build's saves" : model.selectedSave)
                 Spacer()
                 Button("Import save…") { model.importSave() }
                     .glassButton()

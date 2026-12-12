@@ -1,7 +1,4 @@
-# The Windows/WARP job, kept runnable by hand. Hosted Windows minutes are
-# billed and the account's included allowance is exhausted, so this no
-# longer runs on every push; the macOS checks in CI cover pushes and PRs.
-# See docs/ci.md.
+# The manual Windows/WARP job. The macOS checks in CI cover pushes and PRs.
 name: CI (Windows)
 
 on:

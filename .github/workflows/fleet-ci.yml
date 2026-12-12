@@ -14,8 +14,7 @@ permissions:
 
 jobs:
   test:
-    # Self-hosted: hosted minutes are exhausted (see docs/ci.md).
-    runs-on: [self-hosted, macOS, ARM64, mixvi]
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v5

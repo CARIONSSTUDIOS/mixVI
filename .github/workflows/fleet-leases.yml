@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   expire:
-    runs-on: [self-hosted, macOS, ARM64, mixvi]
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5

@@ -18,15 +18,12 @@ env:
 
 jobs:
   check:
-    # The repository's own Mac, not a GitHub-hosted runner: included
-    # hosted minutes are exhausted, and self-hosted jobs are free.
-    runs-on: [self-hosted, macOS, ARM64, mixvi]
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
-      # The version and components pinned in rust-toolchain.toml. The
-      # runner's rustup is Homebrew's and has no ~/.cargo shims, so put
-      # the pinned toolchain's bin directory on PATH for later steps.
+      # Install the version and components pinned in rust-toolchain.toml
+      # and put that toolchain first on PATH for later steps.
       - name: Rust toolchain
         run: |
           rustup toolchain install
@@ -38,9 +35,7 @@ jobs:
       - name: Clippy, diagnostics build
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # Includes xtask's repository_passes_policy, the asset-policy check.
-      # mix_gpu tests share a single global D3D12 WARP Host device and
-      # shadow/descriptor registries, so run them serially to avoid cross-test
-      # races and WARP DXGI_ERROR_DEVICE_REMOVED.
+      # Serialize mix_gpu tests that share global state.
       - name: Tests
         run: |
           cargo test --workspace --exclude mix_gpu --locked

@@ -152,7 +152,7 @@ profile=$(
     env | LC_ALL=C sort | sed -n \
         -e '/^MIX_PREWARM_WINDOW=/d; /^MIX_PREWARM_LOG_FILE=/d; /^MIX_PREWARM_BUILD_ROOT=/d' \
         -e '/^MIX_PREWARM_SEED_EARLY=/d; /^MIX_PREWARM_IN_APP=/d' \
-        -e '/^MIX_PREWARM_RETRY_ARCHIVE=/d' \
+        -e '/^MIX_PREWARM_RETRY_ARCHIVE=/d; /^MIX_METAL_PRUNE_SCRATCH=/d' \
         -e '/^MIX_METAL_SPARSE_SLOT_LOOKUPS=/d; /^MIX_METAL_CANDIDATE_SLOT_SCAN=/d' \
         -e '/^MIX_METAL_SKIP_UNUSED_CLAMP_SCRATCH=/d' \
         -e '/^MIX_LARP_BATCH_TEXTURE_REQUEUES=/d' \
@@ -243,6 +243,10 @@ if [ -s "$receipt" ]; then
         if [ "$rebuild" = 1 ]; then printf '%s\n' "$build_dir"; fi
         exit 0
     fi
+fi
+
+if [ "${MIX_METAL_PRUNE_SCRATCH:-0}" = 1 ]; then
+    trap 'sh "$(dirname "$0")/metal-scratch-cleanup.sh" || true' EXIT
 fi
 
 if [ "$rebuild" = 1 ]; then

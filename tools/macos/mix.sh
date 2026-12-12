@@ -99,6 +99,13 @@ if [ -n "${MIX_WINDOWS_RUNTIME_DIR:-}" ]; then
     fi
     exe="$installed"
 fi
+if [ "${MIX_GPU:-}" = metal ] && [ "${MIX_METAL_PRUNE_SCRATCH:-0}" = 1 ]; then
+    case "${1:-}" in
+        run|prepare-metal|translate)
+            sh tools/macos/metal-scratch-cleanup.sh || true
+            ;;
+    esac
+fi
 if [ "${1:-}" = prepare-metal ]; then
     if [ "${MIX_GPU:-}" != metal ] || [ "${2:-}" != --execute ] || [ -z "${3:-}" ]; then
         echo 'prepare-metal needs the native Metal profile and --execute <game executable>' >&2

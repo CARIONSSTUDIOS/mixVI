@@ -180,6 +180,8 @@ tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console seri
 
 The standard launcher checks the bundled Metal bridge and rebuilds it when its sources or outputs have changed. The first launch shows shader translation and pipeline build progress. An earlier cold build took about 11 minutes on an M4. Later launches can reuse the prepared caches. When the optional local larp tables are available, the log reports the texture and rain hooks and the applied code patches.
 
+The native Metal launcher removes old CrossOver archive scratch directories before launch, after a prewarm that builds archives, and when the Game Mode app closes. Directories from active Wine sessions and recent writes are kept for a later cleanup. Set `MIX_METAL_PRUNE_SCRATCH=0` to disable cleanup.
+
 To rebuild every shader and pipeline from scratch, set `MIX_PREWARM_REBUILD=1`. Each larp piece can be turned off for a comparison: `MIX_LARP_MIPS=0`, `MIX_LARP_LANE_PAIRS=0`, `MIX_LARP_RAIN=0`. [docs/macos.md](docs/macos.md) lists every switch.
 
 If the frame rate drops when the game window is hidden or covered, check that the log shows `App Nap held off (on)`: the mixVI profile sets `MIX_METAL_NO_APP_NAP=1`, which applies only to the game process. [App Nap setup and measurements](docs/macos.md#app-nap).

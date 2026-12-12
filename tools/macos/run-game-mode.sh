@@ -165,7 +165,14 @@ fi
 
 tail -q -n +1 -F "$log_dir/launcher.log" "$log_dir/stdout.log" "$log_dir/game.log" &
 log_reader=$!
-trap 'printf "\n--- mixVI exited ---\n" >> "$log_dir/stdout.log" 2>/dev/null || true; kill "$log_reader" 2>/dev/null || true' EXIT
+finish_launch() {
+    printf '\n--- mixVI exited ---\n' >> "$log_dir/stdout.log" 2>/dev/null || true
+    kill "$log_reader" 2>/dev/null || true
+    if [ "${MIX_METAL_PRUNE_SCRATCH:-0}" = 1 ]; then
+        sh "$script_dir/metal-scratch-cleanup.sh" || true
+    fi
+}
+trap finish_launch EXIT
 /usr/bin/open -n -W -a "$app" "${env_args[@]}" --args "$@" &
 launch=$!
 stop() {

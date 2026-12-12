@@ -82,6 +82,7 @@ fi
 # otherwise the game falls back to a missing bridge and misses the prebuilt
 # MTLBinaryArchive even though the files are present.
 if [ "${MIX_GPU:-}" = metal ]; then
+  d MIX_METAL_PRUNE_SCRATCH 1
   d MIX_METAL_FPS_OVERLAY 1
   d MIX_DOF_SKIP 0
   # The build measured at 29.4-29.9 fps median on the opening route (M5 Pro,

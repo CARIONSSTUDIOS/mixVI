@@ -79,6 +79,7 @@ The Wine 12.0-rc1 build is available as a trial for the native Metal profile. It
 - [WHATS-NEW.md](WHATS-NEW.md): the latest changes.
 - [docs/macos.md](docs/macos.md): every Mac problem and fix, and every switch.
 - [docs/architecture.md](docs/architecture.md): how Mix works.
+- [Contributing](CONTRIBUTING.md) covers feature PRs, owner review, and release verification.
 - [DEVELOPING.md](DEVELOPING.md): how changes are made and measured. AI coding tools start from [AGENTS.md](AGENTS.md).
 - [docs/asset-policy.md](docs/asset-policy.md): nothing from the game may be committed.
 

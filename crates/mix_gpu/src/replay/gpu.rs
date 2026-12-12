@@ -123,23 +123,6 @@ impl Worker {
     }
 }
 
-pub(super) fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
-    D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size.max(1),
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: flags,
-        ..Default::default()
-    }
-}
-
 /// A buffer of ours; heap types that are mapped come with their mapping.
 pub(super) fn buffer(
     device: &ID3D12Device,
@@ -163,7 +146,7 @@ pub(super) fn buffer(
         device.CreateCommittedResource(
             &heap,
             D3D12_HEAP_FLAG_NONE,
-            &buffer_desc(size, flags),
+            &crate::host::buffer_desc(size, flags),
             state,
             None,
             &mut made,
@@ -400,7 +383,7 @@ mod tests {
     #[test]
     fn states_of_subresources() {
         assert_eq!(planes(44), 2);
-        let mut d = from_desc(&buffer_desc(10, D3D12_RESOURCE_FLAG_NONE));
+        let mut d = from_desc(&crate::host::buffer_desc(10, D3D12_RESOURCE_FLAG_NONE));
         assert_eq!(subresources(&d), 1);
         assert_eq!(from_desc(&to_desc(&d)), d);
         (d.dimension, d.depth, d.mips, d.format) = (3, 6, 4, 19);

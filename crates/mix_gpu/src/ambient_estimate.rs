@@ -97,7 +97,6 @@ use windows::core::{PCSTR, s};
 use crate::ambient_estimate_set as set;
 use crate::host::{Host, HostList, host};
 use crate::object::This;
-use crate::resource::HostTexture;
 
 pub(crate) use set::{AIR, KEEPS, LIGHTS_AIR, RADIANCE, role_name};
 
@@ -382,26 +381,6 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     .as_ref()
 }
 
-fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: std::mem::ManuallyDrop::new(None),
-            }),
-        },
-    };
-    // SAFETY: an open list; the barrier names no resource.
-    unsafe { list.ResourceBarrier(&[barrier]) };
-}
-
-/// Whether views of `wanted` can be made of the host texture `copy`, whose
-/// own format is `own` (as `crate::ambient` asks).
-fn viewed_as(copy: &HostTexture, own: DXGI_FORMAT, wanted: DXGI_FORMAT) -> bool {
-    own == wanted || copy.castable.contains(&(wanted.0 as u32))
-}
-
 /// An image a pass writes through `u0` or reads through `t0`, and the
 /// format of its view.
 #[derive(Clone, Copy)]
@@ -507,7 +486,7 @@ impl Pass {
             }
             list.Dispatch(groups[0], groups[1], groups[2]);
         }
-        uav_barrier(list);
+        crate::host::insert_uav_barrier(list);
     }
 
     /// The keeping: the cells' light from `radiance` (a shader resource of
@@ -527,7 +506,7 @@ impl Pass {
         list.keep(&self.views);
         let l = &list.list;
         let constants = set::constants(&set::Pass { size, ..*given });
-        uav_barrier(l);
+        crate::host::insert_uav_barrier(l);
         // SAFETY: an open list; a live texture the caller's list keeps, in
         // a shader-resource state.
         unsafe {
@@ -555,7 +534,7 @@ impl Pass {
         list.keep(&self.views);
         let l = &list.list;
         let constants = set::constants(&set::Pass { size, flat: depth.is_none(), ..*given });
-        uav_barrier(l);
+        crate::host::insert_uav_barrier(l);
         // SAFETY: an open list; live textures the caller's list keeps, in
         // the states named.
         unsafe {
@@ -580,7 +559,7 @@ impl Pass {
         list.keep(&self.views);
         let l = &list.list;
         let constants = set::constants(&set::Pass { size, slices: scattered.slices, ..*given });
-        uav_barrier(l);
+        crate::host::insert_uav_barrier(l);
         // SAFETY: an open list; a live texture the caller's list keeps, in
         // the unordered-access state.
         unsafe {
@@ -599,7 +578,7 @@ impl Pass {
         list.keep(&self.views);
         let l = &list.list;
         let constants = set::constants(&set::Pass { size, ..*given });
-        uav_barrier(l);
+        crate::host::insert_uav_barrier(l);
         // SAFETY: an open list; a live texture the caller's list keeps, in
         // the unordered-access state.
         unsafe {
@@ -701,7 +680,7 @@ pub(crate) fn keep(list: &HostList, radiance: This) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { copy.texture.GetDesc() };
     let format = DXGI_FORMAT_R11G11B10_FLOAT;
-    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !viewed_as(&copy, d.Format, format) {
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || !copy.can_view_as(d.Format, format) {
         static REFUSED: std::sync::Once = std::sync::Once::new();
         REFUSED.call_once(|| {
             tracing::warn!(
@@ -740,7 +719,7 @@ pub(crate) fn keep(list: &HostList, radiance: This) -> bool {
         // SAFETY: a live resource.
         let d = unsafe { dome.texture.GetDesc() };
         d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-            && viewed_as(dome, d.Format, DXGI_FORMAT_R16G16B16A16_FLOAT)
+            && dome.can_view_as(d.Format, DXGI_FORMAT_R16G16B16A16_FLOAT)
     });
     let (sky, floor) = set::floor_of(floor_share(), level, tint, follows, dome.is_some());
     let dome = dome.filter(|_| sky[0] > 0.0);
@@ -811,7 +790,7 @@ pub(crate) fn raise(list: &HostList, light: This, depth: Option<This>) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { light.texture.GetDesc() };
     if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || !(d.Format == DXGI_FORMAT_R32_TYPELESS || viewed_as(&light, d.Format, DXGI_FORMAT_R32_UINT))
+        || !(d.Format == DXGI_FORMAT_R32_TYPELESS || light.can_view_as(d.Format, DXGI_FORMAT_R32_UINT))
     {
         static REFUSED: std::sync::Once = std::sync::Once::new();
         REFUSED.call_once(|| {
@@ -881,7 +860,7 @@ pub(crate) fn air(list: &HostList, scattered: This) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { copy.texture.GetDesc() };
     let format = DXGI_FORMAT_R11G11B10_FLOAT;
-    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D || !viewed_as(&copy, d.Format, format) {
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D || !copy.can_view_as(d.Format, format) {
         static REFUSED: std::sync::Once = std::sync::Once::new();
         REFUSED.call_once(|| {
             tracing::warn!(
@@ -933,7 +912,7 @@ pub(crate) fn hold(list: &HostList, image: This) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { copy.texture.GetDesc() };
     if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || !(d.Format == DXGI_FORMAT_R32_TYPELESS || viewed_as(&copy, d.Format, DXGI_FORMAT_R32_UINT))
+        || !(d.Format == DXGI_FORMAT_R32_TYPELESS || copy.can_view_as(d.Format, DXGI_FORMAT_R32_UINT))
     {
         return false;
     }

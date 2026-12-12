@@ -29,6 +29,15 @@ if [ -z "${WINE:-}" ]; then
 fi
 WINE="${WINE:-$(command -v wine || true)}"
 [ -x "$WINE" ] || { echo "set WINE to a wine binary" >&2; exit 1; }
+# A symlink to CrossOver's wineloader bypasses its wrapper. Without
+# CX_ROOT it falls back to vkd3d, which cannot run the DXIL fixtures.
+if [ -z "${CX_ROOT:-}" ]; then
+    loader="$(realpath "$WINE")"
+    root="${loader%/*/*}"
+    if [ "${loader##*/}" = wineloader ] && [ -d "$root/lib64/apple_gptk" ]; then
+        export CX_ROOT="$root"
+    fi
+fi
 TARGET=x86_64-pc-windows-gnullvm
 mkdir -p target/macos
 # A wrapper rather than a symlink: some Wine builds find their loader next

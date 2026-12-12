@@ -425,7 +425,7 @@ impl Capture {
             .find(|q| q.1 == D3D12_COMMAND_LIST_TYPE_DIRECT.0)
             .ok_or("no drawing queue")?;
         let mut others = Vec::new();
-        for (queue, _) in queues.iter().filter(|q| q.0 != direct.0) {
+        for (queue, _) in queues.iter().filter(|q| q.0.as_raw() != direct.0.as_raw()) {
             others.push(Worker::new(&device, queue)?);
         }
         Ok(Capture {
@@ -867,7 +867,7 @@ impl Capture {
         // The capture reads the card's memory through the queue the frame
         // is sent on: one the host layer moved to since the capture was
         // prepared takes the place of the one found then.
-        if self.worker.queue != *queue {
+        if self.worker.queue.as_raw() != queue.as_raw() {
             if first {
                 self.worker = Worker::new(&self.worker.device.clone(), queue)?;
             } else {

@@ -173,7 +173,7 @@ pub(crate) fn sky_drawn(image: usize) {
     // SAFETY: a live resource.
     let d = unsafe { copy.texture.GetDesc() };
     if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || !viewed_as(&copy, d.Format, DXGI_FORMAT_R16G16B16A16_FLOAT)
+        || !copy.can_view_as(d.Format, DXGI_FORMAT_R16G16B16A16_FLOAT)
     {
         return;
     }
@@ -356,28 +356,6 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     .as_ref()
 }
 
-fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                pResource: std::mem::ManuallyDrop::new(None),
-            }),
-        },
-    };
-    // SAFETY: an open list; the barrier names no resource.
-    unsafe { list.ResourceBarrier(&[barrier]) };
-}
-
-/// Whether views of `wanted` can be made of the host texture `copy`, whose
-/// own format is `own`: it is that format, or the host took it as castable
-/// to it (one host texture per texture memory, in the format of the first
-/// title texture there).
-fn viewed_as(copy: &HostTexture, own: DXGI_FORMAT, wanted: DXGI_FORMAT) -> bool {
-    own == wanted || copy.castable.contains(&(wanted.0 as u32))
-}
-
 /// Replaces what `light` holds by the ambient light, in `list`, after the
 /// program that wrote it as an image. Whether it recorded anything (the
 /// list's heaps, compute root signature and pipeline are then ours).
@@ -416,7 +394,7 @@ fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool 
     let d = unsafe { light.texture.GetDesc() };
     static REFUSED: std::sync::Once = std::sync::Once::new();
     if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        || !(d.Format == DXGI_FORMAT_R32_TYPELESS || viewed_as(&light, d.Format, DXGI_FORMAT_R32_UINT))
+        || !(d.Format == DXGI_FORMAT_R32_TYPELESS || light.can_view_as(d.Format, DXGI_FORMAT_R32_UINT))
     {
         REFUSED.call_once(|| {
             tracing::warn!(
@@ -495,7 +473,7 @@ fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool 
         sky: sky.as_ref().map_or([0, 0], |s| s.2),
     });
     let l = &list.list;
-    uav_barrier(l);
+    crate::host::insert_uav_barrier(l);
     // SAFETY: an open list; a live texture the list keeps, in the
     // unordered-access state as the program before left it; views in slots
     // no list in flight reads.
@@ -546,7 +524,7 @@ fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool 
         );
         l.Dispatch((d.Width as u32).div_ceil(8), d.Height.div_ceil(8), 1);
     }
-    uav_barrier(l);
+    crate::host::insert_uav_barrier(l);
     true
 }
 

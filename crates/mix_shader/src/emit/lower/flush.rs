@@ -58,12 +58,8 @@ impl Lower<'_> {
     pub(super) fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let r = match self.max_min_known(max, a, b) {
             Some(r) => r,
-            // Equal operands are the host's equal ones, denormals among them
-            // ([`Self::daz`]).
-            None if self.daz(&[a, b]) => {
-                let r = self.max_min_flushed(max, a, b);
-                self.ftz(r)
-            }
+            // Flush both inputs before the signed-zero bit test. Flushing
+            // only the result loses the sign of the other operand.
             None => {
                 let (a, b) = (self.ftz(a), self.ftz(b));
                 self.max_min_flushed(max, a, b)

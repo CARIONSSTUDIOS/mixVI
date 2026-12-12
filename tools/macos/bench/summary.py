@@ -18,11 +18,7 @@ import os
 import statistics
 import sys
 
-COLUMNS = (
-    "run_id utc commit dirty switches arm batch seconds window_s frames median_fps "
-    "low5_fps low1_fps frame_median_ms frame_p95_ms frame_max_ms longest_gap_ms "
-    "peak_device_mib peak_swap_mib gpu_errors exit scene log shots"
-).split()
+from logparse import number
 
 
 def rows(path, batch):
@@ -39,13 +35,6 @@ def rows(path, batch):
             if batch and row.get("batch") != batch:
                 continue
             yield row
-
-
-def number(text):
-    try:
-        return float(text)
-    except (TypeError, ValueError):
-        return None
 
 
 def fmt(value):
@@ -78,47 +67,46 @@ def main(argv):
             f"{row.get('exit','-'):>9}"
         )
         if value is not None:
-            arms.setdefault(row["arm"], []).append((row["run_id"], value))
+            arms.setdefault(row["arm"], []).append(value)
 
     if not arms:
         print("no arm has a number for the metric: were the runs analysed with MIX_METAL_STATS=1?")
         return 1
 
-    control = arms.get("control", [])
-    spread = None
+    medians = {arm: statistics.median(values) for arm, values in arms.items()}
     print()
-    for arm in sorted(arms):
-        values = [v for _, v in arms[arm]]
-        median = statistics.median(values)
-        print(f"{arm:10} median {args.metric} {median:.2f} over {len(values)} run(s): "
+    for arm, values in sorted(arms.items()):
+        print(f"{arm:10} median {args.metric} {medians[arm]:.2f} over {len(values)} run(s): "
               + ", ".join(f"{v:.2f}" for v in values))
-    if len(control) >= 2:
-        values = [v for _, v in control]
-        low, high = min(values), max(values)
-        spread = (high - low) / statistics.median(values) * 100.0 if statistics.median(values) else None
-        print()
-        print(f"spread of the control runs: {spread:.1f}% ({args.metric} {low:.2f} to {high:.2f}); "
-              f"a difference smaller than {spread:.1f}% is noise")
-        floor = spread
-    else:
-        print()
+
+    control = arms.get("control", [])
+    base = medians.get("control")
+    floor = None
+    print()
+    if len(control) < 2:
         print("no floor measured: fewer than two control runs; the arms are not ranked")
-        floor = None
+    elif base == 0:
+        print("no floor measured: zero control median; percentage changes are undefined")
+    else:
+        low, high = min(control), max(control)
+        floor = (high - low) / abs(base) * 100.0
+        print(f"spread of the control runs: {floor:.1f}% ({args.metric} {low:.2f} to {high:.2f}); "
+              f"a difference smaller than {floor:.1f}% is noise")
     if slow:
         print(f"counted apart: {len(slow)} run(s) named slow ({', '.join(sorted(slow))})")
 
-    if floor is not None and control:
-        base = statistics.median([v for _, v in control])
+    if floor is not None:
+        lower_is_better = args.metric.endswith(("_ms", "_mib")) or args.metric == "gpu_errors"
         print()
-        for arm in sorted(arms):
+        for arm, median in sorted(medians.items()):
             if arm == "control":
                 continue
-            median = statistics.median([v for _, v in arms[arm]])
-            change = (median - base) / base * 100.0 if base else 0.0
-            if abs(change) < floor:
+            change = (median - base) / abs(base) * 100.0
+            if change == 0 or abs(change) < floor:
                 verdict = "no proven difference"
             else:
-                verdict = "gain" if change > 0 else "loss"
+                improved = change < 0 if lower_is_better else change > 0
+                verdict = "gain" if improved else "loss"
             print(f"{arm}: {change:+.1f}% against the control median ({verdict})")
     return 0
 

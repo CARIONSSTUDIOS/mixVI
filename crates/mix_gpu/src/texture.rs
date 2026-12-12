@@ -709,7 +709,7 @@ fn copies(
                 SubresourceIndex: i as u32,
             },
         };
-        let from = D3D12_TEXTURE_COPY_LOCATION {
+        let mut from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
             pResource: unsafe { std::mem::transmute_copy(buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -725,6 +725,19 @@ fn copies(
             Some(r) if *r != (0..staging.rows[i]) => {
                 let (top, bottom) = (r.start * block, (r.end * block).min(f.Height));
                 if top >= bottom {
+                    continue;
+                }
+                // D3DMetal misreads a nonzero source box origin for compressed
+                // buffer copies. Start the footprint at the first block row
+                // when aligned and no depth-slice stride needs preserving.
+                let offset = footprint.Offset + u64::from(r.start) * u64::from(f.RowPitch);
+                if block > 1 && f.Depth == 1 && offset.is_multiple_of(512) {
+                    let mut region = *footprint;
+                    region.Offset = offset;
+                    region.Footprint.Height = bottom - top;
+                    from.Anonymous.PlacedFootprint = region;
+                    // SAFETY: the aligned region lies inside the live staging buffer.
+                    unsafe { list.list.CopyTextureRegion(&to, 0, top, 0, &from, None) };
                     continue;
                 }
                 let rows = D3D12_BOX {

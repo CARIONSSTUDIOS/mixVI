@@ -2854,7 +2854,7 @@ fn live_slot_wraps(
         let Some(slots) = h.slot_wraps.get(first..last) else { continue };
         // The reverse index also contains old bindings. The live slot words
         // decide which addresses the GPU can still read.
-        collect_slot_wrap_ids(slots, &mut wraps, &include);
+        collect_slot_wrap_ids(slots, &mut wraps, include);
     }
     wraps.into_iter().collect()
 }
@@ -6054,7 +6054,7 @@ mod tests {
                 let touched = if batched {
                     requeue_textures(refresh)
                 } else {
-                    refresh.iter().map(|texture| requeue_texture(texture)).sum()
+                    refresh.iter().map(requeue_texture).sum()
                 };
                 println!("Refresh {touched} descriptor slots, batch={batched}, {} us", started.elapsed().as_micros());
                 assert_eq!(touched, (SLOTS / TEXTURES * (TEXTURES - 1)) as usize);
@@ -6076,6 +6076,7 @@ mod tests {
         }
         // Resolve a marked slot from the current title record, as a material
         // draw does. The neighboring descriptor keeps its existing entry.
+        // SAFETY: request a new writable region at a system-selected address.
         let record = unsafe {
             VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
         } as u64;

@@ -7124,6 +7124,28 @@ pub(crate) fn transition(
     }
 }
 
+pub(crate) fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+        ..Default::default()
+    }
+}
+
+pub(crate) fn insert_uav_barrier(list: &ID3D12GraphicsCommandList) {
+    // SAFETY: an open list; the barrier names no resource.
+    unsafe { list.ResourceBarrier(&[uav_barrier()]) };
+}
+
 /// A barrier that waits for every unordered-access write so far.
 pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {

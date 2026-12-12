@@ -211,7 +211,7 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
             let ray_words = &mut data[lane * 16..lane * 16 + 13];
             ray_words[0] = ((at * 4) as u32 >> 3) | ty;
             ray_words[1] = ray.extent.to_bits();
-            for (words, values) in ray_words[2..11].chunks_exact_mut(3).zip([ray.origin, ray.dir, ray.inv]) {
+            for (words, values) in ray_words[2..11].as_chunks_mut::<3>().0.iter_mut().zip([ray.origin, ray.dir, ray.inv]) {
                 words.copy_from_slice(&values.map(f32::to_bits));
             }
             ray_words[11..13].fill(0); // high pointer word and padding
@@ -289,7 +289,7 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
             let serial = m.submit(&mut stream).expect("submit BVH ray program");
             assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
             assert_eq!(m.errors(), 0);
-            for (lane, (got, want)) in words.chunks_exact(4).zip(&expected).enumerate() {
+            for (lane, (got, want)) in words.as_chunks::<4>().0.iter().zip(&expected).enumerate() {
                 assert_eq!(got, want, "wide={wide} branches={bvh_branch_types} ordered_slabs={bvh_order_box_slabs} single_tail_load={bvh_single_tail_load} lane={lane}");
             }
             if timing {
@@ -311,13 +311,15 @@ fn bvh_node_type_branches_match_the_cpu_reference_on_metal() {
     }
 }
 
+type TimedBvhPipeline = ((bool, bool, bool), ComputePipeline, Vec<u8>);
+
 /// Timing mode runs each verified shader in every position of the sampling
 /// order. The completion callback records GPU time before publishing its serial.
 fn time_bvh_dispatches(
     m: &Metal,
     heap: Handle,
     groups: u32,
-    pipelines: Vec<((bool, bool, bool), ComputePipeline, Vec<u8>)>,
+    pipelines: Vec<TimedBvhPipeline>,
 ) {
     const ROUNDS: usize = 16;
     const DISPATCHES: u64 = 16;

@@ -17,7 +17,7 @@ and an unhandled Windows exception as `title-crash:<code>`, even if the
 launcher exits successfully. The time bound reports `prewarm-timeout:<code>`
 when the Game Mode launcher began preparation and still has not finished it.
 It reports `startup-timeout:<code>` when the app spawned Wine and its logs
-contain only Wine's initial msync messages or are still empty.
+are empty or contain only known setup messages before title initialization.
 """
 
 import argparse
@@ -43,6 +43,12 @@ LAUNCH_EVENT = re.compile(
     rb"|mixVI launcher: (?P<stage>starting prewarm|prewarm passed|Wine started))$",
     re.MULTILINE,
 )
+STARTUP_OUTPUT = re.compile(
+    rb"^(?:msync: (?:bootstrapped mach port on wine-|up and running\.)"
+    rb"|\S+ +INFO mix_hle::modules::(?:"
+    rb"fidelityfx: no FidelityFX folder \(MIX_FIDELITYFX_DIR\):"
+    rb"|gameinput: input: the key layout and the mouse \(\[input\] in mix\.toml\)))"
+)
 
 
 def wine_logs_have_only_bootstrap(log_dir):
@@ -50,9 +56,7 @@ def wine_logs_have_only_bootstrap(log_dir):
         for name in ("game.log", "stdout.log"):
             with open(os.path.join(log_dir, name), "rb") as output:
                 for line in output:
-                    if line.strip() and not line.startswith(
-                        (b"msync: bootstrapped mach port on wine-", b"msync: up and running.")
-                    ):
+                    if line.strip() and not STARTUP_OUTPUT.match(line):
                         return False
         return True
     except OSError:

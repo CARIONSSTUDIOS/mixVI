@@ -25,8 +25,18 @@ printf '%s %s\n' "$MIX_PREWARM" "$*" >> "$FIXTURE_CALLS"
             if [ "$FIXTURE_APP_PREWARM" != wine-blocked ]; then
                 printf 'msync: bootstrapped mach port on wine-fixture-msync.\nmsync: up and running.\n' > "$log_dir/game.log"
             fi
+            case "$FIXTURE_APP_PREWARM" in
+                runtime-bootstrap|title-ready)
+                    printf '%s\n' \
+                        "2026-12-12T06:21:52.040056Z  INFO mix_hle::modules::fidelityfx: no FidelityFX folder (MIX_FIDELITYFX_DIR): a title's own FidelityFX DLLs run" \
+                        '2026-12-12T06:21:52.041270Z  INFO mix_hle::modules::gameinput: input: the key layout and the mouse ([input] in mix.toml) layout=Pc' \
+                        >> "$log_dir/game.log"
+                    ;;
+            esac
             if [ "$FIXTURE_APP_PREWARM" = passed ]; then
                 printf 'fixture started\n' > "$log_dir/stdout.log"
+            elif [ "$FIXTURE_APP_PREWARM" = title-ready ]; then
+                printf '2026-12-12T06:21:53.041270Z  INFO mix_hle::modules::gameinput: GameInputCreate\n' >> "$log_dir/game.log"
             fi
             printf 'mixVI logs at %s\n' "$log_dir"
             printf 'mixVI launcher: prewarm passed\nmixVI launcher: Wine started\n'
@@ -147,6 +157,15 @@ if bench bootstrap-timeout --seconds 1 > "$fixture/bootstrap-timeout.out"; then
     exit 1
 fi
 grep -q 'status=startup-timeout:-15 bounded=1' "$fixture/bootstrap-timeout/status.txt"
+export FIXTURE_APP_PREWARM=runtime-bootstrap
+if bench runtime-startup-timeout --seconds 1 > "$fixture/runtime-startup-timeout.out"; then
+    echo 'runtime setup output unexpectedly passed as title startup' >&2
+    exit 1
+fi
+grep -q 'status=startup-timeout:-15 bounded=1' "$fixture/runtime-startup-timeout/status.txt"
+export FIXTURE_APP_PREWARM=title-ready
+bench title-bound --seconds 1 > "$fixture/title-bound.out"
+grep -q 'status=bounded:-15 bounded=1' "$fixture/title-bound/status.txt"
 export FIXTURE_APP_PREWARM=passed
 bench game-bound --seconds 1 > "$fixture/game-bound.out"
 unset FIXTURE_APP_PREWARM

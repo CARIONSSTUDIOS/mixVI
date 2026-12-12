@@ -95,6 +95,8 @@ my_chip() { chip_family_of "$(brand)"; }
 legal_hash() { shasum -a 256 "$LEGAL" | cut -d ' ' -f 1; }
 accepted() { [ -f "$CACHE/accepted-legal" ] && [ "$(cut -d ' ' -f 1 "$CACHE/accepted-legal")" = "$(legal_hash)" ]; }
 GPTK_URL="https://developer.apple.com/download/all/?q=game%20porting%20toolkit"
+# The fleet tests pass an explicit download directory.
+# shellcheck disable=SC2120
 gptk_dmg() {
     local candidate newest=""
     # GPTK_DMG names the download, as it does for setup.sh. A worker that
@@ -114,6 +116,7 @@ gptk_dmg() {
 }
 
 gptk_version() {
+    # shellcheck disable=SC2119
     gptk_version_of "$(gptk_dmg)"
 }
 
@@ -151,8 +154,9 @@ load_task() {
 }
 
 require_lease() {
-    [ "$T_ASSIGNEE" = "$(me)" ] && [[ " $T_LABELS " == *" $(label leased) "* ]] ||
+    if [ "$T_ASSIGNEE" != "$(me)" ] || [[ " $T_LABELS " != *" $(label leased) "* ]]; then
         die "you do not hold the lease on #$1 (it may have expired); run: tools/fleet/fleet.sh claim $1"
+    fi
 }
 
 cmd_doctor() {
@@ -175,6 +179,7 @@ cmd_doctor() {
     else
         free=$(df -g "$HOME" | awk 'NR == 2 { print $4 }')
         check "$MIN_FREE_GB GB free for the first setup" "$(t test "${free:-0}" -ge $MIN_FREE_GB)" "only ${free:-?} GB free"
+        # shellcheck disable=SC2119
         check "Game Porting Toolkit in Downloads" "$(t test -n "$(gptk_dmg)")" \
             "run tools/fleet/fleet.sh gptk; the person signs in to Apple, accepts Apple's terms and clicks Download"
     fi
@@ -213,6 +218,7 @@ cmd_accept() {
 # Apple requires the person to sign in and accept its licence themselves.
 cmd_gptk() {
     local dmg size last="" _
+    # shellcheck disable=SC2119
     if [ -x "$WINE_BIN" ] || [ -n "$(gptk_dmg)" ]; then
         say "the Game Porting Toolkit is already here"
         return
@@ -223,6 +229,7 @@ cmd_gptk() {
     say "waiting up to 30 minutes for the download to finish..."
     for _ in $(seq 1 360); do
         sleep 5
+        # shellcheck disable=SC2119
         dmg=$(gptk_dmg)
         [ -n "$dmg" ] || continue
         size=$(stat -f %z "$dmg" 2> /dev/null || echo 0)
@@ -247,7 +254,9 @@ cmd_claim() {
     accepted || die "the fleet terms are not accepted yet; run tools/fleet/fleet.sh doctor"
     load_issue "$1"
     [ "$T_KIND" = finding ] || load_task "$1"
-    [ "$T_STATE" = OPEN ] && [[ " $T_LABELS " == *" $(label open) "* ]] || die "#$1 is not open"
+    if [ "$T_STATE" != OPEN ] || [[ " $T_LABELS " != *" $(label open) "* ]]; then
+        die "#$1 is not open"
+    fi
     local who next_step="tools/fleet/fleet.sh run $1"
     [ "$T_KIND" = finding ] && next_step="tools/fleet/fleet.sh repro $1"
     who=$(me)

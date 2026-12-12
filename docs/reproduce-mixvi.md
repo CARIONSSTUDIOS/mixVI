@@ -194,6 +194,19 @@ The game opens in macOS fullscreen through Launch Services. Check the Metal HUD 
 
 The approximate opening reference is the diner dialogue and phone close-up, the prison title, then the first controllable cell view facing the window. Start from the same story state and compare the same shot when a transition loads at a different wall-clock time.
 
+### Constant f32 class tests
+
+The all-stage integer rewrite from [macbox-gdk PR #189](https://github.com/srt54558/macbox-gdk/pull/189) passed the native Metal readback for floating-point classification masks under Wine 11 and Rosetta 2. Two visible 535-second opening-to-prison runs then used the same runtime, bridge, starting save, input route and read-only decoded cache on the base M4. Both used 720p spatial MetalFX input, 1080p output and active frame generation. Each run freshly translated 25,709 shader containers and refused 195. Both resolved 28,163 of 28,164 packed records. The control reported zero archive write failures, skips and drops. The trial saved archives and opened the title, and its preparation log omitted the writer's final counters.
+
+| Game-clock window | Median rendered FPS, control → trial | P95 present interval | P99 present interval | Longest traced present gap | Median GPU busy time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Opening, +60–95 s | 13.56 → 13.82 | 115.5 → 100.2 ms | 158.2 → 157.8 ms | 233.5 → 221.3 ms | 71.8 → 65.9 ms |
+| Arrest, +105–165 s | 10.97 → 11.21 | 160.9 → 145.1 ms | 219.9 → 220.1 ms | 332.0 → 348.8 ms | 88.8 → 91.4 ms |
+| Prison transition, +355–370 s | 10.11 → 6.97 | 264.3 → 249.3 ms | 410.0 → 292.8 ms | 763.7 → 401.5 ms | 71.6 → 143.9 ms |
+| Prison cell, +440–475 s | 12.68 → 11.91 | 108.7 → 130.6 ms | 145.3 → 164.2 ms | 222.8 → 294.8 ms | 77.7 → 89.2 ms |
+
+Cold Metal pipeline creation took 616.9 → 886.4 seconds. Graphics pipelines began after the compute portion near 87 seconds in the control and 308 seconds in the trial. Peak title Metal allocation was 8,435 → 8,572 MiB, peak RSS was 4,179 → 4,238 MiB and peak system swap was 6,237 → 6,402 MiB. The runs started with 3,178 and 3,410 MiB of system swap. Both completed with zero logged GPU command errors and zero frame-generation timing skips. Native captures for the matched arrest dialogue showed the face and arms in both runs. Hair, shoulders and room props were visible in the sampled cell views. These captures cover those moments only. Keep the all-stage rewrite out of the standard profile because of the prison and cold-build regressions. A pixel-stage trial can isolate the deferred-material optimization from the compute change.
+
 ### Opening character pipeline readiness
 
 Two visible opening replays on a 16 GB M4 used runtime `65b03b56`, 1080p spatial MetalFX, identical starting profiles and input scripts, and copies of the same prepared shaders and Metal archives. Both resolved 28,161 of 28,164 pack records and used `MIX_PIPELINE_FIRST_USE_ORDER=1`. The seeded replay ran first with 3,698 locally learned keys. The control started without the list. When reproducing the control, use a cache that has no `pipelines/early-pipelines.txt` and set `MIX_PREWARM_SEED_EARLY=0` so the launcher leaves it empty at startup.

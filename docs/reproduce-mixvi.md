@@ -1042,6 +1042,22 @@ Both +455 s native captures show the ponytail, uniform, bunk and room props. In 
 
 Set `MIX_METAL_STALL_DIAGNOSTICS=1` and `MIX_METAL_STALL_DIAGNOSTICS_MS=500` to sample active frame sites and long-held locks during transition hitches. The default diagnostic threshold is 2,000 ms. The short threshold accepts 100–2,000 ms. Match stall lines to the frame in `metal slow present delivery` or the immediately preceding frame. Each lock is logged once per stall, and the full queue state is still logged after eight seconds. Use an uninstrumented replay for performance comparisons. Both diagnostic options can reuse the prepared receipt.
 
+##### Concurrent streamed-texture view lookups
+
+An experimental build let concurrent view lookups share the streamed handle table's read lock. Uploads and handle changes kept exclusive access. Both modes returned an empty view before upload and after handle release, and matched the native Metal pixel readback after upload. The two visible 575.3-second replays used the same runtime, bridge, input route, starting save, 1080p spatial MetalFX, and frame generation. The trial reused the control's receipt covering 28,163 of 28,164 packed pipelines. Both completed at the time bound with zero logged GPU command-buffer errors and logged 7,939 and 7,821 completed follow-up presents, respectively.
+
+| Game-clock window | Median rendered FPS, control → shared reads | P95 present interval | P99 present interval | Longest traced gap |
+| --- | ---: | ---: | ---: | ---: |
+| Opening, +60–95 s | 14.41 → 13.67 | 98.3 → 92.8 ms | 160.7 → 157.5 ms | 270.9 → 221.5 ms |
+| Arrest, +105–165 s | 12.13 → 11.58 | 133.5 → 141.2 ms | 205.3 → 215.9 ms | 299.2 → 318.8 ms |
+| First transition window, +355–380 s | 10.56 → 10.24 | 285.8 → 279.2 ms | 556.1 → 494.2 ms | 780.3 → 521.3 ms |
+| Second transition window, +380–440 s | 11.42 → 11.94 | 260.3 → 208.6 ms | 435.9 → 371.0 ms | 693.5 → 525.9 ms |
+| Prison cell, +440–475 s | 13.50 → 13.10 | 84.7 → 87.9 ms | 100.2 → 109.4 ms | 162.8 → 202.9 ms |
+
+Both +455 s native captures show the same cell view with the ponytail, uniform, bunk and props visible. Median GPU busy time there was 73.2 → 75.4 ms and median CPU encode time was 9.1 ms in both arms. The transition included different cuts at the same game-clock times. The +380 s native captures both show a dark phone display in the diner close-up with the compile HUD idle. The pair ended before the bank.
+
+Peak title Metal allocation was 8,432 → 8,230 MiB, peak process RSS was 5,049 → 4,922 MiB, and peak CPU staging was 2,760 → 2,832 MiB. System swap peaked at 5,927 → 5,885 MiB and started at 3,448 → 4,041 MiB. The timing and memory results support keeping the existing view lookup in the gameplay build.
+
 #### Whole texture reads through the bank
 
 Repeat the visible bank route with the same fresh test save, Wine 11 runtime, Series S profile, 1280×720 input and 1920×1080 spatial MetalFX. Set `MIX_METAL_FRAMEGEN=0`, `MIX_LARP_SHARE_RETAINED_STAGING=1`, and `MIX_METAL_PRESENT_SAMPLES=1` in both arms. Change `MIX_LARP_REUSE_WHOLE_READ` from 0 to 1 in the trial. Use a 1,120-second bound and capture at +400, +475, +605, +655, +895, +945 and +960 game seconds. Keep the input route and initial test profile identical.

@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Ready texture queue reuse (12 December 2026)
+
+The opt-in queue keeps undrained work in place and rescans when a newly completed change supersedes an earlier one. Both visible replays reached the prison cell. Transition staging fell by 933 MiB and the cell frame intervals improved, while the longest stall over the full replay grew. [Measurements](docs/reproduce-mixvi.md#reuse-the-ready-texture-upload-queue)
+
 ## Strict Metal archive validation (12 December 2026)
 
 Strict preparation requires the completed Metal writer's counters before the launcher opens the title. An opt-in retry checks the same cache in a fresh Wine process when the first pass omits its report. On the base M4 that repeat confirmed 28,163 of 28,164 pipeline records with zero failed writes, skips or drops. The preparation window keeps the unresolved record on cache reuse. [Archive validation](docs/reproduce-mixvi.md#metal-archive-serialization)

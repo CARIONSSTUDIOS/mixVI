@@ -881,6 +881,23 @@ At the +605 s corridor dialogue, the standard queue showed hair and uniform deta
 
 After restoring `main`, the normal launcher rebuilt the runtime and native bridge and reused a new preparation receipt for 28,161 pipelines. The restored build showed hair and cloth detail in the opening arrest with 1080p MetalFX and measured 17.04 median rendered FPS from +60 to +95 game seconds.
 
+#### Reuse the ready texture upload queue
+
+Set `MIX_LARP_REUSE_READY_QUEUE=1` to leave work that missed the upload budget in the existing queue. Only rescan the queue after a handle completes again. The newest completion keeps its position, including during an upload that runs while the queue is unlocked. Run `sh tools/macos/test-wine.sh -p mix_gpu --lib staging_tests -- --test-threads=1` with the configured Metal bridge. All ten staging tests passed with the switch off and on.
+
+Two 535-second visible replays ran the same runtime under Wine 11 and Rosetta 2 on the 16 GB M4. They used the same save, input route, read-only decoded SSD cache, 1280×720 spatial MetalFX input and 1920×1080 output. Frame generation stayed active. The control prepared 28,163 of 28,164 pipeline records with zero failed writes, skips or drops. The trial reused its receipt. Both reached the prison cell and stopped at the time bound with zero logged GPU command-buffer errors or frame-generation timing skips.
+
+| Game-clock window | Median rendered FPS, control → trial | P95 present interval | P99 present interval | Longest traced present gap |
+| --- | ---: | ---: | ---: | ---: |
+| Opening, +60–95 s | 14.32 → 13.68 | 94.8 → 95.8 ms | 143.5 → 154.7 ms | 197.5 → 303.1 ms |
+| Arrest, +105–165 s | 11.73 → 11.59 | 143.4 → 143.4 ms | 218.0 → 204.5 ms | 383.1 → 377.7 ms |
+| Prison transition, +355–370 s | 7.58 → 8.09 | 400.7 → 347.5 ms | 718.3 → 762.1 ms | 804.8 → 762.1 ms |
+| Prison cell, +440–475 s | 12.18 → 13.82 | 93.1 → 87.5 ms | 128.9 → 106.3 ms | 205.6 ms → below the 160 ms trace threshold |
+
+Across ten complete five-second reports in the arrest, entries rescanned fell from 2,275,016 to 41,890, and total queue take time fell from 472.93 to 379.58 ms. In the two complete prison-transition reports, peak CPU texture staging fell from 3,445 to 2,512 MiB while queue take time rose from 1,011.03 to 1,060.73 ms. The same staging counter includes pending CPU texture data. Retained staging copies peaked at 7,852 and 10,068 MiB across five-second reports over the full runs. Those volumes can include repeated copies of the same bytes.
+
+Whole-run peak title Metal allocation was 8,808 → 8,585 MiB, peak process RSS was 4,758 → 5,052 MiB, and system swap started at 3,734 → 4,159 MiB and peaked at 6,159 → 6,291 MiB. The longest whole-run gap rose from 804.8 to 985.5 ms. Both native arrest captures showed the face, hair and clothing, and both cell captures showed the ponytail, uniform, window and room props. Camera poses differed slightly at the capture times. The queue stays opt-in because the opening slowed and the largest whole-run stall grew.
+
 #### Retained staging at the diner transition
 
 Two 495-second visible runs on `cb27a189` used the same 16 GB M4, route, starting profile, bridge and 1080p spatial MetalFX settings. Both used named residency and cold reap with the span override unset, and both reused their prepared cache. Only `MIX_LARP_SHARE_RETAINED_STAGING` changed. Both completed with zero Metal command errors. The native Metal loaded-texture fixture passed in both modes, and the staging fixture verified that a newer read leaves an existing upload snapshot intact.

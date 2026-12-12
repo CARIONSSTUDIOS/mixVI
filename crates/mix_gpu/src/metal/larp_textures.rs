@@ -44,8 +44,8 @@
 //! on the card and frees its buffers. The memory saving is the title's range
 //! (no longer resident); the staging is ours, on the CPU side.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::larp_mips::{Event, Mips, Range};
@@ -138,7 +138,9 @@ struct State {
     /// Handles of loaded textures (a resource's, placed whole), not streamed.
     loaded: std::collections::HashSet<u64>,
     /// Changes complete and not yet uploaded: (handle, first level).
-    ready: Vec<(u64, u32)>,
+    ready: VecDeque<crate::larp_mips::Completed>,
+    /// A handle completed twice before taking its earlier change.
+    ready_needs_dedup: bool,
     /// Head and skin draws that asked for a handle with no texture yet.
     material_missing: HashSet<u64>,
     material_priority_frame: Option<u64>,
@@ -317,8 +319,8 @@ fn apply(s: &mut State, events: Vec<Event>, reuse_whole_read: bool) {
                 // for its drain (`crate::larp_drain::Wait`). A handle's newer
                 // change replaces the frame: the older one is the one the take
                 // drops.
-                s.landed_at.insert(handle, crate::frame::current());
-                s.ready.push((handle, first));
+                s.ready_needs_dedup |= s.landed_at.insert(handle, crate::frame::current()).is_some();
+                s.ready.push_back((handle, first));
             }
         }
     }
@@ -523,6 +525,10 @@ static REMAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// change, so this is what a run's `textures_made` is read against.
 static HAND_OUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SUPERSEDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REUSED_READY_DRAINS: AtomicU64 = AtomicU64::new(0);
+static READY_SCANNED: AtomicU64 = AtomicU64::new(0);
+static READY_REUSED: AtomicU64 = AtomicU64::new(0);
+static READY_TAKE_US: AtomicU64 = AtomicU64::new(0);
 /// Slots emptied to a 1x1 stand-in by a handle's replacement, and slots left
 /// showing the old picture instead (`MIX_LARP_MIPS_LINGER`).
 static STRIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -730,6 +736,7 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
     static MATCH_MIP_EXTENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static STAGING: std::sync::OnceLock<StagingPolicy> = std::sync::OnceLock::new();
     let staging = *STAGING.get_or_init(|| StagingPolicy {
+        reuse_ready_queue: crate::switch::on("MIX_LARP_REUSE_READY_QUEUE"),
         share_retained: crate::switch::on("MIX_LARP_SHARE_RETAINED_STAGING"),
         preserve_pending_mips: crate::switch::on("MIX_LARP_PRESERVE_PENDING_MIPS"),
     });
@@ -797,7 +804,7 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
         // backlog would never move. Opened here it is the making's own time, and
         // a frame that has a backlog always makes its first change.
         |taken| fill(taken, options, stream, frame_allowance(frame, per_frame), room),
-        |s, taken, made| install(s.get_or_insert_with(State::default), taken, made, started, take_us.get()),
+        |s, taken, made| install(s.get_or_insert_with(State::default), taken, made, started, take_us.get(), staging.reuse_ready_queue),
         |made| {
             count(made);
             if let Some(numbers) = made.numbers.take() {
@@ -925,6 +932,7 @@ struct Made {
 
 #[derive(Clone, Copy, Default)]
 struct StagingPolicy {
+    reuse_ready_queue: bool,
     share_retained: bool,
     preserve_pending_mips: bool,
 }
@@ -938,11 +946,21 @@ fn take(s: &mut State, most: usize, policy: StagingPolicy) -> Vec<Change> {
     // The last completed change of each handle, in completion order: the ready
     // list a scene's burst fills (15,641 changes at once in `c5-warm`) is one
     // pass and a bound, both rules of `larp_mips`.
-    let (mut latest, superseded) = crate::larp_mips::latest_changes(&std::mem::take(&mut s.ready));
-    SUPERSEDED.fetch_add(superseded, Ordering::Relaxed);
+    if policy.reuse_ready_queue && !s.ready_needs_dedup {
+        if !s.ready.is_empty() {
+            REUSED_READY_DRAINS.fetch_add(1, Ordering::Relaxed);
+            READY_REUSED.fetch_add(s.ready.len() as u64, Ordering::Relaxed);
+        }
+    } else {
+        READY_SCANNED.fetch_add(s.ready.len() as u64, Ordering::Relaxed);
+        let (deduplicated, superseded) = crate::larp_mips::latest_changes(s.ready.make_contiguous());
+        s.ready = deduplicated.into();
+        SUPERSEDED.fetch_add(superseded, Ordering::Relaxed);
+    }
+    s.ready_needs_dedup = false;
     let now = crate::frame::current();
-    if !latest.is_empty() && !s.material_missing.is_empty() && s.material_priority_frame != Some(now) {
-        let promoted = promote_material_changes(&mut latest, &mut s.material_missing);
+    if !s.ready.is_empty() && !s.material_missing.is_empty() && s.material_priority_frame != Some(now) {
+        let promoted = promote_material_changes(s.ready.make_contiguous(), &mut s.material_missing);
         if promoted != 0 {
             s.material_priority_frame = Some(now);
             MATERIAL_PROMOTED.fetch_add(promoted as u64, Ordering::Relaxed);
@@ -951,13 +969,20 @@ fn take(s: &mut State, most: usize, policy: StagingPolicy) -> Vec<Change> {
     if most == 1 {
         // A previously deferred handle may have gone away during a fill.
         // Give this drain's one slot to the first handle that still exists.
-        let stale = latest.iter().take_while(|(handle, _)| !s.handles.contains_key(handle)).count();
-        for (handle, _) in latest.drain(..stale) {
+        let stale = s.ready.iter().take_while(|(handle, _)| !s.handles.contains_key(handle)).count();
+        for (handle, _) in s.ready.drain(..stale) {
             s.landed_at.remove(&handle);
         }
     }
-    let (taken, rest) = crate::larp_mips::take_changes(latest, most);
-    s.ready = rest;
+    let taken = if policy.reuse_ready_queue && most < s.ready.len() {
+        // Consume only the admitted prefix. The deque leaves the waiting
+        // suffix in place when the frame budget admits part of the queue.
+        s.ready.drain(..most).collect::<Vec<_>>()
+    } else {
+        let (taken, rest) = crate::larp_mips::take_changes(std::mem::take(&mut s.ready).into(), most);
+        s.ready = rest.into();
+        taken
+    };
     // The changes a drain before this one stopped at a piece are older than any
     // that completed since --- those this drain takes and those it leaves in
     // `s.ready` both, since the leftovers are the later completions --- so a
@@ -1270,7 +1295,10 @@ fn fill(
 
 /// Records what the fill made in the handles it made it for, under the handle
 /// state again ([`crate::larp_fill::fill`]'s last step).
-fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std::time::Instant, take_us: u64) {
+fn install(
+    s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std::time::Instant, take_us: u64,
+    reuse_ready_queue: bool,
+) {
     made.parts.take = take_us;
     let now = crate::frame::current();
     for mut c in taken.drain(..) {
@@ -1285,12 +1313,20 @@ fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std
             }
             continue;
         };
-        if let Some(landed_at) = c.landed_at.take() {
-            if c.deferred {
-                s.landed_at.entry(c.handle).or_insert(landed_at);
-            } else {
-                made.waits.push(now.saturating_sub(landed_at).min(u64::from(u32::MAX)) as u32);
+        if c.deferred {
+            use std::collections::hash_map::Entry;
+            match s.landed_at.entry(c.handle) {
+                // A newer completion arrived with the state unlocked. It
+                // takes precedence over this entry at the next drain.
+                Entry::Occupied(_) => s.ready_needs_dedup = true,
+                Entry::Vacant(entry) => {
+                    if let Some(landed_at) = c.landed_at.take() {
+                        entry.insert(landed_at);
+                    }
+                }
             }
+        } else if let Some(landed_at) = c.landed_at.take() {
+            made.waits.push(now.saturating_sub(landed_at).min(u64::from(u32::MAX)) as u32);
         }
         if c.incomplete {
             // The drain stopped at a piece of this change: its texture is made
@@ -1332,9 +1368,16 @@ fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std
     // The changes the byte bound left behind are older than any that completed
     // while the fill ran (`landed` on the pager's thread): the state was not
     // held across it, so `ready` holds those now and they go after.
-    let mut ready = std::mem::take(&mut made.left);
-    ready.append(&mut s.ready);
-    s.ready = ready;
+    let left = std::mem::take(&mut made.left);
+    if reuse_ready_queue {
+        for change in left.into_iter().rev() {
+            s.ready.push_front(change);
+        }
+    } else {
+        let mut ready = left;
+        ready.extend(s.ready.drain(..));
+        s.ready = ready.into();
+    }
     // The textures the take and this install stopped using: retired by the drain
     // with no lock of ours held (`retire` resolves the slots that show one, and
     // that takes this state).
@@ -1350,6 +1393,7 @@ fn install(s: &mut State, taken: &mut Vec<Change>, made: &mut Made, started: std
 /// may follow it: the longest one keeps its split and its texels beside its
 /// time, so the line's `drain_max_ms` says what that time went on.
 fn count(made: &Made) {
+    READY_TAKE_US.fetch_add(made.parts.take, Ordering::Relaxed);
     let mut worst = WORST.lock().unwrap_or_else(|e| e.into_inner());
     worst.note(made.elapsed.as_nanos() as u64, made.handled, made.detiled, made.parts);
     let mut waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1517,6 +1561,10 @@ fn emit_report(n: ReportSnapshot) {
         hand_outs = HAND_OUTS.load(Ordering::Relaxed),
         levels_in_place = IN_PLACE.load(Ordering::Relaxed),
         superseded = SUPERSEDED.load(Ordering::Relaxed),
+        reused_ready_drains = REUSED_READY_DRAINS.swap(0, Ordering::Relaxed),
+        ready_scanned = READY_SCANNED.swap(0, Ordering::Relaxed),
+        ready_reused = READY_REUSED.swap(0, Ordering::Relaxed),
+        ready_take_total_ms = format_args!("{:.2}", READY_TAKE_US.swap(0, Ordering::Relaxed) as f64 / 1000.0),
         slots_stripped = STRIPPED.swap(0, Ordering::Relaxed),
         slots_lingered = LINGERED.swap(0, Ordering::Relaxed),
         texture_mib = super::texture::EXTERNAL_BYTES.load(Ordering::Relaxed) >> 20,
@@ -2298,7 +2346,7 @@ mod staging_tests {
                 if !cpu_read {
                     state.loaded.insert(handle);
                 }
-                state.ready.push((handle, 0));
+                state.ready.push_back((handle, 0));
 
                 let policy = StagingPolicy { share_retained: share, ..StagingPolicy::default() };
                 let taken = take(&mut state, usize::MAX, policy);
@@ -2359,7 +2407,7 @@ mod staging_tests {
             let mut stream = super::super::Stream::default();
             let mut made = fill(&mut taken, FillOptions::default(), &mut stream, None, 0);
             assert_eq!(made.left, [(handle, 1)]);
-            install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0);
+            install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0, false);
             assert!(state.handles[&handle].pending_source.is_none());
 
             let next = take(&mut state, usize::MAX, policy);
@@ -2401,7 +2449,7 @@ mod staging_tests {
             let mut stream = super::super::Stream::default();
             let mut coarse = take(&mut state, usize::MAX, policy);
             let mut first = fill(&mut coarse, options, &mut stream, None, 0);
-            install(&mut state, &mut coarse, &mut first, std::time::Instant::now(), 0);
+            install(&mut state, &mut coarse, &mut first, std::time::Instant::now(), 0, false);
             assert_eq!(state.partial.len(), 1, "the first upload still has coarse pixels to copy");
             assert!(state.handles[&handle].shown.is_none());
 
@@ -2413,7 +2461,7 @@ mod staging_tests {
             ], false);
             let mut fine = take(&mut state, usize::MAX, policy);
             let mut second = fill(&mut fine, options, &mut stream, None, u64::MAX);
-            install(&mut state, &mut fine, &mut second, std::time::Instant::now(), 0);
+            install(&mut state, &mut fine, &mut second, std::time::Instant::now(), 0, false);
             let handle_state = state.handles.get_mut(&handle).expect("still live");
             assert!(handle_state.pending_source.is_none(), "completed uploads release their snapshots");
             let shown = handle_state.shown.take().expect("all three levels were published");
@@ -2467,19 +2515,19 @@ mod staging_tests {
                 desc, layout: Some(layout.clone()), slices: 1, size, staging: Some(StagingBytes::Owned(vec![0x2e; size])),
                 cpu_read: false, shown: None, pending_source: None,
             });
-            state.ready.push((handle, 2));
+            state.ready.push_back((handle, 2));
             let mut stream = super::super::Stream::default();
             let mut taken = take(&mut state, usize::MAX, StagingPolicy::default());
             let mut initial = fill(&mut taken, options, &mut stream, None, u64::MAX);
-            install(&mut state, &mut taken, &mut initial, std::time::Instant::now(), 0);
+            install(&mut state, &mut taken, &mut initial, std::time::Instant::now(), 0, false);
             let old = state.handles[&handle].shown.clone().expect("coarse texture");
             assert_eq!((old.first_mip(), old.loaded_from()), (1, 2), "level one is allocated headroom");
 
             state.handles.get_mut(&handle).unwrap().staging = Some(StagingBytes::Owned(vec![0x6d; size]));
-            state.ready.push((handle, first));
+            state.ready.push_back((handle, first));
             let mut taken = take(&mut state, usize::MAX, StagingPolicy::default());
             let mut update = fill(&mut taken, options, &mut stream, None, u64::MAX);
-            install(&mut state, &mut taken, &mut update, std::time::Instant::now(), 0);
+            install(&mut state, &mut taken, &mut update, std::time::Instant::now(), 0, false);
             let shown = state.handles[&handle].shown.as_ref().expect("updated texture");
             assert_eq!(shown.first_mip(), first);
             assert_eq!(shown.loaded_from(), first);
@@ -2533,13 +2581,13 @@ mod staging_tests {
                     desc, layout: Some(layout.clone()), slices: 1, size: layout.size as usize,
                     staging: None, pending_source: None, cpu_read: false, shown: shown.clone(),
                 });
-                state.ready.push((handle, 0));
+                state.ready.push_back((handle, 0));
                 let mut taken = take(&mut state, usize::MAX, StagingPolicy::default());
                 let mut stream = super::super::Stream::default();
                 let options = FillOptions { in_place, ..FillOptions::default() };
                 let mut made = fill(&mut taken, options, &mut stream, None, u64::MAX);
                 assert!(made.retired.is_empty(), "a texture was allocated and then discarded");
-                install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0);
+                install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0, false);
                 assert_eq!(
                     state.handles[&handle].shown.as_ref().map(|t| t.handle), shown.as_ref().map(|t| t.handle),
                     "the handle keeps its original visible texture",
@@ -2570,12 +2618,12 @@ mod staging_tests {
             cpu_read: false,
             shown: Some(original.clone()),
         });
-        state.ready.push((handle, 0));
+        state.ready.push_back((handle, 0));
         let mut taken = take(&mut state, usize::MAX, StagingPolicy::default());
         let mut stream = super::super::Stream::default();
         let options = FillOptions { keep_complete: true, ..FillOptions::default() };
         let mut made = fill(&mut taken, options, &mut stream, None, u64::MAX);
-        install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0);
+        install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0, false);
         let shown = state.handles[&handle].shown.as_ref().expect("previous texture");
         assert!(Arc::ptr_eq(shown, &original), "the truncated replacement never became visible");
         assert_eq!(made.retired.len(), 1, "the failed replacement was retired");
@@ -2603,13 +2651,47 @@ mod staging_tests {
 
         // A completion can arrive while the drain works outside the lock.
         apply(&mut state, vec![Event::Complete { handle: 2, change: 1, first: 0 }], false);
-        install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0);
+        install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0, false);
         let next = take(&mut state, usize::MAX, StagingPolicy::default());
         assert_eq!(
             next.iter().map(|change| (change.handle, change.first)).collect::<Vec<_>>(),
             [(3, 2), (2, 0)]
         );
         assert_eq!(next[1].tiled.as_deref(), Some(&[2; 16][..]));
+    }
+
+    #[test]
+    fn reusing_the_ready_queue_preserves_completion_order_and_newest_bytes() {
+        let mut state = State::default();
+        state.ready.reserve(16);
+        for handle in 1..=5 {
+            state.handles.insert(handle, test_handle(None, vec![handle as u8; 16]));
+            apply(&mut state, vec![Event::Complete { handle, change: 0, first: 0 }], false);
+        }
+        let policy = StagingPolicy { reuse_ready_queue: true, ..StagingPolicy::default() };
+        let fourth = &state.ready[3] as *const _;
+        let first = take(&mut state, 1, policy);
+        assert_eq!(first[0].handle, 1);
+        assert_eq!(&state.ready[2] as *const _, fourth, "the waiting suffix stays in place");
+        assert!(!state.ready_needs_dedup);
+
+        let mut taken = take(&mut state, 2, policy);
+        let mut stream = super::super::Stream::default();
+        let mut made = fill(&mut taken, FillOptions::default(), &mut stream, None, 0);
+        assert_eq!(made.left, [(3, 0)]);
+        apply(&mut state, vec![
+            Event::Landed { handle: 3, change: 1, offset: 0, bytes: vec![0x42; 16], failed: false },
+            Event::Complete { handle: 3, change: 1, first: 1 },
+        ], true);
+        install(&mut state, &mut taken, &mut made, std::time::Instant::now(), 0, true);
+        assert!(state.ready_needs_dedup);
+        assert_eq!(&state.ready[1] as *const _, fourth, "deferral leaves later work in place");
+        assert_eq!(state.ready, [(3, 0), (4, 0), (5, 0), (3, 1)]);
+
+        let taken = take(&mut state, usize::MAX, policy);
+        let work = taken.iter().map(|entry| (entry.handle, entry.first)).collect::<Vec<_>>();
+        assert_eq!(work, [(4, 0), (5, 0), (3, 1)]);
+        assert_eq!(taken[2].tiled.as_deref(), Some(&[0x42; 16][..]));
     }
 
     #[test]
@@ -2628,21 +2710,21 @@ mod staging_tests {
         s.handles.insert(h_first, test_handle(None, vec![0xBB; 4096]));
         s.handles.insert(h_deferred, test_handle(None, vec![0xCC; 8192]));
 
-        s.ready.push((h_perm, 0));
-        s.ready.push((h_first, 0));
-        s.ready.push((h_deferred, 0));
+        s.ready.push_back((h_perm, 0));
+        s.ready.push_back((h_first, 0));
+        s.ready.push_back((h_deferred, 0));
         s.landed_at.extend([(h_perm, 3), (h_first, 4), (h_deferred, 5)]);
 
         // Take only h_perm on first drain so it is guaranteed permanently skipped with room=1.
         let mut s_single = State::default();
         s_single.handles.insert(h_perm, test_handle(None, vec![0xAA; 4096]));
-        s_single.ready.push((h_perm, 0));
+        s_single.ready.push_back((h_perm, 0));
         let mut stream = super::super::Stream::default();
         let mut taken = take(&mut s_single, usize::MAX, StagingPolicy::default());
         let mut made = fill(&mut taken, FillOptions::default(), &mut stream, None, 1);
         assert!(made.left.is_empty());
         assert!(!taken[0].deferred);
-        install(&mut s_single, &mut taken, &mut made, std::time::Instant::now(), 0);
+        install(&mut s_single, &mut taken, &mut made, std::time::Instant::now(), 0, false);
         assert!(
             s_single.handles[&h_perm].staging.is_none(),
             "non-deferred skipped change must not orphan bytes in h.staging"
@@ -2658,7 +2740,7 @@ mod staging_tests {
         assert!(taken2[2].deferred);
         apply(&mut s, vec![Event::Complete { handle: h_deferred, change: 1, first: 1 }], false);
         let new_completion = s.landed_at[&h_deferred];
-        install(&mut s, &mut taken2, &mut made2, std::time::Instant::now(), 0);
+        install(&mut s, &mut taken2, &mut made2, std::time::Instant::now(), 0, false);
         assert!(s.handles[&h_perm].staging.is_none());
         assert_eq!(s.handles[&h_first].staging.as_deref(), Some(&vec![0xBB; 4096][..]));
         assert_eq!(s.handles[&h_deferred].staging.as_deref(), Some(&vec![0xCC; 8192][..]));

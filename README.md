@@ -40,6 +40,8 @@ The opt-in texture deadline check reduced the peak five-second staging copy volu
 
 Bounding each texture drain to 1,024 ready changes shortened the first prison transition's p95 frame interval from 291.4 to 243.5 ms. The cell ran slower, and the arrest capture showed black skin. The frame trace identified repeated CPU staging copies during the transition even with the bound enabled. [Texture-drain comparison](docs/reproduce-mixvi.md#bounded-texture-drains-at-the-prison-transition)
 
+Reusing the ready texture queue dropped arrest rescans from 2.28 million entries to 41,890 and reduced sampled peak CPU texture staging at the prison transition from 3,445 to 2,512 MiB. Cell median rendered FPS rose from 12.18 to 13.82. The opening slowed and the longest whole-run stall grew, so the switch is opt-in. [Texture queue comparison](docs/reproduce-mixvi.md#reuse-the-ready-texture-upload-queue)
+
 Texture-streaming diagnostics traced 17 of 19 staging peaks of at least 10 ms to a single fresh Metal buffer. The worst acquisition took 26.53 ms in the opening-to-prison replay. The dirty-row fix is active, and late appearance and long frame gaps still occur. [Texture replay](docs/reproduce-mixvi.md#metal-staging-acquisitions-in-the-opening-and-prison)
 
 An opt-in trial kept free staging buffers available during uploads. Across two visible prison replays, slow acquisition reports fell from 19 to 7 and the longest acquisition fell from 44.98 to 31.74 ms. The trial reproduced black skin in the arrest and recorded a longer frame gap during the prison transition. [Staging reuse comparison](docs/reproduce-mixvi.md#metal-staging-acquisitions-in-the-opening-and-prison)

@@ -526,6 +526,42 @@ Outside those four windows, a 2,808 ms gap occurred after the prison transition 
 
 The native arrest captures at +110 and +112 game seconds showed the face and hair. The +455-second cell capture showed the character's hair and shoulders, window, bedding and nearby props. The +60-second generated capture showed blocky warping on the face and shoulder. The corresponding native capture showed intact edges. A local Metal fixture confirmed that interpolating the source confidence between neighboring flow blocks preserves matched motion and softens a boundary between valid and invalid flow. The change still needs a timed visible comparison with frame generation enabled.
 
+### Bank replay with standard strict preparation
+
+The visible replay used the base M4 with 16 GB of unified memory, the runtime from `3d3337aa`, Wine 11 under Rosetta 2, Game Mode, native Metal and spatial MetalFX from 1280×720 to 1920×1080. It kept frame generation enabled. The launcher changes published in `33fa953e` prepared 28,163 of 28,164 pipeline records in 27.8 seconds with zero failed archive writes, saturated skips or rescue drops. Gameplay reused the receipt. The remaining record, `Compute(2646)`, halts its wave.
+
+Run the standard profile with a separate copy of the opening save and a locally recorded route that reaches the teller. Set `profile`, `route`, `title_exe` and `out` to absolute local paths. Keep the decoded SSD cache read-only for this comparison. The run enabled the ready texture queue and left shared retained staging off.
+
+```sh
+tools/macos/bench/run.sh --seconds 1190 --window 860:1000 --scene bank-flashback --out "$out" \
+  --shots-at 60,95,105,110,112,165,355,370,440,455,475,605,655,820,860,895,945,960,1000,1040 \
+  --set "MIX_DATA_DIR=Z:$profile" --set "MIX_INPUT_SCRIPT=Z:$route" \
+  --set MIX_HEADLESS=0 --set MIX_GAME_MODE=1 --set MIX_PREWARM_WINDOW=1 --set MIX_PREWARM_IN_APP=0 \
+  --set MIX_METAL_FRAMEGEN=1 --set MIX_METAL_FRAMEGEN_PRESENT=1 --set MIX_METAL_CAPTURE_FRAMEGEN_PAIR=1 \
+  --set MIX_LARP_REUSE_READY_QUEUE=1 --set MIX_LARP_SHARE_RETAINED_STAGING=0 --set MIX_LARP_UPLOAD_TIMING=1 \
+  --set MIX_DSTORAGE_STORE_FREE_MIB=524288 --set MIX_METAL_PREBUILD_RETRY=1 \
+  --set MIX_METAL_PRESENT_SAMPLES=1 --set MIX_METAL_TRACE_PRESENT_MS=160 \
+  --set MIX_HOST_PADS=0 --set MIX_PAD_REARM=0 --set MIX_KEYS= \
+  -- "$title_exe" --console series-s
+python3 tools/macos/bench/logparse.py "$out/game.log" --game-window 860:1000
+```
+
+| Game-clock window | Median rendered FPS | P95 present interval | P99 present interval | Longest traced gap | Median GPU busy |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Opening, +60–95 s | 11.58 | 127.0 ms | 200.8 ms | 390.0 ms | 91.2 ms |
+| Arrest, +105–165 s | 9.69 | 179.4 ms | 268.4 ms | 454.4 ms | 107.2 ms |
+| Prison transition, +355–370 s | 9.96 | 300.2 ms | 327.0 ms | 1,046.6 ms | 90.9 ms |
+| Cell, +440–475 s | 13.42 | 97.5 ms | 132.9 ms | 236.6 ms | 73.7 ms |
+| Corridor, +475–605 s | 12.50 | 138.9 ms | 200.2 ms | 583.9 ms | 81.9 ms |
+| Bank, +860–1,000 s | 9.83 | 165.9 ms | 393.9 ms | 709.8 ms | 107.8 ms |
+| Teller, +960–1,000 s | 9.37 | 140.5 ms | 177.4 ms | 512.9 ms | 111.0 ms |
+
+Use the capture-based `--game-window` for the table. The runner's saved row uses elapsed time after input initialization. Percentiles use complete present sample reports inside each capture window. Individual long-gap traces also cover the partial reports at the window edges. The 1,046.6 ms prison transition gap included 1,035.6 ms between present requests and 16.5 ms from request to delivery. The logged upload, synchronization and encoding times may overlap and account for only part of the delay. The longest bank gap included a 579.1 ms request gap and 124.3 ms of reported residency reaping.
+
+The replay stopped at 1,190.3 seconds with zero logged Metal command-buffer errors. Peak title Metal allocation was 8,636 MiB and peak process RSS was 4,887 MiB. System swap rose from 3,648 to a peak of 6,068 MiB. The frame-generation reports counted 12,952 completed follow-up present commands and 399 motion-pair rejections. The worst reported callback lateness was 52.59 ms.
+
+In the +110-second arrest pair, the face, clothing and shoulder appeared in the native image. The interpolated image broke up along the woman's face and shoulder strap and around the officer's outline. The +455-second native view showed the character's hair, shoulders, bedding and other room props. At +860 and +1,000 seconds, the clothing and teller counter still showed clipped highlights in the native frames with the compile HUD idle. The last capture at +1,040 seconds still showed the teller and the aim prompt. This route needs a more reliable input sequence to verify the return to the prison office.
+
 ### A/B: the cold reap of span buffers and typed buffer views
 
 The cold reap is off by default (`MIX_METAL_REAP_COLD=1` asks for it): a retire releases a span, which takes it out of the GPU's residency set itself, and nothing puts it back, which is what lost the walk's hair on the defaults. So a pair run is the same route twice with the pass turned on in one arm only. Everything else stays identical, including `MIX_METAL_TRIM_IDLE_ROOT_SPANS`, which the pass now implies; leave it out of both arms.

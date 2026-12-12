@@ -16,6 +16,16 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+#[cfg(test)]
+use tests::{now, sleep};
+#[cfg(not(test))]
+use std::thread::sleep;
+
+#[cfg(not(test))]
+fn now() -> Instant {
+    Instant::now()
+}
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
@@ -39,9 +49,8 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// mac: tests: held by [`tests`]' tick-timing test and by every D3D12 host
-/// test in `shadow::copy_back_bench` (two keep a title thread writing flat
-/// out), so none of them makes a wait miss its tick.
+/// Serializes the frame clock tests with the D3D12 host timing tests in
+/// `shadow::copy_back_bench`.
 #[cfg(test)]
 pub(crate) fn timing_tests() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
@@ -86,7 +95,7 @@ pub(crate) extern "system" fn set_interval(
         .max()
         .unwrap_or(0);
     *clock() = Some(Clock {
-        start: Instant::now(),
+        start: now(),
         interval,
         first,
     });
@@ -131,11 +140,11 @@ fn last(kind: u32) -> &'static AtomicU64 {
 fn next_tick(kind: u32, limit: Duration) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
+        start: now(),
         interval: SIXTIETH,
         first: 0,
     });
-    let elapsed = c.start.elapsed().as_nanos();
+    let elapsed = now().duration_since(c.start).as_nanos();
     let interval = c.interval.as_nanos().max(1);
     let tick = (c.first + (elapsed / interval) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
     let at = u128::from(tick - c.first) * interval;
@@ -164,10 +173,10 @@ pub(crate) extern "system" fn wait(
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (tick, wait) = next_tick(kind, limit);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        sleep(wait);
         S_OK
     };
     #[cfg(feature = "diagnostics")]
@@ -241,6 +250,53 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        static TEST_NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn now() -> Instant {
+        TEST_NOW.get().unwrap_or_else(Instant::now)
+    }
+
+    pub(super) fn sleep(duration: Duration) {
+        if let Some(time) = TEST_NOW.get() {
+            TEST_NOW.set(Some(time + duration));
+        } else {
+            std::thread::sleep(duration);
+        }
+    }
+
+    // Hold timing_tests() while replacing the clock. Advancing a simulated
+    // time lets the tests hit exact tick boundaries regardless of scheduling.
+    struct TestClock {
+        clock: Option<Clock>,
+        frame: u64,
+        last: [u64; LAST.len()],
+    }
+
+    impl TestClock {
+        fn start() -> Self {
+            TEST_NOW.set(Some(Instant::now()));
+            Self {
+                clock: clock().take(),
+                frame: FRAME.swap(0, Ordering::Relaxed),
+                last: std::array::from_fn(|index| LAST[index].swap(0, Ordering::Relaxed)),
+            }
+        }
+    }
+
+    impl Drop for TestClock {
+        fn drop(&mut self) {
+            *clock() = self.clock.take();
+            FRAME.store(self.frame, Ordering::Relaxed);
+            for (tick, previous) in LAST.iter().zip(self.last) {
+                tick.store(previous, Ordering::Relaxed);
+            }
+            TEST_NOW.set(None);
+        }
+    }
 
     #[test]
     fn a_test_frame_rate_changes_the_interval_only_when_valid() {
@@ -257,19 +313,16 @@ mod tests {
     #[test]
     fn waits_end_on_ticks_and_count_frames() {
         let _timing = timing_tests();
+        let _clock = TestClock::start();
         let null = std::ptr::null();
-        // 50 ms ticks: with 2 ms ticks a thread woken a few ms late finds the
-        // next tick ready, and a wait with no time-out does not time out.
         assert_eq!(set_interval(null, null, 50_000, 1, 0), S_OK);
         let mut first = 0;
         assert_eq!(wait(null, 0, 1_000, std::ptr::null(), 0, &mut first), S_OK);
-        let before = Instant::now();
+        let before = now();
         let mut second = 0;
         assert_eq!(wait(null, 0, 1_000, std::ptr::null(), 0, &mut second), S_OK);
         assert!(second > first);
-        // A wait that ended on its tick, not on its 1 s time-out. The
-        // bound is wide because a busy CI host can wake a thread late.
-        assert!(before.elapsed() < Duration::from_millis(500), "{:?}", before.elapsed());
+        assert_eq!(now() - before, Duration::from_millis(50));
         assert_eq!(wait(null, 0, 0, std::ptr::null(), 0, &mut second), TIMEOUT);
         // Tokens count frames, a frame started early on a time-out too.
         let mut early = 0;
@@ -287,8 +340,6 @@ mod tests {
         // origin poll that times out (and starts the frame), then a
         // blocking flip wait. Each flip takes its own tick.
         const FLIP: u32 = 2;
-        // 50 ms ticks: a thread woken 15-30 ms late on a busy host (seen with
-        // 5 ms ticks) still makes its tick.
         assert_eq!(set_interval(null, null, 50_000, 3, 0), S_OK);
         let mut token = 0;
         let flips: Vec<u64> = (0..4)
@@ -307,11 +358,10 @@ mod tests {
         assert!(tick > flips[3]);
         // A flip wait begun after its tick passed (two ticks missed) ends at
         // once, on the latest tick passed; the next one waits for the next.
-        std::thread::sleep(Duration::from_millis(110));
-        let before = Instant::now();
+        sleep(Duration::from_millis(110));
+        let before = now();
         assert_eq!(wait(null, FLIP, u32::MAX, std::ptr::null(), 0, &mut token), S_OK);
-        // The next tick is about 40 ms away, so 30 ms still tells "at once" from "waited".
-        assert!(before.elapsed() < Duration::from_millis(30), "{:?}", before.elapsed());
+        assert_eq!(now(), before);
         let late = LAST[2].load(Ordering::Relaxed);
         assert!(late >= flips[3] + 2, "{late} after {}", flips[3]);
         assert_eq!(wait(null, FLIP, u32::MAX, std::ptr::null(), 0, &mut token), S_OK);
@@ -323,6 +373,8 @@ mod tests {
     /// none. The old code marked the tick after the sleep, so both got it.
     #[test]
     fn waits_begun_together_take_different_ticks() {
+        let _timing = timing_tests();
+        let _clock = TestClock::start();
         const VBLANK: u32 = 1;
         let long = Duration::from_secs(1);
         let (first, _) = next_tick(VBLANK, long);

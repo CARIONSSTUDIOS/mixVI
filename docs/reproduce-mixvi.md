@@ -1788,3 +1788,18 @@ Both 535-second visible runs used the same Wine 11 and Rosetta 2 runtime, Metal 
 Median texture-retirement time per complete five-second report fell from 109.25 to 18.52 ms in the opening and from 154.45 to 60.37 ms in the arrest. The arrest reports marked 1,764 and 1,756 views. The whole-run maximum for one retirement operation fell from 194.98 to 66.88 ms. The longest trial stall in the prison transition included 1,446.9 ms between present requests and 54.2 ms from request to presentation.
 
 Peak title Metal allocation was 8,401 → 7,993 MiB, peak process RSS was 3,999 → 4,190 MiB, and peak system swap was 9,009 → 8,912 MiB. Both runs showed the characters' faces in the sampled arrest dialogue and rendered the hair, uniform, and furnishings in the cell. Keep batching opt-in while checking the transition and bank on matched repeats.
+
+### Same-asset texture handoffs in the arrest
+
+Set `MIX_LARP_KEEP_SAME_TEXTURE_HANDOFF=1` to keep the previous view in a read-only 2D slot during a handoff to a deferred streaming handle for the same file-backed texture. The bridge checks the asset identity, sample format and channel mapping. It retries the replacement through the normal descriptor sync. Changing the option can reuse the prepared shader and pipeline receipt.
+
+Run `MIX_LARP_MIPS=1 MIX_LARP_DRAIN_MS=0 MIX_METAL_KEEP_STALE=1 MIX_GHOST_FIX=1 sh tools/macos/test-wine.sh -p mix_gpu --lib streamed_handoff_keeps_only_the_same_file_texture_until_ready -- --nocapture --test-threads=1` with the native Metal bridge configured. Run it twice with the handoff switch at `0` and `1`. Both modes passed on the base M4 with Wine 11 and Rosetta 2. The trial preserved the previous view after the old handle was released and finished rebinding to the new uploaded texture. The unrelated asset and changed channel mapping cleared the old view in both modes.
+
+The two 245-second visible diagnostics used the same Metal bridge build, Wine 11 under Rosetta 2, 720p spatial MetalFX input, 1080p output, frame generation enabled, and matching starting saves and inputs. Both used the packed profile covering 28,163 of 28,164 records with zero archive write failures. Texture descriptor batching was off. During the same arrest dialogue, the control lost 17 bindings across 15 distinct slots in 29 matched material records as the woman's skin went black. The trial lost none in the sampled pair. Five bindings across four slots kept the previous native view after the title selected a new streaming handle, and the face, arms and torso remained visible. The compile HUD read idle throughout these captures.
+
+| Game-clock window | Median rendered FPS, control → trial | P95 present interval | P99 present interval | Longest gap |
+| --- | ---: | ---: | ---: | ---: |
+| Opening, +60–95 s | 14.19 → 14.09 | 129.5 → 131.6 ms | 160.2 → 189.4 ms | 175.2 → 307.5 ms |
+| Arrest, +105–165 s | 11.22 → 10.13 | 155.7 → 249.0 ms | 240.7 → 326.2 ms | 316.0 → 449.9 ms |
+
+Whole-run peak Metal allocation was 8,321 → 8,258 MiB, peak process RSS was 3,037 → 3,841 MiB, and peak system swap was 7,735 → 8,378 MiB. System swap started at 3,755 and 4,122 MiB respectively. Both runs completed at their bounds with zero GPU command-buffer errors and zero frame-generation timing skips. The option stays off by default. Repeat without the material trace to measure pacing and check other opening cuts, prison and bank.

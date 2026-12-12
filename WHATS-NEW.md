@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Same-asset texture handoffs (12 December 2026)
+
+The opt-in Metal path keeps a read-only view while the same file-backed texture uploads under a new handle. The native fixture verified that an unrelated asset or changed channel mapping clears the view, and that the new texture replaces the retained view once ready. The arrest diagnostic kept the character visible in the sampled dialogue, while p95 present time rose in the trial. [Verification](docs/reproduce-mixvi.md#same-asset-texture-handoffs-in-the-arrest)
+
 ## Streamed texture descriptor refresh (12 December 2026)
 
 The opt-in runtime marks retained texture views in batches, preserving the current image until the next descriptor sync. The native fixture verified both the retained view and its replacement. Visible replays improved opening and arrest pacing, with a longer stall at the prison transition. [Measurements](docs/reproduce-mixvi.md#streamed-texture-descriptor-refresh)

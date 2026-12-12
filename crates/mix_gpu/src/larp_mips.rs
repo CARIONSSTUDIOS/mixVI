@@ -123,6 +123,24 @@ pub struct Content {
     pub index: u32,
 }
 
+/// Immutable identity of a file-backed texture across residency handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TextureIdentity {
+    content: Content,
+    texinfo: std::num::NonZeroUsize,
+    class: u64,
+}
+
+impl Range {
+    pub(crate) fn texture_identity(self) -> Option<TextureIdentity> {
+        Some(TextureIdentity {
+            content: self.content?,
+            texinfo: std::num::NonZeroUsize::new(self.texinfo)?,
+            class: self.class,
+        })
+    }
+}
+
 /// Why a call did not apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

@@ -1836,6 +1836,12 @@ impl MetalHeap {
             // view's zeros, as D3D12 would.
             let shows = stripe.get(&index).map(|t| t.memory);
             let other = crate::keep_stale::other_texture(meta.deferred_memory, shows);
+            // A mip handoff can assign a new handle to the same stored asset.
+            // Its read-only slot may keep the previous view while it uploads.
+            let same_handoff = other && stripe.get(&index).is_some_and(|texture| {
+                crate::metal::larp_textures::same_streamed_handoff(meta.deferred_memory as u64, texture)
+                    && same_streamed_sample_layout(texture, prev.view, view)
+            });
             // The picture may stand in only for the slot's own texture, whose
             // copy or target is late: `MIX_GHOST_FIX` (on by default) drops
             // it where the title has rebound the slot to another texture, so
@@ -1844,7 +1850,7 @@ impl MetalHeap {
             // (`needs_mirror`) — or D3D12's zeros while there is nothing to
             // make. `MIX_KEEP_STALE_STRICT` narrows the same case for the
             // programs it names.
-            let own = !crate::keep_stale::refuse_rebound(
+            let own = same_handoff || !crate::keep_stale::refuse_rebound(
                 ghost_fix() || crate::keep_stale::strict_now(),
                 meta.deferred_memory,
                 shows,
@@ -1861,7 +1867,13 @@ impl MetalHeap {
                     null_view,
                     true,
                 );
-            (would_keep && own, other, would_keep && !own)
+            if would_keep && same_handoff {
+                static REPORTED: AtomicU64 = AtomicU64::new(0);
+                if REPORTED.fetch_add(1, Ordering::Relaxed) < 32 {
+                    tracing::info!(frame = crate::frame::current(), index, "metal kept a view during a same-texture mip handoff");
+                }
+            }
+            (would_keep && own, other && !same_handoff, would_keep && !own)
         } else {
             (false, false, false)
         };
@@ -3602,6 +3614,35 @@ fn srv_swizzle(format: u64, mapping: u32) -> u64 {
             | (u64::from(ch[3]) << 24)
             | (1u64 << 32)
     }
+}
+
+/// The last view must decode the asset in the same format and channel order
+/// as the deferred SRV. Only ordinary, single-slice 2D samples are retained.
+fn same_streamed_sample_layout(
+    texture: &crate::metal::texture::MetalTexture, old_view: u64, next: Option<&View>,
+) -> bool {
+    use crate::metal::format;
+    let (dxgi, mapping) = match next {
+        Some(View::Shader(_, None)) => (0, 0x1688),
+        Some(View::Shader(_, Some(desc))) if desc[1] == 4 && desc[6] == 0 => (desc[0], desc[2]),
+        Some(View::Placed(false, _, desc)) if desc[1] == 4 && desc[6] == 0 => (desc[0], desc[2]),
+        _ => return false,
+    };
+    if format::has_depth(texture.format) || format::has_stencil(texture.format)
+        || format::rgb9e5_storage(texture.format, texture.console_format)
+    {
+        return false;
+    }
+    let expected_format = if dxgi == 0 {
+        texture.format
+    } else {
+        texture.packed_color_view(format::pixel(crate::resource::pc_format(dxgi)))
+    };
+    let Some((old_format, kind, _, _, slice, slices, swizzle)) = texture.probe_view_key(old_view) else {
+        return false;
+    };
+    kind == crate::metal::texture::kind::TWO && slice == 0 && slices == 1
+        && old_format == expected_format && swizzle == srv_swizzle(expected_format, mapping)
 }
 
 /// A texture entry for a shader-resource (or unordered-access) view of title
@@ -6687,6 +6728,88 @@ mod tests {
         crate::metal::texture::forget_at(memory as u64);
         // SAFETY: the heap is dropped and the records are no longer used.
         unsafe { VirtualFree(address as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn streamed_handoff_keeps_only_the_same_file_texture_until_ready() {
+        use crate::larp_mips::{Content, Range};
+        use crate::metal::{Stream, larp_textures as uploads};
+        let name = "streamed_handoff_keeps_only_the_same_file_texture_until_ready";
+        let (Some(heap), Some(metal)) = (MetalHeap::new(false, 8), crate::metal::metal()) else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        if !ghost_fix() || !uploads::on() {
+            println!("SKIPPED {name}: requires the streamed texture path and the rebound guard");
+            return;
+        }
+        let retains_old = keep_stale() && crate::switch::on("MIX_LARP_KEEP_SAME_TEXTURE_HANDOFF");
+        let words = [3, 0, 0, 0, 16, 0, 16, 1 | (2 << 16), 28, 1, 0, 1, 0, 0];
+        // SAFETY: the 14 dwords are the native resource description layout.
+        let desc = unsafe { words.as_ptr().cast::<crate::resource::ResourceDesc>().read_unaligned() };
+        let size = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.size as usize;
+        let range = Range { texinfo: 0x40, class: 7, desc: words, size: size as u64,
+            content: Some(Content { path: 11, index: 3 }), ..Range::default() };
+        let first = uploads::hand_out(range).expect("initial handle");
+        let same = uploads::hand_out(range).expect("replacement handle");
+        let unrelated = uploads::hand_out(Range {
+            content: Some(Content { path: 11, index: 4 }), ..range
+        }).expect("unrelated handle");
+
+        let upload = |handle, pattern, frame| {
+            let at = uploads::read_into(handle, 0, size, 0).expect("read buffer");
+            // SAFETY: the buffer belongs to this read and has at least size bytes.
+            unsafe { std::ptr::write_bytes(at, pattern, size) };
+            uploads::landed(at as usize, size, true);
+            uploads::issued(handle);
+            let mut stream = Stream::default();
+            let staging = uploads::drain(&mut stream, frame);
+            assert!(!staging.is_empty(), "the read was uploaded");
+            let serial = metal.submit(&mut stream).expect("submitted upload");
+            assert!(metal.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+            assert_eq!(metal.errors(), 0);
+        };
+        upload(first, 0x35, 0);
+        let original = uploads::texture(first).expect("initial texture");
+        // SAFETY: a private page for this fixture's descriptor records.
+        let records = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(records, 0);
+        let bind = |index: u32, handle, desc| {
+            let slot = records + u64::from(index) * 64;
+            let resource = crate::resource::texture_at(handle, &words).expect("title-shaped view resource");
+            super::super::record(slot, View::Shader(resource as usize, desc));
+            heap.sync_indices(&mut [(index, slot)], true);
+        };
+        bind(0, first, None);
+        bind(1, first, None);
+        bind(2, first, None);
+        assert!(Arc::ptr_eq(&heap.tex_at(0).expect("initial texture view"), &original));
+        uploads::release(first);
+        bind(0, same, None);
+        bind(1, unrelated, None);
+        let changed_mapping = [28, 4, 0x1689, 0, 0, 2, 0, 0, 0, 0];
+        bind(2, same, Some(changed_mapping));
+        assert_eq!(heap.tex_at(0).is_some(), retains_old);
+        if retains_old {
+            assert!(Arc::ptr_eq(&heap.tex_at(0).expect("retained view"), &original));
+            assert!(heap.deferred_at(0), "the next draw will retry the replacement handle");
+        }
+        assert!(heap.tex_at(1).is_none(), "an unrelated asset never inherits the previous view");
+        assert!(heap.tex_at(2).is_none(), "a view with different channels cannot inherit the previous view");
+
+        upload(same, 0x6d, 1);
+        bind(0, same, None);
+        let current = heap.tex_at(0).expect("newly uploaded texture view");
+        assert_eq!(current.memory as u64, same);
+        assert!(!Arc::ptr_eq(&current, &original));
+        assert!(!heap.deferred_at(0));
+        println!("Same-file view preserved while replacement uploaded: {retains_old}");
+
+        drop(heap);
+        uploads::release(same);
+        uploads::release(unrelated);
+        // SAFETY: the heap using the records was dropped and the page is ours.
+        unsafe { VirtualFree(records as *mut _, 0, MEM_RELEASE) };
     }
 
     /// `MIX_GHOST_FIX` (on by default): a slot the title has rebound to a

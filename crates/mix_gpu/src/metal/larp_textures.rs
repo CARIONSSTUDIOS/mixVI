@@ -865,6 +865,7 @@ pub(crate) fn hand_over(stream: &mut super::Stream, frame: u64) -> Vec<Staging> 
 /// handle shows now, and what the fill adds to it.
 struct Change {
     handle: u64,
+    identity: Option<crate::larp_mips::TextureIdentity>,
     first: u32,
     desc: ResourceDesc,
     /// None where the console layout of the handle's description is not
@@ -983,8 +984,14 @@ fn take(s: &mut State, most: usize, policy: StagingPolicy) -> Vec<Change> {
         changes.push(c);
     }
     let mut retained_snapshot_bytes = 0u64;
+    let track_identity = keep_streamed_handoff();
     for (handle, first) in taken {
         let landed_at = s.landed_at.remove(&handle);
+        let identity = if track_identity {
+            s.mips.range(handle).and_then(|range| range.texture_identity())
+        } else {
+            None
+        };
         let Some(h) = s.handles.get_mut(&handle) else { continue };
         // A handle's bytes go once they are uploaded, unless the title reads
         // them on the CPU or the texture is whole in title memory. Keep
@@ -1011,6 +1018,7 @@ fn take(s: &mut State, most: usize, policy: StagingPolicy) -> Vec<Change> {
         };
         changes.push(Change {
             handle,
+            identity,
             first,
             desc: h.desc,
             layout: h.layout.clone(),
@@ -1175,7 +1183,7 @@ fn fill(
             continue;
         }
         let loaded_from = if in_place { c.first } else { 0 };
-        let Some(t) = external_texture_chain(c.handle as usize, &c.desc, from, loaded_from) else {
+        let Some(mut t) = external_texture_chain(c.handle as usize, &c.desc, from, loaded_from) else {
             tracing::debug!(handle = format_args!("{:#x}", c.handle), first = c.first, "larp mips: no Metal texture for a change");
             continue;
         };
@@ -1186,6 +1194,7 @@ fn fill(
         c.levels = levels;
         c.grow = grow;
         c.from = kept;
+        t.streamed_identity = c.identity;
         c.into = Some(Fit::Made(Box::new(t)));
     }
     // One staging batch for every texture of this drain.
@@ -1665,6 +1674,22 @@ pub(crate) fn note_view(handle: u64, desc: &ResourceDesc, shown: Option<&MetalTe
 /// change is complete.
 pub(crate) fn texture(handle: u64) -> Option<Arc<MetalTexture>> {
     with(|s| s.handles.get(&handle).and_then(|h| h.shown.clone()))
+}
+
+fn keep_streamed_handoff() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MIX_LARP_KEEP_SAME_TEXTURE_HANDOFF"))
+}
+
+/// Does a deferred handle name the same immutable file-backed texture?
+pub(crate) fn same_streamed_handoff(new_handle: u64, old: &MetalTexture) -> bool {
+    if !keep_streamed_handoff() || !crate::larp_mips::is_handle(new_handle) {
+        return false;
+    }
+    let Some(identity) = old.read_only_streamed_identity() else {
+        return false;
+    };
+    with(|state| state.mips.range(new_handle).and_then(|range| range.texture_identity()) == Some(identity))
 }
 
 /// Request earlier upload of a material's first texture once its reads finish.

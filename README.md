@@ -16,6 +16,8 @@ In two visible prison replays, batching deferred descriptor cleanup reduced the 
 
 Batching streamed texture refreshes cut the slowest retirement operation from 195.0 to 66.9 ms and improved the opening and arrest frame intervals. The prison transition still had a 1.44-second present gap, so the switch remains opt-in. [Streamed texture refresh comparison](docs/reproduce-mixvi.md#streamed-texture-descriptor-refresh)
 
+An opt-in texture handoff kept the character's skin visible in the arrest dialogue where the control lost 15 native texture slots. The paired diagnostic recorded worse arrest pacing with the option on. [Texture handoff comparison](docs/reproduce-mixvi.md#same-asset-texture-handoffs-in-the-arrest)
+
 Vertex-buffer relocation now patches only the bindings the command stream emits. The old recorder could overwrite a draw header after skipping redundant bindings. The corrected 535-second replay reached the prison cell with zero rejected streams and zero GPU command-buffer errors. The cell window ran at 11.95 median rendered FPS with a 105.0 ms p95. [Vertex-buffer verification](docs/reproduce-mixvi.md#vertex-buffer-relocation-after-deduplication)
 
 The bridge now keeps the compute argument cache current across direct and indirect dispatches. A native Metal readback confirmed that both indirect paths and the direct dispatch that follows them receive the correct arguments. A subsequent visible replay reached the prison cell with zero rejected streams or GPU errors. It reproduced intermittent black skin in the arrest with the compile HUD idle. [Compute argument verification](docs/reproduce-mixvi.md#compute-arguments-after-an-indirect-dispatch)

@@ -153,6 +153,7 @@ pub(crate) struct MetalTexture {
     /// Its `MTLTextureUsage`: render targets and shader writes need theirs.
     pub(crate) usage: u64,
     pub(crate) memory: usize,
+    pub(crate) streamed_identity: Option<crate::larp_mips::TextureIdentity>,
     layout: Option<mix_formats::texture::Layout>,
     /// Per-subresource byte spans `(start, end)` in tiled memory (`slice * mips + mip`).
     spans: Vec<(usize, usize)>,
@@ -3511,6 +3512,7 @@ fn make_with_mip_policy(
             };
             ZERO_COPY_LINEAR.fetch_add(1, Ordering::Relaxed);
             return Some(MetalTexture {
+                streamed_identity: None,
                 handle: made.handle,
                 resource_id: made.resource_id,
                 format,
@@ -3770,6 +3772,7 @@ fn make_with_mip_policy(
         viewedmips::made(first_mip, forced.is_some() || viewed.is_some());
     }
     Some(MetalTexture {
+        streamed_identity: None,
         handle: made.handle,
         resource_id: made.resource_id,
         format,
@@ -3864,6 +3867,18 @@ impl MetalTexture {
     #[inline]
     pub(crate) fn first_mip(&self) -> u32 {
         self.first_mip
+    }
+
+    pub(crate) fn read_only_streamed_identity(&self) -> Option<crate::larp_mips::TextureIdentity> {
+        if self.target
+            || self.gpu_written.load(Ordering::Acquire)
+            || self.kind != kind::TWO
+            || self.depth_or_layers != 1
+            || self.samples != 1
+        {
+            return None;
+        }
+        self.streamed_identity
     }
 
     /// The finest title mip level a handle's whole-chain texture holds (`0`
@@ -4298,6 +4313,7 @@ fn external(name: usize, desc: &ResourceDesc, from: u32, first: u32) -> Option<M
     })?;
     EXTERNAL_BYTES.fetch_add(bytes, Ordering::AcqRel);
     Some(MetalTexture {
+        streamed_identity: None,
         handle: made.handle,
         resource_id: made.resource_id,
         format,
@@ -5195,6 +5211,7 @@ impl MetalTexture {
                         ..Default::default()
                     })?;
                     planes.push(Arc::new(MetalTexture {
+                        streamed_identity: None,
                         handle: made.handle,
                         resource_id: made.resource_id,
                         format: fmt,

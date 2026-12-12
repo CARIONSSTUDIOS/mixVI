@@ -15,7 +15,7 @@ The **535-second replay** checked the opening and prison after the vertex-buffer
 | Prison transition, +355–370 s | 8.16 | 271.2 ms | 401.7 ms | 401.7 ms |
 | Prison cell, +440–475 s | 11.95 | 105.0 ms | 129.2 ms | 160.7 ms |
 
-The **1,190-second bank control** on the corrected runtime completed at its time bound. It measured 11.64 median rendered FPS across the bank and 12.52 at the teller, with a 1,124 ms longest bank gap. The trial with ordered residency restores is underway. An earlier open-world walk ran at 7.92–9.94 FPS with p95 intervals of 251.1–325.8 ms. [Bank control](reproduce-mixvi.md#bank-control-after-the-vertex-relocation-fix) · [Open-world timing](reproduce-mixvi.md#compare-native-and-interpolated-frames)
+The **1,190-second bank comparison** on the corrected runtime completed in both arms. Median bank FPS was 11.64 in the control and 8.88 with ordered restores. The longest bank gaps were 1,124 ms and 987 ms. The trial returned to the prison office, and the control ended at the teller. Ordered restores remain opt-in. An earlier open-world walk ran at 7.92–9.94 FPS with p95 intervals of 251.1–325.8 ms. [Bank comparison](reproduce-mixvi.md#ordered-residency-replay) · [Open-world timing](reproduce-mixvi.md#compare-native-and-interpolated-frames)
 
 ## Rendering and motion
 

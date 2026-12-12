@@ -18,6 +18,8 @@ Vertex-buffer relocation now patches only the bindings the command stream emits.
 
 The corrected 1,190-second bank control also finished with zero rejected streams and zero GPU command-buffer errors. It measured 12.52 median rendered FPS at the teller. The wider bank window had a 1,124 ms gap, and the counter and clothing highlights still clipped. [Bank control and reproduction](docs/reproduce-mixvi.md#bank-control-after-the-vertex-relocation-fix)
 
+The ordered-residency trial reached the prison office after the flashback with zero GPU errors. It measured 8.88 median rendered FPS over the bank window, compared with 11.64 in the control. The two runs advanced through the teller interaction differently. Ordered restores remain opt-in. [Ordered residency replay](docs/reproduce-mixvi.md#ordered-residency-replay)
+
 The local NeonFrames page-table trial reached 13.33 median rendered FPS during one prison camera pan. It crashed in the opening during the repeat with the same read-only disk cache in both arms. The trial was removed from the active build. [NeonFrames comparison](docs/reproduce-mixvi.md#neonframes-comparison)
 
 The Metal command-stream cleanup raised the prison cell replay from 12.12 to 13.00 median rendered FPS with the same executable. The p95 frame interval rose from 104.2 to 140.7 ms. The opening arrest scene remained near 11 FPS and still showed a dark face. The switch stays off by default. [Command-stream comparison](docs/reproduce-mixvi.md#state-only-barrier-trial)

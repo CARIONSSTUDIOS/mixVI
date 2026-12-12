@@ -807,6 +807,20 @@ The control logged zero rejected streams and zero GPU command-buffer errors. It 
 
 The arrest capture showed black skin while frame summaries bracketing the shot reported zero pipeline waits. Hair, uniform and furnishings were visible in the cell, and the counter and clothing still overexposed in the bank. The +1,080-second capture remained at the teller. Compare the actual scene in each arm before assigning a later time window to the return to prison.
 
+##### Ordered residency replay
+
+The trial with ordered restores also finished at 1,190 wall-clock seconds, with zero rejected streams and zero GPU command-buffer errors. The two checkout revisions differed only in documentation. The trial reused the same 28,163-record preparation receipt. Frame generation completed 13,322 extra presents with zero timing skips.
+
+| Game-clock window | Median rendered FPS, control → trial | Present p95 | Longest gap | Median GPU busy |
+| --- | ---: | ---: | ---: | ---: |
+| Prison cell, +440–475 s | 11.43 → 12.91 | 148.7 → 95.3 ms | 330.4 → 128.2 ms | 86.5 → 76.3 ms |
+| Bank, +860–1,000 s | 11.64 → 8.88 | 215.2 → 303.0 ms | 1,124.0 → 986.9 ms | 83.8 → 108.6 ms |
+| Teller, +960–1,000 s | 12.52 → 8.97 | 126.7 → 139.9 ms | 241.6 → 215.7 ms | 79.6 → 108.6 ms |
+
+Both arms had zero restores through the cell. Complete summaries in the bank window showed 824 → 1,653 evictions and 230 → 721 restores. Whole-run restores were 624 → 827. Peak title Metal allocation went from 8,429 to 8,609 MiB, and peak RSS from 4,274 to 4,219 MiB. System swap went from 4,090 to 9,179 MiB in the control and from 3,639 to 9,268 MiB in the trial.
+
+At +960 game seconds the control displayed aim instructions and the trial displayed the threat interaction. The trial captured the cash prompt at +1,000 and returned to the prison office by +1,080, with the character's face, hair and uniform visible. Both arms showed clipped highlights on the bank counter and clothing. The different progression and residency activity limit attribution of the timing differences. Keep ordered restores opt-in.
+
 #### Separate Metal compute queue comparison
 
 Two 1,180-second visible runs used the same local build of the MIXVI PR #138 draft, a base M4 with 16 GB, spatial MetalFX from 1280×720 to 1920×1080, and Rosetta 2. Both used the same input script and copies of the same save, with `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, `MIX_METAL_KEEP_NAMED_RESIDENT=1`, `MIX_METAL_REAP_COLD=1` and `MIX_LARP_SPENT_ROOM_FAST=0`. Both left the span override unset and frame generation off. The switch `MIX_METAL_ASYNC_QUEUE` changed from `0` to `1` in the test build.

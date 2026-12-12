@@ -822,9 +822,10 @@ fn drain_in(stream: &mut super::Stream, frame: u64, per_frame: std::time::Durati
     if batch_requeues {
         // Queue the views with the old backings still pinned. A draw reaching
         // the slot before sync keeps its previous Metal view.
-        let replaced: Vec<_> = made.retired.iter().filter_map(|(texture, slots)| {
-            matches!(slots, Slots::Strip).then(|| texture.clone())
-        }).collect();
+        let replaced: Vec<_> = made.retired.iter()
+            .filter(|(_, slots)| matches!(slots, Slots::Strip))
+            .map(|(texture, _)| texture.clone())
+            .collect();
         let views = crate::descriptor::metal::requeue_textures(&replaced);
         LINGERED.fetch_add(views as u64, Ordering::Relaxed);
     }

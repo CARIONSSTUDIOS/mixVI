@@ -2,7 +2,7 @@
 
 mixVI runs the Xbox Series title on Apple Silicon using a local copy supplied by the player. Contributions to performance, rendering, compatibility, documentation and reproducible testing are welcome.
 
-## The one rule
+## Asset policy
 
 Nothing from the game is ever committed. That covers executables, DLLs, shaders, textures, audio, keys, dumps, decrypted files and screenshots of game content. Everything is built from files that the user supplies on their own machine. A check called `cargo xtask policy` enforces this on every commit, and pull requests that break it are closed. Please also do not post or link game files in issues.
 
@@ -38,11 +38,17 @@ These are the open areas, roughly from most to least useful.
 
 ## Making a change
 
-1. Fork the repository and make a branch for your change.
+1. Create a feature branch from the upstream `dev` branch. Use a fork if you need one.
 2. Keep each commit small, with a short subject line that says what it changes, such as `fix(gpu): keep the clamp's budget per list`.
 3. Add or update a test when you change behaviour. GPU behaviour is best tested under Wine with D3DMetal, as in the second command above.
 4. Run `cargo fmt`, `cargo clippy` and both test runs.
-5. Open a pull request that says what changed, why, and how you tested it.
+5. Open a pull request with `dev` as the base. Include what changed, why, and how you tested the current revision. A repository owner reviews it and merges it after the applicable checks pass.
+
+## Review and release
+
+Use pull requests for all changes to `dev` and `main`. Only repository owners merge into those branches.
+
+For a release, open a PR from this repository's `dev` into `main`. The owner merging it must confirm that the current revision has an approval, passing CI, and recorded results for any applicable Mac runtime or gameplay checks. Use a merge commit to preserve the shared branch history. See the [maintainer workflow](DEVELOPING.md#pull-requests).
 
 ## Reporting a problem
 

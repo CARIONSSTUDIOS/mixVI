@@ -93,7 +93,16 @@ impl StagingBytes {
     fn make_mut(&mut self) -> &mut [u8] {
         match self {
             Self::Owned(bytes) => bytes.as_mut_slice(),
-            Self::Shared(bytes) => Arc::make_mut(bytes).as_mut_slice(),
+            Self::Shared(bytes) => {
+                // The payload moves when make_mut copies it. A reference
+                // count read first can race the pending snapshot's release.
+                let original = bytes.as_ptr();
+                let unique = Arc::make_mut(bytes);
+                if unique.as_ptr() != original {
+                    STAGING_COW_BYTES.fetch_add(unique.len() as u64, Ordering::Relaxed);
+                }
+                unique.as_mut_slice()
+            }
         }
     }
 }
@@ -518,6 +527,8 @@ static PENDING_MIP_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 static PENDING_MIP_SEEDED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RETAINED_STAGING_SNAPSHOT_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static RETAINED_STAGING_COPY_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Bytes cloned by a write to staging shared with an upload or a pending mip.
+static STAGING_COW_BYTES: AtomicU64 = AtomicU64::new(0);
 /// Textures made for a handle that already had one: a change grew it because
 /// it brought a level finer than the texture was allocated for.
 static REMAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1580,6 +1591,7 @@ fn emit_report(n: ReportSnapshot) {
         whole_read_reused_mib = WHOLE_READ_REUSED_BYTES.swap(0, Ordering::Relaxed) >> 20,
         retained_staging_snapshot_mib = RETAINED_STAGING_SNAPSHOT_BYTES.swap(0, Ordering::Relaxed) >> 20,
         retained_staging_copy_mib = RETAINED_STAGING_COPY_BYTES.swap(0, Ordering::Relaxed) >> 20,
+        staging_cow_mib = STAGING_COW_BYTES.swap(0, Ordering::Relaxed) >> 20,
         pending_mip_reads_seeded = PENDING_MIP_READS.swap(0, Ordering::Relaxed),
         pending_mip_seeded_mib = PENDING_MIP_SEEDED_BYTES.swap(0, Ordering::Relaxed) >> 20,
         views_shown = VIEWS_SHOWN.swap(0, Ordering::Relaxed),

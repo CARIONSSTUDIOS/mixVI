@@ -169,7 +169,7 @@ def texture_staging_summary(reports, start, end):
     idle_streamed = [n for fields in idle if (n := number(fields.get("staging_streamed_mib"))) is not None]
     if idle_streamed:
         stats["peak_idle_streamed_mib"] = max(idle_streamed)
-    for key in ("whole_read_reused_mib", "retained_staging_copy_mib"):
+    for key in ("whole_read_reused_mib", "retained_staging_copy_mib", "staging_cow_mib"):
         values = [number(fields.get(key)) for fields in complete]
         if values and all(n is not None for n in values):
             stats[key] = int(sum(values))

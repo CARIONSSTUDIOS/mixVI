@@ -8012,6 +8012,144 @@ mod tests {
     }
 
     #[test]
+    fn streamed_array_uploads_preserve_slices_after_trimming_base_mips() {
+        let name = "streamed_array_uploads_preserve_slices_after_trimming_base_mips";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        const SLICES: u32 = 3;
+        const LEVELS: u32 = 7;
+        const WIDTH: u32 = 80;
+        const HEIGHT: u32 = 48;
+
+        for format in [28, 71, 98] {
+            let resource = crate::resource::test_texture_mips(
+                u64::from(WIDTH),
+                HEIGHT,
+                format,
+                0,
+                LEVELS as u16,
+            );
+            let (_, mut desc) =
+                crate::resource::texture_memory(resource).expect("test texture description");
+            crate::object::release(resource);
+            desc.depth_or_array_size = SLICES as u16;
+            let array_layout = crate::resource::texture_layout(&desc).expect("array layout");
+            let layout = &array_layout.planes[0].layout;
+            let element = layout.desc.element_bytes as usize;
+            let mut tiled = vec![0; layout.size as usize];
+            let mut wanted = Vec::new();
+            for slice in 0..SLICES {
+                for level in 0..LEVELS {
+                    let mip = &layout.mips[level as usize];
+                    let row = mip.width as usize * element;
+                    let image = row * mip.height as usize;
+                    let seed = (slice * 37 + level * 53) as u8;
+                    let bytes: Vec<u8> = (0..image)
+                        .map(|i| ((19 * i ^ (i >> 6)) as u8).wrapping_add(seed))
+                        .collect();
+                    layout
+                        .tile(&mut tiled, level, slice, &bytes, row, image)
+                        .expect("tile array subresource");
+                    wanted.push(bytes);
+                }
+            }
+
+            for first in [1, 2] {
+                let handle = (crate::larp_mips::HANDLE
+                    | (u64::from(format) << 4)
+                    | u64::from(first)) as usize;
+                let texture = external_texture_chain(handle, &desc, first, first)
+                    .expect("trimmed external array");
+                let mut stream = Stream::default();
+                let mut item = ExternalUpload {
+                    texture: &texture,
+                    layout,
+                    tiled: &tiled,
+                    slices: SLICES,
+                    levels: (0, LEVELS - first),
+                    at: crate::larp_drain::At::default(),
+                };
+                let mut staging = Vec::new();
+                loop {
+                    let (used, progress, bytes) = upload_externals(
+                        std::slice::from_ref(&item),
+                        &mut stream,
+                        256,
+                        &mut Default::default(),
+                    );
+                    assert!(
+                        !progress[0].failed && bytes > 0,
+                        "array upload did not advance"
+                    );
+                    staging.push(used.expect("retain upload staging"));
+                    if progress[0].complete {
+                        break;
+                    }
+                    assert_ne!(progress[0].at, item.at, "partial upload repeated a piece");
+                    item.at = progress[0].at;
+                }
+                assert!(staging.len() > 1, "exercise a resumed upload");
+
+                stream.barrier();
+                let mut downloads = Vec::new();
+                for slice in 0..SLICES {
+                    for level in first..LEVELS {
+                        let mip = &layout.mips[level as usize];
+                        let row_bytes = mip.width as usize * element;
+                        let row_pitch = row_bytes.next_multiple_of(256);
+                        let size = row_pitch * mip.height as usize;
+                        let dst = m.new_buffer(size).expect("array readback buffer");
+                        stream.download(
+                            texture.handle,
+                            level - first,
+                            slice,
+                            [0; 3],
+                            [(WIDTH >> level).max(1), (HEIGHT >> level).max(1), 1],
+                            dst.handle,
+                            0,
+                            row_pitch as u64,
+                            size as u64,
+                        );
+                        downloads.push((slice, level, dst, size, row_pitch, row_bytes));
+                    }
+                }
+                let errors_before = m.errors();
+                let serial = m.submit(&mut stream).expect("submit array round trip");
+                assert!(
+                    m.wait(serial, std::time::Duration::from_secs(5)) >= serial,
+                    "array round trip timed out"
+                );
+                assert_eq!(
+                    m.errors(),
+                    errors_before,
+                    "Metal rejected the array round trip"
+                );
+
+                for (slice, level, dst, size, row_pitch, row_bytes) in downloads {
+                    // SAFETY: this allocation spans size bytes and the command completed.
+                    let actual = unsafe { std::slice::from_raw_parts(dst.cpu as *const u8, size) };
+                    let expected = &wanted[(slice * LEVELS + level) as usize];
+                    for (row, (actual, expected)) in actual
+                        .chunks_exact(row_pitch)
+                        .zip(expected.chunks_exact(row_bytes))
+                        .enumerate()
+                    {
+                        assert_eq!(
+                            &actual[..row_bytes],
+                            expected,
+                            "format {format}, base mip {first}, title mip {level}, slice {slice}, row {row}"
+                        );
+                    }
+                    m.release(dst.handle);
+                }
+                drop(staging);
+            }
+        }
+    }
+
+    #[test]
     fn an_external_texture_holds_its_levels_from_first_and_is_never_refreshed() {
         let Some(m) = super::super::metal() else {
             println!("SKIPPED an_external_texture_holds_its_levels_from_first_and_is_never_refreshed: no Metal bridge");

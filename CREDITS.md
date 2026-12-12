@@ -9,6 +9,7 @@
 - Ahmet Dedeler contributed the progress-based GPU wait after an error that MIXVI adapts for its shared event and completion callbacks. [Upstream recovery fix](https://github.com/srt54558/macbox-gdk/pull/113)
 - DaMa02 fixed the physical-page read path so that a request with an unknown page keeps the GPU waits for the valid pages. [Upstream fix](https://github.com/srt54558/macbox-gdk/pull/195)
 - DaMa02 contributed the residency restore ordering fix adapted to the MIXVI backing table. [Upstream fix](https://github.com/srt54558/macbox-gdk/pull/204)
+- lukaskraic's trimmed-array detiling test inspired MIXVI's streamed-array upload and Metal readback test. [Upstream test](https://github.com/srt54558/macbox-gdk/pull/186)
 - Stefa008 fixed retained CPU staging memory in the texture streamer and added separate reporting for loaded and streamed handles (PR #132).
 - potatobeyonddefeat contributed newest-first Metal archive loading (PR #152).
 - lilshit123 contributed the opt-in shader NaN handling for native Metal (PR #134).

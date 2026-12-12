@@ -1735,3 +1735,9 @@ The corrected 535-second visible replay used Wine 11 under Rosetta 2, the same s
 | Prison cell, +440–475 s | 11.95 | 105.0 ms | 129.2 ms | 160.7 ms | 82.6 ms | 9.8 ms |
 
 Peak title Metal allocation was 8,509 MiB, peak process RSS was 3,979 MiB, and system swap rose from 3,861 to 9,469 MiB. The arrest and prison screenshots establish that those shots rendered on the corrected build. Stable 15 rendered FPS, consistent materials across other cuts and the bank flashback remain open. The ordered residency comparison restarted on this build after the replay passed.
+
+### Compute arguments after an indirect dispatch
+
+An indirect compute dispatch changed the Metal argument buffer offset without updating the cached offset and length. When a later direct dispatch repeated its earlier bytes, the encoder could keep reading the indirect dispatch's arguments. The bridge now uses one binding path for ordinary, uncounted indirect and clamped indirect compute dispatches.
+
+Run `sh tools/macos/test-wine.sh -p mix_gpu --lib indirect_dispatches_run_their_clamped_records_up_to_the_count -- --nocapture --test-threads=1` with the native bridge and DXC configured. Use `MIX_METAL_DIRECT_INDIRECT_COMPUTE=1` and `MIX_METAL_CLAMP_RESTART=0` to exercise both sequences in the same compute encoder. On the base M4 under Wine 11 and Rosetta 2, the old bridge returned `[1, 4]` for the uncounted sequence and `[1, 7]` for the clamped sequence. The fixed bridge returned the expected `[2, 3]` and `[2, 6]` and passed the parallel encode check. The visible opening and prison replay checks whether the change affects character materials.

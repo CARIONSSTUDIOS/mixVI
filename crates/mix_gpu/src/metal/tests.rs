@@ -1619,6 +1619,47 @@ fn indirect_dispatches_run_their_clamped_records_up_to_the_count() {
     assert_eq!(m.errors(), 0);
     assert_eq!(memory.words()[0x400 / 4], 4, "the direct dispatch reads the GPU-written count");
 
+    // The argument slab is shared by ordinary and indirect dispatches.
+    // An indirect bind between two identical direct binds must change the
+    // cache entry, even when the preceding clamp ran for an earlier command.
+    let direct_counter = (w.gpu + 0x440).to_le_bytes();
+    let indirect_counter = (w.gpu + 0x444).to_le_bytes();
+    let mixed = |count: Option<(Handle, u64)>| {
+        memory.words()[0x440 / 4..0x448 / 4].fill(0);
+        memory.words()[0x100 / 4] = 1;
+        let mut stream = Stream::default();
+        let direct = |stream: &mut Stream| {
+            stream.dispatch(pipeline.handle, pipeline.threads, (0, 0), &direct_counter, [1, 1, 1]);
+        };
+        let indirect = |stream: &mut Stream| {
+            let what = stream::Indirect::Dispatch {
+                pipeline: pipeline.handle,
+                threads: pipeline.threads,
+                heaps: (0, 0),
+                arguments: &indirect_counter,
+            };
+            stream.indirect(what, (w.handle, 0), 16, 1, count, 1 << 20);
+        };
+        if count.is_some() {
+            // The first counted dispatch clamps both indirect records. The
+            // second runs without restarting or resetting the compute encoder.
+            indirect(&mut stream);
+        }
+        direct(&mut stream);
+        indirect(&mut stream);
+        direct(&mut stream);
+        let serial = m.submit(&mut stream).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), 0);
+        let counters = memory.words();
+        [counters[0x440 / 4], counters[0x444 / 4]]
+    };
+    assert_eq!(
+        [mixed(None), mixed(Some((w.handle, 0x100)))],
+        [[2, 3], [2, 6]],
+        "direct, uncounted and clamped dispatches must each use their own root arguments",
+    );
+
     // Each worker opens multiple compute encoders with the same methods and
     // a separate counter. Use the native reservation path for parallel encodes.
     const WORKERS: usize = 4;

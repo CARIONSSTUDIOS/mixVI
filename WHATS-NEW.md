@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Metal compute arguments (12 December 2026)
+
+Direct and indirect compute dispatches share the same cache of bound arguments. A native Metal fixture reproduced stale arguments after both uncounted and clamped indirect dispatches and passed with the fix. [Verification](docs/reproduce-mixvi.md#compute-arguments-after-an-indirect-dispatch)
+
 ## Streamed mip preservation (12 December 2026)
 
 The opt-in staging fix preserves earlier mip data when a finer read arrives before the previous upload is complete. A native Metal readback verified that both coarse levels retain their pixels after the finer level arrives. [Verification](docs/reproduce-mixvi.md#finer-reads-during-a-pending-upload)

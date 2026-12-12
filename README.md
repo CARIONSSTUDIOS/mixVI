@@ -16,6 +16,8 @@ In two visible prison replays, batching deferred descriptor cleanup reduced the 
 
 Vertex-buffer relocation now patches only the bindings the command stream emits. The old recorder could overwrite a draw header after skipping redundant bindings. The corrected 535-second replay reached the prison cell with zero rejected streams and zero GPU command-buffer errors. The cell window ran at 11.95 median rendered FPS with a 105.0 ms p95. [Vertex-buffer verification](docs/reproduce-mixvi.md#vertex-buffer-relocation-after-deduplication)
 
+The bridge now keeps the compute argument cache current across direct and indirect dispatches. A native Metal readback confirmed that both indirect paths and the direct dispatch that follows them receive the correct arguments. Visual verification uses a separate replay. [Compute argument verification](docs/reproduce-mixvi.md#compute-arguments-after-an-indirect-dispatch)
+
 The corrected 1,190-second bank control also finished with zero rejected streams and zero GPU command-buffer errors. It measured 12.52 median rendered FPS at the teller. The wider bank window had a 1,124 ms gap, and the counter and clothing highlights still clipped. [Bank control and reproduction](docs/reproduce-mixvi.md#bank-control-after-the-vertex-relocation-fix)
 
 The ordered-residency trial reached the prison office after the flashback with zero GPU errors. It measured 8.88 median rendered FPS over the bank window, compared with 11.64 in the control. The two runs advanced through the teller interaction differently. Ordered restores remain opt-in. [Ordered residency replay](docs/reproduce-mixvi.md#ordered-residency-replay)

@@ -6684,6 +6684,28 @@ static NTSTATUS submit(void *p)
             else [compute setComputePipelineState:(obj)]; } while (0)
 #define C_BOFF2(off) do { if (compute_imps->set_arguments_offset) compute_imps->set_arguments_offset(compute, @selector(setBufferOffset:atIndex:), (NSUInteger)(off), 2); \
             else [compute setBufferOffset:(off) atIndex:2]; } while (0)
+// Direct and indirect compute both bind the argument buffer at index 2. Keep
+// the cached offset and length in step with every bind, or a later dispatch
+// can reuse earlier bytes while the encoder still points at another payload.
+#define C_BIND_ARGS(address, byte_count) do { \
+            const u64 arg_len = (byte_count); \
+            const void *arg_bytes = (const void *)(uintptr_t)(address); \
+            if (tlab_ptr && arg_len && tlab_used + arg_len <= tlab_cap) { \
+                if (!(cur_ctlab && cur_ctlab_len == arg_len && memcmp(tlab_ptr + cur_ctlab_off, arg_bytes, arg_len) == 0)) { \
+                    u64 toff = tlab_used; \
+                    memcpy(tlab_ptr + toff, arg_bytes, arg_len); \
+                    tlab_used += (arg_len + 15) & ~15ull; \
+                    if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; } \
+                    else C_BOFF2(toff); \
+                    cur_ctlab_off = toff; \
+                    cur_ctlab_len = arg_len; \
+                } \
+            } else { \
+                [compute setBytes:arg_bytes length:arg_len atIndex:2]; \
+                cur_ctlab = 0; \
+                cur_ctlab_len = 0; \
+            } \
+        } while (0)
 #define C_DISPATCH(g, t) do { if (compute_imps->dispatch) compute_imps->dispatch(compute, @selector(dispatchThreadgroups:threadsPerThreadgroup:), (g), (t)); \
             else [compute dispatchThreadgroups:(g) threadsPerThreadgroup:(t)]; } while (0)
 #define C_IDISPATCH(buf, off, t) do { if (compute_imps->dispatch_indirect) compute_imps->dispatch_indirect(compute, \
@@ -6810,16 +6832,7 @@ static NTSTATUS submit(void *p)
                         if (cur_cpipe != o[8]) { C_PIPE(OBJ(o[8])); cur_cpipe = o[8]; }
                         if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                         if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
-                        if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
-                            u64 toff = tlab_used;
-                            memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[11], o[12]);
-                            tlab_used += (o[12] + 15) & ~15ull;
-                            if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
-                            else C_BOFF2(toff);
-                        } else {
-                            [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
-                            cur_ctlab = 0;
-                        }
+                        C_BIND_ARGS(o[11], o[12]);
                         PT_NOTE(o[8], 1);
                         if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
                         C_IDISPATCH(OBJ(o[1]), o[2], MTLSizeMake(o[13], o[14], o[15]));
@@ -6926,16 +6939,7 @@ static NTSTATUS submit(void *p)
                     if (cur_cpipe != o[8]) { C_PIPE(OBJ(o[8])); cur_cpipe = o[8]; }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
-                    if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
-                        u64 toff = tlab_used;
-                        memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[11], o[12]);
-                        tlab_used += (o[12] + 15) & ~15ull;
-                        if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
-                        else C_BOFF2(toff);
-                    } else {
-                        [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
-                        cur_ctlab = 0;
-                    }
+                    C_BIND_ARGS(o[11], o[12]);
                     PT_NOTE(o[8], records);
                     if (bmode & BARRIER_EVERY) { BARRIER_ALL_COMPUTE; }
                     for (u64 r = 0; r < records; r++)
@@ -7027,22 +7031,7 @@ static NTSTATUS submit(void *p)
                 if (cur_cpipe != o[0]) { C_PIPE(OBJ(o[0])); cur_cpipe = o[0]; }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
-                if (tlab_ptr && o[4] && tlab_used + o[4] <= tlab_cap) {
-                    const void *cbytes = (const void *)(uintptr_t)o[3];
-                    if (!(cur_ctlab && cur_ctlab_len == o[4] && memcmp(tlab_ptr + cur_ctlab_off, cbytes, o[4]) == 0)) {
-                        u64 toff = tlab_used;
-                        memcpy(tlab_ptr + toff, cbytes, o[4]);
-                        tlab_used += (o[4] + 15) & ~15ull;
-                        if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
-                        else C_BOFF2(toff);
-                        cur_ctlab_off = toff;
-                        cur_ctlab_len = o[4];
-                    }
-                } else {
-                    [compute setBytes:(const void *)(uintptr_t)o[3] length:o[4] atIndex:2];
-                    cur_ctlab = 0;
-                    cur_ctlab_len = 0;
-                }
+                C_BIND_ARGS(o[3], o[4]);
                 PT_NOTE(o[0], 1);
                 // `MIX_BARRIER_EVERY_DISPATCH`: order everything this
                 // dispatch reads against everything the one before it wrote,

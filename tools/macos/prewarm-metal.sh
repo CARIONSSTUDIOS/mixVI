@@ -332,9 +332,6 @@ while :; do
         fail 'prebuild could not save every queued Metal pipeline'
     fi
     write_failures=$(read_pass | sed -nE 's/^mix_metal: prebuild archive queue .* write_failures=([0-9]+) .*/\1/p' | tail -1)
-    if [ "$strict_archive_writes" = 1 ] && [ -z "$write_failures" ]; then
-        fail 'prebuild did not report archive writes'
-    fi
     unresolved=$(read_pass | unresolved_records)
     if [ "$pass_start" -gt 1 ]; then
         [ "$coverage" = "$first_coverage" ] && [ "$shader_coverage" = "$first_shader_coverage" ] &&
@@ -342,25 +339,31 @@ while :; do
             fail 'archive retry changed shader or pipeline coverage'
         [ -n "$write_failures" ] || fail 'archive retry did not report archive writes'
     fi
-    [ -n "$write_failures" ] && [ "$write_failures" != 0 ] || break
-    archive_errors=$(read_pass | sed -nE '/^mix_metal: binary archive (addition|replacement|serialization|Metal 4 serialization) failed/p')
-    printf '%s\n' "$archive_errors" >&2
-    printf 'Metal prewarm: %s pipeline archive writes failed during preparation\n' "$write_failures" >&2
-    if [ "$strict_archive_writes" != 1 ]; then
-        archive_warning="mixVI archive write failures $write_failures"
-        printf '\n%s\n' "$archive_warning" >>"$log"
+    if [ "$strict_archive_writes" = 1 ] && [ -z "$write_failures" ]; then
+        [ "${MIX_PREWARM_RETRY_ARCHIVE:-0}" = 1 ] || fail 'prebuild did not report archive writes'
+        printf 'Metal prewarm: missing archive write report. Retrying with the prepared shaders\n' >&2
+    elif [ -z "$write_failures" ] || [ "$write_failures" = 0 ]; then
         break
+    else
+        archive_errors=$(read_pass | sed -nE '/^mix_metal: binary archive (addition|replacement|serialization|Metal 4 serialization) failed/p')
+        printf '%s\n' "$archive_errors" >&2
+        printf 'Metal prewarm: %s pipeline archive writes failed during preparation\n' "$write_failures" >&2
+        if [ "$strict_archive_writes" != 1 ]; then
+            archive_warning="mixVI archive write failures $write_failures"
+            printf '\n%s\n' "$archive_warning" >>"$log"
+            break
+        fi
+        # Metal can reject a mixed archive on the cold pass.
+        if [ "${MIX_PREWARM_RETRY_ARCHIVE:-0}" != 1 ] || [ "$pass_rebuild" != 1 ] ||
+            ! printf '%s\n' "$archive_errors" | grep -q "^mix_metal: binary archive serialization failed .*expecting 'mesh' stage in pipeline"; then
+            fail 'prebuild could not save every queued Metal pipeline'
+        fi
+        printf 'Metal prewarm: retrying archive serialization with the rebuilt shaders\n' >&2
     fi
-    # The Metal serializer can reject a mixed archive on the cold pass. Keep
-    # the first pass's shaders, and allow one check in a fresh Wine process.
-    if [ "${MIX_PREWARM_RETRY_ARCHIVE:-0}" != 1 ] || [ "$pass_rebuild" != 1 ] ||
-        ! printf '%s\n' "$archive_errors" | grep -q "^mix_metal: binary archive serialization failed .*expecting 'mesh' stage in pipeline"; then
-        fail 'prebuild could not save every queued Metal pipeline'
-    fi
+    # Keep the first pass's shaders and archives for one fresh Wine process.
     first_coverage=$coverage
     first_shader_coverage=$shader_coverage
     first_unresolved=$(printf '%s\n' "$unresolved" | LC_ALL=C sort)
-    printf 'Metal prewarm: retrying archive serialization with the rebuilt shaders\n' >&2
     printf '\nmixVI prewarm retrying archives\n' >>"$log"
     pass_start=$(( $(wc -l <"$log") + 1 ))
     pass_rebuild=0

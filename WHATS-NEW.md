@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Strict Metal archive validation (12 December 2026)
+
+Strict preparation requires the completed Metal writer's counters before the launcher opens the title. An opt-in retry checks the same cache in a fresh Wine process when the first pass omits its report. On the base M4 that repeat confirmed 28,163 of 28,164 pipeline records with zero failed writes, skips or drops. The preparation window keeps the unresolved record on cache reuse. [Archive validation](docs/reproduce-mixvi.md#metal-archive-serialization)
+
 ## Same-asset texture handoffs (12 December 2026)
 
 The opt-in Metal path keeps a read-only view while the same file-backed texture uploads under a new handle. The native fixture verified that an unrelated asset or changed channel mapping clears the view, and that the new texture replaces the retained view once ready. The arrest diagnostic kept the character visible in the sampled dialogue, while p95 present time rose in the trial. [Verification](docs/reproduce-mixvi.md#same-asset-texture-handoffs-in-the-arrest)

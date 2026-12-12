@@ -10,6 +10,7 @@ fixture="$(cd "$fixture" && pwd -P)"
 mkdir -p "$fixture/tools/macos" "$fixture/bin" "$fixture/wine/bin" \
     "$fixture/wine/lib/external/D3DMetal.framework"
 cp "$root/tools/macos/play-main-mac.sh" "$fixture/tools/macos/"
+printf '#!/bin/sh\nexit 0\n' > "$fixture/tools/macos/metal-scratch-cleanup.sh"
 # Keep the fixture's Cargo first even when Homebrew Rust is installed.
 sed 's|/opt/homebrew/opt/rustup/bin:||' "$root/tools/macos/mix.sh" > "$fixture/tools/macos/mix.sh"
 chmod +x "$fixture/tools/macos/mix.sh"
@@ -274,7 +275,11 @@ if [ -n "${FIXTURE_MESH_ARCHIVE_FAILURE:-}" ]; then
 fi
 printf 'cache  %s (1 MB)\n' "$shader_cache"
 printf 'mixVI shader coverage 1 2\n'
-if [ "${FIXTURE_ARCHIVE_NO_REPORT:-0}" != 1 ]; then
+omit_report=${FIXTURE_ARCHIVE_NO_REPORT:-0}
+if [ "$omit_report" = once ] && [ "$(wc -l < "$FIXTURE_WARM_CALLS")" -eq 1 ]; then
+    omit_report=1
+fi
+if [ "$omit_report" != 1 ]; then
     printf 'mix_metal: prebuild archive queue waits=0 saturated_skips=%s rescue_dropped=%s write_failures=%s hits=0 misses=1\n' \
         "${FIXTURE_ARCHIVE_SKIPS:-0}" "${FIXTURE_ARCHIVE_DROPS:-0}" "$archive_failures"
 fi
@@ -460,6 +465,27 @@ fi
 [ "$(wc -l < "$fixture/no-report-calls")" -eq 2 ]
 grep -q 'prebuild did not report archive writes' "$fixture/no-report-strict.out"
 if grep -qx 'mixVI prewarm reused' "$fixture/no-report-strict.log"; then exit 1; fi
+
+printf '# verify archive confirmation on retry\n' >> mix.toml
+(MIX_METAL_STRICT_ARCHIVE_WRITES=1 MIX_PREWARM_RETRY_ARCHIVE=1 FIXTURE_ARCHIVE_NO_REPORT=once \
+    FIXTURE_WARM_CALLS="$fixture/no-report-retry-calls" MIX_PREWARM_LOG_FILE="$fixture/no-report-retry.log" warm)
+grep -qx 'mixVI prewarm retrying archives' "$fixture/no-report-retry.log"
+grep -qx 'mixVI prewarm coverage 1 3' "$fixture/no-report-retry.log"
+(MIX_METAL_STRICT_ARCHIVE_WRITES=1 FIXTURE_WARM_CALLS="$fixture/no-report-retry-calls" \
+    MIX_PREWARM_LOG_FILE="$fixture/no-report-retry-reused.log" warm)
+grep -qx 'mixVI prewarm reused' "$fixture/no-report-retry-reused.log"
+[ "$(wc -l < "$fixture/no-report-retry-calls")" -eq 2 ]
+
+printf '# verify a retry without confirmation still fails\n' >> mix.toml
+if (MIX_METAL_STRICT_ARCHIVE_WRITES=1 MIX_PREWARM_RETRY_ARCHIVE=1 FIXTURE_ARCHIVE_NO_REPORT=1 \
+    FIXTURE_WARM_CALLS="$fixture/no-report-twice-calls" MIX_PREWARM_LOG_FILE="$fixture/no-report-twice.log" \
+    warm) 2>"$fixture/no-report-twice.out"; then
+    echo 'strict preparation accepted missing archive confirmation on retry' >&2
+    exit 1
+fi
+grep -q 'archive retry did not report archive writes' "$fixture/no-report-twice.out"
+[ "$(wc -l < "$fixture/no-report-twice-calls")" -eq 2 ]
+if grep -q '^mixVI prewarm coverage ' "$fixture/no-report-twice.log"; then exit 1; fi
 
 printf '# use only the Metal 4 archive\n' >> mix.toml
 mv "$MIX_METAL_CACHE/metal-cache-v1-fixture/pipelines.metallib" \

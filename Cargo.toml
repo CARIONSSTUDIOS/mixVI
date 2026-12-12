@@ -59,6 +59,9 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
+# Across crates: the title's calls enter mix_hle and cross into mix_gpu, and without this nothing is inlined
+# over that line.
+lto = "thin"
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p mix --features diagnostics`),

@@ -164,6 +164,11 @@ enum Console {
 #[global_allocator]
 static ALLOC: mix_gpu::CountingAlloc = mix_gpu::CountingAlloc;
 
+/// Release/default: mimalloc as the global allocator in place of the Wine/system heap.
+#[cfg(all(not(all(windows, feature = "diagnostics")), feature = "mimalloc"))]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> Result<()> {
     mix_core::logging::init("info");
     // The audio recorder `run` starts for `MIX_AUDIO_CAPTURE`.

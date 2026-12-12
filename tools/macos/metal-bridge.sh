@@ -4676,7 +4676,10 @@ static void configure(IRCompiler *compiler)
     // (below Apple 10), position invariance 16, sample NaN to zero 32 (below
     // Apple 10), D3DMetal's 0x80 and 0x100 (below Apple 10), and 0x600.
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
-    if (ir_trial_on("MIX_METAL_IR_NO_BOUNDS")) flags &= ~1ull;
+    // mac: no bounds checks on Apple 10; MIX_METAL_BOUNDS=1 keeps them.
+    static int bounds = -1;
+    if (bounds < 0) { const char *e = getenv("MIX_METAL_BOUNDS"); bounds = e ? strcmp(e, "0") != 0 : family < 1010; }
+    if (!bounds || ir_trial_on("MIX_METAL_IR_NO_BOUNDS")) flags &= ~1ull;
     if (ir_trial_on("MIX_METAL_IR_NO_INVARIANCE")) flags &= ~16ull;
     if (ir_trial_on("MIX_METAL_IR_NO_YIELD")) yield = 0;
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);

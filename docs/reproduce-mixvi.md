@@ -934,6 +934,14 @@ Through the +475 s capture, the copy path logged 52,617 MiB cumulatively copied 
 
 The shared run continued to the bank teller and ended at its 1,120-second wall-clock bound with zero logged Metal command errors. From +860 to +1,000 game seconds it measured 9.70 median rendered FPS, a 250.9 ms p95, a 430.7 ms p99 and a longest interval of 767.8 ms. Peak Metal allocation was 8,827 MiB and system swap peaked at 8,199 MiB over the full run. The counter and hood highlights remained clipped. The control ended earlier, so there is no matched bank comparison on this build. Keep shared staging opt-in pending a repeat of the transition and bank windows.
 
+##### Shared staging with ready queue reuse
+
+The two 535-second visible runs kept `MIX_LARP_REUSE_READY_QUEUE=1`, the same runtime, save, input route, read-only decoded store, frame generation and 1080p spatial MetalFX. Only `MIX_LARP_SHARE_RETAINED_STAGING` changed. Both validated 28,163 of 28,164 Metal pipeline records with zero archive failures and finished with zero GPU command-buffer errors or frame-generation timing skips.
+
+Across 105 five-second reports per run, copies made when taking retained snapshots fell from 62,787 MiB to zero. The shared run handed uploads 56,340 MiB of snapshots. Later copy-on-write traffic is outside this counter. Whole-run peak CPU texture staging was 3,442 → 2,918 MiB, peak title Metal allocation was 8,585 → 8,919 MiB, and peak process RSS was 5,052 → 4,631 MiB. System swap started at 4,159 → 3,654 MiB and peaked at 6,291 → 6,249 MiB. The longest whole-run present gaps were 985.5 and 850.4 ms.
+
+The +110 game-second capture showed the arrest in the copy run and a title card in the shared run. At +370 seconds the runs showed different parts of the prison transition. Those intervals cannot establish an FPS gain. The +455-second native captures both showed the ponytail, uniform, window and bunk, with different tutorial prompts. Median rendered FPS over the cell window was 13.82 → 13.12 and p95 present time rose from 87.5 to 103.5 ms. Shared staging stays opt-in.
+
 #### Whole texture reads through the bank
 
 Repeat the visible bank route with the same fresh test save, Wine 11 runtime, Series S profile, 1280×720 input and 1920×1080 spatial MetalFX. Set `MIX_METAL_FRAMEGEN=0`, `MIX_LARP_SHARE_RETAINED_STAGING=1`, and `MIX_METAL_PRESENT_SAMPLES=1` in both arms. Change `MIX_LARP_REUSE_WHOLE_READ` from 0 to 1 in the trial. Use a 1,120-second bound and capture at +400, +475, +605, +655, +895, +945 and +960 game seconds. Keep the input route and initial test profile identical.

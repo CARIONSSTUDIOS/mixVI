@@ -287,7 +287,6 @@ fn the_denominators_sign_and_ratios_match_moller_trumbore() {
     assert!(hits > 500, "{hits}");
 }
 
-/// xorshift64*.
 // ---- the lowering on the GPU ----
 
 fn build(wide: bool, memory: bool) -> HostShader {

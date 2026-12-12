@@ -509,6 +509,21 @@ export MIX_METAL_PPPC_SCALAR_ORIGINS=0
 
 Use the base profile first. Add the overrides before warming both runs only when comparing against a log that uses them. Some local tests also read an SSD mirror or a range cache built from completed reads of the same title. Record the drive and cache state in your results. See the local range-cache recipe if testing that path.
 
+### Visible replay after strict archive recovery
+
+The 535-second replay used a base M4 with 16 GB of unified memory, Wine 11 under Rosetta 2, Game Mode, native Metal, spatial MetalFX from 1280×720 to 1920×1080 and active frame generation. Preparation confirmed 28,163 of 28,164 pipeline records with zero failed writes, skips or drops. The launcher reused the same receipt to play. The replay reached the prison cell and stopped at its time bound with zero logged GPU command-buffer errors. Frame generation completed 6,514 extra presents with zero timing skips.
+
+| Game-clock window | Median rendered FPS | P95 present interval | P99 present interval | Longest present gap | Present intervals at or below 66.7 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Opening, +60–95 s | 14.27 | 123.5 ms | 182.0 ms | 256.9 ms | 208 of 450 |
+| Arrest, +105–165 s | 11.65 | 162.1 ms | 222.8 ms | 386.3 ms | 82 of 594 |
+| Prison transition, +355–370 s | 12.65 | 255.1 ms | 548.4 ms | 548.4 ms | 27 of 93 |
+| Prison cell, +440–475 s | 13.81 | 105.9 ms | 156.0 ms | 177.5 ms | 81 of 405 |
+
+Outside those four windows, a 2,808 ms gap occurred after the prison transition capture. The interval between present requests was 2,799 ms. The trace also recorded a 2,470 ms GPU busy span near that report. These timings do not establish which operation delayed the next present request. Peak title Metal allocation was 8,218 MiB, peak process RSS was 4,298 MiB, and system swap rose from 3,113 MiB to a peak of 6,306 MiB.
+
+The native arrest captures at +110 and +112 game seconds showed the face and hair. The +455-second cell capture showed the character's hair and shoulders, window, bedding and nearby props. The +60-second generated capture showed blocky warping on the face and shoulder. The corresponding native capture showed intact edges. A local Metal fixture confirmed that interpolating the source confidence between neighboring flow blocks preserves matched motion and softens a boundary between valid and invalid flow. The change still needs a timed visible comparison with frame generation enabled.
+
 ### A/B: the cold reap of span buffers and typed buffer views
 
 The cold reap is off by default (`MIX_METAL_REAP_COLD=1` asks for it): a retire releases a span, which takes it out of the GPU's residency set itself, and nothing puts it back, which is what lost the walk's hair on the defaults. So a pair run is the same route twice with the pass turned on in one arm only. Everything else stays identical, including `MIX_METAL_TRIM_IDLE_ROOT_SPANS`, which the pass now implies; leave it out of both arms.

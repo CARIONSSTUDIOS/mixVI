@@ -10,6 +10,8 @@ The checkout contains the runtime source, build scripts and launcher. A fresh se
 
 The first target is a stable 15 rendered FPS with timely texture loading and no motion ghosting. Once the same visible replays meet those conditions, the next target is 20 rendered FPS. [Current issues](docs/current-issues.md) · [Benchmark setup](docs/reproduce-mixvi.md)
 
+The latest visible opening-to-prison replay finished with frame generation enabled and zero logged GPU command-buffer errors. It measured 14.27 rendered FPS in the opening and 13.81 in the prison cell. A 2.81-second present gap followed the prison transition checkpoint. The opening capture also reproduced blocky warping in the generated frame. [Strict preparation replay](docs/reproduce-mixvi.md#visible-replay-after-strict-archive-recovery)
+
 When the bank replay came under memory pressure, checking descriptor slots only for buffers eligible for eviction cut the median scan from 55.6 to 26.6 ms across 25 paired sweeps. The candidate-only replay reached 11.33 median rendered FPS at the teller with a 122.0 ms p95 present interval. The switch remains opt-in pending a full-scan control. [Residency scan comparison](docs/reproduce-mixvi.md#candidate-only-buffer-residency-scan)
 
 In two visible prison replays, batching deferred descriptor cleanup reduced the longest cleanup from 61.44 to 22.73 ms. The trial recorded a 670 ms transition gap and four discarded Metal command buffers. Batching remains opt-in. [Descriptor cleanup comparison](docs/reproduce-mixvi.md#deferred-descriptor-cleanup)

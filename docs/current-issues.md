@@ -2,7 +2,7 @@
 
 12 December 2026. The latest completed comparison ran on a base Apple M4 with 16 GB of unified memory, CrossOver Wine 11 under Rosetta 2, native Metal, and spatial MetalFX from 1280×720 to 1920×1080.
 
-**The stable 15 rendered FPS milestone remains open.** The latest completed control measured 13.56 median rendered FPS in the opening, 10.11 at the prison transition and 12.68 in the cell. The separate bank control measured 11.64 FPS, and earlier open-world movement measured 7.92–9.94 FPS. The first milestone also requires timely textures and clean motion throughout those scenes. The next target is 20 rendered FPS. Acceptance replays keep frame generation enabled and count generated presents separately. [Opening and prison](reproduce-mixvi.md#constant-f32-class-tests) · [Bank](reproduce-mixvi.md#ordered-residency-replay) · [Open world](reproduce-mixvi.md#compare-native-and-interpolated-frames)
+**The stable 15 rendered FPS milestone remains open.** The latest visible replay measured 14.27 median rendered FPS in the opening, 11.65 in the arrest, 12.65 at the prison transition and 13.81 in the cell. The separate bank control measured 11.64 FPS, and earlier open-world movement measured 7.92–9.94 FPS. The first milestone also requires timely textures and clean motion throughout those scenes. The next target is 20 rendered FPS. Acceptance replays keep frame generation enabled and count generated presents separately. [Opening and prison](reproduce-mixvi.md#visible-replay-after-strict-archive-recovery) · [Bank](reproduce-mixvi.md#ordered-residency-replay) · [Open world](reproduce-mixvi.md#compare-native-and-interpolated-frames)
 
 ## Main blockers
 
@@ -15,6 +15,8 @@
 | 5 | Launch and input still need visible checks | Verify controller prompts and device switching, intro and loading screens, menu text, and fullscreen aspect ratio. |
 
 ## Frame rate and pacing
+
+The latest visible replay after strict preparation reached the prison cell with zero logged GPU command-buffer errors. Outside the four comparison windows, it recorded a 2.81-second present gap just after the prison transition checkpoint. The frame trace recorded 2.80 seconds between requests and a nearby 2.47-second GPU busy span. Peak system swap was 6,306 MiB. This was a single replay of the updated launcher profile. [Strict preparation replay](reproduce-mixvi.md#visible-replay-after-strict-archive-recovery)
 
 The latest matched opening-to-prison comparison ran twice for 535 seconds with frame generation enabled in both arms. The trial enabled integer lowering for constant floating-point class masks. Every checkpoint exceeded the 66.7 ms frame budget at p95. The trial reduced the longest transition gap while median rendered FPS fell there and in the cell. The all-stage rewrite remains outside the standard profile. [Matched replay](reproduce-mixvi.md#constant-f32-class-tests)
 

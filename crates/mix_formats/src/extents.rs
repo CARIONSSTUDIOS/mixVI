@@ -110,7 +110,9 @@ const SHARE: usize = 2;
 impl Extents {
     /// A copy that flushed, its memory `[start, end)` filed under `key`.
     pub fn flushed(&mut self, key: usize, start: usize, end: usize) {
-        self.fresh.push((start, end, key));
+        if start < end {
+            self.fresh.push((start, end, key));
+        }
     }
 
     /// Nothing is held any more: as the holders are cleared.
@@ -132,30 +134,23 @@ impl Extents {
         self.fresh.sort_unstable_by_key(|&(start, ..)| start);
         // A chunk past the small level's share (all of a submission's
         // copies filed before its first lookup) goes straight in.
-        if self.tail.entries.is_empty() && self.fresh.len() * SHARE > self.main.entries.len() {
-            if self.main.entries.is_empty() {
-                std::mem::swap(&mut self.main.entries, &mut self.fresh);
-                self.main.rebuild_ends(0);
-            } else {
-                self.main.merge(&self.fresh);
-                self.fresh.clear();
-            }
-            return;
-        }
-        if self.tail.entries.is_empty() {
-            std::mem::swap(&mut self.tail.entries, &mut self.fresh);
-            self.tail.rebuild_ends(0);
+        let direct =
+            self.tail.entries.is_empty() && self.fresh.len() * SHARE > self.main.entries.len();
+        let target = if direct {
+            &mut self.main
         } else {
-            self.tail.merge(&self.fresh);
+            &mut self.tail
+        };
+        if target.entries.is_empty() {
+            std::mem::swap(&mut target.entries, &mut self.fresh);
+            target.rebuild_ends(0);
+        } else {
+            target.merge(&self.fresh);
             self.fresh.clear();
         }
         if self.tail.entries.len() * SHARE > self.main.entries.len() {
-            if self.main.entries.is_empty() {
-                std::mem::swap(&mut self.main, &mut self.tail);
-            } else {
-                self.main.merge(&self.tail.entries);
-                self.tail.clear();
-            }
+            self.main.merge(&self.tail.entries);
+            self.tail.clear();
         }
     }
 
@@ -177,6 +172,15 @@ mod tests {
         let mut out: Vec<_> = extents.overlapping(from, to).collect();
         out.sort_unstable();
         out
+    }
+
+    #[test]
+    fn empty_and_reversed_copies_never_overlap() {
+        let mut extents = Extents::default();
+        extents.flushed(1, 10, 10);
+        extents.flushed(2, 20, 15);
+        extents.flushed(3, 10, 11);
+        assert_eq!(keys(&mut extents, 0, 30), vec![3]);
     }
 
     /// Only the copies whose memory a window's bytes can be in are

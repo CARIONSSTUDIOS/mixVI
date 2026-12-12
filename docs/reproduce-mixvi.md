@@ -640,7 +640,18 @@ The Metal regression `oversized_single_mip_refusals_do_not_starve_later_deferred
 
 Set `MIX_METAL_FAST_TEXTURE_KEYS=1` to validate the console swizzle without laying out the mips when a Metal texture key needs only the swizzle. The same checks cover both planes of depth-stencil formats. The fallback target lookup reuses the sampled texture's shape and ownership epoch with a normalized swizzle. Changing the switch reuses the prepared shader and pipeline receipt for the same build.
 
-Run `tools/macos/test-wine.sh -p mix_gpu --lib metal::texture::tests -- --nocapture --test-threads=1` with a configured native Metal bridge. All 36 tests passed with the switch off and on under Wine 11 and Rosetta 2, including target aliasing, compressed streamed arrays, and valid and invalid swizzle cases. The console format suite passed 84 tests with nine ignored. A standalone x86-64 benchmark under Rosetta 2 measured 255.8 ns per full layout and 9.8 ns per validated swizzle across seven synthetic descriptors and five measurements per mode. This measures the CPU operation in isolation. The visible frame-time comparison is pending.
+Run `tools/macos/test-wine.sh -p mix_gpu --lib metal::texture::tests -- --nocapture --test-threads=1` with a configured native Metal bridge. All 36 tests passed with the switch off and on under Wine 11 and Rosetta 2, including target aliasing, compressed streamed arrays, and valid and invalid swizzle cases. The console format suite passed 84 tests with nine ignored. A standalone x86-64 benchmark under Rosetta 2 measured 255.8 ns per full layout and 9.8 ns per validated swizzle across seven synthetic descriptors and five measurements per mode.
+
+Two visible 575.4-second replays used the same bridge, runtime, starting save, scripted route and strict preparation receipt covering 28,163 of 28,164 records. Both used Wine 11 under Rosetta 2, 720p-to-1080p spatial MetalFX and frame generation. Only `MIX_METAL_FAST_TEXTURE_KEYS` changed. The control and trial logged zero GPU command-buffer errors and completed 7,166 and 8,022 follow-up presents respectively. Rendered FPS is measured separately. [Archive validation](#metal-archive-serialization)
+
+| Game-clock window | Median rendered FPS, control → trial | P95 present interval | P99 present interval | Longest recorded gap |
+| --- | ---: | ---: | ---: | ---: |
+| Opening, +60–95 s | 14.25 → 14.22 | 150.3 → 93.5 ms | 307.6 → 153.0 ms | 645.4 → 228.0 ms |
+| Prison cell, +440–475 s | 12.68 → 13.39 | 124.8 → 90.4 ms | 148.3 → 102.3 ms | 187.3 → 152.7 ms |
+
+Both arms showed hair, uniform and furnishings in the +455 s cell capture. The trial advanced farther in the arrest by +95 s and had entered the diner by +370 s while the control still showed the closing credit card. Use the cell figures to compare pacing in the same setting and treat the opening figures as a clock-window comparison. Across the full replays, the longest traced gaps were 981.5 and 979.1 ms. The replays ended before the bank. The pair leaves timely texture loading and consistent arrest materials unverified.
+
+Peak title Metal allocation changed from 8,505 to 8,287 MiB, peak process RSS from 3,706 to 4,529 MiB, and peak system swap from 7,638 to 6,218 MiB. Starting swap was 4,444 and 4,163 MiB respectively. The switch remains opt-in. Repeat in reverse order and align the transition captures before attributing the change in memory pressure or the timing outside the cell.
 
 ### Check texture staging memory
 

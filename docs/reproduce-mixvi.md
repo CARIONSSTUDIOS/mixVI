@@ -791,6 +791,22 @@ Set `MIX_METAL_ORDERED_RESTORE=1` to keep a backing pending until the native Met
 
 The 25 residency tests and the native Metal readback passed under Wine 11 and Rosetta 2 with the switch enabled. The readback removes a buffer from residency, resolves the same GPU address again, submits a write and copy, and checks the copied bytes. The concurrency tests check overlapping touches, access to unrelated backings and handle reuse. For gameplay, compare the same bank route with the switch off and on. Confirm `taken_back_in` rises in both runs. It remained zero in both staging-buffer replays, while a prior bank replay logged 1,133 returns. Track frame intervals, stalls, Metal allocation, swap and graphics faults before increasing the switch's scope. [Bank route](#candidate-only-buffer-residency-scan)
 
+##### Bank control after the vertex relocation fix
+
+The visible control completed its 1,190-second wall-clock bound after the vertex-buffer relocation fix. Wine 11 ran under Rosetta 2 with native Metal, spatial MetalFX from 1280×720 to 1920×1080, frame generation enabled, and the candidate-only descriptor scan in both arms. The normal launcher reused a receipt covering 28,163 of 28,164 pipeline records. The trial started with the same input, starting save and prepared cache, changing `MIX_METAL_ORDERED_RESTORE` from `0` to `1`.
+
+| Game-clock window | Median rendered FPS | P95 present interval | P99 present interval | Longest gap | Median GPU busy | Median CPU encode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Prison transition, +355–370 s | 7.64 | 311.3 ms | 415.9 ms | 415.9 ms | 99.4 ms | 22.7 ms |
+| Prison cell, +440–475 s | 11.43 | 148.7 ms | 199.7 ms | 330.4 ms | 86.5 ms | 17.2 ms |
+| Prison dayroom, +655–720 s | 13.10 | 94.3 ms | 131.5 ms | 299.8 ms | 75.5 ms | 13.5 ms |
+| Bank, +860–1,000 s | 11.64 | 215.2 ms | 485.2 ms | 1,124.0 ms | 83.8 ms | 19.2 ms |
+| Teller, +960–1,000 s | 12.52 | 126.7 ms | 164.3 ms | 241.6 ms | 79.6 ms | 18.3 ms |
+
+The control logged zero rejected streams and zero GPU command-buffer errors. It recorded 1,792 evictions and 624 restores over the run. Complete frame summaries inside the bank window accounted for 824 evictions and 230 restores. The longest bank gap coincided with 126.7 ms of resource reaping, 117.1 ms of CPU encoding and 213.6 ms of completed GPU work. These times can overlap. Peak title Metal allocation was 8,429 MiB, peak process RSS was 4,274 MiB, and system swap rose from 4,090 to 9,179 MiB. Frame generation completed 12,891 extra presents with zero timing skips.
+
+The arrest capture showed black skin while frame summaries bracketing the shot reported zero pipeline waits. Hair, uniform and furnishings were visible in the cell, and the counter and clothing still overexposed in the bank. The +1,080-second capture remained at the teller. Compare the actual scene in each arm before assigning a later time window to the return to prison.
+
 #### Separate Metal compute queue comparison
 
 Two 1,180-second visible runs used the same local build of the MIXVI PR #138 draft, a base M4 with 16 GB, spatial MetalFX from 1280×720 to 1920×1080, and Rosetta 2. Both used the same input script and copies of the same save, with `MIX_LARP_KEEP_COMPLETE_TEXTURES=1`, `MIX_METAL_KEEP_NAMED_RESIDENT=1`, `MIX_METAL_REAP_COLD=1` and `MIX_LARP_SPENT_ROOM_FAST=0`. Both left the span override unset and frame generation off. The switch `MIX_METAL_ASYNC_QUEUE` changed from `0` to `1` in the test build.

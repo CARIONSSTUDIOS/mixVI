@@ -6,7 +6,7 @@
 
 ## Frame rate and pacing
 
-The latest completed **535-second replay** reached the prison cell after the vertex-buffer relocation fix. A steady 15 FPS corresponds to a 66.7 ms present interval. Every measured window exceeded that at p95. [Corrected replay](reproduce-mixvi.md#vertex-buffer-relocation-after-deduplication)
+The **535-second replay** checked the opening and prison after the vertex-buffer relocation fix. A steady 15 FPS corresponds to a 66.7 ms present interval. Every measured window exceeded that at p95. [Corrected replay](reproduce-mixvi.md#vertex-buffer-relocation-after-deduplication)
 
 | Checkpoint, game clock | Median rendered FPS | P95 present interval | P99 present interval | Longest present gap |
 | --- | ---: | ---: | ---: | ---: |
@@ -15,7 +15,7 @@ The latest completed **535-second replay** reached the prison cell after the ver
 | Prison transition, +355–370 s | 8.16 | 271.2 ms | 401.7 ms | 401.7 ms |
 | Prison cell, +440–475 s | 11.95 | 105.0 ms | 129.2 ms | 160.7 ms |
 
-Earlier runs locate additional slow sections. The bank flashback ran at 3.58 median rendered FPS in one 140-second game-clock window. A later candidate-only residency trial reached 11.33 FPS at the teller with a 122.0 ms p95. An open-world walk ran at 7.92–9.94 FPS with p95 intervals of 251.1–325.8 ms. These measurements used different builds and scene windows. The longer bank comparison on the corrected build is underway. [Bank flashback](reproduce-mixvi.md#bank-replay-with-frame-generation-and-the-upload-deadline) · [Teller timing](reproduce-mixvi.md#candidate-only-buffer-residency-scan) · [Open-world timing](reproduce-mixvi.md#compare-native-and-interpolated-frames)
+The **1,190-second bank control** on the corrected runtime completed at its time bound. It measured 11.64 median rendered FPS across the bank and 12.52 at the teller, with a 1,124 ms longest bank gap. The trial with ordered residency restores is underway. An earlier open-world walk ran at 7.92–9.94 FPS with p95 intervals of 251.1–325.8 ms. [Bank control](reproduce-mixvi.md#bank-control-after-the-vertex-relocation-fix) · [Open-world timing](reproduce-mixvi.md#compare-native-and-interpolated-frames)
 
 ## Rendering and motion
 
@@ -33,7 +33,7 @@ Earlier runs locate additional slow sections. The bank flashback ran at 3.58 med
 - **Buffer residency under pressure.** The visible diagnostic compared two scans on each of 25 sweeps. The candidate-only scan protected every buffer the full scan kept and retained one additional buffer. Median scan time fell from 55.6 to 26.6 ms. A candidate-only replay reached the teller and returned to the prison office. A matched full-scan-only bank run is still needed to isolate the gameplay effect. Deferred descriptor cleanup reached 187 ms in the candidate-only bank replay. [Residency scan comparison](reproduce-mixvi.md#candidate-only-buffer-residency-scan)
 - **Deferred Metal descriptor cleanup and driver recovery.** In the paired prison test, the number of cleanup events logged above 10 ms fell from 41 to 6 with batching. The longest cleanup fell from 61.44 to 22.73 ms. The driver discarded two command buffers in the control and four in the trial. The local Metal fixture verified that batched cleanup preserved rebound slots and shortened the measured batch from about 1.45 to 0.08 ms. Batching remains opt-in. [Descriptor cleanup fixture and replay](reproduce-mixvi.md#deferred-descriptor-cleanup)
 - **Texture staging stalls and rejected Metal command streams.** The opt-in buffer reuse trial reduced the number of five-second reports with a staging acquisition of at least 10 ms from 19 to 7. The trial's prison-transition window had a longer frame gap, and its arrest capture still showed black skin. Both 535-second replays reported a stream decode failure while the GPU command-buffer error counter remained zero. The bridge now logs the rejected command kind, its length and which encoder was open. [Staging reuse comparison](reproduce-mixvi.md#metal-staging-acquisitions-in-the-opening-and-prison)
-- **Corrupted draw commands after a vertex-buffer remap.** The earlier bank control recorded six malformed commands before it was stopped. A regression reproduced the recorder overwriting a draw header after a skipped bind. The fix passed the command-stream tests and a native Metal pixel readback. The corrected 535-second replay reached the prison cell with zero rejected streams and zero GPU command-buffer errors. The bank comparison is underway on that build. [Vertex-buffer verification](reproduce-mixvi.md#vertex-buffer-relocation-after-deduplication)
+- **Corrupted draw commands after a vertex-buffer remap.** The earlier bank control recorded six malformed commands before it was stopped. A regression reproduced the recorder overwriting a draw header after a skipped bind. The fix passed the command-stream tests and a native Metal pixel readback. The corrected replays reached the cell and bank teller with zero rejected streams and zero GPU command-buffer errors. [Vertex-buffer verification](reproduce-mixvi.md#vertex-buffer-relocation-after-deduplication) · [Bank control](reproduce-mixvi.md#bank-control-after-the-vertex-relocation-fix)
 
 ## Prelaunch and the compile HUD
 

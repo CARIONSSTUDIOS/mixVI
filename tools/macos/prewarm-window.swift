@@ -11,12 +11,15 @@ final class PrewarmWindow: NSObject {
     private var pending = Data()
     private var stoppedAt: Date?
     private var pipelineCoverageDetail: String?
+    private var unresolvedDetails: [String] = []
 
     private let title = NSTextField(labelWithString: "Preparing mixVI")
     private let cache = NSTextField(labelWithString: "Checking the cache for this build")
     private let shaders = NSTextField(labelWithString: "Waiting to scan the shader pack")
     private let library = NSTextField(labelWithString: "Waiting for the shader scan")
     private let pipelines = NSTextField(labelWithString: "Waiting for Metal")
+    private let unresolved = NSTextField(labelWithString: "")
+    private let unresolvedRow = NSStackView()
     private let progress = NSProgressIndicator()
 
     init(log: FileHandle, launcher: pid_t) {
@@ -42,7 +45,7 @@ final class PrewarmWindow: NSObject {
         stack.addArrangedSubview(title)
         for (name, detail) in [
             ("Shader cache", cache), ("Shader warmup", shaders),
-            ("Metal library", library), ("Pipeline build", pipelines),
+            ("Metal library", library), ("Pipeline build", pipelines), ("Unresolved", unresolved),
         ] {
             let label = NSTextField(labelWithString: name)
             label.font = .systemFont(ofSize: 13, weight: .semibold)
@@ -50,11 +53,14 @@ final class PrewarmWindow: NSObject {
             detail.textColor = .secondaryLabelColor
             detail.lineBreakMode = .byTruncatingTail
             detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            let row = NSStackView(views: [label, detail])
+            let row = detail === unresolved ? unresolvedRow : NSStackView()
+            row.addArrangedSubview(label)
+            row.addArrangedSubview(detail)
             row.spacing = 8
             stack.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
+        unresolvedRow.isHidden = true
         progress.style = .bar
         progress.isIndeterminate = false
         progress.minValue = 0
@@ -78,8 +84,21 @@ final class PrewarmWindow: NSObject {
         return (label, done * 100 / total)
     }
 
+    private func showUnresolved(_ detail: String) {
+        unresolvedDetails.append(detail)
+        unresolved.stringValue = unresolvedDetails.first ?? detail
+        unresolved.toolTip = unresolvedDetails.joined(separator: "\n")
+        unresolvedRow.isHidden = false
+    }
+
     private func consume(_ line: String) {
-        if line == "mixVI prewarm reused" {
+        let unresolvedPrefix = "  unresolved shader-pack record "
+        if line.hasPrefix(unresolvedPrefix) {
+            showUnresolved(String(line.dropFirst(unresolvedPrefix.count)))
+        } else if !unresolvedDetails.isEmpty, line.hasPrefix("  "),
+                  line.contains(" more skipped records. ") {
+            showUnresolved(String(line.dropFirst(2)))
+        } else if line == "mixVI prewarm reused" {
             cache.stringValue = "Matching shader cache found"
             shaders.stringValue = "Prepared shaders reused"
             library.stringValue = "Prepared archives available"
@@ -100,6 +119,10 @@ final class PrewarmWindow: NSObject {
                   let count = Int(line.dropFirst("mixVI archive write failures ".count)), count > 0 {
             library.stringValue = "\(count) pipeline archive writes failed"
         } else if line == "mixVI prewarm retrying archives" {
+            unresolvedDetails.removeAll()
+            unresolved.stringValue = ""
+            unresolved.toolTip = nil
+            unresolvedRow.isHidden = true
             library.stringValue = "Retrying Metal archive validation"
             pipelines.stringValue = "Checking rebuilt pipelines"
             progress.doubleValue = 0

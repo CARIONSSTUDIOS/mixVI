@@ -62,6 +62,10 @@ list_metal_archives() {
     return 0
 }
 
+unresolved_records() {
+    sed -nE '/^  unresolved shader-pack record /p; /^  [0-9]+ more skipped records[.] /p' "$@"
+}
+
 has_shader_entries() {
     for entry in "$1"/[0-9a-f][0-9a-f]/*; do
         [ -s "$entry" ] && return 0
@@ -212,6 +216,11 @@ if [ -s "$receipt" ]; then
     esac
     archive_warning=$(sed -n "${shader_line}s/^mixVI archive write failures [1-9][0-9]*$/&/p" "$receipt")
     if [ -n "$archive_warning" ]; then shader_line=$((shader_line + 1)); fi
+    unresolved=$(unresolved_records "$receipt")
+    if [ -n "$unresolved" ]; then
+        detail_lines=$(printf '%s\n' "$unresolved" | awk 'END { print NR }')
+        shader_line=$((shader_line + detail_lines))
+    fi
     if [ "$rebuild" = 1 ]; then
         build_dir=$(sed -n "${shader_line}p" "$receipt")
         shader_line=$((shader_line + 1))
@@ -235,7 +244,9 @@ if [ -s "$receipt" ]; then
             if [ -n "$coverage" ]; then printf '%s\n' "$coverage" >>"$log"; fi
             if [ -n "$shader_coverage" ]; then printf '%s\n' "$shader_coverage" >>"$log"; fi
             if [ -n "$archive_warning" ]; then printf '%s\n' "$archive_warning" >>"$log"; fi
+            if [ -n "$unresolved" ]; then printf '%s\n' "$unresolved" >>"$log"; fi
         fi
+        if [ -n "$unresolved" ]; then printf '%s\n' "$unresolved" >&2; fi
         if [ -n "$archive_warning" ]; then
             printf 'Metal prewarm: %s pipeline archive writes failed during preparation\n' "${archive_warning##* }" >&2
         fi
@@ -324,10 +335,10 @@ while :; do
     if [ "$strict_archive_writes" = 1 ] && [ -z "$write_failures" ]; then
         fail 'prebuild did not report archive writes'
     fi
+    unresolved=$(read_pass | unresolved_records)
     if [ "$pass_start" -gt 1 ]; then
-        unresolved=$(read_pass | sed -n '/^  unresolved shader-pack record /p' | LC_ALL=C sort)
         [ "$coverage" = "$first_coverage" ] && [ "$shader_coverage" = "$first_shader_coverage" ] &&
-            [ "$unresolved" = "$first_unresolved" ] ||
+            [ "$(printf '%s\n' "$unresolved" | LC_ALL=C sort)" = "$first_unresolved" ] ||
             fail 'archive retry changed shader or pipeline coverage'
         [ -n "$write_failures" ] || fail 'archive retry did not report archive writes'
     fi
@@ -348,7 +359,7 @@ while :; do
     fi
     first_coverage=$coverage
     first_shader_coverage=$shader_coverage
-    first_unresolved=$(read_pass | sed -n '/^  unresolved shader-pack record /p' | LC_ALL=C sort)
+    first_unresolved=$(printf '%s\n' "$unresolved" | LC_ALL=C sort)
     printf 'Metal prewarm: retrying archive serialization with the rebuilt shaders\n' >&2
     printf '\nmixVI prewarm retrying archives\n' >>"$log"
     pass_start=$(( $(wc -l <"$log") + 1 ))
@@ -371,11 +382,13 @@ stamp=$(mktemp "$receipts/receipt.XXXXXXXX")
     printf '%s\n' "$coverage"
     if [ -n "$shader_coverage" ]; then printf '%s\n' "$shader_coverage"; fi
     if [ -n "$archive_warning" ]; then printf '%s\n' "$archive_warning"; fi
+    if [ -n "$unresolved" ]; then printf '%s\n' "$unresolved"; fi
     if [ "$rebuild" = 1 ]; then printf '%s\n' "$build_dir"; fi
     printf '%s\n' "$shader_dir" "$archives"
 } >"$stamp"
 mv -f "$stamp" "$receipt"
 printf '%s\n' "$summary" >&2
+if [ -n "$unresolved" ]; then printf '%s\n' "$unresolved" >&2; fi
 printf '\n%s\n' "$coverage" >>"$log"
 finish_loading
 if [ "$rebuild" = 1 ]; then printf '%s\n' "$build_dir"; fi

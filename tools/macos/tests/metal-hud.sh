@@ -280,7 +280,8 @@ if [ "${FIXTURE_ARCHIVE_NO_REPORT:-0}" != 1 ]; then
 fi
 printf '%s\n' "${FIXTURE_QUEUED:-1} of ${FIXTURE_QUEUED:-1} pipelines to make (100%), 1 native Metal states resolved" \
     "pipelines  $pack_total in the pack, fixture: 1 native Metal pipeline states resolved (complete)" \
-    "  unresolved shader-pack record $unresolved: pack compute program uses a wave halt"
+    "  unresolved shader-pack record $unresolved: pack compute program uses a wave halt" \
+    "  1 more skipped records. Set MIX_PREBUILD_KEYS to list every record."
 EOF
 chmod +x "$fixture/bin/prebuild"
 warm() {
@@ -308,6 +309,8 @@ MIX_METAL_HUD=1 MIX_METAL_COMPILE_HUD=1 MIX_GAME_MODE=1 MIX_APP_NAME=mixVI MIX_C
 grep -qx 'mixVI prewarm reused' "$fixture/launch.log"
 grep -qx 'mixVI prewarm coverage 1 3' "$fixture/launch.log"
 grep -qx 'mixVI shader coverage 1 2' "$fixture/launch.log"
+grep -Fxq '  unresolved shader-pack record Compute(2646): pack compute program uses a wave halt' "$fixture/launch.log"
+grep -Fxq '  1 more skipped records. Set MIX_PREBUILD_KEYS to list every record.' "$fixture/launch.log"
 [ "$(cat "$FIXTURE_WARM_CALLS")" = warm ]
 
 # Older receipts still validate their shader and archive paths without
@@ -320,7 +323,8 @@ MIX_PREWARM_LOG_FILE="$fixture/pipelines-only-receipt.log" warm
 grep -qx 'mixVI prewarm reused' "$fixture/pipelines-only-receipt.log"
 grep -qx 'mixVI prewarm coverage 1 3' "$fixture/pipelines-only-receipt.log"
 if grep -q '^mixVI shader coverage ' "$fixture/pipelines-only-receipt.log"; then exit 1; fi
-sed '1,2d' "$fixture/receipt-with-both-counts" >"$receipt.legacy"
+sed -E '1,2d; /^  unresolved shader-pack record /d; /^  [0-9]+ more skipped records[.] /d' \
+    "$fixture/receipt-with-both-counts" >"$receipt.legacy"
 mv "$receipt.legacy" "$receipt"
 MIX_PREWARM_LOG_FILE="$fixture/legacy-receipt.log" warm
 [ "$(cat "$fixture/legacy-receipt.log")" = 'mixVI prewarm reused' ]
@@ -367,6 +371,7 @@ key1=fedcba9876543210fedcba9876543210
 printf '%s\n' "$key0" invalid "$key1" "$key0" > "$first/pipelines/early-pipelines.txt"
 [ "$(MIX_METAL_HUD=1 MIX_PREWARM_LOG_FILE="$fixture/cold-receipt.log" warm)" = "$first" ]
 grep -qx 'mixVI shader coverage 1 2' "$fixture/cold-receipt.log"
+grep -Fxq '  unresolved shader-pack record Compute(2646): pack compute program uses a wave halt' "$fixture/cold-receipt.log"
 [ "$(env -u MIX_PREWARM_BUILD_ROOT sh "$root/tools/macos/prewarm-metal.sh" \
     "$fixture/bin/prebuild" "$fixture/mix.exe" "$FIXTURE_TITLE")" = "$first" ]
 printf 'new build\n' > "$fixture/mix.exe"
@@ -431,6 +436,8 @@ grep -q '2 pipeline archive writes failed during preparation' "$fixture/archive-
 MIX_PREWARM_LOG_FILE="$fixture/archive-warning-reused.log" warm 2>"$fixture/archive-warning-reused.out"
 grep -qx 'mixVI prewarm reused' "$fixture/archive-warning-reused.log"
 grep -qx 'mixVI archive write failures 2' "$fixture/archive-warning-reused.log"
+grep -Fxq '  unresolved shader-pack record Compute(2646): pack compute program uses a wave halt' "$fixture/archive-warning-reused.log"
+grep -Fxq '  unresolved shader-pack record Compute(2646): pack compute program uses a wave halt' "$fixture/archive-warning-reused.out"
 grep -q '2 pipeline archive writes failed during preparation' "$fixture/archive-warning-reused.out"
 [ "$(cat "$fixture/archive-warning-calls")" = warm ]
 if MIX_METAL_STRICT_ARCHIVE_WRITES=1 FIXTURE_ARCHIVE_WRITE_FAILURES=2 FIXTURE_WARM_CALLS="$fixture/archive-warning-calls" \

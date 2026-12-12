@@ -127,6 +127,13 @@ fn make() -> Result<Metal, String> {
     // Where the library records each command buffer's GPU interval, for the
     // union beside `gpu_ms` in the frame summary.
     let (intervals, interval_count, interval_slots) = crate::gpu_span::pointers();
+    // The Windows launcher owns this setting. Pass it across the bridge so
+    // archive validation does not depend on the macOS host environment.
+    let archive_prebuild_mode = match std::env::var_os("MIX_METAL_PREBUILD_ARCHIVE") {
+        Some(mode) if mode == "1" => 1,
+        Some(_) => 2,
+        None => 0,
+    };
     let mut init = InitArgs {
         abi: bridge::ABI,
         ok: 0,
@@ -150,6 +157,7 @@ fn make() -> Result<Metal, String> {
         // mac: the library samples its encoders' GPU time, and this names the
         // programs it goes to (`MIX_GPU_PASS_STATS`).
         pass_stats: u64::from(crate::pass_stats::on()),
+        archive_prebuild_mode,
         name: [0; 64],
         err: [0; 128],
     };
@@ -396,7 +404,16 @@ impl Metal {
 
     /// Flushes binary archive entries produced by a standalone pipeline prebuild.
     pub(crate) fn flush_archives(&self) {
-        self.bridge.flush_archives();
+        let Some(report) = self.bridge.flush_archives() else { return };
+        if report.metal4_reported != 0 {
+            println!("mix_metal: prebuild Metal 4 archive saved={} compile_fallbacks={} mesh_compiled={}",
+                     report.metal4_saved, report.metal4_compile_fallbacks, report.metal4_mesh_compiled);
+        }
+        if report.reported != 0 {
+            println!("mix_metal: prebuild archive queue waits={} saturated_skips={} rescue_dropped={} write_failures={} hits={} misses={}",
+                     report.waits, report.saturated_skips, report.rescue_dropped, report.write_failures,
+                     report.hits, report.misses);
+        }
     }
 
     /// Marks a heap-backed resource aliasable (`[r makeAliasable]`) so its

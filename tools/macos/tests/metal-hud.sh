@@ -274,8 +274,10 @@ if [ -n "${FIXTURE_MESH_ARCHIVE_FAILURE:-}" ]; then
 fi
 printf 'cache  %s (1 MB)\n' "$shader_cache"
 printf 'mixVI shader coverage 1 2\n'
-printf 'mix_metal: prebuild archive queue waits=0 saturated_skips=%s rescue_dropped=%s write_failures=%s hits=0 misses=1\n' \
-    "${FIXTURE_ARCHIVE_SKIPS:-0}" "${FIXTURE_ARCHIVE_DROPS:-0}" "$archive_failures"
+if [ "${FIXTURE_ARCHIVE_NO_REPORT:-0}" != 1 ]; then
+    printf 'mix_metal: prebuild archive queue waits=0 saturated_skips=%s rescue_dropped=%s write_failures=%s hits=0 misses=1\n' \
+        "${FIXTURE_ARCHIVE_SKIPS:-0}" "${FIXTURE_ARCHIVE_DROPS:-0}" "$archive_failures"
+fi
 printf '%s\n' "${FIXTURE_QUEUED:-1} of ${FIXTURE_QUEUED:-1} pipelines to make (100%), 1 native Metal states resolved" \
     "pipelines  $pack_total in the pack, fixture: 1 native Metal pipeline states resolved (complete)" \
     "  unresolved shader-pack record $unresolved: pack compute program uses a wave halt"
@@ -439,6 +441,18 @@ fi
 grep -q 'prebuild could not save every queued Metal pipeline' "$fixture/archive-strict.out"
 [ "$(wc -l < "$fixture/archive-warning-calls")" -eq 2 ]
 unset FIXTURE_ARCHIVE_WRITE_FAILURES MIX_METAL_STRICT_ARCHIVE_WRITES
+
+printf '# missing archive completion counters\n' >> mix.toml
+(FIXTURE_ARCHIVE_NO_REPORT=1 FIXTURE_WARM_CALLS="$fixture/no-report-calls" \
+    MIX_PREWARM_LOG_FILE="$fixture/no-report-relaxed.log" warm)
+if (MIX_METAL_STRICT_ARCHIVE_WRITES=1 FIXTURE_ARCHIVE_NO_REPORT=1 FIXTURE_WARM_CALLS="$fixture/no-report-calls" \
+    MIX_PREWARM_LOG_FILE="$fixture/no-report-strict.log" warm) 2>"$fixture/no-report-strict.out"; then
+    echo 'strict preparation accepted missing archive completion counters' >&2
+    exit 1
+fi
+[ "$(wc -l < "$fixture/no-report-calls")" -eq 2 ]
+grep -q 'prebuild did not report archive writes' "$fixture/no-report-strict.out"
+if grep -qx 'mixVI prewarm reused' "$fixture/no-report-strict.log"; then exit 1; fi
 
 printf '# use only the Metal 4 archive\n' >> mix.toml
 mv "$MIX_METAL_CACHE/metal-cache-v1-fixture/pipelines.metallib" \

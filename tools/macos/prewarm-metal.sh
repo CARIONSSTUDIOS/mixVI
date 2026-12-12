@@ -182,6 +182,9 @@ fingerprint=$(
     printf '%s\n' "$WINEPREFIX" "$wine_id" "$binary_id" "$config_id" "$pack_path" "$pack_version" \
         "$title_path" "$title_version" "$converter_id" "$bridge_id" "$unix_bridge_id" "$host_build" "$profile" \
         "$archive_prebuild" "$archive_extension"
+    if [ "$strict_archive_writes" = 1 ]; then
+        printf '%s\n' 'confirmed archive flush'
+    fi
     if [ "$rebuild" = 1 ]; then
         # Launcher-only changes can affect what gets prepared even when the
         # Rust executable and bridge are byte-for-byte the same.
@@ -318,6 +321,9 @@ while :; do
         fail 'prebuild could not save every queued Metal pipeline'
     fi
     write_failures=$(read_pass | sed -nE 's/^mix_metal: prebuild archive queue .* write_failures=([0-9]+) .*/\1/p' | tail -1)
+    if [ "$strict_archive_writes" = 1 ] && [ -z "$write_failures" ]; then
+        fail 'prebuild did not report archive writes'
+    fi
     if [ "$pass_start" -gt 1 ]; then
         unresolved=$(read_pass | sed -n '/^  unresolved shader-pack record /p' | LC_ALL=C sort)
         [ "$coverage" = "$first_coverage" ] && [ "$shader_coverage" = "$first_shader_coverage" ] &&

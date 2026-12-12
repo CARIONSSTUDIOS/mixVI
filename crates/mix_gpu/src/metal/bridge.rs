@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 30;
+pub(crate) const ABI: u64 = 31;
 
 /// Pool flag bits packed in [`TextureArgs::exclusive`].
 pub(crate) const TEX_FLAG_EXCLUSIVE: u64 = 1;
@@ -198,6 +198,8 @@ pub(crate) struct InitArgs {
     /// Nonzero: the library samples its encoders' GPU time for
     /// [`Call::PassStats`] (`MIX_GPU_PASS_STATS`). 0: not sampled.
     pub(crate) pass_stats: u64,
+    /// Archive mode: 0 for play, 1 to wait for prebuild saves, 2 to report without waiting.
+    pub(crate) archive_prebuild_mode: u64,
     pub(crate) name: [u8; 64],
     pub(crate) err: [u8; 128],
 }
@@ -483,6 +485,23 @@ pub(crate) struct LinearTextureArgs {
     pub(crate) resource_id: u64,
 }
 
+/// Completion counters from the native archive writer.
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct ArchiveFlushArgs {
+    pub(crate) reported: u64,
+    pub(crate) waits: u64,
+    pub(crate) saturated_skips: u64,
+    pub(crate) rescue_dropped: u64,
+    pub(crate) write_failures: u64,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    pub(crate) metal4_reported: u64,
+    pub(crate) metal4_saved: u64,
+    pub(crate) metal4_compile_fallbacks: u64,
+    pub(crate) metal4_mesh_compiled: u64,
+}
+
 /// A NUL-ended byte array as text.
 pub(crate) fn text(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
@@ -570,8 +589,10 @@ impl Bridge {
     }
 
     /// Flushes pending native Metal binary-archive additions to disk.
-    pub(crate) fn flush_archives(&self) {
-        // SAFETY: entry 20 takes no arguments and synchronizes its serial save queue.
-        unsafe { (self.unix_call)(self.handle, Call::FlushArchives as u32, std::ptr::null_mut()) };
+    pub(crate) fn flush_archives(&self) -> Option<ArchiveFlushArgs> {
+        let mut report = ArchiveFlushArgs::default();
+        // SAFETY: the entry synchronizes its serial save queue and fills this struct.
+        let status = unsafe { self.call(Call::FlushArchives, &mut report) };
+        (status == 0).then_some(report)
     }
 }

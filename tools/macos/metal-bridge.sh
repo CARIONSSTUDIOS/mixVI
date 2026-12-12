@@ -102,7 +102,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 30
+#define ABI 31
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -355,8 +355,6 @@ static int grow_archives(void)
 
 static void init_cache(void)
 {
-    archive_prebuild_report = getenv("MIX_METAL_PREBUILD_ARCHIVE") != NULL;
-    archive_prebuild = env_u64("MIX_METAL_PREBUILD_ARCHIVE", 0) == 1;
     for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
     ir_cache = [NSMutableDictionary new];
     ir_order = [NSMutableArray new];
@@ -863,10 +861,15 @@ static void enqueue_archive_add(ArchiveAddition add_fn)
     });
 }
 
-// 20: persist every pipeline archive addition queued before this call.
+// 20: persist queued additions and return the completed writer's counters.
+struct archive_flush_args {
+    u64 reported, waits, saturated_skips, rescue_dropped, write_failures, hits, misses;
+    u64 metal4_reported, metal4_saved, metal4_compile_fallbacks, metal4_mesh_compiled;
+};
+
 static NTSTATUS flush_archives(void *p)
 {
-    (void)p;
+    struct archive_flush_args *a = p;
     if (archive_save_queue) {
         dispatch_sync(archive_save_queue, ^{
             @autoreleasepool {
@@ -879,21 +882,21 @@ static NTSTATUS flush_archives(void *p)
     if (@available(macOS 26.0, *)) {
         if (metal4_compiler) {
             flush_metal4_archive(YES);
-            fprintf(stderr, "mix_metal: prebuild Metal 4 archive saved=%llu compile_fallbacks=%llu mesh_compiled=%llu\n",
-                    (unsigned long long)atomic_load(&metal4_saved),
-                    (unsigned long long)atomic_load(&metal4_compile_retries),
-                    (unsigned long long)atomic_load(&metal4_mesh_compiles));
+            a->metal4_reported = 1;
+            a->metal4_saved = atomic_load(&metal4_saved);
+            a->metal4_compile_fallbacks = atomic_load(&metal4_compile_retries);
+            a->metal4_mesh_compiled = atomic_load(&metal4_mesh_compiles);
         }
     }
 #endif
     if (archive_prebuild_report) {
-        fprintf(stderr, "mix_metal: prebuild archive queue waits=%llu saturated_skips=%llu rescue_dropped=%llu write_failures=%llu hits=%llu misses=%llu\n",
-                (unsigned long long)atomic_exchange(&archive_prebuild_waits, 0),
-                (unsigned long long)atomic_exchange(&archive_prebuild_skips, 0),
-                (unsigned long long)atomic_load(&archive_dropped),
-                (unsigned long long)atomic_load(&archive_write_failures),
-                (unsigned long long)atomic_load(&archive_hits),
-                (unsigned long long)atomic_load(&archive_misses));
+        a->reported = 1;
+        a->waits = atomic_exchange(&archive_prebuild_waits, 0);
+        a->saturated_skips = atomic_exchange(&archive_prebuild_skips, 0);
+        a->rescue_dropped = atomic_load(&archive_dropped);
+        a->write_failures = atomic_load(&archive_write_failures);
+        a->hits = atomic_load(&archive_hits);
+        a->misses = atomic_load(&archive_misses);
     }
     return 0;
 }
@@ -1795,7 +1798,7 @@ static void discord_rpc_stop(void);
 struct init_args { u64 abi, ok, completion, errors, gpu_ns,
     gap_ns, gaps, late_ns, late_count, busy_delay_ns, busy_delay_count,
     intervals, interval_count, interval_slots,
-    max_buffer, working_set, unified, max_samplers, physical_memory, pass_stats;
+    max_buffer, working_set, unified, max_samplers, physical_memory, pass_stats, archive_prebuild_mode;
     char name[64]; char err[128]; };
 static NTSTATUS init(void *p)
 {
@@ -1840,6 +1843,8 @@ static NTSTATUS init(void *p)
                     [queue addResidencySet:res_shards[s]];
                 }
             }
+            archive_prebuild_report = a->archive_prebuild_mode != 0;
+            archive_prebuild = a->archive_prebuild_mode == 1;
             init_cache();
             // `MIX_NO_APPNAP=1`: before any window, for a title that
             // spends its first seconds loading while macOS counts it idle.

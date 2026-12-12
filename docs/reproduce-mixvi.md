@@ -1416,9 +1416,11 @@ An earlier pair measured 54.4 / 70.6 / 60.3 against 51.7 / 69.1 / 53.3 ms. With 
 
 ### larp's streamed-texture system
 
-`play-main-mac.sh` turns larp's streamed-texture system on whenever the table below exists (`MIX_LARP_MIPS=0` turns it off). It replaces the title's mip-streaming functions with larp's (`apps/mix/src/larp_mips_hooks.rs`, from larp's `apps/larp/src/mips.rs`). The title then hands out a handle where it kept a range of its memory for a texture's streamed levels. Each change of a handle's levels becomes a Metal texture of ours (`crates/mix_gpu/src/metal/larp_textures.rs`): new levels are detiled and uploaded at the next texture refresh, and kept levels are copied on the GPU from the texture shown before. larp's replacement of the stream pager is not ported, so the title keeps its own pager for other streamed memory.
+`play-main-mac.sh` turns on larp's streamed-texture system when the mip table is available. Set `MIX_LARP_MIPS=0` to compare with the title's own streaming. The hooks in `apps/mix/src/larp_mips_hooks.rs` replace the title's mip-streaming functions with larp's. A handle identifies the memory for a texture's streamed levels. The next texture refresh detiles and uploads new levels, and Metal copies retained levels from the previous texture. The separate pager table enables larp's streaming allocator.
 
-The table of the replaced functions holds the title's own instructions, so it stays out of the repository. Write it once and build with it:
+For the supported build, the launcher checks the local executable's hash and generates missing mip, pager and rain tables under `~/Library/Caches/mixVI/larp/generated-series-1.0.2.1`. Installed tables and explicit overrides take precedence. The three generated tables matched the manually installed Rust tables on the base M4 after ignoring comments and formatting. Generated code stays in the local cache. [Launcher setup](../README.md#set-up)
+
+To supply the mip table manually, use a compatible local copy of the larp source:
 
 ```sh
 python3 -I tools/macos/larp-mips-table.py <larp source folder> ~/Library/Caches/mixVI/larp/mips-table.rs

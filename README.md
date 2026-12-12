@@ -4,7 +4,7 @@ mixVI runs the Xbox Series build of the title on Apple Silicon Macs. Its Mix run
 
 This build replaces large parts of mixVI's own streaming, memory and shader code with code ported from **larp**, a Windows fork of VIctory, in the GIMZZY build of 5 December 2026. larp fixes texture streaming, lighting and shadows on PC. mixVI brings those fixes to the Mac's unified memory.
 
-The checkout contains the runtime source, build scripts and launcher. A fresh setup installs the build dependencies and builds Wine from source. You supply the title files and Apple's Game Porting Toolkit locally.
+The checkout contains the runtime source and build scripts; the launcher is in [mixVITeam/mixLauncher](https://github.com/mixVITeam/mixLauncher). A fresh setup installs the build dependencies and builds Wine from source. You supply the title files and Apple's Game Porting Toolkit locally.
 
 ## What larp brings
 
@@ -43,11 +43,14 @@ mixVI's own fixes to the texture system keep a handle's texture in place until a
 
 ### macOS Launcher
 
-The repository includes a native SwiftUI launcher (`tools/macos/launcher/`) with presets for Apple Silicon Macs, MetalFX resolution/sharpening sliders, a Controls & Live Controller Tester view, integrated shader prewarm progress, and run history. Build and open it with:
+The native SwiftUI launcher, with presets for Apple Silicon Macs, MetalFX resolution/sharpening sliders, a Controls & Live Controller Tester view, integrated shader prewarm progress, and run history, lives in its own repository, [mixVITeam/mixLauncher](https://github.com/mixVITeam/mixLauncher). Clone it next to this checkout, then build and open it with:
 
 ```sh
-sh tools/macos/launcher.sh
+git clone https://github.com/mixVITeam/mixLauncher.git ../mixLauncher
+../mixLauncher/launcher.sh
 ```
+
+It builds into this checkout's `target/` and finds the checkout on its own; set `MIXVI_ROOT` if the two folders are not siblings.
 
 ### Command line
 

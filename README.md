@@ -10,6 +10,8 @@ The checkout contains the runtime source, build scripts and launcher. A fresh se
 
 The first target is a stable 15 rendered FPS with timely texture loading and no motion ghosting. Once the same visible replays meet those conditions, the next target is 20 rendered FPS. [Current issues](docs/current-issues.md) · [Benchmark setup](docs/reproduce-mixvi.md)
 
+Sharing retained texture staging reduced copy traffic from 57,021 MiB to 0 MiB at the log's resolution across two opening-to-prison runs. The shared run used 421 MiB less peak CPU texture staging, and its prison-cell median fell from 13.19 to 12.02 rendered FPS. The switch remains opt-in. [Staging and pacing comparison](docs/reproduce-mixvi.md#shared-staging-with-ready-queue-reuse)
+
 Moving resource cleanup off the present thread reduced bank p95 from 277.9 to 203.6 ms in a paired replay. The longest bank gap rose from 1.03 to 1.27 seconds, and the prison cell slowed from 12.95 to 10.55 median rendered FPS. The two runs advanced through the teller interaction differently. Background cleanup remains opt-in. [Bank cleanup comparison](docs/reproduce-mixvi.md#background-resource-cleanup-comparison)
 
 When the bank replay came under memory pressure, checking descriptor slots only for buffers eligible for eviction cut the median scan from 55.6 to 26.6 ms across 25 paired sweeps. The candidate-only replay reached 11.33 median rendered FPS at the teller with a 122.0 ms p95 present interval. The switch remains opt-in pending a full-scan control. [Residency scan comparison](docs/reproduce-mixvi.md#candidate-only-buffer-residency-scan)

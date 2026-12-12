@@ -1027,6 +1027,19 @@ Across 105 five-second reports per run, copies made when taking retained snapsho
 
 The +110 game-second capture showed the arrest in the copy run and a title card in the shared run. At +370 seconds the runs showed different parts of the prison transition. Those intervals cannot establish an FPS gain. The +455-second native captures both showed the ponytail, uniform, window and bunk, with different tutorial prompts. Median rendered FPS over the cell window was 13.82 → 13.12 and p95 present time rose from 87.5 to 103.5 ms. Shared staging stays opt-in.
 
+The next pair ran for 575.3 seconds per arm with the same runtime, bridge, route, starting save, 1080p spatial MetalFX, and frame generation. Only `MIX_LARP_SHARE_RETAINED_STAGING` changed. The control validated 28,163 of 28,164 packed Metal pipelines with zero failed, skipped, or dropped archive writes. The shared run reused the same receipt. Both finished at the time bound with zero logged GPU command-buffer errors. Frame generation completed 7,386 and 7,502 follow-up presents respectively.
+
+In 112 complete five-second reports per arm, snapshot copy traffic fell from 57,021 to 0 MiB. Both arms recorded 0 MiB of copy-on-write traffic at the log's whole-MiB resolution. The shared run handed uploads 68,054 MiB of snapshots. The control's busiest report copied 9,714 MiB. These totals include work repeated across uploads. Peak CPU texture staging fell from 3,749 to 3,328 MiB and peak title Metal allocation fell from 8,508 to 8,361 MiB. Peak process RSS rose from 4,485 to 4,901 MiB. System swap peaked at about 5,950 MiB in both runs, with starting values of 3,551 and 3,988 MiB.
+
+| Game-clock window | Median rendered FPS, control → shared | P95 present interval | P99 present interval | Longest traced gap |
+| --- | ---: | ---: | ---: | ---: |
+| Opening, +60–95 s | 14.22 → 14.04 | 103.6 → 99.8 ms | 190.4 → 139.9 ms | 278.4 → 234.1 ms |
+| First transition window, +355–380 s | 5.82 → 10.27 | 439.9 → 270.4 ms | 528.1 → 667.5 ms | 613.4 → 930.0 ms |
+| Second transition window, +380–440 s | 9.30 → 10.92 | 296.7 → 290.9 ms | 457.3 → 440.3 ms | 559.1 → 696.9 ms |
+| Prison cell, +440–475 s | 13.19 → 12.02 | 84.2 → 94.9 ms | 104.1 → 116.1 ms | 193.5 → 251.5 ms |
+
+Both +455 s native captures show the ponytail, uniform, bunk and room props. In the shared run the +370 s capture shows the two diner entrants, and the +380 s native close-up shows a diner character's face nearly black with the compile HUD idle. The control captured different cuts at those times. Median GPU busy time in the comparable cell window rose from 74.5 to 81.8 ms. The shared run's 930 ms transition gap included 902 ms between present requests. Delivery from the new request took 32.4 ms, including 26.8 ms in the submit queue and 5.5 ms on the present worker. Keep sharing opt-in and profile the work before the next present request in the transition. The pair ended before the bank.
+
 #### Whole texture reads through the bank
 
 Repeat the visible bank route with the same fresh test save, Wine 11 runtime, Series S profile, 1280×720 input and 1920×1080 spatial MetalFX. Set `MIX_METAL_FRAMEGEN=0`, `MIX_LARP_SHARE_RETAINED_STAGING=1`, and `MIX_METAL_PRESENT_SAMPLES=1` in both arms. Change `MIX_LARP_REUSE_WHOLE_READ` from 0 to 1 in the trial. Use a 1,120-second bound and capture at +400, +475, +605, +655, +895, +945 and +960 game seconds. Keep the input route and initial test profile identical.

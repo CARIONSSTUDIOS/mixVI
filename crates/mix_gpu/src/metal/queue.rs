@@ -467,13 +467,17 @@ fn order_completion() -> bool {
 /// Report queue state even when the title stops presenting or one queue lock
 /// is held indefinitely. Only the diagnostic thread tries these locks.
 fn trace_stalls() {
-    use std::time::Instant;
-
     if !crate::switch::on("MIX_METAL_STALL_DIAGNOSTICS") {
         return;
     }
-    tracing::info!("MIX_METAL_STALL_DIAGNOSTICS=1: log queue state when frame progress stops");
-    let _ = std::thread::Builder::new().name("mix metal stall trace".into()).spawn(|| {
+    let limit = std::env::var("MIX_METAL_STALL_DIAGNOSTICS_MS").ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|&ms| (100..=2000).contains(&ms))
+        .map_or(stall_watch::LIMIT, Duration::from_millis);
+    let poll = if limit < stall_watch::LIMIT { limit / 4 } else { Duration::from_secs(1) };
+    tracing::info!(threshold_ms = limit.as_millis() as u64,
+        "MIX_METAL_STALL_DIAGNOSTICS=1: log queue state when frame progress stops");
+    let _ = std::thread::Builder::new().name("mix metal stall trace".into()).spawn(move || {
         let mut previous_frame = 0;
         let mut last_progress = Instant::now();
         let mut reported = false;
@@ -484,7 +488,7 @@ fn trace_stalls() {
         // Whether each lock of ours has had its holder named this stall.
         let mut said_held = [false; crate::stall_watch::Lock::COUNT];
         loop {
-            std::thread::sleep(Duration::from_secs(1));
+            std::thread::sleep(poll);
             let frame = crate::frame::current();
             if frame != previous_frame {
                 previous_frame = frame;
@@ -494,12 +498,13 @@ fn trace_stalls() {
                 said_nothing_of_ours = false;
                 said_held = [false; crate::stall_watch::Lock::COUNT];
             }
-            if frame == 0 || last_progress.elapsed() < crate::stall_watch::LIMIT {
+            let stalled = last_progress.elapsed();
+            if frame == 0 || stalled < limit {
                 continue;
             }
             // Where the threads are, said once each: the title's frame thread
             // is one of them, since it reaches us through this queue.
-            let stuck = crate::stall_watch::stuck(crate::stall_watch::LIMIT);
+            let stuck = stall_watch::stuck(limit);
             for (thread, site, held) in stuck {
                 if named.iter().any(|&(t, s)| t == thread && s == site) {
                     continue;
@@ -507,7 +512,8 @@ fn trace_stalls() {
                 named.push((thread, site));
                 tracing::warn!(
                     frame, thread, site, held_ms = held.as_millis() as u64,
-                    "a thread has been in this site since before the frame counter stopped"
+                    stalled_ms = stalled.as_millis() as u64,
+                    "a thread is still in a frame site during a stall"
                 );
             }
             // Who holds a lock of ours, said once each: a thread waiting for
@@ -516,30 +522,33 @@ fn trace_stalls() {
             // when it took the lock, which is where it still is.
             for lock in crate::stall_watch::Lock::ALL {
                 let row = lock as usize;
-                if std::mem::replace(&mut said_held[row], true)
+                if !said_held[row]
                     && let Some((thread, site, held)) = crate::stall_watch::holder(lock)
+                    && held >= limit
                 {
+                    said_held[row] = true;
                     tracing::warn!(
                         frame,
                         thread,
                         site,
                         lock = lock.name(),
                         held_ms = held.as_millis() as u64,
-                        "a lock of ours has been held since before the frame counter stopped"
+                        stalled_ms = stalled.as_millis() as u64,
+                        "a frame lock is still held during a stall"
                     );
                 }
             }
             // Said only once a phase has had long enough to be over the limit
             // and still be running, so that it cannot contradict a site named
             // just after it.
-            if !said_nothing_of_ours && named.is_empty() && last_progress.elapsed() >= Duration::from_secs(8) {
+            if !said_nothing_of_ours && named.is_empty() && stalled >= Duration::from_secs(8) {
                 said_nothing_of_ours = true;
                 tracing::warn!(
-                    frame,
-                    "no thread of ours has stayed in one site of the frame path for two seconds: the title has not called us since the frame counter stopped"
+                    frame, threshold_ms = limit.as_millis() as u64,
+                    "no observed frame site stayed active for the stall threshold"
                 );
             }
-            if reported || last_progress.elapsed() < Duration::from_secs(8) {
+            if reported || stalled < Duration::from_secs(8) {
                 continue;
             }
             reported = true;

@@ -5504,8 +5504,7 @@ impl<'a> Lower<'a> {
         let (k16, cap) = (k(self, 16), k(self, super::VIEW_WRITE_BITS - 1));
         let (k5, k2, k31) = (k(self, 5), k(self, 2), k(self, 31));
         // Each byte's page bit, and its bitmap dword's byte offset and mask.
-        let mut bits = Vec::new();
-        for byte in [first, last] {
+        let [(word, first_bit), (last_word, last_bit)] = [first, last].map(|byte| {
             let page = self.s.m.bin(c, Bin::LShr, byte, k16);
             let n = self.s.m.bin(c, Bin::Add, base, page);
             let over = self.s.m.cmp(c, pred::IUGT, n, cap);
@@ -5513,9 +5512,8 @@ impl<'a> Lower<'a> {
             let word = self.s.m.bin(c, Bin::LShr, n, k5);
             let word = self.s.m.bin(c, Bin::Shl, word, k2);
             let bit = self.s.m.bin(c, Bin::And, n, k31);
-            bits.push((word, self.s.m.bin(c, Bin::Shl, one, bit)));
-        }
-        let [(word, first_bit), (last_word, last_bit)] = [bits[0], bits[1]];
+            (word, self.s.m.bin(c, Bin::Shl, one, bit))
+        });
         // In bounds for any lane (the bit is capped), so read before the
         // guard; most writes find their pages marked: a load, not an atomic.
         let bitmap = self.s.view_writes_handle();

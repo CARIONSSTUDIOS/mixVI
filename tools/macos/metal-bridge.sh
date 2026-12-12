@@ -909,6 +909,15 @@ static u64 last_serial;
 static _Atomic u64 *completion_word;
 static _Atomic u64 *error_word;
 static _Atomic u64 presentation_errors;
+// Record metadata for unusually long title command buffers during a diagnostic.
+static u64 long_command_threshold_ms;
+
+static double long_command_span_ms(double start, double end, u64 threshold_ms)
+{
+    double duration = (end - start) * 1000.0;
+    return start > 0.0 && duration >= (double)threshold_ms && duration < 60000.0
+        ? duration : 0.0;
+}
 // A burst of rejected submissions can finish before the fault that caused it.
 // Keep separate log limits for those rejections, internal errors and faults.
 static int should_log_gpu_error(_Atomic u64 reports[3], NSError *error, u64 fault_limit)
@@ -1845,6 +1854,7 @@ static NTSTATUS init(void *p)
             }
             archive_prebuild_report = a->archive_prebuild_mode != 0;
             archive_prebuild = a->archive_prebuild_mode == 1;
+            long_command_threshold_ms = env_u64("MIX_METAL_TRACE_LONG_GPU_MS", 0);
             init_cache();
             // `MIX_NO_APPNAP=1`: before any window, for a title that
             // spends its first seconds loading while macOS counts it idle.
@@ -8130,6 +8140,38 @@ static NTSTATUS submit(void *p)
         // Stamped before the commit, so the handler above never reads 0 and a
         // buffer that finishes at once still has a commit time.
         if (late_word || busy_delay_word) commit_ns = now_ns();
+        u64 trace_long_gpu_ms = long_command_threshold_ms;
+        if (trace_long_gpu_ms) {
+            u64 first_compute = 0, first_render = 0;
+            for (u64 i = 0; i < stream_words && (!first_compute || !first_render);) {
+                u64 header = stream[i], kind = header & 0xffff, length = (header >> 16) & 0xffff;
+                if (!length || length > stream_words - i) break;
+                const u64 *operands = stream + i + 1;
+                if (!first_compute && kind == K_DISPATCH && length == 12)
+                    first_compute = operands[0];
+                if (!first_compute && kind == K_INDIRECT && length == 17 && operands[0] == 2)
+                    first_compute = operands[8];
+                if (!first_render && kind == K_RENDER_PIPELINE && length == 3)
+                    first_render = operands[0];
+                i += length;
+            }
+            [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                if (done.status != MTLCommandBufferStatusCompleted) return;
+                double start = done.GPUStartTime, end = done.GPUEndTime;
+                double duration = long_command_span_ms(start, end, trace_long_gpu_ms);
+                if (duration == 0.0) return;
+                static _Atomic u64 reports;
+                if (atomic_fetch_add_explicit(&reports, 1, memory_order_relaxed) >= 64) return;
+                fprintf(stderr, "mix_metal: long title command buffer serial=%llu gpu_ms=%.2f "
+                        "gpu_start_ns=%llu gpu_end_ns=%llu words=%llu "
+                        "compute_encoders=%llu render_encoders=%llu blits=%llu "
+                        "dispatches=%llu direct_draws=%llu direct_mesh=%llu indirect_commands=%llu "
+                        "first_compute_pipeline=%llu first_render_pipeline=%llu\n",
+                        serial, duration, (u64)(start * 1e9), (u64)(end * 1e9), stream_words,
+                        st_cenc, st_renc, st_benc, st_disp, st_draw, st_mesh, indirect,
+                        first_compute, first_render);
+            }];
+        }
         [commands commit];
         u64 ts5 = st_on ? now_ns() : 0;
         if (st_on) {

@@ -21,7 +21,10 @@ of each report's p50 and p95 and the worst interval for `low1_fps`. A field the
 log never printed is `None` and reports as `-`.
 
 A game-clock window requires a capture at each endpoint. It uses only reports
-whose present intervals lie wholly between those capture frames.
+whose present intervals lie wholly between those capture frames. With
+`MIX_METAL_TRACE_PRESENT_MS` enabled, `longest_traced_present_gap_ms` also
+looks at individual hitches that end inside the window, including those
+reported in a partial batch at either edge.
 
 With `MIX_GPU_PASS_STATS=1`, the selected reports also summarize the GPU time
 attributed to each program while it appeared in a report's top list. Empty
@@ -179,6 +182,7 @@ def parse(path, window=None, *, game_window=None):
     first = None
     summaries = []
     intervals = []
+    traced_gaps = []
     present_samples = {}
     pass_reports = {}
     staging_reports = []
@@ -246,6 +250,12 @@ def parse(path, window=None, *, game_window=None):
                 value = fields.get("present_samples_us", "")
                 if frame is not None and re.fullmatch(r"[1-9][0-9]*(?:,[1-9][0-9]*)*", value):
                     present_samples[frame] = [int(sample) for sample in value.split(",")]
+            elif "metal slow present interval" in line:
+                fields = pairs(line)
+                frame = number(fields.get("frame"))
+                gap = number(fields.get("gap_ms"))
+                if frame is not None and gap is not None and gap > 0:
+                    traced_gaps.append({"at": at, "frame": frame, "gap_ms": gap})
             elif summary_frame is not None and (match := PASS_HEADER.search(line)):
                 fields = pairs(line)
                 count, gpu_ms, top_ms, lost = (
@@ -304,6 +314,7 @@ def parse(path, window=None, *, game_window=None):
         "gpu_busy_median_ms": None,
         "encode_median_ms": None,
         "longest_gap_ms": None,
+        "longest_traced_present_gap_ms": None,
         "peak_device_mib": None,
         "gpu_errors": int(gpu_error_total) if gpu_error_counts or present_error_counts else None,
         "reached_s": None,
@@ -335,6 +346,7 @@ def parse(path, window=None, *, game_window=None):
         return start_s <= offset <= end_s
 
     if game_window:
+        traced = [g["gap_ms"] for g in traced_gaps if first_frame < g["frame"] <= last_frame]
         spans = [
             i for i in intervals
             if i["frame"] is not None and i["samples"] is not None
@@ -344,8 +356,11 @@ def parse(path, window=None, *, game_window=None):
         frames = {i["frame"] for i in spans}
         kept = [s for s in summaries if s["frame"] in frames and s["at"] is not None]
     else:
+        traced = [g["gap_ms"] for g in traced_gaps if inside(g)]
         kept = [s for s in summaries if inside(s)]
         spans = [i for i in intervals if inside(i)]
+    if traced:
+        result["longest_traced_present_gap_ms"] = round(max(traced), 1)
     result["windows"] = len(kept)
     if pass_reports and (profile := gpu_program_summary(spans, pass_reports)):
         result["gpu_programs"] = profile

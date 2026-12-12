@@ -4,6 +4,8 @@ Use mixVI's `main` branch and record `git rev-parse HEAD` with each measurement.
 
 The first gameplay target is a steady 15 rendered FPS with timely texture loading and no visible ghost trails around moving objects or after camera cuts. Then measure the same scenes against 20 FPS. Use matching visible replays through the opening, prison, and bank. Keep the frame-generation mode matched across runs that compare a different setting. Measure the native present intervals for both targets and record generated presents separately. Compare frame-time percentiles and the longest gaps alongside texture-ready waits and consecutive captures of movement. Set `MIX_METAL_PRESENT_SAMPLES=1` to get `frames_within_66_7_ms` and `frames_within_50_ms` when the report has complete per-present samples. Compare those counts with `present_samples` to see how often the rendered frame met the target interval.
 
+For game-clock windows, periodic percentiles use only reports wholly inside the two capture frames. With `MIX_METAL_TRACE_PRESENT_MS` enabled, `tools/macos/bench/logparse.py` also reports `longest_traced_present_gap_ms` for hitches that end inside those bounds. This includes hitches in partial reports at the window edges. Compare it with `longest_gap_ms`, which still describes the complete reports.
+
 ## Set up once
 
 1. Use Apple Silicon with macOS 15 or newer, [Homebrew](https://brew.sh), Xcode command-line tools and Rosetta 2. Allow at least 15 GiB for the first build, plus space for local shader caches and swap. The game takes separate space outside the checkout.

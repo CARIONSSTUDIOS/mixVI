@@ -53,6 +53,10 @@ expect shot /tmp/fake-run/shots/shot-0010-frame-000200.png "$(field shot)"
 {
     sed 's/intervals frame=200 samples=100 over_100_ms=0 p50_ms=50.0 p95_ms=60.0 max_ms=100.0/intervals frame=200 samples=100 over_100_ms=1 p50_ms=60.0 p95_ms=70.0 max_ms=450.0/' "$log"
     printf '%s\n' \
+        '2026-12-05T12:00:07.000000Z INFO mix_gpu::metal: metal slow present interval frame=150 gap_ms=900.0' \
+        '2026-12-05T12:00:08.000000Z INFO mix_gpu::metal: metal slow present interval frame=160 gap_ms=450.0' \
+        '2026-12-05T12:00:17.000000Z INFO mix_gpu::metal: metal slow present interval frame=340 gap_ms=350.0' \
+        '2026-12-05T12:00:18.000000Z INFO mix_gpu::metal: metal slow present interval frame=351 gap_ms=800.0' \
         'mix_metal: shot saved /tmp/fake staging/game-0100-frame-000150.png (1920x1080, 2000 bytes)' \
         'mix_metal: shot saved /tmp/fake staging/game-0115-frame-000350.png (1920x1080, 2000 bytes)'
 } > "$work/game-window.txt"
@@ -62,6 +66,7 @@ expect game_window_frames '[150, 350]' "$(field window_frames)"
 expect game_window_reports 1 "$(field windows)"
 expect game_window_p95 60.0 "$(field frame_p95_ms)"
 expect game_window_longest_gap 100.0 "$(field longest_gap_ms)"
+expect game_window_longest_traced_gap 450.0 "$(field longest_traced_present_gap_ms)"
 expect game_window_cpu_encode 5.0 "$(field encode_median_ms)"
 if python3 "$bench/logparse.py" "$work/game-window.txt" --game-window 100:116 >"$work/missing.log" 2>&1; then
     echo "FAIL game window accepted a missing capture"

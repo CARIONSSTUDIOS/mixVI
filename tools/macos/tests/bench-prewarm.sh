@@ -22,6 +22,9 @@ printf '%s %s\n' "$MIX_PREWARM" "$*" >> "$FIXTURE_CALLS"
             mkdir -p "$log_dir"
             : > "$log_dir/game.log"
             : > "$log_dir/stdout.log"
+            if [ "$FIXTURE_APP_PREWARM" != wine-blocked ]; then
+                printf 'msync: bootstrapped mach port on wine-fixture-msync.\nmsync: up and running.\n' > "$log_dir/game.log"
+            fi
             if [ "$FIXTURE_APP_PREWARM" = passed ]; then
                 printf 'fixture started\n' > "$log_dir/stdout.log"
             fi
@@ -138,6 +141,12 @@ if bench startup-timeout --seconds 1 > "$fixture/startup-timeout.out"; then
     exit 1
 fi
 grep -q 'status=startup-timeout:-15 bounded=1' "$fixture/startup-timeout/status.txt"
+export FIXTURE_APP_PREWARM=bootstrap-only
+if bench bootstrap-timeout --seconds 1 > "$fixture/bootstrap-timeout.out"; then
+    echo 'Wine bootstrap output unexpectedly passed as runtime startup' >&2
+    exit 1
+fi
+grep -q 'status=startup-timeout:-15 bounded=1' "$fixture/bootstrap-timeout/status.txt"
 export FIXTURE_APP_PREWARM=passed
 bench game-bound --seconds 1 > "$fixture/game-bound.out"
 unset FIXTURE_APP_PREWARM

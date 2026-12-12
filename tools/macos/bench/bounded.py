@@ -16,8 +16,8 @@ With a game log, the runner marks a fatal Metal error as `gpu-fault:<code>`
 and an unhandled Windows exception as `title-crash:<code>`, even if the
 launcher exits successfully. The time bound reports `prewarm-timeout:<code>`
 when the Game Mode launcher began preparation and still has not finished it.
-It reports `startup-timeout:<code>` when the app spawned Wine and both Wine
-output logs are still empty.
+It reports `startup-timeout:<code>` when the app spawned Wine and its logs
+contain only Wine's initial msync messages or are still empty.
 """
 
 import argparse
@@ -45,12 +45,16 @@ LAUNCH_EVENT = re.compile(
 )
 
 
-def wine_output_empty(log_dir):
+def wine_logs_have_only_bootstrap(log_dir):
     try:
-        return all(
-            os.path.getsize(os.path.join(log_dir, name)) == 0
-            for name in ("game.log", "stdout.log")
-        )
+        for name in ("game.log", "stdout.log"):
+            with open(os.path.join(log_dir, name), "rb") as output:
+                for line in output:
+                    if line.strip() and not line.startswith(
+                        (b"msync: bootstrapped mach port on wine-", b"msync: up and running.")
+                    ):
+                        return False
+        return True
     except OSError:
         return False
 
@@ -96,7 +100,7 @@ def wait_for_run(child, deadline, log):
         if remaining <= 0:
             if prewarming:
                 return None, "prewarm-timeout"
-            if wine_started and log_dir is not None and wine_output_empty(log_dir):
+            if wine_started and log_dir is not None and wine_logs_have_only_bootstrap(log_dir):
                 return None, "startup-timeout"
             return None, "bounded"
         pending = data[end:]

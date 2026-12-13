@@ -223,6 +223,29 @@ impl Lower<'_> {
 
     /// The four result dwords of `ray` against the node `node` points to.
     fn bvh_lanes(&mut self, site: usize, nodes: &Nodes, node: V, ray: &Ray) -> Result<[V; 4], Why> {
+        // Instance and procedural nodes always miss. Keep the original
+        // reads for probes that record the node header even on a miss.
+        if self.x.mac.bvh_branch_types && self.x.mac.gather_store_trace.is_none() {
+            let seven = self.s.m.i32(7);
+            let ty = self.s.m.bin(self.cur, Bin::And, node, seven);
+            let six = self.s.m.i32(6);
+            let readable = self.s.m.cmp(self.cur, pred::IULT, ty, six);
+            let at = self.begin_guarded(Some(readable));
+            let hits = match self.bvh_node_hits(site, nodes, node, ray) {
+                Ok(hits) => hits,
+                Err(why) => {
+                    self.end_guarded(at, &[]);
+                    return Err(why);
+                }
+            };
+            let miss = self.s.m.i32(INVALID);
+            let joined = self.end_guarded(at, &hits.map(|hit| (hit, miss)));
+            return Ok([joined[0], joined[1], joined[2], joined[3]]);
+        }
+        self.bvh_node_hits(site, nodes, node, ray)
+    }
+
+    fn bvh_node_hits(&mut self, site: usize, nodes: &Nodes, node: V, ray: &Ray) -> Result<[V; 4], Why> {
         let (w, head) = self.node_dwords(nodes, 0, 16, None)?;
         let c = self.cur;
         let seven = self.s.m.i32(7);

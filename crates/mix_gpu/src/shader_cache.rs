@@ -578,7 +578,7 @@ fn settings_key(build: &[u8; 32], options: mix_shader::emit::Options) -> [u8; 32
     let key = if options.bvh_branch_types {
         let mut h = blake3::Hasher::new();
         h.update(&key);
-        h.update(b"bvh branch types");
+        h.update(b"bvh branch types guarded header");
         *h.finalize().as_bytes()
     } else {
         key

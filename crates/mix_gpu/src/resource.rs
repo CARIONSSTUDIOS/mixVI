@@ -1667,6 +1667,13 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// Only a committed resource owns its backing. A placed view may name
+/// the same bytes through another descriptor with different usage flags.
+#[cfg(windows)]
+pub(crate) fn committed_texture(this: This) -> bool {
+    !this.is_null() && matches!(resource(this).backing, Backing::Committed(_))
+}
+
 /// mac (`MIX_TEX_EPOCH`): the console memory a texture covers — where it
 /// starts and the bytes of its layout. `None` for a buffer, a null handle, and
 /// a description with no layout.

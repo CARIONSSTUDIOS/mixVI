@@ -41,9 +41,15 @@ Remove any explicit path to an older bridge before testing.
 
 ## Pending work
 
-* pat-minimal-tex-usage is partial. The texture cache requests format views
-  and reserves writes for possible aliases. Prove an upgrade preserves every
-  mip and bound alias before removing those flags.
+* With MIX_METAL_MINIMAL_USAGE=1, BC textures omit PixelFormatView because
+  the cache permits only identical formats and linear/sRGB twins. Committed
+  2D color targets without UAV access omit ShaderWrite when storage matches.
+  Partial and exact integer clears use a writable tile up to 256×256 per
+  format per segment, blitted into the selected mip, slices and rectangles.
+  No bound handle is replaced. Placed aliases, packed conversions and volumes
+  retain their existing write policy. Uncompressed reinterpretations keep
+  PixelFormatView. Validate the two minimal_usage tests on Metal with both
+  switch values before comparing GPU times and wired memory.
 * pat-icb-indirect needs density measurements, indexed bounds tests and a
   direct fallback. No new ICB path is enabled.
 * A general console instruction prepass beyond the known sites still needs
@@ -63,6 +69,8 @@ compares draws with and without a shorter guest view inside a larger wrap.
 ```sh
 sh tools/macos/test-wine.sh -p mix_gpu --lib bvh_node_type_branches_match_the_cpu_reference_on_metal -- --nocapture
 sh tools/macos/test-wine.sh -p mix_gpu --lib indirect_draws_run_their_records_up_to_the_count -- --nocapture
+MIX_METAL_MINIMAL_USAGE=0 sh tools/macos/test-wine.sh -p mix_gpu --lib minimal_usage -- --nocapture
+MIX_METAL_MINIMAL_USAGE=1 sh tools/macos/test-wine.sh -p mix_gpu --lib minimal_usage -- --nocapture
 MIX_METAL_MINIMAL_USAGE=1 sh tools/macos/test-wine.sh -p mix_gpu --lib null_views_name_a_texture_of_their_type_and_kind -- --nocapture
 python3 tools/macos/bench/playbook.py --start "$T0" "$EXE"
 ```

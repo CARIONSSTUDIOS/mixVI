@@ -4499,7 +4499,7 @@ impl Recording {
             kind: kind::TWO, format, width: u64::from(w), height: u64::from(h),
             usage: 1 | 2, storage: 2, ..Default::default()
         }) else { return };
-        self.current.temp_buffers.push(super::TempBuffer(mirror.handle));
+        self.current.temp_resources.push(super::TempResource(mirror.handle));
         let Some(buffer) = metal.new_buffer(len as usize) else { return };
         self.current.stream.barrier();
         self.current.stream.sync_depth(mode, view, mirror.handle, w, h);

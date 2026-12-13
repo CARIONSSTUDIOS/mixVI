@@ -3528,11 +3528,6 @@ fn null_view(desc: Option<&[u32; 10]>, unordered: bool) -> Entry {
     Entry { view: null_texture(kind, dxgi, unordered).unwrap_or(0), ..Entry::default() }
 }
 
-fn minimal_texture_usage() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("MIX_METAL_MINIMAL_USAGE"))
-}
-
 /// A 1×1 texture of Metal type `kind` over zeros of ours, of DXGI format
 /// `dxgi`'s kind (float, unsigned or signed): what null views of that type
 /// name. A null SRV must never read back a write into a null UAV. In
@@ -3546,7 +3541,7 @@ fn null_texture(kind: u64, dxgi: u32, unordered: bool) -> Option<u64> {
         Some(true) => (2usize, mtl::RGBA32_SINT),
         None => (0usize, mtl::RGBA32_FLOAT),
     };
-    let minimal = minimal_texture_usage();
+    let minimal = crate::metal::texture::minimal_usage();
     let read_only = minimal && !unordered;
     let fk = fk + if read_only { 3 } else { 0 };
     if let Some(cell) = FAST_NULLS.get(kind as usize).and_then(|row| row.get(fk)) {
@@ -5482,7 +5477,7 @@ mod tests {
         let uav = null_view(Some(&srv(42, 4)), true).view;
         assert_ne!(uav, 0);
         assert_eq!(uav, null_view(Some(&srv(42, 4)), true).view);
-        assert_eq!(uav != ids[0], minimal_texture_usage());
+        assert_eq!(uav != ids[0], crate::metal::texture::minimal_usage());
         assert_eq!(null_view(Some(&srv(42, 4)), false).view, ids[0]);
         // A null typed buffer view: no range, a texture buffer.
         let b = null_view(Some(&srv(42, 1)), false);

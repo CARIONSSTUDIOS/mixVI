@@ -256,7 +256,7 @@ pub(crate) fn raise_now(t: &Arc<MetalTexture>, level: u32) -> Option<Arc<MetalTe
     let viewed = t.min_viewed_mip.load(Ordering::Acquire);
     let first = level.min(u32::from(viewed));
     FORCED.with(|c| c.set(Some((first, t.needed.load(Ordering::Relaxed)))));
-    let made = make_with_mip_policy(t.memory, &desc, t.usage, false, false);
+    let made = make_with_mip_policy(t.memory, &desc, t.usage, false, false, false);
     FORCED.with(|c| c.set(None));
     let Some(made) = made else {
         NO_ROOM.fetch_add(1, Ordering::Relaxed);
@@ -329,7 +329,7 @@ fn build(old: &Arc<MetalTexture>, trim: bool, frame: u64) -> Result<Build, bool>
     }
     let sampled = old.needed.load(Ordering::Relaxed);
     FORCED.with(|c| c.set(Some((first, sampled))));
-    let made = make_with_mip_policy(old.memory, &desc, old.usage, false, false);
+    let made = make_with_mip_policy(old.memory, &desc, old.usage, false, false, false);
     FORCED.with(|c| c.set(None));
     let made = made.ok_or(true)?;
     if made.first_mip != first {
@@ -567,7 +567,7 @@ pub(crate) fn whole_for_gpu(t: &Arc<MetalTexture>) -> Option<(Arc<MetalTexture>,
     let carry = t.gpu_written.load(Ordering::Acquire);
     let desc = t.made_desc?;
     FORCED.with(|c| c.set(Some((0, true))));
-    let made = make_with_mip_policy(t.memory, &desc, t.usage, false, false);
+    let made = make_with_mip_policy(t.memory, &desc, t.usage, false, false, false);
     FORCED.with(|c| c.set(None));
     let Some(made) = made else {
         GPU_REFUSED.fetch_add(1, Ordering::Relaxed);

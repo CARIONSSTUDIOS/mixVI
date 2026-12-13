@@ -2344,7 +2344,7 @@ fn storage_pixel(desc: &ResourceDesc) -> u64 {
 /// The Metal texture for title texture `resource`, made on first use.
 pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
     let (memory, desc) = crate::resource::texture_memory(resource)?;
-    texture_of(memory as usize, &desc)
+    lookup_texture(memory as usize, &desc, resource)
 }
 
 /// The texture already made for title texture `resource`, `None` when none
@@ -2371,13 +2371,13 @@ pub(crate) fn texture_if_made(resource: This) -> Option<Arc<MetalTexture>> {
 /// format (block formats of another class), made on first use.
 pub(crate) fn texture_as(resource: This, dxgi: u32) -> Option<Arc<MetalTexture>> {
     let (memory, mut desc) = crate::resource::texture_memory(resource)?;
-    let own = texture_of(memory as usize, &desc)?;
+    let own = lookup_texture(memory as usize, &desc, resource)?;
     let wanted = format::pixel(crate::resource::pc_format(dxgi));
     if dxgi == 0 || wanted == mtl::INVALID || format::view_compatible(own.format, wanted) {
         return Some(own);
     }
     desc.format = dxgi;
-    texture_of(memory as usize, &desc)
+    lookup_texture(memory as usize, &desc, resource)
 }
 
 /// Whether copies are made only for what a draw samples, and freed when no
@@ -2909,7 +2909,7 @@ pub(crate) fn promote_bake_copy(
             }
             return None;
         }
-        let Some(made) = make_with_mip_policy(current.memory, desc, current.usage, false, true) else {
+        let Some(made) = make_with_mip_policy(current.memory, desc, current.usage, false, true, false) else {
             if REFUSED.fetch_add(1, Ordering::Relaxed) < 32 {
                 tracing::info!(memory = old.memory, first_mip = old.first_mip,
                     "metal GPU compression: full destination allocation failed");
@@ -2952,7 +2952,12 @@ fn refused_sampled(is_target_desc: bool, kind: crate::sampled_off::Kind, t: &Met
     true
 }
 
+#[cfg(test)]
 fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
+    lookup_texture(memory, desc, std::ptr::null())
+}
+
+fn lookup_texture(memory: usize, desc: &ResourceDesc, resource: This) -> Option<Arc<MetalTexture>> {
     // A recording thread's whole wait on the frame path is here: the texture
     // map, larp's handle state and the slot it rebuilds (stall_watch).
     let _at = crate::stall_watch::enter(crate::stall_watch::Site::Resolve);
@@ -3188,7 +3193,8 @@ fn texture_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
         }
         crate::texcache_stats::miss();
         MISSES.fetch_add(1, Ordering::Relaxed);
-        let Some(made) = make(memory, desc, more, alias_pool) else {
+        let owned = minimal_usage() && !alias_pool && is_target_desc && crate::resource::committed_texture(resource);
+        let Some(made) = make_with_mip_policy(memory, desc, more, alias_pool, false, owned) else {
             drop(guard);
             // mac: `WAS_REFUSED` is the thread's and is sticky, so the answer
             // kept below is what this call leaves the caller reading: the
@@ -3402,20 +3408,26 @@ pub(crate) fn remade() -> (u64, u64) {
     (list.len() as u64, list.iter().map(|(_, t, _)| t.est_bytes).sum())
 }
 
-/// `MTLTextureUsage` for a resource: shader read and pixel-format views,
-/// render target for render targets and depth, shader write for unordered
-/// access.
+pub(crate) fn minimal_usage() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MIX_METAL_MINIMAL_USAGE"))
+}
+
+/// The lookup and allocation must agree on required usage. Compressed
+/// classes permit only identical formats and linear/sRGB twins, which
+/// Metal allows without PixelFormatView. Retain it for reinterpretation.
 fn usage_for(desc: &ResourceDesc) -> u64 {
     let raw = storage_pixel(desc);
     let writable = format::shader_writable(raw) || (raw == mtl::RGB9E5_FLOAT && desc.sample_count.max(1) == 1);
-    1 | 0x10
+    let views = if minimal_usage() && format::compressed(raw) { 0 } else { 0x10 };
+    1 | views
         | if desc.flags & (RENDER_TARGET | DEPTH_FLAG) != 0 { 4 } else { 0 }
         | if desc.flags & UNORDERED != 0 && writable { 2 } else { 0 }
 }
 
-/// A texture for `desc` at `memory`, with `more` usage than it needs.
+#[cfg(test)]
 fn make(memory: usize, desc: &ResourceDesc, more: u64, alias_pool: bool) -> Option<MetalTexture> {
-    make_with_mip_policy(memory, desc, more, alias_pool, false)
+    make_with_mip_policy(memory, desc, more, alias_pool, false, false)
 }
 
 fn make_with_mip_policy(
@@ -3424,6 +3436,7 @@ fn make_with_mip_policy(
     more: u64,
     alias_pool: bool,
     require_full_mips: bool,
+    owned: bool,
 ) -> Option<MetalTexture> {
     let m = super::metal()?;
     let raw_format = storage_pixel(desc);
@@ -3452,13 +3465,14 @@ fn make_with_mip_policy(
         TEXTURE_3D => kind::THREE,
         _ => return None,
     };
-    // Shader read, pixel-format views; render target; shader write.
-    // Give single-sample render/UAV/RGB9E5 textures `MTLTextureUsageShaderWrite`
-    // upfront so aliased UAVs never force a remake, while leaving depth/stencil
-    // and read-only sampled textures without ShaderWrite so Apple Silicon keeps
-    // lossless compression (and never requests invalid depth ShaderWrite).
+    // A committed 2D colour attachment with no UAV flag can use a
+    // temporary writable clear surface. Aliases, packed conversions,
+    // volumes and actual UAVs must still be writable before first bind.
+    let attachment_only = owned && desc.dimension == TEXTURE_2D
+        && desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) == RENDER_TARGET
+        && format == pixel(desc) && more == 0;
     let target = desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0 || more & 4 != 0;
-    let upfront_write = if samples == 1
+    let upfront_write = if !attachment_only && samples == 1
         && (target || raw_format == mtl::RGB9E5_FLOAT)
         && format::shader_writable(format)
     {
@@ -7618,6 +7632,29 @@ mod tests {
                     assert_eq!(reused.0.swizzle, full.unwrap_or(desc.layout), "{desc:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn minimal_usage_matches_committed_texture_capabilities() {
+        if super::super::metal().is_none() {
+            println!("SKIPPED minimal_usage: no Metal bridge");
+            return;
+        }
+        for (dxgi, flags, expected) in [
+            (28, RENDER_TARGET, if minimal_usage() { 0x15 } else { 0x17 }),
+            (28, RENDER_TARGET | UNORDERED, 0x17),
+            (71, 0, if minimal_usage() { 1 } else { 0x11 }),
+        ] {
+            let resource = crate::resource::test_texture_flags(64, 64, dxgi, 0, flags);
+            let t = texture(resource).unwrap();
+            assert_eq!(t.usage, expected, "format {dxgi}, flags {flags}");
+            assert_eq!(texture(resource).unwrap().handle, t.handle);
+            if dxgi == 71 {
+                let twin = format::pixel(72);
+                assert!(t.view((twin, kind::TWO, 0, 1, 0, 1, 0)).is_some());
+            }
+            crate::object::release(resource);
         }
     }
 

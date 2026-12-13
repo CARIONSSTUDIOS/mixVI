@@ -89,10 +89,10 @@ impl Drop for RectExpand {
     }
 }
 
-/// A temporary Metal buffer kept alive until its owning segment finishes on the GPU.
-struct TempBuffer(Handle);
+/// A temporary Metal resource kept alive until its owning segment finishes on the GPU.
+struct TempResource(Handle);
 
-impl Drop for TempBuffer {
+impl Drop for TempResource {
     fn drop(&mut self) {
         if self.0 != 0
             && let Some(m) = crate::metal::metal()
@@ -214,8 +214,9 @@ pub(crate) struct Segment {
     /// Title memory ranges written directly on the GPU (`copy_memory`, `t2b`),
     /// notified to `crate::watch` once the segment finishes.
     gpu_writes: Vec<(usize, usize)>,
-    /// Temporary GPU buffers (e.g. uncompressed <-> BC texture copies).
-    temp_buffers: Vec<TempBuffer>,
+    /// Temporary GPU buffers retained through completion.
+    temp_resources: Vec<TempResource>,
+    clear_tiles: Vec<(u64, u32, TempResource)>,
     /// List upload allocations (0x4a0) kept alive until this segment finishes on the GPU.
     uploads: Vec<Arc<super::Upload>>,
     /// The wraps and spans its commands name, kept alive while it lives.
@@ -3836,6 +3837,50 @@ fn clear_words(view_format: u64, type_off: u64, colour: [f32; 4]) -> [u32; 4] {
     }
 }
 
+/// Fill a bounded tile once, then blit just the requested rectangles into
+/// the attachment view. Neither the texture ID nor any other mip changes.
+fn clear_by_blit(
+    segment: &mut Segment, attachment: Attachment, format: u64, slices: u32,
+    size: (u32, u32), rects: &[super::Rect], mode: u64, values: [u32; 4],
+) -> Option<()> {
+    let (scratch, side) = match segment.clear_tiles.iter().find(|entry| entry.0 == format) {
+        Some((_, side, resource)) => (resource.0, *side),
+        None => {
+            let metal = crate::metal::metal()?;
+            let (scratch, side) = [256u32, 64, 16].into_iter().find_map(|side| {
+                let texture = metal.texture(crate::metal::TextureArgs {
+                    kind: crate::metal::texture::kind::TWO,
+                    format, width: side.into(), height: side.into(),
+                    usage: 2, storage: 2, ..Default::default()
+                })?;
+                Some((texture.handle, side))
+            })?;
+            segment.clear_tiles.push((format, side, TempResource(scratch)));
+            (scratch, side)
+        }
+    };
+    let stream = &mut segment.stream;
+    stream.clear_uav(mode, scratch, 0, u64::from(side) | (u64::from(side) << 32), 1, values);
+    stream.barrier();
+    for rect in rects {
+        let right = (rect.right.max(0) as u32).min(size.0);
+        let bottom = (rect.bottom.max(0) as u32).min(size.1);
+        for y in (rect.top.max(0) as u32..bottom).step_by(side as usize) {
+            for x in (rect.left.max(0) as u32..right).step_by(side as usize) {
+                for layer in 0..slices {
+                    stream.copy_texture_region(
+                        (scratch, 0, 0), [0; 3],
+                        [(right - x).min(side), (bottom - y).min(side), 1],
+                        (attachment.texture, attachment.level.into(), u32::from(attachment.slice) + layer),
+                        [x, y, 0], false,
+                    );
+                }
+            }
+        }
+    }
+    Some(())
+}
+
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const super::Rect) {
     let Some(record) = crate::descriptor::rtv_record(handle) else { return };
     // SAFETY: four floats.
@@ -3867,7 +3912,10 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
             // (R32_UINT cleared to +inf, which D3D saturates to all
             // ones) is written as integers instead.
             let inexact = type_off != 0 && colour.iter().any(|c| c.is_nan() || c.abs() >= 16_777_216.0);
-            if (!full_clear || inexact) && format::shader_writable(view_format) && t.usage & 2 != 0 {
+            let tile_clear = crate::metal::texture::minimal_usage() && t.usage & 2 == 0
+                && t.samples == 1 && format::shader_writable(t.format)
+                && matches!(t.kind, crate::metal::texture::kind::TWO | crate::metal::texture::kind::TWO_ARRAY);
+            if (!full_clear || inexact) && format::shader_writable(view_format) && (tile_clear || t.usage & 2 != 0) {
                 let rects: &[super::Rect] = if full_clear {
                     &[super::Rect { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 }]
                 } else {
@@ -3875,6 +3923,14 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                 };
                 r.end_pass();
                 r.flush_clears_for_handle(t.handle);
+                if tile_clear {
+                    let values = clear_words(view_format, type_off, colour);
+                    if clear_by_blit(&mut r.current, a, view_format, slice_count, size, rects, 1 + type_off, values).is_none() {
+                        tracing::warn!(view_format, "metal: unable to allocate a clear tile");
+                    }
+                    r.current.keep.push(t);
+                    return;
+                }
                 let kind = if slice_count > 1 && t.kind != crate::metal::texture::kind::THREE {
                     crate::metal::texture::kind::TWO_ARRAY
                 } else if t.kind == crate::metal::texture::kind::THREE {
@@ -4683,7 +4739,7 @@ impl Recording {
                         Self::probe_block_upload(&from, &to, to_level, to_slice, dst_size);
                     }
                     self.current.keep.extend([from, to]);
-                    self.current.temp_buffers.push(TempBuffer(buf.handle));
+                    self.current.temp_resources.push(TempResource(buf.handle));
                     return true;
                 }
                 let whole = level_size(&from, level);
@@ -5636,6 +5692,51 @@ mod tests {
     use super::*;
     use super::super::CopyLocation;
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
+    #[test]
+    fn minimal_usage_clear_preserves_mips_slices_and_edges() {
+        use super::super::Rect;
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED minimal_usage_clear: no Metal bridge");
+            return;
+        };
+        let errors = m.errors();
+        let format = format::mtl::R32_UINT;
+        let target = m.texture(crate::metal::TextureArgs {
+            kind: crate::metal::texture::kind::TWO_ARRAY,
+            format, width: 600, height: 16, levels: 2, layers: 2,
+            usage: 1 | 4, storage: 2, ..Default::default()
+        }).unwrap();
+        let mut segment = Segment::default();
+        let mut a = Attachment { texture: target.handle, ..Default::default() };
+        let full = Rect { left: 0, top: 0, right: 600, bottom: 16 };
+        for level in 0..2 {
+            a.level = level;
+            clear_by_blit(&mut segment, a, format, 2, (600 >> level, 16 >> level),
+                std::slice::from_ref(&full), 2, [7; 4]).unwrap();
+        }
+        a.slice = 1;
+        let partial = Rect { left: 3, top: -2, right: 400, bottom: 5 };
+        clear_by_blit(&mut segment, a, format, 1, (300, 8), &[partial], 2, [u32::MAX; 4]).unwrap();
+        assert_eq!(segment.clear_tiles.len(), 1);
+        let points = [(0, 1, 4, 1, 7), (1, 0, 4, 1, 7), (1, 1, 2, 1, 7),
+            (1, 1, 3, 0, u32::MAX), (1, 1, 299, 4, u32::MAX), (1, 1, 299, 5, 7)];
+        let out = m.new_buffer(65536).unwrap();
+        for (i, &(level, slice, x, y, _)) in points.iter().enumerate() {
+            segment.stream.download(target.handle, level, slice, [x, y, 0], [1; 3],
+                out.handle, (i * 256) as u64, 256, 256);
+        }
+        let serial = m.submit(&mut segment.stream).unwrap();
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert_eq!(m.errors(), errors);
+        for (i, &(_, _, _, _, expected)) in points.iter().enumerate() {
+            // SAFETY: completed downloads occupy distinct aligned slots inside out.
+            let actual = unsafe { (out.cpu as *const u32).add(i * 64).read() };
+            assert_eq!(actual, expected, "point {i}");
+        }
+        m.release(out.handle);
+        m.release(target.handle);
+    }
+
     #[test]
     fn partial_clears_of_integer_views_take_the_closest_value_in_each_channel() {
         use super::clear_words;

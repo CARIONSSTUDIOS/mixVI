@@ -1,0 +1,79 @@
+name: Test Results
+description: Submit hardware, Wine, or gameplay test results for mixVI
+title: "[Test] <Mac model> - <short summary>"
+labels: ["test-results"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing **mixVI**! Please fill out the fields below.
+        **Important:** Do not attach game files, keys, dumps, full runtime logs, or screenshots of game content. Redact any personal usernames or local paths.
+
+  - type: input
+    id: commit
+    attributes:
+      label: Commit or Branch
+      description: Git commit hash or branch name you tested
+      placeholder: e.g. c64568f (main)
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Mac Model, Chip & Unified Memory
+      placeholder: e.g. MacBook Pro 14" (M4, 16 GB)
+    validations:
+      required: true
+
+  - type: input
+    id: macos
+    attributes:
+      label: macOS Version
+      placeholder: e.g. macOS 15.3
+    validations:
+      required: true
+
+  - type: dropdown
+    id: test_type
+    attributes:
+      label: Test Type
+      options:
+        - "cargo test --workspace"
+        - "tools/macos/test-wine.sh --workspace"
+        - "Gameplay / Launcher run"
+        - "Benchmark / Reproduction route"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: result
+    attributes:
+      label: Outcome
+      options:
+        - "Pass"
+        - "Partial / Warnings"
+        - "Fail / Crash / Hang"
+    validations:
+      required: true
+
+  - type: input
+    id: scene
+    attributes:
+      label: Scene / Route & Elapsed Time (if gameplay)
+      placeholder: e.g. Opening / Bank route, 5m30s, ~28 FPS
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary & Observations
+      description: What worked, what failed, and any relevant MIX_* switches used.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted Log Excerpt (optional)
+      description: Smallest relevant log excerpt with usernames, local paths, and identifiers redacted.
+      render: text

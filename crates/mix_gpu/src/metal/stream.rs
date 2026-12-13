@@ -442,6 +442,12 @@ impl Stream {
         self.push(Kind::Indirect, &words);
     }
 
+    /// The indexed and indexed-geometry layouts both reserve operand 15.
+    pub(crate) fn bound_indirect_indices(&mut self, bytes: u32, wide: bool) {
+        debug_assert!(matches!(self.words[self.last_op], 1 | 5));
+        self.words[self.last_op + 15] = u64::from(crate::encode_state::index_limit(bytes, wide));
+    }
+
     pub(crate) fn probe_clamped_mesh(&mut self, destination: Handle, records: u32) {
         self.push(Kind::ProbeClampedMesh, &[destination, u64::from(records)]);
     }

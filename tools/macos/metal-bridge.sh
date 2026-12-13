@@ -102,7 +102,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 31
+#define ABI 32
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -5518,9 +5518,15 @@ static u64 first_pipeline(const u64 *w, u64 at, u64 words, int render)
 static const char *CLAMP_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
-    "static uint clamped(device const uint *a, device uint *d, uint kind, uint widest, uint vertices) {\n"
+    "static uint clamped(device const uint *a, device uint *d, uint kind, uint widest, uint vertices, uint limit) {\n"
     "    if (kind <= 1 || kind >= 4) {\n"
     "        uint indexed = (kind == 1 || kind == 5) ? 1u : 0u;\n"
+    "        // The bound is one plus the view capacity. Reject the whole record\n"
+    "        // before charging its budget, including the geometry dispatch.\n"
+    "        if (indexed && limit && (a[2] >= limit || a[0] >= limit - a[2])) {\n"
+    "            for (uint j = 0; j < (kind == 5 ? 8u : 5u); ++j) d[j] = 0;\n"
+    "            return 0;\n"
+    "        }\n"
     "        uint count = min(a[0], 1u << 24);\n"
     "        uint instances = min(a[1], (1u << 26) / max(count, 1u));\n"
     "        d[0] = count; d[1] = instances; d[2] = a[2]; d[3] = a[3]; d[4] = indexed ? a[4] : 0;\n"
@@ -5545,7 +5551,7 @@ static const char *CLAMP_SOURCE =
     "struct ClampJob {\n"
     "    ulong in_gpu;\n"
     "    ulong count_gpu;\n"
-    "    uint out_off, kind, stride, records, counted, widest, vertices, _pad;\n"
+    "    uint out_off, kind, stride, records, counted, widest, vertices, index_limit;\n"
     "};\n"
     "kernel void clamp_batch(device const ClampJob *jobs [[buffer(0)]], device atomic_uint *budget [[buffer(1)]],\n"
     "                        device uchar *dest_base [[buffer(2)]], uint tg [[threadgroup_position_in_grid]],\n"
@@ -5561,7 +5567,7 @@ static const char *CLAMP_SOURCE =
     "        uint record = tile * 64 + lane;\n"
     "        device uint *d = dest + record * words;\n"
     "        uint cost = 0;\n"
-    "        if (record < walked) cost = clamped((device const uint *)(args + record * r.stride), d, r.kind, r.widest, r.vertices);\n"
+    "        if (record < walked) cost = clamped((device const uint *)(args + ulong(record) * r.stride), d, r.kind, r.widest, r.vertices, r.index_limit);\n"
     "        else if (record < r.records) {\n"
     "            for (uint j = 0; j < words; j++) d[j] = 0;\n"
     "        }\n"
@@ -6352,7 +6358,7 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
 struct clamp_job {
     u64 in_gpu;
     u64 count_gpu;
-    uint32_t out_off, kind, stride, records, counted, widest, vertices, _pad;
+    uint32_t out_off, kind, stride, records, counted, widest, vertices, index_limit;
 };
 _Static_assert(sizeof(struct clamp_job) == 48, "clamp_job must match MSL ClampJob (48 bytes)");
 
@@ -7000,7 +7006,7 @@ static NTSTATUS submit(void *p)
                                             .counted = co[5] != 0,
                                             .widest = (uint32_t)co[7],
                                             .vertices = 0,
-                                            ._pad = 0,
+                                            .index_limit = 0,
                                         };
                                         clamped_at[sk] = out_off;
                                     }
@@ -7324,7 +7330,7 @@ static NTSTATUS submit(void *p)
                                         .counted = c[5] != 0,
                                         .widest = (uint32_t)c[7],
                                         .vertices = (uint32_t)(c[0] >= 4 ? c[8] : 0),
-                                        ._pad = 0,
+                                        .index_limit = (uint32_t)c[15],
                                     };
                                     clamped_at[k] = out_off;
                                 }

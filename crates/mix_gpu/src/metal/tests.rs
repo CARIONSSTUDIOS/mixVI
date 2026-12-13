@@ -1778,9 +1778,17 @@ fn indirect_draws_run_their_records_up_to_the_count() {
     words[0x304 / 4] = 3;
     // The indices, 16-bit, at 0x400.
     memory.bytes()[0x400..0x406].copy_from_slice(&[0, 0, 1, 0, 2, 0]);
+    // A second valid triangle in the wrap, outside the six-byte guest
+    // view. The third record may draw it only in the unbounded control.
+    memory.bytes().copy_within(0x400..0x406, 0x406);
+    memory.words()[0x100 / 4 + 2 * 5 + 2] = 3;
     let colour = [0.125f32, 0.25, 0.0625, 0.25];
     let arguments: Vec<u8> = colour.iter().flat_map(|c| c.to_le_bytes()).collect();
-    for (indexed, want) in [(false, [64u8, 128, 32, 128]), (true, [96, 191, 48, 191])] {
+    for (indexed, bounded, want) in [
+        (false, false, [64u8, 128, 32, 128]),
+        (true, false, [96, 191, 48, 191]),
+        (true, true, [64, 128, 32, 128]),
+    ] {
         let target = m
             .texture(TextureArgs { kind: 2, format: RGBA8_UNORM, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
             .expect("target");
@@ -1796,6 +1804,9 @@ fn indirect_draws_run_their_records_up_to_the_count() {
         if indexed {
             let what = stream::Indirect::Indexed { primitive: TRIANGLE, wide: false, index: (w.handle, 0x400) };
             s.indirect(what, (w.handle, 0x100), 20, 4, Some((w.handle, 0x304)), 1 << 20);
+            if bounded {
+                s.bound_indirect_indices(6, false);
+            }
         } else {
             s.indirect(stream::Indirect::Draw { primitive: TRIANGLE }, (w.handle, 0), 16, 4, Some((w.handle, 0x300)), 1 << 20);
         }
@@ -1806,7 +1817,7 @@ fn indirect_draws_run_their_records_up_to_the_count() {
         let mut pixels = vec![0u8; 64 * 64 * 4];
         m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
         let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
-        assert_eq!(wrong, 0, "indexed {indexed}: {wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
+        assert_eq!(wrong, 0, "indexed {indexed}, bounded {bounded}: {wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
         m.release(target.handle);
     }
     m.release(w.handle);

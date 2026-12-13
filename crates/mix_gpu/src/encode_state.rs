@@ -204,9 +204,44 @@ pub(crate) fn indirect_path(kind: u64, records: u64, counted: bool, arguments: u
     }
 }
 
+/// A Metal wrap can span several guest resources. Check the actual buffer
+/// view before translating, even if the adjacent bytes would be mapped.
+pub(crate) fn indirect_address(base: u64, size: u64, offset: u64, bytes: u64) -> Option<u64> {
+    if base == 0 || offset.checked_add(bytes)? > size {
+        return None;
+    }
+    let first = base.checked_add(offset)?;
+    first.checked_add(bytes)?;
+    Some(first)
+}
+
+/// Operand 15 for indexed draws. Zero is the old, unguarded path. A
+/// zero-length view needs its own encoding. Guest sizes fit in 32 bits.
+pub(crate) fn index_limit(bytes: u32, wide: bool) -> u32 {
+    1 + bytes / if wide { 4 } else { 2 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indirect_reads_stay_inside_the_guest_buffer() {
+        assert_eq!(indirect_address(100, 24, 4, 20), Some(104));
+        assert_eq!(indirect_address(100, 24, 5, 20), None);
+        assert_eq!(indirect_address(100, 24, 21, 4), None);
+        assert_eq!(indirect_address(0, 24, 4, 4), None);
+        assert_eq!(indirect_address(1, u64::MAX, u64::MAX, 4), None);
+        assert_eq!(indirect_address(u64::MAX - 3, 24, 0, 4), None);
+    }
+
+    #[test]
+    fn index_limit_counts_only_whole_elements_and_reserves_zero() {
+        assert_eq!(index_limit(0, false), 1);
+        assert_eq!(index_limit(7, false), 4);
+        assert_eq!(index_limit(7, true), 2);
+        assert_eq!(index_limit(u32::MAX, false), 1 << 31);
+    }
 
     fn open() -> PassState {
         PassState::default()

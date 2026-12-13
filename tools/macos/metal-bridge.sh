@@ -102,7 +102,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 31
+#define ABI 32
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -123,6 +123,19 @@ static int ir_trial_on(const char *name)
 static id<MTLFence> fence;
 #define RES_SHARDS 32
 static id<MTLResidencySet> res_shards[RES_SHARDS];
+static int per_cb_residency;
+static int dedicated_writes, tight_heaps, minimal_usage;
+
+// The primary queue shares immutable shard handles. Attach after encoding,
+// outside residency_lock, including early and split presentation submits.
+static void commit_primary(id<MTLCommandBuffer> commands)
+{
+    if (per_cb_residency) {
+        for (int s = 0; s < RES_SHARDS; s++) [commands useResidencySet:res_shards[s]];
+    }
+    [commands commit];
+}
+
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 // Sharded residency sets: shard 0 holds pooled MTLHeaps (rarely modified after
 // boot); shards 1..RES_SHARDS-1 hold individual MTLBuffers/MTLTextures using an
@@ -386,6 +399,23 @@ static void init_cache(void)
                      ir_trial_on("MIX_METAL_IR_NOT_COHERENT") ? "-notcoherent" : "",
                      ir_trial_on("MIX_METAL_IR_NO_YIELD") ? "-noyield" : "",
                      ir_trial_on("MIX_METAL_IR_NO_INVARIANCE") ? "-noinv" : ""];
+    // Explicit family overrides can change the converter even when the
+    // NO_BOUNDS trial is off. Keep those outputs out of the default cache.
+    if (!ir_trial_on("MIX_METAL_IR_NO_BOUNDS") && getenv("MIX_METAL_BOUNDS")) {
+        tag = [tag stringByAppendingString:strcmp(getenv("MIX_METAL_BOUNDS"), "0") ? @"-checked" : @"-unchecked"];
+    }
+    if (ir_trial_on("MIX_MSC_SERIAL")) {
+        const char *path = getenv("MIX_MSC_LIB");
+        struct stat st;
+        if (!path || stat(path, &st) != 0) return; // no reliable disk cache identity
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(path, (CC_LONG)strlen(path), digest);
+        uint64_t path_id;
+        memcpy(&path_id, digest, sizeof(path_id));
+        tag = [tag stringByAppendingFormat:@"-msc-%llx-%lld-%lld-%ld",
+               (unsigned long long)path_id, (long long)st.st_size,
+               (long long)st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec];
+    }
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_root = root;
@@ -450,6 +480,11 @@ static void init_cache(void)
     if (archive_limited) {
         fprintf(stderr, "mix_metal: %d of %d binary archive shards opened at init, the rest on demand "
                         "(MIX_METAL_ARCHIVE_SHARDS)\n", archive_eager, archive_shards);
+    }
+    if (ir_trial_on("MIX_METAL_ARCHIVE_READ_ONLY")) {
+        archive_save_queue = nil;
+        fprintf(stderr, "mix_metal: binary archives read-only (%d shards)\n", archive_shards);
+        return;
     }
     // The optional writer owns only shards 32..99. Existing launchers can
     // keep using the first 32, even while another process records additions.
@@ -1838,6 +1873,11 @@ static NTSTATUS init(void *p)
                 fprintf(stderr, "mix_metal: MIX_METAL_NO_APP_NAP=1: App Nap held off (%s)\n", no_app_nap ? "on" : "refused");
             }
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
+            minimal_usage = ir_trial_on("MIX_METAL_MINIMAL_USAGE");
+            dedicated_writes = ir_trial_on("MIX_METAL_DEDICATED_WRITES");
+            tight_heaps = ir_trial_on("MIX_METAL_TIGHT_HEAPS");
+            per_cb_residency = ir_trial_on("MIX_METAL_CB_RESIDENCY") && !getenv("MTL_SHADER_VALIDATION");
+            fprintf(stderr, "mix_metal: residency on %s\n", per_cb_residency ? "command buffers" : "queue");
             event = [device newSharedEvent];
             chain_event = [device newEvent];
             fence = [device newFence];
@@ -1847,7 +1887,7 @@ static NTSTATUS init(void *p)
                 rd.initialCapacity = (s == 0) ? 512 : 128;
                 NSError *e = nil;
                 res_shards[s] = [device newResidencySetWithDescriptor:rd error:&e];
-                if (res_shards[s]) {
+                if (res_shards[s] && !per_cb_residency) {
                     [res_shards[s] requestResidency];
                     [queue addResidencySet:res_shards[s]];
                 }
@@ -2441,6 +2481,7 @@ static BOOL request_input_toggle(struct input_toggle *control)
     sender.state = next ? NSControlStateValueOn : NSControlStateValueOff;
 }
 - (void)toggleFrameGen:(NSMenuItem *)sender {
+    if (ir_trial_on("MIX_PLAYBOOK_BENCH")) return;
     int next = framegen_enabled() ? 0 : 1;
     atomic_store(&framegen_state, next);
     sender.state = next ? NSControlStateValueOn : NSControlStateValueOff;
@@ -3993,8 +4034,10 @@ static NTSTATUS present(void *p)
                 present_src.pixelFormat, MTLPixelFormatBGRA8Unorm,
                 iw, ih, target.width, target.height);
             if (scaler) {
-                MTLTextureUsage out_usage = MTLTextureUsageShaderRead |
-                    MTLTextureUsageRenderTarget | scaler.outputTextureUsage;
+                // MetalFX owns output writes. The presenter samples or blits
+                // this texture and never binds it as a colour attachment.
+                MTLTextureUsage out_usage = MTLTextureUsageShaderRead | scaler.outputTextureUsage;
+                if (!minimal_usage) out_usage |= MTLTextureUsageRenderTarget;
                 id<MTLTexture> out = mfx_private_texture(
                     &mfx_output, &mfx_output_w, &mfx_output_h,
                     &mfx_output_fmt, &mfx_output_usage,
@@ -4035,7 +4078,7 @@ static NTSTATUS present(void *p)
                             if (done.status == MTLCommandBufferStatusError)
                                 report_presentation_error(done, PRESENT_SCALE_INPUT, mfx_frame);
                         }];
-                        [commands commit];
+                        commit_primary(commands);
                     }
                     id<MTLCommandBuffer> mfx_commands = [queue commandBuffer];
                     if (labels_enabled()) mfx_commands.label = @"metalfx";
@@ -4054,7 +4097,7 @@ static NTSTATUS present(void *p)
                             report_presentation_error(done, PRESENT_SCALE, mfx_frame);
                         }
                     }];
-                    [mfx_commands commit];
+                    commit_primary(mfx_commands);
                     commands = [queue commandBuffer];
                     present_src = out;
                     if (mfx_sharpen_strength > 0.0f && commands) {
@@ -4374,7 +4417,7 @@ static NTSTATUS present(void *p)
             [commands encodeSignalEvent:event value:pserial];
         }
         if (drawable) [commands presentDrawable:drawable];
-        [commands commit];
+        commit_primary(commands);
         os_unfair_lock_lock(&residency_lock);
         if (residency_added || (residency_removed && (residency_removed >= 64 || (a->frame & 15) == 0))) {
             residency_commit_locked();
@@ -4637,6 +4680,17 @@ static struct {
 } ir;
 static pthread_mutex_t converter_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// Protect compiler objects through reflection and destruction. The loader
+// mutex only protects symbol lookup. Never hold either lock on cache hits.
+static pthread_mutex_t msc_lock = PTHREAD_MUTEX_INITIALIZER;
+static void finish_msc(bool *locked)
+{
+    if (*locked) {
+        pthread_mutex_unlock(&msc_lock);
+        *locked = false;
+    }
+}
+
 static int load_converter(char *err, size_t errlen)
 {
     pthread_mutex_lock(&converter_lock);
@@ -4833,7 +4887,13 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     // 3. Cache miss: run Apple's DXIL-to-Metal-IR converter.
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
+        bool serial __attribute__((cleanup(finish_msc))) = ir_trial_on("MIX_MSC_SERIAL");
+        if (serial) pthread_mutex_lock(&msc_lock);
         IRCompiler *compiler = ir.CompilerCreate();
+        if (!compiler) {
+            snprintf(err, errlen, "could not create Metal IR compiler");
+            return nil;
+        }
         configure(compiler);
         if (dual) {
             if (!ir.DualSource) {
@@ -4896,6 +4956,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
         ir.ObjectDestroy(out);
         ir.ObjectDestroy(in);
         ir.CompilerDestroy(compiler);
+        finish_msc(&serial);
         if (!bytes) {
             snprintf(err, errlen, "no metallib for stage %d", stage);
             return nil;
@@ -5460,9 +5521,15 @@ static u64 first_pipeline(const u64 *w, u64 at, u64 words, int render)
 static const char *CLAMP_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
-    "static uint clamped(device const uint *a, device uint *d, uint kind, uint widest, uint vertices) {\n"
+    "static uint clamped(device const uint *a, device uint *d, uint kind, uint widest, uint vertices, uint limit) {\n"
     "    if (kind <= 1 || kind >= 4) {\n"
     "        uint indexed = (kind == 1 || kind == 5) ? 1u : 0u;\n"
+    "        // The bound is one plus the view capacity. Reject the whole record\n"
+    "        // before charging its budget, including the geometry dispatch.\n"
+    "        if (indexed && limit && (a[2] >= limit || a[0] >= limit - a[2])) {\n"
+    "            for (uint j = 0; j < (kind == 5 ? 8u : 5u); ++j) d[j] = 0;\n"
+    "            return 0;\n"
+    "        }\n"
     "        uint count = min(a[0], 1u << 24);\n"
     "        uint instances = min(a[1], (1u << 26) / max(count, 1u));\n"
     "        d[0] = count; d[1] = instances; d[2] = a[2]; d[3] = a[3]; d[4] = indexed ? a[4] : 0;\n"
@@ -5487,7 +5554,7 @@ static const char *CLAMP_SOURCE =
     "struct ClampJob {\n"
     "    ulong in_gpu;\n"
     "    ulong count_gpu;\n"
-    "    uint out_off, kind, stride, records, counted, widest, vertices, _pad;\n"
+    "    uint out_off, kind, stride, records, counted, widest, vertices, index_limit;\n"
     "};\n"
     "kernel void clamp_batch(device const ClampJob *jobs [[buffer(0)]], device atomic_uint *budget [[buffer(1)]],\n"
     "                        device uchar *dest_base [[buffer(2)]], uint tg [[threadgroup_position_in_grid]],\n"
@@ -5503,7 +5570,7 @@ static const char *CLAMP_SOURCE =
     "        uint record = tile * 64 + lane;\n"
     "        device uint *d = dest + record * words;\n"
     "        uint cost = 0;\n"
-    "        if (record < walked) cost = clamped((device const uint *)(args + record * r.stride), d, r.kind, r.widest, r.vertices);\n"
+    "        if (record < walked) cost = clamped((device const uint *)(args + ulong(record) * r.stride), d, r.kind, r.widest, r.vertices, r.index_limit);\n"
     "        else if (record < r.records) {\n"
     "            for (uint j = 0; j < words; j++) d[j] = 0;\n"
     "        }\n"
@@ -6294,7 +6361,7 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
 struct clamp_job {
     u64 in_gpu;
     u64 count_gpu;
-    uint32_t out_off, kind, stride, records, counted, widest, vertices, _pad;
+    uint32_t out_off, kind, stride, records, counted, widest, vertices, index_limit;
 };
 _Static_assert(sizeof(struct clamp_job) == 48, "clamp_job must match MSL ClampJob (48 bytes)");
 
@@ -6942,7 +7009,7 @@ static NTSTATUS submit(void *p)
                                             .counted = co[5] != 0,
                                             .widest = (uint32_t)co[7],
                                             .vertices = 0,
-                                            ._pad = 0,
+                                            .index_limit = 0,
                                         };
                                         clamped_at[sk] = out_off;
                                     }
@@ -7266,7 +7333,7 @@ static NTSTATUS submit(void *p)
                                         .counted = c[5] != 0,
                                         .widest = (uint32_t)c[7],
                                         .vertices = (uint32_t)(c[0] >= 4 ? c[8] : 0),
-                                        ._pad = 0,
+                                        .index_limit = (uint32_t)c[15],
                                     };
                                     clamped_at[k] = out_off;
                                 }
@@ -8061,7 +8128,7 @@ static NTSTATUS submit(void *p)
             a->bad = at;
             [commands encodeSignalEvent:chain_event value:serial];
             [commands encodeSignalEvent:event value:serial];
-            [commands commit];
+            commit_primary(commands);
             if (pt_buf) { pt_give(pt_buf); free(pt_at); free(pt_ns); free(pt_pk); free(pt_pc); }
             return 0;
         }
@@ -8172,7 +8239,7 @@ static NTSTATUS submit(void *p)
                         first_compute, first_render);
             }];
         }
-        [commands commit];
+        commit_primary(commands);
         u64 ts5 = st_on ? now_ns() : 0;
         if (st_on) {
             pthread_mutex_lock(&submit_lock);
@@ -8245,6 +8312,32 @@ static const u64 TEX_FLAG_RT_POOL = 2ull;
 static const u64 TEX_FLAG_ALIAS_POOL = 4ull;
 static const u64 TEX_FLAG_LOW_MIP_POOL = 8ull;
 
+// Only transient aliases need heap recycling. Keep ordinary sampled
+// copies pooled, even when the writable texture trial is active.
+static int pool_texture(u64 flags, u64 usage, int isolate)
+{
+    if (flags & TEX_FLAG_EXCLUSIVE) return 0;
+    if (!isolate || (flags & TEX_FLAG_ALIAS_POOL)) return 1;
+    return !(usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite));
+}
+
+// Rosetta can report a 4 KiB heap requirement while the host accounts
+// allocations in 16 KiB pages. Both inputs are bounded by the pool caps.
+static u64 texture_heap_size(u64 required, u64 preferred, int tight)
+{
+    u64 bytes = required > preferred ? required : preferred;
+    return tight ? (bytes + 16383ull) & ~16383ull : bytes;
+}
+
+static u64 buffer_heap_size(u64 physical, u64 required, int tight)
+{
+    if (physical && physical <= (18ull << 30) && tight) {
+        // A larger section must still fit whole. Never split physical backing.
+        return required > (8ull << 20) ? required : (8ull << 20);
+    }
+    return physical && physical < (32ull << 30) ? (64ull << 20) : (256ull << 20);
+}
+
 static NSUInteger tex_heap_bytes(void)
 {
     return small_mac() ? (16ull << 20) : (64ull << 20);
@@ -8284,11 +8377,6 @@ static NSUInteger rt_heap_bytes(void)
 static NSUInteger alias_rt_heap_bytes(void)
 {
     return 32ull << 20;
-}
-
-static NSUInteger buf_heap_bytes(void)
-{
-    return small_mac() ? (64ull << 20) : (256ull << 20);
 }
 
 static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep)
@@ -8371,7 +8459,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d, u64 flags)
         hd.storageMode = MTLStorageModePrivate;
         hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-        hd.size = sa.size > heap_bytes ? sa.size : heap_bytes;
+        hd.size = texture_heap_size(sa.size, heap_bytes, tight_heaps);
         id<MTLHeap> h = [device newHeapWithDescriptor:hd];
         if (h) {
             make_resident(h);
@@ -8409,7 +8497,7 @@ static NTSTATUS make_texture(void *p)
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         id<MTLTexture> t = nil;
         int pooled = 0;
-        if (!(a->exclusive & TEX_FLAG_EXCLUSIVE) && a->storage == MTLStorageModePrivate) {
+        if (a->storage == MTLStorageModePrivate && pool_texture(a->exclusive, a->usage, dedicated_writes)) {
             t = alloc_private_texture(d, a->exclusive);
             pooled = (t != nil);
         }
@@ -8571,10 +8659,9 @@ static NTSTATUS make_buffer(void *p)
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> b = nil;
         int pooled = 0;
-        // Suballocate 64 KiB-multiple sections up to 32 MiB from shared heaps
-        // (32 MiB heaps on <32 GB Macs, 256 MiB on larger Macs); verify 16 KiB
-        // page alignment required by mach_vm_remap.
-        NSUInteger heap_bytes = buf_heap_bytes();
+        // Only pool whole 64 KiB-multiple sections. Verify 16 KiB alignment
+        // for mach_vm_remap even when using the smaller heap size.
+        NSUInteger heap_bytes = buffer_heap_size(physical_memory_bytes(), a->len, tight_heaps);
         if (!a->exclusive && a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
             MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:a->len options:opts];
             if (sa.size > 0 && sa.size <= heap_bytes) {

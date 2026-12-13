@@ -39,6 +39,10 @@ cat > "$fixture/wine/bin/wine" <<'EOF'
 #!/bin/sh
 printf '%s %s %s %s\n' "$2" "${MTL_HUD_ENABLED-unset}" "${MIX_METAL_FPS_OVERLAY-unset}" \
     "${MIX_ALPHA_LIGHT-unset}"
+if [ "${FIXTURE_PLAYBOOK:-0}" = 1 ]; then
+    echo "${MIX_METAL_TIGHT_HEAPS-unset} ${MIX_METAL_DEDICATED_WRITES-unset} ${MIX_METAL_MINIMAL_USAGE-unset} ${MIX_METAL_INDIRECT_BOUNDS-unset} ${MIX_PLACED_VIEW_PADDING-unset}"
+    echo "$MIX_RENDER_SCALE $MIX_METAL_FRAMEGEN $MIX_METAL_ARCHIVE_READ_ONLY ${MIX_METAL_CB_RESIDENCY-unset} ${MIX_BVH_BRANCH_TYPES-unset} ${MIX_NMT_PAGES-unset} $MIX_METAL_IR_NO_BOUNDS"
+fi
 if [ "${FIXTURE_LIGHTING_LDS:-0}" = 1 ]; then
     printf '%s\n' "$MIX_HALVES_WHOLE_WAVE_LDS"
 fi
@@ -122,6 +126,23 @@ check() {
     fi
 }
 
+(
+    export FIXTURE_PLAYBOOK=1 MIX_GAME_MODE=0 MIX_PLAYBOOK_BENCH=1 MIX_METAL_FRAMEGEN=1
+    unset MIX_METAL_TIGHT_HEAPS MIX_METAL_DEDICATED_WRITES MIX_METAL_MINIMAL_USAGE MIX_METAL_INDIRECT_BOUNDS MIX_PLACED_VIEW_PADDING
+    unset MIX_PLAYBOOK MIX_METAL_CB_RESIDENCY MIX_BVH_BRANCH_TYPES MIX_NMT_PAGES MIX_RENDER_SCALE MIX_METAL_IR_NO_BOUNDS
+    check 'prewarm unset 1
+run unset 1 1
+unset unset unset unset unset
+0.666667 0 1 unset unset unset 1' fixture.exe
+    export MIX_PLAYBOOK=1 MIX_METAL_CB_RESIDENCY=0
+    check 'prewarm unset 1
+run unset 1 1
+1 1 1 1 1
+0.666667 0 1 0 1 1 0' fixture.exe
+    if MIX_NMT_PAGES='copies, heaps' sh "$fixture/tools/macos/play-main-mac.sh" fixture.exe 2>/dev/null; then
+        exit 1
+    fi
+)
 unset FIXTURE_LIGHTING_LDS MIX_HALVES_WHOLE_WAVE_LDS MIX_HALVES_SHADER_BIN_LDS
 
 MIX_GAME_MODE=0 check 'prewarm unset 1

@@ -4074,15 +4074,24 @@ impl Recording {
             return true;
         }
         let len = u64::from(stride) * u64::from(max - 1) + [16, 20, 12, 12][kind];
-        let address = |resource: This, offset: u64| crate::resource::buffer_bytes(resource).map(|(base, _)| base as u64 + offset);
-        let records_va = address(records, offset).unwrap_or(0);
+        static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let guard = *GUARD.get_or_init(|| crate::switch::on("MIX_METAL_INDIRECT_BOUNDS"));
+        let address = |resource: This, offset: u64, bytes: u64| {
+            let (base, size) = crate::resource::buffer_bytes(resource)?;
+            if guard {
+                crate::encode_state::indirect_address(base as u64, size, offset, bytes)
+            } else {
+                (base as u64).checked_add(offset)
+            }
+        };
+        let records_va = address(records, offset, len).unwrap_or(0);
         let Some(at) = (records_va != 0)
             .then(|| self.translate_cached(records_va, len).filter(|p| p.left as u64 >= len).map(|p| (p.handle, p.offset)))
             .flatten()
         else {
             return why(2, "records outside wrap");
         };
-        let count_va = (!count.is_null()).then(|| address(count, count_offset)).flatten();
+        let count_va = (!count.is_null()).then(|| address(count, count_offset, 4)).flatten();
         let counted = match count.is_null() {
             true => None,
             false => match count_va
@@ -4094,7 +4103,11 @@ impl Recording {
         };
         // Resolved again at submission: the records (operands 1 and 2) and
         // the count (5 and 6).
+        let index_view = self.index;
         let fix_indirect = |s: &mut crate::metal::Stream| {
+            if guard && kind == 1 && let Some((_, bytes, format)) = index_view {
+                s.bound_indirect_indices(bytes, format == 42);
+            }
             s.fix_place(1, 2, records_va, len);
             if let Some(va) = count_va {
                 s.fix_place(5, 6, va, 4);

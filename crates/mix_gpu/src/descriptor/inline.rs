@@ -156,6 +156,33 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
+/// Clear unused words before either the inline or table lookup. In the
+/// placed ABI the view occupies words 0..10 and the address 10..12.
+/// Unknown dimensions retain their entire union for forward compatibility.
+pub(super) fn normalize_placed(unordered: bool, resource: &mut [u32; 14], desc: &mut [u32; 16]) {
+    resource[1] = 0;
+    resource[13] = 0;
+    if !unordered {
+        desc[3] = 0;
+    }
+    let end = match (unordered, desc[1]) {
+        (_, 1) => 9, // Buffer flags at word 8, including UAVs with a counter.
+        (false, 2 | 8 | 9) => 7,
+        (false, 3 | 10) => 9, // Array ResourceMinLODClamp at word 8.
+        (false, 4) => 8,
+        (false, 5) => 10,
+        (false, 6) => 4,
+        (false, 7) => 6,
+        (true, 2) => 3,
+        (true, 3 | 8) => 5,
+        (true, 4) => 4,
+        (true, 5) => 6,
+        _ => 10,
+    };
+    desc[end..10].fill(0);
+    desc[12..].fill(0);
+}
+
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     shape_key(unordered, resource, desc, crate::mac_switches::view_shape_padding())
@@ -406,6 +433,31 @@ mod tests {
         assert_eq!(kind(GENERATIONS), 0);
         assert!(!current(5, 1));
         assert_eq!(view_of(5, 1), None);
+    }
+
+    #[test]
+    fn placed_padding_preserves_addresses_and_live_union_fields() {
+        for (uav, dimension, end) in [
+            (false, 1, 9), (true, 1, 9), (false, 3, 9), (false, 4, 8),
+            (false, 5, 10), (false, 7, 6), (false, 10, 9), (true, 4, 4),
+            (true, 5, 6), (true, 8, 5), (true, 99, 10),
+        ] {
+            let mut resource = [42; 14];
+            let mut desc = [17; 16];
+            desc[1] = dimension;
+            let mut other = desc;
+            other[end..10].fill(27);
+            other[12..].fill(28);
+            normalize_placed(uav, &mut resource, &mut desc);
+            normalize_placed(uav, &mut resource, &mut other);
+            assert_eq!(desc, other);
+            assert_eq!([resource[1], resource[13]], [0; 2]);
+            assert_eq!(resource[12], 42);
+            assert_eq!(desc[3], if uav { 17 } else { 0 });
+            assert_eq!(desc[end - 1], 17);
+            assert_eq!(desc[10..12], [17; 2]);
+            assert_eq!(desc[12..], [0; 4]);
+        }
     }
 
     /// The padding words of the two descriptions are no part of a shape with

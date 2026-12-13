@@ -111,6 +111,33 @@ def wait_for_run(child, deadline, log):
         time.sleep(min(0.25, remaining))
 
 
+def wired_mib(output):
+    """System wired memory. The Mach page size can differ from Wine's."""
+    size = re.search(r"page size of (\d+) bytes", output)
+    pages = re.search(r"Pages wired down:\s*(\d+)", output)
+    if not size or not pages or int(size[1]) == 0:
+        return None
+    return int(size[1]) * int(pages[1]) / (1 << 20)
+
+
+def sample_wired(path, stop):
+    # Keep memory queries off the present thread and independent of the
+    # slower swap / memory_pressure sampler.
+    with open(path, "w", buffering=1) as out:
+        out.write("unix_s\twired_mib\n")
+        while not stop.is_set():
+            try:
+                raw = subprocess.check_output(
+                    ["/usr/bin/vm_stat"], text=True, timeout=1, stderr=subprocess.DEVNULL
+                )
+            except (OSError, subprocess.SubprocessError):
+                raw = ""
+            value = wired_mib(raw)
+            if value is not None:
+                out.write(f"{time.time():.6f}\t{value:.3f}\n")
+            stop.wait(1)
+
+
 def sample():
     """One line of the Mac's state, as the files sample it."""
     def run(command):
@@ -202,6 +229,9 @@ def main(argv):
 
     thread = threading.Thread(target=sampling, daemon=True)
     thread.start()
+    if os.environ.get("MIX_PLAYBOOK_BENCH") == "1":
+        path = os.path.join(os.path.dirname(os.path.abspath(args.samples)), "wired.tsv")
+        threading.Thread(target=sample_wired, args=(path, stop), daemon=True).start()
 
     try:
         status, reason = wait_for_run(child, started + args.seconds, log)

@@ -136,6 +136,10 @@ if [ "${MIX_PREWARM:-0}" = 1 ] && [ "${1:-}" = run ] && [ "${MIX_GPU:-}" = metal
         sh tools/macos/prewarm-metal.sh "$WINE" "$exe" "$3"
     fi
 fi
+# Preparation can still populate the archive. Freeze it for the measured run.
+if [ "${1:-}" = run ] && [ "${MIX_PLAYBOOK_BENCH:-0}" = 1 ]; then
+    export MIX_METAL_ARCHIVE_READ_ONLY=1
+fi
 if [ "${1:-}" = run ] && [ "${MIX_METAL_HUD:-0}" = 1 ]; then
     export MTL_HUD_ENABLED=1
     # Keep a single overlay. This presentation setting applies after prewarm.

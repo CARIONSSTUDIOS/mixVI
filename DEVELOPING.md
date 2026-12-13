@@ -1,5 +1,7 @@
 # Developing
 
+See [MetalWatch v3.7](docs/metalwatch.md) for the opt-in Apple Silicon profile and benchmark procedure.
+
 How this fork is worked on, kept short. The Mac details are in [docs/macos.md](docs/macos.md), and the design of Mix itself is in [docs/architecture.md](docs/architecture.md).
 
 ## Branch

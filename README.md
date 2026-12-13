@@ -4,7 +4,7 @@ mixVI runs the Xbox Series build of the title on Apple Silicon Macs. Its Mix run
 
 This build replaces large parts of mixVI's own streaming, memory and shader code with code ported from **larp**, a Windows fork of VIctory, in the GIMZZY build of 5 December 2026. larp fixes texture streaming, lighting and shadows on PC. mixVI brings those fixes to the Mac's unified memory.
 
-The checkout contains the runtime source and build scripts; the launcher is in [mixVITeam/mixLauncher](https://github.com/mixVITeam/mixLauncher). A fresh setup installs the build dependencies and builds Wine from source. You supply the title files and Apple's Game Porting Toolkit locally.
+The checkout contains the runtime source and build scripts; the launcher is in [mixVITeam/mixLauncher](https://github.com/mixVITeam/mixLauncher). A fresh setup installs the build dependencies and builds Wine from source. No game files are included; you must supply your own legally obtained copy of the title and Apple's Game Porting Toolkit locally.
 
 ## What larp brings
 
@@ -27,7 +27,7 @@ mixVI's own fixes to the texture system keep a handle's texture in place until a
 - [Homebrew](https://brew.sh), the Xcode command-line tools and Rosetta 2.
 - Apple's [Game Porting Toolkit](https://developer.apple.com/download/all/?q=game%20porting%20toolkit). Leave the DMG in Downloads or set `GPTK_REDIST_LIB` to the `redist/lib` directory from a local copy of the toolkit. Setup uses its Metal shader converter and build helper.
 - About 15 GB for the build, plus room for the shader caches. The game itself is separate.
-- Your own copy of the Xbox Series build, version 1.0.2.1, with its archive layout kept as it is.
+- Your own legally obtained copy of the Xbox Series build, version 1.0.2.1, with its archive layout kept as it is.
 
 ## Set up
 

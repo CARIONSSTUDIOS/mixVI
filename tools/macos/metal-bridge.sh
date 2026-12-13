@@ -123,6 +123,18 @@ static int ir_trial_on(const char *name)
 static id<MTLFence> fence;
 #define RES_SHARDS 32
 static id<MTLResidencySet> res_shards[RES_SHARDS];
+static int per_cb_residency;
+
+// The primary queue shares immutable shard handles. Attach after encoding,
+// outside residency_lock, including early and split presentation submits.
+static void commit_primary(id<MTLCommandBuffer> commands)
+{
+    if (per_cb_residency) {
+        for (int s = 0; s < RES_SHARDS; s++) [commands useResidencySet:res_shards[s]];
+    }
+    [commands commit];
+}
+
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 // Sharded residency sets: shard 0 holds pooled MTLHeaps (rarely modified after
 // boot); shards 1..RES_SHARDS-1 hold individual MTLBuffers/MTLTextures using an
@@ -1838,6 +1850,8 @@ static NTSTATUS init(void *p)
                 fprintf(stderr, "mix_metal: MIX_METAL_NO_APP_NAP=1: App Nap held off (%s)\n", no_app_nap ? "on" : "refused");
             }
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
+            per_cb_residency = ir_trial_on("MIX_METAL_CB_RESIDENCY") && !getenv("MTL_SHADER_VALIDATION");
+            fprintf(stderr, "mix_metal: residency on %s\n", per_cb_residency ? "command buffers" : "queue");
             event = [device newSharedEvent];
             chain_event = [device newEvent];
             fence = [device newFence];
@@ -1847,7 +1861,7 @@ static NTSTATUS init(void *p)
                 rd.initialCapacity = (s == 0) ? 512 : 128;
                 NSError *e = nil;
                 res_shards[s] = [device newResidencySetWithDescriptor:rd error:&e];
-                if (res_shards[s]) {
+                if (res_shards[s] && !per_cb_residency) {
                     [res_shards[s] requestResidency];
                     [queue addResidencySet:res_shards[s]];
                 }
@@ -4035,7 +4049,7 @@ static NTSTATUS present(void *p)
                             if (done.status == MTLCommandBufferStatusError)
                                 report_presentation_error(done, PRESENT_SCALE_INPUT, mfx_frame);
                         }];
-                        [commands commit];
+                        commit_primary(commands);
                     }
                     id<MTLCommandBuffer> mfx_commands = [queue commandBuffer];
                     if (labels_enabled()) mfx_commands.label = @"metalfx";
@@ -4054,7 +4068,7 @@ static NTSTATUS present(void *p)
                             report_presentation_error(done, PRESENT_SCALE, mfx_frame);
                         }
                     }];
-                    [mfx_commands commit];
+                    commit_primary(mfx_commands);
                     commands = [queue commandBuffer];
                     present_src = out;
                     if (mfx_sharpen_strength > 0.0f && commands) {
@@ -4374,7 +4388,7 @@ static NTSTATUS present(void *p)
             [commands encodeSignalEvent:event value:pserial];
         }
         if (drawable) [commands presentDrawable:drawable];
-        [commands commit];
+        commit_primary(commands);
         os_unfair_lock_lock(&residency_lock);
         if (residency_added || (residency_removed && (residency_removed >= 64 || (a->frame & 15) == 0))) {
             residency_commit_locked();
@@ -8061,7 +8075,7 @@ static NTSTATUS submit(void *p)
             a->bad = at;
             [commands encodeSignalEvent:chain_event value:serial];
             [commands encodeSignalEvent:event value:serial];
-            [commands commit];
+            commit_primary(commands);
             if (pt_buf) { pt_give(pt_buf); free(pt_at); free(pt_ns); free(pt_pk); free(pt_pc); }
             return 0;
         }
@@ -8172,7 +8186,7 @@ static NTSTATUS submit(void *p)
                         first_compute, first_render);
             }];
         }
-        [commands commit];
+        commit_primary(commands);
         u64 ts5 = st_on ? now_ns() : 0;
         if (st_on) {
             pthread_mutex_lock(&submit_lock);

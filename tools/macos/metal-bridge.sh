@@ -124,7 +124,7 @@ static id<MTLFence> fence;
 #define RES_SHARDS 32
 static id<MTLResidencySet> res_shards[RES_SHARDS];
 static int per_cb_residency;
-static int dedicated_writes, tight_heaps;
+static int dedicated_writes, tight_heaps, minimal_usage;
 
 // The primary queue shares immutable shard handles. Attach after encoding,
 // outside residency_lock, including early and split presentation submits.
@@ -1873,6 +1873,7 @@ static NTSTATUS init(void *p)
                 fprintf(stderr, "mix_metal: MIX_METAL_NO_APP_NAP=1: App Nap held off (%s)\n", no_app_nap ? "on" : "refused");
             }
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
+            minimal_usage = ir_trial_on("MIX_METAL_MINIMAL_USAGE");
             dedicated_writes = ir_trial_on("MIX_METAL_DEDICATED_WRITES");
             tight_heaps = ir_trial_on("MIX_METAL_TIGHT_HEAPS");
             per_cb_residency = ir_trial_on("MIX_METAL_CB_RESIDENCY") && !getenv("MTL_SHADER_VALIDATION");
@@ -4033,8 +4034,10 @@ static NTSTATUS present(void *p)
                 present_src.pixelFormat, MTLPixelFormatBGRA8Unorm,
                 iw, ih, target.width, target.height);
             if (scaler) {
-                MTLTextureUsage out_usage = MTLTextureUsageShaderRead |
-                    MTLTextureUsageRenderTarget | scaler.outputTextureUsage;
+                // MetalFX owns output writes. The presenter samples or blits
+                // this texture and never binds it as a colour attachment.
+                MTLTextureUsage out_usage = MTLTextureUsageShaderRead | scaler.outputTextureUsage;
+                if (!minimal_usage) out_usage |= MTLTextureUsageRenderTarget;
                 id<MTLTexture> out = mfx_private_texture(
                     &mfx_output, &mfx_output_w, &mfx_output_h,
                     &mfx_output_fmt, &mfx_output_usage,

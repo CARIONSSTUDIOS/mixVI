@@ -2224,7 +2224,7 @@ impl MetalHeap {
             let fallback = if self.sampler {
                 unwritten(true)
             } else {
-                Entry { view: null_texture(t.kind, t.console_format, false).unwrap_or(0), ..Entry::default() }
+                Entry { view: null_texture(t.kind, t.console_format, true).unwrap_or(0), ..Entry::default() }
             };
             by_ptr.insert(Arc::as_ptr(t) as usize, (t, fallback, 0));
         }
@@ -2313,7 +2313,7 @@ impl MetalHeap {
         let fallback = if self.sampler {
             unwritten(true)
         } else {
-            Entry { view: null_texture(t.kind, t.console_format, false).unwrap_or(0), ..Entry::default() }
+            Entry { view: null_texture(t.kind, t.console_format, true).unwrap_or(0), ..Entry::default() }
         };
         let mut gone = Vec::new();
         let mut old_arcs = Vec::new();
@@ -3489,7 +3489,7 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta, create: bool) -> Entry
 fn unwritten(sampler: bool) -> Entry {
     static ENTRIES: std::sync::OnceLock<[Entry; 2]> = std::sync::OnceLock::new();
     let e = ENTRIES.get_or_init(|| {
-        let view = Entry { gpu: 0, view: null_texture(2, 0, false).unwrap_or(0), metadata: 0 };
+        let view = Entry { gpu: 0, view: null_texture(2, 0, true).unwrap_or(0), metadata: 0 };
         // D3D12_SAMPLER_DESC: linear, clamp, no bias, anisotropy 1, never,
         // border 0, LOD 0 to max.
         let sampler = sampler_entry([0x15, 3, 3, 3, 0, 1, 1, 0, 0, 0, 0, 0, f32::MAX.to_bits()]);
@@ -3528,19 +3528,27 @@ fn null_view(desc: Option<&[u32; 10]>, unordered: bool) -> Entry {
     Entry { view: null_texture(kind, dxgi, unordered).unwrap_or(0), ..Entry::default() }
 }
 
+fn minimal_texture_usage() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("MIX_METAL_MINIMAL_USAGE"))
+}
+
 /// A 1×1 texture of Metal type `kind` over zeros of ours, of DXGI format
 /// `dxgi`'s kind (float, unsigned or signed): what null views of that type
-/// name. Made once per type and kind; shaders may write the ones not
-/// multisampled.
-fn null_texture(kind: u64, dxgi: u32, _unordered: bool) -> Option<u64> {
+/// name. A null SRV must never read back a write into a null UAV. In
+/// minimal mode they have separate storage and neither needs format views.
+fn null_texture(kind: u64, dxgi: u32, unordered: bool) -> Option<u64> {
     use crate::metal::format::mtl;
-    static FAST_NULLS: [[AtomicU64; 3]; 9] = [const { [const { AtomicU64::new(0) }; 3] }; 9];
-    static MADE_NULLS: Mutex<Option<HashMap<(u64, u64), u64>>> = Mutex::new(None);
+    static FAST_NULLS: [[AtomicU64; 6]; 9] = [const { [const { AtomicU64::new(0) }; 6] }; 9];
+    static MADE_NULLS: Mutex<Option<HashMap<(u64, u64, bool), u64>>> = Mutex::new(None);
     let (fk, format) = match super::host::integer_format(crate::resource::pc_format(dxgi)) {
         Some(false) => (1usize, mtl::RGBA32_UINT),
         Some(true) => (2usize, mtl::RGBA32_SINT),
         None => (0usize, mtl::RGBA32_FLOAT),
     };
+    let minimal = minimal_texture_usage();
+    let read_only = minimal && !unordered;
+    let fk = fk + if read_only { 3 } else { 0 };
     if let Some(cell) = FAST_NULLS.get(kind as usize).and_then(|row| row.get(fk)) {
         let id = cell.load(Ordering::Acquire);
         if id != 0 {
@@ -3549,7 +3557,7 @@ fn null_texture(kind: u64, dxgi: u32, _unordered: bool) -> Option<u64> {
     }
     let mut made = MADE_NULLS.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(HashMap::new);
-    if let Some(&id) = made.get(&(kind, format)) {
+    if let Some(&id) = made.get(&(kind, format, read_only)) {
         if let Some(cell) = FAST_NULLS.get(kind as usize).and_then(|row| row.get(fk)) {
             cell.store(id, Ordering::Release);
         }
@@ -3565,13 +3573,12 @@ fn null_texture(kind: u64, dxgi: u32, _unordered: bool) -> Option<u64> {
         layers: 1,
         levels: 1,
         samples: if multisampled { 4 } else { 1 },
-        // Shader read and write (not multisampled), pixel-format views.
-        usage: 1 | 0x10 | if multisampled { 0 } else { 2 },
+        usage: 1 | if minimal { 0 } else { 0x10 } | if multisampled || read_only { 0 } else { 2 },
         // Shared: fresh pages of zeros.
         storage: 0,
         ..Default::default()
     })?;
-    made.insert((kind, format), t.resource_id);
+    made.insert((kind, format, read_only), t.resource_id);
     if let Some(cell) = FAST_NULLS.get(kind as usize).and_then(|row| row.get(fk)) {
         cell.store(t.resource_id, Ordering::Release);
     }
@@ -5472,7 +5479,11 @@ mod tests {
         distinct.sort_unstable();
         distinct.dedup();
         assert_eq!(distinct.len(), ids.len(), "one per type and kind");
-        assert_eq!(null_view(Some(&srv(42, 4)), true).view, ids[0], "made once");
+        let uav = null_view(Some(&srv(42, 4)), true).view;
+        assert_ne!(uav, 0);
+        assert_eq!(uav, null_view(Some(&srv(42, 4)), true).view);
+        assert_eq!(uav != ids[0], minimal_texture_usage());
+        assert_eq!(null_view(Some(&srv(42, 4)), false).view, ids[0]);
         // A null typed buffer view: no range, a texture buffer.
         let b = null_view(Some(&srv(42, 1)), false);
         assert_eq!((b.gpu, b.metadata), (0, 0));

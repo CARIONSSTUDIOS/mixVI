@@ -22,6 +22,34 @@ d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 # quit Wine (wineserver -k) first.
 d WINEMSYNC 1
 
+# MetalWatch v3.7. Keep both benchmark arms on the same Series S setup.
+if [ "${MIX_PLAYBOOK:-0}" = 1 ] || [ "${MIX_PLAYBOOK_BENCH:-0}" = 1 ]; then
+  d MIX_MIXVI_PROFILE 1
+  d MIX_GPU metal
+  if [ "$MIX_MIXVI_PROFILE" != 1 ] || [ "$MIX_GPU" != metal ]; then
+    echo "MetalWatch requires the mixVI Metal profile" >&2
+    exit 2
+  fi
+fi
+if [ "${MIX_PLAYBOOK:-0}" = 1 ]; then
+  d MIX_METAL_CLAMP_BUDGET 1
+  d MIX_METAL_CB_RESIDENCY 1
+  d MIX_BVH_BRANCH_TYPES 1
+  d MIX_HALVES_ORDER 1
+  d MIX_NMT_PAGES 1
+  d MIX_METAL_IR_NO_BOUNDS 0
+  d MIX_METAL_BOUNDS 1
+  # The heaps option can lose descriptor updates copied as bytes.
+  case ",$(printf '%s' "$MIX_NMT_PAGES" | tr -d '[:space:]')," in
+    *,heaps,*) echo "MetalWatch requires descriptor heap tracking" >&2; exit 2 ;;
+  esac
+fi
+if [ "${MIX_PLAYBOOK_BENCH:-0}" = 1 ]; then
+  export MIX_METAL_FRAMEGEN=0 MIX_METAL_WAIT_STATS=1
+  export MIX_PREWARM_IN_APP=0
+  d MIX_RENDER_SCALE 0.666667
+fi
+
 # Reproduce the native Series S rendering and residency settings used in the
 # bounded mixVI replays. Prebuild and play take the same defaults here.
 if [ "${MIX_MIXVI_PROFILE:-0}" = 1 ]; then

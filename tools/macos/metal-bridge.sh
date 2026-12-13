@@ -398,6 +398,11 @@ static void init_cache(void)
                      ir_trial_on("MIX_METAL_IR_NOT_COHERENT") ? "-notcoherent" : "",
                      ir_trial_on("MIX_METAL_IR_NO_YIELD") ? "-noyield" : "",
                      ir_trial_on("MIX_METAL_IR_NO_INVARIANCE") ? "-noinv" : ""];
+    // Explicit family overrides can change the converter even when the
+    // NO_BOUNDS trial is off. Keep those outputs out of the default cache.
+    if (!ir_trial_on("MIX_METAL_IR_NO_BOUNDS") && getenv("MIX_METAL_BOUNDS")) {
+        tag = [tag stringByAppendingString:strcmp(getenv("MIX_METAL_BOUNDS"), "0") ? @"-checked" : @"-unchecked"];
+    }
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_root = root;
@@ -462,6 +467,11 @@ static void init_cache(void)
     if (archive_limited) {
         fprintf(stderr, "mix_metal: %d of %d binary archive shards opened at init, the rest on demand "
                         "(MIX_METAL_ARCHIVE_SHARDS)\n", archive_eager, archive_shards);
+    }
+    if (ir_trial_on("MIX_METAL_ARCHIVE_READ_ONLY")) {
+        archive_save_queue = nil;
+        fprintf(stderr, "mix_metal: binary archives read-only (%d shards)\n", archive_shards);
+        return;
     }
     // The optional writer owns only shards 32..99. Existing launchers can
     // keep using the first 32, even while another process records additions.
@@ -2455,6 +2465,7 @@ static BOOL request_input_toggle(struct input_toggle *control)
     sender.state = next ? NSControlStateValueOn : NSControlStateValueOff;
 }
 - (void)toggleFrameGen:(NSMenuItem *)sender {
+    if (ir_trial_on("MIX_PLAYBOOK_BENCH")) return;
     int next = framegen_enabled() ? 0 : 1;
     atomic_store(&framegen_state, next);
     sender.state = next ? NSControlStateValueOn : NSControlStateValueOff;

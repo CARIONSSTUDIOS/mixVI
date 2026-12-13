@@ -124,6 +124,7 @@ static id<MTLFence> fence;
 #define RES_SHARDS 32
 static id<MTLResidencySet> res_shards[RES_SHARDS];
 static int per_cb_residency;
+static int dedicated_writes, tight_heaps;
 
 // The primary queue shares immutable shard handles. Attach after encoding,
 // outside residency_lock, including early and split presentation submits.
@@ -1872,6 +1873,8 @@ static NTSTATUS init(void *p)
                 fprintf(stderr, "mix_metal: MIX_METAL_NO_APP_NAP=1: App Nap held off (%s)\n", no_app_nap ? "on" : "refused");
             }
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
+            dedicated_writes = ir_trial_on("MIX_METAL_DEDICATED_WRITES");
+            tight_heaps = ir_trial_on("MIX_METAL_TIGHT_HEAPS");
             per_cb_residency = ir_trial_on("MIX_METAL_CB_RESIDENCY") && !getenv("MTL_SHADER_VALIDATION");
             fprintf(stderr, "mix_metal: residency on %s\n", per_cb_residency ? "command buffers" : "queue");
             event = [device newSharedEvent];
@@ -8300,6 +8303,32 @@ static const u64 TEX_FLAG_RT_POOL = 2ull;
 static const u64 TEX_FLAG_ALIAS_POOL = 4ull;
 static const u64 TEX_FLAG_LOW_MIP_POOL = 8ull;
 
+// Only transient aliases need heap recycling. Keep ordinary sampled
+// copies pooled, even when the writable texture trial is active.
+static int pool_texture(u64 flags, u64 usage, int isolate)
+{
+    if (flags & TEX_FLAG_EXCLUSIVE) return 0;
+    if (!isolate || (flags & TEX_FLAG_ALIAS_POOL)) return 1;
+    return !(usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite));
+}
+
+// Rosetta can report a 4 KiB heap requirement while the host accounts
+// allocations in 16 KiB pages. Both inputs are bounded by the pool caps.
+static u64 texture_heap_size(u64 required, u64 preferred, int tight)
+{
+    u64 bytes = required > preferred ? required : preferred;
+    return tight ? (bytes + 16383ull) & ~16383ull : bytes;
+}
+
+static u64 buffer_heap_size(u64 physical, u64 required, int tight)
+{
+    if (physical && physical <= (18ull << 30) && tight) {
+        // A larger section must still fit whole. Never split physical backing.
+        return required > (8ull << 20) ? required : (8ull << 20);
+    }
+    return physical && physical < (32ull << 30) ? (64ull << 20) : (256ull << 20);
+}
+
 static NSUInteger tex_heap_bytes(void)
 {
     return small_mac() ? (16ull << 20) : (64ull << 20);
@@ -8339,11 +8368,6 @@ static NSUInteger rt_heap_bytes(void)
 static NSUInteger alias_rt_heap_bytes(void)
 {
     return 32ull << 20;
-}
-
-static NSUInteger buf_heap_bytes(void)
-{
-    return small_mac() ? (64ull << 20) : (256ull << 20);
 }
 
 static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep)
@@ -8426,7 +8450,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d, u64 flags)
         hd.storageMode = MTLStorageModePrivate;
         hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-        hd.size = sa.size > heap_bytes ? sa.size : heap_bytes;
+        hd.size = texture_heap_size(sa.size, heap_bytes, tight_heaps);
         id<MTLHeap> h = [device newHeapWithDescriptor:hd];
         if (h) {
             make_resident(h);
@@ -8464,7 +8488,7 @@ static NTSTATUS make_texture(void *p)
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         id<MTLTexture> t = nil;
         int pooled = 0;
-        if (!(a->exclusive & TEX_FLAG_EXCLUSIVE) && a->storage == MTLStorageModePrivate) {
+        if (a->storage == MTLStorageModePrivate && pool_texture(a->exclusive, a->usage, dedicated_writes)) {
             t = alloc_private_texture(d, a->exclusive);
             pooled = (t != nil);
         }
@@ -8626,10 +8650,9 @@ static NTSTATUS make_buffer(void *p)
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> b = nil;
         int pooled = 0;
-        // Suballocate 64 KiB-multiple sections up to 32 MiB from shared heaps
-        // (32 MiB heaps on <32 GB Macs, 256 MiB on larger Macs); verify 16 KiB
-        // page alignment required by mach_vm_remap.
-        NSUInteger heap_bytes = buf_heap_bytes();
+        // Only pool whole 64 KiB-multiple sections. Verify 16 KiB alignment
+        // for mach_vm_remap even when using the smaller heap size.
+        NSUInteger heap_bytes = buffer_heap_size(physical_memory_bytes(), a->len, tight_heaps);
         if (!a->exclusive && a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
             MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:a->len options:opts];
             if (sa.size > 0 && sa.size <= heap_bytes) {

@@ -403,6 +403,18 @@ static void init_cache(void)
     if (!ir_trial_on("MIX_METAL_IR_NO_BOUNDS") && getenv("MIX_METAL_BOUNDS")) {
         tag = [tag stringByAppendingString:strcmp(getenv("MIX_METAL_BOUNDS"), "0") ? @"-checked" : @"-unchecked"];
     }
+    if (ir_trial_on("MIX_MSC_SERIAL")) {
+        const char *path = getenv("MIX_MSC_LIB");
+        struct stat st;
+        if (!path || stat(path, &st) != 0) return; // no reliable disk cache identity
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(path, (CC_LONG)strlen(path), digest);
+        uint64_t path_id;
+        memcpy(&path_id, digest, sizeof(path_id));
+        tag = [tag stringByAppendingFormat:@"-msc-%llx-%lld-%lld-%ld",
+               (unsigned long long)path_id, (long long)st.st_size,
+               (long long)st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec];
+    }
     NSString *root = [base stringByAppendingPathComponent:tag];
     ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
     archive_root = root;
@@ -4662,6 +4674,17 @@ static struct {
 } ir;
 static pthread_mutex_t converter_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// Protect compiler objects through reflection and destruction. The loader
+// mutex only protects symbol lookup. Never hold either lock on cache hits.
+static pthread_mutex_t msc_lock = PTHREAD_MUTEX_INITIALIZER;
+static void finish_msc(bool *locked)
+{
+    if (*locked) {
+        pthread_mutex_unlock(&msc_lock);
+        *locked = false;
+    }
+}
+
 static int load_converter(char *err, size_t errlen)
 {
     pthread_mutex_lock(&converter_lock);
@@ -4858,7 +4881,13 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     // 3. Cache miss: run Apple's DXIL-to-Metal-IR converter.
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
+        bool serial __attribute__((cleanup(finish_msc))) = ir_trial_on("MIX_MSC_SERIAL");
+        if (serial) pthread_mutex_lock(&msc_lock);
         IRCompiler *compiler = ir.CompilerCreate();
+        if (!compiler) {
+            snprintf(err, errlen, "could not create Metal IR compiler");
+            return nil;
+        }
         configure(compiler);
         if (dual) {
             if (!ir.DualSource) {
@@ -4921,6 +4950,7 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
         ir.ObjectDestroy(out);
         ir.ObjectDestroy(in);
         ir.CompilerDestroy(compiler);
+        finish_msc(&serial);
         if (!bytes) {
             snprintf(err, errlen, "no metallib for stage %d", stage);
             return nil;

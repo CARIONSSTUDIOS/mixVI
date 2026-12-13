@@ -221,8 +221,8 @@ pub(crate) struct TexCache {
     hit_bytes: AtomicU64,
 }
 
-/// Converts a POSIX macOS path (like `/Users/aero/...`) into a Wine Windows
-/// path (`Z:\Users\aero\...`) while preserving paths that already carry a
+/// Converts a POSIX macOS path (like `/Users/example/...`) into a Wine Windows
+/// path (`Z:\Users\example\...`) while preserving paths that already carry a
 /// Windows drive letter (`Z:\...`, `C:\...`).
 pub(crate) fn to_win_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
@@ -961,12 +961,12 @@ mod tests {
     #[test]
     fn posix_cache_paths_convert_to_wine_z_drive() {
         assert_eq!(
-            to_win_path("/Users/aero/Library/Caches/mix-macos"),
-            PathBuf::from(r"Z:\Users\aero\Library\Caches\mix-macos")
+            to_win_path("/Users/example/Library/Caches/mix-macos"),
+            PathBuf::from(r"Z:\Users\example\Library\Caches\mix-macos")
         );
         assert_eq!(
-            to_win_path(r"Z:\Users\aero\texcache"),
-            PathBuf::from(r"Z:\Users\aero\texcache")
+            to_win_path(r"Z:\Users\example\texcache"),
+            PathBuf::from(r"Z:\Users\example\texcache")
         );
         assert_eq!(
             to_win_path("C:/temp/cache"),

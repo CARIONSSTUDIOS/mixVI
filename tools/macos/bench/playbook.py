@@ -24,6 +24,7 @@ def measure(path, start):
     header = {}
     reports = []
     anchor = None
+    archive = False
     pixels = set()
     with path.open(errors="replace") as lines:
         for line in lines:
@@ -32,19 +33,35 @@ def measure(path, start):
             key, _, value = line.strip().partition(" ")
             header[key] = value.strip()
         for line in lines:
+            line = logparse.ANSI.sub("", line)
+            if re.search(r"mix_metal: binary archives read-only \([1-9]\d* shards\)", line):
+                archive = True
             size = re.search(r"resolution: render scale .*? (\d+x\d+) render ", line)
             if size:
                 pixels.add(size[1])
             if "metal frame summary" in line:
                 at = logparse.stamp(line)
                 if anchor is not None and at is not None and start <= at - anchor <= start + 5:
-                    reports.append(logparse.pairs(line))
+                    reports.append((at, logparse.pairs(line)))
             if logparse.ANCHOR in line and anchor is None:
                 anchor = logparse.stamp(line)
     if len(reports) != 1 or len(pixels) != 1 or result["windows"] != 1:
         raise ValueError(f"{path}: need one summary and known render dimensions")
+    if not archive:
+        raise ValueError(f"{path}: no populated read-only binary archive reported")
+    end, report = reports[0]
+    # Intervals are emitted at the end of the frame report, not the
+    # beginning of the selection window.
+    begin = end - result["present_duration_ms"] / 1000
+    with path.with_name("wired.tsv").open() as samples:
+        next(samples, None)
+        wired = [float(mib) for stamp, mib in (row.split() for row in samples) if begin <= float(stamp) <= end]
+    if not wired:
+        raise ValueError(f"{path}: no wired RAM samples during the frame report")
+    result["system_wired_peak_mib"] = max(wired)
+    result["system_wired_samples"] = len(wired)
     for field in ("pipeline_wait_ms", "pipeline_wait_frame_ms", "gpu_errors"):
-        if logparse.number(reports[0].get(field)) != 0:
+        if logparse.number(report.get(field)) != 0:
             raise ValueError(f"{path}: missing or nonzero {field}")
     if header.get("dirty_files") != "0" or not result["drawable"]:
         raise ValueError(f"{path}: dirty checkout or missing drawable")

@@ -402,6 +402,7 @@ def parse(path, window=None, *, game_window=None):
                     frame_p99_ms=round(p99, 1), low1_fps=round(1000.0 / p99, 2),
                     frame_max_ms=round(worst, 1), longest_gap_ms=round(worst, 1),
                     present_samples=len(exact),
+                    present_duration_ms=sum(exact) / 1000.0,
                     frames_within_66_7_ms=sum(sample <= 66_667 for sample in exact),
                     frames_within_50_ms=sum(sample <= 50_000 for sample in exact),
                     frames_at_least_100_ms=len(hitches),

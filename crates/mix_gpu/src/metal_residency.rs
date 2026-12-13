@@ -220,6 +220,17 @@ fn default_budget(physical: u64, working_set: u64) -> u64 {
     }
 }
 
+// Keep the tighter host reserve. Zero means unlimited, so never replace
+// an explicit ceiling with zero if the device reports no recommendation.
+fn clamp_budget(budget: u64, working_set: u64) -> u64 {
+    let limit = working_set / 5 * 4;
+    match (budget, limit) {
+        (0, _) => limit,
+        (_, 0) => budget,
+        _ => budget.min(limit),
+    }
+}
+
 /// The budget's margin at which a sweep must run its maintenance: the device
 /// is then a quarter of a GiB from the budget, which covers the 2 s a sweep can
 /// wait (`crate::metal::memory::SWEEP_MS`) several times over. Three quarters
@@ -509,6 +520,11 @@ pub(crate) fn announce(physical: u64, working_set: u64) {
                     0
                 }
             }
+        };
+        let budget = if crate::switch::on("MIX_METAL_CLAMP_BUDGET") {
+            clamp_budget(budget, working_set)
+        } else {
+            budget
         };
         let idle = match std::env::var("MIX_METAL_WRAP_IDLE_FRAMES").ok().as_deref() {
             Some(value) => value.trim().parse::<u64>().unwrap_or(0),
@@ -1551,6 +1567,15 @@ mod tests {
         });
         assert_eq!(result, None);
         assert_eq!(backings.lock().unwrap().as_ref().unwrap()[&HANDLE].residency, Residency::Out);
+    }
+
+    #[test]
+    fn cooperative_budget_preserves_tighter_limits() {
+        assert_eq!(clamp_budget(0, 20 << 30), 16 << 30);
+        assert_eq!(clamp_budget(19 << 30, 20 << 30), 16 << 30);
+        assert_eq!(clamp_budget(9 << 30, 20 << 30), 9 << 30);
+        assert_eq!(clamp_budget(17, 0), 17);
+        assert_eq!(clamp_budget(0, 0), 0);
     }
 
     #[test]

@@ -250,7 +250,7 @@ fn heap_at(heaps: &[Registration], handle: u64) -> Option<usize> {
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
 #[cfg(windows)]
-fn mirror(handle: u64) {
+fn mirror(handle: u64, refresh_placed: bool) {
     #[cfg(feature = "diagnostics")]
     let waited = crate::watch::Timed(std::time::Instant::now(), crate::copystat::C::MirrorWaitUs);
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -272,7 +272,7 @@ fn mirror(handle: u64) {
             Some(twin) => {
                 drop(pending);
                 if let Some(twin) = twin {
-                    twin.mirror(index, handle);
+                    twin.mirror_record(index, handle, refresh_placed);
                 }
             }
         }
@@ -1256,18 +1256,27 @@ fn record(handle: u64, view: View) {
 /// [`record`] under `inline`: with `MIX_VIEW_INLINE`, a constant buffer
 /// view (and with `all` a view of placed memory) is named whole in its
 /// record where it fits: no table entry and no table lock (`inline`).
-fn record_as(handle: u64, view: View, inline: crate::mac_switches::ViewInline) {
+fn record_as(handle: u64, mut view: View, inline: crate::mac_switches::ViewInline) {
+    static NORMALIZE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let _refresh_placed = if let View::Placed(unordered, resource, desc) = &mut view
+        && *NORMALIZE.get_or_init(|| crate::switch::on("MIX_PLACED_VIEW_PADDING"))
+    {
+        inline::normalize_placed(*unordered, resource, desc);
+        true
+    } else {
+        false
+    };
     if inline != crate::mac_switches::ViewInline::Off
         && let Some([i, generation]) = inline::words(&view, inline == crate::mac_switches::ViewInline::All)
     {
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
         unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
         meter(NAMED_WHOLE, 1);
-        #[cfg(windows)]
-        mirror(handle);
-        return;
+    } else {
+        record_entry(handle, view);
     }
-    record_entry(handle, view);
+    #[cfg(windows)]
+    mirror(handle, _refresh_placed);
 }
 
 /// The record of `view` at `handle` as a table entry (the record before
@@ -1286,8 +1295,6 @@ fn record_entry(handle: u64, view: View) {
         found.is_some()
     };
     if known {
-        #[cfg(windows)]
-        mirror(handle);
         return;
     }
     let mut views = views_write();
@@ -1316,8 +1323,6 @@ fn record_entry(handle: u64, view: View) {
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     drop(views);
-    #[cfg(windows)]
-    mirror(handle);
 }
 
 /// Bumped whenever [`forget`] invalidates a recorded view while holding `VIEWS`.
@@ -1621,7 +1626,7 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len as usize) };
         #[cfg(windows)]
         for i in 0..u64::from(count) {
-            mirror(dst + i * step);
+            mirror(dst + i * step, false);
         }
     }
 }
@@ -2070,6 +2075,7 @@ pub(crate) mod tests {
         let mut resource = resource;
         (resource[1], resource[13]) = (0, 0);
         desc[3] = 0;
+        desc[12..].fill(0);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_2000_0000..0x6_3000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,

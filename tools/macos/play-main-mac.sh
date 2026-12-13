@@ -41,6 +41,7 @@ if [ "${MIX_PLAYBOOK:-0}" = 1 ]; then
   d MIX_BVH_BRANCH_TYPES 1
   d MIX_HALVES_ORDER 1
   d MIX_NMT_PAGES 1
+  d MIX_PLACED_VIEW_PADDING 1
   d MIX_METAL_IR_NO_BOUNDS 0
   d MIX_METAL_BOUNDS 1
   # The heaps option can lose descriptor updates copied as bytes.

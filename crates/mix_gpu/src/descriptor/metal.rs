@@ -2148,6 +2148,13 @@ impl MetalHeap {
 
     /// Makes slot `index`'s entry from the title's record at `handle`.
     pub(crate) fn mirror(&self, index: u32, handle: u64) {
+        self.mirror_record(index, handle, false);
+    }
+
+    /// A new placement can have the same shape and address as a retired
+    /// texture. Skip neither key check on ordinary copies, but rebuild on
+    /// creation even when the normalized key matches under the stripe lock.
+    pub(super) fn mirror_record(&self, index: u32, handle: u64, refresh_placed: bool) {
         if index >= self.count {
             return;
         }
@@ -2156,7 +2163,7 @@ impl MetalHeap {
         let key = u64::from(generation) << 32 | u64::from(i);
         let slot = &self.keys[index as usize];
         let cur = slot.load(Ordering::Acquire);
-        if (tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0) {
+        if (!refresh_placed && tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0) {
             return;
         }
         let mut made = None;
@@ -2169,7 +2176,7 @@ impl MetalHeap {
             let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
             let key = u64::from(generation) << 32 | u64::from(i);
             let cur = slot.load(Ordering::Acquire);
-            let (drop_item, noted) = if (tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0) {
+            let (drop_item, noted) = if (!refresh_placed && tag == VIEW_TAG && key != 0 && cur == key) || ((tag != VIEW_TAG || key == 0) && cur == 0) {
                 (None, None)
             } else if tag != VIEW_TAG || key == 0 {
                 (self.clear_in_stripe(&mut stripe, index), None)

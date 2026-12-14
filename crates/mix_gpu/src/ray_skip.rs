@@ -87,6 +87,11 @@
 //! stored value per container, per pipeline and per report while the
 //! switch is off.
 //!
+//! mac: leaving out `resolve` (named, or through `1`) hides the open sea:
+//! water draws only along the coasts in the mission after the boat cutscene
+//! (M1 Pro 16 GB, 14 December 2026; `docs/reproduce-mixvi.md`). The
+//! launcher never names it.
+//!
 //! mac: on this line unset or empty leaves nothing out, as before upstream
 //! #763 ([`on_here`]; Developer_1, 29 November: off until a game run across
 //! a cut shows it). `MIX_RAY_SKIP=activate,shadow` is upstream's default

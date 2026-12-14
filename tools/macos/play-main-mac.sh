@@ -318,11 +318,15 @@ d MIX_SKIP_PIPELINES '';      d MIX_HALVES_WHOLE_WAVE 1
 # Tuned defaults on <32 GB unified-memory Macs (18 GB M3 Pro target: sustained 15-22+ FPS):
 if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -lt 34359738368 ]; then
   # 24 GB Macs keep every ray pass: on an M5 Pro 24 GB it lights interiors the
-  # skip leaves near black, at no fps cost and +0.1 GB of GPU memory.
+  # skip leaves near black, at no fps cost and +0.1 GB of GPU memory. Smaller
+  # Macs leave out the activation and the shadow rays but keep the reflection
+  # resolve: without it the open sea is not drawn, only the water along the
+  # coasts (M1 Pro 16 GB, the mission after the boat cutscene), and keeping it
+  # cost no measurable fps there (docs/reproduce-mixvi.md).
   if [ "$(sysctl -n hw.memsize 2>/dev/null || echo 0)" -ge 25769803776 ]; then
     d MIX_RAY_SKIP 0
   else
-    d MIX_RAY_SKIP resolve,activate,shadow
+    d MIX_RAY_SKIP activate,shadow
   fi
   d MIX_OUTPUT 1280x720
   d MIX_UI_SIZE 1280x720

@@ -26,7 +26,7 @@ cat > "$fixture/bin/sysctl" <<'EOF'
 #!/bin/sh
 case "$2" in
     machdep.cpu.brand_string) printf '%s\n' "${FIXTURE_MAC_CHIP:-Apple M4}" ;;
-    hw.memsize) printf '17179869184\n' ;;
+    hw.memsize) printf '%s\n' "${FIXTURE_MEMSIZE:-17179869184}" ;;
     *) exit 1 ;;
 esac
 EOF
@@ -45,6 +45,9 @@ if [ "${FIXTURE_PLAYBOOK:-0}" = 1 ]; then
 fi
 if [ "${FIXTURE_LIGHTING_LDS:-0}" = 1 ]; then
     printf '%s\n' "$MIX_HALVES_WHOLE_WAVE_LDS"
+fi
+if [ "${FIXTURE_CHECK_RAY_SKIP:-0}" = 1 ]; then
+    printf 'ray skip %s\n' "${MIX_RAY_SKIP-unset}"
 fi
 if [ -n "${FIXTURE_PREPARED_CACHE:-}" ]; then
     [ "$MIX_METAL_CACHE" = "$FIXTURE_PREPARED_CACHE" ] &&
@@ -181,6 +184,18 @@ pack compute unset' --prepare fixture.exe)
 (FIXTURE_CHECK_ARCHIVE_DEFAULTS=1 FIXTURE_MAC_CHIP='Apple M4 Pro' check 'unset unset unset unset unset' --prepare fixture.exe)
 (FIXTURE_CHECK_ARCHIVE_DEFAULTS=1 MIX_METAL4_PREBUILD_MESH=0 check 'unset 0 unset unset unset' --prepare fixture.exe)
 (FIXTURE_CHECK_ARCHIVE_DEFAULTS=1 MIX_METAL_STRICT_ARCHIVE_WRITES=0 check '1 1 1 0 1' --prepare fixture.exe)
+# The profile and 24 GB Macs run every ray pass. Under 24 GB the activation and
+# the shadow rays are left out, but not the reflection resolve: without it the
+# open sea is not drawn.
+(FIXTURE_CHECK_RAY_SKIP=1 MIX_METAL_HUD=0 MIX_GAME_MODE=0 check 'prewarm unset 1
+run unset 1 1
+ray skip 0' fixture.exe)
+(FIXTURE_CHECK_RAY_SKIP=1 MIX_METAL_HUD=0 MIX_GAME_MODE=0 MIX_MIXVI_PROFILE=0 check 'prewarm unset 1
+run unset 1 0
+ray skip activate,shadow' fixture.exe)
+(FIXTURE_CHECK_RAY_SKIP=1 MIX_METAL_HUD=0 MIX_GAME_MODE=0 MIX_MIXVI_PROFILE=0 FIXTURE_MEMSIZE=25769803776 check 'prewarm unset 1
+run unset 1 0
+ray skip 0' fixture.exe)
 cat > "$fixture/tools/macos/larp-tables-from-game.py" <<'EOF'
 from pathlib import Path
 import sys

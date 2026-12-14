@@ -4,6 +4,10 @@ These notes describe measured changes to mixVI. See the [reproduction guide](doc
 
 This repository has source code only. It contains nothing from the game. Bring your own copy of the game and build the code yourself.
 
+## Open water with the reflection resolve (14 December 2026)
+
+On Macs under 24 GB the launcher no longer leaves out the reflection resolve. Without it the open sea was not drawn in the mission after the boat cutscene, only the water along the coasts. On an M1 Pro with 16 GB, keeping the resolve brought the sea back at no measurable cost in frame rate. [Measurements](docs/reproduce-mixvi.md#open-water-needs-the-reflection-resolve)
+
 ## Ready texture queue reuse (12 December 2026)
 
 The opt-in queue keeps undrained work in place and rescans when a newly completed change supersedes an earlier one. Both visible replays reached the prison cell. Transition staging fell by 933 MiB and the cell frame intervals improved, while the longest stall over the full replay grew. [Measurements](docs/reproduce-mixvi.md#reuse-the-ready-texture-upload-queue)

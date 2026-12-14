@@ -392,6 +392,8 @@ missing, faces get black masks and some scenes smear (both from the ray-traced l
 shadow rays and the screen probes' ray activation), and some rooms overexpose.
 `MIX_BVH_BUILDER=0 MIX_RAY_SKIP=resolve,activate,shadow` removes the masks and smears and holds
 30 fps, but rooms lose their bounce light and reflections.
+Leaving out `resolve` also hides the open sea later in the game, so keep it in with
+`MIX_RAY_SKIP=activate,shadow` ([Open water needs the reflection resolve](#open-water-needs-the-reflection-resolve)).
 
 The hair indoors also went silver, which was not the masks: the title lights the hair, the fog, the
 glass and the particles from a ray-traced alpha light volume, and the launcher clears that volume
@@ -2006,3 +2008,19 @@ The two 245-second visible diagnostics used the same Metal bridge build, Wine 11
 | Arrest, +105–165 s | 11.22 → 10.13 | 155.7 → 249.0 ms | 240.7 → 326.2 ms | 316.0 → 449.9 ms |
 
 Whole-run peak Metal allocation was 8,321 → 8,258 MiB, peak process RSS was 3,037 → 3,841 MiB, and peak system swap was 7,735 → 8,378 MiB. System swap started at 3,755 and 4,122 MiB respectively. Both runs completed at their bounds with zero GPU command-buffer errors. The option stays off by default. Repeat without the material trace to measure pacing and check other opening cuts, prison and bank.
+
+
+### Open water needs the reflection resolve
+
+On a Mac under 24 GB the launcher used to leave out the reflection resolve (`CS_RaytracingResolve_*`) together with the screen probes' ray activation and the shadow rays, with `MIX_RAY_SKIP=resolve,activate,shadow`. Without the resolve, the open sea is not drawn in the mission after the boat cutscene. Water shows only along the coasts. With the resolve running again, the sea is drawn. The launcher now leaves out only `activate,shadow` on these Macs, as it does on Macs with 32 GB or more. The mixVI profile still runs every pass (`MIX_RAY_SKIP=0`).
+
+The runs used a MacBook Pro with an M1 Pro (Apple7 GPU family, no ray-tracing hardware) and 16 GB, macOS 27.2.1, D3DMetal from Game Porting Toolkit 4.0 beta 4, and title build Series 1.0.2.1. mixLauncher started the native Metal mixVI profile as Series S, with title output at 1280×720, MetalFX spatial upscaling to 1920×1080, frame generation off, and warm shader and pipeline caches. The override box held `MIX_BVH_BUILDER=0`, `MIX_ALPHA_LIGHT=0`, `MIX_AMBIENT=estimate` and `MIX_RENDER_SCALE=0.6667` (an 853×480 scene), plus the `MIX_RAY_SKIP` value in the table. Both runs loaded the autosave at the start of the mission and played it. The source was `fccfd77` with four local diagnostic commits that stay off in normal play. The launcher block this change touches is the same on `dev`.
+
+| `MIX_RAY_SKIP` | Open sea | Gameplay | Median rendered FPS | P10 FPS | Median GPU time | Peak Metal device memory |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `resolve,activate,shadow` | Not drawn, water only along the coasts | 5.8 min | 9.9 | 8.4 | 96 ms | 6.91 GiB |
+| `activate,shadow` | Drawn | 7.6 min | 9.6 | 8.7 | 101 ms | 6.96 GiB |
+
+FPS and GPU time are medians of the 5-second `metal frame summary` windows with more than 20 ms of GPU time, which leaves out menus and loading screens. The difference is within run-to-run variation on this Mac. Neither run reported a GPU error.
+
+A local trace of the texture copy-back (`MIX_TEXTURE_BACK`, not part of this change) ruled out the water simulation in the first run. About two minutes into the mission its compute programs started. From then until the run ended four minutes later, they wrote all four copied-back textures in every 5-second window, through views the copy-back follows, and the copies reached title memory. `MIX_STREAM_WATCH=5` showed no streaming request left waiting for more than a few seconds after the mission loaded. Two earlier runs with `resolve` left out, on 13 and 14 December, showed the same missing sea.

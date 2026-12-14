@@ -452,6 +452,14 @@ A thread the title's C runtime makes with `_beginthreadex` is not covered: it ca
 
 A preset is a small text file of settings in `tools/macos/sets/`. `MIX_SET=<name>` makes `play-main-mac.sh` load `tools/macos/sets/<name>.txt`, and nothing changes while it is unset.
 
+```bash
+MIX_SET=m1-pro tools/macos/play-main-mac.sh "$game_dir/game_scarlett_master.exe" --console series-s
+```
+
+| Preset | Settings measured on |
+| --- | --- |
+| `m1-pro` | MacBook Pro M1 Pro with 16 GB, macOS 27.2.1, December 2026: about 10 fps median in gameplay |
+
 Which value wins, first to last:
 
 1. A variable that is already set: in your shell, by mixLauncher's fields or by its override box.

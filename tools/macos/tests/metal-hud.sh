@@ -178,6 +178,15 @@ preset fixture: 3 settings, 1 already set")
     check_preset nope "$defaults" "MIX_SET=nope: $refused"
     [ ! -e "$fixture/evaled" ]
 )
+# The shipped preset: every line of it is read as a setting.
+cp "$root/tools/macos/sets/m1-pro.txt" "$fixture/tools/macos/sets/"
+(
+    export FIXTURE_CHECK_PRESET=1
+    unset MIX_MIXVI_PROFILE MIX_AMBIENT MIX_RAY_SKIP MIX_RENDER_SCALE MIX_METAL_FRAMEGEN MIX_OUTPUT
+    unset MIX_UI_SIZE MIX_METALFX_OUTPUT PRESET_OUTSIDE
+    check_preset m1-pro '1 0 0 estimate activate,shadow 0.6667 0 1280x720 1280x720 1920x1080 unset' \
+        'preset m1-pro: 10 settings'
+)
 
 (
     export FIXTURE_PLAYBOOK=1 MIX_GAME_MODE=0 MIX_PLAYBOOK_BENCH=1 MIX_METAL_FRAMEGEN=1
